@@ -6,7 +6,7 @@
 namespace Luminumbra::Client::UI {
 
 /**
- * Enhanced Button component with multiple styles and states
+ * Button component with multiple styles and states
  */
 class Button : public UIComponent {
 public:

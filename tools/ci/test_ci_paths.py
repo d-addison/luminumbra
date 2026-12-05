@@ -2,6 +2,8 @@
 
 from pathlib import Path
 from itertools import product
+import contextlib
+import io
 import json
 import os
 import re
@@ -40,6 +42,53 @@ def run_block(workflow: str, step: str) -> str:
 
 
 class PathGateTests(unittest.TestCase):
+    def test_visual_critique_suites_are_registered_as_separate_commands(self):
+        paths = ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py")
+        self.assertEqual(gate.PYTHON_SELF_CHECKS["tools/visual_critique.py"], paths)
+        self.assertEqual(gate.PYTHON_SELF_CHECKS[paths[1]], (paths[1],))
+        commands = gate.python_test_commands(ROOT)
+        for path in paths:
+            self.assertEqual(gate.PYTHON_TESTS.count(path), 1)
+            self.assertEqual(commands.count((path,)), 1)
+            self.assertIn(path, gate.CI_ENTRYPOINTS)
+        self.assertNotIn(paths, commands)
+        with patch.object(gate, "PYTHON_TESTS", ()):
+            commands = gate.python_test_commands(ROOT)
+            for path in paths:
+                self.assertEqual(commands.count((path,)), 1)
+            self.assertNotIn(paths, commands)
+            self.assertIn(("tools/timelapse.py", "--selftest"), commands)
+
+    def test_deferred_evidence_is_registered_in_every_python_entrypoint(self):
+        path = "tools/perf/test_capture_deferred_stack.py"
+        self.assertEqual(gate.python_test_commands(ROOT).count((path,)), 1)
+        for source in (path, "tools/perf/capture_deferred_stack.py"):
+            self.assertTrue(gate.needs_python(source))
+            self.assertTrue(gate.needs_cpp(source))
+        tools_cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        test_cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('NAME DeferredStackEvidenceSmoke', tools_cmake)
+        self.assertIn('perf/test_capture_deferred_stack.py', tools_cmake)
+        self.assertIn('add_test(NAME DeferredStackEvidenceContract', test_cmake)
+        self.assertIn('${CMAKE_SOURCE_DIR}/' + path, test_cmake)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn('python3 -B tools/ci/ci_paths.py python-tests', workflow)
+
+    def test_sim_budget_report_is_registered_in_all_shared_lanes(self):
+        path = "tools/perf/test_report_sim_budget.py"
+        self.assertEqual(gate.python_test_commands(ROOT).count((path,)), 1)
+        for entry in (path, "tools/perf/report_sim_budget.py"):
+            self.assertIn(entry, gate.COVERED_PYTHON_FILES)
+            self.assertTrue(gate.needs_python(entry))
+            self.assertTrue(gate.needs_cpp(entry))
+            self.assertTrue(gate.needs_server_perf(entry))
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME SimBudgetReportContract\n'
+                      '    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/' + path + '")',
+                      cmake)
+        self.assertIn('set_tests_properties(SimBudgetReportContract PROPERTIES '
+                      'LABELS "simulation;tools" TIMEOUT 5)', cmake)
+
     def test_fixture_refusal_suite_is_in_standalone_plan(self):
         path = "tools/perf/test_prepare_server_comparison.py"
         self.assertEqual(gate.python_test_commands(ROOT).count((path,)), 1)
@@ -267,21 +316,21 @@ class PathGateTests(unittest.TestCase):
         with patch.object(sys, "argv", ["ci_paths.py", "python-tests"]), patch.object(
             gate, "python_test_commands", return_value=commands
         ), patch.object(gate.subprocess, "run") as run:
+            run.return_value.returncode = 0
             self.assertEqual(gate.main(), 0)
-            run.assert_called_once_with(
-                [sys.executable, "-B", "tools/ci/test_check_docs.py"], cwd=ROOT, check=True
-            )
-            run.side_effect = subprocess.CalledProcessError(1, "python")
-            with self.assertRaises(subprocess.CalledProcessError):
-                gate.main()
+            run.assert_called_once_with([sys.executable, "-B", "tools/ci/test_check_docs.py"], cwd=ROOT)
+            run.return_value.returncode = 1
+            self.assertEqual(gate.main(), 1)
 
     def test_runtime_and_qualification_contracts_are_in_standalone_plan(self):
         commands = gate.python_test_commands(ROOT)
         for path in (
             "tools/gates/test_station_discovery.py",
             "tools/gates/test_common_library_isa.py",
+            "tools/gates/test_visual_lint.py",
             "test/tools/test_runtime_config_contract.py",
             "tools/perf/test_check_gl_debug_log.py",
+            "tools/perf/test_check_gpu_pass_timing.py",
             "tools/perf/test_plan_qualification.py",
             "tools/perf/test_run_qualification.py",
             "tools/perf/test_summarize_process_receipts.py",
@@ -296,6 +345,8 @@ class PathGateTests(unittest.TestCase):
         for path in (
             "docs/development.md", "docs/assets/example.png", "README.md", "Doxyfile",
             "tools/perf/check_residency.py", "tools/persistence/save_receipt.py",
+            "tools/perf/check_gpu_pass_timing.py",
+            "tools/gates/visual_lint.py",
             "tools/rendering/acceptance/scene_matrix.py", "tools/audio/bank_validate.py",
             "tools/blender/authoring/extension/recipes.py",
         ):
@@ -341,10 +392,10 @@ class PathGateTests(unittest.TestCase):
             (["docs/development.md"], (False, True)),
             (["tools/audio/bank_validate.py"], (True, True)),
             (["tools/ci/check_docs.py"], (True, True)),
-            (["src/main.cpp"], (True, False)),
+            (["src/main.cpp"], (True, True)),
             (["docs/index.md", "src/main.cpp", "tools/ci/check_docs.py"], (True, True)),
             (["tools/perf/test_render_runner.py"], (True, True)),
-            (["src/deleted.cpp", "docs/renamed.txt"], (True, False)),
+            (["src/deleted.cpp", "docs/renamed.txt"], (True, True)),
             ([".github/workflows/cache-cleanup.yml"], (True, True)),
             (["scripts/README.md"], (True, True)),
         ):
@@ -419,30 +470,74 @@ class PathGateTests(unittest.TestCase):
     def test_required_jobs_run_python_plan_on_mixed_changes_and_publish_route(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         workflow += (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
-        for job in ("linux", "windows-msvc"):
+        for job in ("python-contracts", "windows-msvc"):
             # Split on a job boundary, not nested YAML mappings.
             body = re.split(r"\n  [\w-]+:\n", workflow.split(f"  {job}:\n", 1)[1])[0]
             for step in ("Install standalone Python test dependencies",
                          "Run standalone Python contracts (including CTest-registered suites)"):
                 condition = body.split(f"      - name: {step}\n", 1)[1].splitlines()[0].strip()
                 expression = condition.removeprefix("if: ${{ ").removesuffix(" }}")
-                # Both lanes retain the standalone suite on shard-0 qualification.
-                shard_bound = step.startswith("Run standalone")
-                excluded_shard = 2 if job == "linux" else 1
+                # Windows retains the standalone suite on shard-0 qualification.
+                shard_bound = job == "windows-msvc" and step.startswith("Run standalone")
+                excluded_shard = 1
                 for shard in (0, 1, 2):
-                    for cpp, python, expected in (("true", "true", True), ("false", "true", True),
-                                                   ("true", "false", False), ("false", "false", True),
-                                                   ("", "", True)):
+                    for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
+                        expected = cpp == "false" or python != "false"
                         actual = expression.replace("needs.changes.outputs.needs_cpp", repr(cpp)).replace(
                             "needs.changes.outputs.needs_python", repr(python)
                         ).replace("matrix.shard", repr(shard)).replace("||", "or").replace("&&", "and")
                         with self.subTest(job=job, step=step, shard=shard, cpp=cpp, python=python):
                             self.assertEqual(eval(actual, {"__builtins__": {}}),
                                              expected and (shard != excluded_shard or not shard_bound))
-            self.assertIn("route: ${{ steps.route.outputs.route }}", body)
             self.assertIn("tools/ci/ci_paths.py python-tests", body)
+            if job == "python-contracts":
+                continue
+            self.assertIn("route: ${{ steps.route.outputs.route }}", body)
             self.assertIn('echo "$message" >> "$GITHUB_STEP_SUMMARY"', body)
             self.assertIn("native build skipped by Classify changed paths", body)
+
+    def test_linux_python_contracts_have_an_independent_required_lane(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
+                               workflow.split("\njobs:\n", 1)[1], re.MULTILINE | re.DOTALL))
+        lane = jobs["python-contracts"]
+        for setting in ("name: Linux / Python contracts", "needs: changes",
+                        "if: ${{ !cancelled() }}", "runs-on: ubuntu-24.04", "timeout-minutes: 20"):
+            self.assertIn("    " + setting + "\n", lane)
+        self.assertNotIn("strategy:", lane)
+        self.assertNotIn("continue-on-error:", lane)
+        self.assertNotIn("matrix.shard", lane)
+        self.assertEqual(re.findall(r"^      - name: (.*)$", lane, re.MULTILINE), [
+            "Reject draft pull requests", "Check out repository",
+            "Install standalone Python test dependencies",
+            "Run standalone Python contracts (including CTest-registered suites)",
+        ])
+        self.assertEqual(lane.split("    steps:\n", 1)[1].split("      - name: Install", 1)[0],
+                         jobs["linux"].split("    steps:\n", 1)[1].split("      - name: Report", 1)[0])
+        self.assertIn("python3-numpy python3-pil python3-jsonschema", lane)
+        self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests\n", lane)
+        self.assertNotIn("standalone Python", jobs["linux"])
+        self.assertIn("    timeout-minutes: 60\n", jobs["linux"])
+        aggregate = jobs["linux-result"]
+        self.assertIn("    needs: [changes, linux, python-contracts]\n", aggregate)
+        refusal = aggregate.split("      - name: Reject invalid dependencies\n", 1)[1].split(
+            "      - name: ", 1)[0]
+        self.assertIn("exit 1", refusal)
+        self.assertNotIn("continue-on-error:", refusal)
+        results = ("success", "failure", "cancelled", "skipped", "", "unknown")
+        # Bound the complete grid to 432 cases; no shell launches are needed.
+        for classification, native, python, cancelled in product(results, results, results, (False, True)):
+            invalid = classification != "success" or native not in ("success", "skipped") or python != "success"
+            for body, indent, expected in ((aggregate, 4, not cancelled or invalid), (refusal, 8, invalid)):
+                condition = re.search(rf"^{' ' * indent}if: (.*)$", body, re.MULTILINE)[1]
+                expression = condition.removeprefix("${{ ").removesuffix(" }}")
+                for name, result in (("changes", classification), ("linux", native), ("python-contracts", python)):
+                    expression = expression.replace(f"needs.{name}.result", repr(result))
+                expression = expression.replace("!cancelled()", repr(not cancelled)).replace("always()", "True")
+                expression = expression.replace("&&", "and").replace("||", "or")
+                with self.subTest(classification=classification, native=native, python=python,
+                                  cancelled=cancelled, indent=indent):
+                    self.assertEqual(bool(eval(expression, {"__builtins__": {}})), expected)
 
     def test_route_is_visible_in_log_summary_and_step_output(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -469,6 +564,7 @@ class PathGateTests(unittest.TestCase):
         }
         routes = (
             ("ci", "linux", "guarded-python"),
+            ("ci", "python-contracts", "guarded-python"),
             ("windows-build", "windows-msvc", "ready-native-or-python"),
             ("ci", "gns-compile-probe", "ready-native"),
             ("ci", "diligent-rhi", "ready-native"),
@@ -553,7 +649,8 @@ class PathGateTests(unittest.TestCase):
                 ("pull_request", "push", "workflow_dispatch", "schedule"), ("main", "devel"),
                 ("true", "false", "", "unknown"), (False, True, None), (False, True),
                 ("true", "false", "", "unknown", "TRUE")):
-            enabled = cpp != "false" and event in ("pull_request", "workflow_dispatch", "schedule")
+            enabled = cpp != "false" and (event in ("pull_request", "workflow_dispatch", "schedule")
+                                         or (event == "push" and base == "main"))
             authorized = event != "pull_request" or label
             ready = event != "pull_request" or draft is False
             context = {
@@ -609,6 +706,7 @@ class PathGateTests(unittest.TestCase):
                         # The pull-request fast lane has its own failure coverage in
                         # test_workflow_policy; here it is a passing dependency.
                         expression = expression.replace("needs.fast-lane.result", repr("success"))
+                        expression = expression.replace("needs.python-contracts.result", repr("success"))
                         expression = expression.replace("github.event_name", repr("push"))
                         expression = expression.replace("github.event.pull_request.draft", "False")
                         expression = expression.replace("== false", "== False").replace("&&", "and").replace("||", "or")
@@ -789,7 +887,9 @@ class PathGateTests(unittest.TestCase):
     def test_standalone_plan_covers_ctest_python_contracts_without_native_runner(self):
         commands = gate.python_test_commands(ROOT)
         for test in (
+            "tools/ci/test_check_pinned_source_links.py",
             "test/rendering/test_upload_budget_wiring.py",
+            "test/rendering/test_gl_name_scan_wiring.py",
             "test/tools/test_runtime_config_contract.py", "test/tools/check_profiler_contract.py",
             "test/tools/check_audio_shutdown_contract.py", "tools/ci/test_audio_propagation_metrics.py",
             "tools/ci/test_jolt_startup.py", "tools/gates/test_common_library_isa.py",
@@ -801,11 +901,13 @@ class PathGateTests(unittest.TestCase):
             "tools/perf/test_capture_sim_budget.py", "tools/perf/test_foliage_evidence.py",
             "tools/perf/test_terrain_aovs.py", "tools/perf/test_render_runner_evidence.py",
             "tools/perf/test_check_gl_debug_log.py", "tools/perf/test_summarize_process_receipts.py",
+            "tools/perf/test_check_gpu_pass_timing.py",
             "tools/release/test_sbom.py", "tools/persistence/test_save_receipt.py",
             "tools/rendering/acceptance/test_scene_matrix.py",
             "tools/ci/test_check_acceptance_matrix.py",
             "tools/gates/test_station_discovery.py",
             "tools/perf/test_check_gl_debug_log.py",
+            "tools/perf/test_check_gpu_pass_timing.py",
             "tools/perf/test_plan_qualification.py",
             "tools/perf/test_run_qualification.py",
             "tools/perf/test_summarize_process_receipts.py",
@@ -816,6 +918,131 @@ class PathGateTests(unittest.TestCase):
         self.assertNotIn(("tools/perf/test_render_runner.py",), commands)
         for command in commands:
             self.assertTrue((ROOT / command[0]).is_file(), command)
+
+class PythonTestsRunnerTests(unittest.TestCase):
+    """The python-tests lane runs a temp root with fake scripts, never the real list."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def script(self, name, body):
+        (self.root / name).write_text(body, encoding="utf-8")
+        return (name,)
+
+    def barrier_pair(self):
+        # Each script creates its own marker, then waits for the other's. Both can
+        # only finish when the two run at the same time.
+        template = (
+            "import pathlib, sys, time\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "(root / '{me}.up').write_text('x')\n"
+            "deadline = time.monotonic() + 30\n"
+            "while not (root / '{other}.up').exists():\n"
+            "    if time.monotonic() > deadline:\n"
+            "        print('{me} never saw {other}'); sys.exit(1)\n"
+            "    time.sleep(0.02)\n"
+            "print('{me} saw {other}')\n"
+        )
+        return [self.script("test_a.py", template.format(me="a", other="b")),
+                self.script("test_b.py", template.format(me="b", other="a"))]
+
+    def run_lane(self, commands, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["ci_paths.py", "python-tests", "--root", str(self.root), *extra]
+        with patch.object(gate, "python_test_commands", return_value=commands), \
+                patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = gate.main()
+            except SystemExit as exit_error:
+                code = exit_error.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_jobs_runs_files_concurrently(self):
+        code, out, err = self.run_lane(self.barrier_pair(), "--jobs", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("a saw b", out)
+        self.assertIn("b saw a", out)
+
+    def test_parallel_output_blocks_are_contiguous(self):
+        body = ("import sys, time\n"
+                "for index in range(30):\n"
+                "    print('{name} line', index)\n"
+                "    print('{name} err', index, file=sys.stderr)\n"
+                "    sys.stdout.flush(); sys.stderr.flush(); time.sleep(0.01)\n")
+        commands = [self.script(f"test_{name}.py", body.format(name=name)) for name in ("x", "y", "z")]
+        code, out, err = self.run_lane(commands, "--jobs", "3")
+        self.assertEqual(code, 0, out + err)
+        lines = out.splitlines()
+        for name in ("x", "y", "z"):
+            positions = [i for i, line in enumerate(lines) if line.startswith(f"{name} ")]
+            self.assertEqual(len(positions), 60, name)
+            self.assertEqual(positions[-1] - positions[0] + 1, 60, f"{name} block interleaved")
+
+    def test_every_failing_file_is_reported(self):
+        commands = [self.script("test_bad1.py", "import sys\nprint('bad one')\nsys.exit(3)\n"),
+                    self.script("test_ok.py", "print('fine')\n"),
+                    self.script("test_bad2.py", "import sys\nprint('bad two')\nsys.exit(4)\n")]
+        code, out, err = self.run_lane(commands, "--jobs", "2")
+        self.assertNotEqual(code, 0)
+        self.assertIn("bad one", out)
+        self.assertIn("bad two", out)
+        self.assertIn("fine", out)
+        self.assertIn("test_bad1.py", err)
+        self.assertIn("test_bad2.py", err)
+        self.assertNotIn("test_ok.py", err)
+
+    def test_duration_summary_in_serial_and_parallel(self):
+        commands = [self.script("test_fast.py", "pass\n"),
+                    self.script("test_slow.py", "import time\ntime.sleep(0.4)\n")]
+        for extra in ((), ("--jobs", "2")):
+            with self.subTest(extra=extra):
+                code, out, err = self.run_lane(commands, *extra)
+                self.assertEqual(code, 0, out + err)
+                summary = out[out.index("Slowest python test files"):]
+                self.assertLess(summary.index("test_slow.py"), summary.index("test_fast.py"))
+                self.assertIn("Total test time", summary)
+
+    def test_duration_summary_lists_at_most_ten_files(self):
+        commands = [self.script(f"test_{index:02d}.py", "pass\n") for index in range(13)]
+        code, out, err = self.run_lane(commands)
+        self.assertEqual(code, 0, out + err)
+        summary = out[out.index("Slowest python test files"):]
+        self.assertEqual(summary.count(".py"), 10)
+
+    def test_jobs_one_keeps_serial_order(self):
+        log = self.root / "order.log"
+        body = "import pathlib\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        names = ["test_c.py", "test_a.py", "test_b.py"]
+        commands = [self.script(name, body.format(log=log, name=name)) for name in names]
+        for extra in ((), ("--jobs", "1")):
+            with self.subTest(extra=extra):
+                log.unlink(missing_ok=True)
+                code, out, err = self.run_lane(commands, *extra)
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(log.read_text().split(), names)
+                running = [line for line in out.splitlines() if line.startswith("Running:")]
+                self.assertEqual(running, [f"Running: {name}" for name in names])
+
+    def test_serial_only_commands_run_after_parallel_batch(self):
+        log = self.root / "order.log"
+        body = "import pathlib, time\ntime.sleep({delay})\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        commands = [self.script("test_first.py", body.format(log=log, name="first", delay=0.3)),
+                    self.script("test_solo.py", body.format(log=log, name="solo", delay=0.0)),
+                    self.script("test_last.py", body.format(log=log, name="last", delay=0.0))]
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(gate, "PYTHON_TESTS_SERIAL_ONLY", (("test_solo.py",),)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.run_python_tests(self.root, commands, 3, serial_only=gate.PYTHON_TESTS_SERIAL_ONLY)
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(log.read_text().split()[-1], "solo")
+
+    def test_serial_only_entries_are_real_commands(self):
+        commands = gate.python_test_commands(ROOT)
+        for command in gate.PYTHON_TESTS_SERIAL_ONLY:
+            self.assertIn(command, commands)
 
 
 if __name__ == "__main__":

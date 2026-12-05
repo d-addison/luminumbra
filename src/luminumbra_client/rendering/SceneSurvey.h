@@ -15,6 +15,7 @@ class GameSession;
 namespace Luminumbra::Rendering {
 
 class RenderPipeline;
+class CaptureVerdict;
 class Camera;
 
 // ===========================================================================
@@ -43,6 +44,7 @@ bool RunSceneSurvey(GLFWwindow* window,
                     const std::filesystem::path& out_dir,
                     const std::filesystem::path& materials_json,
                     const luminumbra::core::ResolvedGraphics& graphics,
-                    bool wireframe);
+                    bool wireframe,
+                    CaptureVerdict* capture_verdict = nullptr);
 
 } // namespace Luminumbra::Rendering

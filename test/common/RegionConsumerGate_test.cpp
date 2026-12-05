@@ -4,6 +4,7 @@
 #include "luminumbra_common/ai/CreatureBrainSystem.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/DecompositionSystem.h"
+#include "luminumbra_common/ai/EcologyHash.h"
 #include "luminumbra_common/ai/HerdAlarmSystem.h"
 #include "luminumbra_common/ai/InstinctLocomotionSystem.h"
 #include "luminumbra_common/ai/InstinctSystem.h"
@@ -21,6 +22,8 @@
 #include "luminumbra_common/components/ThirstComponents.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/persistence/PlantPersistence.h"
+#include "luminumbra_common/persistence/SavedInputFile.h"
+#include "luminumbra_common/persistence/SavedInputLimits.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/CropLifecycleSystem.h"
 #include "luminumbra_common/systems/FireSpreadSystem.h"
@@ -30,19 +33,28 @@
 #include "luminumbra_common/systems/PlantCoarse.h"
 #include "luminumbra_common/systems/PlantDiseaseSystem.h"
 #include "luminumbra_common/systems/PollinationSystem.h"
+#include "luminumbra_common/systems/RegionElapsedTicks.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/SoilNutrientSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/MarchingCubes.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -532,6 +544,10 @@ RunMatingResolveOnTick(entt::registry& reg,
         cr.hunger = 0.5f;
         cr.stamina = 1.0f;
         cr.move_speed = b.genome.move_speed;
+        // Lifecycle participation is required for newborns; keep the independent
+        // brute-force partner selection above as the full-rate oracle.
+        reg.emplace<Comp::MortalComponent>(child).lifespan_ticks = tuning.lifespan_ticks;
+        reg.emplace<Comp::DecayComponent>(child).decay_duration = 900u;
         auto& gn = reg.emplace<Comp::CreatureGenomeComponent>(child);
         gn.move_speed = b.genome.move_speed;
         gn.vigilance = b.genome.vigilance;
@@ -551,6 +567,78 @@ RunMatingResolveOnTick(entt::registry& reg,
         pc.ear.range = b.genome.hearing_range;
         ++stats.born;
     }
+    return stats;
+}
+
+// Independent historical decay traversal for compatibility comparisons.
+inline DecompositionStats
+RunDecompositionOnTick(entt::registry& reg,
+                       std::uint64_t /*tick*/,
+                       const CreatureTickAdmission* admission = nullptr,
+                       const ::Luminumbra::world::RegionConsumerGate& gate = {}) {
+    DecompositionStats stats;
+
+    auto view = reg.view<Comp::DecayComponent>();
+
+    // id-ordered participant list (deterministic traversal).
+    std::vector<entt::entity> ents(view.begin(), view.end());
+    std::sort(ents.begin(), ents.end(), [](entt::entity a, entt::entity b) {
+        return entt::to_integral(a) < entt::to_integral(b);
+    });
+    if (ents.empty())
+        return stats; // empty roster -> pure no-op.
+
+    for (auto e : ents) {
+        const bool allowed = admission && reg.all_of<Comp::CreatureComponent>(e)
+                                 ? admission->Allows(e)
+                                 : gate.Allows(e);
+        if (!allowed) {
+            continue;
+        }
+        auto& dc = view.get<Comp::DecayComponent>(e);
+
+        // Already finished: inert and stable (latched) — never advance again.
+        if (dc.fully_decomposed != 0)
+            continue;
+
+        // A degenerate duration is treated as immediate-complete on first dead tick (avoids a
+        // divide-by-zero and keeps the contract: a 0-duration corpse releases its full load at
+        // once). A live entity still must not advance.
+        if (!DecompIsDead(reg, e))
+            continue; // LIVE -> does not decay.
+
+        // The pre-tick cumulative release for this corpse (already accounted in the component).
+        const std::uint32_t prev_total = dc.nutrient_released_milli;
+
+        // Advance the decomposition clock by one tick, saturating at the duration.
+        if (dc.decay_ticks < dc.decay_duration) {
+            ++dc.decay_ticks;
+        }
+        ++stats.decaying;
+
+        // Cumulative release is EXACTLY proportional to elapsed decay (integer division), so it
+        // rises monotonically and lands on kNutrientPerCorpseMilli precisely at decay_duration.
+        std::uint32_t new_total;
+        if (dc.decay_duration == 0u || dc.decay_ticks >= dc.decay_duration) {
+            new_total = kNutrientPerCorpseMilli; // finished -> full load.
+        } else {
+            new_total = static_cast<std::uint32_t>(
+                (static_cast<std::uint64_t>(kNutrientPerCorpseMilli) * dc.decay_ticks) /
+                dc.decay_duration);
+        }
+        if (new_total < prev_total)
+            new_total = prev_total; // clamp monotonic (defensive).
+
+        dc.nutrient_released_milli = static_cast<std::uint16_t>(new_total);
+        stats.released_total += (new_total - prev_total);
+
+        // Latch full decomposition once the clock reaches the duration.
+        if (dc.decay_ticks >= dc.decay_duration) {
+            dc.fully_decomposed = 1;
+            ++stats.finished;
+        }
+    }
+
     return stats;
 }
 
@@ -962,18 +1050,26 @@ TEST(RegionConsumerGate, FrozenRegionDigestIncludesExactWaterDebtAndEmptyDebtKee
         if (debt != 0) {
             ASSERT_TRUE(ledger.set_water_debts({{owner, debt}}));
         }
+        // Stage the wake and reduction without a world consumer, so the tested
+        // owner has no ambient bytes when the session freezes it. Empty debt
+        // must still use the legacy chunk-only digest, even with activation enabled.
+        const std::array<W::RegionWork, 1> pressure{{{{0, 0}, 2, 0, 0, 0}}};
+        for (std::uint64_t tick = 1; tick <= 2; ++tick) {
+            clock.set_tick(tick);
+            (void)ledger.schedule(clock, std::nullopt, pressure);
+        }
+        ASSERT_EQ(ledger.records().at(owner).state, W::RegionState::Reduced);
         nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, directory));
         ASSERT_TRUE(session.LoadWorldStateFrom(directory)) << session.GetWorldOpenError();
         session.SetReplicatedSimulationAnchors({});
-        // One wake and two budget transitions suffice for this two-owner roster.
-        for (int step = 0; step < 3; ++step) {
-            session.RecordActiveRegionWork({{0, 0}, 2, 0, 0, 0});
-            ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
-            ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
-        }
+        ASSERT_TRUE(session.GetFieldPages().region_bytes(owner).empty());
+        session.RecordActiveRegionWork({{0, 0}, 2, 0, 0, 0});
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
+        EXPECT_TRUE(session.GetFieldPages().region_bytes(owner).empty());
         const auto& record = session.GetActiveRegionLedger().records().at(owner);
         ASSERT_EQ(record.state, W::RegionState::Frozen);
         P::RegionDigestInputs inputs;
@@ -1017,6 +1113,76 @@ TEST(RegionConsumerGate, EmptyUnknownAndInvalidOwnersAreBlockedOnlyWithInstalled
     EXPECT_TRUE(gate.Allows(entity));
     registry.get<C::PlantRegionComponent>(entity).owner_x = 0;
     EXPECT_FALSE(gate.Allows(entity));
+}
+
+TEST(RegionElapsedTicks, LegacyDueFrozenAndZeroWindows) {
+    entt::registry registry;
+    const auto entity = registry.create();
+    const std::array<RegionKey, 4> due{{{0, 0}, {1, 0}, {2, 0}, {-1, -1}}};
+    const std::map<RegionKey, std::uint32_t> windows{
+        {{0, 0}, 8}, {{1, 0}, 0}, {{-1, -1}, 65536}, {{3, 0}, 32}};
+    const W::RegionElapsedTicks elapsed(windows);
+    const RegionConsumerGate gate(registry, due, elapsed);
+    const RegionConsumerGate legacy_due(registry, due);
+    const RegionConsumerGate legacy;
+    const RegionConsumerGate empty_due(registry, {}, elapsed);
+    const std::map<RegionKey, std::uint32_t> empty_windows;
+    const RegionConsumerGate empty_elapsed(registry, due, W::RegionElapsedTicks(empty_windows));
+    EXPECT_EQ(W::RegionElapsedTicks{}.ForOwner({123, -456}), 1u);
+    EXPECT_EQ(elapsed.ForOwner({0, 0}), 8u);
+    EXPECT_EQ(elapsed.ForOwner({1, 0}), 0u);
+    EXPECT_EQ(elapsed.ForOwner({2, 0}), 0u);
+    EXPECT_EQ(legacy.ElapsedTicks(entity), 1u);
+    EXPECT_EQ(
+        RegionConsumerGate(RegionConsumerGate::PlantIdentity::Simulation).ElapsedTicks(entity), 1u);
+    EXPECT_EQ(gate.ElapsedTicks(entity), 0u); // No transform or saved owner.
+    auto& position = registry.emplace<C::TransformComponent>(entity).position;
+    struct Case {
+        float x;
+        bool allowed;
+        std::uint32_t ticks;
+    };
+    const std::array cases{Case{4, true, 8},
+                           Case{513, true, 0},
+                           Case{1025, true, 0},  // Due, but no elapsed window.
+                           Case{1537, false, 0}, // Frozen/not due, despite a map entry.
+                           Case{-0.5f, true, 65536},
+                           Case{std::numeric_limits<float>::infinity(), false, 0},
+                           Case{std::numeric_limits<float>::quiet_NaN(), false, 0}};
+    for (const auto& item : cases) {
+        SCOPED_TRACE(item.x);
+        position = {item.x, 0, item.x < 0 ? -0.5f : 4.0f};
+        EXPECT_EQ(gate.Allows(entity), item.allowed);
+        EXPECT_EQ(gate.AllowsPosition(position), item.allowed);
+        EXPECT_EQ(gate.ElapsedTicks(entity), item.ticks);
+        EXPECT_EQ(gate.ElapsedTicksAtPosition(position), item.ticks);
+        EXPECT_EQ(legacy_due.ElapsedTicks(entity), item.allowed ? 1u : 0u);
+        EXPECT_EQ(legacy.ElapsedTicks(entity), 1u);
+        EXPECT_EQ(legacy.ElapsedTicksAtPosition(position), 1u);
+        EXPECT_EQ(empty_due.ElapsedTicks(entity), 0u);
+        EXPECT_EQ(empty_elapsed.ElapsedTicks(entity), 0u);
+    }
+    // Persistent plant ownership wins even when the transform is invalid or absent.
+    registry.emplace<C::PlantRegionComponent>(entity, std::uint64_t{1}, -1, -1, std::uint64_t{0});
+    EXPECT_EQ(gate.ElapsedTicks(entity), 65536u);
+    registry.remove<C::TransformComponent>(entity);
+    EXPECT_EQ(gate.ElapsedTicks(entity), 65536u);
+    registry.get<C::PlantRegionComponent>(entity).owner_x = 9;
+    EXPECT_EQ(gate.ElapsedTicks(entity), 0u);
+
+    std::vector<std::uint64_t> scratch;
+    const RegionConsumerGate scratch_gate(
+        registry, due, scratch, RegionConsumerGate::PlantIdentity::Simulation, elapsed);
+    auto& owner = registry.get<C::PlantRegionComponent>(entity);
+    owner.owner_x = 1;
+    owner.owner_z = 0;
+    EXPECT_TRUE(scratch_gate.UsesSimulationPlantIdentity());
+    EXPECT_TRUE(scratch_gate.Allows(entity));
+    EXPECT_EQ(scratch_gate.ElapsedTicks(entity), 0u);
+    // Installing an elapsed view never opts existing one-step consumers into elapsed rules.
+    registry.emplace<C::MortalComponent>(entity).lifespan_ticks = 100;
+    luminumbra::ai::RunLifespanOnTick(registry, 1, scratch_gate);
+    EXPECT_EQ(registry.get<C::MortalComponent>(entity).age_ticks, 1u);
 }
 
 TEST(RegionConsumerGate, AdmissionWorkScalesWithDueOwnersAndQueriedParticipants) {
@@ -1786,6 +1952,34 @@ TEST(RegionConsumerGate, EmptyAndInvalidCreatureOwnersAreDeniedBeforeCoreWork) {
     }
 }
 
+TEST(RegionConsumerGate, SessionRefusesUnversionedLifecycleOverridesBeforeChangingTuning) {
+    W::GameSession session;
+    ASSERT_NO_THROW(session.ApplySystemConfig(luminumbra::core::SystemConfig::Defaults()));
+    const auto before = session.SystemConfigIdentity();
+    AI::ReproductionTuning defaults;
+    EXPECT_NO_THROW(session.SetReproductionTuning(defaults));
+    EXPECT_EQ(session.SystemConfigIdentity(), before);
+    for (const bool capacity : {false, true}) {
+        for (const std::uint32_t value : {0u, 1u, std::numeric_limits<std::uint32_t>::max()}) {
+            auto tuning = defaults;
+            tuning.maturity_ticks = 1; // a partial assignment would change the existing identity
+            if (capacity) {
+                tuning.species_capacity = value;
+            } else {
+                tuning.lifespan_ticks = value;
+            }
+            EXPECT_THROW(session.SetReproductionTuning(tuning), std::invalid_argument);
+            EXPECT_EQ(session.SystemConfigIdentity(), before);
+        }
+    }
+    // Existing identified tuning remains writable and contributes to the same identity slots.
+    defaults.maturity_ticks = 1;
+    EXPECT_NO_THROW(session.SetReproductionTuning(defaults));
+    EXPECT_NE(session.SystemConfigIdentity(), before);
+    EXPECT_NO_THROW(session.ApplySystemConfig(luminumbra::core::SystemConfig::Defaults()));
+    EXPECT_EQ(session.SystemConfigIdentity(), before);
+}
+
 TEST(RegionConsumerGate, InactiveCreaturePipelineMatchesIndependentFullRateOracle) {
     entt::registry actual, reference;
     for (auto* registry : {&actual, &reference}) {
@@ -2057,6 +2251,193 @@ TEST(RegionConsumerGate, SessionDefersDecompositionAndCompletionUntilPlantOwnerI
     }
 }
 
+TEST(RegionConsumerGate, DetachedDecayBorrowsOnlyUnfinishedLiveParticipants) {
+    struct DecayUpdates {
+        std::size_t count = 0;
+        void Observe(entt::registry&, entt::entity) {
+            ++count;
+        }
+    } updates;
+    entt::registry registry;
+    registry.on_update<C::DecayComponent>().connect<&DecayUpdates::Observe>(updates);
+    F::FoliageRegistryStage stage;
+    for (std::uint64_t tick = 0; tick < 128; ++tick) {
+        const auto corpse = Creature(registry, 10.0f, tick % 2 == 0);
+        registry.get<C::CreatureComponent>(corpse).eaten = true;
+        registry.emplace<C::DecayComponent>(corpse).decay_duration = 1;
+        const auto& participants = AI::DecompositionParticipants(registry);
+        ASSERT_EQ(participants.size(), 1u);
+        stage.Begin(registry, 1);
+        const auto stats =
+            AI::RunDecompositionOnTick(stage.registry(), tick, nullptr, {}, &participants);
+        ASSERT_EQ(stats.visited, 1u);
+        ASSERT_EQ(stats.finished, 1);
+        // A discarded candidate cannot retire or advance its live participant.
+        EXPECT_EQ(registry.get<C::DecayComponent>(corpse).fully_decomposed, 0u);
+        EXPECT_EQ(AI::DecompositionParticipants(registry).size(), 1u);
+        stage.PreparePublication(registry);
+        stage.Commit(registry);
+        // Publication must not queue unrelated component-update consumers.
+        EXPECT_EQ(updates.count, 0u);
+        EXPECT_EQ(registry.get<C::DecayComponent>(corpse).fully_decomposed, 1u);
+        EXPECT_TRUE(AI::DecompositionParticipants(registry).empty());
+        EXPECT_EQ(registry.view<C::DecayComponent>().size(), tick + 1);
+    }
+    const auto pending = registry.create();
+    registry.emplace<C::DecayComponent>(pending);
+    const auto& participants = AI::DecompositionParticipants(registry);
+    entt::registry missing_candidate;
+    const auto missing =
+        AI::RunDecompositionOnTick(missing_candidate, 200, nullptr, {}, &participants);
+    EXPECT_EQ(missing.visited, 1u);
+    EXPECT_EQ(missing.decaying, 0);
+    EXPECT_EQ(AI::DecompositionParticipants(registry).size(), 1u);
+
+    // A staged pool smaller than the live roster bounds the detached traversal
+    // to the staged unfinished handles, never every live carcass.
+    for (int i = 0; i < 63; ++i) {
+        registry.emplace<C::DecayComponent>(registry.create());
+    }
+    ASSERT_EQ(AI::DecompositionParticipants(registry).size(), 64u);
+    entt::registry staged;
+    ASSERT_EQ(staged.create(pending), pending);
+    staged.emplace<C::DecayComponent>(pending);
+    std::vector<entt::entity> scratch;
+    const auto bounded = AI::RunDetachedDecompositionOnTick(
+        staged, 201, nullptr, {}, AI::DecompositionParticipants(registry), scratch);
+    EXPECT_EQ(bounded.visited, 1u);
+    EXPECT_EQ(scratch, std::vector<entt::entity>{pending});
+    // A larger staged pool (finished history) traverses the live roster instead.
+    for (int i = 0; i < 128; ++i) {
+        staged.emplace<C::DecayComponent>(staged.create()).fully_decomposed = 1;
+    }
+    const auto roster = AI::RunDetachedDecompositionOnTick(
+        staged, 202, nullptr, {}, AI::DecompositionParticipants(registry), scratch);
+    EXPECT_EQ(roster.visited, 64u);
+}
+
+TEST(RegionConsumerGate, DetachedDecayDoesNotPruneLivingRosterBeforeBoundedTraversal) {
+    entt::registry registry;
+    constexpr std::size_t living_count = 4096;
+    constexpr std::size_t staged_count = 3;
+    std::array<entt::entity, staged_count> selected{};
+    entt::entity outside = entt::null;
+    // Initialize once so subsequent entries use ordinary signal admission.
+    ASSERT_TRUE(AI::DecompositionParticipants(registry).empty());
+    for (std::size_t index = 0; index < living_count; ++index) {
+        const auto entity = registry.create();
+        registry.emplace<C::DecayComponent>(entity);
+        if (index == 0) {
+            outside = entity;
+        }
+        if (index >= living_count - staged_count) {
+            selected[index - (living_count - staged_count)] = entity;
+        }
+    }
+    ASSERT_EQ(AI::DecompositionParticipants(registry).size(), living_count);
+    // A direct completion outside the staged pool is a scan sentinel: an eager
+    // prune removes it even though this regional tick must never examine it.
+    registry.get<C::DecayComponent>(outside).fully_decomposed = 1;
+    entt::registry detached;
+    std::vector<entt::entity> scratch;
+    for (const auto entity : selected) {
+        ASSERT_EQ(detached.create(entity), entity);
+        detached.emplace<C::DecayComponent>(entity);
+    }
+    for (std::uint64_t tick = 0; tick < 8; ++tick) {
+        const auto& participants = AI::DecompositionParticipants(registry);
+        ASSERT_EQ(participants.size(), living_count);
+        ASSERT_TRUE(participants.contains(outside));
+        const auto stats =
+            AI::RunDetachedDecompositionOnTick(detached, tick, nullptr, {}, participants, scratch);
+        EXPECT_EQ(stats.visited, staged_count);
+        EXPECT_EQ(stats.decaying, 0);
+        EXPECT_EQ(scratch, (std::vector<entt::entity>{selected.begin(), selected.end()}));
+        EXPECT_EQ(participants.size(), living_count);
+    }
+    detached.clear();
+    const auto empty = AI::RunDetachedDecompositionOnTick(
+        detached, 8, nullptr, {}, AI::DecompositionParticipants(registry), scratch);
+    EXPECT_EQ(empty.visited, 0u);
+    EXPECT_TRUE(scratch.empty());
+    EXPECT_EQ(AI::DecompositionParticipants(registry).size(), living_count);
+    // The owning live traversal eventually visits and retires the sentinel.
+    const auto live = AI::RunDecompositionOnTick(registry, 9);
+    EXPECT_EQ(live.visited, living_count);
+    EXPECT_EQ(live.decaying, 0);
+    EXPECT_EQ(AI::DecompositionParticipants(registry).size(), living_count - 1);
+    EXPECT_FALSE(AI::DecompositionParticipants(registry).contains(outside));
+}
+
+TEST(RegionConsumerGate, LiveDecayRetiresInOrderWithOwnedAndBorrowedRoster) {
+    for (const bool borrowed : {false, true}) {
+        entt::registry registry;
+        std::array<entt::entity, 6> entities{};
+        for (auto& entity : entities) {
+            entity = Creature(registry, 10.0f);
+            registry.get<C::MortalComponent>(entity).dead = 1;
+            registry.emplace<C::DecayComponent>(entity).decay_duration = 2;
+        }
+        const auto& participants = AI::DecompositionParticipants(registry);
+        ASSERT_EQ(participants.size(), entities.size());
+        // Retire a direct completion even when its region is not due; consecutive
+        // zero/one-duration completions must not skip their unfinished successor.
+        registry.get<C::DecayComponent>(entities[0]).fully_decomposed = 1;
+        registry.get<C::TransformComponent>(entities[0]).position.x = 513.0f;
+        registry.get<C::DecayComponent>(entities[1]).decay_duration = 0;
+        registry.get<C::DecayComponent>(entities[2]).decay_duration = 1;
+        registry.get<C::TransformComponent>(entities[4]).position.x = 513.0f;
+        registry.get<C::MortalComponent>(entities[5]).dead = 0;
+        const std::array<RegionKey, 1> due{{{0, 0}}};
+        const RegionConsumerGate gate(registry, due);
+        const auto stats = AI::RunDecompositionOnTick(
+            registry, 1, nullptr, gate, borrowed ? &participants : nullptr);
+        EXPECT_EQ(stats.visited, entities.size());
+        EXPECT_EQ(stats.decaying, 3);
+        EXPECT_EQ(stats.finished, 2);
+        EXPECT_EQ(stats.released_total, 2500u);
+        EXPECT_EQ(participants, (std::set<entt::entity>{entities[3], entities[4], entities[5]}));
+        EXPECT_EQ(registry.get<C::DecayComponent>(entities[3]).decay_ticks, 1u);
+        EXPECT_EQ(registry.get<C::DecayComponent>(entities[4]).decay_ticks, 0u);
+        EXPECT_EQ(registry.get<C::DecayComponent>(entities[5]).decay_ticks, 0u);
+        EXPECT_EQ(registry.get<C::DecayComponent>(entities[0]).fully_decomposed, 1u);
+    }
+}
+
+TEST(RegionConsumerGate, SessionCompletedDecayRosterStaysEmptyWithBothTickPaths) {
+    for (const bool regional : {false, true}) {
+        W::GameSession session;
+        session.SetActiveRegionsEnabled(regional);
+        session.SetReplicatedSimulationAnchors({});
+        session.PinActiveRegion({0, 0}, true);
+        session.GetSimBudgetTelemetry().SetEnabled(true);
+        auto& registry = session.GetRegistry();
+        for (std::uint64_t cycle = 0; cycle < 16; ++cycle) {
+            const auto corpse = Creature(registry, 10.0f);
+            registry.get<C::CreatureComponent>(corpse).eaten = true;
+            registry.emplace<C::DecayComponent>(corpse).decay_duration = 1;
+            ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+            ASSERT_FALSE(session.GetRegionSchedulerFault());
+            EXPECT_EQ(registry.get<C::DecayComponent>(corpse).fully_decomposed, 1u);
+            EXPECT_TRUE(AI::DecompositionParticipants(registry).empty());
+            EXPECT_EQ(registry.view<C::DecayComponent>().size(), cycle + 1);
+            const auto& samples =
+                session.GetSimBudgetTelemetry().SamplesByStage()[static_cast<std::size_t>(
+                    luminumbra::simulation::SimBudgetStage::Decay)];
+            ASSERT_FALSE(samples.empty());
+            EXPECT_EQ(samples.back().work, 1u);
+        }
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        const auto& samples =
+            session.GetSimBudgetTelemetry().SamplesByStage()[static_cast<std::size_t>(
+                luminumbra::simulation::SimBudgetStage::Decay)];
+        ASSERT_FALSE(samples.empty());
+        EXPECT_EQ(samples.back().work, 0u);
+        EXPECT_EQ(session.GetFoliageRegistryStageVisits() != 0u, regional);
+    }
+}
+
 TEST(RegionConsumerGate, DeniedOpportunitiesAndNeighborsCannotChangeAdmittedPlansOrSteering) {
     for (const bool substrate : {false, true}) {
         entt::registry actual, reference;
@@ -2291,7 +2672,8 @@ TEST(RegionConsumerGate, SessionPhysicsFreezeResumesWithPlantsAndKeepsInactivePa
     jobs.startup(1);
     for (const bool active : {false, true}) {
         SCOPED_TRACE(active);
-        W::GameSession session;
+        // This oracle counts consumer steps without a host rigid-body frame reset.
+        W::GameSession session({}, W::GameSession::AuthorityProfileTestOnly{});
         session.SetActiveRegionsEnabled(active);
         session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
         session.SetJobSystem(&jobs);
@@ -2539,7 +2921,7 @@ TEST(RegionConsumerGate, AvatarWithoutCapsuleCanResumeOrBeRemovedAndCleared) {
     }
 }
 
-TEST(RegionConsumerGate, AvatarSlotCountIncludesRemovalHolesUntilClear) {
+TEST(RegionConsumerGate, AvatarSlotCountReusesRemovalHolesUntilClear) {
     Luminumbra::Systems::PhysicsSystem physics;
     physics.startup();
     const glm::vec3 position(513.0f, 10000.0f, 10.0f);
@@ -2557,14 +2939,139 @@ TEST(RegionConsumerGate, AvatarSlotCountIncludesRemovalHolesUntilClear) {
     physics.update_avatars(1.0f / 30.0f);
     EXPECT_GT(physics.get_avatar_position(survivor).x, position.x);
     EXPECT_EQ(physics.work_items().characters, 1u);
-    EXPECT_EQ(physics.create_avatar_character(position), 2u);
-    EXPECT_EQ(physics.avatar_character_slot_count(), 3u);
+    EXPECT_EQ(physics.create_avatar_character(position), removed);
+    EXPECT_EQ(physics.avatar_character_slot_count(), 2u);
     physics.remove_avatar_character(survivor);
-    physics.remove_avatar_character(2u);
-    EXPECT_EQ(physics.avatar_character_slot_count(), 3u);
+    physics.remove_avatar_character(removed);
+    EXPECT_EQ(physics.avatar_character_slot_count(), 2u);
     physics.clear_avatar_characters();
     EXPECT_EQ(physics.avatar_character_slot_count(), 0u);
     EXPECT_EQ(physics.create_avatar_character(position), 0u);
+}
+
+TEST(RegionConsumerGate, AvatarReuseIsLowestFirstAndPreservesSurvivorStepBits) {
+    Luminumbra::Systems::PhysicsSystem physics, reference;
+    physics.startup();
+    reference.startup();
+    for (std::size_t index = 0; index < 5; ++index) {
+        const glm::vec3 position(513.0f + 10.0f * static_cast<float>(index), 10000.0f, 10.0f);
+        ASSERT_EQ(physics.create_avatar_character(position), index);
+        ASSERT_EQ(reference.create_avatar_character(position), index);
+        physics.set_avatar_wish_velocity(index, {2.0f, 1.0f});
+        reference.set_avatar_wish_velocity(index, {2.0f, 1.0f});
+    }
+    physics.update_avatars(1.0f / 30.0f);
+    reference.update_avatars(1.0f / 30.0f);
+    // Retire in non-index order, including a frozen capsule and a repeated removal.
+    for (const std::size_t index : {3u, 0u, 2u, 0u}) {
+        physics.set_avatar_frozen(index, true, physics.get_avatar_position(index));
+        physics.remove_avatar_character(index);
+        reference.remove_avatar_character(index);
+    }
+    physics.set_avatar_wish_velocity(0, {9.0f, 7.0f});
+    physics.set_avatar_frozen(0, true, {0, 0, 0});
+    for (const std::size_t index : {0u, 2u, 3u}) {
+        const glm::vec3 replacement(600.0f + 10.0f * static_cast<float>(index), 10000.0f, 10.0f);
+        ASSERT_EQ(physics.create_avatar_character(replacement), index);
+        EXPECT_EQ(PositionBits(physics.get_avatar_position(index)), PositionBits(replacement));
+        EXPECT_EQ(physics.get_avatar_velocity(index), glm::vec3(0.0f));
+    }
+    EXPECT_EQ(physics.avatar_character_slot_count(), 5u);
+    EXPECT_FALSE(physics.audio_raycast({512, 10001.3f, 10}, {514, 10001.3f, 10}).hit);
+    for (int tick = 0; tick < 4; ++tick) {
+        for (const std::size_t index : {1u, 4u}) {
+            EXPECT_EQ(PositionBits(physics.get_avatar_position(index)),
+                      PositionBits(reference.get_avatar_position(index)));
+            EXPECT_EQ(PositionBits(physics.get_avatar_velocity(index)),
+                      PositionBits(reference.get_avatar_velocity(index)));
+        }
+        physics.update_avatars(1.0f / 30.0f);
+        reference.update_avatars(1.0f / 30.0f);
+    }
+    // Clear must discard free-list entries before the next generation of slots.
+    physics.remove_avatar_character(2);
+    physics.clear_avatar_characters();
+    physics.clear_avatar_characters();
+    EXPECT_EQ(physics.create_avatar_character({1, 10000, 1}), 0u);
+    EXPECT_EQ(physics.create_avatar_character({3, 10000, 1}), 1u);
+}
+
+TEST(RegionConsumerGate, ReusedAvatarsJoinLiveTailAndInvalidatePreparedCollisions) {
+    using Luminumbra::Systems::PhysicsSystem;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0;
+    params.peaks_amplitude = 0;
+    params.height_offset = 8;
+    params.continental_spline = {{{-1, 0}}, {{1, 0}}};
+    auto world =
+        std::make_unique<Luminumbra::Systems::SHIELD_WorldSystem>(nullptr, nullptr, params, 4242);
+    world->set_durable_residency(true);
+    PhysicsSystem physics;
+    physics.startup();
+    physics.set_world_system(world.get());
+    const auto expect_order = [&physics](const std::vector<std::size_t>& expected) {
+        const auto diagnostic = physics.avatar_character_diagnostics();
+        EXPECT_EQ(diagnostic.live_count, expected.size());
+        EXPECT_EQ(diagnostic.creation_order, expected);
+    };
+    expect_order({});
+    ASSERT_EQ(physics.create_avatar_character({8, 10000, 8}), 0u);
+    ASSERT_EQ(physics.create_avatar_character({168, 10000, 8}), 1u);
+    ASSERT_EQ(physics.create_avatar_character({328, 10000, 8}), 2u);
+    expect_order({0, 1, 2});
+    constexpr std::uint64_t tick = 42;
+    ASSERT_TRUE(physics.prepare_simulation_collisions({}, tick));
+    EXPECT_EQ(physics.simulation_collision_owner_visit_count(), 3u);
+    physics.remove_avatar_character(1);
+    physics.remove_avatar_character(1);
+    physics.remove_avatar_character(PhysicsSystem::kInvalidAvatar);
+    expect_order({0, 2});
+    ASSERT_TRUE(physics.prepare_simulation_collisions({}, tick));
+    EXPECT_EQ(physics.simulation_collision_owner_visit_count(), 2u);
+    EXPECT_EQ(physics.simulation_collision_sample_count(), 18u);
+    // Admission refusal must preserve the hole, list, count and ready publication.
+    EXPECT_EQ(physics.create_avatar_character({std::numeric_limits<float>::quiet_NaN(), 10, 8}),
+              PhysicsSystem::kInvalidAvatar);
+    expect_order({0, 2});
+    auto steps = physics.work_items().characters;
+    physics.update_avatars(1.0f / 30.0f);
+    EXPECT_EQ(physics.work_items().characters, steps + 2);
+
+    const glm::vec3 replacement(488, 10000, 8);
+    ASSERT_EQ(physics.create_avatar_character(replacement), 1u);
+    EXPECT_EQ(physics.avatar_character_slot_count(), 3u);
+    expect_order({0, 2, 1});
+    steps = physics.work_items().characters;
+    physics.update_avatars(1.0f / 30.0f);
+    EXPECT_EQ(physics.work_items().characters, steps);
+    EXPECT_EQ(physics.get_avatar_position(1), replacement);
+    // Reusing the same tick must rebuild rather than return the cached two owners.
+    ASSERT_TRUE(physics.prepare_simulation_collisions({}, tick));
+    EXPECT_EQ(physics.simulation_collision_owner_visit_count(), 3u);
+    EXPECT_EQ(physics.simulation_collision_sample_count(), 27u);
+    physics.update_avatars(1.0f / 30.0f);
+    EXPECT_EQ(physics.work_items().characters, steps + 3);
+
+    // Exercise both ends, then reuse into an empty list with a nonzero slot extent.
+    physics.remove_avatar_character(0);
+    expect_order({2, 1});
+    physics.remove_avatar_character(1);
+    expect_order({2});
+    physics.remove_avatar_character(2);
+    expect_order({});
+    ASSERT_EQ(physics.create_avatar_character(replacement), 0u);
+    expect_order({0});
+    ASSERT_TRUE(physics.prepare_simulation_collisions({}, tick));
+    physics.clear_avatar_characters();
+    expect_order({});
+    EXPECT_EQ(physics.avatar_character_slot_count(), 0u);
+    ASSERT_TRUE(physics.prepare_simulation_collisions({}, tick));
+    EXPECT_EQ(physics.simulation_collision_owner_visit_count(), 0u);
+    EXPECT_EQ(physics.simulation_collision_sample_count(), 0u);
+    physics.clear_avatar_characters();
+    ASSERT_EQ(physics.create_avatar_character(replacement), 0u);
+    ASSERT_EQ(physics.create_avatar_character({8, 10000, 8}), 1u);
+    expect_order({0, 1});
 }
 
 TEST(RegionConsumerGate, TerrainCollisionSkipsDoNotRequestRetry) {
@@ -2820,7 +3327,8 @@ TEST(RegionConsumerGate, SessionReleasesResumingCapsulesBeforeFreezingAtBodyPool
 TEST(RegionConsumerGate, SessionDeniedAvatarStaysFrozenWithoutCapsuleAndRetriesOnLaterTicks) {
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
-    W::GameSession session;
+    // Keep per-consumer counters cumulative across the scripted host frames.
+    W::GameSession session({}, W::GameSession::AuthorityProfileTestOnly{});
     session.SetActiveRegionsEnabled(true);
     session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
     session.SetJobSystem(&jobs);
@@ -2867,14 +3375,16 @@ TEST(RegionConsumerGate, SessionDeniedAvatarStaysFrozenWithoutCapsuleAndRetriesO
         EXPECT_EQ(physics->audio_raycast({512.0f, 10001.3f, 10.0f}, {514.0f, 10001.3f, 10.0f}).hit,
                   tick == 3);
         if (tick == 0) {
-            // Terrain can still take a reserved slot while the avatar is refused.
-            Luminumbra::Chunk chunk({0, 0, 0});
-            chunk.heightmap_data.assign(static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_X + 1) *
-                                            static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_Z + 1),
-                                        8.0f);
-            EXPECT_TRUE(physics->add_chunk_collision(chunk));
-            EXPECT_TRUE(physics->audio_raycast({8.0f, 10.0f, 8.0f}, {8.0f, 6.0f, 8.0f}).hit);
-            physics->remove_chunk_collision(chunk.get_id());
+            // The session-prepared terrain horizon uses reserved headroom even
+            // while the dynamic pool is full and the avatar capsule is refused.
+            auto* world = session.GetWorldSystem();
+            ASSERT_NE(world, nullptr);
+            std::array<float, (Luminumbra::CHUNK_SIZE_X + 1) * (Luminumbra::CHUNK_SIZE_Z + 1)>
+                heights{};
+            ASSERT_TRUE(world->sample_simulation_collision(0, 0, heights));
+            const float floor = heights[8u * (Luminumbra::CHUNK_SIZE_X + 1) + 8u];
+            EXPECT_GT(physics->simulation_collision_sample_count(), 0u);
+            EXPECT_TRUE(physics->audio_raycast({8, floor + 2, 8}, {8, floor - 2, 8}).hit);
         }
         // Integration remains denied even when another caller submits input.
         physics->set_avatar_wish_velocity(avatar, {9.0f, 7.0f});
@@ -3787,6 +4297,265 @@ TEST(RegionConsumerGate, ResourceApplyHelpersRejectIdleCellsEvenWithAccumulatedA
     }
 }
 
+TEST(RegionConsumerGate, SessionRetiresNewbornAfterCallbacksAndReleasesFrozenPhysics) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    for (const bool regional : {false, true}) {
+        SCOPED_TRACE(regional);
+        W::GameSession session;
+        session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session.SetJobSystem(&jobs);
+        session.SetActiveRegionsEnabled(regional);
+        session.SetAetherStateEnabled(false);
+        ASSERT_TRUE(session.CreateTransientWorld("Newborn retirement", "985", "default"));
+        session.SetReplicatedSimulationAnchors({});
+        session.PinActiveRegion({0, 0}, true);
+        auto& registry = session.GetRegistry();
+        const auto mother = Creature(registry, 10.0f, true);
+        const auto father = Creature(registry, 10.0f, false);
+        ASSERT_EQ(AI::RunMatingResolveOnTick(registry, 0, 985).born, 1);
+        const auto born = registry.view<AI::ReproductionBorn>();
+        ASSERT_FALSE(born.empty());
+        const auto child = *born.begin();
+        registry.remove<C::CreatureGenomeComponent>(mother);
+        registry.remove<C::CreatureGenomeComponent>(father);
+        registry.get<C::CreatureComponent>(child).eaten = true;
+        registry.get<C::DecayComponent>(child).decay_duration = 1;
+        const Luminumbra::Vec3 position(10.0f, 10000.0f, 10.0f);
+        registry.get<C::TransformComponent>(child).position = position;
+        auto* physics = session.GetPhysicsSystem();
+        ASSERT_NE(physics, nullptr);
+        const auto avatar = physics->create_avatar_character(position);
+        registry.emplace<C::CreaturePhysicsComponent>(child, avatar);
+        physics->set_avatar_frozen(avatar, true, position);
+        EXPECT_TRUE(physics->audio_raycast({9, 10001.3f, 10}, {11, 10001.3f, 10}).hit);
+        int observed = 0;
+        auto& events = session.GetSimulationEventBus();
+        events.subscribe([&](const auto&) {
+            ++observed;
+            ASSERT_TRUE(registry.valid(child));
+            const auto& decay = registry.get<C::DecayComponent>(child);
+            EXPECT_EQ(decay.fully_decomposed, 1u);
+            EXPECT_EQ(decay.nutrient_released_milli, AI::kNutrientPerCorpseMilli);
+            EXPECT_FALSE(AI::ComputeEcologySubHash(registry).empty());
+        });
+        events.publish(1, "retirement", "");
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        EXPECT_EQ(observed, 1);
+        EXPECT_FALSE(registry.valid(child));
+        EXPECT_FALSE(physics->audio_raycast({9, 10001.3f, 10}, {11, 10001.3f, 10}).hit);
+        EXPECT_EQ(physics->get_avatar_position(avatar), glm::vec3(0.0f));
+        EXPECT_EQ(AI::RunScavengingOnTick(registry, 2).carcasses, 0);
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        EXPECT_FALSE(registry.valid(child));
+    }
+}
+
+TEST(RegionConsumerGate, SessionContinuousBreedingAndDeathReuseRetiredAvatarSlots) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    for (const bool regional : {false, true}) {
+        SCOPED_TRACE(regional);
+        W::GameSession session;
+        session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session.SetJobSystem(&jobs);
+        session.SetActiveRegionsEnabled(regional);
+        session.SetAetherStateEnabled(false);
+        ASSERT_TRUE(session.CreateTransientWorld("Avatar turnover", "985", "default"));
+        session.SetReplicatedSimulationAnchors({});
+        session.PinActiveRegion({0, 0}, true);
+        auto& registry = session.GetRegistry();
+        auto* physics = session.GetPhysicsSystem();
+        ASSERT_NE(physics, nullptr);
+        const auto mother = Creature(registry, 10.0f, true);
+        const auto father = Creature(registry, 10.0f, false);
+        const auto mother_genome = registry.get<C::CreatureGenomeComponent>(mother);
+        const auto father_genome = registry.get<C::CreatureGenomeComponent>(father);
+        const auto healthy = registry.get<C::CreatureComponent>(mother);
+        const glm::vec3 survivor_position(40, 10000, 10);
+        const auto survivor = physics->create_avatar_character(survivor_position);
+        ASSERT_EQ(survivor, 0u);
+        physics->set_avatar_frozen(survivor, true, survivor_position);
+        for (std::uint64_t cycle = 0; cycle < 128; ++cycle) {
+            SCOPED_TRACE(cycle);
+            // Reset only parent readiness to accelerate otherwise ordinary births.
+            registry.get<C::CreatureGenomeComponent>(mother) = mother_genome;
+            registry.get<C::CreatureGenomeComponent>(father) = father_genome;
+            for (const auto parent : {mother, father}) {
+                registry.get<C::CreatureComponent>(parent) = healthy;
+                registry.get<C::TransformComponent>(parent).position = {10, 10000, 10};
+            }
+            ASSERT_EQ(AI::RunMatingResolveOnTick(registry, cycle, 985).born, 1);
+            const auto born = registry.view<AI::ReproductionBorn>();
+            ASSERT_EQ(std::distance(born.begin(), born.end()), 1);
+            const auto child = *born.begin();
+            const auto position = registry.get<C::TransformComponent>(child).position;
+            const auto avatar = physics->create_avatar_character(position);
+            ASSERT_EQ(avatar, 1u);
+            registry.emplace<C::CreaturePhysicsComponent>(child, avatar);
+            physics->set_avatar_frozen(avatar, true, position);
+            registry.get<C::CreatureComponent>(child).eaten = true;
+            registry.get<C::DecayComponent>(child).decay_duration = 1;
+            ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+            ASSERT_FALSE(session.GetRegionSchedulerFault());
+            ASSERT_FALSE(registry.valid(child));
+            EXPECT_TRUE(registry.view<C::CreaturePhysicsComponent>().empty());
+            EXPECT_EQ(physics->avatar_character_slot_count(), 2u);
+            EXPECT_EQ(PositionBits(physics->get_avatar_position(survivor)),
+                      PositionBits(survivor_position));
+        }
+    }
+}
+
+std::map<std::string, std::string> RetirementSaveBytes(const std::filesystem::path& root) {
+    std::map<std::string, std::string> bytes;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file()) {
+            const Luminumbra::Persistence::SavedInputFile input(entry.path());
+            std::string payload;
+            // This fixture writes a single plant and small state records. The
+            // reader verifies type/length and reads bytes from the same handle.
+            EXPECT_TRUE(
+                input.read(payload, Luminumbra::Persistence::SavedInputLimits::kPlantFileBytes));
+            const auto relative = entry.path().lexically_relative(root).generic_string();
+            if (relative == "world_info.json") {
+                // Each session stamps its own wall-clock creation second; sessions
+                // created across a second boundary must still compare equal.
+                auto info = nlohmann::json::parse(payload);
+                EXPECT_TRUE(info.contains("creationTime"));
+                info.erase("creationTime");
+                payload = info.dump(4);
+            }
+            bytes.emplace(relative, std::move(payload));
+        }
+    }
+    return bytes;
+}
+
+TEST(RegionConsumerGate, UnfinishedDecayMatchesLegacySnapshotsHashesAndSaves) {
+    const Luminumbra::TestSupport::ScopedTempFile temporary("unfinished_decay_", ".json");
+    const auto directory = temporary.Path().parent_path();
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    W::GameSession actual, reference;
+    for (auto* session : {&actual, &reference}) {
+        session->SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session->SetJobSystem(&jobs);
+        session->SetActiveRegionsEnabled(false);
+        session->SetAetherStateEnabled(false);
+        ASSERT_TRUE(session->CreateTransientWorld("Unfinished decay", "1004", "default"));
+        auto& registry = session->GetRegistry();
+        Plant(registry, 10.0f);
+        luminumbra::core::DeterministicRng rng(1004);
+        for (int index = 0; index < 24; ++index) {
+            const auto entity = Creature(registry, rng.next_range(1.0f, 20.0f), index % 2 == 0);
+            registry.get<C::CreatureComponent>(entity).eaten = index % 3 == 0;
+            registry.get<C::MortalComponent>(entity).dead = index % 3 == 1 ? 1 : 0;
+            auto& decay = registry.emplace<C::DecayComponent>(entity);
+            decay.decay_duration = 10000;
+            decay.decay_ticks = static_cast<std::uint32_t>(index);
+        }
+    }
+    auto& registry = actual.GetRegistry();
+    auto& legacy = reference.GetRegistry();
+    F::FoliageRegistryStage stage;
+    for (std::uint64_t tick = 0; tick < 64; ++tick) {
+        const auto expected = LegacyCreatureTickOracle::RunDecompositionOnTick(legacy, tick);
+        const auto& participants = AI::DecompositionParticipants(registry);
+        stage.Begin(registry, 1);
+        const auto stats =
+            AI::RunDecompositionOnTick(stage.registry(), tick, nullptr, {}, &participants);
+        stage.PreparePublication(registry);
+        stage.Commit(registry);
+        EXPECT_EQ(stats.decaying, expected.decaying);
+        EXPECT_EQ(stats.released_total, expected.released_total);
+        EXPECT_EQ(stats.finished, 0);
+        for (const auto entity : registry.view<C::DecayComponent>()) {
+            ASSERT_TRUE(legacy.valid(entity));
+            const auto& decay = registry.get<C::DecayComponent>(entity);
+            const auto& old = legacy.get<C::DecayComponent>(entity);
+            EXPECT_EQ(decay.decay_ticks, old.decay_ticks);
+            EXPECT_EQ(decay.decay_duration, old.decay_duration);
+            EXPECT_EQ(decay.nutrient_released_milli, old.nutrient_released_milli);
+            EXPECT_EQ(decay.fully_decomposed, old.fully_decomposed);
+            EXPECT_EQ(CreatureBytes(registry, entity), CreatureBytes(legacy, entity));
+        }
+        EXPECT_EQ(PlantBytes(registry), PlantBytes(legacy));
+        EXPECT_EQ(AI::ComputeEcologySubHash(registry), AI::ComputeEcologySubHash(legacy));
+        EXPECT_EQ(actual.ComputePlantSubHash(), reference.ComputePlantSubHash());
+        EXPECT_EQ(actual.ComputeScentSubHash(), reference.ComputeScentSubHash());
+        EXPECT_EQ(actual.ComputeChunkStateHash(), reference.ComputeChunkStateHash());
+    }
+    const auto actual_save = directory / "actual";
+    const auto legacy_save = directory / "legacy";
+    ASSERT_TRUE(actual.SaveWorldStateTo(actual_save));
+    ASSERT_TRUE(reference.SaveWorldStateTo(legacy_save));
+    const auto actual_bytes = RetirementSaveBytes(actual_save);
+    ASSERT_FALSE(actual_bytes.empty());
+    EXPECT_EQ(actual_bytes, RetirementSaveBytes(legacy_save));
+}
+
+TEST(RegionConsumerGate, RetiredCarcassCannotReturnOnLoadAndSaveBytesStayIdentical) {
+    const Luminumbra::TestSupport::ScopedTempFile temporary("carcass_save_", ".json");
+    const auto directory = temporary.Path().parent_path();
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    W::GameSession cleaned, retained, loaded_first, loaded_second;
+    for (auto* session : {&cleaned, &retained, &loaded_first, &loaded_second}) {
+        session->SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session->SetJobSystem(&jobs);
+        session->SetActiveRegionsEnabled(false);
+        session->SetAetherStateEnabled(false);
+        ASSERT_TRUE(session->CreateTransientWorld("Carcass save", "985", "default"));
+    }
+    for (auto* session : {&cleaned, &retained}) {
+        auto& registry = session->GetRegistry();
+        // Keep the legacy plant handle identical to a fresh load (creatures are transient).
+        Plant(registry, 10.0f);
+        const auto mother = Creature(registry, 10.0f, true);
+        const auto father = Creature(registry, 10.0f, false);
+        ASSERT_EQ(AI::RunMatingResolveOnTick(registry, 0, 985).born, 1);
+        const auto child = *registry.view<AI::ReproductionBorn>().begin();
+        // Retained is the historical control: identical components and inputs,
+        // with cleanup ownership removed. Creature state is not a save member.
+        if (session == &retained) {
+            registry.remove<AI::ReproductionBorn>(child);
+        }
+        registry.remove<C::CreatureGenomeComponent>(mother);
+        registry.remove<C::CreatureGenomeComponent>(father);
+        registry.get<C::CreatureComponent>(child).eaten = true;
+        registry.get<C::DecayComponent>(child).decay_duration = 0;
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        EXPECT_EQ(registry.valid(child), session == &retained);
+    }
+    const auto clean_save = directory / "clean";
+    const auto retained_save = directory / "retained";
+    ASSERT_TRUE(cleaned.SaveWorldStateTo(clean_save));
+    ASSERT_TRUE(retained.SaveWorldStateTo(retained_save));
+    const auto expected_bytes = RetirementSaveBytes(clean_save);
+    ASSERT_FALSE(expected_bytes.empty());
+    EXPECT_EQ(expected_bytes, RetirementSaveBytes(retained_save));
+    // Loading into the cleaned session cannot recreate its removed entity, either.
+    ASSERT_TRUE(cleaned.LoadWorldStateFrom(clean_save));
+    EXPECT_TRUE(cleaned.GetRegistry().view<C::DecayComponent>().empty());
+    for (auto* session : {&loaded_first, &loaded_second}) {
+        ASSERT_TRUE(session->LoadWorldStateFrom(clean_save));
+        EXPECT_TRUE(session->GetRegistry().view<C::CreatureComponent>().empty());
+        EXPECT_TRUE(session->GetRegistry().view<C::DecayComponent>().empty());
+        EXPECT_TRUE(session->GetRegistry().view<AI::ReproductionBorn>().empty());
+    }
+    EXPECT_EQ(loaded_first.ComputePlantSubHash(), loaded_second.ComputePlantSubHash());
+    EXPECT_EQ(loaded_first.ComputeChunkStateHash(), loaded_second.ComputeChunkStateHash());
+    const auto first_save = directory / "loaded-first";
+    const auto second_save = directory / "loaded-second";
+    ASSERT_TRUE(loaded_first.SaveWorldStateTo(first_save));
+    ASSERT_TRUE(loaded_second.SaveWorldStateTo(second_save));
+    EXPECT_EQ(expected_bytes, RetirementSaveBytes(first_save));
+    EXPECT_EQ(RetirementSaveBytes(first_save), RetirementSaveBytes(second_save));
+}
+
 TEST(RegionConsumerGate, SessionLegacyResourceFieldsAndDecayRemainFullRate) {
     W::GameSession session;
     session.SetActiveRegionsEnabled(false);
@@ -3931,4 +4700,495 @@ void CheckResourceGridCopyDiagnostics() {
 TEST(RegionConsumerGate, ResourceGridCopiesPreserveCellsAndCountOnlyBufferCopies) {
     ASSERT_NO_FATAL_FAILURE(CheckResourceGridCopyDiagnostics<F::SoilGrid>());
     ASSERT_NO_FATAL_FAILURE(CheckResourceGridCopyDiagnostics<F::IrrigationGrid>());
+}
+
+namespace {
+struct AlarmElapsedReference {
+    float x;
+    float level;
+    bool predator;
+    bool dead;
+    bool alarmed;
+    std::uint32_t ticks;
+    bool raised = false;
+};
+
+// Independent scalar oracle: due-time inputs, synchronous steps, windows ending together.
+void AdvanceAlarmReference(std::vector<AlarmElapsedReference>& actors, float dt) {
+    std::uint32_t longest = 0;
+    for (const auto& actor : actors) {
+        longest = std::max(longest, actor.ticks);
+    }
+    const float rate = dt * static_cast<float>(Luminumbra::TICKS_PER_SECOND);
+    const float keep = 1.0f - std::clamp((1.0f - 0.85f) * rate, 0.0f, 1.0f);
+    std::vector<float> levels(actors.size());
+    for (std::uint32_t remaining = longest; remaining != 0; --remaining) {
+        for (std::size_t index = 0; index < actors.size(); ++index) {
+            const auto& listener = actors[index];
+            levels[index] = listener.level;
+            if (listener.ticks < remaining) {
+                continue;
+            }
+            if (listener.dead) {
+                levels[index] = 0;
+                continue;
+            }
+            float level = listener.alarmed ? 1.0f : listener.level * keep;
+            for (std::size_t source_index = 0; source_index < actors.size(); ++source_index) {
+                const auto& source = actors[source_index];
+                if (source_index == index || source.ticks < remaining || source.dead ||
+                    source.predator != listener.predator) {
+                    continue;
+                }
+                const float strength =
+                    source.alarmed ? 1.0f : (source.level >= 0.25f ? source.level : 0);
+                const float dx = source.x - listener.x;
+                const float distance = Luminumbra::DeterministicMath::Sqrt(dx * dx);
+                if (distance < 12.0f) {
+                    level = std::max(level,
+                                     strength * 0.9f * (1.0f - distance * (1.0f / 12.0f)) * rate);
+                }
+            }
+            levels[index] = std::clamp(level, 0.0f, 1.0f);
+        }
+        for (std::size_t index = 0; index < actors.size(); ++index) {
+            auto& actor = actors[index];
+            actor.raised = actor.raised || levels[index] > actor.level + 1.0e-6f;
+            actor.level = levels[index];
+        }
+    }
+}
+
+entt::entity
+ElapsedAlarmActor(entt::registry& registry, const AlarmElapsedReference& spec, int owner) {
+    const auto entity = registry.create();
+    registry.emplace<C::TransformComponent>(entity).position = {spec.x, 0, 0};
+    auto& creature = registry.emplace<C::CreatureComponent>(entity);
+    creature.is_predator = spec.predator;
+    creature.eaten = spec.dead;
+    auto& alarm = registry.emplace<C::AlarmComponent>(entity);
+    alarm.level = spec.level;
+    alarm.alarmed = spec.alarmed ? 1 : 0;
+    registry.emplace<C::PlantRegionComponent>(entity).owner_x = owner;
+    return entity;
+}
+} // namespace
+
+TEST(HerdAlarm, RegionalElapsedMatchesApprovedReferenceAndFreezesListeners) {
+    for (const auto ticks : {0u, 1u, 2u, 8u, 32u}) {
+        for (const float dt : {0.0f,
+                               Luminumbra::SECONDS_PER_TICK * 0.5f,
+                               Luminumbra::SECONDS_PER_TICK,
+                               Luminumbra::SECONDS_PER_TICK * 2.0f}) {
+            SCOPED_TRACE(ticks);
+            SCOPED_TRACE(dt);
+            entt::registry registry;
+            std::vector<AlarmElapsedReference> expected{
+                {0, 0, false, false, true, ticks},
+                {5, 0, false, false, false, ticks},
+                {10, 0, false, false, false, ticks},
+                {15, 0, false, false, false, ticks},
+                {100, 0.2f, false, false, false, ticks},
+                {2, 0.6f, true, false, false, ticks},
+                {1, 0.8f, false, true, true, ticks},
+                {2, 0.17f, false, false, false, 0}, // frozen listener
+                {14, 1, false, false, true, 0},     // frozen source
+                {3, 0.4f, false, false, true, 0},   // due with zero elapsed
+                {104, 0, false, false, true, std::min(ticks, 2u)}};
+            std::vector<entt::entity> entities;
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                const int owner = index < 7 ? 0 : (index < 9 ? 1 : (index == 9 ? 2 : 3));
+                entities.push_back(ElapsedAlarmActor(registry, expected[index], owner));
+            }
+            const std::array<RegionKey, 3> due{{{0, 0}, {2, 0}, {3, 0}}};
+            const std::map<RegionKey, std::uint32_t> windows{
+                {{0, 0}, ticks}, {{1, 0}, ticks}, {{2, 0}, 0}, {{3, 0}, std::min(ticks, 2u)}};
+            AI::CreatureTickAdmission admission;
+            admission.Capture(registry,
+                              RegionConsumerGate(registry, due, W::RegionElapsedTicks(windows)));
+            // The cached owner survives a move into a denied region.
+            registry.get<C::PlantRegionComponent>(entities[0]).owner_x = 1;
+            expected.push_back({108, 0, false, false, false, 1});
+            entities.push_back(ElapsedAlarmActor(registry, expected.back(), 1)); // newborn
+            AdvanceAlarmReference(expected, dt);
+            const auto stats = AI::RunHerdAlarmOnTick(registry, dt, &admission, true);
+            EXPECT_EQ(stats.participants, ticks == 0 ? 1 : 9);
+            EXPECT_EQ(stats.sources, ticks == 0 ? 0 : 3);
+            int raised = 0;
+            for (std::size_t index = 0; index < entities.size(); ++index) {
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(
+                              registry.get<C::AlarmComponent>(entities[index]).level),
+                          std::bit_cast<std::uint32_t>(expected[index].level))
+                    << index;
+                raised += expected[index].raised ? 1 : 0;
+            }
+            EXPECT_EQ(stats.raised, raised);
+        }
+    }
+    // Boundary windows use a tiny roster so the largest supported replay stays fast.
+    for (const auto ticks : {36000u, 36001u, 65536u}) {
+        entt::registry registry;
+        std::vector<AlarmElapsedReference> expected{{0, 0.2f, false, false, false, ticks},
+                                                    {100, 0.3f, false, false, false, ticks}};
+        std::vector<entt::entity> entities;
+        for (const auto& spec : expected) {
+            entities.push_back(ElapsedAlarmActor(registry, spec, 0));
+        }
+        const std::array<RegionKey, 1> due{{{0, 0}}};
+        const std::map<RegionKey, std::uint32_t> windows{{{0, 0}, ticks}};
+        AI::CreatureTickAdmission admission;
+        admission.Capture(registry,
+                          RegionConsumerGate(registry, due, W::RegionElapsedTicks(windows)));
+        AdvanceAlarmReference(expected, Luminumbra::SECONDS_PER_TICK);
+        const auto stats =
+            AI::RunHerdAlarmOnTick(registry, Luminumbra::SECONDS_PER_TICK, &admission, true);
+        EXPECT_EQ(stats.participants, 2);
+        for (std::size_t index = 0; index < entities.size(); ++index) {
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(
+                          registry.get<C::AlarmComponent>(entities[index]).level),
+                      std::bit_cast<std::uint32_t>(expected[index].level));
+        }
+    }
+}
+
+TEST(HerdAlarm, ElapsedInvalidWindowIsAtomicAndLegacyRemainsOneStep) {
+    entt::registry registry;
+    const auto first = ElapsedAlarmActor(registry, {0, 0.2f, false, false, false, 1}, 0);
+    const auto invalid = ElapsedAlarmActor(registry, {2, 0, false, false, true, 1}, 1);
+    const std::array<RegionKey, 2> due{{{0, 0}, {1, 0}}};
+    for (const auto ticks : {65537u, std::numeric_limits<std::uint32_t>::max()}) {
+        const std::map<RegionKey, std::uint32_t> windows{{{0, 0}, 1}, {{1, 0}, ticks}};
+        AI::CreatureTickAdmission admission;
+        admission.Capture(registry,
+                          RegionConsumerGate(registry, due, W::RegionElapsedTicks(windows)));
+        EXPECT_THROW(
+            AI::RunHerdAlarmOnTick(registry, Luminumbra::SECONDS_PER_TICK, &admission, true),
+            std::invalid_argument);
+        EXPECT_EQ(registry.get<C::AlarmComponent>(first).level, 0.2f);
+        EXPECT_EQ(registry.get<C::AlarmComponent>(invalid).level, 0);
+    }
+    // Denied/zero windows are no-ops, including a dead listener with nonzero state.
+    registry.get<C::CreatureComponent>(first).eaten = true;
+    const std::map<RegionKey, std::uint32_t> zero{{{0, 0}, 0}, {{1, 0}, 0}};
+    AI::CreatureTickAdmission admission;
+    admission.Capture(registry, RegionConsumerGate(registry, due, W::RegionElapsedTicks(zero)));
+    EXPECT_EQ(AI::RunHerdAlarmOnTick(registry, Luminumbra::SECONDS_PER_TICK, &admission, true)
+                  .participants,
+              0);
+    EXPECT_EQ(registry.get<C::AlarmComponent>(first).level, 0.2f);
+    // Legacy ignores observational elapsed values and still drains dead listeners.
+    EXPECT_EQ(
+        AI::RunHerdAlarmOnTick(registry, Luminumbra::SECONDS_PER_TICK, &admission).participants, 2);
+    EXPECT_EQ(registry.get<C::AlarmComponent>(first).level, 0);
+    EXPECT_EQ(registry.get<C::AlarmComponent>(invalid).level, 1);
+    entt::registry empty;
+    EXPECT_EQ(
+        AI::RunHerdAlarmOnTick(empty, Luminumbra::SECONDS_PER_TICK, nullptr, true).participants, 0);
+}
+
+TEST(Decomposition, RegionalElapsedMatchesSingleTicksAndReleasesExactlyOnce) {
+    for (const auto ticks : {0u, 1u, 2u, 7u, 32u, 36001u, 65536u}) {
+        SCOPED_TRACE(ticks);
+        entt::registry registry, reference;
+        std::vector<entt::entity> entities;
+        const auto build = [](entt::registry& target) {
+            std::vector<entt::entity> result;
+            for (const auto duration :
+                 {0u, 1u, 7u, 900u, 65537u, std::numeric_limits<std::uint32_t>::max()}) {
+                const auto entity = target.create();
+                result.push_back(entity);
+                target.emplace<C::TransformComponent>(entity).position = {4, 0, 0};
+                target.emplace<C::MortalComponent>(entity).dead = 1;
+                auto& decay = target.emplace<C::DecayComponent>(entity);
+                decay.decay_duration = duration;
+                decay.decay_ticks = duration > 1 && duration != 65537u ? duration - 2 : 0;
+                decay.nutrient_released_milli =
+                    duration == 0
+                        ? 0
+                        : static_cast<std::uint16_t>(1000ull * decay.decay_ticks / duration);
+            }
+            for (int owner = 0; owner < 3; ++owner) {
+                const auto entity = target.create();
+                result.push_back(entity);
+                target.emplace<C::TransformComponent>(entity).position = {
+                    static_cast<float>(owner * 512 + 4), 0, 0};
+                target.emplace<C::MortalComponent>(entity).dead = owner == 0 ? 0 : 1;
+                target.emplace<C::DecayComponent>(entity).decay_duration = 0;
+            }
+            const auto creature = target.create();
+            result.push_back(creature);
+            target.emplace<C::TransformComponent>(creature).position = {4, 0, 0};
+            target.emplace<C::CreatureComponent>(creature).eaten = true;
+            target.emplace<C::DecayComponent>(creature).decay_duration = 7;
+            return result;
+        };
+        entities = build(registry);
+        ASSERT_EQ(build(reference), entities);
+        const std::array<RegionKey, 2> due{{{0, 0}, {2, 0}}};
+        const std::map<RegionKey, std::uint32_t> windows{{{0, 0}, ticks}, {{2, 0}, 0}};
+        const RegionConsumerGate gate(registry, due, W::RegionElapsedTicks(windows));
+        AI::CreatureTickAdmission admission;
+        admission.Capture(registry, gate);
+        const auto creature = entities.back();
+        registry.get<C::TransformComponent>(creature).position.x = 516;
+        // Newborn corpse gets the current tick, even when the captured window is empty.
+        for (auto* target : {&registry, &reference}) {
+            const auto newborn = target->create();
+            target->emplace<C::TransformComponent>(newborn).position = {1540, 0, 0};
+            target->emplace<C::CreatureComponent>(newborn).eaten = true;
+            target->emplace<C::DecayComponent>(newborn).decay_duration = 7;
+            if (target == &registry) {
+                entities.push_back(newborn);
+            }
+        }
+        std::uint32_t remaining_release = 1000; // eaten creature's full load
+        for (std::size_t index = 0; index < 6; ++index) {
+            remaining_release +=
+                1000u - registry.get<C::DecayComponent>(entities[index]).nutrient_released_milli;
+        }
+        std::uint32_t expected_release = 0;
+        int expected_finished = 0;
+        const auto steps = std::max(1u, ticks);
+        for (std::uint32_t step = 0; step < steps; ++step) {
+            std::vector<RegionKey> reference_due;
+            if (ticks != 0) {
+                reference_due.push_back({0, 0});
+            }
+            if (step + 1 == steps) {
+                reference_due.push_back({3, 0});
+            }
+            const RegionConsumerGate reference_gate(reference, reference_due);
+            const auto stats = LegacyCreatureTickOracle::RunDecompositionOnTick(
+                reference, step, nullptr, reference_gate);
+            expected_release += stats.released_total;
+            expected_finished += stats.finished;
+        }
+        // Finished history must not contribute to the runtime traversal oracle.
+        for (int index = 0; index < 128; ++index) {
+            registry.emplace<C::DecayComponent>(registry.create()).fully_decomposed = 1;
+        }
+        const auto stats =
+            AI::RunDecompositionOnTick(registry, 65536, &admission, gate, nullptr, true);
+        EXPECT_EQ(stats.visited, entities.size());
+        EXPECT_EQ(stats.decaying, ticks == 0 ? 1 : 8);
+        EXPECT_EQ(stats.released_total, expected_release);
+        EXPECT_EQ(stats.finished, expected_finished);
+        for (const auto entity : entities) {
+            const auto& actual = registry.get<C::DecayComponent>(entity);
+            const auto& expected = reference.get<C::DecayComponent>(entity);
+            EXPECT_EQ(actual.decay_ticks, expected.decay_ticks);
+            EXPECT_EQ(actual.nutrient_released_milli, expected.nutrient_released_milli);
+            EXPECT_EQ(actual.fully_decomposed, expected.fully_decomposed);
+        }
+        // Oversized integer windows are O(1), saturate safely, and finish exactly once.
+        const std::map<RegionKey, std::uint32_t> finish_windows{
+            {{0, 0}, std::numeric_limits<std::uint32_t>::max()}};
+        const std::array<RegionKey, 1> finish_due{{{0, 0}}};
+        const RegionConsumerGate finish_gate(
+            registry, finish_due, W::RegionElapsedTicks(finish_windows));
+        admission.Capture(registry, finish_gate);
+        // Recapture uses current ownership: the moved creature and the newborn are
+        // now frozen outside region 0, regardless of the size of its finish window.
+        EXPECT_FALSE(admission.Allows(creature));
+        EXPECT_FALSE(admission.Allows(entities.back()));
+        const auto frozen_finish =
+            AI::RunDecompositionOnTick(registry, 65537, &admission, finish_gate, nullptr, true);
+        EXPECT_EQ(frozen_finish.visited,
+                  entities.size() - static_cast<std::size_t>(stats.finished));
+        const auto& moved_reference = reference.get<C::DecayComponent>(creature);
+        const auto& newborn_reference = reference.get<C::DecayComponent>(entities.back());
+        EXPECT_EQ(stats.finished + frozen_finish.finished,
+                  6 + static_cast<int>(moved_reference.fully_decomposed));
+        EXPECT_EQ(stats.released_total + frozen_finish.released_total,
+                  remaining_release - 1000u + moved_reference.nutrient_released_milli +
+                      newborn_reference.nutrient_released_milli);
+        for (std::size_t index = 6; index < entities.size(); ++index) {
+            const auto& actual = registry.get<C::DecayComponent>(entities[index]);
+            const auto& expected = reference.get<C::DecayComponent>(entities[index]);
+            EXPECT_EQ(actual.decay_ticks, expected.decay_ticks);
+            EXPECT_EQ(actual.nutrient_released_milli, expected.nutrient_released_milli);
+            EXPECT_EQ(actual.fully_decomposed, expected.fully_decomposed);
+        }
+        // Readmit only the moved creature so all seven original corpses can finish.
+        registry.get<C::TransformComponent>(creature).position.x = 4;
+        admission.Capture(registry, finish_gate);
+        EXPECT_TRUE(admission.Allows(creature));
+        EXPECT_EQ(admission.ElapsedTicks(creature), std::numeric_limits<std::uint32_t>::max());
+        const auto finish =
+            AI::RunDecompositionOnTick(registry, 65538, &admission, finish_gate, nullptr, true);
+        EXPECT_EQ(finish.visited,
+                  entities.size() - static_cast<std::size_t>(stats.finished) -
+                      static_cast<std::size_t>(frozen_finish.finished));
+        EXPECT_EQ(stats.finished + frozen_finish.finished + finish.finished, 7);
+        EXPECT_EQ(stats.released_total + frozen_finish.released_total + finish.released_total,
+                  remaining_release + newborn_reference.nutrient_released_milli);
+        EXPECT_EQ(registry.get<C::DecayComponent>(creature).decay_ticks, 7u);
+        EXPECT_EQ(registry.get<C::DecayComponent>(creature).nutrient_released_milli, 1000u);
+        EXPECT_EQ(registry.get<C::DecayComponent>(creature).fully_decomposed, 1u);
+        const auto after =
+            AI::RunDecompositionOnTick(registry, 65539, &admission, finish_gate, nullptr, true);
+        EXPECT_EQ(after.visited, 4u);
+        EXPECT_EQ(after.finished, 0);
+        EXPECT_EQ(after.released_total, 0u);
+    }
+}
+
+TEST(Decomposition, ElapsedPublicationAbortKeepsLiveRoster) {
+    for (const bool prepare_before_abort : {false, true}) {
+        entt::registry registry;
+        const auto corpse = Creature(registry, 4);
+        registry.get<C::CreatureComponent>(corpse).eaten = true;
+        registry.emplace<C::DecayComponent>(corpse).decay_duration = 7;
+        const auto frozen = Creature(registry, 516);
+        registry.get<C::CreatureComponent>(frozen).eaten = true;
+        registry.emplace<C::DecayComponent>(frozen).decay_duration = 0;
+        const auto& roster = AI::DecompositionParticipants(registry);
+        const std::array<RegionKey, 1> due{{{0, 0}}};
+        const std::map<RegionKey, std::uint32_t> windows{{{0, 0}, 8}};
+        const RegionConsumerGate gate(registry, due, W::RegionElapsedTicks(windows));
+        AI::CreatureTickAdmission admission;
+        admission.Capture(registry, gate);
+        F::FoliageRegistryStage stage;
+        stage.Begin(registry, 1);
+        const auto aborted =
+            AI::RunDecompositionStage(stage.registry(), 8, &admission, gate, roster, true, true);
+        EXPECT_EQ(aborted.finished, 1);
+        EXPECT_EQ(aborted.released_total, 1000u);
+        EXPECT_EQ(roster.size(), 2u);
+        if (prepare_before_abort) {
+            stage.PreparePublication(registry);
+        }
+        stage.Abort();
+        stage.Commit(registry);
+        EXPECT_EQ(stage.publications(), 0u);
+        EXPECT_EQ(registry.get<C::DecayComponent>(corpse).decay_ticks, 0u);
+        EXPECT_EQ(registry.get<C::DecayComponent>(corpse).nutrient_released_milli, 0u);
+        EXPECT_EQ(registry.get<C::DecayComponent>(corpse).fully_decomposed, 0u);
+        EXPECT_EQ(roster.size(), 2u);
+        stage.Begin(registry, 1);
+        const auto retried =
+            AI::RunDecompositionStage(stage.registry(), 8, &admission, gate, roster, true, true);
+        EXPECT_EQ(retried.released_total, aborted.released_total);
+        EXPECT_EQ(retried.finished, 1);
+        stage.PreparePublication(registry);
+        stage.Commit(registry);
+        stage.Commit(registry);
+        EXPECT_EQ(stage.publications(), 1u);
+        EXPECT_FALSE(roster.contains(corpse));
+        EXPECT_TRUE(roster.contains(frozen));
+        EXPECT_EQ(registry.get<C::DecayComponent>(corpse).nutrient_released_milli, 1000u);
+        const auto after =
+            AI::RunDecompositionStage(registry, 9, &admission, gate, roster, false, true);
+        EXPECT_EQ(after.visited, 1u);
+        EXPECT_EQ(after.finished, 0);
+        EXPECT_EQ(after.released_total, 0u);
+    }
+}
+
+TEST(Decomposition, ElapsedDetachedTraversalStaysBoundedByCandidatePool) {
+    entt::registry registry, detached;
+    const auto corpse = Creature(registry, 4);
+    registry.get<C::CreatureComponent>(corpse).eaten = true;
+    registry.emplace<C::DecayComponent>(corpse).decay_duration = 7;
+    // Unstaged live participants must not be visited by the detached tick.
+    for (int index = 0; index < 63; ++index) {
+        registry.emplace<C::DecayComponent>(registry.create());
+    }
+    const auto& roster = AI::DecompositionParticipants(registry);
+    ASSERT_EQ(roster.size(), 64u);
+    const std::array<RegionKey, 1> due{{{0, 0}}};
+    const std::map<RegionKey, std::uint32_t> windows{{{0, 0}, 8}};
+    const RegionConsumerGate gate(registry, due, W::RegionElapsedTicks(windows));
+    AI::CreatureTickAdmission admission;
+    admission.Capture(registry, gate);
+    ASSERT_EQ(detached.create(corpse), corpse);
+    detached.emplace<C::CreatureComponent>(corpse, registry.get<C::CreatureComponent>(corpse));
+    detached.emplace<C::DecayComponent>(corpse, registry.get<C::DecayComponent>(corpse));
+    std::vector<entt::entity> scratch;
+    const auto stats =
+        AI::RunDetachedDecompositionOnTick(detached, 8, &admission, gate, roster, scratch, true);
+    EXPECT_EQ(stats.visited, 1u);
+    EXPECT_EQ(stats.finished, 1);
+    EXPECT_EQ(stats.released_total, 1000u);
+    EXPECT_EQ(scratch, std::vector<entt::entity>{corpse});
+    EXPECT_EQ(roster.size(), 64u);
+    EXPECT_EQ(registry.get<C::DecayComponent>(corpse).decay_ticks, 0u);
+    const auto repeated =
+        AI::RunDetachedDecompositionOnTick(detached, 9, &admission, gate, roster, scratch, true);
+    EXPECT_EQ(repeated.visited, 0u);
+    EXPECT_EQ(repeated.released_total, 0u);
+    detached.remove<C::DecayComponent>(corpse);
+    EXPECT_EQ(
+        AI::RunDetachedDecompositionOnTick(detached, 10, &admission, gate, roster, scratch, true)
+            .visited,
+        0u);
+    EXPECT_EQ(roster.size(), 64u);
+    // Also exercise a missing candidate through the borrowed-roster traversal.
+    const std::set<entt::entity> selected{corpse};
+    EXPECT_EQ(AI::RunDecompositionOnTick(detached, 11, &admission, gate, &selected, true).visited,
+              1u);
+    EXPECT_EQ(roster.size(), 64u);
+    const std::set<entt::entity> empty;
+    EXPECT_EQ(AI::RunDecompositionStage(registry, 12, &admission, gate, empty, false, true).visited,
+              0u);
+}
+
+TEST(RegionConsumerGate, ElapsedSecondaryPublicationIsBoundedAndRefusesTopologyRemoval) {
+    for (const unsigned unrelated : {0u, 1000u}) {
+        entt::registry registry;
+        for (unsigned index = 0; index < unrelated; ++index)
+            registry.emplace<C::TransformComponent>(registry.create());
+        const auto participant = registry.create();
+        registry.emplace<C::TransformComponent>(participant).position = {8, 0, 8};
+        registry.emplace<C::TerritoryComponent>(participant);
+        EXPECT_FALSE(F::FoliageRegistryStage::HasWork(registry));
+        EXPECT_TRUE(F::FoliageRegistryStage::HasWork(registry, true));
+        F::FoliageRegistryStage stage;
+        const W::ActiveRegionLedger allocator;
+        stage.Begin(registry, allocator, true);
+        EXPECT_LE(stage.entity_visits(), 2u);
+        stage.registry().remove<C::TerritoryComponent>(participant);
+        EXPECT_THROW(stage.PreparePublication(registry), std::runtime_error);
+        stage.Abort();
+        EXPECT_TRUE(registry.all_of<C::TerritoryComponent>(participant));
+        EXPECT_FALSE(registry.all_of<C::TerritoryBiasComponent>(participant));
+        stage.Begin(registry, 1, true);
+        const std::array<RegionKey, 1> due{{{0, 0}}};
+        const std::map<RegionKey, std::uint32_t> windows{{{0, 0}, 1}};
+        const RegionConsumerGate gate(stage.registry(), due, W::RegionElapsedTicks(windows));
+        luminumbra::ai::RunTerritoryOnTick(stage.registry(), 1, nullptr, &gate);
+        const auto before = stage.publication_entity_visits();
+        stage.PreparePublication(registry);
+        EXPECT_FALSE(registry.all_of<C::TerritoryBiasComponent>(participant));
+        stage.Commit(registry);
+        EXPECT_TRUE(registry.all_of<C::TerritoryBiasComponent>(participant));
+        EXPECT_EQ(registry.get<C::TerritoryComponent>(participant).established, 1u);
+        EXPECT_LE(stage.publication_entity_visits() - before, 8u);
+    }
+}
+
+TEST(RegionElapsedTicks, DueTimeBindingClipsPlantBirthsWithoutChangingLegacyAdmission) {
+    entt::registry registry;
+    const auto plant = Plant(registry, 8);
+    const std::array<RegionKey, 1> due{{{0, 0}}};
+    const std::map<RegionKey, std::uint32_t> windows{{{0, 0}, 8}};
+    const RegionConsumerGate legacy(registry, due, W::RegionElapsedTicks(windows));
+    const RegionConsumerGate elapsed(registry, due, W::RegionElapsedTicks(windows), 8);
+    for (const auto birth : {0ull, 1ull, 5ull, 8ull, 9ull}) {
+        registry.get<C::PlantGrowthComponent>(plant).planted_tick = birth;
+        EXPECT_TRUE(elapsed.Allows(plant));
+        EXPECT_EQ(legacy.ElapsedTicks(plant), 8u);
+        const auto expected =
+            birth > 8 ? 0u : static_cast<std::uint32_t>(std::min(8ull, 9ull - birth));
+        EXPECT_EQ(elapsed.ElapsedTicks(plant), expected);
+    }
+    registry.get<C::PlantGrowthComponent>(plant).planted_tick =
+        std::numeric_limits<std::uint64_t>::max();
+    const RegionConsumerGate maximum(
+        registry, due, W::RegionElapsedTicks(windows), std::numeric_limits<std::uint64_t>::max());
+    EXPECT_EQ(maximum.ElapsedTicks(plant), 1u);
+    const std::array<RegionKey, 0> empty{};
+    const RegionConsumerGate frozen(registry, empty, W::RegionElapsedTicks(windows), 8);
+    EXPECT_FALSE(frozen.Allows(plant));
+    EXPECT_EQ(frozen.ElapsedTicks(plant), 0u);
 }

@@ -9,11 +9,39 @@ Checks: >
   misc-*,
   modernize-use-nullptr,
   performance-*,
-  portability-*
+  portability-*,
+  readability-identifier-naming
 WarningsAsErrors: ''
 HeaderFilterRegex: '^(src|include|test)/'
 FormatStyle: file
 CheckOptions:
+  # Types only, matching rule 8 of docs/development/naming.md. Functions,
+  # variables, members, constants and macros are not named here, so they are
+  # not checked.
+  - key: readability-identifier-naming.ClassCase
+    value: 'CamelCase'
+  - key: readability-identifier-naming.StructCase
+    value: 'CamelCase'
+  - key: readability-identifier-naming.EnumCase
+    value: 'CamelCase'
+  - key: readability-identifier-naming.UnionCase
+    value: 'CamelCase'
+  - key: readability-identifier-naming.TypeAliasCase
+    value: 'CamelCase'
+  # Exceptions. Fixed-width numeric aliases in include/luminumbra/core/Types.h.
+  # Standard-library protocol names that containers, allocators and
+  # heterogeneous lookup require in snake_case.
+  - key: readability-identifier-naming.TypeAliasIgnoredRegexp
+    value: '^([iuf](8|16|32|64)|value_type|size_type|difference_type|pointer|const_pointer|reference|const_reference|iterator|const_iterator|iterator_category|allocator_type|key_type|mapped_type|element_type|is_transparent|is_always_equal|propagate_on_container_(copy_assignment|move_assignment|swap))$'
+  # Remove each name here when its rename lands: Rml_UIManager (#1603) and
+  # SHIELD_WorldSystem (#1604). RenderInterface_GL3 is the vendored RmlUi GL3
+  # backend, which keeps its upstream names.
+  - key: readability-identifier-naming.ClassIgnoredRegexp
+    value: '^(SHIELD_WorldSystem|Rml_UIManager|RenderInterface_GL3)$'
+  # Camera_Movement: Camera.h is a hashed input of the committed shader-scene
+  # captures, so renaming it needs a capture regeneration of its own.
+  - key: readability-identifier-naming.EnumIgnoredRegexp
+    value: '^Camera_Movement$'
   - key: bugprone-argument-comment.StrictMode
     value: 'false'
   - key: bugprone-easily-swappable-parameters.MinimumLength

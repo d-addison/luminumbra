@@ -3,6 +3,7 @@
 #include "ecs/EntitySnapshot.h"
 #include "world/WorldStreamingState.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -12,6 +13,39 @@
 #include <vector>
 
 namespace Luminumbra::Persistence {
+
+// Capture selection only; never serialized or folded into authority identity.
+// Unrequested sub-hash slots remain empty. Unknown bits are refused.
+enum class AuthoritySubHashMask : std::uint16_t {
+    None = 0,
+    Terrain = 1u << 0,
+    Mesh = 1u << 1,
+    Water = 1u << 2,
+    Entities = 1u << 3,
+    Wind = 1u << 4,
+    Weather = 1u << 5,
+    Aether = 1u << 6,
+    AetherState = 1u << 7,
+    All = 0xffu
+};
+constexpr AuthoritySubHashMask operator|(AuthoritySubHashMask lhs, AuthoritySubHashMask rhs) {
+    return static_cast<AuthoritySubHashMask>(static_cast<std::uint16_t>(lhs) |
+                                             static_cast<std::uint16_t>(rhs));
+}
+constexpr bool RequestsSubHash(AuthoritySubHashMask requested, AuthoritySubHashMask slot) {
+    return (static_cast<std::uint16_t>(requested) & static_cast<std::uint16_t>(slot)) != 0;
+}
+constexpr bool IsValidSubHashMask(AuthoritySubHashMask requested) {
+    return (static_cast<std::uint16_t>(requested) &
+            ~static_cast<std::uint16_t>(AuthoritySubHashMask::All)) == 0;
+}
+// Optional caller-owned additive work diagnostic. Counts elements when mesh arrays are
+// actually materialized as JSON, across streamed and sub-hash projections in a capture.
+struct AuthorityHashWork {
+    std::size_t serialized_mesh_elements = 0;
+    // Wind/weather/aether/state hash evaluations performed by GameSession.
+    std::size_t runtime_hashes = 0;
+};
 
 struct WorldPersistenceRoundtripCheck {
     std::string name;
@@ -108,6 +142,25 @@ std::string SerializeChunkAuthoritySnapshotJson(const Chunk& chunk, bool omit_wa
 // below accepts this form and the plain-JSON form.
 // Optional process-local proof of the integer water grid contract, captured while encoding.
 std::string SerializeChunkRecordPayloadJson(const Chunk& chunk, bool* strict_water_valid = nullptr);
+// Allocation-free validation using the saved water grid, mirror and scalar rules.
+// Dormant and Off states retain bounded arrays independently of their resolution.
+bool HasValidWaterPersistenceState(const Chunk& chunk);
+// Decodes the same snapshot contract without boxing terrain samples as JSON values.
+// The const diagnostic counts samples decoded directly in the last successful load;
+// it is zero after failure or when a noncanonical input needs the general decoder.
+class WorldStreamingSnapshotDecoder {
+public:
+    bool load(const std::string& json_text,
+              WorldStreamingState& out_state,
+              std::vector<std::string>& errors,
+              const ChunkAuthorityLoadPolicy& authority = {});
+    [[nodiscard]] std::size_t direct_terrain_samples() const {
+        return m_directTerrainSamples;
+    }
+
+private:
+    std::size_t m_directTerrainSamples = 0;
+};
 bool LoadWorldStreamingStateSnapshotJson(const std::string& json_text,
                                          WorldStreamingState& out_state,
                                          std::vector<std::string>& errors,
@@ -119,15 +172,16 @@ bool ValidateWorldStreamingChunkFormatJson(const std::string& chunk_json,
 // Nonzero cursors append |waterSimCursor:v1: and a uint64 little-endian value
 // to the canonical bytes. Zero/absent appends nothing, preserving legacy hashes.
 std::string ComputeWorldStreamingStateHash(const WorldStreamingState& state,
-                                           std::uint64_t water_sim_cursor = 0);
+                                           std::uint64_t water_sim_cursor = 0,
+                                           AuthorityHashWork* work = nullptr);
 
 // Active-region freeze identity: voxel/material and water solver contents only.
 // Caller filters incomplete live/parked inputs; durable edited records allow every lifecycle.
 // Lifecycle, collider and render bookkeeping are excluded. Legacy hashes and
 // persistence continue to use their existing projections.
 // Incremental version of the same canonical region_content_v2 JSON projection.
-// Append authoritative chunks in strictly increasing id order. Only one chunk's
-// JSON is materialized at a time, including when reading a large durable region.
+// Append authoritative chunks in strictly increasing id order. Canonical bytes are
+// emitted directly, including when reading a large durable region.
 class RegionContentHasher {
 public:
     explicit RegionContentHasher(bool diagnostics = false);
@@ -214,7 +268,9 @@ struct WorldStreamingStateSubHashes {
 // entities field is left empty.
 WorldStreamingStateSubHashes
 ComputeWorldStreamingStateSubHashes(const WorldStreamingState& state,
-                                    std::uint64_t water_sim_cursor = 0);
+                                    std::uint64_t water_sim_cursor = 0,
+                                    AuthoritySubHashMask requested = AuthoritySubHashMask::All,
+                                    AuthorityHashWork* work = nullptr);
 
 // Overload that also fills the entities sub-hash from a serialized ECS entity
 // snapshot (the canonical SerializeEntityRegistrySnapshotJson output), checksummed
@@ -223,7 +279,33 @@ ComputeWorldStreamingStateSubHashes(const WorldStreamingState& state,
 WorldStreamingStateSubHashes
 ComputeWorldStreamingStateSubHashes(const WorldStreamingState& state,
                                     const std::string& entity_snapshot_json,
-                                    std::uint64_t water_sim_cursor = 0);
+                                    std::uint64_t water_sim_cursor = 0,
+                                    AuthoritySubHashMask requested = AuthoritySubHashMask::All,
+                                    AuthorityHashWork* work = nullptr);
+
+// Test-only canonical encoding oracles. Production captures never call the tree builders.
+// Byte diagnostics contain StableDump's final newline, before the water cursor suffix.
+std::string ComputeWorldStreamingStateHash_for_testing(const WorldStreamingState& state,
+                                                       std::uint64_t water_sim_cursor,
+                                                       AuthorityHashWork* work = nullptr,
+                                                       std::string* canonical_bytes = nullptr);
+WorldStreamingStateSubHashes ComputeWorldStreamingStateSubHashes_for_testing(
+    const WorldStreamingState& state,
+    std::uint64_t water_sim_cursor,
+    AuthoritySubHashMask requested,
+    AuthorityHashWork* work = nullptr,
+    std::array<std::string, 4>* canonical_bytes = nullptr);
+// Slots are world, terrain, mesh, water; unrequested subsystem slots are empty.
+std::array<std::string, 4> CanonicalAuthorityBytes_for_testing(const WorldStreamingState& state,
+                                                               AuthoritySubHashMask requested);
+std::string CanonicalAuthorityString_for_testing(const std::string& text);
+// Region content, terrain and water diagnostic values from the original JSON projection.
+std::array<std::uint64_t, 3> RegionContentValues_for_testing(const WorldStreamingState& state);
+std::vector<std::string> UnclassifiedChunkFields_for_testing(std::string_view additional_field);
+// The sorted serialized-field inventory the canonical authority writer iterates.
+std::vector<std::string> ChunkSerializedFieldInventory_for_testing();
+// Sorted keys the reference JSON serializer emits for one chunk, nested members as "parent.child".
+std::vector<std::string> ChunkEmittedKeys_for_testing(const Chunk& chunk, bool preserve_authority);
 
 // Append-only runtime hash order; shared with the production server runner.
 std::string ComposeWorldHash(const std::string& chunk_hash,

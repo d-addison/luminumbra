@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from validate_visual_catalog import CATALOG, FAMILIES, ROOT, read_json, summary, validate
 
 
@@ -35,7 +37,11 @@ def files(catalog: dict) -> dict[str, str]:
                      f"Execution: **{row['execution_state']}**. Approval: **{row['approval']['state']}**.", "",
                      "Fixture: " + row["fixture"]["description"], "", "Source links:", ""]
             if row["fixture"]["source_paths"]:
-                page += [f"- [{p}](https://github.com/d-addison/luminumbra/blob/{row['reconciliation']['source_commit']}/{p})" for p in row["fixture"]["source_paths"]]
+                reconciliation = row["reconciliation"]
+                for p in row["fixture"]["source_paths"]:
+                    old = reconciliation.get("source_paths_at_commit", {}).get(p, p)
+                    link = f"- [{old}](https://github.com/d-addison/luminumbra/blob/{reconciliation['source_commit']}/{old})"
+                    page.append(link + (f" (now `{p}`)" if old != p else ""))
             else:
                 page += ["- Missing: this fixture still needs implementation and a reproducible producer."]
             page += ["", "Required variants:", ""]

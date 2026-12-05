@@ -103,7 +103,12 @@ struct RegionRejections {
 struct RegionSchedule {
     std::uint64_t tick = 0, work = 0;
     std::vector<RegionKey> due; // Unique keys in scheduler rank/proximity order.
+    // Runtime-only rollback stamps parallel to due, bounded by kMaxRegions.
+    // Neither these stamps nor the schedule result enter persistence or hashes.
+    std::vector<std::uint64_t> prior_ticks;
     std::vector<RegionTransition> transitions;
+    // Runtime-only retention delta, bounded by kMaxRegions; never encoded or hashed.
+    std::vector<RegionKey> evicted;
     RegionRejections rejected;
     std::string digest;
     // Measurement hook: ledger record count after retention ran this tick.
@@ -256,6 +261,17 @@ public:
     // stamps, so a saved frozen_at cannot cause catch-up twice. Commits last_ticked to tick(),
     // including a thaw between Reduced due phases, so consumers cannot replay that window.
     bool acknowledge_resume(const RegionKey& key, std::uint64_t frozen_at);
+    // Restore an unpublished window's prior stamp, or advance it after payload
+    // publication. Unknown/frozen records and ticks past tick() refuse unchanged.
+    bool set_foliage_tick(RegionKey key, std::uint64_t tick) noexcept {
+        const auto found = m_records.find(key);
+        if (found == m_records.end() || found->second.state == RegionState::Frozen ||
+            tick > m_tick) {
+            return false;
+        }
+        found->second.last_ticked = tick;
+        return true;
+    }
     using EnergyAges = std::map<RegionKey, std::uint64_t>;
     [[nodiscard]] const EnergyAges& energy_ages() const noexcept {
         return m_energyAges;
@@ -293,6 +309,14 @@ public:
     // Activate and wake a consumer-owned region without a persistent terrain edit.
     // The consumer must retain it through the scheduler's ownership probe.
     void activate_owned(RegionKey key, const WorldClock& clock);
+    // Stage a bounded, sorted unique owner set without waking existing records. New
+    // records start at tick(), with no historical resume window. Empty input discards
+    // pending adoption. Register preparation reserves the combined envelope capacity.
+    // Refusal leaves both live records and the previous preparation unchanged.
+    bool prepare_owner_adoption(std::span<const RegionKey> owners);
+    // Publish prepared owners only after successful register preparation, on the same
+    // owner thread. Transfers preallocated nodes; existing records stay untouched.
+    void commit_owner_adoption() noexcept;
     // Wake an edited owner, retaining matching materialized-completion stamps
     // while frozen_at still identifies an unacknowledged resume.
     void mark_edited(RegionKey key, const WorldClock& clock);
@@ -338,6 +362,12 @@ public:
              std::span<const RegionWork> work = {},
              const DurableDigest& durable_digest = {},
              const OwnershipProbe& owned = {});
+    // The retained runtime result supports rollback even if copying schedule()
+    // to a consumer throws. Null before scheduling; valid until the next call.
+    [[nodiscard]] const RegionSchedule* last_schedule() const noexcept;
+    // Const diagnostic: cumulative comparisons maintaining runtime priority order.
+    // An unchanged rank/proximity/membership adds zero; never persisted or hashed.
+    [[nodiscard]] std::uint64_t priority_comparisons() const noexcept;
     [[nodiscard]] std::string canonical_bytes() const;
     // Throws std::length_error if the envelope would exceed kMaxFileBytes.
     [[nodiscard]] std::string encode() const;
@@ -346,9 +376,6 @@ public:
 
 private:
     void swap(ActiveRegionLedger& other) noexcept;
-    // Drops idle, unowned, non-pinned, unedited, unpopulated records with no water cursor,
-    // energy age, water debt or completed work, including records due in the current schedule.
-    void evict_idle(const WorldClock& clock, const OwnershipProbe& owned);
     ActiveRegionRecord& activate(RegionKey key, const WorldClock& clock);
     void visit(const Vec3& anchor, const WorldClock& clock, RegionRejections& rejected);
     std::string payload(bool observational) const;

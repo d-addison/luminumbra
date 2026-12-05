@@ -1,7 +1,15 @@
 #version 450 core
 #include "far_world_position.glsl"
 #include "config_constants.gen.glsl"
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+layout(location = 0)
+#endif
 out vec4 FragColor;
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+layout(location = 1) out vec4 DiagnosticContribution;
+uniform int u_contributionMode;
+vec3 diagnosticLightSpecular = vec3(0.0);
+#endif
 
 in vec2 TexCoords;
 
@@ -143,7 +151,7 @@ uniform vec2  u_screenSize;            // pixels
 // nothing here writes back into the sim (regression contract, one-way). directSun is
 // scaled by (1 - cloudShadow(worldPos)) so cloud cores throw crawling terrain
 // shadows that drift with the SAME wind scroll as the sky-dome clouds. The fbm/
-// hash/cloudCoverageAt trio below is byte-identical to enhanced_skybox.frag so the
+// hash/cloudCoverageAt trio below is byte-identical to skybox.frag so the
 // dome cloud and its ground shadow stay registered (GLSL has no shared includes).
 //   u_cloudShadowEnabled  - 0 disables the sample entirely (zero added cost)
 //   u_cloudScrollOffset   - wind * tick-phase, world metres (matches the dome)
@@ -162,9 +170,23 @@ uniform vec3  u_cloudSunDir = vec3(0.0, -1.0, 0.0);
 
 const float PI = 3.14159265359;
 
-// ---  cloud coverage field (MUST match enhanced_skybox.frag verbatim) ---
+// ---  cloud coverage field (MUST match skybox.frag verbatim) ---
 float cloud_hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
+    // exact: the same corner always hashes to the same value whichever cell asks for
+    // it. The previous fract(sin(dot(p, k)) * 43758.5) hash was ill-conditioned: the
+    // same corner reached from two neighbouring cells could differ, and with every
+    // octave sharing the lattice line at p = 0 the errors stacked into a hard vertical
+    // seam in the dome clouds and zig-zag steps elsewhere (issue 1536).
+    uvec2 v = uvec2(ivec2(floor(p)));
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    return float(v.x >> 8u) * (1.0 / 16777216.0);
 }
 float cloud_noise(vec2 p) {
     vec2 i = floor(p);
@@ -190,7 +212,7 @@ float cloud_fbm(vec2 p, int octaves) {
 float cloudCoverageAt(vec2 worldXZ) {
     // larger cloud clusters (~2400 m feature scale, was 1200) for bolder,
     // more pronounced cloud masses + their cast shadows. MUST stay identical to
-    // enhanced_skybox.frag::cloudCoverageAt so the dome cloud and its ground
+    // skybox.frag::cloudCoverageAt so the dome cloud and its ground
     // shadow remain registered.
     vec2 p = (worldXZ + u_cloudScrollOffset) * (1.0 / 2400.0);
     float base = cloud_fbm(p, 5);
@@ -295,6 +317,54 @@ vec3 environmentBrdf(float NdotV, vec3 F0, float roughness) {
     vec2 AB = texture(u_environmentBrdf, (coordinate * 63.0 + 0.5) / 64.0).rg;
     return clamp(F0 * AB.x + AB.y, vec3(0.0), vec3(1.0));
 }
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+// Written only by the actual production selector/projection below. Bypassed receivers
+// (studio/far surfaces) retain -2: never pretend they sampled a cascade.
+vec3 diagnosticCascade = vec3(-2.0);
+vec3 diagnosticShadowUv = vec3(-2.0);
+vec3 diagnosticDpdx;
+vec3 diagnosticDpdy;
+bool diagnosticQuadValid;
+bool diagnosticShadowObserved = false;
+
+// A paired lane can sit one texel outside an odd-sized target. Clamped sampling
+// would make that lane look like a valid edge texel, so reject it by position.
+bool diagnosticUvInsideTarget(vec2 uv) {
+    return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
+}
+
+bool diagnosticPositionAt(vec2 uv, inout vec3 position) {
+    bool reconstructed = farWorldPosition(gPosition, u_sceneDepth, uv, position);
+    // Legacy storage reports success for cleared sky texels as well.
+    return diagnosticUvInsideTarget(uv) && reconstructed && !any(isnan(position)) &&
+        !any(isinf(position)) && dot(position, position) >= 1e-8;
+}
+#endif
+// Interpolate visibility after comparison, never the stored depths. The
+// separable four by four box needs only 25 nearest-depth taps. Fractional
+// edge weights remove texel-sized steps without increasing the surface budget.
+float filteredShadow(vec3 projected, int cascadeIndex, float bias) {
+    if (any(lessThan(projected, vec3(0.0))) || any(greaterThan(projected, vec3(1.0)))) {
+        return 1.0;
+    }
+    const int WIDTH = 4;
+    vec2 size = vec2(textureSize(u_shadowCascades, 0).xy);
+    vec2 texelPosition = projected.xy * size;
+    vec2 phase = fract(texelPosition);
+    vec2 base = floor(texelPosition) - vec2(float(WIDTH / 2));
+    float visibility = 0.0;
+    for (int x = 0; x <= WIDTH; ++x) {
+        float wx = x == 0 ? 1.0 - phase.x : (x == WIDTH ? phase.x : 1.0);
+        for (int y = 0; y <= WIDTH; ++y) {
+            float wy = y == 0 ? 1.0 - phase.y : (y == WIDTH ? phase.y : 1.0);
+            vec2 uv = (base + vec2(x, y) + 0.5) / size;
+            float depth = texture(u_shadowCascades, vec3(uv, cascadeIndex)).r;
+            visibility += wx * wy * (projected.z - bias > depth ? 0.0 : 1.0);
+        }
+    }
+    return visibility / float(WIDTH * WIDTH);
+}
+
 float CalculateShadow(vec3 fragPos, vec3 normal, vec3 lightDir, float viewDepth) {
     // 1. Determine which cascade to use in a branchless way
     int cascadeIndex = 0;
@@ -306,8 +376,39 @@ float CalculateShadow(vec3 fragPos, vec3 normal, vec3 lightDir, float viewDepth)
     vec4 fragPosLightSpace = u_lightSpaceMatrices[cascadeIndex] * vec4(fragPos, 1.0);
     vec3 projCoords = fragPosLightSpace.xyz / fragPosLightSpace.w;
     projCoords = projCoords * 0.5 + 0.5;
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+    // The sun call observes the production cascade before the optional moon call.
+    if (!diagnosticShadowObserved) {
+        diagnosticShadowObserved = true;
+        diagnosticCascade = vec3(float(cascadeIndex), projCoords.xy);
+        if (diagnosticQuadValid) {
+            vec2 shadowSize = vec2(textureSize(u_shadowCascades, 0).xy);
+            vec4 lightDx = u_lightSpaceMatrices[cascadeIndex] * vec4(fragPos + diagnosticDpdx, 1.0);
+            vec4 lightDy = u_lightSpaceMatrices[cascadeIndex] * vec4(fragPos + diagnosticDpdy, 1.0);
+            vec2 uvDx = (lightDx.xy / lightDx.w) * 0.5 + 0.5 - projCoords.xy;
+            vec2 uvDy = (lightDy.xy / lightDy.w) * 0.5 + 0.5 - projCoords.xy;
+            float footprint = max(length(uvDx * shadowSize), length(uvDy * shadowSize));
+            diagnosticShadowUv = vec3(projCoords.xy, log2(max(footprint, 1e-8)));
+        }
+        // Observe full light-frustum coverage without changing production sampling.
+        bool insideSelected = fragPosLightSpace.w != 0.0 &&
+            all(greaterThanEqual(projCoords, vec3(0.0))) && all(lessThanEqual(projCoords, vec3(1.0)));
+        if (!insideSelected) {
+            bool insideAny = false;
+            for (int candidate = 0; candidate < 4; ++candidate) {
+                vec4 light = u_lightSpaceMatrices[candidate] * vec4(fragPos, 1.0);
+                vec3 projected = (light.xyz / light.w) * 0.5 + 0.5;
+                insideAny = insideAny || (light.w != 0.0 && projected.z >= 0.0 && projected.z <= 1.0 &&
+                    projected.x >= 0.0 && projected.x <= 1.0 &&
+                    projected.y >= 0.0 && projected.y <= 1.0);
+            }
+            diagnosticCascade = vec3(insideAny ? -1.0 : -3.0);
+            if (diagnosticQuadValid) diagnosticShadowUv = diagnosticCascade;
+        }
+    }
+#endif
 
-    if(projCoords.z > 1.0 || projCoords.x < 0.0 || projCoords.x > 1.0 || projCoords.y < 0.0 || projCoords.y > 1.0) {
+    if(projCoords.z < 0.0 || projCoords.z > 1.0 || projCoords.x < 0.0 || projCoords.x > 1.0 || projCoords.y < 0.0 || projCoords.y > 1.0) {
         // Outside the last cascade's light frustum: no shadow information
         // exists, so treat the fragment as LIT (standard CSM out-of-range
         // convention). Returning 0.0 here rendered everything beyond the
@@ -317,21 +418,8 @@ float CalculateShadow(vec3 fragPos, vec3 normal, vec3 lightDir, float viewDepth)
     }
 
     // 3. PCF (Percentage-Closer Filtering)
-    float currentDepth = projCoords.z;
-    float shadow = 0.0;
     float bias = max(0.005 * (1.0 - dot(normal, lightDir)), 0.001);
-    vec2 texelSize = 1.0 / vec2(textureSize(u_shadowCascades, 0).xy);
-
-    // 5x5 PCF (25 taps) for softer shadow edges / less harsh terminators than the
-    // prior 3x3. Cheap in this pass (lighting is ~0.15 ms); soft contact shadows
-    // read far more naturally than the hard 3x3 step.
-    for(int x = -2; x <= 2; ++x) {
-        for(int y = -2; y <= 2; ++y) {
-            float pcfDepth = texture(u_shadowCascades, vec3(projCoords.xy + vec2(x, y) * texelSize, cascadeIndex)).r;
-            shadow += currentDepth - bias > pcfDepth ? 1.0: 0.0;
-        }
-    }
-    return 1.0 - (shadow / 25.0);
+    return filteredShadow(projCoords, cascadeIndex, bias);
 }
 // sample the tinted transmission at the SAME cascade
 // projection CalculateShadow uses. Out-of-range = white (no tint information),
@@ -349,7 +437,7 @@ vec3 SampleShadowTint(vec3 fragPos, float viewDepth) {
     vec4 fragPosLightSpace = u_lightSpaceMatrices[cascadeIndex] * vec4(fragPos, 1.0);
     vec3 projCoords = fragPosLightSpace.xyz / fragPosLightSpace.w;
     projCoords = projCoords * 0.5 + 0.5;
-    if (projCoords.z > 1.0 || projCoords.x < 0.0 || projCoords.x > 1.0 ||
+    if (projCoords.z < 0.0 || projCoords.z > 1.0 || projCoords.x < 0.0 || projCoords.x > 1.0 ||
         projCoords.y < 0.0 || projCoords.y > 1.0) {
         return vec3(1.0);
     }
@@ -381,14 +469,24 @@ vec3 CalculateLightContribution(vec3 L, vec3 V, vec3 N, vec3 F0, vec3 albedo, fl
     // Optimized specular calculation
     vec3 specular = (NDF * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
 
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+    diagnosticLightSpecular = specular * radiance * NdotL;
+#endif
     return (kD * albedo / PI + specular) * radiance * NdotL;
 }
 
 // Long-range sky visibility via an upward view-space ray-march against the
 // G-buffer. Returns 1.0 = fully open to the sky, -> u_caveAmbientFloor when the
-// fragment is roofed over (cave/overhang). Cheap: u_caveSkySteps depth taps.
+// fragment is roofed over (cave/overhang). At most 32 march position taps plus
+// 8 ordinary refinement and 8 independent recovery position lookups: at most
+// 48. For n = min(u_caveSkySteps, 32), the tight bound is n + 8 when n <= 2,
+// otherwise n + 16; nonpositive distance, thickness or steps perform zero reads.
+// Both refinement budgets are global to this march, independent of thickness.
 // Only called when u_caveAmbientOcclusion > 0.5 (see main); zero cost when OFF.
 float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
+    if (u_caveSkyMaxDist <= 0.0 || u_caveThickness <= 0.0 || u_caveSkySteps <= 0) {
+        return 1.0;
+    }
     // Sky direction in VIEW space (world +Y rotated by the view rotation). The
     // upper-left 3x3 of u_inverseView maps view->world; its transpose maps the
     // world up vector into view space.
@@ -396,32 +494,119 @@ float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
     vec3 skyDirView = normalize(transpose(mat3(u_inverseView)) * worldUp);
     // Start a bit off the surface along the normal to avoid self-occlusion, then
     // march toward the sky. Sample the G-buffer view-space position; if a sampled
-    // surface is CLOSER to the eye than the ray point by more than u_caveThickness,
-    // the ray is blocked.
+    // surface lies just in front of the ray point within u_caveThickness, the
+    // ray is blocked. More distant foreground geometry is unrelated to the ray.
     vec3 ro = viewPosFrag + viewNrm * 0.05;
     float occluded = 0.0;
-    float stepLen = u_caveSkyMaxDist / float(max(u_caveSkySteps, 1));
+    int steps = min(u_caveSkySteps, 32);
+    float stepLen = u_caveSkyMaxDist / float(steps);
+    // The shaded fragment supplies a known-open start without another read.
+    bool previousValid = true;
+    float previousDistance = 0.0;
+    float previousDepthGap = 0.0;
+    int refinementTaps = 0;
+    int recoveryTaps = 0;
     for (int s = 1; s <= 32; ++s) {
-        if (s > u_caveSkySteps) break;          // dynamic bound (const loop cap)
-        vec3 p = ro + skyDirView * (stepLen * float(s));
+        if (s > steps) break;
+        float distanceAlongRay = stepLen * float(s);
+        vec3 p = ro + skyDirView * distanceAlongRay;
         // Project to screen.
         vec4 clip = u_projection * vec4(p, 1.0);
         if (clip.w <= 0.0) break;               // behind eye -> stop
         vec2 uv = (clip.xy / clip.w) * 0.5 + 0.5;
         if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break; // off-screen = treat as open
         vec3 sampPos = vec3(0.0);
-        if (!farWorldPosition(gPosition, u_sceneDepth, uv, sampPos)) continue;
+        bool valid = farWorldPosition(gPosition, u_sceneDepth, uv, sampPos);
         // gPosition is 0 where nothing was rendered (sky); skip those (open).
-        if (dot(sampPos, sampPos) < 1e-6) continue;
+        if (!valid || dot(sampPos, sampPos) < 1e-6) {
+            previousValid = false;
+            previousDistance = distanceAlongRay;
+            continue;
+        }
         // The ray point p and the stored surface sampPos share the same screen
         // pixel. If the stored surface is in FRONT of the ray sample (closer to
         // the eye) within the thickness band, a ceiling/overhang occludes this
         // upward sample.
-        float rayDepth  = length(p);
-        float surfDepth = length(sampPos);
-        if (surfDepth < rayDepth - 0.05 && (rayDepth - surfDepth) < u_caveSkyMaxDist) {
-            // Weight nearer occluders more (closer ceiling = darker).
-            occluded = max(occluded, 1.0 - float(s - 1) / float(u_caveSkySteps));
+        float depthGap = length(p) - length(sampPos);
+        bool crossing = previousValid && previousDepthGap <= 0.05 && depthGap > 0.05;
+        // An empty coarse tap supplies an open endpoint, but only overhead
+        // geometry may start recovery. Save the endpoint before advancing it.
+        bool emptyCrossing = !previousValid && depthGap > 0.05 &&
+            dot(sampPos - ro, skyDirView) > 0.0;
+        float frontDistance = previousDistance;
+        float backDistance = distanceAlongRay;
+        previousValid = true;
+        previousDistance = distanceAlongRay;
+        previousDepthGap = depthGap;
+        // Resolve every front-to-back bracket with the same fixed bisection,
+        // independent of thickness. Stopping on entry into the thickness band
+        // would make its outer edge select a different occlusion strength.
+        // Silhouettes must still supply an observed sample inside the band.
+        // Preserve every observed in-band coarse endpoint: refinement may
+        // replace it with unrelated foreground before missing data stops it.
+        if ((crossing || emptyCrossing) && depthGap < u_caveThickness) {
+            float distanceWeight = 1.0 - clamp(length(sampPos - ro) / u_caveSkyMaxDist, 0.0, 1.0);
+            float thicknessWeight = 1.0 - smoothstep(0.5 * u_caveThickness, u_caveThickness, depthGap);
+            occluded = max(occluded, distanceWeight * thicknessWeight);
+        }
+        if (crossing || emptyCrossing) {
+            bool originBracket = s == 1 || emptyCrossing;
+            for (int refinement = 0; refinement < 8; ++refinement) {
+                if (emptyCrossing ? recoveryTaps >= 8 : refinementTaps >= 8) break;
+                float midpoint = 0.5 * (frontDistance + backDistance);
+                vec3 refinedPoint = ro + skyDirView * midpoint;
+                vec4 refinedClip = u_projection * vec4(refinedPoint, 1.0);
+                if (refinedClip.w <= 0.0) break;
+                vec2 refinedUv = (refinedClip.xy / refinedClip.w) * 0.5 + 0.5;
+                if (refinedUv.x < 0.0 || refinedUv.x > 1.0 || refinedUv.y < 0.0 || refinedUv.y > 1.0) break;
+                vec3 refinedPosition = vec3(0.0);
+                if (emptyCrossing) {
+                    ++recoveryTaps;
+                } else {
+                    ++refinementTaps;
+                }
+                if (!farWorldPosition(gPosition, u_sceneDepth, refinedUv, refinedPosition) ||
+                    dot(refinedPosition, refinedPosition) < 1e-6) {
+                    // The origin is already known open even when the first
+                    // interval projects onto sky before reaching the ceiling.
+                    // Once the open side has geometry, a hole invalidates it.
+                    if (originBracket) {
+                        frontDistance = midpoint;
+                        continue;
+                    }
+                    break;
+                }
+                float refinedGap = length(refinedPoint) - length(refinedPosition);
+                // Below-origin foreground cannot replace an overhead recovery
+                // endpoint, including when viewing elevated geometry from below.
+                if (emptyCrossing && refinedGap > 0.05 &&
+                    dot(refinedPosition - ro, skyDirView) <= 0.0) {
+                    if (originBracket) {
+                        frontDistance = midpoint;
+                        continue;
+                    }
+                    break;
+                }
+                if (refinedGap <= 0.05) {
+                    frontDistance = midpoint;
+                    originBracket = false;
+                } else {
+                    backDistance = midpoint;
+                    sampPos = refinedPosition;
+                    depthGap = refinedGap;
+                }
+            }
+            // Missing data or an exhausted budget retains the last observed
+            // back-side sample; neither condition changes selection at thickness.
+        }
+        if (depthGap > 0.05 && depthGap < u_caveThickness) {
+            // A foreground silhouette is not a ceiling along this ray. Limit
+            // hits to the configured depth band, not the entire march length.
+            // Use the observed distance instead of the discrete march index so
+            // foliage cannot stamp eight constant-strength bands on the ground.
+            float distanceWeight = 1.0 - clamp(length(sampPos - ro) / u_caveSkyMaxDist, 0.0, 1.0);
+            float thicknessWeight = 1.0 - smoothstep(0.5 * u_caveThickness, u_caveThickness, depthGap);
+            occluded = max(occluded, distanceWeight * thicknessWeight);
         }
     }
     // occluded in [0,1]; map to a sky-visibility multiplier in [floor,1].
@@ -429,6 +614,33 @@ float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
 }
 
 void main() {
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+    {
+        // Use the same position backend as lighting, before any receiver can return
+        // or bypass shadows. All quad lanes reach the world-position derivatives.
+        vec3 diagnosticViewPos = vec3(0.0);
+        bool diagnosticValid = diagnosticPositionAt(TexCoords, diagnosticViewPos);
+        vec3 FragPos = vec3(u_inverseView * vec4(diagnosticViewPos, 1.0));
+        diagnosticDpdx = dFdx(FragPos);
+        diagnosticDpdy = dFdy(FragPos);
+        // Pair each quad column before differentiating across columns: direct
+        // validity derivatives alone cannot see an invalid diagonal neighbour.
+        float diagnosticNeighbourOffset = 1.0 - 2.0 * mod(floor(gl_FragCoord.y), 2.0);
+        vec2 diagnosticNeighbourUv = TexCoords + dFdyFine(TexCoords) * diagnosticNeighbourOffset;
+        vec3 diagnosticNeighbourPos = vec3(0.0);
+        bool diagnosticNeighbourValid = diagnosticPositionAt(diagnosticNeighbourUv, diagnosticNeighbourPos);
+        float diagnosticColumnValid = float(diagnosticValid && diagnosticNeighbourValid);
+        float diagnosticValidityDx = dFdxFine(diagnosticColumnValid);
+        diagnosticQuadValid = diagnosticColumnValid == 1.0 && diagnosticValidityDx == 0.0;
+    }
+    // Alpha zero is explicit unsupported, including every early return / sky texel.
+    DiagnosticContribution = vec4(0.0);
+    vec3 diagnosticSun = vec3(0.0);
+    vec3 diagnosticMoon = vec3(0.0);
+    vec3 diagnosticLighting = vec3(0.0);
+    vec3 diagnosticSpecular = vec3(0.0);
+    float diagnosticShadow = 1.0;
+#endif
     if (u_staticStudio != 0 && texture(u_sceneDepth, TexCoords).r == 0.0) {
         FragColor = vec4(u_studioBackground, 0.0);
         return;
@@ -527,15 +739,26 @@ void main() {
     Lo += CalculateLightContribution(L_sun, V, Normal, F0, Albedo, Metallic, a2, k, sunRadiance)
           * shadow * (1.0 - cloud_shadow) * shadowTint;
 
-    //  moonlight (owner: "there should be some brightness from the moon"):
-    // a dim cool directional fill so night terrain reads as FORMED (directional
-    // N.L gives contrast/detail) rather than a flat near-black sheet. Derived
-    // entirely from the (working) sun uniforms: the moon is the anti-sun, and it
-    // ramps in as the sun color fades to ~0 below the horizon (see L_moon below
-    // for the direction). Diffuse-only + unshadowed (moonlight is soft; we
-    // avoid a second shadow pass). u_sun.color is already x-transmittance scaled.
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+    diagnosticSun = Lo;
+    diagnosticLighting = (sunRadiance / PI) * max(dot(Normal, L_sun), 0.0)
+        * shadow * (1.0 - cloud_shadow) * shadowTint;
+    diagnosticSpecular = diagnosticLightSpecular * shadow * (1.0 - cloud_shadow) * shadowTint;
+    diagnosticShadow = shadow;
+#endif
+    // Cool lunar key and sky fill share phase, horizon attenuation and colour.
+    // Preserve the directional cascade shadows as the solar key fades out.
     float sunLum = max(u_sun.color.r, max(u_sun.color.g, u_sun.color.b));
     float nightFactor = 1.0 - smoothstep(0.0, 0.06, sunLum); // ~0 day -> ~1 night
+    // Lunar adaptation removes 40% of material chroma, preserving recognisable
+    // soil and grass hues at the same reflectance luminance under the cool key.
+    const float kMoonAlbedoDesaturation = 0.40;
+    vec3 moonAlbedo = mix(Albedo, vec3(dot(Albedo, vec3(0.2126, 0.7152, 0.0722))),
+                          kMoonAlbedoDesaturation);
+    // Radiance already includes the moon's smooth horizon gate. An absent key
+    // or zero lunar phase retains the existing ambient, including its floor.
+    float moonAmbientWeight = nightFactor * clamp(u_moonIllum, 0.0, 1.0) *
+        clamp(max(u_moonRadiance.r, max(u_moonRadiance.g, u_moonRadiance.b)), 0.0, 1.0);
     if (u_staticStudio == 0 && nightFactor > 0.001) {
         // MoonGeometry supplies a ray-travel direction too. Use its opposite for
         // lighting, matching foliage and the cascade camera convention.
@@ -550,27 +773,18 @@ void main() {
         // A FULL moon throws PROPER, crisp cast shadows (floor ~0.25 -> shadows read as real
         // directional contrast, DayZ bright-night feel); toward NEW moon the moon is too dim
         // to cast hard shadow, so the floor lifts (~0.7) and shadows fade out gracefully
-        // rather than crushing the already-dark scene to black. (Was a flat 0.5.)
+        // rather than crushing the already-dark scene to black.
         float moonShadowFloor = mix(0.70, 0.25, u_moonIllum);
         if (!isFarSurface) moonShadow = mix(moonShadowFloor, 1.0, moonShadow);
-        // Cool moonlight key. Brighter than the old fill so a moonlit night is
-        // clearly NAVIGABLE (form + value), but obviously cooler + dimmer than day.
-        // Terrain albedos are dark (linear ~0.01-0.07), so the albedo*radiance
-        // product needs a strong cool key to lift night ground to a moonlit tone.
-        //  rendering: scaled by u_moonIllum (lunar phase) -> a full moon is a
-        // proper light source, a new moon barely lights the ground (the two night modes).
-        // Moon key COLOUR now comes from u_moonRadiance (its dedicated C++ channel, ).
-        const float kMoonKeyScale = 1.5; // overall full-moon brightness lever (DayZ-style navigable night)
+        // The CPU radiance includes horizon attenuation; apply lunar phase once.
+        // Dim lunar irradiance preserves ground detail without a daylight wash.
+        const float kMoonKeyScale = 0.16;
         float moonKey = nightFactor * kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE;
         vec3 moonRadiance = u_moonRadiance * moonKey;
-        // WRAPPED Lambert: an overhead midnight moon gives camera-facing SLOPES
-        // NdotL~0, which left them pure black (the night ambient sits on the wrong
-        // hemisphere to fill them). A modest wrap (NdotL*0.6+0.25) lets the moon
-        // softly fill slopes + undersides so the night is NAVIGABLE, while the low
-        // floor + cast-shadow term keep it clearly NIGHT (dim, directional) not a
-        // flat day-bright wash.
+        // Wrapped Lambert softly fills camera-facing slopes and undersides;
+        // the low wrap floor and cast shadows retain dim directional contrast.
         float moonWrap = NdotL_moon * 0.6 + u_moonWrapFloor;
-        vec3 moonDiffuse = (Albedo / PI) * moonRadiance * moonWrap;
+        vec3 moonDiffuse = (moonAlbedo / PI) * moonRadiance * moonWrap;
         // Soft, cheap specular highlight so wet/low-roughness night surfaces catch
         // a cool moon glint (sun uses the full BRDF; the moon gets a light Blinn-
         // Phong lobe to stay inexpensive). Reuses the existing N, V, and Roughness.
@@ -579,17 +793,20 @@ void main() {
         float moonSpec = pow(max(dot(Normal, H_moon), 0.0), specPow) * (1.0 - Roughness) * 0.35;
         vec3 moonSpecular = u_moonRadiance * moonKey * moonSpec * NdotL_moon;
         vec3 moonLit = (moonDiffuse + moonSpecular) * moonShadow;
-        // Desaturate toward the cool moon hue (Purkinje shift): warm (dusty) albedo
-        // would otherwise read daytime-yellow under the key. Pull the lit result
-        // partway toward its own luma scaled by the cool moon tint.
-        //  rendering: the tint is a DESATURATED moon-grey, not a
-        // strongly saturated blue. u_moonRadiance is already cool-biased, so the old
-        // (0.55,0.75,1.35) target double-pulled foliage/bark to a garish electric
-        // blue-purple. A gentle cool grey (0.70,0.80,1.05) keeps the Purkinje feel
-        // (cool, slightly blue) while letting bark/foliage read as natural night tones.
+        // Pull the lit result partway toward a cool grey (Purkinje shift),
+        // retaining material hue alongside the cool-biased lunar radiance.
         float moonLuma = dot(moonLit, vec3(0.2126, 0.7152, 0.0722));
         moonLit = mix(moonLit, moonLuma * vec3(0.70, 0.80, 1.05), 0.55);
         Lo += moonLit;
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+        diagnosticMoon = moonLit;
+        diagnosticLighting += (moonRadiance / PI) * moonWrap * moonShadow;
+        vec3 moonSpecularLit = moonSpecular * moonShadow;
+        float moonSpecularLuma = dot(moonSpecularLit, vec3(0.2126, 0.7152, 0.0722));
+        diagnosticSpecular += mix(moonSpecularLit,
+            moonSpecularLuma * vec3(0.70, 0.80, 1.05), 0.55);
+        diagnosticShadow = moonShadow;
+#endif
     }
 
     // Point Lights with early rejection
@@ -603,6 +820,10 @@ void main() {
             vec3 L_point = lightVec / dist; // Avoid normalize when we already have distance
             vec3 radiance = u_pointLights[i].color * u_pointLights[i].intensity * attenuation;
             Lo += CalculateLightContribution(L_point, V, Normal, F0, Albedo, Metallic, a2, k, radiance);
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+            diagnosticSpecular += diagnosticLightSpecular;
+            diagnosticLighting += (radiance / PI) * max(dot(Normal, L_point), 0.0);
+#endif
         }
     }
 
@@ -697,6 +918,9 @@ void main() {
     vec3 groundBounce = u_skyAmbientColor * vec3(0.32, 0.29, 0.25); // dim, warm
     vec3 hemiAmbient = mix(groundBounce, u_skyAmbientColor, hemi);
     vec3 ambientDiffuse  = kD_amb * Albedo * hemiAmbient;
+    ambientDiffuse = mix(ambientDiffuse, kD_amb *
+        vec3(dot(Albedo, vec3(0.2126, 0.7152, 0.0722))) * hemiAmbient,
+        kMoonAlbedoDesaturation * moonAmbientWeight * float(u_staticStudio == 0));
     // Recover incident radiance from the PI-scaled sky irradiance and apply the
     // integrated rough-surface response. Pointwise Fresnel overstates grazing
     // reflections and previously turned brown soil purple under the cool sky.
@@ -733,6 +957,33 @@ void main() {
     vec3 color = ambient + Lo + crystalGlow + aetherGlow + markerGlow
         + (authored ? authoredSurface.rgb : vec3(0.0)); // + emissive markers
 
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+    // Linear terms before exposure/grade. Material views show the values lighting uses.
+    // Direct terms include BRDF/albedo and their exact shadow/cloud/transmission factors.
+    // Fog and later forward/sky/shadow producers have no output here.
+    vec3 diagnosticValue = vec3(0.0);
+    bool diagnosticSupported = true;
+    if (u_contributionMode == 12) diagnosticValue = diagnosticSun;
+    else if (u_contributionMode == 13) diagnosticValue = diagnosticMoon;
+    else if (u_contributionMode == 14) diagnosticValue = ambient;
+    else if (u_contributionMode == 15) diagnosticValue = vec3(diagnosticShadow);
+    else if (u_contributionMode == 16) diagnosticValue = vec3(ao);
+    else if (u_contributionMode == 17) diagnosticValue = crystalGlow + aetherGlow + markerGlow
+        + (authored ? authoredSurface.rgb : vec3(0.0));
+    else if (u_contributionMode == 19) diagnosticValue = diagnosticSpecular + ambientSpecular * ao * skyVis;
+    else if (u_contributionMode == 20) diagnosticValue = vec3(Roughness);
+    else if (u_contributionMode == 21) diagnosticValue = vec3(Metallic);
+    else if (u_contributionMode == 22) diagnosticValue = viewNormal * 0.5 + 0.5;
+    else if (u_contributionMode == 23) diagnosticValue = Normal * 0.5 + 0.5;
+    else if (u_contributionMode == 24) diagnosticValue = vec3(skyVis);
+    else if (u_contributionMode == 25) diagnosticValue = vec3(materialAO);
+    else if (u_contributionMode == 26) diagnosticValue = diagnosticLighting;
+    else if (u_contributionMode == 34) diagnosticValue = diagnosticCascade;
+    else if (u_contributionMode == 35) diagnosticValue = diagnosticShadowUv;
+    else diagnosticSupported = false;
+    if (dot(viewPos, viewPos) >= 1e-8 && diagnosticSupported)
+        DiagnosticContribution = vec4(diagnosticValue, 1.0);
+#endif
     // the lightning light-pulse + bolt are injected by a dedicated
     // FULL-SCREEN overlay (lightning_overlay.frag) drawn AFTER the skybox, so the
     // flash composites over BOTH the lit terrain and the sky. (The lighting pass

@@ -1,9 +1,14 @@
+#include "luminumbra_client/rendering/IndexedUniformNames.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
+#include "luminumbra_client/rendering/passes/PassUniformLocations.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 using Luminumbra::Rendering::InjectShaderDefines;
@@ -93,5 +98,223 @@ TEST(ShaderSource, MultipleDefinesUseVersionLineEndingAndPreserveBodyLine) {
     EXPECT_EQ(source,
               "// LF header\n#version 450 core\r\n"
               "#define FIRST 1\r\n#define SECOND 2\r\n#line 3\r\nvoid main() {}");
+}
+} // namespace
+
+namespace {
+using Luminumbra::Rendering::IndexedUniformNames;
+
+template<std::size_t Count, std::size_t Fields>
+void CheckIndexedNames(const std::array<std::string, Fields>& prefixes,
+                       const std::array<std::string, Fields>& suffixes) {
+    IndexedUniformNames<Count, Fields> cache;
+    std::array<std::size_t, Count> builds{};
+    const auto build = [&](std::size_t index) {
+        ++builds[index];
+        std::array<std::string, Fields> names{};
+        for (std::size_t field = 0; field < Fields; ++field)
+            names[field] = prefixes[field] + std::to_string(index) + suffixes[field];
+        return names;
+    };
+    // Empty frames build nothing; shrinking/growing and reverse upload order
+    // still build each accessed name only once in the current generation.
+    for (std::uint64_t generation : {0U, 1U, 2U}) {
+        for (std::size_t frame = 0; frame < 4; ++frame) {
+            const auto count = frame == 0 ? 0 : (frame == 1 ? Count / 2 : Count);
+            for (std::size_t offset = 0; offset < count; ++offset) {
+                const auto index = count - offset - 1;
+                const auto& names = cache.Get(generation, index, build);
+                for (std::size_t field = 0; field < Fields; ++field)
+                    EXPECT_EQ(names[field],
+                              prefixes[field] + std::to_string(index) + suffixes[field]);
+            }
+        }
+        for (const auto count : builds)
+            EXPECT_EQ(count, generation + 1);
+        // Failed reload keeps the generation, so even another full frame is free.
+        for (std::size_t index = 0; index < Count; ++index) {
+            cache.Get(generation, index, build);
+            EXPECT_EQ(builds[index], generation + 1);
+        }
+    }
+    cache.Reset(); // replacement shader can restart at the same generation
+    for (std::size_t index = 0; index < Count; ++index) {
+        cache.Get(2, index, build);
+        cache.Get(2, index, build);
+        EXPECT_EQ(builds[index], 4U);
+    }
+}
+
+TEST(IndexedUniformNames, EveryShippingFamilyBuildsOncePerGeneration) {
+    CheckIndexedNames<64, 1>({"u_samples["}, {"]"});
+    CheckIndexedNames<32, 4>(
+        {"u_pointLights[", "u_pointLights[", "u_pointLights[", "u_pointLights["},
+        {"].position", "].color", "].radius", "].intensity"});
+    CheckIndexedNames<4, 1>({"u_lightSpaceMatrices["}, {"]"});
+    CheckIndexedNames<8, 3>({"u_flashNdc[", "u_flashPulse[", "u_flashOnscreen["}, {"]", "]", "]"});
+    CheckIndexedNames<96, 2>({"u_bolt[", "u_boltInverseDepth["}, {"]", "]"});
+}
+
+TEST(IndexedUniformNames, ShaderInstancesRetainIndependentGenerations) {
+    IndexedUniformNames<1> normal, contribution;
+    std::size_t builds = 0;
+    const auto build = [&](std::size_t) {
+        ++builds;
+        return IndexedUniformNames<1>::Names{"u_samples[0]"};
+    };
+    for (int frame = 0; frame < 4; ++frame) {
+        normal.Get(1, 0, build);
+        contribution.Get(1, 0, build);
+    }
+    EXPECT_EQ(builds, 2U);
+    normal.Get(2, 0, build);
+    contribution.Get(1, 0, build);
+    EXPECT_EQ(builds, 3U);
+}
+
+TEST(IndexedUniformNames, RefusedIndexAndFailedBuildDoNotPublishEntries) {
+    IndexedUniformNames<1> cache;
+    std::size_t builds = 0;
+    bool refuse = true;
+    const auto build = [&](std::size_t) -> IndexedUniformNames<1>::Names {
+        ++builds;
+        if (refuse)
+            throw std::runtime_error("name build refused");
+        return {"u_samples[0]"};
+    };
+    EXPECT_THROW(cache.Get(1, 1, build), std::out_of_range);
+    EXPECT_THROW(cache.Get(1, static_cast<std::size_t>(-1), build), std::out_of_range);
+    EXPECT_EQ(builds, 0U);
+    EXPECT_THROW(cache.Get(1, 0, build), std::runtime_error);
+    refuse = false;
+    EXPECT_EQ(cache.Get(1, 0, build)[0], "u_samples[0]");
+    EXPECT_EQ(builds, 2U);
+    refuse = true;
+    EXPECT_EQ(cache.Get(1, 0, build)[0], "u_samples[0]");
+    EXPECT_THROW(cache.Get(2, 0, build), std::runtime_error);
+    // An unsuccessful generation change leaves the previous entry usable.
+    EXPECT_EQ(cache.Get(1, 0, build)[0], "u_samples[0]");
+    refuse = false;
+    EXPECT_EQ(cache.Get(2, 0, build)[0], "u_samples[0]");
+    EXPECT_EQ(builds, 4U);
+    IndexedUniformNames<0> empty;
+    EXPECT_THROW(empty.Get(0, 0, build), std::out_of_range);
+    EXPECT_EQ(builds, 4U);
+}
+
+using Luminumbra::Rendering::PassUniformLocations;
+
+TEST(PassUniformLocations, ResolvesOncePerProgramIdentityAndGeneration) {
+    PassUniformLocations<3> cache;
+    std::size_t resolves = 0;
+    const auto resolve = [&](std::size_t index) {
+        ++resolves;
+        return static_cast<std::int32_t>(10 + index);
+    };
+    const int owner_a = 0;
+    const int owner_b = 0;
+    // Every later frame with the same identity reads the stored locations.
+    for (int frame = 0; frame < 5; ++frame) {
+        const auto& locations = cache.Get(&owner_a, 7, 1, resolve);
+        EXPECT_EQ(locations[0], 10);
+        EXPECT_EQ(locations[2], 12);
+    }
+    EXPECT_EQ(resolves, 3U);
+    // A successful reload bumps the generation and re-resolves exactly once.
+    cache.Get(&owner_a, 7, 2, resolve);
+    cache.Get(&owner_a, 7, 2, resolve);
+    EXPECT_EQ(resolves, 6U);
+    // A different program name or Shader object is a different identity.
+    cache.Get(&owner_a, 8, 2, resolve);
+    EXPECT_EQ(resolves, 9U);
+    cache.Get(&owner_b, 8, 2, resolve);
+    EXPECT_EQ(resolves, 12U);
+    cache.Get(&owner_b, 8, 2, resolve);
+    EXPECT_EQ(resolves, 12U);
+}
+
+TEST(PassUniformLocations, ResetForcesResolveAndKeepsMissingUniformsAsNegative) {
+    PassUniformLocations<2> cache;
+    std::size_t resolves = 0;
+    const auto resolve = [&](std::size_t index) {
+        ++resolves;
+        return index == 0 ? std::int32_t{4} : std::int32_t{-1};
+    };
+    const int owner = 0;
+    EXPECT_EQ(cache.Get(&owner, 3, 1, resolve)[1], -1);
+    cache.Get(&owner, 3, 1, resolve);
+    EXPECT_EQ(resolves, 2U);
+    cache.Reset();
+    EXPECT_EQ(cache.Get(&owner, 3, 1, resolve)[0], 4);
+    EXPECT_EQ(resolves, 4U);
+}
+
+TEST(PassUniformLocations, FailedResolveKeepsPreviousIdentityUsable) {
+    PassUniformLocations<2> cache;
+    bool refuse = false;
+    std::size_t resolves = 0;
+    const auto resolve = [&](std::size_t index) -> std::int32_t {
+        if (refuse && index == 1) {
+            throw std::runtime_error("resolve refused");
+        }
+        ++resolves;
+        return static_cast<std::int32_t>(index);
+    };
+    const int owner = 0;
+    cache.Get(&owner, 3, 1, resolve);
+    refuse = true;
+    EXPECT_THROW(cache.Get(&owner, 3, 2, resolve), std::runtime_error);
+    // The previous generation still hits; the failed one stays eligible for a retry.
+    const auto before = resolves;
+    EXPECT_EQ(cache.Get(&owner, 3, 1, resolve)[1], 1);
+    EXPECT_EQ(resolves, before);
+    refuse = false;
+    EXPECT_EQ(cache.Get(&owner, 3, 2, resolve)[1], 1);
+    EXPECT_GT(resolves, before);
+}
+
+struct FakePassShader {
+    std::uint32_t id = 0;
+    std::uint64_t generation = 0;
+    std::uint32_t Id() const {
+        return id;
+    }
+    std::uint64_t ProgramGeneration() const {
+        return generation;
+    }
+};
+
+TEST(PassUniformLocations, ResolveHelperQueriesEachNameOncePerProgramGeneration) {
+    using Luminumbra::Rendering::ResolvePassUniformLocations;
+    PassUniformLocations<3> cache;
+    const std::array<const char*, 3> names{"u_live_factor", "u_crest_y", "u_foot_y"};
+    std::vector<std::string> queries;
+    const auto query = [&](std::uint32_t program, const char* name) {
+        queries.push_back(std::to_string(program) + ":" + name);
+        return std::string_view(name) == "u_foot_y" ? -1 : static_cast<int>(queries.size());
+    };
+    FakePassShader shader{5, 1};
+    for (int draw = 0; draw < 100; ++draw) {
+        const auto& locations = ResolvePassUniformLocations(cache, shader, names, query);
+        EXPECT_EQ(locations[0], 1);
+        EXPECT_EQ(locations[1], 2);
+        EXPECT_EQ(locations[2], -1);
+    }
+    ASSERT_EQ(queries.size(), 3U);
+    EXPECT_EQ(queries[0], "5:u_live_factor");
+    EXPECT_EQ(queries[2], "5:u_foot_y");
+    // A successful reload bumps the generation; the next draw re-resolves once.
+    shader.generation = 2;
+    ResolvePassUniformLocations(cache, shader, names, query);
+    ResolvePassUniformLocations(cache, shader, names, query);
+    EXPECT_EQ(queries.size(), 6U);
+    // A rebuilt shader (new program name) re-resolves in the new program.
+    shader.id = 9;
+    ResolvePassUniformLocations(cache, shader, names, query);
+    ASSERT_EQ(queries.size(), 9U);
+    EXPECT_EQ(queries[6], "9:u_live_factor");
+    cache.Reset();
+    ResolvePassUniformLocations(cache, shader, names, query);
+    EXPECT_EQ(queries.size(), 12U);
 }
 } // namespace

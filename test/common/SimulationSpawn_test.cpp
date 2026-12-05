@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include "luminumbra_client/app/CreatureBodyAttachment.h"
 #include "luminumbra_common/persistence/PlantPersistence.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 
 #include <array>
@@ -223,5 +225,40 @@ TEST(SimulationSpawn, UnselectedFactoriesPreserveLegacyPlantBytesCursorAndAvatar
     std::vector<entt::entity> avatars{plant, creature};
     Session::OrderSimulationAvatars(shipping, avatars);
     EXPECT_EQ(avatars.front(), creature);
+}
+
+TEST(SimulationSpawn, CreatureAttachmentRequestsPublishedCapsulesWithinTheBoundedBudget) {
+    Session session;
+    session.PrepareSimulationCreation();
+    auto& registry = session.GetRegistry();
+    Luminumbra::Systems::PhysicsSystem physics;
+    Luminumbra::Client::CreatureBodyAttachmentCursor cursor;
+    std::array<entt::entity, 6> creatures{};
+    for (auto& creature : creatures) {
+        creature = Session::CreateSimulationParticipant(registry, Source::Wildlife);
+        registry.emplace<Luminumbra::Components::CreatureComponent>(creature);
+        registry.emplace<Luminumbra::Components::TransformComponent>(creature);
+    }
+    const auto requested = [&] {
+        std::size_t count = 0;
+        for (const auto creature : creatures) {
+            count += registry.all_of<Session::PendingCreatureAvatar>(creature) ? 1u : 0u;
+        }
+        return count;
+    };
+    // Unpublished identities never request a capsule.
+    Luminumbra::Client::AttachMissingCreatureBodies(&physics, registry, cursor);
+    EXPECT_EQ(requested(), 0u);
+    Session::PublishSimulationSpawns(registry);
+    Luminumbra::Client::AttachMissingCreatureBodies(&physics, registry, cursor);
+    EXPECT_EQ(requested(), 4u);
+    Luminumbra::Client::AttachMissingCreatureBodies(&physics, registry, cursor);
+    EXPECT_EQ(requested(), 6u);
+    Luminumbra::Client::AttachMissingCreatureBodies(&physics, registry, cursor);
+    EXPECT_EQ(requested(), 6u);
+    for (const auto creature : creatures) {
+        EXPECT_FALSE(registry.all_of<Luminumbra::Components::CreaturePhysicsComponent>(creature));
+    }
+    EXPECT_EQ(physics.avatar_character_slot_count(), 0u);
 }
 } // namespace
