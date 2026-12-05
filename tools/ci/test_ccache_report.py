@@ -305,7 +305,7 @@ class ObjectIdentityTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 report.main(["snapshot", "--root", str(build), "--out", str(base / "cold.json")])
                 report.main(["snapshot", "--root", str(build), "--out", str(base / "warm.json")])
-            self.assertEqual(json.loads((base / "cold.json").read_text())["schema"], 1)
+            self.assertEqual(json.loads((base / "cold.json").read_text(encoding="utf-8"))["schema"], 1)
             captured = io.StringIO()
             with redirect_stdout(captured), redirect_stderr(io.StringIO()):
                 status = report.main(["compare", str(base / "cold.json"), str(base / "warm.json"),
