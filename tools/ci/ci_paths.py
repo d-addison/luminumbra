@@ -161,7 +161,7 @@ PYTHON_MODULES = {
     "tools/ci/rmlui_source.py",
     "tools/ci/check_acceptance_matrix.py",
     "tools/ci/check_v03_receipt.py",
-    "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/check_docs.py",
+    "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/hang_guard.py", "tools/ci/check_docs.py",
     "tools/ci/check_client_hidden_window.py",
     "tools/ci/check_workflow_trusted_checkout.py",
     "tools/ci/self_hosted_admission.py",
