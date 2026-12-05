@@ -631,12 +631,15 @@ bool FoliageOwnsRegion(const FoliageFieldPages& channel, RegionKey owner) {
     }
     return false;
 }
-std::uint64_t FoliageInputPriorTick(const ActiveRegionRecord& record) {
-    const auto prior = luminumbra::foliage::FoliagePriorTick(record);
+std::uint64_t FoliageInputPriorTick(const ActiveRegionRecord& record,
+                                    std::optional<std::uint64_t> completion) {
+    const auto prior = luminumbra::foliage::FoliagePriorTick(record, completion);
     return record.frozen_at == 0 ? std::max(prior, record.first_active) : prior;
 }
-bool FoliageHistoryExpired(const ActiveRegionRecord& record, std::uint64_t tick) {
-    const auto prior = FoliageInputPriorTick(record);
+bool FoliageHistoryExpired(const ActiveRegionRecord& record,
+                           std::optional<std::uint64_t> completion,
+                           std::uint64_t tick) {
+    const auto prior = FoliageInputPriorTick(record, completion);
     return record.state != RegionState::Frozen && prior <= tick &&
            tick - prior >= luminumbra::foliage::FoliageWindowReplay::kStepBudget;
 }
@@ -954,7 +957,9 @@ struct GameSession::FoliageStep {
             const auto& records = session.m_activeRegionLedger.records();
             const auto found = records.find(key);
             return found != records.end() &&
-                   FoliageHistoryExpired(found->second, session.m_worldClock.tick());
+                   FoliageHistoryExpired(found->second,
+                                         session.m_activeRegionLedger.foliage_completion(key),
+                                         session.m_worldClock.tick());
         };
         for (const bool soil : {true, false}) {
             const auto& channel =
@@ -1032,7 +1037,10 @@ struct GameSession::FoliageStep {
             session.m_registry, session.m_authorityProfile.elapsed_consumers);
         auto& step = *candidate;
         for (const auto& [key, record] : session.m_activeRegionLedger.records()) {
-            step.last_ticks.emplace(key, luminumbra::foliage::FoliagePriorTick(record));
+            step.last_ticks.emplace(
+                key,
+                luminumbra::foliage::FoliagePriorTick(
+                    record, session.m_activeRegionLedger.foliage_completion(key)));
             step.committed_ticks.emplace(key, record.last_ticked);
             step.IndexOwner(key, record);
             if (record.frozen_at != 0 && record.state != RegionState::Frozen) {
@@ -1085,7 +1093,9 @@ struct GameSession::FoliageStep {
         // Bootstrap runs once, bounded by the participant roster and kMaxRegions.
         for (const auto& [key, record] : session.m_activeRegionLedger.records()) {
             if ((unowned || history_owners.contains(key)) && record.state != RegionState::Frozen) {
-                step.TrackInputs(key, FoliageInputPriorTick(record));
+                step.TrackInputs(key,
+                                 FoliageInputPriorTick(
+                                     record, session.m_activeRegionLedger.foliage_completion(key)));
             }
         }
         session.m_registry.ctx().emplace<luminumbra::foliage::FarmingReplayGate>();
@@ -1182,7 +1192,9 @@ struct GameSession::FoliageStep {
                 key,
                 std::pair{found->second.state,
                           std::pair{found->second.cadence_shift, found->second.cadence_phase}});
-            step.last_ticks.try_emplace(key, luminumbra::foliage::FoliagePriorTick(found->second));
+            step.last_ticks.try_emplace(key,
+                                        luminumbra::foliage::FoliagePriorTick(
+                                            found->second, ledger.foliage_completion(key)));
             step.committed_ticks.try_emplace(key, found->second.last_ticked);
         }
         DiscoverBorders(session.m_fieldPages, ledger.records());
@@ -6928,7 +6940,8 @@ bool GameSession::ReadPreparedWorldState(
             if (found == history_records.end() || found->second.state == RegionState::Frozen) {
                 return true;
             }
-            if (FoliageHistoryExpired(found->second, state.clock.tick())) {
+            if (FoliageHistoryExpired(
+                    found->second, state.ledger->foliage_completion(owner), state.clock.tick())) {
                 state.input_refused = true;
                 error = "Pending foliage history cannot be loaded.";
                 return false;

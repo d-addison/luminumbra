@@ -1347,6 +1347,26 @@ TEST(ActiveRegionLedgerTest, FoliageCompletionHasExactSparseBytesAndCanonicalHas
                   LittleEndian(8, 8));
 }
 
+TEST(ActiveRegionLedgerTest, FoliageCompletionSurvivesMoveConstructionAndMoveAssignment) {
+    ActiveRegionLedger ledger;
+    ledger.mark_materialized_edit(kFar, WorldClock(5));
+    const auto bytes = ledger.encode();
+    const auto canonical = ledger.canonical_bytes();
+
+    ActiveRegionLedger source(ledger);
+    ActiveRegionLedger moved(std::move(source));
+    EXPECT_EQ(moved.foliage_completion(kFar), 5u);
+    EXPECT_EQ(moved.encode(), bytes);
+    EXPECT_EQ(moved.canonical_bytes(), canonical);
+
+    ActiveRegionLedger other(ledger);
+    ActiveRegionLedger move_assigned;
+    move_assigned = std::move(other);
+    EXPECT_EQ(move_assigned.foliage_completion(kFar), 5u);
+    EXPECT_EQ(move_assigned.encode(), bytes);
+    EXPECT_EQ(move_assigned.canonical_bytes(), canonical);
+}
+
 TEST(ActiveRegionLedgerTest, FoliageCompletionCombinesWithAllExistingExtensions) {
     for (const bool frozen : {false, true}) {
         const auto ledger = frozen ? FrozenLedger() : Distant();
@@ -1432,7 +1452,7 @@ TEST(ActiveRegionLedgerTest, OtherWritersNeverCreateOrReplaceFoliageCompletion) 
         ledger.activate_owned(kFar, WorldClock(4));
         ledger.wake_frozen(kFar);
         ledger.pin(kFar, true, WorldClock(4));
-        ledger.schedule(WorldClock(4), std::span<const Vec3>{});
+        ledger.schedule(WorldClock(5), std::span<const Vec3>{});
         ASSERT_TRUE(ledger.acknowledge_resume(kFar, 3));
         ledger.set_populated(kFar, true);
         ledger.set_water_cursor(kFar, 7);
