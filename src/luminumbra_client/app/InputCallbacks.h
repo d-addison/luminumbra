@@ -16,7 +16,7 @@ struct GLFWwindow;
 
 namespace Luminumbra::Client {
 class PlayerController;
-class Rml_UIManager;
+class RmlUiManager;
 } // namespace Luminumbra::Client
 namespace Luminumbra::Rendering {
 class Camera;
@@ -40,7 +40,7 @@ struct InputCallbackBindings {
     WindowState* windowState = nullptr;
     std::unique_ptr<Luminumbra::Rendering::Camera>* camera = nullptr;
     std::unique_ptr<Luminumbra::Client::PlayerController>* playerController = nullptr;
-    std::unique_ptr<Luminumbra::Client::Rml_UIManager>* uiManager = nullptr;
+    std::unique_ptr<Luminumbra::Client::RmlUiManager>* uiManager = nullptr;
 };
 
 void InstallInputCallbacks(GLFWwindow* window);

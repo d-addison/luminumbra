@@ -708,9 +708,9 @@ class NamedPassWiring(unittest.TestCase):
         self.assertIn('if (glObjectLabel)', label)
 
     def test_ui_group_covers_hud_menus_and_debug_overlay(self):
-        ui = block(read(CLIENT / 'ui/Rml_UIManager.cpp'), 'void Rml_UIManager::Render()')
+        ui = block(read(CLIENT / 'ui/Rml_UIManager.cpp'), 'void RmlUiManager::Render()')
         self.assertIn('PassGl::ScopedDebugGroup group("rml_ui")', ui,
-                      'rml_ui: scope Rml_UIManager::Render so menus and HUD are named')
+                      'rml_ui: scope RmlUiManager::Render so menus and HUD are named')
         self.assertLess(ui.index('ScopedDebugGroup'), ui.index('BeginFrame('))
         main = read(CLIENT / 'main_client.cpp')
         group = main.index('GlDebugGroup ui_group("UI")')
@@ -2193,7 +2193,7 @@ class FrameAttributionWiring(unittest.TestCase):
         ui = read(CLIENT / "ui/Rml_UIManager.cpp")
         for method, phase in (("Update()", "UiUpdate"), ("Render()", "UiRender"),
                               ("LoadDocument(", "DocumentLoad")):
-            self.assertIn(f"Phase::{phase}", block(ui, f"void Rml_UIManager::{method}"))
+            self.assertIn(f"Phase::{phase}", block(ui, f"void RmlUiManager::{method}"))
         for path, marker in (("ui/Rml_Interfaces.cpp", "RmlRenderer::LoadTexture("),
                              ("ui/gl3/RmlUi_Renderer_GL3.cpp", "RenderInterface_GL3::LoadTexture("),
                              ("ui/Rml_Interfaces.cpp", "RmlRenderer::GenerateTexture("),

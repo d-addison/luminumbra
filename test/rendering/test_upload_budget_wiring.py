@@ -2999,7 +2999,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (saved_id > 0)", overlay)
         self.assertIn("Photo could not be saved.", overlay)
         gallery = compact(body(read(ROOT / "src/luminumbra_client/ui/Rml_UIManager.cpp"),
-                               "void Rml_UIManager::PopulateGallery("))
+                               "void RmlUiManager::PopulateGallery("))
         self.assertIn("!Rendering::ReadCompletedPhotoCapture(m_assetRoot, id, photo.stars, legacy)", gallery)
         self.assertIn('legacy ? ".tga" : "/thumbnail.tga"', gallery)
         self.assertIn("parsed.ptr != digits.data() + digits.size()", gallery)
