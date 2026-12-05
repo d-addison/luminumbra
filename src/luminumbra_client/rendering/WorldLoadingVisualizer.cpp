@@ -66,7 +66,7 @@ void WorldLoadingVisualizer::Startup(const std::filesystem::path& root_path, int
     glBufferData(GL_ARRAY_BUFFER, 0, nullptr, GL_DYNAMIC_DRAW);
 
     const GLuint MATRIX_ATTRIB_LOCATION = 1;
-    for (int i = 0; i < 4; i++) {
+    for (GLuint i = 0; i < 4; i++) {
         glEnableVertexAttribArray(MATRIX_ATTRIB_LOCATION + i);
         glVertexAttribPointer(MATRIX_ATTRIB_LOCATION + i,
                               4,
@@ -166,7 +166,7 @@ void WorldLoadingVisualizer::UpdateAndRender(float delta_time,
     if (m_instance_buffer_dirty) {
         glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo);
         glBufferData(GL_ARRAY_BUFFER,
-                     m_instance_data.size() * sizeof(ChunkInstanceData),
+                     static_cast<GLsizeiptr>(m_instance_data.size() * sizeof(ChunkInstanceData)),
                      m_instance_data.data(),
                      GL_DYNAMIC_DRAW);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -187,8 +187,12 @@ void WorldLoadingVisualizer::UpdateAndRender(float delta_time,
     m_shader->setVec3("u_viewPos", m_camera->Position);
 
     glBindVertexArray(m_cube_vao);
-    Luminumbra::Rendering::AttributedGl::Submit(
-        glDrawElementsInstanced, GL_LINES, 24, GL_UNSIGNED_INT, nullptr, m_instance_data.size());
+    Luminumbra::Rendering::AttributedGl::Submit(glDrawElementsInstanced,
+                                                GLenum{GL_LINES},
+                                                24,
+                                                GLenum{GL_UNSIGNED_INT},
+                                                nullptr,
+                                                static_cast<GLsizei>(m_instance_data.size()));
     glBindVertexArray(0);
 
     glLineWidth(1.0f);

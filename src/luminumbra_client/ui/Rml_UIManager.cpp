@@ -1833,7 +1833,9 @@ void Rml_UIManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods)
 }
 void Rml_UIManager::CharCallback(GLFWwindow*, unsigned int codepoint) {
     if (s_active_manager && s_active_manager->m_context) {
-        s_active_manager->m_context->ProcessTextInput(codepoint);
+        // Narrowing to char is the established behaviour: this overload forwards
+        // one byte, so only ASCII code points arrive intact.
+        s_active_manager->m_context->ProcessTextInput(static_cast<char>(codepoint));
     }
 }
 void Rml_UIManager::MouseButtonCallback(GLFWwindow*, int button, int action, int mods) {

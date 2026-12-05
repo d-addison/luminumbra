@@ -1570,7 +1570,7 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
         retry = block(push, "if (!fb.IsValid())")
         success = block(retry, "if (Gfx::CreateFramebuffer(")
         self.assertIn("shared_depth_stencil = fb.depth_stencil_buffer;", success)
-        self.assertIn("Gfx::FramebufferData& fb = fb_layers[layers_size];", push)
+        self.assertIn("Gfx::FramebufferData& fb = fb_layers[static_cast<std::size_t>(layers_size)];", push)
         self.assertIn("Gfx::FramebufferAttachment::DepthStencil, shared_depth_stencil)",
                       compact(retry))
         self.assertLess(push.index("if (!fb.IsValid())"), push.index("layers_size += 1;"))
@@ -1583,8 +1583,10 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
 
     def test_fallback_bindings_are_cached_per_push_without_scanning_layers(self):
         push = compact(self.stack("PushLayer"))
-        self.assertIn("layer_framebuffers[layers_size] = fb.IsValid() ? fb.framebuffer : "
-                      "(layers_size > 0 ? layer_framebuffers[layers_size - 1] : 0);", push)
+        self.assertIn("layer_framebuffers[static_cast<std::size_t>(layers_size)] = "
+                      "fb.IsValid() ? fb.framebuffer : "
+                      "(layers_size > 0 ? "
+                      "layer_framebuffers[static_cast<std::size_t>(layers_size - 1)] : 0);", push)
         binding = self.stack("GetLayerFramebuffer")
         self.assertIn("return layer_framebuffers[layer];", binding)
         for body in (push, binding):
@@ -1599,7 +1601,8 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
     def test_failed_top_layer_suppresses_content_before_any_gl_changes(self):
         self.assertIn("bool HasUnusableTopLayer() const;", self.header)
         self.assertEqual(compact(self.stack("HasUnusableTopLayer")),
-                         "return layers_size > 0 && !fb_layers[layers_size - 1].IsValid();")
+                         "return layers_size > 0 && "
+                         "!fb_layers[static_cast<std::size_t>(layers_size - 1)].IsValid();")
         geometry = self.renderer("RenderGeometry")
         geometry_guard = ("if (texture != TexturePostprocess && "
                           "render_layers.HasUnusableTopLayer())")

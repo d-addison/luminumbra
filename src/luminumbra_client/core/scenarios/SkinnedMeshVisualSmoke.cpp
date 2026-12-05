@@ -458,7 +458,8 @@ SkinnedMeshDiffStats AnalyzeSkinnedMeshCaptures(const std::vector<unsigned char>
         }
     }
     if (mesh_n > 16) {
-        const double mr = sum_r / mesh_n, mg = sum_g / mesh_n, mb = sum_b / mesh_n;
+        const double mesh_count = static_cast<double>(mesh_n);
+        const double mr = sum_r / mesh_count, mg = sum_g / mesh_count, mb = sum_b / mesh_count;
         double var_r = 0, var_g = 0, var_b = 0;
         for (int y = 0; y < height; ++y) {
             const int y_from_top = height - 1 - y;
@@ -477,9 +478,9 @@ SkinnedMeshDiffStats AnalyzeSkinnedMeshCaptures(const std::vector<unsigned char>
                 var_b += (ba - mb) * (ba - mb);
             }
         }
-        stats.mesh_color_stddev_a =
-            (std::sqrt(var_r / mesh_n) + std::sqrt(var_g / mesh_n) + std::sqrt(var_b / mesh_n)) /
-            3.0;
+        stats.mesh_color_stddev_a = (std::sqrt(var_r / mesh_count) + std::sqrt(var_g / mesh_count) +
+                                     std::sqrt(var_b / mesh_count)) /
+                                    3.0;
     }
     return stats;
 }
