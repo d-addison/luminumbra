@@ -56,6 +56,15 @@ CI_JOB_TIMEOUT_SECONDS = 35 * 60
 CI_JOB_RESERVE_SECONDS = 180
 CI_BUDGET_RESULT = "budget_exceeded"
 CI_BUDGET_EXIT_STATUS = 3
+# A tidy unit whose recorded time cannot fit the budget left after the scans and
+# compiles is named and left unjudged up front instead of burning the budget and
+# ending the whole job `budget_exceeded` (#1816). Like a `deferred` selection it
+# is never a pass: the full required clang-tidy shards still judge the unit.
+CI_UNJUDGED_RESULT = "unjudged"
+CI_UNJUDGED_EXIT_STATUS = 0
+# Recorded fast-lane tidy time per source file, in seconds. Maintained from the
+# `progress.unit_seconds.tidy` evidence of finished runs; see docs/ci/local-checks.md.
+CI_TIDY_TIMINGS_FILE = "tools/ci/fast_tidy_timings.json"
 _EXECUTE_TIMEOUT_SECONDS = 1800
 INPUT_VALUE_OPTIONS = {"-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
                        "-isysroot", "--sysroot", "-D", "-U", "-x", "-target", "--target"}
@@ -127,6 +136,7 @@ class CiBudget:
         self.deadline = started + seconds
         self.lock = threading.Lock()
         self.phases: dict[str, dict] = {}
+        self.unit_seconds: dict[str, dict[str, float]] = {}
         self.exceeded: str | None = None
 
     def remaining(self) -> float:
@@ -151,7 +161,8 @@ class CiBudget:
             return {"budget_seconds": self.seconds,
                     "elapsed_seconds": round(max(0.0, time.monotonic() - self.started), 3),
                     "phases": {phase: {"total": len(state["names"]), "finished": len(state["finished"])}
-                               for phase, state in self.phases.items()}}
+                               for phase, state in self.phases.items()},
+                    "unit_seconds": {phase: dict(units) for phase, units in self.unit_seconds.items()}}
 
     def map(self, phase: str, function, items, jobs: int, name):
         """Run `function` over `items` like `parallel`, logging each finished unit."""
@@ -174,12 +185,14 @@ class CiBudget:
             except BudgetExceeded:
                 self.note_exceeded(phase)
                 return None
+            took = time.monotonic() - began
             with self.lock:
                 state["finished"].add(names[index])
+                self.unit_seconds.setdefault(phase, {})[names[index]] = round(took, 1)
                 counter["done"] += 1
                 done = counter["done"]
             self.log(f"{phase} {done}/{len(items)} finished {names[index]} in "
-                     f"{time.monotonic() - began:.1f}s ({time.monotonic() - self.started:.0f}s of "
+                     f"{took:.1f}s ({time.monotonic() - self.started:.0f}s of "
                      f"{self.seconds:g}s budget used)")
             return result
 
@@ -1399,7 +1412,45 @@ def ci_cache_key(root: Path, entries: list[dict], tracked: list[Path]) -> str:
         json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def ci_tidy(root: Path, selected: list[dict], work: Path, jobs: int, runner=None) -> None:
+def load_tidy_timings(root: Path) -> dict[str, float]:
+    """Recorded fast-lane tidy seconds per source file; an absent file records nothing."""
+    path = root / CI_TIDY_TIMINGS_FILE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(checked_resolve(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise SelectionError(f"cannot read {CI_TIDY_TIMINGS_FILE}: {error}") from error
+    units = data.get("tidy_seconds") if isinstance(data, dict) and data.get("version") == 1 else None
+    if not isinstance(units, dict) or any(
+            not isinstance(name, str) or isinstance(seconds, bool)
+            or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0
+            for name, seconds in units.items()):
+        raise SelectionError(f"unsupported {CI_TIDY_TIMINGS_FILE}: expected version 1 and a "
+                             "tidy_seconds map of file to positive finite seconds")
+    return {name: float(seconds) for name, seconds in units.items()}
+
+
+def tidy_unjudged(root: Path, selected: list[dict], timings: dict[str, float],
+                  remaining: float) -> dict[int, dict]:
+    """Select the tidy units whose recorded time cannot fit the budget left.
+
+    Only a recorded time can defer a unit; a unit with no record still runs and,
+    if it overruns, ends the job with the budget result as before.
+    """
+    left = max(0.0, remaining)
+    unjudged = {}
+    for index, entry in enumerate(selected):
+        relative = entry["file"].relative_to(root).as_posix()
+        expected = timings.get(relative)
+        if expected is not None and expected >= left:
+            unjudged[index] = {"unit": unit_name(root, entry, index), "file": relative,
+                               "recorded_tidy_seconds": expected, "remaining_seconds": round(left, 1)}
+    return unjudged
+
+
+def ci_tidy(root: Path, selected: list[dict], work: Path, jobs: int, runner=None,
+            skip=frozenset()) -> None:
     tidy = shutil.which("clang-tidy-18") or shutil.which("clang-tidy")
     if not tidy:
         raise SelectionError("clang-tidy-18 or clang-tidy not found")
@@ -1435,7 +1486,8 @@ def ci_tidy(root: Path, selected: list[dict], work: Path, jobs: int, runner=None
         if errors:
             raise SelectionError("\n".join(errors))
         return "".join(outputs)
-    items = list(enumerate(selected))
+    # Skipped units keep their variant index so names stay the same in logs and evidence.
+    items = [(index, entry) for index, entry in enumerate(selected) if index not in skip]
     outputs = (runner(tidy_one, items, jobs) if runner else parallel(tidy_one, items, jobs))
     for output in outputs:
         print(output, end="")
@@ -1574,6 +1626,7 @@ def _ci_checks(args, root: Path) -> int:
         report["command_fingerprint"] = hashlib.sha256(
             json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
         report["cache_namespace"] = ci_cache_key(root, gcc, tracked)
+        timings = load_tidy_timings(root)
         report["selected_count"] = sum(len(selected) for selected in selections.values())
         report["replay_variant_budget"] = CI_REPLAY_VARIANT_BUDGET
         first = [f"{label}:{e['file'].relative_to(root).as_posix()}"
@@ -1608,11 +1661,25 @@ def _ci_checks(args, root: Path) -> int:
                 print(output, end="")
             report[phase] = round(time.monotonic() - started, 3)
             phase, started = "tidy_seconds", time.monotonic()
+            unjudged = tidy_unjudged(root, selections["clang"], timings, budget.remaining())
+            if unjudged:
+                report["unjudged"] = list(unjudged.values())
+                budget.log("unjudged: " + ", ".join(u["unit"] for u in unjudged.values())
+                           + f": recorded tidy time cannot fit the {max(0.0, budget.remaining()):.0f}s "
+                           "of budget left; left to the required clang-tidy shards")
             ci_tidy(root, selections["clang"], work, args.jobs,
                     lambda function, items, jobs: budget.map(
                         "tidy", function, items, jobs,
-                        lambda index, item: unit_name(root, item[1], index)))
+                        lambda index, item: unit_name(root, item[1], item[0])),
+                    skip=frozenset(unjudged))
             report[phase] = round(time.monotonic() - started, 3)
+        if unjudged:
+            names = ", ".join(u["unit"] for u in unjudged.values())
+            report["status"] = CI_UNJUDGED_RESULT
+            report["reason"] = (f"unjudged: {names}: the recorded tidy time cannot fit the time budget "
+                                "left after the scans and compiles; the required clang-tidy shards judge it")
+            print(f"fast checks: {CI_UNJUDGED_RESULT}: {names}", file=sys.stderr)
+            return CI_UNJUDGED_EXIT_STATUS
         report["status"] = "passed" if union else "No native work selected."
         return 0
     except BudgetExceeded as error:
