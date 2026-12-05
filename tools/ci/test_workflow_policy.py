@@ -6483,6 +6483,348 @@ class WorkflowReleaseBinaryIdentityPolicyTests(unittest.TestCase):
             self.assertTrue((ROOT / path).is_file())
 
 
+WINDOWS_PYTHON_BASH_SHELLS = ("bash", "msys2 {0}")
+PYTHON_PATH_OUTPUT = re.compile(r"\$\{\{\s*steps\.([\w-]+)\.outputs\.python-path\s*\}\}")
+SELECTED_PYTHON_VARIABLE = "CI_PYTHON_EXECUTABLE"
+# Bash assignment that converts the selected native path once, quoted at both levels.
+NORMALIZED_PYTHON = re.compile(r'(\w+)="\$\(cygpath -u "\$(?:\{CI_PYTHON_EXECUTABLE\}|CI_PYTHON_EXECUTABLE)"\)"')
+NORMALIZED_PYTHON_COMMAND = re.compile(r'"\$\(cygpath -u "\$(?:\{CI_PYTHON_EXECUTABLE\}|CI_PYTHON_EXECUTABLE)"\)"(?:\s|$)')
+CMAKE_CONFIGURE = re.compile(r"\bcmake\s+(?:-C\s+\S+\s+)?(?:--preset\b|-S\b)")
+CMAKE_PYTHON_BINDINGS = {
+    "bash": ('"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"', '"-DPython3_EXECUTABLE=${CI_PYTHON_EXECUTABLE}"'),
+    "pwsh": ('"-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"',),
+}
+
+
+def selected_python_logical_lines(script, *, powershell=False):
+    continuation = r"(?:`|\\)" if powershell else r"\\"
+    script = re.sub(continuation + r"[ \t]*\n\s*", " ", script)
+    return [line.strip() for line in script.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
+
+def unquoted_bash_expansions(line, name):
+    """Return offsets of $name or ${name} that Bash would word-split (outside double quotes)."""
+    found = []
+    quoted = [False]  # one double-quote state per nested command substitution
+    single = False
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if single:
+            single = char != "'"
+        elif char == "\\":
+            index += 1
+        elif char == "'" and not quoted[-1]:
+            single = True
+        elif char == '"':
+            quoted[-1] = not quoted[-1]
+        elif line.startswith("$(", index):
+            quoted.append(False)
+            index += 1
+        elif char == ")" and len(quoted) > 1:
+            quoted.pop()
+        elif char == "$" and not quoted[-1] and re.match(r"\$(?:\{%s\}|%s\b)" % (name, name), line[index:]):
+            found.append(index)
+        index += 1
+    return found
+
+
+def selected_python_command_variables(line):
+    """Yield (name, quoted) for each simple command whose first word is a variable expansion."""
+    for command in re.split(r"&&|\|\||;|\|", line):
+        match = re.match(r'\s*(?:(?:exec|command|env)\s+)?("?)\$\{?(\w+)\}?("?)(?=\s|$)', command)
+        if match:
+            yield match[2], bool(match[1]) and bool(match[3])
+
+
+def selected_python_selectors(blocks):
+    """Map each setup-python step id to the earliest step index and whether its version is an exact pin."""
+    selectors = {}
+    for index, step in enumerate(blocks):
+        step_id = value(step, "id", 8)
+        if step_id and "uses: actions/setup-python@" in step:
+            version = (value(step, "python-version", 10) or "").strip("'\"")
+            pinned = bool(re.fullmatch(r"\d+\.\d+\.\d+", version)) and value(step, "check-latest", 10) == "false"
+            selectors[step_id] = (index, pinned)
+    return selectors
+
+
+def selected_python_consumers(workflow):
+    """Yield (job, step name, shell) for every step that reads the selected interpreter path."""
+    for job_id, job in jobs(workflow).items():
+        for step in steps(job):
+            if PYTHON_PATH_OUTPUT.search(step):
+                yield job_id, value(step, "name", 6) or step.splitlines()[0].split(": ", 1)[-1], value(step, "shell", 8)
+
+
+def windows_python_boundary_violations(workflow):
+    """Return every place the selected interpreter crosses a shell boundary unsafely.
+
+    A path from actions/setup-python is native (C:\\...). CMake takes it as is, quoted. Bash
+    and MSYS2 steps must first convert it once with cygpath -u into a quoted variable that is
+    then invoked quoted, and every CMake configure beside it must keep the quoted binding.
+    """
+    found = []
+    for job_id, job in jobs(workflow).items():
+        blocks = steps(job)
+        selectors = selected_python_selectors(blocks)
+        for step_id, (_, pinned) in selectors.items():
+            if not pinned and any(f"steps.{step_id}.outputs.python-path" in step for step in blocks):
+                found.append(f"{job_id}: setup-python step {step_id} is not pinned to an exact version")
+        job_selects = any(PYTHON_PATH_OUTPUT.search(step) for step in blocks)
+        for index, step in enumerate(blocks):
+            where = f"{job_id}: {value(step, 'name', 6) or index}"
+            shell = value(step, "shell", 8)
+            run = value(step, "run", 8) or ""
+            for step_id in PYTHON_PATH_OUTPUT.findall(step):
+                if step_id not in selectors or selectors[step_id][0] >= index:
+                    found.append(f"{where}: python-path is not from an earlier setup-python step ({step_id})")
+            binding = value(step, SELECTED_PYTHON_VARIABLE, 10)
+            if SELECTED_PYTHON_VARIABLE in run:
+                match = PYTHON_PATH_OUTPUT.fullmatch((binding or "").strip())
+                if match is None or match[1] not in selectors or selectors[match[1]][0] >= index:
+                    found.append(f"{where}: {SELECTED_PYTHON_VARIABLE} is not bound to the selected interpreter")
+            powershell = shell in ("pwsh", "powershell")
+            if job_selects:
+                for line in selected_python_logical_lines(run, powershell=powershell):
+                    if not CMAKE_CONFIGURE.search(line):
+                        continue
+                    forms = ((*CMAKE_PYTHON_BINDINGS["bash"], *CMAKE_PYTHON_BINDINGS["pwsh"]) if shell is None
+                             else CMAKE_PYTHON_BINDINGS["pwsh" if powershell else "bash"])
+                    if powershell and re.search(rf"(?m)^\s*\$pythonExecutable = \$env:{SELECTED_PYTHON_VARIABLE}\s*$", run):
+                        forms += ('"-DPython3_EXECUTABLE=$pythonExecutable"',)
+                    if not any(form in line for form in forms):
+                        found.append(f"{where}: CMake configure does not keep the quoted Python3_EXECUTABLE binding")
+            if shell not in WINDOWS_PYTHON_BASH_SHELLS:
+                continue
+            if PYTHON_PATH_OUTPUT.search(run):
+                found.append(f"{where}: python-path is expanded into the Bash script, not passed through env")
+            normalized = set()
+            for line in selected_python_logical_lines(run):
+                assigned = NORMALIZED_PYTHON.fullmatch(line)
+                if assigned and assigned[1] != SELECTED_PYTHON_VARIABLE:
+                    normalized.add(assigned[1])
+                    continue
+                if re.match(rf"(?:export\s+)?{SELECTED_PYTHON_VARIABLE}=", line):
+                    found.append(f"{where}: rebinds {SELECTED_PYTHON_VARIABLE}, which CMake must keep as the native path")
+                elif re.search(r"cygpath\b", line) and re.search(r"(?i)python", line):
+                    found.append(f"{where}: interpreter conversion must be NAME=\"$(cygpath -u \"$CI_PYTHON_EXECUTABLE\")\"")
+                if unquoted_bash_expansions(line, SELECTED_PYTHON_VARIABLE):
+                    found.append(f"{where}: unquoted {SELECTED_PYTHON_VARIABLE}")
+                for name in normalized:
+                    if unquoted_bash_expansions(line, name):
+                        found.append(f"{where}: unquoted interpreter variable {name}")
+                if NORMALIZED_PYTHON_COMMAND.match(line):
+                    continue
+                for name, quoted in selected_python_command_variables(line):
+                    if not re.search(r"(?i)python", name):
+                        continue
+                    if name == SELECTED_PYTHON_VARIABLE:
+                        found.append(f"{where}: invokes the native interpreter path without normalization")
+                    elif name not in normalized:
+                        found.append(f"{where}: invokes {name}, which is not the normalized selected interpreter")
+                    elif not quoted:
+                        found.append(f"{where}: unquoted interpreter variable {name}")
+    return found
+
+
+class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflows = {path.name: path.read_text(encoding="utf-8")
+                         for path in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+        cls.windows = cls.workflows["windows-build.yml"]
+
+    def violations(self, workflow):
+        return windows_python_boundary_violations(workflow)
+
+    def test_every_workflow_keeps_the_selected_interpreter_across_shell_boundaries(self):
+        for name, workflow in self.workflows.items():
+            with self.subTest(workflow=name):
+                self.assertEqual(self.violations(workflow), [])
+
+    def test_the_sweep_is_not_vacuous(self):
+        consumers = {name: list(selected_python_consumers(workflow)) for name, workflow in self.workflows.items()}
+        bash = [(name, step) for name, items in consumers.items() for _, step, shell in items
+                if shell in WINDOWS_PYTHON_BASH_SHELLS]
+        self.assertEqual(sorted(step for _, step in bash), sorted([
+            "Run registered local-check deadlines", "Prepare fresh RmlUi build root", "Configure",
+            "Expose selected Python to Bash", "Expose selected Python to Bash"]))
+        self.assertEqual({name for name, _ in bash}, {"windows-build.yml"})
+        configures = sum(1 for workflow in self.workflows.values() for job in jobs(workflow).values()
+                         if PYTHON_PATH_OUTPUT.search(job)
+                         for step in steps(job)
+                         for line in selected_python_logical_lines(value(step, "run", 8) or "", powershell=True)
+                         if CMAKE_CONFIGURE.search(line))
+        self.assertGreaterEqual(configures, 7)
+
+    def test_a_missing_or_wrong_normalization_is_found(self):
+        normalize = '          CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"\n'
+        invoke = '"$CI_PYTHON_BASH" -I -B tools/ci/check_ctest_junit.py'
+        cases = {
+            "missing normalization": (self.windows.replace(normalize, "", 1), "not the normalized"),
+            "native path invoked": (self.windows.replace(invoke, '"$CI_PYTHON_EXECUTABLE" -I -B tools/ci/check_ctest_junit.py', 1),
+                                    "without normalization"),
+            "native path rebound": (self.windows.replace(normalize, normalize.replace("CI_PYTHON_BASH=", "CI_PYTHON_EXECUTABLE=", 1), 1),
+                                    "rebinds"),
+            "backslash form": (self.windows.replace("cygpath -u \"$CI_PYTHON_EXECUTABLE\")\"\n          \"$CI_PYTHON_BASH\"",
+                                                    "cygpath -w \"$CI_PYTHON_EXECUTABLE\")\"\n          \"$CI_PYTHON_BASH\"", 1),
+                               "interpreter conversion"),
+            "unquoted conversion input": (self.windows.replace('cygpath -u "$CI_PYTHON_EXECUTABLE")"\n          "$CI_PYTHON_BASH"',
+                                                               'cygpath -u $CI_PYTHON_EXECUTABLE)"\n          "$CI_PYTHON_BASH"', 1),
+                                          "unquoted CI_PYTHON_EXECUTABLE"),
+            "unquoted substitution": (self.windows.replace(normalize, normalize.replace('="$(', '=$(').replace(')"', ')'), 1),
+                                      "interpreter conversion"),
+            "unquoted executable": (self.windows.replace(invoke, '$CI_PYTHON_BASH -I -B tools/ci/check_ctest_junit.py', 1),
+                                    "unquoted interpreter variable CI_PYTHON_BASH"),
+            "different variable": (self.windows.replace(invoke, '"$OTHER_PYTHON" -I -B tools/ci/check_ctest_junit.py', 1),
+                                   "not the normalized"),
+            "different conversion": (self.windows.replace('cygpath -u "$CI_PYTHON_EXECUTABLE"', 'cygpath -u "$OTHER_PYTHON"', 1),
+                                     "interpreter conversion"),
+        }
+        for label, (mutated, expected) in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, self.windows)
+                self.assertTrue(any(expected in line for line in self.violations(mutated)), self.violations(mutated))
+
+    def test_a_different_or_unpinned_interpreter_is_found(self):
+        binding = "CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}"
+        cases = {
+            "different step": (self.windows.replace(binding, "CI_PYTHON_EXECUTABLE: ${{ steps.other.outputs.python-path }}", 1),
+                               "not from an earlier setup-python step"),
+            "fixed path": (self.windows.replace(binding, "CI_PYTHON_EXECUTABLE: C:\\Python\\python.exe", 1),
+                           "is not bound to the selected interpreter"),
+            "dropped binding": (self.windows.replace("          " + binding + "\n", "", 1),
+                                "is not bound to the selected interpreter"),
+            "range version": (self.windows.replace("python-version: '3.14.8'", "python-version: '3.14'", 1), "not pinned"),
+            "floating version": (self.windows.replace("check-latest: false", "check-latest: true", 1), "not pinned"),
+            "script interpolation": (self.windows.replace(
+                '"$CI_PYTHON_BASH" -I -B tools/ci/check_ctest_junit.py',
+                '"${{ steps.python.outputs.python-path }}" -I -B tools/ci/check_ctest_junit.py', 1), "expanded into the Bash script"),
+        }
+        for label, (mutated, expected) in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, self.windows)
+                self.assertTrue(any(expected in line for line in self.violations(mutated)), self.violations(mutated))
+
+    def test_a_dropped_or_unquoted_cmake_binding_is_found(self):
+        bash = '"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"'
+        native = '"-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"'
+        self.assertIn(bash, self.windows)
+        self.assertIn(native, self.windows)
+        cases = {
+            "bash binding dropped": self.windows.replace(" " + bash, "", 1),
+            "bash binding unquoted": self.windows.replace(bash, "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE", 1),
+            "bash binding to another interpreter": self.windows.replace(bash, '"-DPython3_EXECUTABLE=$OTHER_PYTHON"', 1),
+            "pwsh binding dropped": self.windows.replace(" " + native, "", 1),
+            "pwsh binding unquoted": self.windows.replace(native, "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE", 1),
+            "pwsh binding to the PATH interpreter": self.windows.replace(native, '"-DPython3_EXECUTABLE=python"', 1),
+            "native smoke binding dropped": None,
+            "ucrt64 binding dropped": self.windows.replace(' "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"\n          -DCMAKE_CXX', "\n          -DCMAKE_CXX", 1),
+        }
+        cases["native smoke binding dropped"] = self.workflows["native-smoke.yml"].replace(" " + native, "", 1)
+        for label, mutated in cases.items():
+            workflow = self.workflows["native-smoke.yml"] if label.startswith("native smoke") else self.windows
+            with self.subTest(label):
+                self.assertNotEqual(mutated, workflow)
+                self.assertTrue(any("CMake configure" in line for line in self.violations(mutated)), self.violations(mutated))
+
+    def test_the_conversion_runs_once_and_before_each_invocation(self):
+        run = value(next(step for step in steps(jobs(self.windows)["windows-msvc"])
+                         if value(step, "id", 8) == "local-contracts"), "run", 8)
+        late = run.replace('CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"\n', "", 1) + \
+            '\nCI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"'
+        mutated = self.windows.replace(textwrap.indent(run, " " * 10), textwrap.indent(late, " " * 10), 1)
+        self.assertNotEqual(mutated, self.windows)
+        self.assertTrue(any("not the normalized" in line for line in self.violations(mutated)))
+
+    def test_unquoted_expansion_scanner_understands_nested_quotes(self):
+        name = "CI_PYTHON_EXECUTABLE"
+        for line, expected in (
+                ('CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"', 0),
+                ('CI_PYTHON_BASH="$(cygpath -u "${CI_PYTHON_EXECUTABLE}")"', 0),
+                ('cmake "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"', 0),
+                ("echo '$CI_PYTHON_EXECUTABLE'", 0),
+                ('X="$(cygpath -u $CI_PYTHON_EXECUTABLE)"', 1),
+                ("-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE", 1),
+                ('echo $CI_PYTHON_EXECUTABLE_OTHER', 0),
+                ('echo "a" $CI_PYTHON_EXECUTABLE "b"', 1)):
+            with self.subTest(line=line):
+                self.assertEqual(len(unquoted_bash_expansions(line, name)), expected)
+
+    def write_selected_python(self, root):
+        # The directory names contain spaces, as under C:\Program Files or a user profile.
+        interpreter = root / "Program Files" / "Python 3.14.8 x64" / "python"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.write_bytes(b'#!/bin/sh\nprintf "%s\\n" "$0" "$@" >> "$PYTHON_LOG"\n')
+        interpreter.chmod(0o755)
+        return interpreter
+
+    def run_selected_python_step(self, script, root, interpreter, **env):
+        work = root / "work dir"
+        (work / "build/local-check-contracts").mkdir(parents=True, exist_ok=True)
+        (root / "runner temp").mkdir(exist_ok=True)
+        prelude = "cygpath() { printf '%s\\n' \"$2\"; }\ncmake() { :; }\nctest() { :; }\n"
+        values = dict(os.environ, CI_PYTHON_EXECUTABLE=interpreter.as_posix(),
+                      PYTHON_LOG=(root / "python calls.log").as_posix(),
+                      RUNNER_TEMP=(root / "runner temp").as_posix(),
+                      GITHUB_PATH=(root / "github path").as_posix(),
+                      LOCAL_CHECK_JUNIT=(work / "ctest.junit.xml").as_posix(), **env)
+        return run_bash_script(prelude + script, cwd=work, env=values, capture_output=True, text=True)
+
+    def test_normalized_interpreter_runs_from_a_path_with_spaces(self):
+        consumers = [step for step in steps(jobs(self.windows)["windows-msvc"])
+                     if value(step, "shell", 8) == "bash" and "CI_PYTHON_BASH" in (value(step, "run", 8) or "")]
+        consumers += [step for step in steps(jobs(self.windows)["windows-ucrt64"])
+                      if value(step, "shell", 8) == "msys2 {0}" and "CI_PYTHON_BASH" in (value(step, "run", 8) or "")]
+        self.assertEqual(len(consumers), 2)
+        for step in consumers:
+            with self.subTest(step=value(step, "name", 6)), tempfile.TemporaryDirectory(prefix="selected python ") as directory:
+                root = Path(directory)
+                interpreter = self.write_selected_python(root)
+                result = self.run_selected_python_step(value(step, "run", 8), root, interpreter)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (root / "python calls.log").read_text(encoding="utf-8").splitlines()
+                self.assertIn("Program Files", calls[0])
+                self.assertEqual(Path(calls[0]).name, "python")
+                self.assertEqual(calls[1:3], ["-I", "-B"])
+                self.assertTrue(calls[3].startswith("tools/ci/"))
+
+    def test_python_shim_keeps_a_path_with_spaces_as_one_word(self):
+        shims = [step for job in jobs(self.windows).values() for step in steps(job) if "python-shim-" in step]
+        self.assertEqual(len(shims), 2)
+        with tempfile.TemporaryDirectory(prefix="selected python ") as directory:
+            root = Path(directory)
+            interpreter = self.write_selected_python(root)
+            result = self.run_selected_python_step(value(shims[0], "run", 8), root, interpreter)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(value(shims[0], "run", 8), value(shims[1], "run", 8))
+            shim = Path((root / "github path").read_text(encoding="utf-8").strip()) / "python3"
+            subprocess.run([BASH, "--noprofile", "--norc", shim.as_posix(), "-I", "-B", "probe.py"],
+                           check=True, env=dict(os.environ, PYTHON_LOG=(root / "python calls.log").as_posix()))
+            calls = (root / "python calls.log").read_text(encoding="utf-8").splitlines()
+            self.assertIn("Program Files", calls[0])
+            self.assertEqual(calls[1:], ["-I", "-B", "probe.py"])
+
+    def test_an_unquoted_executable_really_splits_at_the_space(self):
+        with tempfile.TemporaryDirectory(prefix="selected python ") as directory:
+            root = Path(directory)
+            interpreter = self.write_selected_python(root)
+            quoted = self.run_selected_python_step(
+                'CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"\n"$CI_PYTHON_BASH" -I probe.py\n', root, interpreter)
+            self.assertEqual(quoted.returncode, 0, quoted.stderr)
+            unquoted = self.run_selected_python_step(
+                'CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"\n$CI_PYTHON_BASH -I probe.py\n', root, interpreter)
+            self.assertNotEqual(unquoted.returncode, 0)
+
+    def test_command_word_scanner_distinguishes_quoted_and_unquoted_variables(self):
+        self.assertEqual(list(selected_python_command_variables('"$CI_PYTHON_BASH" -I -B x.py')), [("CI_PYTHON_BASH", True)])
+        self.assertEqual(list(selected_python_command_variables("$CI_PYTHON_BASH -I -B x.py")), [("CI_PYTHON_BASH", False)])
+        self.assertEqual(list(selected_python_command_variables("cmake -S . && $OTHER_PYTHON x.py")), [("OTHER_PYTHON", False)])
+        self.assertEqual(list(selected_python_command_variables('printf "%s" "$CI_PYTHON_BASH"')), [])
+
+
 # Keep launch-heavy cases separate without changing any case or subtest.
 # Selection scans the finite unittest roster once; no subprocess is started here.
 POLICY_ROUTE_CASE = "WorkflowDraftPolicyTests.test_native_aggregates_preserve_route_checks"
@@ -6509,6 +6851,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowAttributionPolicyTests": "0",
     "WorkflowReleaseRecordsPolicyTests": "0",
     "WorkflowReleaseBinaryIdentityPolicyTests": "0",
+    "WorkflowWindowsPythonBoundaryPolicyTests": "0",
     "WorkflowNativeRecordAttestationPolicyTests": "0",
     "ReleaseCutRecoveryTests": "0",
     "MutableHelperIsolationTests": "0",
