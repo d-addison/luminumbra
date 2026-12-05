@@ -86,7 +86,7 @@ bool HasFarSubmissionAccess(const std::string& source) {
     static const std::regex forbidden(
         R"(\b(m_far_world|m_farlod)\b|)"
         R"(\b(FarWorldRenderer|FarLodSystem)\b|)"
-        R"(\b(far_world_renderer|legacy_far_compatibility|submit_ladder|SubmitSelectedFarWorld|DrawFarVolumeGpu)\s*\()");
+        R"(\b(far_world_renderer|legacy_far_compatibility|submit_ladder|SubmitSelectedFarWorld|DrawFarVolumeGpu|DrawOwnedFarDrawRecords|DrawOwnedPooledTileRecord)\s*\()");
     return std::regex_search(source, forbidden);
 }
 
@@ -773,7 +773,7 @@ TEST(FarWorldPositionContract, EveryGbufferDepthWriterConsumesTheSharedLadderPro
 }
 
 TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
-    const std::string source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
     ExpectContains(source, "float lowCov = cloudCoverageAt(viewDir.xz * tEnter)");
@@ -784,7 +784,7 @@ TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
 }
 
 TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteForTheDisc) {
-    const auto source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const auto source = ReadShader("res/shaders/skybox.frag");
     const auto main = ExtractBlock(source, "void main()");
     const auto clouds = ExtractBlock(source, "vec3 renderClouds(");
     ExpectContains(clouds, "dot(cloudColor, lumaWeights)");
@@ -812,7 +812,7 @@ TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteF
 }
 
 TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
-    const std::string source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
     const std::string stars =
@@ -830,7 +830,7 @@ TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
 }
 
 TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizon) {
-    const auto source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const auto source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
     ExpectContains(source, "uniform float u_skyTwilight = 0.0;");
     ExpectContains(source, "uniform float u_skyTwilightWarmth = 0.0;");
@@ -1809,6 +1809,8 @@ TEST(FarWorldShadowContract, SubmissionPredicateAllowsReplayStateAndRejectsDrawA
              "input.submit_ladder (prepare);",
              "SubmitSelectedFarWorld (input, prepare);",
              "DrawFarVolumeGpu (allocation, driver);",
+             "driver.DrawOwnedFarDrawRecords();",
+             "driver.DrawOwnedPooledTileRecord(slot, 3, 0);",
              "FarWorldRenderer::Submit(camera, prepare);",
              "FarLodSystem \n\t:: draw();",
              "FarLodSystem \t:: draw();",

@@ -28,6 +28,7 @@
 #include "luminumbra_client/rendering/passes/GlassOitPass.h"
 #include "luminumbra_client/rendering/passes/GroundDecalPass.h"
 #include "luminumbra_client/rendering/passes/LightingPass.h"
+#include "luminumbra_client/rendering/passes/LuminanceMeterPass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "luminumbra_client/rendering/passes/PlantProcgenPass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
@@ -2278,6 +2279,8 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
                 pass.update(0.1f);
             }
             ASSERT_GT(count_type(old_type), 0);
+            EXPECT_EQ(pass.live_precipitation_particle_count(),
+                      static_cast<std::size_t>(count_type(old_type)));
             const auto ambient_count = count_type(0u);
             ASSERT_GT(ambient_count, 0);
             if (clear_between) {
@@ -2295,6 +2298,7 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
                 << "prepared streaks must be invalidated";
             EXPECT_EQ(count_type(old_type), 0);
             EXPECT_EQ(count_type(0u), ambient_count);
+            EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
             pass.update(0.0f); // Nothing can age out or spawn at zero dt.
             EXPECT_EQ(count_type(old_type), 0);
             EXPECT_EQ(count_type(0u), ambient_count);
@@ -2302,6 +2306,8 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
             pass.update(0.1f);
             EXPECT_GT(count_type(new_type), 0);
             EXPECT_EQ(count_type(old_type), 0);
+            EXPECT_EQ(pass.live_precipitation_particle_count(),
+                      static_cast<std::size_t>(count_type(new_type)));
             const auto prepared = pass.frame_instance_count();
             pass.set_precipitation(root, camera, start_with_snow ? 1 : 0, start_with_snow ? 0 : 1);
             pass.update(0.0f);
@@ -2316,8 +2322,73 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
             pass.update(0.1f);
             EXPECT_GT(count_type(1u), 0);
             EXPECT_GT(count_type(2u), 0);
+            EXPECT_EQ(pass.live_precipitation_particle_count(),
+                      static_cast<std::size_t>(count_type(1u) + count_type(2u)));
         }
     }
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    pass.destroy_buffers();
+}
+
+TEST(PassContext, LivePrecipitationParticleCountExcludesOtherEmittersAndDrains) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using Luminumbra::Rendering::ParticlePass;
+    ParticlePass pass;
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+    pass.init_buffers();
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/particles";
+    const glm::vec3 camera(0.0f);
+    ASSERT_NE(pass.add_waterfall_spray(root / "waterfall_spray.json", camera, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    ASSERT_NE(pass.add_emitter(root / "fixture_sparkle.json", camera),
+              ParticlePass::kInvalidEmitter);
+    pass.update(0.1f);
+    EXPECT_GT(pass.live_particle_count(), 0u);
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+    pass.set_precipitation(root, camera, 1, 1);
+    const auto splash = pass.add_splash_emitter(root / "precip_splash.json");
+    ASSERT_NE(splash, ParticlePass::kInvalidEmitter);
+    // Exercise id-to-index resolution after removal, with another live spray retained below.
+    pass.clear_waterfall_spray();
+    ASSERT_NE(pass.add_waterfall_spray(root / "waterfall_spray.json", camera, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    pass.rebuild_emitter_descriptors(1337, 0);
+    for (int frame = 0; frame < 10; ++frame) {
+        pass.update(0.1f);
+    }
+    const auto states = pass.live_particle_states();
+    std::size_t expected = 0;
+    std::size_t splashes = 0;
+    float longest_lifetime = 0.0f;
+    for (const auto& particle : states) {
+        const auto& descriptor = pass.emitter_descriptors().at(particle.emitter_index);
+        if (descriptor.type == 1u || descriptor.type == 2u || descriptor.id == splash) {
+            ++expected;
+            longest_lifetime = std::max(longest_lifetime, particle.lifetime);
+        }
+        if (descriptor.id == splash) {
+            ++splashes;
+        }
+    }
+    ASSERT_GT(splashes, 0u);
+    ASSERT_GT(expected, splashes);
+    EXPECT_EQ(pass.live_precipitation_particle_count(), expected);
+    EXPECT_EQ(pass.live_particle_count(), states.size());
+    EXPECT_LT(expected, pass.live_particle_count());
+    pass.set_precipitation(root, camera, 0, 0);
+    pass.update(0.1f);
+    EXPECT_GT(pass.live_precipitation_particle_count(), 0u);
+    const int drain_steps = static_cast<int>(std::ceil(longest_lifetime / 0.1f)) + 5;
+    for (int step = 0; step < drain_steps; ++step) {
+        pass.update(0.1f);
+    }
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+    EXPECT_GT(pass.live_particle_count(), 0u);
+    pass.clear_emitters();
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
     pass.destroy_buffers();
 }
@@ -4228,6 +4299,7 @@ public:
     ProgramCreations& operator=(const ProgramCreations&) = delete;
 
     int count = 0;
+    GLuint last_program = 0;
 
 private:
     static ProgramCreations*& current() {
@@ -4237,10 +4309,128 @@ private:
     static GLuint GLAPIENTRY Create() {
         auto& self = *current();
         ++self.count;
-        return self.create_program();
+        self.last_program = self.create_program();
+        return self.last_program;
     }
     PFNGLCREATEPROGRAMPROC create_program = glad_glCreateProgram;
 };
+
+struct LuminancePrewarmScene {
+    Luminumbra::Rendering::RenderResourceRegistry registry;
+    GLuint texture = MakeFloatTexture(2, 2, std::vector<float>(16, 1.0f));
+    RenderContext ctx;
+
+    LuminancePrewarmScene() {
+        ctx.registry = &registry;
+        ctx.lit_scene_color = registry.adopt_texture("lit_scene_color", texture);
+    }
+    ~LuminancePrewarmScene() {
+        glDeleteTextures(1, &texture);
+    }
+};
+
+TEST(PassContext,
+     LuminanceMeterPrewarmBuildsProgramBeforeFirstMeteredFrameAndFirstFrameCreatesNothing) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ProgramCreations creations;
+    LuminanceMeterPass reference;
+    ASSERT_TRUE(reference.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_TRUE(reference.program_ready());
+    reference.destroy();
+
+    LuminanceMeterPass pass;
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.initialized());
+    const void* result = nullptr;
+    std::size_t bytes = 0;
+    pass.consume(&result, &bytes);
+    pass.destroy();
+    EXPECT_FALSE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 3);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LuminanceMeterPrewarmKeepsFrozenReplayAndLazyFallbackGates) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ProgramCreations creations;
+    LuminanceMeterPass pass;
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+    EXPECT_FALSE(pass.prewarm(frozen, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 0);
+    EXPECT_FALSE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+
+    const std::filesystem::path missing = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "missing";
+    EXPECT_FALSE(pass.prewarm(scene.ctx, missing));
+    EXPECT_EQ(creations.count, 0);
+    EXPECT_FALSE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_TRUE(pass.initialized());
+    // Frozen replay also refuses prewarm when the program already exists.
+    EXPECT_FALSE(pass.prewarm(frozen, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 1);
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LuminanceMeterPrewarmBufferFailureLeavesNoProgramAndCanRetry) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ProgramCreations creations;
+    LuminanceMeterPass pass;
+    {
+        struct BufferGenerationFailure {
+            PFNGLGENBUFFERSPROC original = glad_glGenBuffers;
+            BufferGenerationFailure() {
+                glad_glGenBuffers = Fail;
+            }
+            ~BufferGenerationFailure() {
+                glad_glGenBuffers = original;
+            }
+            static void GLAPIENTRY Fail(GLsizei count, GLuint* buffers) {
+                std::fill_n(buffers, count, GLuint{0});
+            }
+        } failure;
+        EXPECT_FALSE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_EQ(creations.count, 1);
+        EXPECT_NE(creations.last_program, 0u);
+        EXPECT_FALSE(glIsProgram(creations.last_program));
+        EXPECT_FALSE(pass.program_ready());
+        EXPECT_FALSE(pass.initialized());
+    }
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
 
 // One tinted pane in front of cleared sky over a lit scene, rendered through the glass
 // accumulation and resolve entries.
@@ -4652,6 +4842,27 @@ private:
         }
     }
 };
+
+TEST(PassContext, LuminanceMeterPrewarmCompileFailureLeavesNoProgramAndCanRetry) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ScratchShaderRoot root({"luminance_reduce.comp"});
+    root.write("luminance_reduce.comp", "#version 450 core\ninvalid compute shader\n");
+    LuminanceMeterPass pass;
+    {
+        ExpectGlShaderErrors expected;
+        EXPECT_FALSE(pass.prewarm(scene.ctx, root.path()));
+        EXPECT_FALSE(pass.program_ready());
+        EXPECT_FALSE(pass.initialized());
+    }
+    ASSERT_TRUE(pass.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_TRUE(pass.initialized());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
 
 const std::vector<std::string> kGlassShaderFiles = {
     "glass_oit.vert", "glass_oit.frag", "volumetric_lighting.vert", "glass_oit_resolve.frag"};

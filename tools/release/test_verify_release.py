@@ -13,8 +13,10 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
+import tracemalloc
 import unittest
 import sys
 from pathlib import Path
@@ -24,6 +26,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 # Import from this directory even under `python3 -I`, which drops the script directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_release as verifier  # noqa: E402
+import resolve_release_target as resolver  # noqa: E402
 
 
 REPO = "example-owner/example-repo"
@@ -43,7 +46,9 @@ WINDOWS_SPDX = "luminumbra-windows.spdx.json"
 LINUX_SUMS = "SHA256SUMS-linux"
 WINDOWS_SUMS = "SHA256SUMS-windows"
 PLATFORM_PACKAGES = {"linux": LINUX_PACKAGE, "windows": WINDOWS_PACKAGE}
-CHECK_COUNT = 21
+PLATFORM_SPDX = {"linux": LINUX_SPDX, "windows": WINDOWS_SPDX}
+PLATFORM_SUMS = {"linux": LINUX_SUMS, "windows": WINDOWS_SUMS}
+CHECK_COUNT = 25
 SIGNER = f"https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/{TAG}"
 SLSA_PRED = verifier.SLSA_PREDICATE
 SIGNER_CHECKS = ("attestation-provenance-archive", "attestation-provenance-spdx",
@@ -95,7 +100,9 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
     sums = (f"{hashlib.sha256(archive).hexdigest()}  {archive_name}\n"
             f"{hashlib.sha256(spdx).hexdigest()}  {spdx_name}\n").encode("utf-8")
     linux_package, windows_package = b"linux package bytes", b"windows package bytes"
-    linux_spdx, windows_spdx = b'{"name": "luminumbra-linux"}\n', b'{"name": "luminumbra-windows"}\n'
+    linux_doc, windows_doc = {"name": "luminumbra-linux"}, {"name": "luminumbra-windows"}
+    linux_spdx = (json.dumps(linux_doc) + "\n").encode("utf-8")
+    windows_spdx = (json.dumps(windows_doc) + "\n").encode("utf-8")
     # Both platform manifests cover the package and its SPDX sidecar.
     linux_sums = (f"{hashlib.sha256(linux_package).hexdigest()}  {LINUX_PACKAGE}\n"
                   f"{hashlib.sha256(linux_spdx).hexdigest()}  {LINUX_SPDX}\n").encode("utf-8")
@@ -134,8 +141,15 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
             (archive_name, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, spdx_doc)),
             (LINUX_PACKAGE, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
             (WINDOWS_PACKAGE, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
+            (LINUX_PACKAGE, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, linux_doc)),
+            (WINDOWS_PACKAGE, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, windows_doc)),
         },
     }
+
+
+def argv_signer(argv: List[str]) -> int:
+    """Index of the --signer-workflow value, or 0 (the gh command word) when absent."""
+    return argv.index("--signer-workflow") + 1 if "--signer-workflow" in argv else 0
 
 
 class FakeRunner(verifier.Runner):
@@ -148,11 +162,18 @@ class FakeRunner(verifier.Runner):
     def run_bytes(self, argv: Sequence[str], cwd: Optional[Path] = None) -> Tuple[int, bytes, str]:
         argv = list(argv)
         self.calls.append(argv)
-        if argv[:3] == ["gzip", "-n", "-c"] and len(argv) == 4:
+        if Path(argv[0]).name in ("gzip", "gzip.exe") and argv[1:3] == ["-n", "-c"] and len(argv) == 4:
             if self.s.get("gzip_rc", 0) != 0:
                 return self.s["gzip_rc"], b"", "gzip failed"
             return 0, gzip_n(Path(argv[3]).read_bytes()), ""
         if argv[:3] == ["git", "--no-replace-objects", "ls-tree"]:
+            prefix = self.s["record_path"].replace("/v", "/verdicts/v").removesuffix(".json") + "/"
+            if argv == ["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--", prefix]:
+                files = self.verdict_files()
+                default = b"".join(
+                    f"100644 blob {self.verdict_blob(name)}\t{prefix}{name}\0".encode()
+                    for name in sorted(files))
+                return self.s.get("verdict_tree", (0, default, ""))
             expected = ["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--",
                         self.s["record_path"]]
             if argv != expected:
@@ -165,13 +186,52 @@ class FakeRunner(verifier.Runner):
                 return self.s.get("record_size", (0, size, ""))
             if argv[3] == "blob":
                 return self.s.get("record_read", (0, self.s["record"], ""))
+        if argv[:3] == ["git", "--no-replace-objects", "cat-file"]:
+            for name, data in self.verdict_files().items():
+                if argv[-1] == self.verdict_blob(name):
+                    if argv[3] == "-s":
+                        return self.s.get("verdict_size", (0, f"{len(data)}\n".encode(), ""))
+                    if argv[3] == "blob":
+                        return self.s.get("verdict_read", (0, data, ""))
         return 1, b"", f"unexpected binary command: {argv}"
+
+    def native_attestation(self, argv: List[str]) -> Tuple[int, str, str]:
+        """Answer the native record/verdict attestation check like gh does for genuine records."""
+        override = self.s.get("native_attest")
+        if override is not None and override.get("rc", 0) != 0:
+            return override["rc"], "", override.get("error", "verification failed")
+        subject = Path(argv[3])
+        digest = hashlib.sha256(subject.read_bytes()).hexdigest()
+        if override is not None and "output" in override:
+            return 0, override["output"], ""
+        commits = [argv[argv.index("--source-digest") + 1]] if "--source-digest" in argv else [QUALIFIED, COMMIT]
+        workflow = f"{REPO}/.github/workflows/release-records.yml"
+        return 0, json.dumps([{"verificationResult": {
+            "statement": {"predicateType": verifier.SLSA_PREDICATE,
+                          "subject": [{"digest": {"sha256": digest}}]},
+            "signature": {"certificate": {
+                "buildSignerURI": f"https://github.com/{workflow}@refs/heads/main",
+                "sourceRepositoryURI": f"https://github.com/{REPO}",
+                "sourceRepositoryRef": "refs/heads/main",
+                "sourceRepositoryDigest": commit}}}} for commit in commits]), ""
+
+    def verdict_files(self):
+        if "tagged_verdicts" in self.s:
+            return self.s["tagged_verdicts"]
+        root = self.s.get("verdict_directory")
+        if root is None:
+            return {"timelapse.json": json.dumps(native_verdict()).encode()}
+        return {path.name: path.read_bytes() for path in Path(root).glob("*.json")}
+
+    @staticmethod
+    def verdict_blob(name):
+        return hashlib.sha1(name.encode()).hexdigest()
 
     def run(self, argv: Sequence[str], cwd: Optional[Path] = None) -> Tuple[int, str, str]:
         argv = list(argv)
         self.calls.append(argv)
         if argv[0] == "git":
-            if argv[1] != "archive" or argv[-1] != COMMIT:
+            if argv[:8] != ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"] or argv[-1] != COMMIT:
                 return 1, "", f"git archive must target the expected commit: {argv}"
             output = [a for a in argv if a.startswith("--output=")]
             if len(output) != 1:
@@ -195,6 +255,9 @@ class FakeRunner(verifier.Runner):
             directory.mkdir(parents=True, exist_ok=True)
             (directory / name).write_bytes(self.s["assets"][name])
             return 0, "", ""
+        if (argv[:3] == ["gh", "attestation", "verify"] and "--signer-workflow" in argv
+                and argv[argv.index("--signer-workflow") + 1].endswith("/release-records.yml")):
+            return self.native_attestation(argv)
         if argv[:3] == ["gh", "attestation", "verify"]:
             key = (Path(argv[3]).name, argv[argv.index("--predicate-type") + 1])
             rc, body = self.s["attest"].get(key, (1, ""))
@@ -238,19 +301,9 @@ def report_symlink(link: Path, target: Path):
 
 
 def native_verdict() -> dict:
-    """A passing native report with the engine writer's complete structure."""
-    frame = {"simulation_tick": 1, "sun_elevation_degrees": 10.0,
-             "moon_illumination": 0.0, "cloud_coverage": 0.0, "storm_intensity": 0.0,
-             "rain_intensity": 0.0, "wind_strength": 0.0, "wind_direction_degrees": 0.0,
-             "weather_intensity": 0.0, "mean_display_luma": 0.5, "frame_health": "healthy"}
-    return {"schema": "luminumbra.verdict.v1", "engine_version": VERSION, "git_sha": COMMIT[:12],
-            "rules_revision": 0, "mode": "timelapse", "frames": 3,
-            "frame_records": [dict(frame, simulation_tick=tick) for tick in (1, 2, 3)],
-            "verdict": "pass",
-            "checks": [{"id": name, "measured": 0.0, "limit": 1.0,
-                        "status": "pass", "detail": "within limit"}
-                       for name in ("twilight_cliff", "clear_moon_night_underexposed",
-                                    "weather_churn", "frame_health")]}
+    """Use the shared hand-computed native report fixture."""
+    from test_validate_release_gates import verdict
+    return verdict(COMMIT, VERSION)
 
 
 class VerifyReleaseTests(unittest.TestCase):
@@ -261,6 +314,7 @@ class VerifyReleaseTests(unittest.TestCase):
         self.out = Path(self.tmp.name) / "out"
         self.verdicts = Path(self.tmp.name) / "verdicts"
         self.verdicts.mkdir()
+        self.scenario["verdict_directory"] = str(self.verdicts)
         self.write_verdict("timelapse.json")
 
     def write_verdict(self, name: str, **overrides: object) -> None:
@@ -305,7 +359,8 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertFailed(results, "release-assets")
         self.assertFailed(results, "download-assets")
         for platform in PLATFORM_PACKAGES:
-            for check in ("checksum", "package-validation", "attestation"):
+            for check in ("checksum", "package-validation", "attestation", "sbom-attestation",
+                          "sbom-predicate-matches-spdx"):
                 self.assertFailed(results, f"binary-{platform}-{check}")
 
     def test_source_only_accepts_exact_source_assets(self):
@@ -442,10 +497,10 @@ class VerifyReleaseTests(unittest.TestCase):
         ])
         checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
         self.assertEqual(checks["archive-regenerated"].status, "PASS", checks["archive-regenerated"].detail)
-        git_calls = [c for c in runner.calls if c[:2] == ["git", "archive"]]
+        git_calls = [c for c in runner.calls if c[:8] == ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"]]
         self.assertEqual(len(git_calls), 1)
         self.assertEqual(git_calls[0][-1], COMMIT)
-        self.assertIn(["gzip", "-n", "-c", git_calls[0][-2].split("=", 1)[1]], runner.calls)
+        self.assertIn([verifier.find_gzip(), "-n", "-c", git_calls[0][-2].split("=", 1)[1]], runner.calls)
 
     def test_regenerated_mismatch_reports_both_hashes(self) -> None:
         scenario = copy.deepcopy(self.scenario)
@@ -469,7 +524,7 @@ class VerifyReleaseTests(unittest.TestCase):
             "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out),
         ])
         plan = [" ".join(cmd).replace("\\", "/") for cmd in verifier.plan_commands(args)]
-        self.assertIn(f"git archive --format=tar --prefix=luminumbra-{VERSION}/ "
+        self.assertIn(f"git -c tar.umask=0002 -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=luminumbra-{VERSION}/ "
                       f"--output=<tmp>/source.tar {COMMIT}", plan)
         self.assertIn("gzip -n -c <tmp>/source.tar", plan)
 
@@ -549,18 +604,47 @@ class VerifyReleaseTests(unittest.TestCase):
     def test_every_attestation_call_passes_source_digest(self) -> None:
         runner = FakeRunner(self.scenario)
         verifier.run_checks(verifier.parse_args(self.cli_args()), runner)
-        attest = [c for c in runner.calls if c[:3] == ["gh", "attestation", "verify"]]
-        self.assertEqual(len(attest), 6)
+        attest = [c for c in runner.calls if c[:3] == ["gh", "attestation", "verify"]
+                  and not c[argv_signer(c)].endswith("/release-records.yml")]
+        self.assertEqual(len(attest), 8)
         for argv in attest:
             with self.subTest(argv=argv):
                 self.assertIn("--source-digest", argv)
                 self.assertEqual(argv[argv.index("--source-digest") + 1], COMMIT)
 
+    def test_native_record_and_verdicts_are_verified_like_release_cut(self) -> None:
+        runner = FakeRunner(self.scenario)
+        verifier.run_checks(verifier.parse_args(self.cli_args()), runner)
+        native = [c for c in runner.calls if c[:3] == ["gh", "attestation", "verify"]
+                  and c[argv_signer(c)].endswith("/release-records.yml")]
+        self.assertEqual([Path(c[3]).name for c in native], [f"v{VERSION}.json", "timelapse.json"])
+        for argv in native:
+            self.assertEqual(argv[argv.index("--signer-workflow") + 1],
+                             f"{REPO}/.github/workflows/release-records.yml")
+            self.assertEqual(argv[argv.index("--source-ref") + 1], "refs/heads/main")
+        self.assertEqual(native[0][native[0].index("--source-digest") + 1], QUALIFIED)
+
+    def test_unattested_or_wrongly_attested_native_records_fail_the_verifier(self) -> None:
+        cases = {
+            "gh unavailable": {"rc": 127, "error": "gh missing"},
+            "no attestation": {"rc": 1, "error": "no attestations found"},
+            "unparsable": {"output": "not json"},
+            "empty": {"output": "[]"},
+        }
+        for label, override in cases.items():
+            with self.subTest(label):
+                scenario = build_scenario()
+                scenario["native_attest"] = override
+                scenario["verdict_directory"] = str(self.verdicts)
+                results = self.run_with(scenario)
+                self.assertFailed(results, "native-verdicts")
+                self.assertRegex(results["native-verdicts"].detail, "attestation")
+
     def test_dry_run_plan_pins_source_digest(self) -> None:
         args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
                                     "--out", str(self.out)])
         attest = [c for c in verifier.plan_commands(args) if "attestation" in c]
-        self.assertEqual(len(attest), 6)
+        self.assertEqual(len(attest), 8)
         for argv in attest:
             self.assertEqual(argv[argv.index("--source-digest") + 1], COMMIT)
 
@@ -672,11 +756,30 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertEqual(by_name["tag-github-verified"]["status"], "FAIL")
         self.assertEqual(by_name["release-assets"]["status"], "FAIL")
 
+    def test_tag_without_committed_verdicts_still_completes_the_report(self) -> None:
+        # The workflow hands the verifier an empty directory when the tagged tree has no
+        # verdicts. Their absence is one recorded failure; every other check still runs.
+        (self.verdicts / "timelapse.json").unlink()
+        scenario = copy.deepcopy(self.scenario)
+        scenario["tagged_verdicts"] = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = verifier.main(self.cli_args(), runner=FakeRunner(scenario))
+        self.assertEqual(rc, 1)
+        report = json.loads((self.out / verifier.REPORT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(report["overall"], "FAIL")
+        by_name = {c["name"]: c for c in report["checks"]}
+        self.assertEqual(len(by_name), CHECK_COUNT)
+        self.assertEqual(by_name["native-verdicts"]["status"], "FAIL")
+        self.assertIn("no .json verdict files", by_name["native-verdicts"]["detail"])
+        self.assertEqual([name for name, check in by_name.items() if check["status"] != "PASS"],
+                         ["native-verdicts"])
+
     # Pre-release versions, binary packages and native verdicts.
 
     def test_release_candidate_tag_verifies_with_prerelease_flag(self) -> None:
         version = f"{VERSION}-rc.1"
         scenario = build_scenario(version)
+        scenario["verdict_directory"] = str(self.verdicts)
         scenario["release"]["prerelease"] = True
         args = verifier.parse_args([
             "--repo", REPO, "--tag", f"v{version}", "--expected-commit", COMMIT,
@@ -724,7 +827,8 @@ class VerifyReleaseTests(unittest.TestCase):
                 results = self.run_with(scenario)
                 for check in ("release-assets", "download-assets", f"binary-{platform}-checksum",
                               f"binary-{platform}-package-validation",
-                              f"binary-{platform}-attestation"):
+                              f"binary-{platform}-attestation", f"binary-{platform}-sbom-attestation",
+                              f"binary-{platform}-sbom-predicate-matches-spdx"):
                     self.assertFailed(results, check)
 
     def test_wrongly_named_binary_package_fails(self) -> None:
@@ -788,6 +892,61 @@ class VerifyReleaseTests(unittest.TestCase):
         scenario["attest"][(LINUX_PACKAGE, SLSA_PRED)] = (1, "")
         self.assertFailed(self.run_with(scenario), "binary-linux-attestation")
 
+    def test_binary_sbom_attestation_must_exist_and_verify(self):
+        for platform, package in PLATFORM_PACKAGES.items():
+            with self.subTest(platform=platform, case="missing"):
+                self.out = Path(self.tmp.name) / f"out-missing-{platform}"
+                scenario = copy.deepcopy(self.scenario)
+                del scenario["attest"][(package, verifier.SPDX_PREDICATE)]
+                results = self.run_with(scenario)
+                self.assertFailed(results, f"binary-{platform}-sbom-attestation")
+                self.assertFailed(results, f"binary-{platform}-sbom-predicate-matches-spdx")
+                # Provenance for the same package is independent and still passes.
+                self.assertEqual(results[f"binary-{platform}-attestation"].status, "PASS")
+            with self.subTest(platform=platform, case="wrong signer"):
+                self.out = Path(self.tmp.name) / f"out-signer-{platform}"
+                scenario = copy.deepcopy(self.scenario)
+                other = certificate(signer=f"https://github.com/{REPO}/.github/workflows/other.yml@refs/tags/{TAG}")
+                scenario["attest"][(package, verifier.SPDX_PREDICATE)] = (
+                    0, attestation_json(verifier.SPDX_PREDICATE, json.loads(
+                        scenario["assets"][PLATFORM_SPDX[platform]]), other))
+                self.assertFailed(self.run_with(scenario), f"binary-{platform}-sbom-attestation")
+
+    def test_replaced_binary_spdx_sidecar_with_preserved_attestation_fails(self):
+        # An asset-replacing attacker swaps the sidecar and rewrites the checksum manifest to
+        # match, while the attested package and its original SBOM attestation stay in place.
+        for platform, package in PLATFORM_PACKAGES.items():
+            with self.subTest(platform=platform):
+                self.out = Path(self.tmp.name) / f"out-{platform}"
+                scenario = copy.deepcopy(self.scenario)
+                spdx, sums = PLATFORM_SPDX[platform], PLATFORM_SUMS[platform]
+                forged = b'{"name": "forged"}\n'
+                scenario["assets"][spdx] = forged
+                scenario["assets"][sums] = (
+                    f"{hashlib.sha256(scenario['assets'][package]).hexdigest()}  {package}\n"
+                    f"{hashlib.sha256(forged).hexdigest()}  {spdx}\n").encode("utf-8")
+                results = self.run_with(scenario)
+                self.assertEqual(results[f"binary-{platform}-checksum"].status, "PASS")
+                self.assertEqual(results[f"binary-{platform}-attestation"].status, "PASS")
+                self.assertFailed(results, f"binary-{platform}-sbom-predicate-matches-spdx")
+                self.assertEqual(results[f"binary-{platform}-sbom-attestation"].status, "PASS")
+
+    def test_binary_sbom_attestation_failure_is_recorded_not_raised(self):
+        scenario = copy.deepcopy(self.scenario)
+        scenario["attest"][(LINUX_PACKAGE, verifier.SPDX_PREDICATE)] = (0, json.dumps([{"verificationResult": []}]))
+        results = self.run_with(scenario)
+        self.assertFailed(results, "binary-linux-sbom-attestation")
+        self.assertFailed(results, "binary-linux-sbom-predicate-matches-spdx")
+        self.assertEqual(len(results), CHECK_COUNT)
+
+    def test_dry_run_plan_verifies_binary_sbom_attestations(self) -> None:
+        args = verifier.parse_args([
+            "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out)])
+        plan = verifier.plan_commands(args)
+        for package in PLATFORM_PACKAGES.values():
+            self.assertIn(verifier.cmd_attest(REPO, Path(args.out) / package, verifier.SPDX_PREDICATE,
+                                              False, COMMIT), plan)
+
     def test_dry_run_plan_covers_binary_packages(self) -> None:
         args = verifier.parse_args([
             "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out)])
@@ -797,8 +956,19 @@ class VerifyReleaseTests(unittest.TestCase):
 
     def test_native_verdict_pass_is_reported(self) -> None:
         self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
-        self.write_verdict("survey.json", mode="survey", checks=[native_verdict()["checks"][-1]])
+        self.write_verdict("survey.json", mode="survey", checks=native_verdict()["checks"][3:])
         self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
+
+    def test_smoke_is_optional_but_validated_when_present(self):
+        from test_native_smoke import smoke_record
+        self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
+        report = smoke_record(VERSION, COMMIT)
+        path = self.verdicts / "smoke.json"
+        path.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
+        report["frames"]["count"] = 1
+        path.write_text(json.dumps(report), encoding="utf-8")
+        self.assertFailed(self.run_with(), "native-verdicts")
 
     def test_native_verdict_structure_is_required(self):
         passing = native_verdict()
@@ -962,9 +1132,214 @@ class VerifyReleaseTests(unittest.TestCase):
             checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
         self.assertEqual(checks["native-verdicts"].status, "PASS")
         record_calls = [call for call in run_bytes.call_args_list if call.args[0][0] == "git"]
-        self.assertEqual(len(record_calls), 3)
+        self.assertEqual([call.args[0] for call in record_calls], [
+            verifier.cmd_gate_record(COMMIT, VERSION),
+            verifier.cmd_git_blob("-s", RECORD_BLOB), verifier.cmd_git_blob("blob", RECORD_BLOB),
+            ["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--",
+             f"docs/release-gates/verdicts/v{VERSION}/"],
+            verifier.cmd_git_blob("-s", runner.verdict_blob("timelapse.json")),
+            # The tagged verdict is read lazily, once each for the byte comparison, the
+            # content validation and the provenance check.
+            *[verifier.cmd_git_blob("blob", runner.verdict_blob("timelapse.json"))] * 3,
+        ])
         for call in record_calls:
             self.assertEqual(call.kwargs["cwd"], Path(self.tmp.name))
+
+    def test_supplied_verdicts_must_match_tagged_bytes_and_names(self):
+        original = (self.verdicts / "timelapse.json").read_bytes()
+        self.scenario["tagged_verdicts"] = {"timelapse.json": original}
+        cases = ({"timelapse.json": original + b" "},
+                 {"timelapse.json": original, "extra.json": original},
+                 {"other.json": original}, {})
+        for files in cases:
+            for path in self.verdicts.iterdir():
+                path.unlink()
+            for name, data in files.items():
+                (self.verdicts / name).write_bytes(data)
+            result = self.run_with()["native-verdicts"]
+            self.assertEqual(result.status, "FAIL", result.detail)
+            if files:
+                self.assertIn("does not match tagged tree", result.detail)
+                self.assertIn("timelapse.json" if len(files) == 1 else "extra.json", result.detail)
+            else:
+                self.assertIn("no .json verdict files", result.detail)
+
+    def padded_verdicts(self, count: int, size: int) -> Dict[str, bytes]:
+        for path in self.verdicts.iterdir():
+            path.unlink()
+        files = {}
+        for index in range(count):
+            data = json.dumps({"pad": chr(ord("a") + index) * size}).encode()
+            (self.verdicts / f"{index}.json").write_bytes(data)
+            files[f"{index}.json"] = data
+        return files
+
+    def test_verdict_comparison_never_holds_every_payload_at_once(self):
+        # A reader reserves its size bound up front, so shrink the bound to leave the
+        # many-file total clearly above one file plus that reservation.
+        limit, count, size = 1024 * 1024, 16, 512 * 1024
+        self.scenario["tagged_verdicts"] = self.padded_verdicts(count, size)
+        args = verifier.parse_args(self.cli_args())
+        runner = FakeRunner(self.scenario)
+        with mock.patch.object(verifier.gates, "VERDICT_LIMIT", limit):
+            tracemalloc.start()
+            try:
+                checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        # The files match, so the comparison passes and validation reports the padded schema.
+        self.assertNotIn("does not match tagged tree", checks["native-verdicts"].detail)
+        # Holding the supplied payloads alone would take count * size (8 MiB).
+        self.assertLess(peak, 4 * 1024 * 1024, f"peak {peak} bytes for {count} files of {size} bytes")
+
+    def test_verdict_verification_reads_supplied_and_tagged_files_lazily(self):
+        original = verifier.gates.read_verdict_file
+        reads = []
+        files = self.padded_verdicts(3, 64)
+        self.scenario["tagged_verdicts"] = files
+
+        def counting(root, name, directory_fd):
+            reads.append(name)
+            return original(root, name, directory_fd)
+
+        with mock.patch.object(verifier.gates, "read_verdict_directory",
+                               side_effect=AssertionError("bulk read")), \
+                mock.patch.object(verifier.gates, "read_verdict_file", counting):
+            results = self.run_with()
+        self.assertNotIn("bulk read", results["native-verdicts"].detail)
+        # One supplied read per file, taken when its bytes are compared and then dropped.
+        self.assertEqual(sorted(reads), ["0.json", "1.json", "2.json"])
+
+    def test_supplied_directory_membership_change_during_comparison_is_refused(self):
+        original = verifier.gates.read_verdict_file
+
+        def add_after_read(root, name, directory_fd):
+            result = original(root, name, directory_fd)
+            (self.verdicts / "late.json").write_bytes(result)
+            return result
+
+        with mock.patch.object(verifier.gates, "read_verdict_file", add_after_read):
+            result = self.run_with()["native-verdicts"]
+        self.assertEqual(result.status, "FAIL", result.detail)
+        self.assertIn("changed while reading", result.detail)
+        self.assertIn("late.json", result.detail)
+
+    def test_tagged_verdict_tree_refusals(self):
+        prefix = f"docs/release-gates/verdicts/v{VERSION}/"
+        blob = FakeRunner.verdict_blob("timelapse.json")
+        for listing in (b"", b"partial", b"malformed\0",
+                        f"120000 blob {blob}\t{prefix}timelapse.json\0".encode(),
+                        f"040000 tree {blob}\t{prefix}timelapse.json\0".encode(),
+                        f"100644 blob invalid\t{prefix}timelapse.json\0".encode(),
+                        f"100644 blob {blob}\twrong/timelapse.json\0".encode(),
+                        f"100644 blob {blob}\t{prefix}nested/timelapse.json\0".encode(),
+                        f"100644 blob {blob}\t{prefix}\0".encode(),
+                        (f"100644 blob {blob}\t{prefix}timelapse.json\0" * 2).encode()):
+            scenario = copy.deepcopy(self.scenario)
+            scenario["verdict_tree"] = (0, listing, "")
+            with self.subTest(listing=listing):
+                result = self.run_with(scenario)["native-verdicts"]
+                self.assertEqual(result.status, "FAIL", result.detail)
+                self.assertIn(prefix, result.detail)
+        for key, response in (("verdict_tree", (1, b"", "unreadable tree")),
+                              ("verdict_tree", (124, b"", "command timed out")),
+                              ("verdict_size", (1, b"", "unreadable size")),
+                              ("verdict_read", (1, b"", "unreadable blob")),
+                              ("verdict_read", (124, b"", "command timed out")),
+                              ("verdict_read", (0, b"partial", ""))):
+            scenario = copy.deepcopy(self.scenario)
+            scenario[key] = response
+            with self.subTest(key=key, response=response):
+                result = self.run_with(scenario)["native-verdicts"]
+                self.assertEqual(result.status, "FAIL", result.detail)
+                self.assertIn(prefix, result.detail)
+
+    def test_verdict_metadata_size_and_count_checked_before_blob_read(self):
+        for value in (b"", b"-1", b"invalid", b"9" * 21,
+                      str(verifier.gates.VERDICT_LIMIT + 1).encode()):
+            scenario = copy.deepcopy(self.scenario)
+            scenario["verdict_size"] = (0, value, "")
+            runner = FakeRunner(scenario)
+            result = {c.name: c for c in verifier.run_checks(
+                verifier.parse_args(self.cli_args()), runner)[0]}["native-verdicts"]
+            self.assertEqual(result.status, "FAIL", result.detail)
+            self.assertNotIn(verifier.cmd_git_blob("blob", runner.verdict_blob("timelapse.json")), runner.calls)
+        scenario = copy.deepcopy(self.scenario)
+        scenario["tagged_verdicts"] = {f"{index}.json": b"{}" for index in range(65)}
+        runner = FakeRunner(scenario)
+        checks = {c.name: c for c in verifier.run_checks(verifier.parse_args(self.cli_args()), runner)[0]}
+        self.assertFailed(checks, "native-verdicts")
+        self.assertIn("too many files", checks["native-verdicts"].detail)
+        self.assertFalse(any(call[:4] == ["git", "--no-replace-objects", "cat-file", "blob"]
+                             and call[-1] != RECORD_BLOB for call in runner.calls))
+
+    def test_matching_hand_written_tagged_verdict_is_still_refused(self):
+        for mutate in (lambda report: report.update(frame_records=[None] * report["frames"]),
+                       lambda report: report["checks"][0].update(measured=0.2),
+                       lambda report: report.update(verdict="fail")):
+            report = native_verdict()
+            mutate(report)
+            data = json.dumps(report).encode()
+            (self.verdicts / "timelapse.json").write_bytes(data)
+            self.scenario["tagged_verdicts"] = {"timelapse.json": data}
+            result = self.run_with()["native-verdicts"]
+            self.assertEqual(result.status, "FAIL", result.detail)
+            self.assertIn("native verdict timelapse.json", result.detail)
+
+    def test_symlinked_verdict_root_is_refused(self):
+        target = self.verdicts
+        self.verdicts = Path(self.tmp.name) / "linked-verdicts"
+        with report_symlink(self.verdicts, target):
+            result = self.run_with()["native-verdicts"]
+            self.assertEqual(result.status, "FAIL", result.detail)
+            self.assertIn("not a symlink", result.detail)
+
+    def test_tagged_verdict_os_errors_name_the_path(self):
+        runner = FakeRunner(self.scenario)
+        read = runner.run_bytes
+        def fail(argv, cwd=None):
+            if "ls-tree" in argv and "/verdicts/" in argv[-1]:
+                raise OSError("cannot read tree")
+            return read(argv, cwd=cwd)
+        with mock.patch.object(runner, "run_bytes", side_effect=fail):
+            results = {c.name: c for c in verifier.run_checks(verifier.parse_args(self.cli_args()), runner)[0]}
+        self.assertFailed(results, "native-verdicts")
+        self.assertIn(f"docs/release-gates/verdicts/v{VERSION}/", results["native-verdicts"].detail)
+
+    def test_tagged_verdict_ignores_other_extensions_and_accepts_size_boundary(self):
+        data = (self.verdicts / "timelapse.json").read_bytes().ljust(verifier.gates.VERDICT_LIMIT, b" ")
+        (self.verdicts / "timelapse.json").write_bytes(data)
+        self.scenario["tagged_verdicts"] = {"notes.txt": b"ignored", "timelapse.json": data}
+        prefix = f"docs/release-gates/verdicts/v{VERSION}/"
+        self.scenario["verdict_tree"] = (0, (
+            f"120000 blob {FakeRunner.verdict_blob('notes.txt')}\t{prefix}notes.txt\0"
+            f"100755 blob {FakeRunner.verdict_blob('timelapse.json')}\t{prefix}timelapse.json\0"
+        ).encode(), "")
+        self.scenario["verdict_size"] = (0, f"{len(data)}\r\n".encode(), "")
+        result = self.run_with()["native-verdicts"]
+        self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_tagged_smoke_size_bound_is_distinct_and_checked_before_read(self):
+        with mock.patch.object(verifier.gates, "VERDICT_LIMIT", 16), \
+                mock.patch.object(verifier.gates, "SMOKE_LIMIT", 64):
+            for name, limit in (("smoke.json", 64), ("timelapse.json", 16)):
+                for size in (limit, limit + 1):
+                    with self.subTest(name=name, size=size):
+                        data = b"{}".ljust(size, b" ")
+                        scenario = copy.deepcopy(self.scenario)
+                        scenario["tagged_verdicts"] = {name: data}
+                        runner = FakeRunner(scenario)
+                        args = verifier.parse_args(self.cli_args())
+                        if size == limit:
+                            self.assertEqual(verifier.tagged_verdict_files(
+                                args, runner, Path(self.tmp.name), VERSION), {name: data})
+                        else:
+                            with self.assertRaisesRegex(verifier.gates.GateError,
+                                                        f"{name} exceeds size limit"):
+                                verifier.tagged_verdict_files(args, runner, Path(self.tmp.name), VERSION)
+                            self.assertNotIn(verifier.cmd_git_blob("blob", runner.verdict_blob(name)),
+                                             runner.calls)
 
     def test_dry_run_plan_includes_tagged_record(self):
         args = verifier.parse_args(self.cli_args())
@@ -1038,6 +1413,292 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertTrue(report.is_file())
         self.assertFalse(report.is_symlink())
         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["overall"], "PASS")
+
+
+class TargetRunner(verifier.Runner):
+    def __init__(self):
+        self.calls = []
+        self.run_data = {"conclusion": "success", "run_started_at": "2026-01-02T03:04:05Z"}
+        self.pages = [{"jobs": [{"name": "publish", "conclusion": "success"}]}]
+        self.releases = [{"tagName": TAG, "isDraft": False, "publishedAt": "2026-01-02T03:04:05Z"}]
+        self.runs = {"workflow_dispatch": [{"headSha": COMMIT}], "push": []}
+        self.failure = None
+
+    def run(self, argv, cwd=None):
+        self.calls.append(list(argv))
+        if self.failure is not None:
+            return self.failure
+        if argv[:2] == ["gh", "api"]:
+            data = self.pages if "/jobs?" in argv[2] else self.run_data
+        elif argv[:3] == ["gh", "release", "list"]:
+            data = self.releases
+        elif argv[:3] == ["gh", "run", "list"]:
+            data = self.runs[argv[argv.index("--event") + 1]]
+        else:
+            raise AssertionError(argv)
+        return 0, json.dumps(data), ""
+
+
+class ResolveReleaseTargetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.output = Path(self.temp.name) / "output"
+        self.runner = TargetRunner()
+
+    def invoke(self, *mode, ok=True):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            status = resolver.main(["--repo", REPO, "--github-output", str(self.output), *mode], self.runner)
+        self.assertEqual(status, 0 if ok else 1, stderr.getvalue())
+        if not ok:
+            self.assertFalse(self.output.exists(), "lookup failures must not emit workflow outputs")
+        return stderr.getvalue()
+
+    def test_automatic_resolves_exact_boundary_and_successful_source_run(self):
+        self.invoke("--release-cut-run", "123")
+        self.assertEqual(self.output.read_bytes(), f"tag={TAG}\ncommit={COMMIT}\n".encode())
+        self.assertEqual(self.runner.calls[0], ["gh", "api", f"repos/{REPO}/actions/runs/123"])
+        self.assertIn("--paginate", self.runner.calls[1])
+        self.assertIn("--slurp", self.runner.calls[1])
+        self.assertIn("--exclude-drafts", self.runner.calls[2])
+        self.assertEqual(self.runner.calls[3], ["gh", "run", "list", "--repo", REPO, "--workflow", "release.yml",
+                                               "--branch", TAG, "--event", "workflow_dispatch", "--status", "success",
+                                               "--limit", "1", "--json", "headSha"])
+
+    def test_publish_on_later_page_and_created_at_fallback(self):
+        self.runner.pages.insert(0, {"jobs": [{"name": "decide", "conclusion": "success"}]})
+        self.runner.run_data = {"conclusion": "success", "created_at": "2026-01-02T03:04:04Z"}
+        self.invoke("--release-cut-run", "123")
+        self.assertIn(f"commit={COMMIT}", self.output.read_text())
+
+    def test_noop_never_queries_releases_or_source_runs(self):
+        for pages in ([{"jobs": []}], [{"jobs": [{"name": "publish", "conclusion": "skipped"}]}],
+                      [{"jobs": [{"name": "publish", "conclusion": "failure"}]}]):
+            with self.subTest(pages=pages):
+                self.runner = TargetRunner()
+                self.runner.pages = pages
+                self.invoke("--release-cut-run", "123")
+                self.assertEqual(self.output.read_bytes(), b"tag=\ncommit=\n")
+                self.assertEqual(len(self.runner.calls), 2)
+                self.output.unlink()
+
+    def test_failed_cut_is_noop_without_any_job_lookup(self):
+        self.runner.run_data["conclusion"] = "failure"
+        self.invoke("--release-cut-run", "123")
+        self.assertEqual(len(self.runner.calls), 1)
+        self.assertEqual(self.output.read_bytes(), b"tag=\ncommit=\n")
+
+    def test_empty_old_or_draft_releases_are_noop(self):
+        for releases in ([], [dict(self.runner.releases[0], publishedAt="2026-01-02T03:04:04Z")],
+                         [{"isDraft": True}]):
+            with self.subTest(releases=releases):
+                self.runner.releases = releases
+                self.invoke("--release-cut-run", "123")
+                self.assertEqual(self.output.read_bytes(), b"tag=\ncommit=\n")
+                self.output.unlink()
+
+    def test_multiple_or_saturated_releases_fail(self):
+        release = self.runner.releases[0]
+        for releases in ([release, dict(release, tagName="v9.9.10")], [release] * resolver.RELEASE_LIMIT):
+            with self.subTest(count=len(releases)):
+                self.runner.releases = releases
+                self.invoke("--release-cut-run", "123", ok=False)
+
+    def test_manual_explicit_commit_needs_no_lookup_and_appends(self):
+        self.output.write_text("existing=value\n", encoding="utf-8")
+        self.invoke("--tag", TAG, "--expected-commit", COMMIT)
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.output.read_bytes(), f"existing=value\ntag={TAG}\ncommit={COMMIT}\n".encode())
+
+    def test_manual_resolves_dispatch_and_push_runs(self):
+        for event in ("workflow_dispatch", "push"):
+            with self.subTest(event=event):
+                self.runner.runs = {"workflow_dispatch": [], "push": []}
+                self.runner.runs[event] = [{"headSha": COMMIT}]
+                self.invoke("--tag", TAG)
+                self.assertIn(f"commit={COMMIT}", self.output.read_text())
+                self.output.unlink()
+
+    def test_missing_source_run_fails_in_both_modes_with_operator_remedy(self):
+        self.runner.runs = {"workflow_dispatch": [], "push": []}
+        for mode in (("--tag", TAG), ("--release-cut-run", "123")):
+            with self.subTest(mode=mode):
+                self.assertIn("pass expected_commit", self.invoke(*mode, ok=False))
+
+    def test_prerelease_tag_is_accepted(self):
+        self.invoke("--tag", "v0.3.2-rc.1", "--expected-commit", COMMIT)
+        self.assertIn("tag=v0.3.2-rc.1", self.output.read_text())
+
+    def test_lookup_errors_deadlines_partial_and_non_json_fail_without_outputs(self):
+        for failure in ((1, "", "unreadable"), (124, "", "command timed out"),
+                        (0, "{", ""), (0, "null", "")):
+            with self.subTest(failure=failure):
+                self.runner.failure = failure
+                self.invoke("--release-cut-run", "123", ok=False)
+                self.invoke("--tag", TAG, ok=False)
+
+    def test_malformed_run_jobs_releases_and_commits_fail_closed(self):
+        cases = {
+            "run_data": ([], {}, {"conclusion": []}, {"conclusion": "unknown"}, {"conclusion": "success"},
+                         {"conclusion": "success", "run_started_at": "invalid"}),
+            "pages": (None, [], [{}], [{}] * 101, [{"jobs": None}], [{"jobs": [None]}],
+                      [{"jobs": [None] * 101}],
+                      [{"jobs": [{"name": "publish", "conclusion": "unknown"}]}],
+                      [{"jobs": [{"name": "publish"}]}],
+                      [{"jobs": [{"name": "publish", "conclusion": "success"}] * 2}]),
+            "releases": ({}, [None], [{}], [{"isDraft": False}],
+                         [{"isDraft": False, "publishedAt": "2026-02-30T00:00:00Z"}],
+                         [{"isDraft": False, "publishedAt": "2026-01-02T03:04:05Z"}],
+                         [{"isDraft": False, "publishedAt": "2026-01-02T03:04:05Z", "tagName": "v1.0.0\nextra=value"}]),
+            "runs": ({"workflow_dispatch": {}}, {"workflow_dispatch": [None]},
+                     {"workflow_dispatch": [{}]}, {"workflow_dispatch": [{"headSha": "A" * 40}]},
+                     {"workflow_dispatch": [{"headSha": COMMIT}] * 2}),
+        }
+        for attribute, values in cases.items():
+            for value in values:
+                with self.subTest(attribute=attribute, value=value):
+                    self.runner = TargetRunner()
+                    setattr(self.runner, attribute, value)
+                    self.invoke("--release-cut-run", "123", ok=False)
+
+    def test_invalid_cli_values_and_modes_fail_before_lookup(self):
+        modes = ((), ("--tag", TAG, "--release-cut-run", "123"),
+                 ("--release-cut-run", "123", "--expected-commit", COMMIT),
+                 ("--tag", "--evil"), ("--tag", "v1.2.3-dev"), ("--tag", "v1.2.3\n"),
+                 ("--tag", TAG, "--expected-commit", "A" * 40), ("--tag", TAG, "--expected-commit", ""),
+                 ("--release-cut-run", "0"), ("--release-cut-run", "1/../2"),
+                 ("--release-cut-run", "9" * 21),
+                 ("--repo", "bad/repo/extra", "--tag", TAG), ("--repo", "owner/repo\n", "--tag", TAG),
+                 ("--tag", "v1.2.3-rc.0"), ("--tag", TAG, "--expected-commit", COMMIT + "\n"),
+                 ("--github-output", "bad\npath", "--tag", TAG))
+        for mode in modes:
+            with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                resolver.main(["--repo", REPO, "--github-output", str(self.output), *mode], self.runner)
+        self.assertEqual(self.runner.calls, [])
+        self.assertFalse(self.output.exists())
+
+    def test_output_open_failure_is_reported(self):
+        self.output.mkdir()
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(resolver.main(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
+                                            "--github-output", str(self.output)], self.runner), 1)
+        self.assertIn("Cannot resolve release target", stderr.getvalue())
+
+
+class WindowsPortabilityTests(unittest.TestCase):
+    def test_report_bytes_are_lf_even_with_windows_text_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = verifier.parse_args(["--repo", REPO, "--tag", TAG,
+                                        "--expected-commit", COMMIT, "--out", directory])
+            real_fdopen = os.fdopen
+            def windows_fdopen(fd, mode, **kwargs):
+                kwargs.setdefault("newline", "\r\n")
+                return real_fdopen(fd, mode, **kwargs)
+            with mock.patch.object(os, "fdopen", side_effect=windows_fdopen):
+                verifier.write_report(Path(directory), args, [verifier.Check("check", "PASS", "ok")], {})
+            data = verifier.report_path(Path(directory)).read_bytes()
+            self.assertNotIn(b"\r", data)
+            self.assertTrue(data.endswith(b"\n"))
+
+    def test_main_reconfigures_ansi_streams_before_printing_lossy_gh_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = ["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", directory]
+            stdout_bytes, stderr_bytes = io.BytesIO(), io.BytesIO()
+            stdout = io.TextIOWrapper(stdout_bytes, encoding="ascii")
+            stderr = io.TextIOWrapper(stderr_bytes, encoding="ascii")
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                    mock.patch.object(verifier, "run_checks", return_value=([verifier.Check("gh", "FAIL", "bad \ufffd")], {})):
+                self.assertEqual(verifier.main(args), 1)
+                stdout.flush()
+                self.assertEqual(stdout.encoding, "utf-8")
+                self.assertEqual(stderr.encoding, "utf-8")
+                self.assertEqual(stdout.errors, "replace")
+                self.assertIn("bad \ufffd".encode(), stdout_bytes.getvalue())
+
+    def test_main_reconfigures_stderr_before_early_refusal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = ["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", directory]
+            data = io.BytesIO()
+            stderr = io.TextIOWrapper(data, encoding="ascii")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), \
+                    mock.patch.object(verifier, "refuse_existing_report", return_value="bad \ufffd"):
+                self.assertEqual(verifier.main(args), 2)
+                stderr.flush()
+                self.assertIn("bad \ufffd".encode(), data.getvalue())
+
+    def test_git_archive_pins_config_in_live_and_plan_commands(self):
+        args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", "output"])
+        expected = ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"]
+        self.assertEqual(verifier.cmd_git_archive(Path("source.tar"), COMMIT, VERSION)[:8], expected)
+        self.assertTrue(any(cmd[:8] == expected for cmd in verifier.plan_commands(args)))
+
+    def test_git_archive_keeps_lf_under_windows_native_eol(self):
+        # 12-02 #1672: Git for Windows defaults core.eol=native (CRLF); with core.autocrlf=false
+        # alone, `git archive` still converted `* text=auto` files and archive-regenerated failed
+        # against a valid Linux-produced release. Repo config simulates that default on any host.
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("git is not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, HOME=directory)
+
+            def run(*argv):
+                return subprocess.run([git, *argv], cwd=root, env=env, check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+            run("init", "-q")
+            (root / ".gitattributes").write_bytes(b"* text=auto\n")
+            (root / "a.txt").write_bytes(b"hello\n")
+            run("add", ".")
+            run("-c", "user.name=Verify Test", "-c", "user.email=verify-test@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+            run("config", "core.eol", "crlf")
+            commit = run("rev-parse", "HEAD").decode().strip()
+            tar_path = Path(directory) / "source.tar"
+            run(*verifier.cmd_git_archive(tar_path, commit, VERSION)[1:])
+            with tarfile.open(tar_path) as stream:
+                self.assertEqual(stream.extractfile(f"luminumbra-{VERSION}/a.txt").read(), b"hello\n")
+
+    def test_live_gzip_lookup_is_used_but_plan_stays_plain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
+                                        "--out", directory, "--source-only"])
+            runner = FakeRunner(build_scenario())
+            with mock.patch.object(verifier, "find_gzip", return_value="C:/Git/usr/bin/gzip.exe") as find:
+                checks, _ = verifier.run_checks(args, runner)
+                find.assert_called_once_with()
+                self.assertIn("C:/Git/usr/bin/gzip.exe", [cmd[0] for cmd in runner.calls])
+                self.assertEqual(next(check.status for check in checks if check.name == "archive-regenerated"), "PASS")
+                self.assertIn(["gzip", "-n", "-c", str(Path("<tmp>/source.tar"))], verifier.plan_commands(args))
+
+    def test_gzip_discovery_path_and_both_git_windows_layouts(self):
+        for platform in ("nt", "posix"):
+            with self.subTest(platform=platform):
+                which = mock.Mock(return_value="selected-gzip")
+                self.assertEqual(verifier.find_gzip(which=which, platform=platform), "selected-gzip")
+                which.assert_called_once_with("gzip")
+        for layout in ("cmd", "bin"):
+            which = lambda name: None if name == "gzip" else f"C:/Program Files/Git/{layout}/git.exe"
+            with self.subTest(layout=layout), mock.patch.object(Path, "is_file", return_value=True):
+                self.assertEqual(verifier.find_gzip(which=which, platform="nt").replace("\\", "/"),
+                                 "C:/Program Files/Git/usr/bin/gzip.exe")
+
+    def test_gzip_discovery_missing_invalid_or_non_windows_falls_back(self):
+        for platform, git in (("posix", "C:/Git/cmd/git.exe"), ("nt", None),
+                              ("nt", "relative/cmd/git.exe"), ("nt", "C:/Git/other/git.exe")):
+            which = mock.Mock(side_effect=lambda name: git if name == "git" else None)
+            with self.subTest(platform=platform, git=git):
+                self.assertEqual(verifier.find_gzip(which=which, platform=platform), "gzip")
+            if platform == "posix":
+                which.assert_called_once_with("gzip")
+        for state in (False, PermissionError("denied")):
+            kwargs = {"side_effect": state} if isinstance(state, Exception) else {"return_value": state}
+            with self.subTest(state=state), mock.patch.object(Path, "is_file", **kwargs):
+                self.assertEqual(verifier.find_gzip(which=lambda name: "C:/Git/cmd/git.exe" if name == "git" else None,
+                                                   platform="nt"), "gzip")
 
 
 class RunnerDecodingTests(unittest.TestCase):

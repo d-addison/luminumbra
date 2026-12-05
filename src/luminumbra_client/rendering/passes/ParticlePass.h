@@ -177,6 +177,8 @@ public:
     std::size_t live_particle_count() const {
         return m_live_count;
     }
+    // Render-only rain, snow and impact splashes; excludes ambient and waterfall particles.
+    std::size_t live_precipitation_particle_count() const;
     // Slots examined by the most recent update, including particles that die.
     // Constant-time, render-only work diagnostic; no particle storage is exposed.
     std::size_t update_slot_visits() const {

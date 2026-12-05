@@ -47,6 +47,108 @@ using namespace Luminumbra::World;
 static_assert(std::is_trivially_copyable_v<FarWorldDiagnosticSnapshot>);
 static_assert(std::is_trivially_copyable_v<FarWorldBudgetDisplay>);
 
+TEST(FarWorldDiagnostics, BindingReportRoundTripsExactContract) {
+    using Luminumbra::Client::Measurement::add_far_ladder_binding;
+    const auto check = [&](const FarLadderBindingReport& binding, const nlohmann::json& expected) {
+        nlohmann::json report;
+        add_far_ladder_binding(report, binding);
+        const auto parsed = nlohmann::json::parse(report.dump());
+        EXPECT_EQ(parsed["far_world"]["diagnostics_binding"], expected);
+    };
+    check({},
+          {{"enabled", false},
+           {"attempted", false},
+           {"attached", false},
+           {"refused", false},
+           {"refusal", "None"},
+           {"error", ""},
+           {"epoch", 0}});
+    for (const auto reason : {FarWorldRefusal::ImmutableAuthorityUnavailable,
+                              FarWorldRefusal::MissingLimits,
+                              FarWorldRefusal::InvalidCavePolicy,
+                              FarWorldRefusal::HostAttachFailed}) {
+        FarLadderBindingReport binding;
+        binding.enabled = binding.attempted = true;
+        binding.epoch = std::numeric_limits<std::uint64_t>::max();
+        binding.Refuse(reason, "Source capture membership exceeds its limit.");
+        check(binding,
+              {{"enabled", true},
+               {"attempted", true},
+               {"attached", false},
+               {"refused", true},
+               {"refusal", FarWorldRefusalName(reason)},
+               {"error", "Source capture membership exceeds its limit."},
+               {"epoch", binding.epoch}});
+    }
+    FarLadderBindingReport attached;
+    attached.enabled = attached.attempted = attached.attached = true;
+    attached.epoch = 7;
+    check(attached,
+          {{"enabled", true},
+           {"attempted", true},
+           {"attached", true},
+           {"refused", false},
+           {"refusal", "None"},
+           {"error", ""},
+           {"epoch", 7}});
+    attached.Refuse(FarWorldRefusal::MissingLimits, std::string(300, 'x'));
+    EXPECT_EQ(attached.error, std::string(255, 'x'));
+    EXPECT_FALSE(attached.attached);
+    attached.Refuse(FarWorldRefusal::MissingLimits, std::string(254, 'x') + "\xc3\xa9");
+    EXPECT_EQ(attached.error, std::string(254, 'x'));
+    nlohmann::json truncated;
+    add_far_ladder_binding(truncated, attached);
+    EXPECT_EQ(nlohmann::json::parse(truncated.dump())["far_world"]["diagnostics_binding"]["error"],
+              std::string(254, 'x'));
+}
+
+TEST(FarWorldDiagnostics, RefusedBindingNeverReportsNoneAsItsReason) {
+    using Luminumbra::Client::Measurement::add_far_ladder_binding;
+    FarLadderBindingReport binding;
+    binding.enabled = binding.attempted = binding.attached = true;
+    binding.Refuse(FarWorldRefusal::None, "Host reported nothing.");
+    EXPECT_TRUE(binding.refused);
+    EXPECT_FALSE(binding.attached);
+    EXPECT_STREQ(binding.refusal, "HostAttachFailed");
+    nlohmann::json report;
+    add_far_ladder_binding(report, binding);
+    const auto& block = report["far_world"]["diagnostics_binding"];
+    EXPECT_TRUE(block["refused"].get<bool>());
+    EXPECT_NE(block["refusal"], "None");
+    EXPECT_EQ(block["refusal"], "HostAttachFailed");
+    EXPECT_STREQ(FarWorldRefusalName(FarWorldRefusal::HostAttachFailed), "HostAttachFailed");
+}
+
+TEST(FarWorldDiagnostics, HostAttachFailureAfterSuccessfulConfigureIsARefusedBinding) {
+    int attach_calls = 0;
+    const auto host_result = [&](bool attached) {
+        return [&attach_calls, attached] {
+            ++attach_calls;
+            return attached;
+        };
+    };
+    FarLadderBindingReport binding;
+    binding.enabled = binding.attempted = true;
+    const auto refusal = FarLadderBindingRefusal(FarWorldRefusal::None, host_result(false));
+    EXPECT_EQ(attach_calls, 1);
+    ASSERT_EQ(refusal, FarWorldRefusal::HostAttachFailed);
+    binding.Refuse(refusal, "Host could not attach.");
+    EXPECT_TRUE(binding.refused);
+    EXPECT_FALSE(binding.attached);
+    EXPECT_STREQ(binding.refusal, "HostAttachFailed");
+    EXPECT_EQ(binding.error, "Host could not attach.");
+
+    attach_calls = 0;
+    EXPECT_EQ(FarLadderBindingRefusal(FarWorldRefusal::None, host_result(true)),
+              FarWorldRefusal::None);
+    EXPECT_EQ(attach_calls, 1);
+    // A Configure refusal wins and the host is never asked.
+    attach_calls = 0;
+    EXPECT_EQ(FarLadderBindingRefusal(FarWorldRefusal::MissingLimits, host_result(false)),
+              FarWorldRefusal::MissingLimits);
+    EXPECT_EQ(attach_calls, 0);
+}
+
 TEST(FarWorldBudgetDisplay, ProjectsEveryTierWithoutChangingCounters) {
     auto snapshot = std::make_unique<FarWorldDiagnosticSnapshot>();
     snapshot->captured = snapshot->advanced = true;

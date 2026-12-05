@@ -2374,7 +2374,7 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
                                 self.assertIn(b"CASE START " + second.encode() + b"\n",
                                               log.read_bytes().replace(b"\r\n", b"\n"))
                                 with self.assertRaises(subprocess.TimeoutExpired):
-                                    process.communicate(timeout=0)
+                                    process.communicate(timeout=0)  # short-wait: the owned child must still be waiting; zero asks only whether it has finished
                             finally:
                                 process.kill()
                                 process.communicate()

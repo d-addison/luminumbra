@@ -1,4 +1,6 @@
 #pragma once
+
+#include "WaterMeshAudit.h"
 #include <luminumbra/rendering/RenderView.h>
 
 #include "BenchmarkGpuQueries.h"
@@ -175,6 +177,7 @@ struct WaterRenderData {
     std::optional<u32> ladder_upload_version;
     // Sorted world Y cells of that upload, bounded by kFarWorldLiveCellLimit.
     std::vector<std::int32_t> water_surface_cells;
+    std::optional<WaterMeshSummary> water_mesh_summary;
 
     bool LadderUploadValid() const noexcept {
         return vao_id != 0 && vbo_id != 0 && ebo_id != 0 && ladder_upload_version == mesh_version;
@@ -224,6 +227,11 @@ struct WaterRenderData {
 
 class RenderPipeline {
 public:
+    void set_water_mesh_audit(bool enabled) {
+        m_water_mesh_audit = enabled;
+    }
+    WaterMeshHorizonFrame measure_water_horizon(const glm::vec3& eye) const;
+
     struct MeshUploadFrameStats {
         UploadWorkStats terrain_budget{};
         UploadWorkStats water_budget{};
@@ -507,6 +515,7 @@ public:
     void set_gpu_pass_timing(bool enabled);
     // Call before any renders belonging to a presentation, and immediately before its swap.
     void begin_gpu_pass_timing_presentation();
+    void discard_gpu_pass_timing_presentation();
     void end_gpu_pass_timing_presentation();
     bool finish_gpu_pass_timing();
     void set_render_scale(float scale);
@@ -716,7 +725,8 @@ public:
     // idempotent and never changes what a later frame renders. Extend this function, not
     // the call site, when another pass gains a prewarm step. Currently prewarms: Froxel
     // (both compute programs and both fixed-size volumes, when volumetric quality > 0),
-    // the glass OIT shaders (its targets stay lazy) and the lightning overlay shader.
+    // the glass OIT shaders (its targets stay lazy), the lightning overlay shader, and
+    // the luminance meter program and SSBO (its readback ring stays lazy).
     void prewarm_lazy_programs();
     RenderHealthSnapshot get_render_health_snapshot(bool drain_gl_errors = false) const;
     // Owner-thread lifetime allocation count for light/snapshot/upload/submission
@@ -959,6 +969,7 @@ public:
     float get_weather_intensity() const {
         return m_weather_intensity;
     }
+    std::size_t live_precipitation_particle_count() const;
     // push the SIM-DRIVEN weather render state (one-way, ). The
     // client samples the replicated WeatherSystem at the camera each frame and
     // calls this; the overlay + wetness response read m_weather_state. Also sets
@@ -1096,6 +1107,9 @@ public:
     // Explicit --far-ladder-diagnostics only. No controller, producer, storage
     // or capture pumps exist without this call.
     void enable_far_ladder_diagnostics(JobSystem& jobs, const FarSessionHost& host);
+    const FarLadderBindingReport& far_ladder_binding_report() const noexcept {
+        return m_far_ladder_binding;
+    }
     void resume_far_world_readers();
     // Startup/world-entry policy; runtime changes first reset history via
     // set_far_world_mode. Returns the resolved request for caller diagnostics.
@@ -1512,12 +1526,15 @@ private:
         bool labeled = false;
         bool first_sample_logged = false;
         u64 frame_index = 0;
+        u64 non_advancing_pairs = 0;
+        unsigned counter_bits = 0;
         std::array<GpuTimerFrameSlot, kGpuTimerFrameRing> slots{};
         std::array<double, kGpuTimerPassCount> last_gpu_ms{};
     };
     GpuPassTimers m_gpu_timers;
     std::unique_ptr<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>> m_pass_timing;
     std::unique_ptr<Client::Measurement::GpuPassTimingRecorder> m_pass_timing_recorder;
+    bool m_pass_timing_csv_failed = false;
     void drain_gpu_pass_timing();
     BenchmarkGpuQueries* m_benchmark_gpu_queries = nullptr;
     bool m_gpu_stage_attribution = false;
@@ -1706,6 +1723,7 @@ private:
                                          const Camera& camera);
     std::unique_ptr<FarWorldRenderer> m_far_world;
     std::unique_ptr<FarSessionDiagnostics> m_far_session_diagnostics;
+    FarLadderBindingReport m_far_ladder_binding;
     FarWorldSelection m_frame_far_selection;
     std::uint64_t m_far_world_frame = 0;
     bool m_far_world_preview = false;
@@ -1786,6 +1804,7 @@ public:
 
 private:
     std::unordered_map<ChunkID, ChunkRenderData> m_chunk_render_data;
+    bool m_water_mesh_audit = false;
     std::unordered_map<ChunkID, WaterRenderData> m_water_render_data;
     std::vector<ChunkRenderData> m_free_chunk_render_slots;
     std::vector<WaterRenderData> m_free_water_render_slots;
@@ -2223,16 +2242,6 @@ private:
         size_t chunk_count = 0;
         bool valid = false;
     } m_terrainCullingCache;
-
-    // Frustum culling cache
-    struct FrustumCache {
-        glm::vec4 planes[6];
-        glm::vec3 lastCameraPos;
-        glm::vec3 lastCameraFront;
-        float lastZoom = 0.0f;
-        float lastFarPlane = World::kLegacyFarPlaneMeters;
-        bool valid = false;
-    } m_frustumCache;
 };
 
 } // namespace Luminumbra::Rendering

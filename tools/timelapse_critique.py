@@ -35,7 +35,38 @@ T = {
     "weather_percentile": 90,
     "weather_min_exceedances": 3,  # a single legitimate front cannot block
 }
+NATIVE_CHECKS = ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn",
+                 "predawn_glow", "night_horizon_row_step", "night_horizon_bright_band",
+                 "water_above_horizon", "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
 HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
+HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS)
+# --strict also rejects a native check that is not a pass (unmeasured, unjudged, missing
+# or unknown status) and any top-level verdict other than "pass".
+HARD_FLAGS.update("NATIVE_UNMEASURED_" + identifier.upper() for identifier in NATIVE_CHECKS)
+# Checks every complete verdict carries, by capture mode (the engine's required set;
+# the band checks after twilight_cliff appear only when their inputs exist). An absent
+# mandatory check or a check id outside NATIVE_CHECKS is also a hard flag, so an empty
+# or incomplete list cannot qualify as a pass. In a time-lapse verdict the frame records
+# also owe the band checks whose input some frame carries (BAND_CHECK_INPUTS); omitting
+# one is an absent check too.
+DEFECT_CHECKS = ("frame_health", "edge_black_wedge", "bright_specks")
+MANDATORY_CHECKS = {
+    "timelapse": ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn") + DEFECT_CHECKS,
+    "survey": DEFECT_CHECKS,
+}
+# Frame-record key whose presence (non-null) in any frame obliges the engine to emit these
+# checks, mirroring AppendBandChecks in CaptureVerdict.cpp and recompute_band_checks in
+# tools/release/validate_release_gates.py. Timelapse mode only.
+BAND_CHECK_INPUTS = {
+    "horizon_glow": ("predawn_glow",),
+    "horizon_row_step_excess": ("night_horizon_row_step", "night_horizon_bright_band"),
+    "water_mesh_horizon": ("water_above_horizon", "water_near_vertical"),
+}
+HARD_FLAGS.update("NATIVE_MISSING_" + identifier.upper()
+                  for identifier in MANDATORY_CHECKS["timelapse"] + tuple(
+                      check for checks in BAND_CHECK_INPUTS.values() for check in checks))
+HARD_FLAGS.add("NATIVE_UNKNOWN_CHECK")
+HARD_FLAGS.update(("NATIVE_VERDICT_FAIL", "NATIVE_VERDICT_UNMEASURED", "NATIVE_VERDICT_INVALID"))
 # Offline capture bounds: at most 10k frames, 16M pixels/frame, 1MiB/manifest.
 MAX_FRAMES = 10000
 MAX_PIXELS = 16777216
@@ -61,8 +92,21 @@ VERDICT_COUNT_BYTES = len(str(MAX_FRAMES))
 VERDICT_INDEX_BYTES = len(str(MAX_FRAMES-1))
 VERDICT_REASON_BYTES = 2 + 6*512  # Quotes and worst-case escaped control bytes.
 VERDICT_FLAG_BYTES = _object_bytes({key: len("false") for key in (
-    "anomalous", "likely_black_frame", "likely_unlit", "likely_blown")})
-# Nine doubles plus tick, reason, four flags and optional ground double/null.
+    "anomalous", "likely_black_frame", "likely_unlit", "likely_blown",
+    "likely_edge_black_wedge", "likely_bright_specks")})
+# Analysis coordinates from RGB captures are bounded by MAX_PIXELS. Also cover
+# any nonnegative int32 dimensions/coordinates accepted by the native validator.
+VERDICT_PIXEL_BYTES = len(str(MAX_PIXELS))
+VERDICT_COORDINATE_BYTES = max(VERDICT_PIXEL_BYTES, len(str(2**31-1)))
+VERDICT_EDGE_BYTES = _object_bytes(dict(
+    pixels=VERDICT_TICK_BYTES, fraction=VERDICT_DOUBLE_BYTES,
+    bbox=2+4*VERDICT_COORDINATE_BYTES+3, ring_luma=VERDICT_DOUBLE_BYTES,
+    touches=_object_bytes({key: len("false") for key in ('left', 'right', 'top', 'bottom')})))
+VERDICT_SPECK_BYTES = _object_bytes(dict(
+    count=VERDICT_TICK_BYTES, per_megapixel=VERDICT_DOUBLE_BYTES,
+    brightest_luma=VERDICT_DOUBLE_BYTES, evaluated=len("false"),
+    precipitation_particles=VERDICT_TICK_BYTES))
+# Nine doubles plus tick, reason, six flags, ground double/null and defect metrics.
 VERDICT_FRAME_BYTES = _object_bytes({
     **{key: VERDICT_DOUBLE_BYTES for key in (
         "sun_elevation_degrees", "moon_illumination", "cloud_coverage",
@@ -70,13 +114,25 @@ VERDICT_FRAME_BYTES = _object_bytes({
         "wind_direction_degrees", "weather_intensity", "mean_display_luma")},
     "simulation_tick": VERDICT_TICK_BYTES, "frame_health": VERDICT_REASON_BYTES,
     "frame_health_flags": VERDICT_FLAG_BYTES,
-    "ground_band_luma": max(len("null"), VERDICT_DOUBLE_BYTES)})
+    "analysis_width": VERDICT_COORDINATE_BYTES, "analysis_height": VERDICT_COORDINATE_BYTES,
+    "edge_black": VERDICT_EDGE_BYTES, "bright_specks": VERDICT_SPECK_BYTES,
+    "ground_band_luma": VERDICT_DOUBLE_BYTES,
+    "sky_band_luma": VERDICT_DOUBLE_BYTES,
+    "horizon_row_step_excess": VERDICT_DOUBLE_BYTES,
+    "horizon_bright_band_excess": VERDICT_DOUBLE_BYTES,
+    "horizon_band_unsupported": len("false"),
+    "horizon_glow": _object_bytes(dict(judged=5, excess_rgb=2+3*VERDICT_DOUBLE_BYTES+2,
+        excess_luma=VERDICT_DOUBLE_BYTES, chroma_ratio=VERDICT_DOUBLE_BYTES,
+        peak_column_fraction=VERDICT_DOUBLE_BYTES)),
+    "water_mesh_horizon": _object_bytes({key: VERDICT_TICK_BYTES for key in (
+        "above_horizon_triangles", "tilted_above_horizon_triangles", "near_vertical_triangles",
+        "triangles", "unaudited_chunks")})})
 VERDICT_WEATHER_BYTES = _object_bytes({key: VERDICT_DOUBLE_BYTES for key in (
     "cloud_coverage", "weather_intensity", "storm_intensity", "rain_intensity")})
 VERDICT_PASSAGE_BYTES = _object_bytes(dict(
     direction=len("setting")+2, first_frame=VERDICT_INDEX_BYTES,
     last_frame=VERDICT_INDEX_BYTES, whole_frame_ratio=VERDICT_DOUBLE_BYTES,
-    ground_band_ratio=VERDICT_DOUBLE_BYTES, weather_eligible=len("false"),
+    ground_band_ratio=VERDICT_DOUBLE_BYTES, sky_band_ratio=VERDICT_DOUBLE_BYTES, weather_eligible=len("false"),
     weather_ineligible_reason=2+max(map(len, (
         "cloud coverage >= 0.6 or storm/rain > 0",
         "cloud coverage change exceeds 0.20", "weather intensity change exceeds 0.20"))),
@@ -91,10 +147,25 @@ VERDICT_TWILIGHT_BYTES = _check_bytes(
 VERDICT_TWILIGHT_BYTES += _object_bytes(dict(
     weather_pin=len("clear")+2, weather_eligible=len("false"),
     ground_band_ratio=VERDICT_DOUBLE_BYTES, ground_band_below_limit=len("false"),
+    sky_band_ratio=VERDICT_DOUBLE_BYTES, sky_band_below_limit=len("false"),
+    failed_layers=len('["whole_frame","ground_band","sky_band"]'),
     passages=2+VERDICT_MAX_PASSAGES*(VERDICT_PASSAGE_BYTES+1)-1))-1
 VERDICT_MOON_BYTES = _check_bytes(
     "clear_moon_night_underexposed", VERDICT_DOUBLE_BYTES, VERDICT_DOUBLE_BYTES,
     2+len("minimum display luma: sun < -18, moon >= 0.9, clouds < 0.6, storm/rain == 0"))
+VERDICT_MOON_BYTES += _object_bytes(dict(sky_band_min_luma=VERDICT_DOUBLE_BYTES,
+    ground_band_min_luma=VERDICT_DOUBLE_BYTES))-1
+VERDICT_BAND_CHECK_BYTES = sum(_check_bytes(identifier, VERDICT_DOUBLE_BYTES, VERDICT_DOUBLE_BYTES,
+    2+len(detail)) for identifier, detail in (
+    ("predawn_glow", "maximum judged horizon glow excess: sun < -18"),
+    ("night_horizon_row_step", "maximum judged horizon row step excess: sun < -18"),
+    ("night_horizon_bright_band", "maximum judged horizon bright band excess: sun < -18"),
+    ("water_above_horizon", "tilted chunk water triangles entirely above the eye plane"),
+    ("water_near_vertical", "near-vertical nondegenerate chunk water triangles")))
+VERDICT_BAND_CHECK_BYTES += _object_bytes(dict(achromatic_frames=VERDICT_COUNT_BYTES,
+    max_chroma_ratio=VERDICT_DOUBLE_BYTES, first_flagged_frame=VERDICT_INDEX_BYTES))-1
+VERDICT_BAND_CHECK_BYTES += _object_bytes(dict(bright_band_max_excess=VERDICT_DOUBLE_BYTES))-1
+VERDICT_BAND_CHECK_BYTES += _object_bytes(dict(max_above_horizon_triangles=VERDICT_TICK_BYTES))-1
 VERDICT_RATE_KEYS = ("wind_strength", "wind_direction_degrees", "cloud_coverage", "weather_intensity")
 VERDICT_CHURN_BYTES = _check_bytes(
     "weather_churn", _object_bytes({key: _object_bytes(dict(
@@ -105,6 +176,17 @@ VERDICT_HEALTH_BYTES = _check_bytes(
     "frame_health", VERDICT_COUNT_BYTES, 1,
     VERDICT_REASON_BYTES+len("first anomalous frame index ")+VERDICT_INDEX_BYTES+len(": "))
 VERDICT_REFUSAL_BYTES = _check_bytes("run_complete", len("null"), len("null"), VERDICT_REASON_BYTES)
+# DefectCheck uses std::to_string: unit fractions have six decimal places;
+# speck rates are finite in [0, 1e6]. Counts are uint64, frame indices < MAX_FRAMES.
+VERDICT_DEFECT_PREFIX_BYTES = len("first flagged frame index ")+VERDICT_INDEX_BYTES
+VERDICT_EDGE_CHECK_BYTES = _check_bytes(
+    "edge_black_wedge", VERDICT_COUNT_BYTES, 1,
+    2+VERDICT_DEFECT_PREFIX_BYTES+len(": pixels=")+VERDICT_TICK_BYTES
+    +len(", fraction=")+len("0.020000")+len(", ring_luma=")+len("1.000000"))
+VERDICT_SPECK_CHECK_BYTES = _check_bytes(
+    "bright_specks", VERDICT_COUNT_BYTES, 1,
+    2+VERDICT_DEFECT_PREFIX_BYTES+len(": count=")+VERDICT_TICK_BYTES
+    +len(", per_megapixel=")+len("1000000.000000"))
 # Fixed envelope includes empty array brackets (contents added below), newline,
 # 12-byte git SHA, uint32 rules revision and a 512-byte reserve for build version.
 VERDICT_TOP_LEVEL_BYTES = 1+_object_bytes(dict(
@@ -113,7 +195,8 @@ VERDICT_TOP_LEVEL_BYTES = 1+_object_bytes(dict(
     frames=VERDICT_COUNT_BYTES, frame_records=2, checks=2, verdict=len("unmeasured")+2))
 VERDICT_PRODUCER_BYTES = (VERDICT_TOP_LEVEL_BYTES + MAX_FRAMES*(VERDICT_FRAME_BYTES+1)-1
                           + VERDICT_TWILIGHT_BYTES + VERDICT_MOON_BYTES + VERDICT_CHURN_BYTES
-                          + VERDICT_HEALTH_BYTES + VERDICT_REFUSAL_BYTES + 4)  # Between five checks.
+                          + VERDICT_HEALTH_BYTES + VERDICT_REFUSAL_BYTES + VERDICT_BAND_CHECK_BYTES
+                          + VERDICT_EDGE_CHECK_BYTES + VERDICT_SPECK_CHECK_BYTES + 11)  # Commas between twelve checks.
 VERDICT_SAFETY_PERCENT = 25  # Allow serialization growth beyond the counted schema.
 VERDICT_MIB = 1024*1024
 MAX_VERDICT_BYTES = ((VERDICT_PRODUCER_BYTES*(100+VERDICT_SAFETY_PERCENT)
@@ -159,6 +242,7 @@ def analyze_frame(a, manifest):
     out["mean_luma"] = float(plane.mean())
     out["ground_luma"] = float(plane[-max(1, int(len(a)*0.40)):].mean())
     out["top_luma"] = float(plane[:max(1, int(len(a)*0.30))].mean())
+    out["sky_luma"] = out["top_luma"]
     clear_moon = (out["sun_elevation"] < T["night_sun_max"]
                   and out["moon_illumination"] >= T["moon_min"]
                   and out["cloud_coverage"] < T["clear_cloud_max"]
@@ -194,7 +278,7 @@ def twilight_crossings(frames):
                 if delta and min(left["sun_elevation"], right["sun_elevation"]) <= elevation <= max(left["sun_elevation"], right["sun_elevation"]):
                     fraction = (elevation - left["sun_elevation"])/delta
                     values = {key: left[key] + (right[key] - left[key])*fraction
-                              for key in ("mean_luma", "ground_luma", "cloud_coverage",
+                              for key in ("mean_luma", "ground_luma", "sky_luma", "cloud_coverage",
                                           "weather_intensity", "storm_intensity", "rain_intensity")}
                     return index, values
             raise ValueError("twilight crossing has no containing segment")
@@ -202,6 +286,8 @@ def twilight_crossings(frames):
         plus_index, weather_plus2 = crossing(2)
         minus_index, weather_minus5 = crossing(-5)
         high, low = weather_plus2.pop("mean_luma"), weather_minus5.pop("mean_luma")
+        sky_high = weather_plus2.pop("sky_luma")
+        sky_low = weather_minus5.pop("sky_luma")
         ground_high = weather_plus2.pop("ground_luma")
         ground_low = weather_minus5.pop("ground_luma")
         window = frames[min(plus_index, minus_index):max(plus_index, minus_index)+2]
@@ -218,6 +304,7 @@ def twilight_crossings(frames):
                          "luma_minus5": low, "luma_plus2": high,
                          "ratio": low/high if high > 0 else 0.0,
                          "ground_luma_minus5": ground_low, "ground_luma_plus2": ground_high,
+                         "sky_ratio": sky_low/sky_high if sky_high > 0 else 0.0,
                          "ground_ratio": ground_low/ground_high if ground_high > 0 else 0.0,
                          "weather_plus2": weather_plus2, "weather_minus5": weather_minus5,
                          "weather_eligible": reason is None, "weather_reason": reason})
@@ -272,7 +359,16 @@ def summarize(frames):
         flags.append("TWILIGHT_WEATHER_INELIGIBLE")
     if any(value["churn"] for value in weather.values()):
         flags.append("WEATHER_CHURN")
-    return {"n_frames": len(frames), "frames": frames, "twilight_crossings": crossings,
+    layers = [("whole_frame", "ratio"), ("ground_band", "ground_ratio"), ("sky_band", "sky_ratio")]
+    failed_layers = [name for name, key in layers if any(c["weather_eligible"] and
+                     c[key] < T["twilight_ratio_min"] for c in crossings)]
+    night = [f for f in frames if f["sun_elevation"] < T["night_sun_max"] and
+             f["moon_illumination"] >= T["moon_min"] and f["cloud_coverage"] < T["clear_cloud_max"]
+             and f["storm_intensity"] == 0 and f["rain_intensity"] == 0]
+    return {"twilight_failed_layers": failed_layers,
+            "night_luma_min": {name: min((f[key] for f in night), default=None) for name, key in
+                               (("whole_frame", "mean_luma"), ("ground_band", "ground_luma"), ("sky_band", "sky_luma"))},
+            "n_frames": len(frames), "frames": frames, "twilight_crossings": crossings,
             "twilight_weather_eligible": all(c["weather_eligible"] for c in crossings) if crossings else None,
             "ground_ratio_min": min((c["ground_ratio"] for c in crossings if c["weather_eligible"]), default=None),
             "largest_twilight_drop_per_degree": largest_drop,
@@ -345,17 +441,34 @@ def load_pairs(directory):
 def md(report):
     lines = [f"# Time-lapse critique — {report['n_frames']} frames", "",
              "Flags: " + (", ".join(report["flags"]) or "none"), "",
-             "| Passage | Luma +2 | Luma -5 | Ratio | Ground ratio | Weather eligible |",
-             "|---|---:|---:|---:|---:|---|"]
+             "| Passage | Luma +2 | Luma -5 | Ratio | Ground ratio | Sky ratio | Weather eligible |",
+             "|---|---:|---:|---:|---:|---:|---|"]
     for crossing in report["twilight_crossings"]:
         lines.append(f"| {crossing['direction']} | {crossing['luma_plus2']:.2f} | "
                      f"{crossing['luma_minus5']:.2f} | {crossing['ratio']:.3f} | "
-                     f"{crossing['ground_ratio']:.3f} | {crossing['weather_eligible']} |")
+                     f"{crossing['ground_ratio']:.3f} | {crossing['sky_ratio']:.3f} | {crossing['weather_eligible']} |")
     lines += ["", f"Largest twilight drop/degree: {report['largest_twilight_drop_per_degree']:.3f}", "",
               "| Weather metric | p90/minute | Bound |", "|---|---:|---:|"]
     for key, value in report["weather_rates"].items():
         lines.append(f"| {key} | {value['p90_per_minute']:.3f} | {value['bound']:.3f} |")
+    lines += ["", "Twilight failed layers: " + (", ".join(report["twilight_failed_layers"]) or "none"),
+              "", "| Night layer | Minimum luma |", "|---|---:|"]
+    for layer, minimum in report["night_luma_min"].items():
+        lines.append(f"| {layer} | {minimum if minimum is not None else 'unmeasured'} |")
     return "\n".join(lines)
+
+
+# A frame the band audit cannot take (horizon_band_unsupported) still owes the glow and row
+# step checks, which are emitted and cannot pass (recompute_band_checks does the same).
+UNSUPPORTED_BAND_INPUTS = ("horizon_glow", "horizon_row_step_excess")
+
+
+def owed_band_checks(records):
+    """Band checks that the frame records oblige a time-lapse verdict to carry."""
+    unsupported = any(record.get("horizon_band_unsupported") is True for record in records)
+    return tuple(check for key, checks in BAND_CHECK_INPUTS.items()
+                 if any(record.get(key) is not None for record in records)
+                 or (unsupported and key in UNSUPPORTED_BAND_INPUTS) for check in checks)
 
 
 def read_native_verdict(path):
@@ -369,8 +482,40 @@ def read_native_verdict(path):
     checks = native.get("checks", [])
     if not isinstance(checks, list) or any(not isinstance(check, dict) for check in checks):
         raise ValueError("native verdict checks must be objects in an array")
+    records = native.get("frame_records")
+    if records is not None and (not isinstance(records, list)
+                                or any(not isinstance(record, dict) for record in records)):
+        raise ValueError("native verdict frame_records must be objects in an array")
     twilight = next((check for check in checks if check.get("id") == "twilight_cliff"), {})
-    return {"verdict": native.get("verdict"), "weather_pin": native.get("weather_pin"),
+    known = {}
+    for check in checks:
+        identifier = check.get("id")
+        if identifier in NATIVE_CHECKS:
+            if identifier in known:
+                raise ValueError("duplicate native check id")
+            known[identifier] = check
+    flags = []
+    for identifier, check in known.items():
+        status = check.get("status")
+        if status == "fail":
+            flags.append("NATIVE_" + identifier.upper())
+        elif status != "pass":
+            flags.append("NATIVE_UNMEASURED_" + identifier.upper())
+    # Any mode but "survey" is held to the full time-lapse set, so a malformed mode fails closed.
+    survey = native.get("mode") == "survey"
+    mandatory = MANDATORY_CHECKS["survey" if survey else "timelapse"]
+    owed = () if survey else owed_band_checks(records or ())
+    flags.extend("NATIVE_MISSING_" + identifier.upper() for identifier in mandatory + owed
+                 if identifier not in known)
+    if any(check.get("id") not in NATIVE_CHECKS for check in checks):
+        flags.append("NATIVE_UNKNOWN_CHECK")
+    verdict = native.get("verdict")
+    if verdict != "pass":
+        flags.append("NATIVE_VERDICT_" + (verdict.upper() if verdict in ("fail", "unmeasured") else "INVALID"))
+    return {"checks": known or None,
+            "flags": flags or None,
+            "failed_layers": twilight.get("failed_layers"),
+            "verdict": verdict, "weather_pin": native.get("weather_pin"),
             "twilight_status": twilight.get("status"), "twilight_measured": twilight.get("measured"),
             "ground_band_ratio": twilight.get("ground_band_ratio"),
             "weather_eligible": twilight.get("weather_eligible")}
@@ -388,8 +533,7 @@ def main(argv=None):
         report = analyze_frames(load_pairs(args.frames_dir))
         if args.verdict:
             report["native_verdict"] = read_native_verdict(args.verdict)
-            if report["native_verdict"]["twilight_status"] == "fail":
-                report["flags"] = sorted(set(report["flags"]) | {"NATIVE_TWILIGHT_CLIFF"})
+            report["flags"] = sorted(set(report["flags"]) | set(report["native_verdict"]["flags"] or []))
         payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if args.json:
             args.json.write_text(payload, encoding="utf-8")

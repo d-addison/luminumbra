@@ -1,4 +1,7 @@
 name: Performance observations
+# Bind qualification dispatch inputs before jobs exist, for idempotent release evidence requests.
+# Other events keep their default titles: pull request title, push commit message, workflow name.
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && format('Qualification capture {0}', inputs.expected_sha) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
   pull_request:
@@ -177,6 +180,7 @@ jobs:
           python tools/perf/test_render_runner_evidence.py
           python tools/perf/test_render_budget.py
           python tools/perf/test_check_gl_debug_log.py
+          python tools/perf/test_check_shader_cache_evidence.py
           python tools/perf/test_summarize_process_receipts.py
           python tools/ci/test_validate_performance_measurement.py
           python tools/ci/test_qualification_capture.py

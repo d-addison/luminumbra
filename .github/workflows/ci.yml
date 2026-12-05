@@ -642,6 +642,10 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_REMOTE_STORAGE: ""
     steps:
+      - name: Record the job start for the replay time budget
+        # The replay budget is derived from the remaining job timeout, so setup
+        # time (checkout, dependencies, configures) cannot push it past the limit.
+        run: echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Check out repository and comparison history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -781,6 +785,7 @@ jobs:
           python3 -I -B tools/ci/changed_tus.py ci --base-ref "${CI_BASE_SHA:-HEAD}" \
             --build-dir build/fast-gcc --clang-build-dir build/fast-clang \
             --jobs 2 --summary-file "$GITHUB_STEP_SUMMARY" \
+            --job-started-epoch "$CI_JOB_STARTED_EPOCH" \
             --evidence-file build/fast-checks-evidence.json "${full[@]}"
       - name: Upload fast selection and replay evidence
         if: always() && steps.route.outputs.native != 'false'
@@ -909,6 +914,25 @@ jobs:
             python3 -I -B "$RUNNER_TEMP/check_naming_base.py" --root "$GITHUB_WORKSPACE" --target "$BASE"
           else
             python3 -I -B tools/ci/check_naming.py --root "$GITHUB_WORKSPACE" --target "$BASE"
+          fi
+      - name: Check workflow trusted checkout
+        if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # Use trusted policy on pull requests; bootstrap only if the base
+          # predates the checker. Pushes validate with their in-tree policy.
+          if [ "$EVENT_NAME" = 'pull_request' ]; then
+            checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_workflow_trusted_checkout.py)
+            if [ -n "$checker_entry" ]; then
+              git show "$BASE:tools/ci/check_workflow_trusted_checkout.py" > "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py"
+              python3 -I -B "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py" --root "$GITHUB_WORKSPACE"
+            else
+              python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
+            fi
+          else
+            python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
           fi
       - name: Validate publishable tree
         run: |

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "world/StreamingBounds.h"
+
 #include "../../../include/luminumbra/core/Types.h"
 #include "../ai/CreatureBrainSystem.h"        // ai::EcologyTuning (data-driven brain tuning, )
 #include "../ai/CreatureReproductionSystem.h" // ai::ReproductionTuning
@@ -939,7 +941,7 @@ private:
     std::optional<WorldCalendar> m_renderCalendar;
     void AttachRegionEditObserver();
     void RecordPersistenceSaveOutcome(bool ok, double elapsed_ms);
-    std::size_t m_parkedBytesLimit = static_cast<std::size_t>(256) * 1024u * 1024u;
+    std::size_t m_parkedBytesLimit = World::kDefaultParkedBytesLimit;
     std::int64_t m_lastSaveTick = -1;
     double m_lastSaveMs = 0.0;
     std::uint32_t m_saveFailures = 0;

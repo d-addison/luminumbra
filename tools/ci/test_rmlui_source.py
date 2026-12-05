@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import concurrent.futures
 import contextlib
+import functools
 import io
 import hashlib
 import importlib.util
@@ -40,6 +41,27 @@ assert LOADER and LOADER.loader
 M = importlib.util.module_from_spec(LOADER)
 LOADER.loader.exec_module(M)
 ROOT = MODULE_PATH.resolve().parents[2]
+
+# Wall-clock limits in this file only guard against hangs, so they must not
+# depend on host load (#1721). Ordering uses readiness signals (events, pipes,
+# marker files); the limits below cost time only when the code under test is
+# broken. tools/ci/test_wallclock_waits.py refuses short literal waits.
+HANG_GUARD = 60
+# These two stay distinct from HANG_GUARD so fault-injection tests can tell
+# which wait a mocked join or event belongs to.
+LAUNCH_READY_GUARD = 75
+COMMAND_RETURN_GUARD = 90
+# Fixture children end themselves after this long. It bounds the leak of a
+# reverted implementation and is far above any loaded-host scheduling delay.
+CHILD_LIFETIME = 30
+# A leaked fixture tree is gone after CHILD_LIFETIME; then the pipe drains.
+DRAIN_GUARD = HANG_GUARD + CHILD_LIFETIME
+
+
+def fixture_script(text):
+    """Dedent a child-process fixture and fill in its self-destruct lifetime."""
+    return textwrap.dedent(text).replace("FIXTURE_GUARD", str(CHILD_LIFETIME))
+
 
 
 def specification():
@@ -110,6 +132,86 @@ class StatFields:
 
     def __getattr__(self, field):
         return getattr(self.original, field)
+
+
+@functools.lru_cache(maxsize=None)
+def symlink_denial():
+    """Return why real symlinks cannot be created here, or None when they can.
+
+    Windows accounts without the symlink privilege (and without Developer Mode)
+    fail with WinError 1314; some platforms lack os.symlink altogether. Probe
+    once in a private directory so every real-symlink case shares one answer.
+    """
+    with tempfile.TemporaryDirectory(prefix="rmlui-symlink-probe-") as directory:
+        try:
+            os.symlink("target", os.path.join(directory, "probe"))
+        except (OSError, NotImplementedError, AttributeError) as error:
+            return f"symlink creation unavailable: {error}"
+    return None
+
+
+def require_symlinks():
+    reason = symlink_denial()
+    if reason is not None:
+        raise unittest.SkipTest(reason)
+
+
+def make_symlink(link, target, *, directory=False):
+    """Create a real symlink, skipping the calling test where that is not permitted."""
+    require_symlinks()
+    os.symlink(target, link, target_is_directory=directory)
+
+
+@contextlib.contextmanager
+def reported_as_symlinks(*paths):
+    """Portable stand-in for real symlinks: os.lstat reports these ordinary entries as links.
+
+    The entries must be created as plain files or directories. Nothing here needs
+    link privilege, so the refusal logic is covered on every platform.
+    """
+    links = {Path(path) for path in paths}
+    lstat = os.lstat
+    rmtree = shutil.rmtree
+    def inspect(candidate, *args, **kwargs):
+        info = lstat(candidate, *args, **kwargs)
+        if Path(candidate) in links:
+            return StatFields(info, st_mode=stat.S_IFLNK | 0o777, st_nlink=1)
+        return info
+    def remove_tree(candidate, *args, **kwargs):
+        # Windows' rmtree reads the patched lstat and refuses a reported link; do so on every platform.
+        if Path(candidate) in links:
+            raise OSError("Cannot call rmtree on a symbolic link")
+        return rmtree(candidate, *args, **kwargs)
+    with mock.patch.object(os, "lstat", side_effect=inspect), \
+            mock.patch.object(shutil, "rmtree", side_effect=remove_tree):
+        yield
+
+
+def ungated_symlink_calls(source):
+    """Line numbers of symlink creation that bypasses the capability gate.
+
+    Real creation must go through make_symlink (or the one-time probe). Calls
+    that are replaced by mock.patch.object(..., "symlink") are not real.
+    """
+    names = {"symlink", "symlink_to"}
+    allowed = {"make_symlink", "symlink_denial"}
+    def patches_symlink(item):
+        call = item.context_expr
+        return (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "object"
+                and any(isinstance(a, ast.Constant) and a.value in names for a in call.args))
+    found = []
+    def visit(node, gated):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in allowed:
+            gated = True
+        if isinstance(node, (ast.With, ast.AsyncWith)) and any(patches_symlink(i) for i in node.items):
+            gated = True
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in names and not gated):
+            found.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child, gated)
+    visit(ast.parse(source), False)
+    return sorted(found)
 
 
 def clear_fixture_readonly(path, expected):
@@ -1108,7 +1210,7 @@ class DeliveryRefusals(unittest.TestCase):
 
         def fake_git(*args):
             entered.set()
-            if not release.wait(10):
+            if not release.wait(HANG_GUARD):
                 raise AssertionError("fixture barrier did not release")
             raise M.Refusal("controlled fetch failure")
 
@@ -1122,13 +1224,13 @@ class DeliveryRefusals(unittest.TestCase):
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
                 first = executor.submit(invoke)
                 try:
-                    self.assertTrue(entered.wait(10))
+                    self.assertTrue(entered.wait(HANG_GUARD))
                     second = executor.submit(invoke)
-                    second.result(timeout=10)
+                    second.result(timeout=HANG_GUARD)
                     self.assertEqual(len(failures), 1)
                 finally:
                     release.set()
-                first.result(timeout=10)
+                first.result(timeout=HANG_GUARD)
         self.assertEqual(len(failures), 2)
         self.assertFalse(self.w.receipt.exists())
         self.assertEqual(self.w.admission.read_bytes(), b"exclusive source delivery\n")
@@ -1221,7 +1323,7 @@ class DeliveryRefusals(unittest.TestCase):
                     def __exit__(self, *args):
                         return self.stream.__exit__(*args)
                     def fileno(self):
-                        if not observed.wait(5):
+                        if not observed.wait(HANG_GUARD):
                             raise AssertionError("storage monitor did not run")
                         return self.stream.fileno()
                     def close(self):
@@ -1281,6 +1383,122 @@ class DeliveryRefusals(unittest.TestCase):
 
     def test_git_post_exit_inventory_refuses_two_link_admin_file(self):
         self.git_with_two_link_inventory(remove_after_live_scan=False)
+
+    def git_with_admin_symlink(self, *, remove_after_live_scan, location=".git", real=False):
+        """Plant Git's probe entry mid-scan: a real symlink, or a plain file that lstat reports as one."""
+        if real:
+            require_symlinks()
+        root = self.w.root.parent
+        (root / ".git").mkdir(parents=True)
+        probe = root / location / "tjdVJTC"
+        real_inventory = M.inventory
+        live_scans = final_scans = 0
+        # Listing the directory observes the entry without lstat, which the portable variant replaces.
+        def present():
+            return probe.name in os.listdir(probe.parent)
+        def scan(source, **kwargs):
+            nonlocal live_scans, final_scans
+            live = kwargs.get("live_git", False)
+            if live:
+                live_scans += 1
+                if live_scans == 1:
+                    if real:
+                        make_symlink(probe, "elsewhere")
+                    else:
+                        probe.write_bytes(b"")
+            else:
+                final_scans += 1
+            try:
+                result = real_inventory(source, **kwargs)
+            finally:
+                if live and remove_after_live_scan and present():
+                    probe.unlink()
+            if live:
+                self.assertNotIn(probe.relative_to(root).as_posix(), result)
+            return result
+        links = contextlib.nullcontext() if real else reported_as_symlinks(probe)
+        with links, mock.patch.object(M, "inventory", side_effect=scan):
+            if remove_after_live_scan:
+                self.assertTrue(M.git(root, "--version").startswith(b"git version"))
+            else:
+                pattern = r"nonordinary source entry: " + re.escape(probe.relative_to(root).as_posix()) + r" mode=0o120"
+                with self.assertRaisesRegex(M.Refusal, pattern):
+                    M.git(root, "--version")
+                self.assertTrue(present())
+                if real:
+                    self.assertTrue(probe.is_symlink())
+        self.assertGreaterEqual(live_scans, 1)
+        self.assertFalse(self.w.root.exists())
+
+    def test_git_live_scan_skips_transient_git_symlink_probe(self):
+        self.git_with_admin_symlink(remove_after_live_scan=True)
+
+    def test_git_post_exit_inventory_refuses_git_symlink(self):
+        self.git_with_admin_symlink(remove_after_live_scan=False)
+
+    def test_git_live_scan_still_refuses_symlink_outside_git(self):
+        self.git_with_admin_symlink(remove_after_live_scan=False, location=".")
+
+    def test_git_live_scan_skips_transient_git_symlink_probe_real_symlink(self):
+        self.git_with_admin_symlink(remove_after_live_scan=True, real=True)
+
+    def test_git_post_exit_inventory_refuses_git_symlink_real_symlink(self):
+        self.git_with_admin_symlink(remove_after_live_scan=False, real=True)
+
+    def test_git_live_scan_still_refuses_symlink_outside_git_real_symlink(self):
+        self.git_with_admin_symlink(remove_after_live_scan=False, location=".", real=True)
+
+    def inventory_with_git_symlinks(self, *, real):
+        """Real symlinks, or ordinary entries that lstat reports as links (the directory one holds a file)."""
+        if real:
+            require_symlinks()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".git" / "refs").mkdir(parents=True)
+            (root / "outside").mkdir()
+            (root / "outside" / "large").write_bytes(b"x" * 64)
+            (root / "source").write_bytes(b"ok")
+            directory_link = root / ".git" / "tjdVJTC"
+            file_link = root / ".git" / "refs" / "probe"
+            plain_link = root / "link"
+            links = contextlib.nullcontext() if real else reported_as_symlinks(directory_link, file_link, plain_link)
+            with links:
+                if real:
+                    make_symlink(directory_link, root / "outside", directory=True)
+                    make_symlink(file_link, "source")
+                else:
+                    directory_link.mkdir()
+                    (directory_link / "inner").write_bytes(b"x" * 64)
+                    file_link.write_bytes(b"source")
+                allowed = {".git", ".git/refs", "outside"}
+                # The storage bound equals the regular file bytes, so a counted link would exceed it.
+                with mock.patch.object(M, "STORAGE_BYTES", 66):
+                    live = M.inventory(root, live_git=True, allowed_directories=allowed)
+                self.assertEqual(set(live), {"outside/large", "source"})
+                for kwargs in ({}, {"allowed_directories": allowed}):
+                    with self.subTest(strict=kwargs), \
+                            self.assertRaisesRegex(M.Refusal, r"nonordinary source entry: \.git/(tjdVJTC|refs/probe) mode=0o120"):
+                        M.inventory(root, **kwargs)
+                if real:
+                    directory_link.unlink()
+                else:
+                    (directory_link / "inner").unlink()
+                    directory_link.rmdir()
+                file_link.unlink()
+                if real:
+                    make_symlink(plain_link, "source")
+                else:
+                    plain_link.write_bytes(b"source")
+                for live_git in (False, True):
+                    with self.subTest(live_git=live_git), \
+                            self.assertRaisesRegex(M.Refusal, r"nonordinary source entry: link mode=0o120"):
+                        M.inventory(root, live_git=live_git)
+
+    def test_inventory_live_skips_git_symlink_without_following_or_counting_it(self):
+        self.inventory_with_git_symlinks(real=False)
+
+    def test_inventory_live_skips_real_git_symlink_without_following_or_counting_it(self):
+        self.inventory_with_git_symlinks(real=True)
 
     def test_git_zero_link_admin_entry_is_live_only(self):
         root = self.w.root.parent
@@ -1608,6 +1826,10 @@ class DeliveryRefusals(unittest.TestCase):
                     return StatFields(info, st_mode=mode, st_nlink=links) if Path(candidate) == target else info
                 with mock.patch.object(M.os, "lstat", side_effect=inspect):
                     for live in (False, True):
+                        if live and mode == stat.S_IFLNK and name.startswith(".git/"):
+                            # Git's transient core.symlinks probe: skipped, not recorded.
+                            self.assertNotIn(name, M.inventory(root, live_git=True))
+                            continue
                         with self.assertRaises(M.Refusal) as refused:
                             M.inventory(root, live_git=live)
                         self.assertEqual(str(refused.exception),
@@ -2355,7 +2577,7 @@ class OwnedCommandLifetime(unittest.TestCase):
         self.addCleanup(self.retire_command_fixture)
         self.addCleanup(self.stop_sessions)
         self.script = self.root / "command.py"
-        self.script.write_text(textwrap.dedent("""\
+        self.script.write_text(fixture_script("""\
             import os
             from pathlib import Path
             import subprocess
@@ -2381,14 +2603,14 @@ class OwnedCommandLifetime(unittest.TestCase):
                         time.sleep(0.005)
             elif mode in ("storage", "output", "exited", "input"):
                 subprocess.Popen([sys.executable, "-I", "-B", __file__, str(root), "child", mode])
-                limit = time.monotonic() + 3
+                limit = time.monotonic() + FIXTURE_GUARD
                 while not (root / "work").exists():
                     if time.monotonic() > limit:
                         raise RuntimeError("child did not start")
                     time.sleep(0.005)
                 if mode in ("exited", "input"):
                     sys.exit(0)
-                time.sleep(20)
+                time.sleep(FIXTURE_GUARD)
             elif mode == "startup":
                 with (root / "work").open("ab", buffering=0) as work:
                     while True:
@@ -2427,7 +2649,7 @@ class OwnedCommandLifetime(unittest.TestCase):
             self.process = RetainedProcess
         process_factory = self.process
         def retained_process(argv, **kwargs):
-            self.assertTrue(self.custody_lock.acquire(timeout=2), "launch custody deadline exceeded")
+            self.assertTrue(self.custody_lock.acquire(timeout=HANG_GUARD), "launch custody deadline exceeded")
             try:
                 self.assertFalse(self.custody_stopping, "test process custody is closing")
                 if os.name == "nt" and "--contained-git" in argv:
@@ -2459,7 +2681,7 @@ class OwnedCommandLifetime(unittest.TestCase):
         shutil.rmtree(self.root)
 
     def stop_command_tree(self):
-        self.assertTrue(self.custody_lock.acquire(timeout=2), "shutdown custody deadline exceeded")
+        self.assertTrue(self.custody_lock.acquire(timeout=HANG_GUARD), "shutdown custody deadline exceeded")
         try:
             self.custody_stopping = True
             processes, jobs = tuple(self.test_processes), tuple(self.test_jobs)
@@ -2470,7 +2692,7 @@ class OwnedCommandLifetime(unittest.TestCase):
             # before terminating and observing the exact retained job empty.
             for process, kill, wait in processes:
                 kill()
-                wait(timeout=2)
+                wait(timeout=HANG_GUARD)
             for job in jobs:
                 job.terminate()
                 job.wait_empty()
@@ -2485,7 +2707,7 @@ class OwnedCommandLifetime(unittest.TestCase):
     def stop_sessions(self):
         self.stop_command_tree()
         for thread in self.command_threads:
-            thread.join(2)
+            thread.join(HANG_GUARD)
             self.assertFalse(thread.is_alive(), "owned command cleanup did not join")
         for job in self.test_jobs:
             job.close()
@@ -2499,7 +2721,7 @@ class OwnedCommandLifetime(unittest.TestCase):
                 except ProcessLookupError:
                     pass
             for process in self.launched:
-                deadline = time.monotonic() + 2
+                deadline = time.monotonic() + HANG_GUARD
                 try:
                     while True:
                         waited, status = os.waitpid(process.pid, os.WNOHANG)
@@ -2568,13 +2790,13 @@ class OwnedCommandLifetime(unittest.TestCase):
                 if hasattr(fcntl, "F_SETPIPE_SZ"):
                     fcntl.fcntl(result.stdin.fileno(), fcntl.F_SETPIPE_SZ, 4096)
             if mode == "broken-input":
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + HANG_GUARD
                 while not (self.root / "closed").exists():
                     if time.monotonic() > deadline:
                         raise AssertionError("input closure not reached")
                     time.sleep(0.005)
             if mode == "storage":
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + HANG_GUARD
                 while not (self.root / "entries-complete").exists():
                     if time.monotonic() >= deadline:
                         raise AssertionError("storage descendant did not become ready")
@@ -2596,14 +2818,14 @@ class OwnedCommandLifetime(unittest.TestCase):
         self.command_threads.append(thread)
         thread.start()
         try:
-            launched = ready.wait(3)
+            launched = ready.wait(LAUNCH_READY_GUARD)
             if launched:
-                thread.join(4)
+                thread.join(COMMAND_RETURN_GUARD)
             if thread.is_alive():
                 print("owned command deadline: " + json.dumps(self.command_diagnostics(thread),
                                                               sort_keys=True), file=sys.stderr)
             self.assertTrue(launched, "owned command launch did not become ready")
-            self.assertFalse(thread.is_alive(), "owned command did not return within four seconds")
+            self.assertFalse(thread.is_alive(), "owned command did not return within its hang guard")
             if errors:
                 raise errors[0]
             return result[0]
@@ -2612,7 +2834,7 @@ class OwnedCommandLifetime(unittest.TestCase):
             # through join(). No writer may survive into fixture removal.
             if thread.is_alive():
                 self.stop_command_tree()
-            thread.join(2)
+            thread.join(HANG_GUARD)
             self.assertFalse(thread.is_alive(), "owned command cleanup did not join")
 
     def assert_child_stopped(self):
@@ -2645,14 +2867,14 @@ class OwnedCommandLifetime(unittest.TestCase):
 
     def pipe_exit_after_empty_read(self, final_output, returncode=0):
         """Synchronize at the real pipe boundary, without replacing run_command."""
-        self.script.write_text(textwrap.dedent("""\
+        self.script.write_text(fixture_script("""\
             import os
             from pathlib import Path
             import sys
             import time
             root = Path(sys.argv[1])
             (root / "ready").touch()
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + FIXTURE_GUARD
             while not (root / "release").exists():
                 if time.monotonic() >= deadline:
                     raise RuntimeError("release deadline exceeded")
@@ -2664,7 +2886,7 @@ class OwnedCommandLifetime(unittest.TestCase):
         original_read = os.read
         original_available = M.WindowsJob.available
         def wait_until(predicate):
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + HANG_GUARD
             while not predicate():
                 if time.monotonic() >= deadline:
                     raise AssertionError("pipe synchronization deadline exceeded")
@@ -2709,12 +2931,12 @@ class OwnedCommandLifetime(unittest.TestCase):
     def drain_pipe_boundary(self, final_output, *, descendant=False, returncode=0,
                             read_error=False, expire=False, close_at_deadline=False):
         """Release real pipe writers only after observing an empty, live pipe."""
-        self.script.write_text(textwrap.dedent("""\
+        self.script.write_text(fixture_script("""\
             import os
             import subprocess
             import sys
             import threading
-            watchdog = threading.Timer(3, lambda: os._exit(9))
+            watchdog = threading.Timer(FIXTURE_GUARD, lambda: os._exit(9))
             watchdog.daemon = True
             watchdog.start()
             if os.read(0, 1) != b"x":
@@ -2749,7 +2971,7 @@ class OwnedCommandLifetime(unittest.TestCase):
                 self.assertIsNone(process.poll(), "empty read must precede leader exit")
                 self.assertEqual(process.stdin.write(b"x"), 1)
                 # The fixture's POSIX wait retains the leader with WNOWAIT.
-                self.assertEqual(process.wait(timeout=2), returncode)
+                self.assertEqual(process.wait(timeout=HANG_GUARD), returncode)
                 observed.append("exited")
             elif descendant and observed == ["exited"]:
                 if expire:
@@ -2838,7 +3060,7 @@ class OwnedCommandLifetime(unittest.TestCase):
             if descendant:
                 return self.command("exited")
             return self.pipe_exit_after_empty_read(final_output, returncode)
-        self.script.write_text(textwrap.dedent("""\
+        self.script.write_text(fixture_script("""\
             import os
             from pathlib import Path
             import subprocess
@@ -2848,7 +3070,7 @@ class OwnedCommandLifetime(unittest.TestCase):
             if sys.argv[2] == "child":
                 (root / "child.pid").write_text(str(os.getpid()), encoding="ascii")
                 # Bound fixture work independently of the parent's cleanup.
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + FIXTURE_GUARD
                 with (root / "work").open("ab", buffering=0) as work:
                     while time.monotonic() < deadline:
                         work.write(b"x")
@@ -2856,13 +3078,13 @@ class OwnedCommandLifetime(unittest.TestCase):
                 sys.exit(0)
             if sys.argv[2] == "descendant":
                 subprocess.Popen([sys.executable, "-I", "-B", __file__, str(root), "child"])
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + FIXTURE_GUARD
                 while not (root / "work").exists():
                     if time.monotonic() >= deadline:
                         raise RuntimeError("descendant startup deadline exceeded")
                     time.sleep(0.005)
             (root / "ready").touch()
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + FIXTURE_GUARD
             while not (root / "release").exists():
                 if time.monotonic() >= deadline:
                     raise RuntimeError("release deadline exceeded")
@@ -2873,7 +3095,7 @@ class OwnedCommandLifetime(unittest.TestCase):
         native_waitid, native_killpg = os.waitid, os.killpg
         observed, terminated = [], []
         def wait_until(predicate):
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + HANG_GUARD
             while not predicate():
                 if time.monotonic() >= deadline:
                     raise AssertionError("waitid boundary deadline exceeded")
@@ -2973,19 +3195,19 @@ class OwnedCommandLifetime(unittest.TestCase):
         real_inventory, real_join = M.inventory, threading.Thread.join
         def held_inventory(source, **kwargs):
             entered.set()
-            if not release.wait(3):
+            if not release.wait(HANG_GUARD):
                 raise AssertionError("diagnostic barrier deadline exceeded")
             return real_inventory(source, **kwargs)
         def join(thread, timeout=None):
-            if timeout == 4:
-                self.assertTrue(entered.wait(3))
+            if timeout == COMMAND_RETURN_GUARD:
+                self.assertTrue(entered.wait(HANG_GUARD))
                 return
             release.set()
             return real_join(thread, timeout)
         output = io.StringIO()
         try:
             with mock.patch.object(M, "inventory", side_effect=held_inventory),                     mock.patch.object(threading.Thread, "join", join), contextlib.redirect_stderr(output):
-                with self.assertRaisesRegex(AssertionError, "owned command did not return within four seconds"):
+                with self.assertRaisesRegex(AssertionError, "owned command did not return within its hang guard"):
                     self.command("storage")
         finally:
             release.set()
@@ -3062,7 +3284,7 @@ class OwnedCommandLifetime(unittest.TestCase):
             observations.append((count, (self.root / "entries-complete").exists()))
             return real_start(thread)
         def join(thread, timeout=None):
-            if timeout == 4:
+            if timeout == COMMAND_RETURN_GUARD:
                 observations.append(((self.root / "entries-complete").exists(),
                                      (self.root / "child.pid").exists()))
             return real_join(thread, timeout)
@@ -3100,12 +3322,12 @@ class OwnedCommandLifetime(unittest.TestCase):
                 return ready
             return real_event()
         def wait(timeout):
-            self.assertEqual(timeout, 3)
-            self.assertTrue(entered.wait(3))
+            self.assertEqual(timeout, LAUNCH_READY_GUARD)
+            self.assertTrue(entered.wait(HANG_GUARD))
             return False
         def held_git(*args, **kwargs):
             entered.set()
-            if not release.wait(3):
+            if not release.wait(HANG_GUARD):
                 raise AssertionError("launch diagnostic barrier deadline exceeded")
             raise M.Refusal("controlled launch refusal")
         def join(thread, timeout=None):
@@ -3159,7 +3381,7 @@ class OwnedCommandLifetime(unittest.TestCase):
                 kwargs["start_new_session"] = True
             process = self.process(actual, **kwargs)
             self.launched.append(process)
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + HANG_GUARD
             while not (self.root / "work").exists():
                 if time.monotonic() >= deadline:
                     raise AssertionError("writer startup fixture did not start")
@@ -3226,7 +3448,7 @@ class CommandCancellationContract(unittest.TestCase):
                                 errors.append(error)
                         worker = threading.Thread(target=register)
                         worker.start()
-                        worker.join(2)
+                        worker.join(HANG_GUARD)
                         self.assertFalse(worker.is_alive())
                         self.assertEqual(errors, [])
                         raise OSError("scope failure")
@@ -3252,7 +3474,7 @@ class CommandCancellationContract(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-I", "-B", "-c", script, ignored, str(Path(__file__).resolve()),
                      *["CommandCancellationContract." + case for case in cases]],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG_GUARD)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("Ran 5 tests", result.stderr)
 
@@ -3270,7 +3492,7 @@ class CommandCancellationContract(unittest.TestCase):
                     errors.append(error)
             worker = threading.Thread(target=close)
             worker.start()
-            worker.join(2)
+            worker.join(HANG_GUARD)
             self.assertFalse(worker.is_alive())
             self.assertEqual(len(errors), 1)
             self.assertIsInstance(errors[0], M.Refusal)
@@ -3354,7 +3576,7 @@ class CommandCancellationContract(unittest.TestCase):
                 with self.subTest(mode=mode, signal=signum), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory).resolve(strict=True)
                     script = root / "owner.py"
-                    script.write_text(textwrap.dedent('''\
+                    script.write_text(fixture_script('''\
                         import importlib.util, os, select, signal, subprocess, sys, threading, time
                         from pathlib import Path
                         loader = importlib.util.spec_from_file_location("source_helper", sys.argv[1])
@@ -3388,16 +3610,16 @@ class CommandCancellationContract(unittest.TestCase):
                         writer = ("import os,signal,sys,threading,time; from pathlib import Path; "
                                   "root=Path(sys.argv[1]); "
                                   "signal.signal(int(sys.argv[2]), lambda *args: (root/'forwarded').touch()); "
-                                  "watch=threading.Timer(4,lambda:os._exit(8)); watch.daemon=True; watch.start(); "
+                                  "watch=threading.Timer(FIXTURE_GUARD,lambda:os._exit(8)); watch.daemon=True; watch.start(); "
                                   "f=(root/'work').open('ab',buffering=0); f.write(bytes([120])); "
                                   "print('writer-ready',flush=True); "
                                   "exec('while True: f.write(bytes([120])); time.sleep(0.005)')")
                         leader = ("import os,signal,subprocess,sys,threading,time; "
                                   "signal.signal(int(sys.argv[3]),signal.SIG_IGN); "
-                                  "watch=threading.Timer(4,lambda:os._exit(8)); watch.daemon=True; watch.start(); "
+                                  "watch=threading.Timer(FIXTURE_GUARD,lambda:os._exit(8)); watch.daemon=True; watch.start(); "
                                   "subprocess.Popen([sys.executable,'-I','-B','-c',sys.argv[1],sys.argv[2],sys.argv[3]], "
                                   "pass_fds=(int(sys.argv[4]),)); "
-                                  "time.sleep(0.02 if sys.argv[5]=='exited' else 4)")
+                                  "time.sleep(0.02 if sys.argv[5]=='exited' else FIXTURE_GUARD)")
                         launch = module.subprocess.Popen
                         launched = []
                         def popen(*args, **kwargs):
@@ -3410,7 +3632,7 @@ class CommandCancellationContract(unittest.TestCase):
                                 os.kill(os.getpid(), signum)
                                 # Hold Popen's return until cancellation is
                                 # recorded, proving custody across this window.
-                                until = time.monotonic() + 2
+                                until = time.monotonic() + FIXTURE_GUARD
                                 while not owner.pending:
                                     assert time.monotonic() < until, 'signal was not recorded'
                                     time.sleep(0.005)
@@ -3421,7 +3643,7 @@ class CommandCancellationContract(unittest.TestCase):
                             data = native_read(fd, count)
                             if b'writer-ready' in data:
                                 if mode == 'exited':
-                                    until = time.monotonic() + 2
+                                    until = time.monotonic() + FIXTURE_GUARD
                                     while True:
                                         info = os.waitid(os.P_PID, launched[0].pid,
                                             os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -3430,6 +3652,15 @@ class CommandCancellationContract(unittest.TestCase):
                                         assert time.monotonic() < until, 'leader did not exit'
                                         time.sleep(0.005)
                                 print('ready', flush=True)
+                                if mode == 'exited':
+                                    # The production drain bound starts when the exited
+                                    # leader is observed. Hold this read until the parent's
+                                    # signal is recorded, so host load between 'ready' and
+                                    # the signal cannot expire that bound first.
+                                    until = time.monotonic() + FIXTURE_GUARD
+                                    while owner.pending is None:
+                                        assert time.monotonic() < until, 'signal was not recorded'
+                                        time.sleep(0.005)
                             return data
                         module.os.read = read
                         native_killpg = module.os.killpg
@@ -3445,7 +3676,7 @@ class CommandCancellationContract(unittest.TestCase):
                             if sig == signum:
                                 # Observe real forwarding independently of the
                                 # scheduler fitting a callback into the grace.
-                                until = time.monotonic() + 1
+                                until = time.monotonic() + FIXTURE_GUARD
                                 while not (root/'forwarded').exists():
                                     assert time.monotonic() < until, 'signal was not forwarded'
                                     time.sleep(0.005)
@@ -3491,21 +3722,21 @@ class CommandCancellationContract(unittest.TestCase):
                             lines = []
                             reader = threading.Thread(target=lambda: lines.append(process.stdout.readline()))
                             reader.start()
-                            reader.join(3)
+                            reader.join(HANG_GUARD)
                             self.assertFalse(reader.is_alive(), "writer did not become ready")
                             self.assertEqual(lines, [b"ready\n"])
                             process.send_signal(signum)
-                        output = process.communicate(timeout=2)[0]
+                        output = process.communicate(timeout=HANG_GUARD)[0]
                         self.assertEqual(process.returncode, 0, output.decode())
                         self.assertIn(b"retired-and-restored\n", output)
                     finally:
                         # Only our launched process is killed. Fixture children
-                        # have their own four-second watchdog even on the base.
+                        # have their own bounded self-destruct lifetime even on the base.
                         if process.poll() is None:
                             process.kill()
-                        process.communicate(timeout=6)
+                        process.communicate(timeout=DRAIN_GUARD)
                         if reader is not None:
-                            reader.join(2)
+                            reader.join(HANG_GUARD)
                             self.assertFalse(reader.is_alive())
 
     def test_worker_without_owner_refuses_before_spawn(self):
@@ -3518,7 +3749,7 @@ class CommandCancellationContract(unittest.TestCase):
         with mock.patch.object(M.subprocess, "Popen") as launch:
             worker = threading.Thread(target=run)
             worker.start()
-            worker.join(2)
+            worker.join(HANG_GUARD)
         self.assertFalse(worker.is_alive())
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], M.Refusal)
@@ -3669,7 +3900,7 @@ class CommandCancellationContract(unittest.TestCase):
                     registered.set()
                     while True:
                         owner.check()
-                        stopped.wait(0.001)
+                        stopped.wait(0.001)  # short-wait: pacing interval between cancellation polls, not a limit
             except M.Refusal as error:
                 errors.append(str(error))
             finally:
@@ -3677,8 +3908,8 @@ class CommandCancellationContract(unittest.TestCase):
         with M.CommandCancellation() as owner:
             worker = threading.Thread(target=run)
             worker.start()
-            self.assertTrue(registered.wait(2))
-        worker.join(2)
+            self.assertTrue(registered.wait(HANG_GUARD))
+        worker.join(HANG_GUARD)
         self.assertFalse(worker.is_alive())
         self.assertTrue(stopped.is_set())
         self.assertEqual(errors, ["Git command cancelled"])
@@ -3696,7 +3927,7 @@ class CommandCancellationContract(unittest.TestCase):
                 source = root / "source"
                 source.mkdir()
                 script = root / "owner.py"
-                script.write_text(textwrap.dedent('''\
+                script.write_text(fixture_script('''\
                     import importlib.util, os, signal, subprocess, sys, threading, time
                     from pathlib import Path
                     loader = importlib.util.spec_from_file_location("source_helper", sys.argv[1])
@@ -3709,13 +3940,13 @@ class CommandCancellationContract(unittest.TestCase):
                         kwargs['pass_fds'] = (witness,)
                         return launch(*args, **kwargs)
                     module.subprocess.Popen = popen
-                    # This child has an independent four-second lifetime even
+                    # This child has an independent bounded lifetime even
                     # when testing an implementation that leaks its entire tree.
-                    writer = "import os,time; print('writer-ready',flush=True); time.sleep(4)"
+                    writer = "import os,time; print('writer-ready',flush=True); time.sleep(FIXTURE_GUARD)"
                     leader = ("import subprocess,sys,time; "
                               "subprocess.Popen([sys.executable,'-I','-B','-c',sys.argv[1]], "
                               "pass_fds=(int(sys.argv[2]),)); "
-                              "time.sleep(4)")
+                              "time.sleep(FIXTURE_GUARD)")
                     native_read = module.os.read
                     def read(fd, count):
                         data = native_read(fd, count)
@@ -3754,17 +3985,17 @@ class CommandCancellationContract(unittest.TestCase):
                     lines = []
                     reader = threading.Thread(target=lambda: lines.append(process.stdout.readline()))
                     reader.start()
-                    reader.join(3)
+                    reader.join(HANG_GUARD)
                     self.assertFalse(reader.is_alive(), "command did not reach its real output boundary")
                     self.assertEqual(lines, [b"ready\n"])
                     process.send_signal(signal.SIGTERM)
-                    output = process.communicate(timeout=2)[0]
+                    output = process.communicate(timeout=HANG_GUARD)[0]
                     self.assertEqual(process.returncode, -signal.SIGTERM, output)
                 finally:
                     # A reverted helper may leave stdout inherited by its child;
-                    # drain through that child's independent four-second bound.
-                    process.communicate(timeout=6)
-                    reader.join(2)
+                    # drain through that child's independent lifetime bound.
+                    process.communicate(timeout=DRAIN_GUARD)
+                    reader.join(HANG_GUARD)
                     self.assertFalse(reader.is_alive())
 
 
@@ -3775,7 +4006,7 @@ class WindowsContainmentRefusal(unittest.TestCase):
 
     def assert_child_stopped(self):
         for api, handle in self.child_handles:
-            self.assertEqual(api.WaitForSingleObject(handle, 2000), 0)
+            self.assertEqual(api.WaitForSingleObject(handle, HANG_GUARD * 1000), 0)
         OwnedCommandLifetime.assert_child_stopped(self)
 
     def retain_native_child(self):
@@ -3806,7 +4037,7 @@ class WindowsContainmentRefusal(unittest.TestCase):
         self.writers = []
         self.release_writer = threading.Event()
         self.drained = bytearray()
-        self.script.write_text(textwrap.dedent("""\
+        self.script.write_text(fixture_script("""\
             import importlib.util
             import os
             from pathlib import Path
@@ -3817,7 +4048,7 @@ class WindowsContainmentRefusal(unittest.TestCase):
             root, helper, name, phase, has_input = sys.argv[1:]
             root = Path(root)
             def wait_for(marker):
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + FIXTURE_GUARD
                 while not (root / marker).exists():
                     if time.monotonic() >= deadline:
                         raise RuntimeError("bootstrap barrier deadline exceeded: " + marker)
@@ -3859,7 +4090,7 @@ class WindowsContainmentRefusal(unittest.TestCase):
         self.addCleanup(self.cleanup_bootstraps)
 
     def wait_for(self, marker):
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + HANG_GUARD
         while not (self.root / marker).exists():
             if time.monotonic() >= deadline:
                 raise AssertionError("child barrier not reached: " + marker)
@@ -3870,15 +4101,15 @@ class WindowsContainmentRefusal(unittest.TestCase):
         # until stop_sessions, including while exercising the old implementation.
         for process, kill, wait in self.owned_processes:
             kill()
-            wait(timeout=2)
+            wait(timeout=HANG_GUARD)
         for job in self.jobs:
             job.finish()
         self.release_writer.set()
         for writer in self.writers:
-            threading.Thread.join(writer, timeout=2)
+            threading.Thread.join(writer, timeout=HANG_GUARD)
             self.assertFalse(writer.is_alive(), "fixture writer did not stop")
         for api, handle in self.child_handles:
-            self.assertEqual(api.WaitForSingleObject(handle, 2000), 0)
+            self.assertEqual(api.WaitForSingleObject(handle, HANG_GUARD * 1000), 0)
             self.assertTrue(api.CloseHandle(handle))
         self.child_handles.clear()
 
@@ -3956,7 +4187,7 @@ class WindowsContainmentRefusal(unittest.TestCase):
         class Writer(real_thread):
             def run(self):
                 if live_writer:
-                    if not owner.release_writer.wait(3):
+                    if not owner.release_writer.wait(HANG_GUARD):
                         raise AssertionError("writer release deadline exceeded")
                 super().run()
             def join(self, timeout=None):
@@ -4416,6 +4647,94 @@ class ConfigureCallerBoundaries(unittest.TestCase):
                     self.assertEqual(root.parent.read_bytes(), b"occupied parent")
 
 
+class SymlinkCapabilityGate(unittest.TestCase):
+    REAL_CASES = (
+        (DeliveryRefusals, "test_git_live_scan_skips_transient_git_symlink_probe_real_symlink"),
+        (DeliveryRefusals, "test_git_post_exit_inventory_refuses_git_symlink_real_symlink"),
+        (DeliveryRefusals, "test_git_live_scan_still_refuses_symlink_outside_git_real_symlink"),
+        (DeliveryRefusals, "test_inventory_live_skips_real_git_symlink_without_following_or_counting_it"),
+    )
+    PORTABLE_CASES = (
+        "test_git_live_scan_skips_transient_git_symlink_probe",
+        "test_git_post_exit_inventory_refuses_git_symlink",
+        "test_git_live_scan_still_refuses_symlink_outside_git",
+        "test_inventory_live_skips_git_symlink_without_following_or_counting_it",
+    )
+
+    def setUp(self):
+        symlink_denial.cache_clear()
+        self.addCleanup(symlink_denial.cache_clear)
+
+    def run_case(self, case_type, name):
+        result = unittest.TestResult()
+        case_type(name).run(result)
+        return result
+
+    def test_every_symlink_creation_in_this_suite_is_capability_gated(self):
+        self.assertEqual(ungated_symlink_calls(MODULE_PATH.read_text(encoding="utf-8")), [])
+
+    def test_detector_flags_ungated_creation_and_accepts_gated_or_mocked_calls(self):
+        ungated = textwrap.dedent("""
+            import os
+            def test_a(self):
+                os.symlink("target", "link")
+            def test_b(self):
+                (root / "x").symlink_to("target", target_is_directory=True)
+        """)
+        gated = textwrap.dedent("""
+            import os
+            def make_symlink(link, target):
+                os.symlink(target, link)
+            def test_a(self):
+                make_symlink("link", "target")
+                with mock.patch.object(os, "symlink", side_effect=PermissionError("denied")):
+                    os.symlink("target", "link")
+        """)
+        self.assertEqual(ungated_symlink_calls(ungated), [4, 6])
+        self.assertEqual(ungated_symlink_calls(gated), [])
+
+    def test_real_symlink_cases_run_where_links_can_be_created(self):
+        if os.name != "posix":
+            self.skipTest("Windows link privilege is account dependent")
+        # The gate must not turn the Linux run into a silent skip.
+        self.assertIsNone(symlink_denial())
+        for case_type, name in self.REAL_CASES:
+            with self.subTest(case=name):
+                result = self.run_case(case_type, name)
+                self.assertTrue(result.wasSuccessful(), str(result.errors) + str(result.failures))
+                self.assertEqual(result.skipped, [])
+                self.assertEqual(result.testsRun, 1)
+
+    def test_real_symlink_cases_skip_cleanly_without_link_privilege(self):
+        for failure in (OSError(1314, "A required privilege is not held by the client"),
+                        PermissionError(1, "Operation not permitted"), NotImplementedError("symlink")):
+            with self.subTest(failure=type(failure).__name__), \
+                    mock.patch.object(os, "symlink", side_effect=failure):
+                symlink_denial.cache_clear()
+                self.assertIn("symlink creation unavailable", symlink_denial())
+                for case_type, name in self.REAL_CASES:
+                    result = self.run_case(case_type, name)
+                    self.assertEqual((result.errors, result.failures), ([], []), name)
+                    self.assertEqual(len(result.skipped), 1, name)
+                    self.assertIn("symlink creation unavailable", result.skipped[0][1])
+
+    def test_portable_cases_still_pass_without_link_privilege(self):
+        with mock.patch.object(os, "symlink", side_effect=OSError(1314, "privilege not held")):
+            symlink_denial.cache_clear()
+            for name in self.PORTABLE_CASES:
+                with self.subTest(case=name):
+                    result = self.run_case(DeliveryRefusals, name)
+                    self.assertTrue(result.wasSuccessful(), str(result.errors) + str(result.failures))
+                    self.assertEqual(result.skipped, [])
+                    self.assertEqual(result.testsRun, 1)
+
+    def test_probe_runs_once_per_process(self):
+        with mock.patch.object(os, "symlink") as create:
+            for _ in range(3):
+                self.assertIsNone(symlink_denial())
+            self.assertEqual(create.call_count, 1)
+
+
 class Utf8SourceReads(unittest.TestCase):
     def test_existing_workflow_and_registration_cases_ignore_cp1252_default(self):
         read = Path.read_text
@@ -4451,7 +4770,7 @@ class FixtureCleanupCustody(unittest.TestCase):
                     with self.subTest(script=script):
                         result = subprocess.run(
                             [sys.executable, "-I", "-B", str(MODULE_PATH.with_name(script)), case],
-                            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG_GUARD)
                         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                         self.assertIn("UNAVAILABLE: RmlUiFixture:", result.stderr)
                         self.assertNotIn("ERROR: setUpClass", result.stderr)

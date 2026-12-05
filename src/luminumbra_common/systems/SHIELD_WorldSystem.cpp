@@ -10,6 +10,8 @@
 #include "../world/HydraulicErosion.h" //
 #include "../world/MarchingCubes.h"
 #include "../world/NearTerrainMeshSnapshot.h"
+#include "../world/WaterfallSites.h"
+#include "RegionalWater.h"
 #include "WaterSystem.h"
 #include "core/Profiler.h"
 #include "entt/entity/fwd.hpp"
@@ -33,6 +35,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -56,7 +59,7 @@ const int MAX_COLLISION_MESHES_PER_FRAME = 16;
 // lane that generation batches ride on, delaying neighbor arrival and
 // inflating late-neighbor transition remesh churn.
 constexpr std::size_t MAX_HIGH_PRIORITY_MESHING_JOBS_PER_DISPATCH = 32;
-constexpr size_t STREAMING_MAX_ACTIVE_CHUNKS_BUDGET = 8192;
+constexpr size_t STREAMING_MAX_ACTIVE_CHUNKS_BUDGET = Luminumbra::World::kStreamingMaxActiveChunks;
 constexpr int STREAMING_ACTIVATION_INTERVAL_FRAMES = 4;
 constexpr int STREAMING_NEAR_VERTICAL_STACK_RADIUS = 4;
 constexpr int STREAMING_MID_VERTICAL_STACK_RADIUS = 12;
@@ -72,11 +75,14 @@ constexpr std::size_t kFullSdfLattice = static_cast<std::size_t>(Luminumbra::CHU
                                         (Luminumbra::CHUNK_SIZE_Z + 1);
 constexpr std::size_t kHeightmapCells =
     static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_X + 1) * (Luminumbra::CHUNK_SIZE_Z + 1);
+static_assert(kHeightmapCells * sizeof(float) == Luminumbra::World::kSmallestParkedChunkBytes);
 // Fixed lattice/grid bounds make every size calculation safe before allocation.
 // Reserving this maximum for stage A guarantees its entire stage-B handoff fits.
 constexpr std::size_t kMaxMeshingSnapshotBytes =
     kFullSdfLattice * (sizeof(float) + sizeof(Luminumbra::u8)) + kHeightmapCells * sizeof(float) +
-    std::size_t{32} * 32u * (2u * sizeof(float) + sizeof(Luminumbra::Vec2) + sizeof(std::int32_t));
+    std::size_t{32} * 32u * (2u * sizeof(float) + sizeof(Luminumbra::Vec2) + sizeof(std::int32_t)) +
+    Luminumbra::World::MarchingCubes::WaterRingCellCount(32) *
+        (sizeof(float) + sizeof(std::int32_t));
 static_assert(kMaxMeshingSnapshotBytes <=
               Luminumbra::Systems::SHIELD_WorldSystem::kMeshingSnapshotByteBudget);
 
@@ -230,8 +236,10 @@ std::size_t MeshingSnapshotBytes(const Luminumbra::Chunk& chunk,
         if (water_source.water_depth_mm.size() == cells) {
             bytes += cells * sizeof(std::int32_t);
         }
-        // The captured neighbour ring (at most 132 cells, about 1 KiB) is deliberately
-        // outside this budget; it is small beside the grids it accompanies.
+        // Every supported snapshot allocates the entire ring, even with absent neighbours.
+        // The checked resolution bounds it to 132 cells before allocation.
+        bytes += Luminumbra::World::MarchingCubes::WaterRingCellCount(resolution) *
+                 (sizeof(float) + sizeof(std::int32_t));
     }
     return bytes;
 }
@@ -707,6 +715,47 @@ struct SHIELD_WorldSystem::SamplingCache {
     MaterialSamplingWork work{};
 };
 
+struct SHIELD_WorldSystem::WaterfallCrestCache {
+    std::once_flag once;
+    std::vector<ChunkID> columns;
+    std::atomic<std::uint64_t> scans{0};
+};
+
+const std::vector<ChunkID>& SHIELD_WorldSystem::waterfall_crest_columns() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    auto& cache = *m_waterfall_crest_cache;
+    std::call_once(cache.once, [this, &cache] {
+        const auto sites = World::DetectWaterfalls(*this);
+        // At most 2 * 385 * 385 candidates from the default lattice before clustering.
+        std::vector<ChunkID> columns;
+        columns.reserve(sites.size());
+        for (const auto& site : sites) {
+            const auto coords = world_to_chunk_coords({site.crest.x, 0.0f, site.crest.z});
+            if (coords.x < Chunk::kPackedMinXz || coords.x > Chunk::kPackedMaxXz ||
+                coords.z < Chunk::kPackedMinXz || coords.z > Chunk::kPackedMaxXz) {
+                continue;
+            }
+            columns.push_back(Chunk::calculate_id(coords));
+        }
+        std::sort(columns.begin(), columns.end());
+        columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+        cache.columns = std::move(columns);
+        cache.scans.fetch_add(1, std::memory_order_relaxed);
+    });
+    return cache.columns;
+}
+
+std::uint64_t SHIELD_WorldSystem::waterfall_crest_scan_count() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    return m_waterfall_crest_cache->scans.load(std::memory_order_relaxed);
+}
+
+void SHIELD_WorldSystem::debug_set_waterfall_crest_columns(std::vector<ChunkID> columns) {
+    auto cache = std::make_unique<WaterfallCrestCache>();
+    std::call_once(cache->once, [&] { cache->columns = std::move(columns); });
+    m_waterfall_crest_cache = std::move(cache);
+}
+
 SHIELD_WorldSystem::SHIELD_WorldSystem(JobSystem* job_system,
                                        WaterSystem* water_system,
                                        const TerrainGenParams& params,
@@ -735,6 +784,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSe
     , m_humidity_generator(source.m_humidity_generator)
     , m_river_generator(source.m_river_generator)
     , m_water_system(nullptr) {
+    m_waterfall_crest_cache = std::make_unique<WaterfallCrestCache>();
     // The epoch is held by capture. Nodes are configured before publication and
     // replaced on reset, never mutated. Surface/rest sampling does not consult
     // material or structure tables: no content reload or world-sized data copy.
@@ -1346,6 +1396,8 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
                        worldgen_epoch,
                        m_worldgen_epoch_mutex,
                        "Worldgen epoch lock wait");
+    // Default detection depends only on this generated identity, never water epochs.
+    m_waterfall_crest_cache = std::make_unique<WaterfallCrestCache>();
     // All seed payloads from the previous generator set become unusable. Never
     // wrap the key: at saturation consumers conservatively use inline sampling.
     const auto seed_generation = m_water_seed_terrain_generation.load(std::memory_order_relaxed);
@@ -4511,9 +4563,10 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                         continue;
                     }
                     const std::size_t bytes = chunk->estimated_sim_bytes();
-                    if (m_parked_bytes_limit > 0 &&
-                        (m_parked_bytes > m_parked_bytes_limit ||
-                         bytes > m_parked_bytes_limit - m_parked_bytes)) {
+                    if ((!m_parked.contains(id) && m_parked.size() >= World::kMaxParkedChunks) ||
+                        (m_parked_bytes_limit > 0 &&
+                         (m_parked_bytes > m_parked_bytes_limit ||
+                          bytes > m_parked_bytes_limit - m_parked_bytes))) {
                         if (chunk->is_voxel_data_dirty() || chunk->is_water_state_dirty()) {
                             ++m_parking_blocked_dirty;
                             m_persistence_save_requested = true;
@@ -4631,12 +4684,50 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
             }
         }
     }
+    // Prepare all grids before refreshing borders or capturing any mesh inputs.
+    // Chunks are contiguous by column; retain at most one changed source per column.
+    std::array<Chunk*, World::kMaxSurfaceColumns> initialized_columns{};
+    std::size_t initialized_column_count = 0;
+    std::array<bool, World::kMaxSurfaceChunks> initialized_chunks{};
+    if (initialize_capture_water) {
+        for (std::size_t index = 0; index < count; ++index) {
+            auto* chunk = chunks[index];
+            if (!chunk->has_water_sim.load()) {
+                m_water_system->InitializeGeneratedWater(*chunk);
+                initialized_chunks[index] = true;
+                chunk->mark_water_state_dirty();
+                const auto coords = chunk->get_coords();
+                if (initialized_column_count == 0 ||
+                    initialized_columns[initialized_column_count - 1]->get_coords().x != coords.x ||
+                    initialized_columns[initialized_column_count - 1]->get_coords().z != coords.z) {
+                    initialized_columns[initialized_column_count++] = chunk;
+                }
+            }
+        }
+    }
+    // Also wake owners outside this band that previously captured an absent grid.
+    // Own-column layers are presented below, without an additional self wake.
+    for (std::size_t index = 0; index < initialized_column_count; ++index) {
+        refresh_column_water_mesh_border(*initialized_columns[index]);
+    }
+    // Initializing a layer can move its column's water source, so every in-band owner of
+    // that column captured stale inputs, not only the layers that were just seeded.
+    for (std::size_t first = 0; first < count;) {
+        const auto coords = chunks[first]->get_coords();
+        std::size_t last = first;
+        bool initialized = false;
+        while (last < count && chunks[last]->get_coords().x == coords.x &&
+               chunks[last]->get_coords().z == coords.z) {
+            initialized = initialized || initialized_chunks[last];
+            ++last;
+        }
+        for (std::size_t index = initialized ? first : last; index < last; ++index) {
+            chunks[index]->water_mesh_generated.store(false, std::memory_order_release);
+        }
+        first = last;
+    }
     for (std::size_t index = 0; index < count; ++index) {
         auto* chunk = chunks[index];
-        if (initialize_capture_water && !chunk->has_water_sim.load()) {
-            m_water_system->InitializeGeneratedWater(*chunk);
-            chunk->mark_water_state_dirty();
-        }
         if (chunk->water_mesh_generated.load()) {
             continue;
         }
@@ -4647,20 +4738,20 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
         const auto& water_source = column_water_mesh_source(*chunk);
         presentation.water_mesh_min_y = chunk->water_mesh_min_y;
         presentation.water_mesh_max_y = chunk->water_mesh_max_y;
-        presentation.water_mesh_inputs_captured = true;
         if (water_source.has_water_sim.load()) {
             presentation.current_water_resolution.store(
                 water_source.current_water_resolution.load());
             presentation.water_level_data = water_source.water_level_data;
             presentation.water_depth_mm = water_source.water_depth_mm;
             presentation.has_water_sim.store(true);
-            capture_water_mesh_ring(*chunk,
-                                    presentation.current_water_resolution.load(),
-                                    presentation.water_mesh_ring_level,
-                                    presentation.water_mesh_ring_depth_mm);
         } else {
             m_water_system->InitializeGeneratedWater(presentation);
         }
+        capture_water_mesh_ring(*chunk,
+                                presentation.current_water_resolution.load(),
+                                presentation.water_mesh_ring_level,
+                                presentation.water_mesh_ring_depth_mm);
+        presentation.water_mesh_inputs_captured = true;
         World::MarchingCubes::GenerateWaterMesh(*m_water_system, *this, presentation);
         if (!presentation.water_mesh_generated.load()) {
             return false;
@@ -6147,13 +6238,21 @@ void SHIELD_WorldSystem::propagate_column_water_mesh_invalidations() {
     }
 }
 
-void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
+void SHIELD_WorldSystem::refresh_column_water_mesh_border(const Chunk& chunk) {
     const auto coords = chunk.get_coords();
     const auto key = horizontal_chunk_key(coords.x, coords.z);
     const auto column = m_activation_index.columns().find(key);
     const auto has_water = [](const auto& layers) {
         return std::any_of(layers.begin(), layers.end(), [](const auto& entry) {
             return entry.second->has_water_sim.load(std::memory_order_acquire);
+        });
+    };
+    // Initial presentation publishes water for columns that hold no simulation grid.
+    // Their meshes captured this border too, so they must be re-captured as well.
+    const auto has_presented_water = [](const auto& layers) {
+        return std::any_of(layers.begin(), layers.end(), [](const auto& entry) {
+            return !entry.second->water_mesh_vertices.empty() &&
+                   !entry.second->water_mesh_indices.empty();
         });
     };
     const Chunk* border_source = column == m_activation_index.columns().end()
@@ -6182,9 +6281,13 @@ void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
                 }
                 const auto neighbour = m_activation_index.columns().find(
                     horizontal_chunk_key(coords.x + dx, coords.z + dz));
-                // A neighbour column without water simulation has no water mesh to change.
-                if (neighbour == m_activation_index.columns().end() ||
-                    !has_water(neighbour->second.water_layers)) {
+                if (neighbour == m_activation_index.columns().end()) {
+                    continue;
+                }
+                const bool simulated = has_water(neighbour->second.water_layers);
+                // A neighbour column with neither a simulation nor a published
+                // presentation mesh has no water mesh to change.
+                if (!simulated && !has_presented_water(neighbour->second.water_layers)) {
                     continue;
                 }
                 for (const auto& [y, layer] : neighbour->second.water_layers) {
@@ -6193,13 +6296,21 @@ void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
                     // Publication compares this captured stamp before retiring a wake.
                     ++layer->water_mesh_ring_version;
                     layer->water_mesh_generated.store(false, std::memory_order_release);
-                    if (m_water_system) {
+                    // A presentation-only owner is re-captured by the next presentation
+                    // pass. The water scheduler would clear its mesh as source-less.
+                    if (simulated && m_water_system) {
                         m_water_system->retain_mesh_invalidation(layer->get_id());
                     }
                 }
             }
         }
     }
+}
+
+void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
+    refresh_column_water_mesh_border(chunk);
+    const auto coords = chunk.get_coords();
+    const auto column = m_activation_index.columns().find(horizontal_chunk_key(coords.x, coords.z));
     if (column == m_activation_index.columns().end()) {
         return;
     }
@@ -8236,8 +8347,30 @@ std::size_t SHIELD_WorldSystem::water_column_capacity() const {
                           m_parked_bytes_limit / kWaterColumnReservationBytes);
 }
 
+std::size_t
+SHIELD_WorldSystem::water_column_reservation_headroom(std::span<const ChunkID> required) const {
+    if (required.size() > RegionalWater::kMaxSimulationColumns ||
+        !std::is_sorted(required.begin(), required.end()) ||
+        std::adjacent_find(required.begin(), required.end()) != required.end()) {
+        throw std::invalid_argument("Regional water required reservation set refused");
+    }
+    const auto capacity = water_column_capacity();
+    auto remaining = capacity - std::min(capacity, m_water_column_reservations.size());
+    for (const auto id : required) {
+        if (!has_water_column_reservation(id) && remaining > 0) {
+            --remaining;
+        }
+    }
+    return remaining;
+}
+
+bool SHIELD_WorldSystem::has_water_column_reservation(ChunkID id) const {
+    return m_water_column_reservations.contains(id);
+}
+
 bool SHIELD_WorldSystem::reserve_water_columns(std::span<const ChunkID> ids) {
-    if (ids.size() > 832) {
+    static_assert(kMaxWaterReservations >= RegionalWater::kMaxSimulationColumns);
+    if (ids.size() > RegionalWater::kMaxSimulationColumns) {
         throw std::invalid_argument("Regional water reservation cap exceeded");
     }
     if (ids.empty()) {
@@ -8361,7 +8494,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
         chunk->water_sim_terrain_height.empty() && chunk->water_rest_level.empty() &&
         chunk->water_src_mm.empty();
     const bool generate = !restored && !pristine;
-    if (m_admitted_water_columns.size() >= 832) {
+    if (m_admitted_water_columns.size() >= RegionalWater::kMaxSimulationColumns) {
         throw std::invalid_argument("Regional water admission cap exceeded");
     }
 
@@ -8382,8 +8515,10 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
     if (bytes > std::numeric_limits<std::size_t>::max() - retained_bytes) {
         throw std::length_error("Regional water column storage size overflow");
     }
-    if (live == m_streaming_state.chunks.end() && m_parked_bytes_limit > 0 &&
-        (retained_bytes > m_parked_bytes_limit || bytes > m_parked_bytes_limit - retained_bytes)) {
+    if (live == m_streaming_state.chunks.end() &&
+        ((parked == m_parked.end() && m_parked.size() >= World::kMaxParkedChunks) ||
+         (m_parked_bytes_limit > 0 && (retained_bytes > m_parked_bytes_limit ||
+                                       bytes > m_parked_bytes_limit - retained_bytes)))) {
         m_persistence_save_requested = true;
         return nullptr;
     }
@@ -8438,7 +8573,8 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
 
 void SHIELD_WorldSystem::discard_unclaimed_water_columns(
     std::span<const std::shared_ptr<Chunk>> candidates, std::span<const ChunkID> reservations) {
-    if (candidates.size() > 832 || reservations.size() > 832) {
+    if (candidates.size() > RegionalWater::kMaxSimulationColumns ||
+        reservations.size() > RegionalWater::kMaxSimulationColumns) {
         throw std::invalid_argument("Regional water candidate cleanup cap exceeded");
     }
     const Persistence::WorldSaveService::SaveOwnership ownership;
@@ -8477,7 +8613,8 @@ void SHIELD_WorldSystem::discard_unclaimed_water_columns(
         invalidate_collision_samples(chunk->get_coords());
     }
     // Resolution can fail before returning a handle. Inspect only retained owners,
-    // never worker arrays, disk records or terrain, for these <=832 reservations.
+    // never worker arrays, disk records or terrain, for at most
+    // RegionalWater::kMaxSimulationColumns reservations.
     for (const auto id : reservations) {
         const auto live = m_streaming_state.chunks.find(id);
         const auto parked = m_parked.find(id);

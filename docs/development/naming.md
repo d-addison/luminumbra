@@ -7,8 +7,10 @@ no longer exists. The file is the sky dome fragment shader, so its name is
 `skybox.frag`, paired with `skybox.vert`.
 
 Rules marked **A** are checked by `tools/ci/check_naming.py`. Rules marked **B**
-could be checked by clang-tidy, but are not enabled. Rules marked **C** are for
-review only.
+are checked by clang-tidy `readability-identifier-naming`, configured in
+`.clang-tidy` for type names only (class, struct, enum, union and type alias).
+Those findings are advisory: the blocking gate in `scripts/tidy.sh` does not
+enable the check. Rules marked **C** are for review only.
 
 ## Rules
 
@@ -21,8 +23,8 @@ review only.
 | 5 | A C++ test file is `<unit>_test.cpp`, not `test_<unit>.cpp`, `<Unit>Test.cpp` or `<unit>_tests.cpp`. A Python test module is `test_<unit>.py`, never `<unit>_test.py`. | A |
 | 6 | A shader file is `<purpose>.<stage>` with a Khronos stage extension: `.vert`, `.tesc`, `.tese`, `.geom`, `.frag` or `.comp`. Shared includes use `.glsl`. Pilot HLSL uses `<purpose>.<stage>.hlsl`. Only `.comp` files declare `local_size_*`. | A |
 | 7 | GLSL uniforms start with `u_`, followed by lowerCamel, which is the majority form. | A (prefix), C (casing after the prefix) |
-| 8 | Types, enums and enumerators are `PascalCase`. Macros are `UPPER_CASE`. | B |
-| 9 | Functions, members and constants follow the style of the file they are in. The tree mixes `PascalCase` and `snake_case` functions, and `m_x`, `x_` and `x` members. Constants use `kName` at namespace scope. | B (not enforceable yet), C |
+| 8 | Types, enums and enumerators are `PascalCase`. Macros are `UPPER_CASE`. The clang-tidy check ignores the fixed-width numeric aliases `i8` to `f64`, the standard-library protocol names that containers, allocators and transparent lookup require (`value_type`, `is_transparent` and similar), the vendored `RenderInterface_GL3`, `SHIELD_WorldSystem` and `Rml_UIManager` until #1603 and #1604 rename them, and `Camera_Movement` until the shader-scene captures that hash `Camera.h` are regenerated. | B (types), C (enumerators and macros) |
+| 9 | Functions, members and constants follow the style of the file they are in. The tree mixes `PascalCase` and `snake_case` functions, and `m_x`, `x_` and `x` members. Constants use `kName` at namespace scope. | C (not enforceable by clang-tidy yet) |
 | 10 | Avoid vague nouns that hide a responsibility, such as Manager, Helper, Util, Misc, Data, Info and Common. Name what the thing owns or decides, for example `ShaderProgramCache` instead of `ShaderManager`. Domain terms are allowed: `UtilityAI` is utility-theory AI, and `GBufferInstanceData` is a GPU record. | C |
 | 11 | A qualifier that names a real, current alternative is a domain term, not a violation. Examples are `FarWorldMode::Legacy`, a legacy save migration, a `Custom` graphics preset and `FinalBlitPass`, the last pass in the frame. A qualifier that only means "the newer one" is a violation. | C |
 | 12 | Third-party code keeps its upstream names. This covers `vendor/`, the RmlUi GL3 backend in `src/luminumbra_client/ui/gl3/` and the Steamworks header shims. | scope |
@@ -71,6 +73,9 @@ keeps a count. Line numbers are not part of the key.
 - The baseline may not grow compared with `HEAD`, or with `--target <ref>`. Run
   `python3 -B tools/ci/check_naming.py --target origin/devel` before submitting.
   Fix a new name instead of adding it to the baseline.
+- A shader with an unclosed `layout(` qualifier is reported as
+  `shader-layout-unclosed`. Close the qualifier; the checker keeps scanning the
+  rest of the file for uniform names either way.
 
 The registered `tools/ci/test_check_naming.py` runs the live check in the Python
 test lane (`python3 -B tools/ci/ci_paths.py python-tests`).

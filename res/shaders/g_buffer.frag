@@ -155,6 +155,20 @@ uniform vec2 u_inv_screen_size;
 uniform vec2 u_jitter_ndc;
 
 // Ladder-only ownership and clipping. All other shared shader paths are inert.
+// std430 mirror of FarDrawRecord: 16-byte alignment, 112-byte array stride.
+struct FarDrawRecord {
+    vec3 relative_origin; int arrival_eligible; // 0, 12
+    vec3 world_origin; uint vertex_word_base;   // 16, 28
+    ivec3 origin_chunk; uint index_base;        // 32, 44
+    vec3 origin_remainder; uint reserved;       // 48, 60 (reserved stays zero)
+    vec2 child_local_y_spans[4];                // 64, stride 8
+    vec4 tier_values;                          // 96: edge, outer, finer, bias
+};
+layout(std430, binding = 4) readonly buffer FarWorldDrawRecords {
+    FarDrawRecord u_farRecords[];
+};
+uniform int u_farUseRecords;
+
 uniform int u_farWorldLadder;
 #ifdef LUMINUMBRA_FAR_WORLD_LADDER
 uniform float u_farRayBiasMeters;
@@ -180,33 +194,6 @@ layout(std430, binding = 5) readonly buffer FarWorldVertices {
 layout(std430, binding = 6) readonly buffer FarWorldIndices {
     uint u_farIndices[];
 };
-bool farCellLess(ivec3 a, ivec3 b) {
-    if (a.x != b.x) return a.x < b.x;
-    if (a.y != b.y) return a.y < b.y;
-    return a.z < b.z;
-}
-bool farLiveOwns(vec3 local, uint materialId) {
-    // Canonical tile/span origins are integer multiples of 16 (remainder=0).
-    // Adding zero preserves the stored float local; /16 is exact binary scaling.
-    // Integer boundary locals, or integer remainder + integer local below 2^24,
-    // are exact. farTileLocal restores constant axes from the indexed vertices.
-    // floor supplies negative half-open semantics; key addition stays integer.
-    // CPU mirror: FarWorldChunkCell(FarWorldCellOrigin, local). Never use camera
-    // relative round trips or view rotation to decide a chunk or child boundary.
-    ivec3 cell = u_farOriginChunk + ivec3(floor((u_farOriginRemainder + local) / 16.0));
-    int lo = 0;
-    int hi = u_farLiveCellCount;
-    // 8192 cells need at most 14 lower-bound steps, including the final cell.
-    for (int stepIndex = 0; stepIndex < 14 && lo < hi; ++stepIndex) {
-        int middle = lo + (hi - lo) / 2;
-        if (farCellLess(u_farLiveCells[middle].xyz, cell)) lo = middle + 1;
-        else hi = middle;
-    }
-    int readiness = materialId == 200u ? 2 : 1;
-    return lo < u_farLiveCellCount && all(equal(u_farLiveCells[lo].xyz, cell)) &&
-           (u_farLiveCells[lo].w & readiness) != 0;
-}
-
 // Input from the vertex shader, with "flat" interpolation for the integer ID
 in VS_OUT {
     vec3 FragPos;      // VIEW SPACE
@@ -221,14 +208,75 @@ in VS_OUT {
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway (== WorldPos for static)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
     vec3 FarTileLocalPos; // unbiased stored vertex position, before camera subtraction
+    flat uint FarRecord;
 } fs_in;
 
+bool farUsesRecords() {
+    return u_farWorldLadder == 1 && u_farUseRecords == 1;
+}
+int farArrivalEligible() {
+    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].arrival_eligible : u_farArrivalEligible;
+}
+vec2 farChildY(int child) {
+    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].child_local_y_spans[child] : u_farChildY[child];
+}
+ivec3 farOriginChunk() {
+    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].origin_chunk : u_farOriginChunk;
+}
+vec3 farOriginRemainder() {
+    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].origin_remainder : u_farOriginRemainder;
+}
+float farTileEdge() {
+    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.x : u_farTileEdge;
+}
+float farOuterRadius() {
+    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.y : u_farOuterRadius;
+}
+float farFinerOuterRadius() {
+    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.z : u_farFinerOuterRadius;
+}
+#ifdef LUMINUMBRA_FAR_WORLD_LADDER
+float farRayBiasMeters() {
+    return farUsesRecords() ? u_farRecords[fs_in.FarRecord].tier_values.w : u_farRayBiasMeters;
+}
+#endif
+bool farCellLess(ivec3 a, ivec3 b) {
+    if (a.x != b.x) return a.x < b.x;
+    if (a.y != b.y) return a.y < b.y;
+    return a.z < b.z;
+}
+bool farLiveOwns(vec3 local, uint materialId) {
+    // Canonical tile/span origins are integer multiples of 16 (remainder=0).
+    // Adding zero preserves the stored float local; /16 is exact binary scaling.
+    // Integer boundary locals, or integer remainder + integer local below 2^24,
+    // are exact. farTileLocal restores constant axes from the indexed vertices.
+    // floor supplies negative half-open semantics; key addition stays integer.
+    // CPU mirror: FarWorldChunkCell(FarWorldCellOrigin, local). Never use camera
+    // relative round trips or view rotation to decide a chunk or child boundary.
+    ivec3 cell = farOriginChunk() + ivec3(floor((farOriginRemainder() + local) / 16.0));
+    int lo = 0;
+    int hi = u_farLiveCellCount;
+    // 8192 cells need at most 14 lower-bound steps, including the final cell.
+    for (int stepIndex = 0; stepIndex < 14 && lo < hi; ++stepIndex) {
+        int middle = lo + (hi - lo) / 2;
+        if (farCellLess(u_farLiveCells[middle].xyz, cell)) lo = middle + 1;
+        else hi = middle;
+    }
+    int readiness = materialId == 200u ? 2 : 1;
+    return lo < u_farLiveCellCount && all(equal(u_farLiveCells[lo].xyz, cell)) &&
+           (u_farLiveCells[lo].w & readiness) != 0;
+}
+
+
+
 vec3 farVertexLocal(uint index) {
-    uint word = index * 7u;
+    uint vertexBase = farUsesRecords() ? u_farRecords[fs_in.FarRecord].vertex_word_base : 0u;
+    uint word = vertexBase + index * 7u;
     return vec3(u_farVertexWords[word], u_farVertexWords[word + 1u], u_farVertexWords[word + 2u]);
 }
 vec3 farTileLocal() {
-    uint first = uint(gl_PrimitiveID) * 3u;
+    uint indexBase = farUsesRecords() ? u_farRecords[fs_in.FarRecord].index_base : 0u;
+    uint first = indexBase + uint(gl_PrimitiveID) * 3u;
     vec3 a = farVertexLocal(u_farIndices[first]);
     vec3 b = farVertexLocal(u_farIndices[first + 1u]);
     vec3 c = farVertexLocal(u_farIndices[first + 2u]);
@@ -555,11 +603,11 @@ void main()
     vec3 depthPosition = fs_in.FragPos;
     if (u_farWorldLadder == 1) {
         if (any(isnan(depthPosition)) || any(isinf(depthPosition)) ||
-            isnan(u_farRayBiasMeters) || isinf(u_farRayBiasMeters) || u_farRayBiasMeters < 0.0)
+            isnan(farRayBiasMeters()) || isinf(farRayBiasMeters()) || farRayBiasMeters() < 0.0)
             discard;
         float radius = length(depthPosition);
         if (isnan(radius) || isinf(radius) || radius <= 0.0) discard;
-        depthPosition *= 1.0 + u_farRayBiasMeters / radius;
+        depthPosition *= 1.0 + farRayBiasMeters() / radius;
         if (any(isnan(depthPosition)) || any(isinf(depthPosition))) discard;
         vec4 biasedClip = projection * vec4(depthPosition, 1.0);
         if (any(isnan(biasedClip)) || any(isinf(biasedClip)) || biasedClip.w <= 0.0) discard;
@@ -597,17 +645,17 @@ void main()
         // without expanding a clip band. It cannot change half-open cell ownership.
         float horizontalSquared = dot(relativeWorld.xz, relativeWorld.xz);
         if (dot(relativeWorld, relativeWorld) < 176.0 * 176.0 ||
-            horizontalSquared > u_farOuterRadius * u_farOuterRadius)
+            horizontalSquared > farOuterRadius() * farOuterRadius())
             discard;
-        if (u_farLiveCellCount > 0 || u_farArrivalEligible == 1) {
+        if (u_farLiveCellCount > 0 || farArrivalEligible() == 1) {
             vec3 local = farTileLocal();
             if (u_farLiveCellCount > 0 && farLiveOwns(local, fs_in.MaterialID))
                 discard;
-            if (u_farArrivalEligible == 1 &&
-                horizontalSquared <= u_farFinerOuterRadius * u_farFinerOuterRadius &&
-                all(greaterThanEqual(local.xz, vec2(0.0))) && all(lessThan(local.xz, vec2(u_farTileEdge)))) {
-                int child = int(local.x >= u_farTileEdge * 0.5) + 2 * int(local.z >= u_farTileEdge * 0.5);
-                if (local.y >= u_farChildY[child].x && local.y <= u_farChildY[child].y)
+            if (farArrivalEligible() == 1 &&
+                horizontalSquared <= farFinerOuterRadius() * farFinerOuterRadius() &&
+                all(greaterThanEqual(local.xz, vec2(0.0))) && all(lessThan(local.xz, vec2(farTileEdge())))) {
+                int child = int(local.x >= farTileEdge() * 0.5) + 2 * int(local.z >= farTileEdge() * 0.5);
+                if (local.y >= farChildY(child).x && local.y <= farChildY(child).y)
                     discard;
             }
         }
