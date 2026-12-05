@@ -2029,7 +2029,7 @@ class PresetContractTests(unittest.TestCase):
 
     def test_shared_v3_capture_block_records_preset_before_v4_identity(self):
         root = Path(__file__).resolve().parents[2]
-        source = (root / 'src/luminumbra_client/main_client.cpp').read_text()
+        source = (root / 'src/luminumbra_client/main_client.cpp').read_text(encoding='utf-8')
         start = source.index('if (benchmark_v3) {\n                    benchmark_queries->drain();')
         end = source.index('if (benchmark_v4) {', start)
         shared = source[start:end]
@@ -2041,7 +2041,7 @@ class PresetContractTests(unittest.TestCase):
         self.assertIn('GraphicsPresetName(resolved_graphics.base_preset)', shared)
         self.assertIn('Measurement::graphics_configuration(graphics_state.Settings(),', shared)
         self.assertIn('const bool benchmark_v3 = benchmark_schema == "v3" || benchmark_v4;', source)
-        loader = (root / 'src/luminumbra_common/core/SystemConfig.cpp').read_text()
+        loader = (root / 'src/luminumbra_common/core/SystemConfig.cpp').read_text(encoding='utf-8')
         self.assertIn('ParseUserSection(data, candidate);', loader)
         self.assertIn('if (!ParseGraphicsSection(data, candidate, legacy, error))', loader)
         self.assertIn('.needs_first_launch_detection = false,', loader)
