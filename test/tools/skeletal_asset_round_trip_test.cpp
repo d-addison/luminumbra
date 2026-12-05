@@ -19,6 +19,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -832,5 +833,826 @@ TEST(SkinImportQualification, ImportedPoseChecksumsAndMalformedRigRefusal) {
             EXPECT_EQ(ReadAllBytes(output), expectedMesh);
             EXPECT_EQ(ReadAllBytes(animation), expectedClip);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Skin and animation import qualification (#144).
+//
+// The fixtures below are written from scratch (not by the importer) and every
+// expectation is derived by an oracle that shares no code with the importer or
+// the runtime: exact-integer largest-remainder quantization for weights and a
+// double-precision glTF reference for sampled poses.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr float kQuietNaN = std::numeric_limits<float>::quiet_NaN();
+constexpr float kInfinity = std::numeric_limits<float>::infinity();
+
+template<typename T>
+std::vector<unsigned char> RawBytes(const std::vector<T>& values) {
+    std::vector<unsigned char> bytes(values.size() * sizeof(T));
+    if (!bytes.empty())
+        std::memcpy(bytes.data(), values.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<float> InverseBindFor(size_t count, float headY = -1.0f) {
+    std::vector<float> matrices(count * 16, 0.0f);
+    for (size_t i = 0; i < count; ++i)
+        matrices[i * 16] = matrices[i * 16 + 5] = matrices[i * 16 + 10] = matrices[i * 16 + 15] = 1;
+    if (count > 1)
+        matrices[16 + 13] = headY;
+    return matrices;
+}
+
+// A skinned triangle on a spine -> head rig. Every binary blob and the node,
+// skin and attribute JSON can be replaced to author a specific malformed rig.
+struct SkinRig {
+    std::vector<unsigned char> joints = {0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0};
+    int jointComponent = 5121;
+    bool jointsNormalized = false;
+    std::vector<unsigned char> weights = RawBytes(
+        std::vector<float>{1.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f});
+    int weightComponent = 5126;
+    bool weightsNormalized = false;
+    std::vector<float> inverseBind = InverseBindFor(2);
+    std::vector<float> times = {0.0f, 1.0f};
+    std::vector<float> rotation = kHeadRotationKeys;
+    std::vector<float> translation = kSpineTranslationKeys;
+    std::string interpolation = "LINEAR";
+    std::string nodes =
+        R"([{"name": "spine", "children": [1]},
+            {"name": "head", "translation": [0.0, 1.0, 0.0]},
+            {"name": "body", "mesh": 0, "skin": 0}])";
+    std::string skinJoints = "[0, 1]";
+    std::string sceneNodes = "[0, 2]";
+};
+
+void WriteSkinRig(const std::filesystem::path& path, const SkinRig& rig) {
+    const std::vector<float> positions = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const std::vector<float> normals = {0, 0, 1, 0, 0, 1, 0, 0, 1};
+    const std::vector<float> uvs = {0, 0, 1, 0, 0, 1};
+    const std::vector<uint16_t> indices = {0, 1, 2};
+    std::vector<unsigned char> buffer;
+    const std::array<BufferView, 10> views = {
+        AppendValues(buffer, positions),
+        AppendValues(buffer, normals),
+        AppendValues(buffer, uvs),
+        AppendValues(buffer, rig.joints),
+        AppendValues(buffer, rig.weights),
+        AppendValues(buffer, indices),
+        AppendValues(buffer, rig.inverseBind),
+        AppendValues(buffer, rig.times),
+        AppendValues(buffer, rig.rotation),
+        AppendValues(buffer, rig.translation),
+    };
+    std::ostringstream gltf;
+    gltf << R"({"asset": {"version": "2.0"},
+  "buffers": [{"byteLength": )"
+         << buffer.size() << R"(, "uri": "data:application/octet-stream;base64,)"
+         << Base64Encode(buffer) << R"("}],
+  "bufferViews": [)";
+    for (size_t i = 0; i < views.size(); ++i) {
+        gltf << (i ? ", " : "") << R"({"buffer": 0, "byteOffset": )" << views[i].offset
+             << R"(, "byteLength": )" << views[i].length << "}";
+    }
+    gltf << R"(],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+    {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+    {"bufferView": 3, "componentType": )"
+         << rig.jointComponent << R"(, "count": 3, "type": "VEC4", "normalized": )"
+         << (rig.jointsNormalized ? "true" : "false") << R"(},
+    {"bufferView": 4, "componentType": )"
+         << rig.weightComponent << R"(, "count": 3, "type": "VEC4", "normalized": )"
+         << (rig.weightsNormalized ? "true" : "false") << R"(},
+    {"bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR"},
+    {"bufferView": 6, "componentType": 5126, "count": )"
+         << rig.inverseBind.size() / 16 << R"(, "type": "MAT4"},
+    {"bufferView": 7, "componentType": 5126, "count": )"
+         << rig.times.size() << R"(, "type": "SCALAR"},
+    {"bufferView": 8, "componentType": 5126, "count": )"
+         << rig.rotation.size() / 4 << R"(, "type": "VEC4"},
+    {"bufferView": 9, "componentType": 5126, "count": )"
+         << rig.translation.size() / 3 << R"(, "type": "VEC3"}
+  ],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4}, "indices": 5}]}],
+  "skins": [{"joints": )"
+         << rig.skinJoints << R"(, "inverseBindMatrices": 6}],
+  "animations": [{
+    "name": "wiggle",
+    "samplers": [
+      {"input": 7, "output": 8, "interpolation": ")"
+         << rig.interpolation << R"("},
+      {"input": 7, "output": 9, "interpolation": ")"
+         << rig.interpolation << R"("}
+    ],
+    "channels": [
+      {"sampler": 0, "target": {"node": 1, "path": "rotation"}},
+      {"sampler": 1, "target": {"node": 0, "path": "translation"}}
+    ]
+  }],
+  "nodes": )"
+         << rig.nodes << R"(,
+  "scenes": [{"nodes": )"
+         << rig.sceneNodes << R"(}],
+  "scene": 0
+})";
+    std::ofstream out(path);
+    out << gltf.str();
+}
+
+std::vector<std::string> DirectoryEntries(const std::filesystem::path& directory) {
+    std::vector<std::string> names;
+    for (const auto& entry : std::filesystem::directory_iterator(directory))
+        names.push_back(entry.path().filename().string());
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+struct ImportRun {
+    bool ok = false;
+    std::string errors;
+};
+
+ImportRun RunImport(const std::filesystem::path& source, const std::filesystem::path& output) {
+    ImportRun run;
+    testing::internal::CaptureStderr();
+    run.ok = process_gltf_checked(source.string(), output.string());
+    run.errors = testing::internal::GetCapturedStderr();
+    return run;
+}
+
+// An unsupported rig must be refused with the named rule before any output (the
+// mesh or a sibling clip) is created.
+void ExpectRefusedBeforeOutput(const SkinRig& rig, const char* rule) {
+    SCOPED_TRACE(rule);
+    const TempDirectory temp;
+    const auto source = temp.path() / "rig.gltf";
+    WriteSkinRig(source, rig);
+    const auto run = RunImport(source, temp.path() / "rig.lmesh");
+    EXPECT_FALSE(run.ok);
+    if (rule[0] != '\0') {
+        EXPECT_NE(run.errors.find(std::string("Error [") + rule + "]"), std::string::npos)
+            << run.errors;
+    }
+    EXPECT_EQ(DirectoryEntries(temp.path()), std::vector<std::string>{"rig.gltf"});
+}
+
+// Exact-integer largest-remainder quantization of non-negative integer weights
+// to a sum of 255: every lane takes its floored share, then the units still
+// missing go to the lanes with the largest remainders, lower lane first on ties.
+std::array<int, 4> OracleQuantize(const std::array<uint64_t, 4>& weights) {
+    const uint64_t total = weights[0] + weights[1] + weights[2] + weights[3];
+    std::array<int, 4> result{};
+    std::array<uint64_t, 4> remainder{};
+    std::array<size_t, 4> order{0, 1, 2, 3};
+    int missing = 255;
+    for (size_t lane = 0; lane < 4; ++lane) {
+        result[lane] = static_cast<int>(weights[lane] * 255 / total);
+        remainder[lane] = weights[lane] * 255 % total;
+        missing -= result[lane];
+    }
+    std::stable_sort(order.begin(), order.end(), [&](size_t left, size_t right) {
+        return remainder[left] > remainder[right];
+    });
+    for (int unit = 0; unit < missing; ++unit)
+        ++result[order[static_cast<size_t>(unit)]];
+    return result;
+}
+
+// A chain of `joints` joint nodes (optionally under a non-joint armature
+// ancestor) with identity inverse binds; vertices may reference every joint.
+SkinRig ChainRig(size_t joints, bool armature = false) {
+    SkinRig rig;
+    const size_t first = armature ? 1 : 0;
+    std::ostringstream nodes, skin;
+    nodes << "[";
+    if (armature)
+        nodes << R"({"name": "armature", "children": [1]},)";
+    skin << "[";
+    for (size_t i = 0; i < joints; ++i) {
+        nodes << R"({"name": "j)" << i << '"';
+        if (i + 1 < joints)
+            nodes << R"(, "children": [)" << first + i + 1 << "]";
+        nodes << "},";
+        skin << (i ? ", " : "") << first + i;
+    }
+    nodes << R"({"name": "body", "mesh": 0, "skin": 0}])";
+    skin << "]";
+    rig.nodes = nodes.str();
+    rig.skinJoints = skin.str();
+    rig.sceneNodes = "[0, " + std::to_string(first + joints) + "]";
+    rig.inverseBind = InverseBindFor(joints, 0);
+    return rig;
+}
+
+// A cubic-spline clip with distinct, nonzero in and out tangents on both keys.
+SkinRig CubicRig() {
+    SkinRig rig;
+    rig.interpolation = "CUBICSPLINE";
+    rig.times = {0.0f, 2.0f};
+    rig.rotation = {0, 0, 0,     0, 0, 0, 0,          1,          0, 0, 0.13f, 0,
+                    0, 0, 0.21f, 0, 0, 0, 0.7071068f, 0.7071068f, 0, 0, 0,     0};
+    rig.translation = {
+        0, 0, 0, 0, 0, 0, 0.43f, 0.231f, 0, 0, 0.47f, -0.29f, 0.113f, 0.271f, 0.531f, 0.77f, 0, 0};
+    return rig;
+}
+
+using Quat = std::array<double, 4>;    // x, y, z, w
+using Matrix = std::array<double, 16>; // Column-major.
+
+Matrix MultiplyMatrices(const Matrix& a, const Matrix& b) {
+    Matrix result{};
+    for (size_t col = 0; col < 4; ++col) {
+        for (size_t row = 0; row < 4; ++row) {
+            for (size_t k = 0; k < 4; ++k)
+                result[col * 4 + row] += a[k * 4 + row] * b[col * 4 + k];
+        }
+    }
+    return result;
+}
+
+Matrix TranslationRotation(const std::array<double, 3>& t, const Quat& q) {
+    const double n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    const double x = q[0] / n, y = q[1] / n, z = q[2] / n, w = q[3] / n;
+    return {1 - 2 * (y * y + z * z),
+            2 * (x * y + z * w),
+            2 * (x * z - y * w),
+            0,
+            2 * (x * y - z * w),
+            1 - 2 * (x * x + z * z),
+            2 * (y * z + x * w),
+            0,
+            2 * (x * z + y * w),
+            2 * (y * z - x * w),
+            1 - 2 * (x * x + y * y),
+            0,
+            t[0],
+            t[1],
+            t[2],
+            1};
+}
+
+// The glTF reference interpolation of one channel at time `at`, in double
+// precision. `stride` is the number of components per key.
+std::vector<double> OracleSample(const std::string& mode,
+                                 const std::vector<float>& times,
+                                 const std::vector<float>& values,
+                                 size_t stride,
+                                 bool rotation,
+                                 double at) {
+    const bool cubic = mode == "CUBICSPLINE";
+    const size_t width = cubic ? stride * 3 : stride;
+    const auto value = [&](size_t key, size_t part) {
+        std::vector<double> out(stride);
+        for (size_t c = 0; c < stride; ++c)
+            out[c] = values[key * width + (cubic ? part * stride : 0) + c];
+        return out;
+    };
+    at = std::min(std::max(at, static_cast<double>(times.front())),
+                  static_cast<double>(times.back()));
+    size_t next = 1;
+    while (next + 1 < times.size() && at >= times[next])
+        ++next;
+    if (times.size() == 1 || at >= times.back())
+        return value(times.size() - 1, 1);
+    const size_t prev = next - 1;
+    const double t0 = times[prev], t1 = times[next], span = t1 - t0, u = (at - t0) / span;
+    const auto a = value(prev, 1), b = value(next, 1);
+    std::vector<double> out(stride);
+    if (mode == "STEP")
+        return a;
+    if (cubic) {
+        const auto outTangent = value(prev, 2), inTangent = value(next, 0);
+        for (size_t c = 0; c < stride; ++c) {
+            out[c] = (2 * u * u * u - 3 * u * u + 1) * a[c] +
+                     (u * u * u - 2 * u * u + u) * span * outTangent[c] +
+                     (-2 * u * u * u + 3 * u * u) * b[c] +
+                     (u * u * u - u * u) * span * inTangent[c];
+        }
+    } else if (!rotation) {
+        for (size_t c = 0; c < stride; ++c)
+            out[c] = a[c] + (b[c] - a[c]) * u;
+    } else {
+        double dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        const double sign = dot < 0 ? -1 : 1;
+        dot = std::abs(dot);
+        const double theta = std::acos(std::min(dot, 1.0));
+        const double left = std::sin((1 - u) * theta) / std::sin(theta);
+        const double right = std::sin(u * theta) / std::sin(theta);
+        for (size_t c = 0; c < 4; ++c)
+            out[c] = left * a[c] + right * sign * b[c];
+    }
+    if (rotation) {
+        double norm = 0;
+        for (const double component : out)
+            norm += component * component;
+        for (double& component : out)
+            component /= std::sqrt(norm);
+    }
+    return out;
+}
+
+// World palette (global * inverse bind) of the spine -> head rig, where the
+// spine translates and the head, bound 1 above it, rotates.
+std::array<double, 32> OraclePalette(const SkinRig& rig, double at) {
+    const auto spineT = OracleSample(rig.interpolation, rig.times, rig.translation, 3, false, at);
+    const auto headQ = OracleSample(rig.interpolation, rig.times, rig.rotation, 4, true, at);
+    const Matrix spine = TranslationRotation({spineT[0], spineT[1], spineT[2]}, {0, 0, 0, 1});
+    const Matrix head = MultiplyMatrices(
+        spine, TranslationRotation({0, 1, 0}, {headQ[0], headQ[1], headQ[2], headQ[3]}));
+    std::array<double, 32> palette{};
+    for (size_t joint = 0; joint < 2; ++joint) {
+        Matrix inverse;
+        for (size_t i = 0; i < 16; ++i)
+            inverse[i] = rig.inverseBind[joint * 16 + i];
+        const auto product = MultiplyMatrices(joint ? head : spine, inverse);
+        std::copy(product.begin(), product.end(), palette.begin() + static_cast<long>(joint * 16));
+    }
+    return palette;
+}
+
+uint64_t Fnv1a(uint64_t hash, const void* data, size_t size) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    for (size_t i = 0; i < size; ++i)
+        hash = (hash ^ bytes[i]) * 1099511628211ull;
+    return hash;
+}
+
+// Checksum of palettes rounded to 1e-3: platform-independent, unlike raw bits,
+// because the rounded values do not depend on last-ulp trigonometric rounding.
+template<typename At>
+uint64_t RoundedChecksum(At&& paletteAt, size_t samples) {
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t sample = 0; sample < samples; ++sample) {
+        for (const double v : paletteAt(sample)) {
+            const int64_t rounded = std::llround(v * 1000.0);
+            hash = Fnv1a(hash, &rounded, sizeof(rounded));
+        }
+    }
+    return hash;
+}
+
+using Edit = std::pair<std::string, std::string>;
+
+void ExpectRefusedWithEdits(const SkinRig& rig, const std::vector<Edit>& edits, const char* rule) {
+    SCOPED_TRACE(rule);
+    const TempDirectory temp;
+    const auto source = temp.path() / "rig.gltf";
+    WriteSkinRig(source, rig);
+    for (const auto& [from, to] : edits) {
+        SCOPED_TRACE(from);
+        ASSERT_TRUE(ChangeRig(source, from, to));
+    }
+    const auto run = RunImport(source, temp.path() / "rig.lmesh");
+    EXPECT_FALSE(run.ok);
+    EXPECT_NE(run.errors.find(std::string("Error [") + rule + "]"), std::string::npos)
+        << run.errors;
+    EXPECT_EQ(DirectoryEntries(temp.path()), std::vector<std::string>{"rig.gltf"});
+}
+
+} // namespace
+
+TEST(SkinImportQualification, ImportedRigControlRigConvertsAndReimportsByteIdentically) {
+    const TempDirectory temp;
+    const auto source = temp.path() / "rig.gltf";
+    WriteSkinRig(source, SkinRig{});
+    const auto first = RunImport(source, temp.path() / "a.lmesh");
+    const auto second = RunImport(source, temp.path() / "b.lmesh");
+    ASSERT_TRUE(first.ok) << first.errors;
+    ASSERT_TRUE(second.ok) << second.errors;
+    EXPECT_EQ(ReadAllBytes(temp.path() / "a.lmesh"), ReadAllBytes(temp.path() / "b.lmesh"));
+    EXPECT_EQ(ReadAllBytes(temp.path() / "a.wiggle.lanim"),
+              ReadAllBytes(temp.path() / "b.wiggle.lanim"));
+
+    // Pin the v1 LMS2 and v2 lanim layouts: any change to the bytes written for
+    // this fixed rig is a format change and has to be a deliberate one.
+    const auto meshBytes = ReadAllBytes(temp.path() / "a.lmesh");
+    const auto clipBytes = ReadAllBytes(temp.path() / "a.wiggle.lanim");
+    constexpr uint64_t kBasis = 14695981039346656037ull;
+    EXPECT_EQ(meshBytes.size(), 392u);
+    EXPECT_EQ(Fnv1a(kBasis, meshBytes.data(), meshBytes.size()), 18427969025078429387ull);
+    EXPECT_EQ(clipBytes.size(), 128u);
+    EXPECT_EQ(Fnv1a(kBasis, clipBytes.data(), clipBytes.size()), 17604751964397500390ull);
+}
+
+TEST(SkinImportQualification, InfluenceWeightsNormalizeToExactlyTwoFiftyFiveByLargestRemainder) {
+    struct Case {
+        const char* label;
+        std::array<std::array<uint64_t, 4>, 3> weights;
+        float scale;
+    };
+    // Integer weights times an exact power of two: the oracle works on the
+    // integers, the importer receives the (unnormalized) scaled floats.
+    const std::array<Case, 5> cases = {{
+        {"unnormalized", {{{2, 1, 1, 0}, {1, 1, 1, 1}, {1, 3, 0, 0}}}, 1.0f},
+        {"ties", {{{1, 1, 0, 0}, {1, 2, 4, 0}, {5, 0, 0, 0}}}, 1.0f},
+        {"four influences", {{{7, 11, 13, 17}, {1, 0, 0, 254}, {3, 3, 3, 3}}}, 1.0f},
+        {"huge scale", {{{1, 1, 0, 0}, {2, 1, 1, 0}, {1, 3, 0, 0}}}, 0x1p100f},
+        {"tiny scale", {{{1, 1, 0, 0}, {1, 2, 4, 0}, {7, 11, 13, 17}}}, 0x1p-120f},
+    }};
+    const std::array<std::array<unsigned char, 4>, 3> lanes = {
+        {{0, 1, 2, 3}, {3, 2, 1, 0}, {1, 3, 0, 2}}};
+    const std::array<std::array<float, 3>, 3> positions = {{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}};
+    for (const auto& sample : cases) {
+        SCOPED_TRACE(sample.label);
+        SkinRig rig = ChainRig(4);
+        rig.joints.clear();
+        std::vector<float> weights;
+        for (size_t v = 0; v < 3; ++v) {
+            rig.joints.insert(rig.joints.end(), lanes[v].begin(), lanes[v].end());
+            for (const uint64_t weight : sample.weights[v])
+                weights.push_back(static_cast<float>(weight) * sample.scale);
+        }
+        rig.weights = RawBytes(weights);
+        const TempDirectory temp;
+        const auto source = temp.path() / "rig.gltf";
+        WriteSkinRig(source, rig);
+        const auto run = RunImport(source, temp.path() / "rig.lmesh");
+        ASSERT_TRUE(run.ok) << run.errors;
+        SkinnedMeshAsset mesh;
+        ASSERT_TRUE(LoadSkinnedMeshAsset((temp.path() / "rig.lmesh").string(), mesh));
+        for (size_t v = 0; v < 3; ++v) {
+            const auto* vertex =
+                FindVertexByPosition(mesh, positions[v][0], positions[v][1], positions[v][2]);
+            ASSERT_NE(vertex, nullptr);
+            const auto expected = OracleQuantize(sample.weights[v]);
+            int sum = 0;
+            for (size_t lane = 0; lane < 4; ++lane) {
+                SCOPED_TRACE(v * 4 + lane);
+                EXPECT_EQ(vertex->weights[lane], expected[lane]);
+                EXPECT_EQ(vertex->joints[lane], lanes[v][lane]);
+                sum += vertex->weights[lane];
+            }
+            EXPECT_EQ(sum, 255);
+        }
+    }
+}
+
+TEST(SkinImportQualification, NormalizedIntegerWeightsAndSixteenBitJointsAreAccepted) {
+    struct Case {
+        const char* label;
+        int weightComponent;
+        std::array<std::array<uint64_t, 4>, 3> raw;
+    };
+    const std::array<Case, 2> cases = {{
+        {"u8", 5121, {{{128, 127, 0, 0}, {255, 0, 0, 0}, {51, 51, 51, 102}}}},
+        {"u16", 5123, {{{40000, 25535, 0, 0}, {1, 1, 1, 65532}, {65535, 0, 0, 0}}}},
+    }};
+    for (const auto& sample : cases) {
+        SCOPED_TRACE(sample.label);
+        SkinRig rig = ChainRig(4);
+        rig.jointComponent = 5123;
+        rig.joints = RawBytes(std::vector<uint16_t>{0, 1, 2, 3, 3, 2, 1, 0, 1, 3, 0, 2});
+        rig.weightComponent = sample.weightComponent;
+        rig.weightsNormalized = true;
+        std::vector<uint8_t> narrow;
+        std::vector<uint16_t> wide;
+        for (const auto& vertex : sample.raw) {
+            for (const uint64_t weight : vertex) {
+                narrow.push_back(static_cast<uint8_t>(weight));
+                wide.push_back(static_cast<uint16_t>(weight));
+            }
+        }
+        rig.weights = sample.weightComponent == 5121 ? RawBytes(narrow) : RawBytes(wide);
+        const TempDirectory temp;
+        const auto source = temp.path() / "rig.gltf";
+        WriteSkinRig(source, rig);
+        const auto run = RunImport(source, temp.path() / "rig.lmesh");
+        ASSERT_TRUE(run.ok) << run.errors;
+        SkinnedMeshAsset mesh;
+        ASSERT_TRUE(LoadSkinnedMeshAsset((temp.path() / "rig.lmesh").string(), mesh));
+        const std::array<std::array<float, 3>, 3> positions = {{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}};
+        const std::array<std::array<int, 4>, 3> joints = {
+            {{0, 1, 2, 3}, {3, 2, 1, 0}, {1, 3, 0, 2}}};
+        for (size_t v = 0; v < 3; ++v) {
+            const auto* vertex =
+                FindVertexByPosition(mesh, positions[v][0], positions[v][1], positions[v][2]);
+            ASSERT_NE(vertex, nullptr);
+            const auto expected = OracleQuantize(sample.raw[v]);
+            for (size_t lane = 0; lane < 4; ++lane) {
+                SCOPED_TRACE(v * 4 + lane);
+                EXPECT_EQ(vertex->weights[lane], expected[lane]);
+                EXPECT_EQ(vertex->joints[lane], joints[v][lane]);
+            }
+        }
+    }
+}
+
+TEST(SkinImportQualification, RefusesMalformedInfluencesByRuleBeforeOutput) {
+    const auto withWeights = [](std::vector<float> weights) {
+        SkinRig rig;
+        rig.weights = RawBytes(weights);
+        return rig;
+    };
+    const std::vector<float> valid = {1, 0, 0, 0, 0.5f, 0.5f, 0, 0, 1, 0, 0, 0};
+    const auto with = [&](size_t index, float value) {
+        auto weights = valid;
+        weights[index] = value;
+        return withWeights(weights);
+    };
+    ExpectRefusedBeforeOutput(with(0, -0.5f), "skin.weights");
+    ExpectRefusedBeforeOutput(with(1, -0.0f - 1e-30f), "skin.weights");
+    ExpectRefusedBeforeOutput(with(5, kQuietNaN), "skin.weights");
+    ExpectRefusedBeforeOutput(with(8, kInfinity), "skin.weights");
+    ExpectRefusedBeforeOutput(with(0, 0.0f), "skin.weights"); // Vertex 0 sums to zero.
+    ExpectRefusedBeforeOutput(withWeights({3e38f, 3e38f, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}),
+                              "skin.weights"); // Representable lanes, unrepresentable sum.
+    SkinRig outOfRange;
+    outOfRange.joints = {0, 0, 0, 0, 0, 2, 0, 0, 1, 0, 0, 0};
+    ExpectRefusedBeforeOutput(outOfRange, "skin.weights");
+    SkinRig duplicate;
+    duplicate.joints = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0}; // Vertex 1: 0.5 and 0.5 on joint 0.
+    ExpectRefusedBeforeOutput(duplicate, "skin.weights");
+    SkinRig unnormalizedInteger;
+    unnormalizedInteger.weightComponent = 5121;
+    unnormalizedInteger.weights = {255, 0, 0, 0, 128, 127, 0, 0, 255, 0, 0, 0};
+    ExpectRefusedBeforeOutput(unnormalizedInteger, "skin.attributes");
+    SkinRig normalizedJoints;
+    normalizedJoints.jointsNormalized = true;
+    ExpectRefusedBeforeOutput(normalizedJoints, "skin.attributes");
+    ExpectRefusedWithEdits(
+        SkinRig{},
+        {{R"("JOINTS_0": 3)", R"("JOINTS_0": 3, "JOINTS_1": 3, "WEIGHTS_1": 4)"}},
+        "skin.influences");
+    ExpectRefusedWithEdits(SkinRig{}, {{R"(, "WEIGHTS_0": 4)", ""}}, "skin.attributes");
+}
+
+TEST(SkinImportQualification, RefusesMalformedInverseBindsAndJointTransformsByRule) {
+    const auto withBind = [](size_t index, float value) {
+        SkinRig rig;
+        rig.inverseBind[index] = value;
+        return rig;
+    };
+    ExpectRefusedBeforeOutput(withBind(16 + 5, kQuietNaN), "skin.inverse_bind");
+    ExpectRefusedBeforeOutput(withBind(5, kInfinity), "skin.inverse_bind");
+    ExpectRefusedBeforeOutput(withBind(16 + 3, 0.5f), "skin.inverse_bind"); // Projective row.
+    ExpectRefusedBeforeOutput(withBind(16 + 15, 2.0f), "skin.inverse_bind");
+    SkinRig singular;
+    singular.inverseBind[16 + 10] = 0; // Collapses the head's Z axis.
+    ExpectRefusedBeforeOutput(singular, "skin.inverse_bind");
+    SkinRig tooFew;
+    tooFew.inverseBind.resize(16);
+    ExpectRefusedBeforeOutput(tooFew, "skin.inverse_bind");
+
+    const auto withHead = [](const std::string& head) {
+        SkinRig rig;
+        rig.nodes = R"([{"name": "spine", "children": [1]}, )" + head +
+                    R"(, {"name": "body", "mesh": 0, "skin": 0}])";
+        return rig;
+    };
+    ExpectRefusedBeforeOutput(withHead(R"({"name": "head", "scale": [0, 1, 1]})"),
+                              "skin.transform");
+    ExpectRefusedBeforeOutput(
+        withHead(
+            R"({"name": "head", "translation": [0, 1, 0], "matrix": [1,0,0,0,0,1,0,0,0,0,1,0,0,1,0,1]})"),
+        "skin.transform");
+    ExpectRefusedBeforeOutput(withHead(R"({"name": "head", "rotation": [0, 0, 0, 2]})"),
+                              "skin.rotation");
+    ExpectRefusedBeforeOutput(
+        withHead(R"({"name": "head", "matrix": [1,0,0,0,1,1,0,0,0,0,1,0,0,1,0,1]})"), "skin.shear");
+    ExpectRefusedBeforeOutput(withHead(R"({"name": "spine"})"), "skin.joint_identity");
+}
+
+TEST(SkinImportQualification, RefusesUnsupportedRigStructureByRuleBeforeOutput) {
+    SkinRig duplicateJoint;
+    duplicateJoint.skinJoints = "[0, 0]";
+    ExpectRefusedBeforeOutput(duplicateJoint, "skin.duplicate_joint");
+    SkinRig splitRoots;
+    splitRoots.skinJoints = "[0, 2]";
+    ExpectRefusedBeforeOutput(splitRoots, "skin.hierarchy");
+    SkinRig outsideScene;
+    outsideScene.sceneNodes = "[2]";
+    ExpectRefusedBeforeOutput(outsideScene, "skin.scene");
+    SkinRig repeated;
+    repeated.sceneNodes = "[0, 2, 2]"; // The skinned mesh node is listed twice.
+    ExpectRefusedBeforeOutput(repeated, "scene.hierarchy");
+    SkinRig mixed;
+    mixed.nodes = R"([{"name": "spine", "children": [1]},
+                      {"name": "head", "translation": [0.0, 1.0, 0.0]},
+                      {"name": "body", "mesh": 0, "skin": 0},
+                      {"name": "prop", "mesh": 0}])";
+    mixed.sceneNodes = "[0, 2, 3]";
+    ExpectRefusedBeforeOutput(mixed, "skin.mixed_geometry");
+    ExpectRefusedWithEdits(
+        SkinRig{},
+        {{R"("skins": [)", R"("skins": [{"joints": [0, 1]}, )"},
+         {R"({"name": "body", "mesh": 0, "skin": 0})",
+          R"({"name": "body", "mesh": 0, "skin": 0}, {"name": "other", "mesh": 0, "skin": 1})"},
+         {R"("nodes": [0, 2])", R"("nodes": [0, 2, 3])"}},
+        "skin.multiple");
+    ExpectRefusedWithEdits(
+        SkinRig{},
+        {{R"("scene": 0)", R"("scene": 0, "extensionsRequired": ["EXT_unknown"])"}},
+        "extension.unsupported");
+    ExpectRefusedBeforeOutput(ChainRig(257), "skin.limit");
+    ExpectRefusedBeforeOutput(ChainRig(256, true),
+                              "skin.limit"); // 256 joints plus a 257th ancestor.
+
+    // A cyclic hierarchy never reaches the importer rules: glTF parsing refuses it.
+    SkinRig cycle;
+    cycle.nodes = R"([{"name": "spine", "children": [1]},
+                      {"name": "head", "children": [0], "translation": [0.0, 1.0, 0.0]},
+                      {"name": "body", "mesh": 0, "skin": 0}])";
+    const TempDirectory temp;
+    const auto source = temp.path() / "rig.gltf";
+    WriteSkinRig(source, cycle);
+    const auto run = RunImport(source, temp.path() / "rig.lmesh");
+    EXPECT_FALSE(run.ok);
+    EXPECT_NE(run.errors.find("Could not parse glTF file"), std::string::npos) << run.errors;
+    EXPECT_EQ(DirectoryEntries(temp.path()), std::vector<std::string>{"rig.gltf"});
+}
+
+TEST(SkinImportQualification, AcceptsTheFull256JointPaletteAndKeepsHighJointIndices) {
+    SkinRig rig = ChainRig(256);
+    rig.joints = {255, 0, 0, 0, 254, 255, 0, 0, 128, 0, 0, 0};
+    const TempDirectory temp;
+    const auto source = temp.path() / "rig.gltf";
+    WriteSkinRig(source, rig);
+    const auto run = RunImport(source, temp.path() / "rig.lmesh");
+    ASSERT_TRUE(run.ok) << run.errors;
+    SkinnedMeshAsset mesh;
+    ASSERT_TRUE(LoadSkinnedMeshAsset((temp.path() / "rig.lmesh").string(), mesh));
+    ASSERT_EQ(mesh.joints.size(), 256u);
+    for (size_t i = 0; i < mesh.joints.size(); ++i) {
+        EXPECT_EQ(mesh.joints[i].parentIndex, static_cast<int32_t>(i) - 1);
+        EXPECT_EQ(mesh.joints[i].nameHash, HashJointName("j" + std::to_string(i)));
+    }
+    const auto* a = FindVertexByPosition(mesh, 0, 0, 0);
+    const auto* b = FindVertexByPosition(mesh, 1, 0, 0);
+    const auto* c = FindVertexByPosition(mesh, 0, 1, 0);
+    ASSERT_TRUE(a && b && c);
+    EXPECT_EQ(a->joints[0], 255);
+    EXPECT_EQ(b->joints[0], 254);
+    EXPECT_EQ(b->joints[1], 255);
+    EXPECT_EQ(c->joints[0], 128);
+}
+
+TEST(SkinImportQualification, RefusesMalformedAnimationByRuleBeforeOutput) {
+    const auto withTimes = [](std::vector<float> times) {
+        SkinRig rig;
+        rig.times = std::move(times);
+        return rig;
+    };
+    ExpectRefusedBeforeOutput(withTimes({1.0f, 0.0f}), "animation.keys");
+    ExpectRefusedBeforeOutput(withTimes({0.5f, 0.5f}), "animation.keys");
+    ExpectRefusedBeforeOutput(withTimes({-1.0f, 1.0f}), "animation.keys");
+    ExpectRefusedBeforeOutput(withTimes({0.0f, kQuietNaN}), "animation.keys");
+    ExpectRefusedBeforeOutput(withTimes({0.0f, kInfinity}), "animation.keys");
+    SkinRig nanTranslation;
+    nanTranslation.translation[4] = kQuietNaN;
+    ExpectRefusedBeforeOutput(nanTranslation, "animation.keys");
+    SkinRig infiniteTranslation;
+    infiniteTranslation.translation[1] = kInfinity;
+    ExpectRefusedBeforeOutput(infiniteTranslation, "animation.keys");
+    SkinRig scaled;
+    scaled.rotation[7] = 2.0f; // Second key (0, 0, 0.707, 2) is not a unit quaternion.
+    ExpectRefusedBeforeOutput(scaled, "animation.keys");
+    SkinRig zeroQuaternion;
+    zeroQuaternion.rotation = {0, 0, 0, 1, 0, 0, 0, 0};
+    ExpectRefusedBeforeOutput(zeroQuaternion, "animation.keys");
+    SkinRig nanInTangent = CubicRig();
+    nanInTangent.translation[9] = kQuietNaN; // Key 1 in-tangent.
+    ExpectRefusedBeforeOutput(nanInTangent, "animation.keys");
+    SkinRig nanOutTangent = CubicRig();
+    nanOutTangent.rotation[10] = kQuietNaN; // Key 0 out-tangent.
+    ExpectRefusedBeforeOutput(nanOutTangent, "animation.keys");
+    SkinRig infiniteTangent = CubicRig();
+    infiniteTangent.rotation[14] = kInfinity; // Key 1 in-tangent.
+    ExpectRefusedBeforeOutput(infiniteTangent, "animation.keys");
+    SkinRig singleCubicKey = CubicRig();
+    singleCubicKey.times = {0.0f};
+    singleCubicKey.rotation.resize(12);
+    singleCubicKey.translation.resize(9);
+    ExpectRefusedBeforeOutput(singleCubicKey, "animation.keys");
+    SkinRig nonUnitCubicValue = CubicRig();
+    nonUnitCubicValue.rotation[19] = 0.0f; // Key 1 value (0, 0, 0.707, 0).
+    ExpectRefusedBeforeOutput(nonUnitCubicValue, "animation.keys");
+
+    ExpectRefusedWithEdits(SkinRig{},
+                           {{R"("input": 7, "output": 8)", R"("input": 7, "output": 9)"}},
+                           "animation.accessor");
+    ExpectRefusedWithEdits(SkinRig{},
+                           {{R"({"sampler": 1, "target": {"node": 0, "path": "translation"}})",
+                             R"({"sampler": 0, "target": {"node": 1, "path": "rotation"}})"}},
+                           "animation.duplicate_track");
+    ExpectRefusedWithEdits(
+        SkinRig{},
+        {{R"("node": 0, "path": "translation")", R"("node": 2, "path": "translation")"}},
+        "animation.target");
+    ExpectRefusedWithEdits(
+        SkinRig{}, {{R"("name": "wiggle")", R"("name": "bad/name")"}}, "animation.name");
+    ExpectRefusedWithEdits(
+        SkinRig{}, {{R"("name": "wiggle")", R"("name": "wiggle.")"}}, "animation.name");
+    ExpectRefusedWithEdits(SkinRig{},
+                           {{R"("interpolation": "LINEAR")", R"("interpolation": "SMOOTH")"}},
+                           "animation.interpolation");
+}
+
+TEST(SkinImportQualification, AcceptsEdgeClipsAndKeepsKeysAndTangentsBitExact) {
+    struct Case {
+        const char* label;
+        SkinRig rig;
+        float duration;
+    };
+    SkinRig single;
+    single.times = {0.5f};
+    single.rotation = {0, 0, 0, 1};
+    single.translation = {1, 2, 3};
+    SkinRig step = single;
+    step.interpolation = "STEP";
+    SkinRig late;
+    late.times = {0.5f, 1.5f};
+    SkinRig tangents = CubicRig();
+    // Tangents are unconstrained, including the rotation's, which need not be unit.
+    tangents.rotation[10] = 5.0f;
+    tangents.rotation[13] = -3.0f;
+    const std::array<Case, 4> cases = {{
+        {"single linear key", single, 0.5f},
+        {"single step key", step, 0.5f},
+        {"clip starts after zero", late, 1.5f},
+        {"cubic tangents", tangents, 2.0f},
+    }};
+    for (const auto& sample : cases) {
+        SCOPED_TRACE(sample.label);
+        const TempDirectory temp;
+        const auto source = temp.path() / "rig.gltf";
+        WriteSkinRig(source, sample.rig);
+        const auto run = RunImport(source, temp.path() / "rig.lmesh");
+        ASSERT_TRUE(run.ok) << run.errors;
+        AnimClipAsset clip;
+        ASSERT_TRUE(LoadAnimClipAsset((temp.path() / "rig.wiggle.lanim").string(), clip));
+        EXPECT_FLOAT_EQ(clip.header.duration, sample.duration);
+        const auto* rotation = FindTrack(clip, HashJointName("head"), AnimTargetType::Rotation);
+        const auto* translation =
+            FindTrack(clip, HashJointName("spine"), AnimTargetType::Translation);
+        ASSERT_TRUE(rotation && translation);
+        EXPECT_EQ(rotation->times, sample.rig.times);
+        EXPECT_EQ(translation->times, sample.rig.times);
+        EXPECT_EQ(rotation->values, sample.rig.rotation);
+        EXPECT_EQ(translation->values, sample.rig.translation);
+    }
+}
+
+TEST(SkinImportQualification, SampledJointPalettesMatchTheReferenceInterpolation) {
+    struct Case {
+        const char* mode;
+        SkinRig rig;
+        std::array<double, 6> times;
+        uint64_t checksum;
+    };
+    SkinRig linear;
+    linear.rotation = {0, 0, 0, 1, 0, 0, 0.7071068f, 0.7071068f};
+    linear.translation = {0, 0, 0, 0.3f, 0.5f, -0.17f};
+    SkinRig step = linear;
+    step.interpolation = "STEP";
+    const std::array<Case, 3> cases = {{
+        {"LINEAR", linear, {-0.5, 0, 0.1, 0.5, 0.9, 1}, 329339031981874973ull},
+        {"STEP", step, {-0.5, 0, 0.1, 0.5, 0.999, 1}, 5528502488906385538ull},
+        {"CUBICSPLINE", CubicRig(), {-0.5, 0, 0.25, 1, 1.75, 2.5}, 17102065596370436896ull},
+    }};
+    for (const auto& sample : cases) {
+        SCOPED_TRACE(sample.mode);
+        const TempDirectory temp;
+        const auto source = temp.path() / "rig.gltf";
+        const auto output = temp.path() / "rig.lmesh";
+        WriteSkinRig(source, sample.rig);
+        ASSERT_TRUE(RunImport(source, output).ok);
+        SkinnedMeshAsset mesh;
+        AnimClipAsset clip;
+        ASSERT_TRUE(LoadSkinnedMeshAsset(output.string(), mesh));
+        ASSERT_TRUE(LoadAnimClipAsset((temp.path() / "rig.wiggle.lanim").string(), clip));
+        const auto skeleton = luminumbra::animation::BuildSkeleton(mesh);
+        const auto runtime = luminumbra::animation::BuildClip(clip);
+        const auto imported = [&](size_t index) {
+            std::vector<float> palette;
+            luminumbra::animation::ComputeJointPalette(
+                skeleton,
+                luminumbra::animation::SamplePose(
+                    skeleton, runtime, static_cast<float>(sample.times[index])),
+                palette);
+            return std::vector<double>(palette.begin(), palette.end());
+        };
+        const auto reference = [&](size_t index) {
+            const auto palette = OraclePalette(sample.rig, sample.times[index]);
+            return std::vector<double>(palette.begin(), palette.end());
+        };
+        for (size_t index = 0; index < sample.times.size(); ++index) {
+            SCOPED_TRACE(sample.times[index]);
+            const auto got = imported(index), want = reference(index);
+            ASSERT_EQ(got.size(), want.size());
+            for (size_t i = 0; i < got.size(); ++i) {
+                EXPECT_NEAR(got[i], want[i], 2e-4) << i;
+                // The rounded checksum is only stable away from rounding boundaries.
+                const double scaled = want[i] * 1000.0;
+                EXPECT_GT(std::abs(scaled - std::floor(scaled) - 0.5), 0.03) << i;
+            }
+        }
+        EXPECT_EQ(RoundedChecksum(imported, sample.times.size()),
+                  RoundedChecksum(reference, sample.times.size()));
+        EXPECT_EQ(RoundedChecksum(reference, sample.times.size()), sample.checksum);
     }
 }
