@@ -16,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import perf
 import render_contract as contract
 import validate_render_capture as capture
-from test_perf import far_capture, update_far_summary
+from test_perf import (default_binding, far_capture, refused_diagnostics_capture,
+                       update_far_summary, v2_diagnostics_capture)
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 QUALIFIED = 'NVIDIA GeForce RTX 5070 Ti'
@@ -121,6 +122,57 @@ def refresh_pass_statistics(data):
 
 
 class RenderContractTests(unittest.TestCase):
+    def test_diagnostics_binding_refusal_runs_through_v3_and_capture_validator(self):
+        data = artifact()
+        refused = refused_diagnostics_capture()
+        templates = data['frame_samples']
+        data.update(refused)
+        data['frame_samples'] = [dict(copy.deepcopy(templates[index % len(templates)]),
+                                     frame=400 + index, gpu_frame=400 + index)
+                                 for index in range(240)]
+        data['excluded_windows'] = [dict(first_frame=0, last_frame=399, reason='warmup'),
+                                   dict(first_frame=640, last_frame=640,
+                                        reason='report and optional screenshot')]
+        data['workload']['expected_frames'] = 240
+        for name in contract.METRICS:
+            values = [row[name] for row in data['frame_samples']]
+            summary = perf.summarize(values, 'ms')
+            data['distribution'][name].update({key: summary[key] for key in contract.STATS})
+            data['distribution'][name]['sample_count'] = 240
+            data['avg'][name] = sum(values) / len(values)
+        data['debug_overrides']['declared'] = dict(data['debug_overrides']['active'])
+        for reader in (lambda document: contract.validate(document, QUALIFIED),
+                       lambda document: capture.validate(document, args())):
+            with self.assertRaisesRegex(ValueError, 'Source capture membership exceeds its limit'):
+                reader(data)
+            # A complete capture with the flag absent remains accepted by both readers.
+            control = copy.deepcopy(data)
+            control['debug_overrides'] = dict(active={}, declared={})
+            control['far_world']['diagnostics_binding'] = default_binding()
+            reader(control)
+            control['far_world']['diagnostics_binding'] = copy.deepcopy(
+                data['far_world']['diagnostics_binding'])
+            control['debug_overrides'] = copy.deepcopy(data['debug_overrides'])
+            control['far_world']['frames'][-1]['effective_mode'] = 'ladder'
+            update_far_summary(control)
+            reader(control)
+
+    def test_v2_diagnostics_binding_is_validated_without_debug_overrides(self):
+        v2_args = args(position=[0, 0, 0], yaw=0, pitch=0, tod=0, qualified_renderer=None)
+        diagnostics = v2_diagnostics_capture()
+        v2 = self.report_capture()
+        v2.update(frames=240, warmup_frames=400, far_world=diagnostics['far_world'])
+        self.assertNotIn('debug_overrides', v2)
+        with self.assertRaisesRegex(ValueError, 'Source capture membership exceeds its limit'):
+            capture.validate(v2, v2_args)
+        control = copy.deepcopy(v2)
+        control['far_world']['diagnostics_binding'] = default_binding()
+        self.assertEqual(capture.validate(control, v2_args)['verdict'], 'PASS')
+        control = copy.deepcopy(v2)
+        control['far_world']['frames'][-1]['effective_mode'] = 'ladder'
+        update_far_summary(control)
+        self.assertEqual(capture.validate(control, v2_args)['verdict'], 'PASS')
+
     def test_session_baseline_rejects_stale_or_missing_authority(self):
         data = artifact()
         data['far_world'] = far_capture()['far_world']
@@ -448,7 +500,7 @@ class RenderContractTests(unittest.TestCase):
         self.assertNotIn('allows(sidecar)', gallery)
         self.assertIn('if (!Filesystem::capture_content_paths().allows(thumbs_dir))\n        return;', gallery)
         self.assertLess(gallery.index('allows(thumbs_dir)'), gallery.index('fs::directory_iterator'))
-        file_interface = (root / 'src/luminumbra_client/ui/Rml_Interfaces.cpp').read_text(encoding='utf-8')
+        file_interface = (root / 'src/luminumbra_client/ui/RmlInterfaces.cpp').read_text(encoding='utf-8')
         self.assertIn('capture_content_paths().read_file(', file_interface)
         self.assertIn('std::make_unique<std::istringstream>(std::move(bytes)', file_interface)
         self.assertIn('if (stars >= 4)', gallery)

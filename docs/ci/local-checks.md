@@ -611,6 +611,40 @@ real GCC/Clang warning baselines, both tidy configurations, duration on small
 and shared-header changes, and actual ccache resource usage. Mocked helper tests
 do not establish native success.
 
+## Strict diagnostics ratchet
+
+`tools/ci/strict_ratchet.py` compiles the changed client translation units, and
+every one that includes a changed header, with `-Wall -Wextra -Wpedantic -Wshadow
+-Wconversion -Wsign-conversion` (plus `-Wshorten-64-to-32` under clang) and
+compares the diagnostics with `tools/ci/strict_diagnostics_baseline.json`. The
+baseline maps each translation unit, compiler, diagnostic file and warning option
+to a count, with no line numbers, so unrelated edits do not churn it. Any
+diagnostic above its allowed count fails; fix it, do not baseline it. A fixed
+diagnostic leaves a stale entry that also fails until
+`python3 tools/ci/strict_ratchet.py --shrink-only` removes it. The command never
+adds an entry, and `--target REV` refuses a baseline that grew over `REV`. The
+fast-compile job runs it after the selected replay, inside a time budget; exceeding
+the budget exits 3 and fails.
+
+A header edit is analyzed through the units whose dependency scan includes it,
+even when `changed_tus.py` falls back to every unit because the configure
+provenance is incomplete. A selection above `--max-pairs` (default 40
+compiler-unit pairs) cannot finish inside the CI step, so the ratchet reports
+`strict ratchet deferred` with the pair count and exits 0 without analyzing it,
+like the selected replay's oversized-selection deferral. Run `--all` or name units
+with `--tu` to check such a change. Local runs also cover staged, unstaged and
+untracked changes, so the command checks an edit before it is committed; CI passes
+`--committed-only`. Run it locally with the same build directories:
+
+```bash
+python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
+  --clang-build-dir build/fast-clang --base-ref origin/devel --jobs 2
+```
+
+Pass `--tu PATH` to check named translation units instead of the diff. Seeding
+the whole scope (`--seed --all`) is a maintainer operation for a deliberate
+baseline reset and takes about an hour at two jobs.
+
 ## Python helper checks
 
 These checks use stdlib Python, local Git fixtures and mocked compiler/tidy/network execution. They
