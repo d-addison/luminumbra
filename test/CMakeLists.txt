@@ -2373,6 +2373,13 @@ if(LUMINUMBRA_ENABLE_STATIC_PREVIEW)
     luminumbra_configure_first_party_target(viewport_protocol_test)
     gtest_discover_tests(viewport_protocol_test PROPERTIES LABELS "authoring;tools" TIMEOUT 30)
 endif()
+# Renderer-independent: it builds only the failure-report unit, so every configuration runs it.
+add_executable(failure_report_test static_preview/failure_report_test.cpp
+    ../tools/static_preview/FailureReport.cpp)
+target_include_directories(failure_report_test PRIVATE ../tools/static_preview)
+target_link_libraries(failure_report_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(failure_report_test)
+gtest_discover_tests(failure_report_test PROPERTIES LABELS "authoring;tools" TIMEOUT 30)
 add_executable(frame_attribution_test rendering/frame_attribution_test.cpp)
 target_include_directories(frame_attribution_test PRIVATE ../src)
 target_link_libraries(frame_attribution_test PRIVATE frame_attribution_test_support
