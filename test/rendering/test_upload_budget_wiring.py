@@ -1921,7 +1921,7 @@ class UploadBudgetWiring(unittest.TestCase):
         for destructive in ("m_world =", "m_epoch", "m_pending.clear()", "m_ready_builds.clear()",
                             "m_shared->completed.clear()"):
             self.assertNotIn(destructive, legacy_wait)
-        scan = read(ROOT / "src/luminumbra_client/app/CaveFlourishes.cpp")
+        scan = read(ROOT / "src/luminumbra_client/app/BackgroundWorldScanState.cpp")
         scan_wait = body(scan, "void WaitForBackgroundWorldScan(")
         self.assertIn("jobs.wait(state.handle);", scan_wait)
         self.assertNotIn("state.scan.reset()", scan_wait)

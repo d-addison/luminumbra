@@ -1440,6 +1440,7 @@ private:
     // The frame graph's plan for this frame: which conditional stages have work, which outputs an
     // outside consumer reads, and so which passes are pruned. Pure CPU, safe to call repeatedly.
     Rendering::RenderGraphPlan plan_frame_passes() const;
+    bool weather_overlay_will_run() const;
     // Derives which same-shape targets take turns on one backing texture from the frame graph's
     // declared reads/writes and schedule, and records the pooled/permanent diagnostic. Replans
     // after each target reallocation (the resize generation); otherwise a no-op.
