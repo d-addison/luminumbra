@@ -42,8 +42,14 @@ public:
             const auto& b = vertices[indices[i + 1]];
             const auto& c = vertices[indices[i + 2]];
             // Near-terrain render vertices carry coverage above the flat ID.
-            const u32 material =
-                (a.material_id & 0x80000000u) != 0u ? a.material_id & 255u : a.material_id;
+            // Every refined child ends with its source triangle's packed centre,
+            // whose flat ID is the source's provoking material, while the first
+            // vertex may be a split midpoint with an arbitrary edge endpoint's ID.
+            // Classify refined children by that centre so all of them agree.
+            const auto flat_id = [](const VoxelVertex& v) {
+                return (v.material_id & 0x80000000u) != 0u ? v.material_id & 255u : v.material_id;
+            };
+            const u32 material = (c.material_id & 0x80000000u) != 0u ? flat_id(c) : flat_id(a);
             if (material < 1 || material > 5 || (a.normal.y + b.normal.y + c.normal.y) <= 0.3f)
                 continue;
             const glm::vec3 ab = b.position - a.position;
