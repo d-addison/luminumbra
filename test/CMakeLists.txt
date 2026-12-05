@@ -722,10 +722,13 @@ target_link_libraries(environmental_audio_model_test PRIVATE
 # callbacks: same inputs must produce a byte-identical placement stream, and the
 # tree/rock/bush loops must share ONE sequential RNG stream (the legacy layout
 # contract that keeps the async extraction byte-equal to the old inline loops).
-add_executable(world_dressing_test
-    client/world_dressing_test.cpp
-../src/luminumbra_client/WorldDressing.cpp
-)
+add_library(world_dressing_test_support STATIC ../src/luminumbra_client/WorldDressing.cpp)
+target_include_directories(world_dressing_test_support PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(world_dressing_test_support PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(world_dressing_test_support)
+luminumbra_pin_fp_determinism(world_dressing_test_support)
+
+add_executable(world_dressing_test client/world_dressing_test.cpp)
 
 target_include_directories(world_dressing_test PRIVATE
 ../src
@@ -734,8 +737,21 @@ target_include_directories(world_dressing_test PRIVATE
 
 target_link_libraries(world_dressing_test PRIVATE
     gtest_main
-    luminumbra_common
+    world_dressing_test_support
 )
+
+add_executable(world_anomaly_sweep_test
+    common/WorldAnomalySweep_test.cpp
+    ../tools/world_anomaly_sweep.cpp
+)
+target_include_directories(world_anomaly_sweep_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(world_anomaly_sweep_test PRIVATE
+    gtest_main luminumbra_common world_dressing_test_support)
+target_compile_definitions(world_anomaly_sweep_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+    LUMINUMBRA_WORLD_ANOMALY_SWEEP_NO_MAIN)
+luminumbra_configure_first_party_target(world_anomaly_sweep_test)
+luminumbra_pin_fp_determinism(world_anomaly_sweep_test)
 
 # far-field source unification: tree rendering's first slice -- the forest
 # perf-BUDGET RED harness. OpenGL-free: it models the foliage draw load (instance /
@@ -2491,6 +2507,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     frame_audio_state_test
     # world-dressing placement determinism (CPU-only).
     world_dressing_test
+    world_anomaly_sweep_test
     foliage_cache_prune_test
     foliage_surface_slots_test
     foliage_ground_work_test
