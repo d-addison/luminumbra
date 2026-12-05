@@ -1100,14 +1100,52 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertLess(collect.index('read_slot.issued[pass] = false;'),
                         collect.index('if (!duration)'))
         header = read(CLIENT / 'app/GpuPassTiming.h')
-        self.assertIn('pair_ms(begin, end)', block(header, 'void poll()'))
-        self.assertIn('gpu_timestamp_pair_ms(begin, end, counter_bits_)', header)
-        helper = block(header, 'inline std::optional<double> gpu_timestamp_pair_ms(')
-        self.assertIn('end <= begin', helper)
-        wrapped = block(header, 'unsigned counter_bits) {')
-        self.assertIn('(end - begin) & mask', wrapped)
         measurement = read(CLIENT / 'app/RenderMeasurement.h')
-        self.assertIn('end <= begin', block(measurement, 'std::optional<double> read_interval('))
+        self.assertIn('pair_ms(begin, end)', block(header, 'void poll()'))
+        self.assertIn('gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_)', header)
+        self.assertIn('counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);',
+                      block(header, 'void initialize(bool enabled)'))
+        # The pair helpers are shared: they live once, in RenderMeasurement.h.
+        self.assertNotIn('inline std::optional<double> gpu_timestamp_pair_ms(', header)
+        helper = block(measurement, 'inline std::optional<double> gpu_timestamp_pair_ms(')
+        self.assertIn('end <= begin', helper)
+        wrapped = block(measurement, 'unsigned counter_bits) {')
+        self.assertIn('(end - begin) & mask', wrapped)
+
+    def test_benchmark_query_ring_uses_the_shared_width_aware_pair(self):
+        measurement = read(CLIENT / 'app/RenderMeasurement.h')
+        interval = block(measurement, 'std::optional<double> read_interval(')
+        self.assertIn('gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_)', interval)
+        self.assertNotIn('end <= begin', interval)
+        self.assertNotIn('end - begin', interval)
+        initialize = block(block(measurement, 'class GpuQueryRing'), 'void initialize()')
+        self.assertIn('counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);', initialize)
+        self.assertLess(initialize.index('backend_.supported()'),
+                        initialize.index('gpu_timestamp_backend_counter_bits'))
+        backend = block(read(CLIENT / 'rendering/BenchmarkGpuQueries.h'), 'struct GlBenchmarkTimestamps')
+        self.assertIn('static unsigned counter_bits()', backend)
+
+    def test_no_raw_timestamp_subtraction_outside_the_pair_helpers(self):
+        raw = re.compile(r'\b(?:end|end_ns|end_ts|stop|stop_ns)\s*-\s*(?:begin|begin_ns|begin_ts|start|start_ns)\b')
+        helper_markers = ('inline std::optional<double> gpu_timestamp_pair_ms(',
+                          'unsigned counter_bits) {')
+        checked = 0
+        for path in sorted(CLIENT.rglob('*')):
+            if path.suffix not in ('.h', '.cpp'):
+                continue
+            text = read(path)
+            if not re.search(r'GL_QUERY_RESULT\b|\bbackend_\.result\(|\bgpu_timestamp_pair_ms\(', text):
+                continue
+            checked += 1
+            masked = list(mask_cpp(text))
+            for marker in helper_markers:
+                if marker in text:
+                    body = block(text, marker)
+                    start = text.index(body, text.index(marker))
+                    masked[start:start + len(body)] = ' ' * len(body)
+            self.assertIsNone(raw.search(''.join(masked)),
+                              f'{path.name} subtracts raw GPU timestamps; use gpu_timestamp_pair_ms')
+        self.assertGreaterEqual(checked, 3)
 
     def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
         self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
@@ -4814,6 +4852,8 @@ class WorldVisualSweepWiring(unittest.TestCase):
                      "static_cast<double>(capture_observation.forward[1])", "MeasureHorizonGlow(px, vw, vh, horizon_row)",
                      "MeasureHorizonRowStep(px, vw, vh, horizon_row)",
                      "health.sky_band_mean_luminance * 255.0",
+                     "metrics.horizon_band_unsupported = "
+                     "!Luminumbra::Rendering::SkyBandDimensionsSupported(vw, vh);",
                      "if (glow.judged)", "metrics.horizon_glow = glow;",
                      "if (row_step.judged)",
                      "metrics.horizon_row_step_excess = row_step.worst_step_excess;",
