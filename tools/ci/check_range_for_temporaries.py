@@ -14,15 +14,30 @@ itself (for (v : Json::parse(text))) is safe, and so is naming it first:
 
 The check is lexical, not a type analysis. A range-for is flagged when its range
 expression applies ".", "->" or "[" to the result of a call to a parse-like
-function (parse, Parse, parse_x, ParseX; qualified or member calls both count),
-and that result is not first consumed as an argument or element of another call
-or braced list. Which of these chains return a reference is not inspected: every
-member access on the temporary is flagged, including .get<T>() that copies. Bind
-the temporary to a local, or append the marker named by EXEMPT in a comment on
-the for header or the line above it for a deliberate exception.
+function (parse, Parse, parse_x, ParseX; qualified or member calls both count).
+Transparent wrappers are move, as_const, forward<...>, ref and cref (unqualified,
+std:: or ::std::), plus static_cast<...>, const_cast<...> and reinterpret_cast<...>
+to reference types ending in & or &&. Every other enclosing call is assumed owning
+and stays unflagged; enclosing lists and subscripts also hide the parse call. This
+is the supported detection boundary. Which chains return a reference is not
+inspected: even .get<T>() that copies is flagged.
 
-Comments and string, character and raw-string literals are ignored. Headers that
-span several lines and C++20 range-for init-statements are handled.
+A bare parse result that a reference-returning wrapper alone forms the range
+expression of is flagged too, such as std::move(Json::parse(text)): the wrapper's
+reference is what the loop binds, so the parse temporary is not lifetime-extended.
+The wrappers are move, as_const, forward<...> and the three casts to a reference
+type. ref and cref return a reference_wrapper value and a cast to a non-reference
+type returns a prvalue, so those stay quiet, as does iterating the bare result
+directly or inside grouping parentheses only.
+
+Bind the temporary to a local, or append the marker named by EXEMPT in a comment
+on the for header or the line above it for a deliberate exception.
+
+Comments and string, character and raw-string literals are ignored. A line comment
+continues across a backslash immediately followed by the newline (CRLF included),
+the C++20 splice; a backslash followed by blanks and then a newline does not
+continue it. Headers that span several lines and C++20 range-for init-statements
+are handled.
 
 Exit status: 0 clean, 1 findings, 2 unreadable input.
 """
@@ -43,10 +58,22 @@ EXEMPT = "range-for-temporary: exempt"
 
 PARSE_CALL = re.compile(r"(?<![\w$])(?:parse|Parse)(?:[_A-Z]\w*)?\s*\(")
 FOR_HEADER = re.compile(r"(?<![\w$.>:])for\s*\(")
+REFERENCE_WRAPPER = re.compile(
+    r"(?<![\w$])(?P<namespace>(?P<global>::\s*)?std\s*::\s*)?"
+    r"(?P<name>move|as_const|forward|ref|cref|static_cast|const_cast|reinterpret_cast)\s*$"
+)
+# Wrappers that return a reference the range-for would bind in place of the
+# parse temporary. ref and cref return a reference_wrapper value instead, which
+# is not a reference to the temporary, so a bare parse result inside them stays quiet.
+BARE_RESULT_WRAPPERS = {"move", "as_const", "forward", "static_cast", "const_cast", "reinterpret_cast"}
 # Comments and literals are blanked before analysis. Numbers are consumed as a
 # unit so a digit separator (1'000) is never read as a character literal.
+# A line comment continues across a splice, which under C++20 (the project's
+# range-for rule) is a backslash immediately followed by the newline, CRLF
+# included. A backslash followed by blanks and then a newline is not a splice
+# there: the comment ends at the physical newline and the next line is code.
 LEXEMES = re.compile(
-    r"(?P<comment>//(?:\\\n|[^\n])*|/\*.*?(?:\*/|\Z))"
+    r"(?P<comment>//(?:\\\r?\n|[^\n\\]|\\)*|/\*.*?(?:\*/|\Z))"
     r'|(?P<raw>(?<![\w$])(?:u8|u|U|L)?R"(?P<delim>[^\s()\\"]{0,16})\(.*?\)(?P=delim)")'
     r"|(?P<number>(?<![\w$])\d(?:[\w.]|'(?=\w)|(?<=[eEpP])[+-])*)"
     r'|(?P<string>"(?:\\.|[^"\\\n])*")'
@@ -123,15 +150,52 @@ def range_expression(header: str) -> tuple[int, str] | None:
     return None
 
 
-def enclosing_brackets(expression: str, position: int) -> list[bool]:
-    """For each bracket open at position, whether it is a plain grouping parenthesis."""
-    stack = []
+def reference_wrapper(before: str) -> str | None:
+    """Name of the reference-preserving wrapper the callee before an opening parenthesis spells, or None."""
+    target = None
+    if before.endswith(">"):
+        depth = 0
+        for index in range(len(before) - 1, -1, -1):
+            if before[index] == ">":
+                depth += 1
+            elif before[index] == "<":
+                depth -= 1
+                if depth == 0:
+                    target = before[index + 1:-1].rstrip()
+                    before = before[:index].rstrip()
+                    break
+        else:
+            return None
+    match = REFERENCE_WRAPPER.search(before)
+    if not match:
+        return None
+    # A member template call may spell x.template forward<T>(...).
+    prefix = re.sub(r"\btemplate\s*$", "", before[:match.start()]).rstrip()
+    if prefix.endswith((".", "->", "::")):
+        return None
+    if match["global"] and prefix and (prefix[-1].isalnum() or prefix[-1] in "_$>)]"):
+        return None
+    name = match["name"]
+    if name in {"static_cast", "const_cast", "reinterpret_cast"}:
+        return name if not match["namespace"] and target is not None and target.endswith("&") else None
+    return name if name != "forward" or target is not None else None
+
+
+def enclosing_brackets(expression: str, position: int) -> list[str | None]:
+    """For each bracket open at position: "" when it only groups, the wrapper name when it
+    transparently wraps a reference, or None when it consumes the value (call, list, subscript)."""
+    stack: list[str | None] = []
     for index in range(position):
         char = expression[index]
         if char in OPENERS:
             before = expression[:index].rstrip()
             is_call = char == "(" and bool(before) and (before[-1].isalnum() or before[-1] in "_>)]")
-            stack.append(char == "(" and not is_call)
+            if char != "(":
+                stack.append(None)
+            elif not is_call:
+                stack.append("")
+            else:
+                stack.append(reference_wrapper(before))
         elif char in CLOSERS and stack:
             stack.pop()
     return stack
@@ -153,15 +217,35 @@ def postfix_follows(expression: str, start: int, groupings: int) -> bool:
         return False
 
 
+def closes_the_expression(expression: str, start: int, groupings: int) -> bool:
+    """True when only the groupings closing parentheses and blanks follow start."""
+    rest = expression[start:]
+    for _ in range(groupings):
+        rest = rest.lstrip()
+        if not rest.startswith(")"):
+            return False
+        rest = rest[1:]
+    return not rest.strip()
+
+
 def temporaries_in(expression: str) -> list[tuple[int, str]]:
-    """Return (offset, callee) for each parse-like temporary the expression chains a member onto."""
+    """Return (offset, callee) for each parse-like temporary that dies before the loop body.
+
+    That is a parse call the expression chains a member onto, or one that a
+    reference-preserving wrapper (std::move and so on) alone forms the range expression of.
+    Iterating the bare result, or its grouping parentheses, stays lifetime-extended.
+    """
     found = []
     for match in PARSE_CALL.finditer(expression):
         stack = enclosing_brackets(expression, match.start())
-        if not all(stack):  # The result is an argument or element of another call or list.
+        if any(entry is None for entry in stack):  # An owning call, list or subscript consumes it.
             continue
         close = matching_close(expression, match.end() - 1)
-        if close >= 0 and postfix_follows(expression, close + 1, len(stack)):
+        if close < 0:
+            continue
+        wrapped_bare = (any(entry in BARE_RESULT_WRAPPERS for entry in stack)
+                        and closes_the_expression(expression, close + 1, len(stack)))
+        if wrapped_bare or postfix_follows(expression, close + 1, len(stack)):
             found.append((match.start(), match[0].rstrip("( \t\r\n")))
     return found
 
@@ -197,7 +281,7 @@ def scan_text(text: str) -> list[Finding]:
 
 
 def format_finding(path: str, finding: Finding) -> str:
-    return (f"{path}:{finding.line}: range-for applies a member access to the temporary returned by "
+    return (f"{path}:{finding.line}: range-for binds a reference into the temporary returned by "
             f"{finding.callee}(); under C++20 the temporary dies before the loop body runs. "
             "Bind it to a local first")
 
