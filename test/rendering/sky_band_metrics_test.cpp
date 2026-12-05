@@ -143,6 +143,8 @@ TEST(SkyBandMetrics, InputBoundsAndPerspectiveHorizon) {
                                   std::array{4097, 8},
                                   std::array{8, 4097},
                                   std::array{9, 8}}) {
+        EXPECT_EQ(SkyBandDimensionsSupported(dimensions[0], dimensions[1]),
+                  dimensions[0] == 9 && dimensions[1] == 8);
         EXPECT_FALSE(MeasureHorizonGlow(pixels, dimensions[0], dimensions[1], 4).judged);
         EXPECT_FALSE(MeasureHorizonRowStep(pixels, dimensions[0], dimensions[1], 4).judged);
         EXPECT_FALSE(MeasureAuroraColumnSteps(pixels, dimensions[0], dimensions[1]).judged);

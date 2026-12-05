@@ -92,7 +92,148 @@ def update_far_summary(data):
     data['far_world']['summary'] = summary
 
 
+def refused_diagnostics_capture():
+    data = far_capture()
+    template = data['far_world']['frames'][0]
+    data.update(frames=240, warmup_frames=400,
+                debug_overrides={'active': {'cli:--far-ladder-diagnostics': 'true'}})
+    data['far_world']['frames'] = [dict(copy.deepcopy(template), frame=400 + index,
+        effective_mode='legacy', refusal='ImmutableAuthorityUnavailable', coverage_settled=False,
+        content_identity='0', authority_kind='fixture', world_epoch=0, committed_generation=0,
+        serving_committed_generation=0, serving_serial=0, target_serial=0,
+        manifest_fingerprint='0', latest_target_ready=False, source_error=0, capture_error=0,
+        refresh_work=None) for index in range(240)]
+    data['far_world']['diagnostics_binding'] = dict(enabled=True, attempted=True, attached=False,
+        refused=True, refusal='None', error='Source capture membership exceeds its limit.', epoch=7)
+    update_far_summary(data)
+    return data
+
+
+def v2_diagnostics_capture():
+    """A v2-shaped capture: no debug_overrides key, intent recorded only by the binding."""
+    data = refused_diagnostics_capture()
+    data['schema'] = 'luminumbra.render_benchmark.v2'
+    del data['debug_overrides']
+    return data
+
+
+def default_binding():
+    return dict(enabled=False, attempted=False, attached=False, refused=False,
+                refusal='None', error='', epoch=0)
+
+
 class FarModeReportingTest(unittest.TestCase):
+    def test_requested_diagnostics_never_ladder_names_binding_refusal(self):
+        data = refused_diagnostics_capture()
+        with self.assertRaisesRegex(ValueError, 'Source capture membership exceeds its limit') as raised:
+            perf.validate_far_world_reporting(data)
+        for fragment in ('diagnostics requested', '240 measured frames', "'legacy': 240",
+                         "'ImmutableAuthorityUnavailable': 240", 'binding refusal None'):
+            self.assertIn(fragment, str(raised.exception))
+
+    def test_legacy_capture_without_diagnostics_remains_valid(self):
+        for schema_v2 in (False, True):
+            data = v2_diagnostics_capture() if schema_v2 else refused_diagnostics_capture()
+            if not schema_v2:
+                data['debug_overrides']['active'].clear()
+            data['far_world']['diagnostics_binding'] = default_binding()
+            with self.subTest(v2=schema_v2):
+                perf.validate_far_world_reporting(data)
+        data = v2_diagnostics_capture()
+        del data['far_world']['diagnostics_binding']
+        perf.validate_far_world_reporting(data)
+
+    def test_v2_diagnostics_without_ladder_frames_is_refused(self):
+        outcomes = (dict(enabled=True, attempted=True, attached=False, refused=True, refusal='None',
+                         error='Source capture membership exceeds its limit.', epoch=7),
+                    dict(enabled=True, attempted=False, attached=False, refused=False,
+                         refusal='None', error='', epoch=0),
+                    dict(enabled=True, attempted=True, attached=True, refused=False,
+                         refusal='None', error='', epoch=3),
+                    dict(enabled=False, attempted=False, attached=False, refused=False,
+                         refusal='None',
+                         error='systems.json render.far_world_ladder.enabled is false.', epoch=0))
+        for binding in outcomes:
+            data = v2_diagnostics_capture()
+            data['far_world']['diagnostics_binding'] = binding
+            self.assertNotIn('debug_overrides', data)
+            with self.subTest(binding=binding), self.assertRaisesRegex(
+                    ValueError, 'diagnostics requested but no Ladder effective mode in 240 measured'):
+                perf.validate_far_world_reporting(data)
+
+    def test_v2_diagnostics_with_a_ladder_frame_is_valid(self):
+        data = v2_diagnostics_capture()
+        data['far_world']['frames'][-1]['effective_mode'] = 'ladder'
+        update_far_summary(data)
+        perf.validate_far_world_reporting(data)
+
+    def test_requested_diagnostics_with_one_ladder_frame_is_valid(self):
+        for value in ('true', 'false', '', '0'):
+            data = refused_diagnostics_capture()
+            data['debug_overrides']['active']['cli:--far-ladder-diagnostics'] = value
+            data['far_world']['frames'][-1]['effective_mode'] = 'ladder'
+            update_far_summary(data)
+            perf.validate_far_world_reporting(data)
+
+    def test_requested_diagnostics_missing_binding_or_frame_evidence(self):
+        for absent in ('diagnostics_binding', 'far_world'):
+            data = refused_diagnostics_capture()
+            if absent == 'far_world':
+                del data[absent]
+            else:
+                del data['far_world'][absent]
+            with self.subTest(absent=absent), self.assertRaisesRegex(ValueError, 'binding outcome not recorded'):
+                perf.validate_far_world_reporting(data)
+
+    def test_binding_shape_and_conflicting_outcome_are_refused_without_flag(self):
+        valid = refused_diagnostics_capture()['far_world']['diagnostics_binding']
+        mutations = [None, [], dict(valid, unexpected=1), dict(valid, attached=True)]
+        for key in valid:
+            missing = dict(valid)
+            del missing[key]
+            mutations.append(missing)
+        for key in ('enabled', 'attempted', 'attached', 'refused'):
+            mutations.extend(dict(valid, **{key: value}) for value in (0, 1, 'true', None))
+        for key in ('refusal', 'error'):
+            mutations.extend(dict(valid, **{key: value}) for value in (0, None, []))
+        mutations.extend(dict(valid, epoch=value) for value in (-1, 2**64, True, 1.0, '7', None))
+        for mutation in mutations:
+            data = refused_diagnostics_capture()
+            data['debug_overrides']['active'].clear()
+            data['far_world']['diagnostics_binding'] = mutation
+            with self.subTest(binding=mutation), self.assertRaisesRegex(ValueError, 'diagnostics binding'):
+                perf.validate_far_world_reporting(data)
+        for epoch in (0, 2**64 - 1):
+            data['far_world']['diagnostics_binding'] = dict(default_binding(), epoch=epoch)
+            perf.validate_far_world_reporting(data)
+
+    def test_binding_lifecycle_contradictions_are_refused(self):
+        # The engine only attempts an enabled binding and only attaches or refuses an attempted one.
+        contradictions = (dict(default_binding(), attached=True),
+                          dict(default_binding(), refused=True),
+                          dict(default_binding(), attempted=True),
+                          dict(default_binding(), enabled=True, attached=True),
+                          dict(default_binding(), enabled=True, refused=True),
+                          dict(default_binding(), attempted=True, attached=True),
+                          dict(default_binding(), attempted=True, refused=True))
+        for binding in contradictions:
+            for schema_v2 in (False, True):
+                data = v2_diagnostics_capture() if schema_v2 else refused_diagnostics_capture()
+                data['far_world']['diagnostics_binding'] = binding
+                with self.subTest(binding=binding, v2=schema_v2), self.assertRaisesRegex(
+                        ValueError, 'invalid far-world diagnostics binding outcome'):
+                    perf.validate_far_world_reporting(data)
+        for binding in (default_binding(), dict(default_binding(), enabled=True),
+                        dict(default_binding(), enabled=True, attempted=True)):
+            data = refused_diagnostics_capture()
+            data['debug_overrides']['active'].clear()
+            data['far_world']['diagnostics_binding'] = binding
+            with self.subTest(binding=binding):
+                try:
+                    perf.validate_far_world_reporting(data)
+                except ValueError as error:
+                    self.assertNotIn('diagnostics binding outcome', str(error))
+
     def test_zero_water_resolution_is_valid_for_diagnostic_captures(self):
         for index in range(4):
             with self.subTest(index=index):
