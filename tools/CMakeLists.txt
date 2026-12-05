@@ -2083,6 +2083,12 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseVerifyScriptContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME BinaryIdentityScriptContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_check_binary_identity.py")
+    set_tests_properties(BinaryIdentityScriptContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
         NAME NativeSmokeScriptContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/release/test_native_smoke.py")

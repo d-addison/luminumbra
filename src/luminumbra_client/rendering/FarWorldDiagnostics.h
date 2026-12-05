@@ -18,7 +18,12 @@ struct FarLadderBindingReport {
     const char* refusal = FarWorldRefusalName(FarWorldRefusal::None);
     std::string error;
     std::uint64_t epoch = 0;
+    // A refused binding always names a real reason. None is not a refusal, so a
+    // caller that reaches here without one is reported as a host attach failure
+    // instead of the inconsistent `refused: true` with `refusal: None`.
     void Refuse(FarWorldRefusal reason, std::string_view message) {
+        if (reason == FarWorldRefusal::None)
+            reason = FarWorldRefusal::HostAttachFailed;
         attached = false;
         refused = true;
         refusal = FarWorldRefusalName(reason);
@@ -32,6 +37,16 @@ struct FarLadderBindingReport {
         error.assign(message.substr(0, length));
     }
 };
+
+// Configure refusals win; a host that cannot provide the authority source after a
+// successful Configure is HostAttachFailed. The host is asked only when Configure
+// succeeded.
+template<class AttachHost>
+FarWorldRefusal FarLadderBindingRefusal(FarWorldRefusal configured, AttachHost&& attach_host) {
+    if (configured != FarWorldRefusal::None)
+        return configured;
+    return attach_host() ? FarWorldRefusal::None : FarWorldRefusal::HostAttachFailed;
+}
 
 // Value storage only: no resource pointer, string, callback or growing container.
 // Included in the renderer's integration charge. Serialization allocates only
