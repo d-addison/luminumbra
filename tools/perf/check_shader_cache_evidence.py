@@ -5,7 +5,9 @@ Exit codes: 0 pass, 1 fail, 2 invalid input, 3 unevaluated. Each log is limited
 to 16 MiB, 100,000 lines and 65,536 characters per line. UTF-8 and BOM-marked
 UTF-16 are accepted. Only the last summary record is judged, and only when the
 client also logged its successful-run completion marker exactly once after it:
-teardown prints the summary on refused or failed runs too.
+teardown prints the summary on refused or failed runs too. A corrupt run (a cache
+with a deliberately damaged entry) must refuse at least one entry and store its
+rebuild; otherwise it fails.
 """
 import argparse
 import codecs
@@ -156,6 +158,10 @@ def evaluate(path, run):
             verdict, reason = 'fail', 'warm run rejected cache entries'
         elif run == 'warm' and summary['hits'] == 0:
             reason = 'warm run has no hits; cannot be called warm'
+        elif run == 'corrupt' and summary['rejects'] == 0:
+            verdict, reason = 'fail', 'corrupted cache entry was not refused'
+        elif run == 'corrupt' and summary['stores'] == 0:
+            verdict, reason = 'fail', 'refused cache entry was not rebuilt and stored'
         else:
             verdict, reason = 'pass', f'{run} run cache evidence accepted'
     return dict(run=run, verdict=verdict, reason=reason, completed=completed, counters=summary)
@@ -165,6 +171,8 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cold', type=Path, help='Cold client log path')
     parser.add_argument('--warm', type=Path, help='Warm client log path')
+    parser.add_argument('--corrupt', type=Path,
+                        help='Log of a run over a cache with a corrupted entry')
     parser.add_argument('--json', action='store_true', help='Emit structured JSON')
     return parser
 
@@ -172,11 +180,12 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.cold is None and args.warm is None:
-        parser.error('at least one of --cold or --warm is required')
+    if args.cold is None and args.warm is None and args.corrupt is None:
+        parser.error('at least one of --cold, --warm or --corrupt is required')
     try:
         results = [evaluate(path, run) for run, path in
-                   (('cold', args.cold), ('warm', args.warm)) if path is not None]
+                   (('cold', args.cold), ('warm', args.warm), ('corrupt', args.corrupt))
+                   if path is not None]
     except InputError as error:
         print(f'check_shader_cache_evidence: {str(error)[:MAX_ERROR_CHARS]}', file=sys.stderr)
         return 2

@@ -69,10 +69,15 @@ struct AuroraColumnMetrics {
     }
 };
 
+// Whether the band measurements can take a width x height capture at all.
+inline bool SkyBandDimensionsSupported(int width, int height) {
+    return width >= kSkyBandMinDimension && height >= kSkyBandMinDimension &&
+           width <= kSkyBandMaxDimension && height <= kSkyBandMaxDimension;
+}
+
 namespace SkyBandDetail {
 inline bool Valid(std::span<const unsigned char> pixels, int width, int height) {
-    if (width < kSkyBandMinDimension || height < kSkyBandMinDimension ||
-        width > kSkyBandMaxDimension || height > kSkyBandMaxDimension) {
+    if (!SkyBandDimensionsSupported(width, height)) {
         return false;
     }
     const auto w = static_cast<std::size_t>(width);
