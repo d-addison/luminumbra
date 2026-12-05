@@ -27,12 +27,17 @@ one file, the exact tokens that file may mention, and the reason. An entry that
 no longer matches anything fails too, so the allowlist can only shrink. The one
 wildcard, ``"names": ["*"]``, is permitted only for
 tools/ci/test_check_shader_refs.py, whose subject is shader names themselves.
+
+A listed file that cannot be read (permissions, a sharing violation, an I/O error) is
+an error naming the file and the operating system's reason, not ignored content, and
+its exemptions are not judged stale because nothing was compared against them.
 """
 
 from __future__ import annotations
 
 import argparse
 from bisect import bisect_right
+import errno
 import io
 import json
 import os
@@ -166,7 +171,31 @@ def listed(root: Path) -> tuple[list[str], list[str]]:
     return files, errors
 
 
+class ReadFailureError(Exception):
+    """A listed file could not be read (permissions, a sharing violation, an I/O error).
+
+    This is not the same as ignored content: a binary, oversized or vanished file says
+    nothing about its exemptions, but a file nobody could read says nothing either, so
+    the caller must report it and must not judge that file's allowlist entries stale.
+    """
+
+    def __init__(self, relative: str, error: OSError):
+        # strerror only: str(error) would embed the absolute path of the checkout.
+        self.reason = error.strerror or type(error).__name__
+        super().__init__(f"{relative}: cannot read file ({self.reason}); not scanned")
+
+
+# A path that vanished, is not a plain file, or loops is intentionally ignored content.
+IGNORED_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ELOOP}
+
+
 def read_text(root: Path, relative: str) -> str | None:
+    """Return the file's text, or None for content that is ignored on purpose.
+
+    Raises ReadFailureError when the file exists but the operating system refused or
+    failed the read, and OutsideRepositoryError when the path leaves the checkout.
+    """
+    path = None
     try:
         path = contained_path(root, relative)
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
@@ -178,8 +207,13 @@ def read_text(root: Path, relative: str) -> str | None:
                 return None
             # Bound the read even if a file grows after fstat.
             data = stream.read(MAX_INPUT + 1)
-    except (OSError, RuntimeError):
-        return None
+    except RuntimeError:
+        return None  # symlink loops on Python versions that raise instead of resolving
+    except OSError as error:
+        # Windows refuses to open a directory with PermissionError; that is still not a file.
+        if error.errno in IGNORED_ERRNOS or (path is not None and path.is_dir()):
+            return None
+        raise ReadFailureError(relative, error) from error
     if len(data) > MAX_INPUT or b"\0" in data:
         return None
     try:
@@ -241,6 +275,8 @@ def load_allowlist(root: Path) -> dict[str, dict[str, str]]:
         document = json.loads(text)
     except OutsideRepositoryError:
         raise
+    except ReadFailureError as error:
+        raise ValueError(f"cannot read {ALLOWLIST}: {error.reason}") from error
     except ValueError as error:
         raise ValueError(f"cannot read {ALLOWLIST}: {error}") from error
     entries = document.get("entries") if isinstance(document, dict) else None
@@ -279,6 +315,8 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
         allowed = {}
     used: set[tuple[str, str]] = set()
     checked = count = 0
+    aborted = False
+    unreadable: set[str] = set()
     for relative in files:
         if relative == ALLOWLIST:
             continue
@@ -288,9 +326,14 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
             # Every further file would fail the same way; report it once.
             if str(error) not in errors:
                 errors.append(str(error))
+            aborted = True
             break
         except OutsideRepositoryError as error:
             errors.append(str(error))
+            continue
+        except ReadFailureError as error:
+            errors.append(str(error))
+            unreadable.add(relative)
             continue
         if text is None:
             continue
@@ -306,7 +349,13 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
             errors.append(f"{relative}:{line}: names shader '{token}', which does not exist under "
                           f"{SHADER_DIR} (fix the name, or list it in {ALLOWLIST} with a reason)")
     present = set(files)
-    for file, names in sorted(allowed.items()):
+    # An aborted scan never read the remaining files, so an exemption that was not
+    # used says nothing about whether it is stale; keep only the refusal error.
+    # Likewise a file that could not be read never had its mentions compared, so its
+    # exemptions are neither used nor stale; the read error is the only report.
+    for file, names in ([] if aborted else sorted(allowed.items())):
+        if file in unreadable:
+            continue
         for name in names:
             if (file, name) in used:
                 continue
