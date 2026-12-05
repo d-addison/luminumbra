@@ -1623,7 +1623,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
         code, out, elapsed = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
         self.assertEqual(code, 0, out)
         self.assertLess(elapsed, gate.PIPE_DRAIN_SECONDS)
-        self.assertTrue(wait_until_gone(int((self.root / "closed.pid").read_text()), 0.5))
+        self.assertTrue(wait_until_gone(int((self.root / "closed.pid").read_text(encoding="utf-8")), 0.5))
 
     @POSIX_ONLY
     def test_abandoned_pipe_stops_growing_the_buffer(self):
@@ -1637,7 +1637,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
         command = self.script("test_writing_escapee.py", (
             "import pathlib, subprocess, sys, time\n"
             "body = ('import os,pathlib,time\\nos.write(1, b\"x\" * 128)\\n'\n"
-            "        'pathlib.Path(\"writer.ready\").write_text(\"ready\")\\n'\n"
+            "        'pathlib.Path(\"writer.ready\").write_text(\"ready\", encoding=\"utf-8\")\\n'\n"
             "        'for _ in range(1500):\\n os.write(1, b\"x\" * 128); time.sleep(.01)')\n"
             "child = subprocess.Popen([sys.executable, '-c', body, 'ci_paths_detached_writer'],\n"
             "    start_new_session=True)\n"
@@ -1746,7 +1746,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
         kernel.GetExitCodeProcess.restype = wintypes.BOOL
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel.CloseHandle.restype = wintypes.BOOL
-        pid = int((self.root / "job.pid").read_text())
+        pid = int((self.root / "job.pid").read_text(encoding="utf-8"))
         deadline = time.monotonic() + 2.0
         while True:
             handle = kernel.OpenProcess(0x1000, False, pid)
