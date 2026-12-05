@@ -32,6 +32,17 @@ PowerShell. One recognizer then reads each command's arguments:
   printf and the like print their arguments and never launch;
 * a POSIX command substitution stays part of its command (an assignment or a
   launch around it is one command) and its body is validated as nested commands.
+  The body runs in a subshell, so its assignments end with it, and a sibling
+  body starts from the parent's variables again. The closing parenthesis search
+  skips quotes, nested substitutions and comments (a # after an escaped character
+  is part of its word), and text nested deeper than MAX_SUBSTITUTION_DEPTH is
+  rejected when it names the client; its top-level assignments still apply, and
+  comments never count as assignments;
+* env -S / --split-string is split with env's own rules and run as a command;
+  the arguments after the value are appended as they are, never reparsed;
+  ssh and eval leave the launch decision to their payload, and lookup-only
+  modes (command -v, sudo -l) never launch. A tracked client variable is a
+  launch wherever a wrapper runs it (xvfb-run -a "$client").
 
 The flag must be a whole argument of the launching command, after the binary.
 Text inside a quoted argument (for example 'out --hidden-window capture.json')
@@ -139,6 +150,14 @@ TEXT_PROGRAMS = {"echo", "printf", "print", "write-host", "write-output", "cat",
 ASSIGNMENT_WORD = re.compile(r"[A-Za-z_]\w*=")
 COMPLEX_ARGUMENT = re.compile(r"[\s;&|<>()]")
 MAX_DEPTH = 6
+MAX_SUBSTITUTION_DEPTH = 32  # Nested $( ) levels the lexer follows before it gives up on the text.
+# Programs whose arguments are a command string that _payloads validates, so the words after them are not a command line.
+COMMAND_STRING_WRAPPERS = {"ssh", "eval"}
+# Option letters that make a wrapper only look a name up or validate credentials, so it never runs the command.
+LOOKUP_LETTERS = {"command": "vV", "sudo": "lvV"}
+LOOKUP_OPTIONS = {"--help", "--version"}
+WRAPPER_LOOKUP_OPTIONS = {"sudo": {"--list", "--validate"}}
+COMMENT_CONTEXT = " \t\r\n;&|()<>"  # A # after one of these starts a shell comment.
 
 
 class Finding(NamedTuple):
@@ -160,6 +179,9 @@ class Command(NamedTuple):
     words: tuple[Word, ...]
     raw: str
     shell: str
+    depth: int = 0  # Substitution nesting: a command in a $( ) body runs in a subshell of its parent
+    masked: str = ""  # raw without comments and with the = of nested substitution bodies hidden: the command's own assignments
+    scope: tuple[int, ...] = ()  # Ids of the enclosing substitution bodies, outermost first; siblings differ
 
 
 def _joined_lines(lines: list[str]) -> list[tuple[int, str]]:
@@ -217,9 +239,13 @@ class _Lexer:
     element separator inside a ( ) group or in a cmdlet's arguments.
     """
 
-    def __init__(self, text: str, shell: str) -> None:
+    def __init__(self, text: str, shell: str, nesting: int = 0) -> None:
         self.text = text
         self.shell = shell
+        self.nesting = nesting
+        self.spans: list[tuple[int, int, bool]] = []  # (first, last, drop): substitution bodies and comments
+        self.substitutions = 0
+        self.too_deep = False  # A substitution nested past MAX_SUBSTITUTION_DEPTH was skipped, not validated
         self.powershell = shell == "powershell"
         self.commands: list[Command] = []
         self.balanced = True
@@ -261,7 +287,9 @@ class _Lexer:
     def boundary(self, index: int, resume: int) -> int:
         self.end_word(index)
         if self.words:
-            self.commands.append(Command(tuple(self.words), self.text[self.segment_start:index].strip(), self.shell))
+            self.commands.append(Command(tuple(self.words), self.text[self.segment_start:index].strip(), self.shell,
+                                         0, self.masked(self.segment_start, index)))
+        self.spans = [span for span in self.spans if span[0] >= index]
         self.words = []
         self.native = True
         self.drop_next = False
@@ -270,6 +298,22 @@ class _Lexer:
         self.glue = False
         self.segment_start = resume
         return resume
+
+    def masked(self, start: int, stop: int) -> str:
+        """Text[start:stop] without comments and with the = of each nested substitution hidden.
+
+        Neither a comment nor a nested substitution body holds one of this command's own assignments.
+        """
+        pieces: list[str] = []
+        position = start
+        for first, last, drop in self.spans:
+            if first < start or last > stop:
+                continue
+            pieces.append(self.text[position:first])
+            pieces.append("" if drop else self.text[first:last].replace("=", "\0"))
+            position = last
+        pieces.append(self.text[position:stop])
+        return "".join(pieces).strip()
 
     def single_quote(self, index: int) -> int:
         text = self.text
@@ -326,12 +370,23 @@ class _Lexer:
         """
         text = self.text
         end = _substitution_end(text, index + 2)
-        body = text[index + 2:end - 1] if end is not None else text[index + 2:]
-        nested, balanced = _Lexer(body, self.shell).run()
-        self.commands.extend(nested)
-        if end is None or not balanced:
+        if self.nesting >= MAX_SUBSTITUTION_DEPTH:
+            self.too_deep = True  # Skipped whole: the caller fails closed on text that names the client.
+        else:
+            body = text[index + 2:end - 1] if end is not None else text[index + 2:]
+            child = _Lexer(body, self.shell, self.nesting + 1)
+            nested, balanced = child.run()
+            self.substitutions += 1
+            identity = self.substitutions
+            self.commands.extend(command._replace(depth=command.depth + 1, scope=(identity,) + command.scope)
+                                 for command in nested)
+            self.too_deep = self.too_deep or child.too_deep
+            if not balanced:
+                self.balanced = False
+        if end is None:
             self.balanced = False
         stop = end if end is not None else len(text)
+        self.spans.append((index, stop, False))
         self.chars.append(text[index:stop])
         return stop
 
@@ -353,7 +408,11 @@ class _Lexer:
             self.glue = False
             following = text[index + 1:index + 2]
             if char == "#" and not self.started and self.shell != "cmd":
-                break
+                first = index
+                while index < length and text[index] not in "\r\n":
+                    index += 1  # A comment runs to the end of its line; the next line is a command again.
+                self.spans.append((first, index, True))
+                continue
             if char == "'" and self.shell != "cmd":
                 self.begin_word(index)
                 index = self.single_quote(index + 1)
@@ -447,13 +506,33 @@ class _Lexer:
 
 
 def _substitution_end(text: str, index: int) -> int | None:
-    """The index after the ) that closes a POSIX $( whose body starts at index, or None if it never closes."""
-    depth = 1
+    """The index after the ) that closes a POSIX $( whose body starts at index, or None if it never closes.
+
+    Single and double quotes, nested substitutions (also inside double quotes)
+    and comments are skipped, so a ) in any of them does not close the body. A
+    # starts a comment only where a word can start: after whitespace or an
+    operator, never after an escaped character, which belongs to the current word.
+    The scan keeps its own stack, so substitutions of any depth are matched.
+    """
+    # One frame per open context: a double-quoted string, or a $( ) body with its open parenthesis count.
+    quoted = "quoted"
+    frames: list[list] = [["body", 1, index]]
+    escaped = -1  # Index of the character a backslash just escaped.
     length = len(text)
     while index < length:
         char = text[index]
+        frame = frames[-1]
         if char == "\\":
+            escaped = index + 1
             index += 2
+            continue
+        if frame[0] == quoted:
+            if char == '"':
+                frames.pop()
+            elif char == "$" and text.startswith("(", index + 1):
+                frames.append(["body", 1, index + 2])
+                index += 1
+            index += 1
             continue
         if char == "'":
             closing = text.find("'", index + 1)
@@ -462,30 +541,43 @@ def _substitution_end(text: str, index: int) -> int | None:
             index = closing + 1
             continue
         if char == '"':
+            frames.append([quoted])
+        elif char == "$" and text.startswith("(", index + 1):
+            frames.append(["body", 1, index + 2])
             index += 1
-            while index < length and text[index] != '"':
-                index += 2 if text[index] == "\\" else 1
-            index += 1
+        elif char == "#" and index - 1 != escaped and (index == frame[2] or text[index - 1] in COMMENT_CONTEXT):
+            while index < length and text[index] not in "\r\n":
+                index += 1
             continue
-        if char == "(":
-            depth += 1
+        elif char == "(":
+            frame[1] += 1
         elif char == ")":
-            depth -= 1
-            if depth == 0:
-                return index + 1
+            frame[1] -= 1
+            if frame[1] == 0:
+                frames.pop()
+                if not frames:
+                    return index + 1
         index += 1
     return None
 
 
+def _segment_checked(text: str, shell: str) -> tuple[list[Command], bool, bool]:
+    """The commands of text, whether every quote balanced, and whether a too deeply nested body was skipped."""
+    lexer = _Lexer(text, shell)
+    commands, balanced = lexer.run()
+    return commands, balanced, lexer.too_deep
+
+
 def _segment(text: str, shell: str) -> tuple[list[Command], bool]:
     """The commands of text under shell's rules, and whether every quote balanced."""
-    return _Lexer(text, shell).run()
+    commands, balanced, _ = _segment_checked(text, shell)
+    return commands, balanced
 
 
 def _command_texts(scope: str, syntax: str | None = None) -> list[str]:
     """Source text of each command in a scope (used to track variable assignments)."""
     commands, _ = _segment(_strip_prompt(scope), _shell_for(scope, syntax))
-    return [command.raw for command in commands]
+    return [command.masked for command in commands if command.depth == 0]
 
 
 def _strip_prompt(scope: str) -> str:
@@ -670,9 +762,155 @@ def _tail_payloads(tail: list[Word], shell: str, *, alone: bool = False) -> list
     return payloads
 
 
-def _payloads(words: list[Word]) -> list[tuple[str, str]]:
-    """(command string, shell) of every shell-wrapper payload among a command's arguments."""
-    found: list[tuple[str, str]] = []
+ENV_SPLIT_ESCAPES = {"f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "_": " ", "\\": "\\", "#": "#",
+                     "$": "$", '"': '"', "'": "'"}
+
+
+def _env_split_words(value: str) -> tuple[list[str], bool]:
+    """Split an env -S value into arguments with env's own rules, and whether it parsed.
+
+    Whitespace separates arguments; single quotes are literal; double quotes and
+    a bare backslash take the escapes env knows (\\_ is a space in double quotes,
+    a space outside them); a # at the start of an argument begins a comment; \\c
+    ends the string. Anything else env rejects, so the value does not parse.
+    """
+    words: list[str] = []
+    current: list[str] = []
+    started = False
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char.isspace():
+            if started:
+                words.append("".join(current))
+                current, started = [], False
+        elif char == "#" and not started:
+            break
+        elif char == "'":
+            closing = value.find("'", index + 1)
+            if closing == -1:
+                return words, False
+            current.append(value[index + 1:closing])
+            started = True
+            index = closing
+        elif char == '"':
+            started = True
+            index += 1
+            closed = False
+            while index < len(value):
+                inner = value[index]
+                if inner == '"':
+                    closed = True
+                    break
+                if inner == "\\":
+                    index += 1
+                    following = value[index:index + 1]
+                    if following == "c":
+                        words.append("".join(current))
+                        return words, True
+                    if following not in ENV_SPLIT_ESCAPES:
+                        return words, False
+                    current.append(ENV_SPLIT_ESCAPES[following])
+                else:
+                    current.append(inner)
+                index += 1
+            if not closed:
+                return words, False
+        elif char == "\\":
+            index += 1
+            following = value[index:index + 1]
+            if following == "c":
+                break
+            if following == "_":
+                if started:
+                    words.append("".join(current))
+                    current, started = [], False
+            elif following in ENV_SPLIT_ESCAPES:
+                current.append(ENV_SPLIT_ESCAPES[following])
+                started = True
+            else:
+                return words, False
+        else:
+            current.append(char)
+            started = True
+        index += 1
+    if started:
+        words.append("".join(current))
+    return words, True
+
+
+def _env_split_command(rest: list[Word]) -> list[Word] | str | None:
+    """The command env -S / --split-string runs, or None when rest holds no split string.
+
+    The value is split with env's rules and the arguments after it are appended
+    as they are: they are not shell text, so a space or a parenthesis in one
+    stays inside that argument. A value env would reject is returned as one
+    command string instead, which is validated as shell text and fails closed.
+    """
+    values = WRAPPER_VALUE_OPTIONS["env"]
+    index = 0
+    while index < len(rest):
+        text = rest[index].text
+        if text == "--" or len(text) < 2 or not text.startswith("-"):
+            break
+        value: str | None = None
+        consumed = 1
+        if text.startswith("--"):
+            name, equals, attached = text.partition("=")
+            if name == "--split-string":
+                value = attached if equals else (rest[index + 1].text if index + 1 < len(rest) else "")
+                consumed = 1 if equals else 2
+            elif text in values:
+                consumed = 2
+        else:
+            for position, letter in enumerate(text[1:], 1):
+                if letter == "S" or "-" + letter in values:
+                    attached = text[position + 1:]
+                    consumed = 1 if attached else 2
+                    if letter == "S":
+                        value = attached or (rest[index + 1].text if index + 1 < len(rest) else "")
+                    break
+        if value is not None:
+            if not value:
+                return None
+            split, parsed = _env_split_words(value)
+            tail = rest[index + consumed:]
+            if not parsed:
+                return " ".join([value] + [word.text for word in tail])
+            return [Word(word, word) for word in split] + tail
+        index += consumed
+    return None
+
+
+def _ssh_host_index(rest: list[Word]) -> int:
+    """The index of the host among an ssh command's arguments.
+
+    Options may be clustered (-tp 22: t is a switch, p takes the next word as its
+    value) or carry an attached value (-p22, -oX=y); -- ends the options.
+    """
+    offset = 0
+    while offset < len(rest):
+        option = rest[offset].text
+        if option == "--":
+            return offset + 1
+        if len(option) < 2 or not option.startswith("-"):
+            break
+        offset += 1
+        for position, letter in enumerate(option[1:], 1):
+            if letter in SSH_VALUE_OPTIONS:
+                if position == len(option) - 1:
+                    offset += 1  # The value is the next word.
+                break
+    return offset
+
+
+def _payloads(words: list[Word]) -> list[tuple[str | list[Word], str]]:
+    """(command string or argument list, shell) of every shell-wrapper payload among a command's arguments.
+
+    An env -S payload is an argument list: its value is already split and the
+    arguments after it must not be parsed again.
+    """
+    found: list[tuple[str | list[Word], str]] = []
     for index, word in enumerate(words):
         program = _program(word)
         rest = words[index + 1:]
@@ -693,13 +931,14 @@ def _payloads(words: list[Word]) -> list[tuple[str, str]]:
                     found.extend(_tail_payloads(rest[offset + 1:], "cmd", alone=True))
                     break
         elif program == "ssh":
-            offset = 0
-            while offset < len(rest) and rest[offset].text.startswith("-"):
-                option = rest[offset].text
-                offset += 2 if len(option) == 2 and option[1] in SSH_VALUE_OPTIONS else 1
+            offset = _ssh_host_index(rest)
             found.extend(_tail_payloads(rest[offset + 1:], "posix"))
         elif program == "eval":
             found.extend(_tail_payloads(rest, "posix"))
+        elif program == "env":
+            split = _env_split_command(rest)
+            if split is not None:
+                found.append((split, "posix"))
         elif program in ("invoke-expression", "iex"):
             found.extend(_tail_payloads(rest, "powershell"))
     return found
@@ -720,8 +959,8 @@ def _wrapped_command(words: list[Word], start: int) -> tuple[int | None, bool]:
     index = start
     while index < len(words):
         program = _program(words[index])
-        if program not in PREFIX_WRAPPERS:
-            return index, False
+        if program not in PREFIX_WRAPPERS or program in COMMAND_STRING_WRAPPERS:
+            return index, False  # ssh and eval run a command string that _payloads validates.
         if program not in OPTION_PARSED_WRAPPERS:
             return None, False
         values = WRAPPER_VALUE_OPTIONS.get(program, set())
@@ -733,13 +972,21 @@ def _wrapped_command(words: list[Word], start: int) -> tuple[int | None, bool]:
                 index += 1
                 break
             if text.startswith("-") and len(text) > 1:
-                if program == "command" and text in ("-v", "-V"):
-                    return index, True  # `command -v name` looks a name up and never runs it.
-                if text in values:
-                    positionals = positionals if program != "taskset" else 0
-                    index += 2
+                if text in LOOKUP_OPTIONS or text in WRAPPER_LOOKUP_OPTIONS.get(program, ()):
+                    return index, True  # sudo --list, env --version and the like never run the command.
+                consumed = 1
+                if text.startswith("--"):
+                    consumed = 2 if text in values else 1
                 else:
-                    index += 1
+                    for position, letter in enumerate(text[1:], 1):
+                        if letter in LOOKUP_LETTERS.get(program, ""):
+                            return index, True  # `command -pv name` and `sudo -l name` look up and never run it.
+                        if "-" + letter in values:
+                            consumed = 2 if position == len(text) - 1 else 1  # A value is attached or the next word.
+                            break
+                if consumed == 2 and program == "taskset":
+                    positionals = 0
+                index += consumed
             elif program in ("env", "sudo", "doas") and ASSIGNMENT_WORD.match(words[index].raw) is not None:
                 index += 1
             elif positionals > 0:
@@ -776,9 +1023,13 @@ def _command_misses_flag(command: Command, variables: set[str], *, inline: bool,
     def lacks_flag(arguments: list[Word]) -> bool:
         return not (trusted and _has_flag(arguments))
 
+    command_string = (command_index is not None and command_index < len(words)
+                      and _program(words[command_index]) in COMMAND_STRING_WRAPPERS)
     for index in range(start, len(words)):
         if not _is_binary_word(words[index]):
             continue
+        if command_string and index > command_index:
+            continue  # The wrapper runs a command string; the payload check below decides whether it launches.
         if (index > start and index != command_index and words[index - 1].text.startswith("-")
                 and not (depth > 0 and words[start].text.startswith("-"))):
             # Value of another option. A command after a wrapper's switches is not, and neither is anything
@@ -791,18 +1042,24 @@ def _command_misses_flag(command: Command, variables: set[str], *, inline: bool,
         option = argument is not None and OPTION_NEXT.match(argument) is not None
         if (bare or option) and lacks_flag(words[index + 1:]):
             return True
+    target = command_index if command_index is not None and command_index < len(words) else start
     for name in variables:
-        if re.fullmatch(r"[\"']?\$\{?" + re.escape(name) + r"\}?[\"']?", words[start].raw) is None:
+        if re.fullmatch(r"[\"']?\$\{?" + re.escape(name) + r"\}?[\"']?", words[target].raw) is None:
             continue
-        argument = words[start + 1].text if start + 1 < len(words) else ""
-        if argument[:1] not in ("=", "+", ".", "[") and lacks_flag(words[start + 1:]):
+        argument = words[target + 1].text if target + 1 < len(words) else ""
+        if argument[:1] not in ("=", "+", ".", "[") and lacks_flag(words[target + 1:]):
             return True
     for payload, shell in _payloads(words[start:]):
-        if BINARY_PATTERN.search(payload) is None and not any(name in payload for name in variables):
+        text = payload if isinstance(payload, str) else " ".join(word.text for word in payload)
+        if BINARY_PATTERN.search(text) is None and not any(name in text for name in variables):
             continue  # A payload that names neither the binary nor a tracked client variable cannot launch it.
         if depth >= MAX_DEPTH:
             return True  # Nested too deeply to validate: fail closed.
-        if _launches(payload, set(variables), inline=inline, syntax=shell, depth=depth + 1):
+        if isinstance(payload, str):
+            if _launches(payload, set(variables), inline=inline, syntax=shell, depth=depth + 1):
+                return True
+        elif _command_misses_flag(Command(tuple(payload), text, shell), set(variables), inline=inline, balanced=True,
+                                  depth=depth + 1):
             return True
     return False
 
@@ -825,12 +1082,28 @@ def _launches(scope: str, variables: set[str], *, inline: bool = False, syntax: 
     the command that contains them, including in exempt scopes.
     """
     exempt = EXEMPT in scope
-    commands, balanced = _segment(_strip_prompt(scope), _shell_for(scope, syntax))
-    found = False
+    commands, balanced, too_deep = _segment_checked(_strip_prompt(scope), _shell_for(scope, syntax))
+    # A body nested too deeply is not validated: fail closed for text that names the client or a tracked variable.
+    found = too_deep and not exempt and (
+        BINARY_PATTERN.search(scope) is not None or any(name in scope for name in variables))
+    saved: list[tuple[int, set[str]]] = []  # (substitution id, variables before its body) per open body
     for command in commands:
+        # A substitution body runs in a subshell: its assignments end with it, and a sibling body starts from the
+        # parent's variables again. Nested commands precede their parent.
+        shared = 0
+        while shared < min(len(saved), len(command.scope)) and saved[shared][0] == command.scope[shared]:
+            shared += 1
+        if len(saved) > shared:
+            variables.clear()
+            variables.update(saved[shared][1])
+            del saved[shared:]
+        saved.extend((identity, set(variables)) for identity in command.scope[shared:])
         if not exempt and not found:
             found = _command_misses_flag(command, variables, inline=inline, balanced=balanced, depth=depth)
-        _apply_assignments(command.raw, variables)
+        _apply_assignments(command.masked, variables)
+    if saved:
+        variables.clear()
+        variables.update(saved[0][1])
     return found
 
 

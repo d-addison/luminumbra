@@ -1,0 +1,439 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "tu": "src/luminumbra_client/WorldDressing.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/WorldDressing.cpp",
+      "option": "conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/audio/MiniaudioManager.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/audio/MiniaudioManager.cpp",
+      "option": "shorten-64-to-32",
+      "count": 6
+    },
+    {
+      "tu": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/core/scenarios/SkinnedMeshVisualSmoke.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/core/scenarios/SkinnedMeshVisualSmoke.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 6
+    },
+    {
+      "tu": "src/luminumbra_client/core/scenarios/WorldVisualSweep.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/core/scenarios/WorldVisualSweep.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 1
+    },
+    {
+      "tu": "src/luminumbra_client/debug/DebugCamera.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/debug/DebugCamera.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 1
+    },
+    {
+      "tu": "src/luminumbra_client/debug/DebugCamera.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/debug/DebugCamera.cpp",
+      "option": "conversion",
+      "count": 1
+    },
+    {
+      "tu": "src/luminumbra_client/debug/WorldGenViewer.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/debug/WorldGenViewer.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 6
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/FarLodSystem.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/rendering/FarLodSystem.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 1
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/FarVolumeUpload.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/rendering/FarVolumeUpload.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/FarVolumeUpload.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/rendering/FarVolumeUpload.cpp",
+      "option": "conversion",
+      "count": 4
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/FarWorldReplayGl.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/rendering/FarWorldReplayGl.cpp",
+      "option": "sign-conversion",
+      "count": 11
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/FarWorldReplayGl.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/rendering/FarWorldReplayGl.cpp",
+      "option": "sign-conversion",
+      "count": 67
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/PixelIo.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/rendering/PixelIo.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 4
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/PixelIo.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/rendering/PixelIo.cpp",
+      "option": "sign-conversion",
+      "count": 4
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/PixelIo.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/rendering/PixelIo.cpp",
+      "option": "sign-conversion",
+      "count": 4
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 7
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/WorldLoadingVisualizer.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "shorten-64-to-32",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/WorldLoadingVisualizer.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/WorldLoadingVisualizer.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/rendering/WorldLoadingVisualizer.cpp",
+      "option": "sign-conversion",
+      "count": 4
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/WorldLoadingVisualizer.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/WorldLoadingVisualizer.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/WorldLoadingVisualizer.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/rendering/WorldLoadingVisualizer.cpp",
+      "option": "sign-conversion",
+      "count": 5
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/passes/GroundDecalPass.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/passes/GroundDecalPass.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/rendering/passes/GroundDecalPass.cpp",
+      "option": "sign-conversion",
+      "count": 1
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/passes/GroundDecalPass.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/passes/GroundDecalPass.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/rendering/passes/GroundDecalPass.cpp",
+      "option": "sign-conversion",
+      "count": 1
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/passes/PlantProcgenPass.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/passes/PlantProcgenPass.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/app/ProgramFirstUse.h",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/rendering/passes/TaauPass.cpp",
+      "option": "sign-conversion",
+      "count": 6
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/static_preview/RenderView.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/rendering/static_preview/RenderView.cpp",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/rendering/static_preview/RenderView.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/rendering/static_preview/RenderView.cpp",
+      "option": "sign-conversion",
+      "count": 4
+    },
+    {
+      "tu": "src/luminumbra_client/ui/Rml_UIManager.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/ui/Rml_UIManager.cpp",
+      "option": "implicit-int-conversion",
+      "count": 1
+    },
+    {
+      "tu": "src/luminumbra_client/ui/components/common/Button.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/ui/components/common/Button.cpp",
+      "option": "unused-parameter",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/ui/components/common/Button.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/ui/components/common/Button.cpp",
+      "option": "unused-parameter",
+      "count": 2
+    },
+    {
+      "tu": "src/luminumbra_client/ui/components/game/WorldList.cpp",
+      "compiler": "clang",
+      "file": "src/luminumbra_client/ui/components/game/WorldList.cpp",
+      "option": "unused-parameter",
+      "count": 3
+    },
+    {
+      "tu": "src/luminumbra_client/ui/components/game/WorldList.cpp",
+      "compiler": "gcc",
+      "file": "src/luminumbra_client/ui/components/game/WorldList.cpp",
+      "option": "unused-parameter",
+      "count": 3
+    },
+    {
+      "tu": "test/performance/shieldrt_far_field_gbuffer_gpu.cpp",
+      "compiler": "clang",
+      "file": "test/performance/shieldrt_far_field_gbuffer_gpu.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 2
+    },
+    {
+      "tu": "test/performance/shieldrt_far_field_gbuffer_gpu.cpp",
+      "compiler": "gcc",
+      "file": "test/performance/shieldrt_far_field_gbuffer_gpu.cpp",
+      "option": "conversion",
+      "count": 2
+    },
+    {
+      "tu": "test/performance/shieldrt_far_field_parity_gpu.cpp",
+      "compiler": "clang",
+      "file": "test/performance/shieldrt_far_field_parity_gpu.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 1
+    },
+    {
+      "tu": "test/performance/shieldrt_far_field_parity_gpu.cpp",
+      "compiler": "clang",
+      "file": "test/performance/shieldrt_far_field_parity_gpu.cpp",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "test/performance/shieldrt_far_field_parity_gpu.cpp",
+      "compiler": "gcc",
+      "file": "test/performance/shieldrt_far_field_parity_gpu.cpp",
+      "option": "conversion",
+      "count": 1
+    },
+    {
+      "tu": "test/performance/shieldrt_far_field_parity_gpu.cpp",
+      "compiler": "gcc",
+      "file": "test/performance/shieldrt_far_field_parity_gpu.cpp",
+      "option": "sign-conversion",
+      "count": 1
+    },
+    {
+      "tu": "test/performance/shieldrt_spike_bench.cpp",
+      "compiler": "clang",
+      "file": "test/performance/shieldrt_spike_bench.cpp",
+      "option": "shadow",
+      "count": 3
+    },
+    {
+      "tu": "test/performance/shieldrt_spike_bench.cpp",
+      "compiler": "clang",
+      "file": "test/performance/shieldrt_spike_bench.cpp",
+      "option": "unused-but-set-variable",
+      "count": 1
+    },
+    {
+      "tu": "test/performance/shieldrt_spike_bench.cpp",
+      "compiler": "gcc",
+      "file": "test/performance/shieldrt_spike_bench.cpp",
+      "option": "conversion",
+      "count": 3
+    },
+    {
+      "tu": "test/performance/shieldrt_spike_bench.cpp",
+      "compiler": "gcc",
+      "file": "test/performance/shieldrt_spike_bench.cpp",
+      "option": "unused-but-set-variable",
+      "count": 1
+    },
+    {
+      "tu": "test/performance/shieldrt_tracer_profile_gpu.cpp",
+      "compiler": "clang",
+      "file": "test/performance/shieldrt_tracer_profile_gpu.cpp",
+      "option": "sign-conversion",
+      "count": 2
+    },
+    {
+      "tu": "test/performance/shieldrt_tracer_profile_gpu.cpp",
+      "compiler": "clang",
+      "file": "test/performance/shieldrt_tracer_profile_gpu.cpp",
+      "option": "unused-but-set-variable",
+      "count": 1
+    },
+    {
+      "tu": "test/performance/shieldrt_tracer_profile_gpu.cpp",
+      "compiler": "gcc",
+      "file": "test/performance/shieldrt_tracer_profile_gpu.cpp",
+      "option": "sign-conversion",
+      "count": 1
+    },
+    {
+      "tu": "test/rendering/FarWorldCaveSelection_test.cpp",
+      "compiler": "clang",
+      "file": "test/rendering/FarWorldCaveSelection_test.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 6
+    },
+    {
+      "tu": "test/rendering/FarWorldCaveSelection_test.cpp",
+      "compiler": "gcc",
+      "file": "test/rendering/FarWorldCaveSelection_test.cpp",
+      "option": "conversion",
+      "count": 9
+    },
+    {
+      "tu": "test/rendering/foliage_visual_contract_test.cpp",
+      "compiler": "clang",
+      "file": "test/rendering/foliage_visual_contract_test.cpp",
+      "option": "shorten-64-to-32",
+      "count": 1
+    },
+    {
+      "tu": "test/rendering/foliage_visual_contract_test.cpp",
+      "compiler": "gcc",
+      "file": "test/rendering/foliage_visual_contract_test.cpp",
+      "option": "conversion",
+      "count": 1
+    },
+    {
+      "tu": "test/rendering/forest_perf_budget_test.cpp",
+      "compiler": "clang",
+      "file": "test/rendering/forest_perf_budget_test.cpp",
+      "option": "sign-conversion",
+      "count": 1
+    },
+    {
+      "tu": "test/rendering/forest_perf_budget_test.cpp",
+      "compiler": "gcc",
+      "file": "test/rendering/forest_perf_budget_test.cpp",
+      "option": "sign-conversion",
+      "count": 1
+    },
+    {
+      "tu": "test/rendering/pass_context_test.cpp",
+      "compiler": "clang",
+      "file": "test/rendering/pass_context_test.cpp",
+      "option": "implicit-int-float-conversion",
+      "count": 9
+    },
+    {
+      "tu": "test/rendering/reversed_z_depth_test.cpp",
+      "compiler": "gcc",
+      "file": "test/rendering/reversed_z_depth_test.cpp",
+      "option": "sign-conversion",
+      "count": 1
+    },
+    {
+      "tu": "test/ui/worldgen_preview_test.cpp",
+      "compiler": "clang",
+      "file": "test/ui/worldgen_preview_test.cpp",
+      "option": "sign-conversion",
+      "count": 1
+    },
+    {
+      "tu": "test/ui/worldgen_preview_test.cpp",
+      "compiler": "gcc",
+      "file": "test/ui/worldgen_preview_test.cpp",
+      "option": "sign-conversion",
+      "count": 1
+    }
+  ]
+}
