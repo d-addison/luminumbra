@@ -67,6 +67,21 @@ struct SweepSource {
     bool biomes_enabled = false;
 };
 
+// One seam crack probe: the fine-tier vertex at (x, z) is compared with the coarser
+// owner (or, for the live handover, with full-resolution terrain).
+struct SweepSeamProbe {
+    double x = 0, z = 0;
+    int fine_step = 0;
+    bool along_x = false;         // shared edge runs along X, so neighbours differ in X
+    bool full_resolution = false; // compare full-resolution terrain with the far tier
+    std::string detail;
+};
+
+// Legacy far-LOD ownership probes for one camera, from the renderer's own admission rule
+// (FarLodStore.h): one probe per shared region edge where the F1/F2 owner changes, at the
+// odd fine vertex nearest the camera, plus the live/far handover at the inner clip radius.
+std::vector<SweepSeamProbe> PlanLegacySeamProbes(double camera_x, double camera_z);
+
 struct SweepSample {
     double x = 0, z = 0;
     double radius_m = 0;
@@ -114,13 +129,13 @@ struct SweepReport {
 // water_edge: seeded 32 m axis pairs crossing positive water depth to dry terrain,
 // 16 bisections; rivers and lakes deliberately share this class. biome_border:
 // seeded 32 m axis pairs with different valid biome IDs, 16 bisections.
-// lod_seam: seeded camera anchors; each selected anchor probes every boundary:
-// F1/F2 at 768 m, both 512 m region edges, and each adjacent volumetric tier radius.
-// Boundary edges snap to the shared sampling lattice; odd fine vertices compare
-// against interpolated coarse endpoints. Volumetric results are height proxies;
-// the actual volume mesh check is explicitly skipped. Full-resolution/F1 heights
-// are also compared at the legacy handover. Counts refer to camera anchors, so
-// each boundary receives samples_per_class probes without exceeding class counts.
+// lod_seam: seeded camera anchors; each selected anchor probes the shared 512 m region
+// edges where the renderer's F1/F2 ownership actually changes, the live/F1 handover at
+// the inner clip radius, and each adjacent volumetric tier radius (see
+// PlanLegacySeamProbes). Edges between regions of the same owner are not seams and are
+// not probed. Odd fine vertices on a shared edge compare against interpolated coarse
+// endpoints. Volumetric results are height proxies; the actual volume mesh check is
+// explicitly skipped. Counts refer to camera anchors.
 // Roof checks scan one column per sample and two extra seeded columns inside each
 // cave footprint. Only the first sky-facing solid layer can be a thin roof.
 // Prop checks cover the first kSweepMaxPropAnchors non-LOD samples, with coverage

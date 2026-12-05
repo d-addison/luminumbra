@@ -103,7 +103,7 @@ class FarLodSystem {
 public:
     // Legacy two-tier heightfield ranges, held unchanged until volumetric
     // streaming adopts the ladder declared in world/FarTierTable.h.
-    static constexpr float kF1OuterRangeMeters = 768.0f;
+    static constexpr float kF1OuterRangeMeters = World::kFarLodF1OuterRangeMeters;
     // F2 streams to 3000 m; the camera FAR_PLANE (3200 m) clears it + margin.
     static constexpr float kF2OuterRangeMeters = 3000.0f;
     static constexpr std::size_t kResidentBudgetBytes = 384ull * 1024ull * 1024ull;
@@ -113,7 +113,7 @@ public:
     // show through live LOD seam cracks at close range, while everything
     // beyond the live ring keeps far coverage (no gap band: the overlap chunk
     // is drawn by BOTH paths and depth resolves it).
-    static constexpr float kFarClipInnerRadiusMeters = 176.0f;
+    static constexpr float kFarClipInnerRadiusMeters = World::kFarLodLiveInnerClipMeters;
     // Bound legacy distant geometry inside the 3200 m camera far plane. This is
     // a finite horizon; elevated views can still see its outer edge.
     static constexpr float kFarClipOuterRadiusMeters = 3050.0f;

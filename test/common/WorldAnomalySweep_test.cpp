@@ -6,11 +6,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
-#include <regex>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -88,6 +91,20 @@ std::vector<SweepFinding> CheckFindings(const SweepReport& report, const std::st
         }
     }
     return matches;
+}
+
+// True when the text holds two digits, a colon and two digits (a clock time). A plain
+// scan: std::regex is not allowed in strict-warning sources (GCC 13 Debug ASan).
+bool HasClockTime(const std::string& text) {
+    const auto digit = [&](std::size_t index) {
+        return text[index] >= '0' && text[index] <= '9';
+    };
+    for (std::size_t i = 0; i + 5 <= text.size(); ++i) {
+        if (digit(i) && digit(i + 1) && text[i + 2] == ':' && digit(i + 3) && digit(i + 4)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::int64_t Millimetres(double value) {
@@ -206,8 +223,13 @@ TEST(WorldAnomalySweep, LodSeamCrackReportedAtPerturbedVertex) {
     const auto clean = RunSweep(source, TestOptions());
     EXPECT_TRUE(CheckFindings(clean, "lod_seam_gap").empty());
     const auto camera = clean.classes[4].samples[0];
-    const double seam_x = std::floor((camera.x + 768) / 8) * 8;
-    const double seam_z = std::floor(camera.z / 8) * 8 + 4;
+    const auto probes = PlanLegacySeamProbes(camera.x, camera.z);
+    const auto edge = std::find_if(probes.begin(), probes.end(), [](const SweepSeamProbe& probe) {
+        return probe.detail == "region_x:F1/F2";
+    });
+    ASSERT_NE(edge, probes.end());
+    const double seam_x = edge->x;
+    const double seam_z = edge->z;
     // Perturb exactly one coarse endpoint. Its adjacent odd fine vertex sees
     // half the endpoint displacement through coarse edge interpolation.
     source.coarse_height = [seam_x, seam_z](double x, double z, int spacing) {
@@ -216,7 +238,7 @@ TEST(WorldAnomalySweep, LodSeamCrackReportedAtPerturbedVertex) {
     const auto report = RunSweep(source, TestOptions());
     const auto matches = CheckFindings(report, "lod_seam_gap");
     ASSERT_EQ(matches.size(), 1U) << ToJson(report);
-    EXPECT_EQ(matches[0].detail, "F1/F2@768m");
+    EXPECT_EQ(matches[0].detail, "region_x:F1/F2");
     EXPECT_EQ(Millimetres(matches[0].x), Millimetres(seam_x));
     EXPECT_EQ(Millimetres(matches[0].z), Millimetres(seam_z));
     EXPECT_EQ(Millimetres(matches[0].measured_m), 1000);
@@ -230,20 +252,182 @@ TEST(WorldAnomalySweep, FullResolutionHandoverAndAllTierBoundariesAreChecked) {
         return spacing == 4 ? 12.0 : 10.0;
     };
     const auto report = RunSweep(source, TestOptions());
+    const auto camera = report.classes[4].samples[0];
+    const auto legacy_probes = PlanLegacySeamProbes(camera.x, camera.z).size();
     const auto matches = CheckFindings(report, "lod_seam_gap");
-    EXPECT_EQ(matches.size(), 5U);
+    // Every ownership-edge and handover probe, plus V1/V2 (the only ladder pair whose
+    // fine side is the 4 m spacing); the other ladder pairs agree here.
+    EXPECT_EQ(matches.size(), legacy_probes + 1);
     EXPECT_TRUE(std::any_of(matches.begin(), matches.end(), [](const SweepFinding& finding) {
-        return finding.detail == "full_resolution/F1@768m";
+        return finding.detail == "full_resolution/F1@176m";
     }));
     // Make every adjacent spacing pair disagree, including V4/V5.
     source.coarse_height = [](double, double, int spacing) {
         return static_cast<double>(spacing);
     };
     const auto tiers = CheckFindings(RunSweep(source, TestOptions()), "lod_seam_gap");
-    EXPECT_EQ(tiers.size(), 8U);
+    EXPECT_EQ(tiers.size(), legacy_probes + 4);
     EXPECT_TRUE(std::any_of(tiers.begin(), tiers.end(), [](const SweepFinding& finding) {
         return finding.detail == "V4/V5:height_proxy";
     }));
+}
+
+// Independent ownership oracle for the legacy F1/F2 admission: a region takes F1 when
+// its nearest-point distance to the camera is under the F1 range, otherwise F2.
+bool RegionOwnedByF1(int rx, int rz, double camera_x, double camera_z) {
+    const double size = World::kFarLodRegionSizeMeters;
+    const double dx = std::max({rx * size - camera_x, 0.0, camera_x - (rx + 1) * size});
+    const double dz = std::max({rz * size - camera_z, 0.0, camera_z - (rz + 1) * size});
+    return std::sqrt(dx * dx + dz * dz) < 768.0;
+}
+
+SweepOptions SeamOptions(int seed) {
+    auto options = TestOptions();
+    options.seed = seed;
+    options.extent_m = 2000;
+    return options;
+}
+
+SweepSource FineTierOffsetPlane() {
+    auto source = Plane();
+    source.coarse_height = [](double, double, int spacing) {
+        return spacing == 4 ? 12.0 : 10.0;
+    };
+    return source;
+}
+
+TEST(WorldAnomalySweep, SeamProbesFollowActualTierOwnershipEdges) {
+    const auto source = FineTierOffsetPlane();
+    for (int seed = 1; seed <= 12; ++seed) {
+        const auto report = RunSweep(source, SeamOptions(seed));
+        const auto camera = report.classes[4].samples[0];
+        const int camera_rx =
+            static_cast<int>(std::floor(camera.x / World::kFarLodRegionSizeMeters));
+        const int camera_rz =
+            static_cast<int>(std::floor(camera.z / World::kFarLodRegionSizeMeters));
+        // Every edge where the owner changes between adjacent regions, from the oracle.
+        std::set<std::tuple<std::string, std::int64_t, std::int64_t>> expected;
+        for (int rz = camera_rz - 5; rz <= camera_rz + 5; ++rz) {
+            for (int rx = camera_rx - 5; rx <= camera_rx + 5; ++rx) {
+                const bool here = RegionOwnedByF1(rx, rz, camera.x, camera.z);
+                if (here != RegionOwnedByF1(rx + 1, rz, camera.x, camera.z)) {
+                    expected.insert({"region_x:F1/F2", (rx + 1) * 512LL, rz});
+                }
+                if (here != RegionOwnedByF1(rx, rz + 1, camera.x, camera.z)) {
+                    expected.insert({"region_z:F1/F2", (rz + 1) * 512LL, rx});
+                }
+            }
+        }
+        std::set<std::tuple<std::string, std::int64_t, std::int64_t>> probed;
+        std::size_t region_findings = 0;
+        for (const auto& finding : CheckFindings(report, "lod_seam_gap")) {
+            if (finding.detail.rfind("region_", 0) != 0) {
+                continue;
+            }
+            ++region_findings;
+            const bool along_x_edge = finding.detail == "region_x:F1/F2";
+            const double edge = along_x_edge ? finding.x : finding.z;
+            const double along = along_x_edge ? finding.z : finding.x;
+            EXPECT_EQ(std::fmod(edge, 512.0), 0.0) << "seed " << seed << " " << finding.detail;
+            // The probe is an odd fine vertex on the shared edge, inside one region span.
+            EXPECT_EQ(std::fmod(std::fabs(along), 8.0), 4.0) << "seed " << seed;
+            probed.insert({finding.detail,
+                           static_cast<std::int64_t>(edge),
+                           static_cast<std::int64_t>(std::floor(along / 512.0))});
+        }
+        EXPECT_EQ(region_findings, probed.size()) << "duplicate seam probe, seed " << seed;
+        EXPECT_FALSE(expected.empty()) << "seed " << seed;
+        EXPECT_EQ(probed, expected) << "seed " << seed << " camera " << camera.x << "," << camera.z;
+    }
+}
+
+TEST(WorldAnomalySweep, LiveHandoverIsProbedAtTheInnerClipNotTheF1Range) {
+    const auto source = FineTierOffsetPlane();
+    for (int seed = 1; seed <= 12; ++seed) {
+        const auto report = RunSweep(source, SeamOptions(seed));
+        const auto camera = report.classes[4].samples[0];
+        std::size_t handovers = 0;
+        for (const auto& finding : CheckFindings(report, "lod_seam_gap")) {
+            EXPECT_EQ(finding.detail.find("768"), std::string::npos) << finding.detail;
+            if (finding.detail == "full_resolution/F1@176m") {
+                ++handovers;
+                EXPECT_LE(finding.x, camera.x + 176) << "seed " << seed;
+                EXPECT_GT(finding.x, camera.x + 176 - 4) << "seed " << seed;
+            }
+        }
+        EXPECT_EQ(handovers, 1U) << "seed " << seed;
+    }
+}
+
+TEST(WorldAnomalySweep, SeamProbePlanForKnownCameraHasExactOwnershipEdges) {
+    // Camera (100, 100): region (1, 0) is 412 m away (fine tier) and region (2, 0) is 924 m
+    // away (coarse tier), so the owner changes at X = 1024, not at camera X + 768 = 868.
+    const auto probes = PlanLegacySeamProbes(100, 100);
+    const auto find = [&](const std::string& detail, double x, double z) {
+        return std::count_if(probes.begin(), probes.end(), [&](const SweepSeamProbe& probe) {
+            return probe.detail == detail && probe.x == x && probe.z == z;
+        });
+    };
+    EXPECT_EQ(find("region_x:F1/F2", 1024, 100), 1);
+    EXPECT_EQ(find("region_x:F1/F2", -1024, 100), 1);
+    // The next row clamps to its nearest odd fine vertex inside the region.
+    EXPECT_EQ(find("region_x:F1/F2", 1024, -4), 1);
+    EXPECT_EQ(find("region_z:F1/F2", 100, 1024), 1);
+    EXPECT_EQ(find("region_z:F1/F2", 516, 1024), 1);
+    for (const auto& probe : probes) {
+        if (probe.full_resolution) {
+            continue;
+        }
+        const bool x_edge = probe.detail == "region_x:F1/F2";
+        const double edge = x_edge ? probe.x : probe.z;
+        const double along = x_edge ? probe.z : probe.x;
+        const int lower = static_cast<int>(edge / 512) - 1;
+        const int row = static_cast<int>(std::floor(along / 512));
+        // Owners on either side of every probed edge differ; same-owner edges are absent.
+        const bool near_side =
+            x_edge ? RegionOwnedByF1(lower, row, 100, 100) : RegionOwnedByF1(row, lower, 100, 100);
+        const bool far_side = x_edge ? RegionOwnedByF1(lower + 1, row, 100, 100)
+                                     : RegionOwnedByF1(row, lower + 1, 100, 100);
+        EXPECT_NE(near_side, far_side) << probe.detail << " " << probe.x << "," << probe.z;
+    }
+    // The old camera-relative 768 m probe is gone; only ownership edges and the handover remain.
+    for (const auto& probe : probes) {
+        EXPECT_EQ(probe.detail.find("768"), std::string::npos) << probe.detail;
+        EXPECT_NE(probe.x, 868);
+    }
+    // The live handover sits at the 176 m inner clip, where the owner is F1.
+    ASSERT_EQ(find("full_resolution/F1@176m", 276, 100), 1);
+    const auto handover = std::find_if(
+        probes.begin(), probes.end(), [](const SweepSeamProbe& p) { return p.full_resolution; });
+    EXPECT_EQ(handover->fine_step, 4);
+    EXPECT_EQ(std::count_if(probes.begin(),
+                            probes.end(),
+                            [](const SweepSeamProbe& p) { return p.full_resolution; }),
+              1);
+}
+
+TEST(WorldAnomalySweep, SeamProbesShareTheRenderersAdmissionRule) {
+    EXPECT_EQ(World::kFarLodF1OuterRangeMeters, 768.0f);
+    EXPECT_EQ(World::kFarLodLiveInnerClipMeters, 176.0f);
+    EXPECT_EQ(World::FarLodTierForNearestDistance(767.99f), World::FarLodTier::F1);
+    EXPECT_EQ(World::FarLodTierForNearestDistance(768.0f), World::FarLodTier::F2);
+    EXPECT_EQ(World::FarLodRegionNearestDistance(1, 0, 100, 100), 412.0f);
+    EXPECT_EQ(World::FarLodRegionNearestDistance(0, 0, 100, 100), 0.0f);
+    // The renderer must call the shared predicate, not a private copy that could drift.
+    const auto read = [](const char* relative) {
+        std::ifstream stream(std::string(LUMINUMBRA_SOURCE_ROOT) + "/" + relative);
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    const auto renderer = read("src/luminumbra_client/rendering/FarLodSystem.cpp");
+    const auto header = read("src/luminumbra_client/rendering/FarLodSystem.h");
+    ASSERT_FALSE(renderer.empty());
+    ASSERT_FALSE(header.empty());
+    EXPECT_NE(renderer.find("World::FarLodTierForNearestDistance(nearest)"), std::string::npos);
+    EXPECT_NE(renderer.find("World::FarLodRegionNearestDistance(rx, rz, position.x, position.z)"),
+              std::string::npos);
+    EXPECT_EQ(renderer.find("nearest < kF1OuterRangeMeters"), std::string::npos);
+    EXPECT_NE(header.find("kFarClipInnerRadiusMeters = World::kFarLodLiveInnerClipMeters"),
+              std::string::npos);
 }
 
 TEST(WorldAnomalySweep, SeededSelectionAndUnavailableClasses) {
@@ -335,7 +519,7 @@ TEST(WorldAnomalySweep, JsonIsCanonicalPortableAndIntegerValued) {
     for (const auto* prefix : {"home", "lum", "tmp"}) {
         EXPECT_EQ(document.find(std::string("/") + prefix), std::string::npos);
     }
-    EXPECT_FALSE(std::regex_search(document, std::regex("[0-9]{2}:[0-9]{2}")));
+    EXPECT_FALSE(HasClockTime(document));
     const auto json = nlohmann::json::parse(document);
     EXPECT_EQ(json.at("schema"), "luminumbra.world_anomaly_sweep.v1");
     EXPECT_TRUE(json.at("findings")[0].at("x_mm").is_number_integer());

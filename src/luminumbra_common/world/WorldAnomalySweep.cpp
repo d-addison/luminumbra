@@ -454,34 +454,18 @@ void CheckSeams(const SweepSource& source, SweepReport& report) {
     const auto& result = report.classes[4];
     for (std::size_t i = 0; i < result.samples.size(); ++i) {
         const auto& camera = result.samples[i];
-        // Camera-relative handover snapped to the global shared edge lattice.
-        const double handover_x = std::floor((camera.x + 768) / 8) * 8;
-        const double handover_z = std::floor(camera.z / 8) * 8 + 4;
-        SeamGap(source, report, result, i, handover_x, handover_z, 4, false, "F1/F2@768m");
-        SeamGap(source,
-                report,
-                result,
-                i,
-                handover_x,
-                handover_z,
-                4,
-                false,
-                "full_resolution/F1@768m",
-                true);
-        const double edge_x =
-            std::floor(camera.x / World::kFarLodRegionSizeMeters) * World::kFarLodRegionSizeMeters;
-        const double edge_z =
-            std::floor(camera.z / World::kFarLodRegionSizeMeters) * World::kFarLodRegionSizeMeters;
-        SeamGap(source, report, result, i, edge_x, handover_z, 4, false, "region_x:F1/F2");
-        SeamGap(source,
-                report,
-                result,
-                i,
-                std::floor(camera.x / 8) * 8 + 4,
-                edge_z,
-                4,
-                true,
-                "region_z:F1/F2");
+        for (const auto& probe : PlanLegacySeamProbes(camera.x, camera.z)) {
+            SeamGap(source,
+                    report,
+                    result,
+                    i,
+                    probe.x,
+                    probe.z,
+                    probe.fine_step,
+                    probe.along_x,
+                    probe.detail,
+                    probe.full_resolution);
+        }
         for (std::size_t tier_index = 0; tier_index + 1 < World::kFarTierTable.size();
              ++tier_index) {
             const auto& tier = World::kFarTierTable[tier_index];
@@ -527,6 +511,78 @@ void SortFindings(SweepReport& report) {
                      });
 }
 } // namespace
+
+std::vector<SweepSeamProbe> PlanLegacySeamProbes(double camera_x, double camera_z) {
+    constexpr int kRegion = World::kFarLodRegionSizeMeters;
+    constexpr int kFine = World::FarLodSampleStepMeters(World::FarLodTier::F1);
+    constexpr int kCoarse = World::FarLodSampleStepMeters(World::FarLodTier::F2);
+    static_assert(kCoarse == 2 * kFine && kRegion % kCoarse == 0,
+                  "F2 vertices must be every second F1 vertex on a shared region edge");
+    // Regions farther than the F1 range plus one region from the camera region are all F2,
+    // so no ownership change can occur beyond this window.
+    constexpr int kWindow =
+        (static_cast<int>(World::kFarLodF1OuterRangeMeters) + kRegion - 1) / kRegion + 1;
+    const auto camera_xf = static_cast<float>(Checked(camera_x));
+    const auto camera_zf = static_cast<float>(Checked(camera_z));
+    const auto tier_of = [&](int rx, int rz) {
+        return World::FarLodTierForNearestDistance(
+            World::FarLodRegionNearestDistance(rx, rz, camera_xf, camera_zf));
+    };
+    const auto camera_region = [](double value) {
+        return static_cast<int>(std::floor(value / kRegion));
+    };
+    // The odd fine vertex nearest the camera along a shared edge, inside one region's span.
+    const auto along_edge = [&](double camera_value, int region) {
+        const double low = static_cast<double>(region) * kRegion + kFine;
+        const double high = static_cast<double>(region + 1) * kRegion - kFine;
+        const double odd = std::floor(camera_value / kCoarse) * kCoarse + kFine;
+        return std::clamp(odd, low, high);
+    };
+    const auto tier_name = [](World::FarLodTier tier) {
+        return tier == World::FarLodTier::F1 ? "F1" : "F2";
+    };
+    std::vector<SweepSeamProbe> probes;
+    const int center_x = camera_region(camera_x);
+    const int center_z = camera_region(camera_z);
+    for (int rz = center_z - kWindow; rz <= center_z + kWindow; ++rz) {
+        for (int rx = center_x - kWindow; rx <= center_x + kWindow; ++rx) {
+            const auto here = tier_of(rx, rz);
+            // Only edges where the renderer's owner changes are seams; equal owners share
+            // one tile grid and are never probed.
+            if (here != tier_of(rx + 1, rz)) {
+                probes.push_back({static_cast<double>(rx + 1) * kRegion,
+                                  along_edge(camera_z, rz),
+                                  kFine,
+                                  false,
+                                  false,
+                                  "region_x:F1/F2"});
+            }
+            if (here != tier_of(rx, rz + 1)) {
+                probes.push_back({along_edge(camera_x, rx),
+                                  static_cast<double>(rz + 1) * kRegion,
+                                  kFine,
+                                  true,
+                                  false,
+                                  "region_z:F1/F2"});
+            }
+        }
+    }
+    // Live meshes hand over to far geometry at the inner clip, where the far owner is the
+    // tier of the region holding that point.
+    const double handover_x =
+        std::floor((camera_x + World::kFarLodLiveInnerClipMeters) / kFine) * kFine;
+    const double handover_z = std::floor(camera_z / kFine) * kFine;
+    const auto handover_tier = tier_of(camera_region(handover_x), camera_region(handover_z));
+    probes.push_back({handover_x,
+                      handover_z,
+                      World::FarLodSampleStepMeters(handover_tier),
+                      false,
+                      true,
+                      std::string("full_resolution/") + tier_name(handover_tier) + "@" +
+                          std::to_string(static_cast<int>(World::kFarLodLiveInnerClipMeters)) +
+                          "m"});
+    return probes;
+}
 
 void ValidateSweepOptions(const SweepOptions& options) {
     if (options.seed < 0 || options.seed > 2147483615 || options.samples_per_class == 0 ||
