@@ -2111,6 +2111,9 @@ TEST(RegionalWaterPersistence, MalformedEncodedWaterIsObservedAndRefusedBeforeSi
         const bool malformed = fault != Fault::None;
         Chunk chunk({0, 0, 0});
         FillWater(chunk, 4);
+        // Complete live state: the gates below also require the flow and terrain mirrors.
+        chunk.water_flow_data.assign(16, Vec2(0.0f));
+        chunk.water_sim_terrain_height.assign(16, 1.0f);
         if (fault == Fault::OversizedGrid) {
             // One cell more than the 32 * 32 bound, with every integer grid mutually consistent.
             chunk.water_depth_mm.assign(1025u, 1000);
