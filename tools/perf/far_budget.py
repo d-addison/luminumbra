@@ -246,7 +246,7 @@ def validate_matrix(matrix):
         raise ValueError('matrix requires every world/profile/display group in canonical order')
     for world in worlds:
         exact(world, ('id', 'preset', 'preset_revision', 'preset_identity', 'content_identity',
-                      'seed', 'inputs', 'script', 'script_sha256', 'pose', 'blocked_by'), 'world')
+                      'seed', 'inputs', 'script', 'script_sha256', 'pose', 'recipe', 'blocked_by'), 'world')
         if world['preset'] != {'cave-dense': 'cave_dense', 'edited': 'default'}.get(world['id'], world['id']):
             raise ValueError('world preset differs')
         if type(world['preset_revision']) is not int or world['preset_revision'] != 8:
@@ -277,6 +277,25 @@ def validate_matrix(matrix):
         reason = world['blocked_by']
         if reason is not None and (not isinstance(reason, str) or not reason.strip() or len(reason) > 1024):
             raise ValueError('invalid dependency reason')
+        recipe = world['recipe']
+        if world['id'] == 'edited':
+            exact(recipe, ('edits',), 'recipe')
+            edits = recipe['edits']
+            if not isinstance(edits, list) or not 1 <= len(edits) <= 64:
+                raise ValueError('recipe requires 1..64 ordered edits')
+            for edit in edits:
+                exact(edit, ('op', 'x', 'y', 'z', 'radius'), 'recipe edit')
+                if edit['op'] not in ('dig', 'fill'):
+                    raise ValueError('invalid recipe operation')
+                for key in ('x', 'y', 'z'):
+                    render_contract.number(edit[key], 'recipe ' + key, -32000)
+                    if edit[key] > 32000:
+                        raise ValueError('recipe coordinate outside supported bounds')
+                render_contract.number(edit['radius'], 'recipe radius')
+                if not 0 < edit['radius'] <= 16:
+                    raise ValueError('recipe radius outside supported bounds')
+        elif recipe is not None:
+            raise ValueError('generation world cannot have a recipe')
         pose = world['pose']
         if pose is not None:
             exact(pose, ('x', 'y', 'z', 'yaw', 'pitch'), 'pose')
@@ -324,9 +343,9 @@ def dependencies(world, cell, root=ROOT):
     if cell['workload'] == 'settled':
         if world['pose'] is None:
             reasons.append('settled pose unavailable')
-    elif world['script'] is None:
+    if (cell['workload'] == 'traversal' or world['id'] == 'edited') and world['script'] is None:
         reasons.append('traversal unavailable')
-    else:
+    elif cell['workload'] == 'traversal' or world['id'] == 'edited':
         try:
             payload = read(root, world['script'], MAX_SCRIPT_BYTES)
         except FileNotFoundError:
@@ -340,6 +359,11 @@ def dependencies(world, cell, root=ROOT):
             for key in ('preset', 'preset_revision', 'preset_identity', 'content_identity', 'seed'):
                 if manifest[key] != world[key]:
                     raise ValueError('traversal fixture differs: ' + key)
+            if world['id'] == 'edited':
+                actions = [dict(op=action['name'], **dict(zip(('x', 'y', 'z'), action['position'])),
+                                radius=action['radius']) for action in manifest.get('actions', [])]
+                if manifest.get('kind') != 'edit' or actions != world['recipe']['edits']:
+                    raise ValueError('traversal actions differ from ordered recipe')
     # The current traversal reports dig/fill, not a committed authority snapshot.
     # Do not infer an issue #132 commit from a bake-generation counter alone.
     if world['id'] == 'edited':
@@ -371,6 +395,14 @@ def summarize_rows(rows):
     return result
 
 
+def eviction_order(rows):
+    """First observed eviction frames; ties do not establish horizon-first eviction."""
+    return dict(horizon_first_frame=next((row['render_frame'] for row in rows
+                                         if row['tiers'][4]['work']['evicted'] > 0), None),
+                inner_first_frame=next((row['render_frame'] for row in rows
+                                       if any(t['work']['evicted'] > 0 for t in row['tiers'][:4])), None))
+
+
 def measurements(data):
     if not isinstance(data.get('far_budget'), dict):
         raise ValueError('far budget evidence is missing')
@@ -396,7 +428,7 @@ def measurements(data):
         fills.append(dict(fill, elapsed_from_origin_ms=None if fill['completed_ms'] is None else fill['completed_ms'] - origin,
                           elapsed_from_acceptance_ms=None if accepted is None or fill['completed_ms'] is None else fill['completed_ms'] - accepted,
                           tier_elapsed_ms=[None if value is None else value - origin for value in fill['tier_completed_ms']]))
-    return dict(phases=phases, fills=fills, hitches=hitches)
+    return dict(phases=phases, fills=fills, hitches=hitches, eviction_order=eviction_order(rows))
 
 
 def evaluate(data, matrix, cell, world, traversal=None):
