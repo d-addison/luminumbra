@@ -12,7 +12,8 @@ bool NameValid(std::string_view name) {
     if (name.empty() || name.size() > 64 || name.front() == '-' || name.back() == '-')
         return false;
     bool hyphen = false;
-    for (const unsigned char c : name) {
+    for (const char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') || (c == '-' && hyphen))
             return false;
         hyphen = c == '-';
