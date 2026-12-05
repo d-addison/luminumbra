@@ -1,3 +1,4 @@
+#include "../support/UniqueTempPath.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/DiagnosticTargets.h"
@@ -6,6 +7,7 @@
 #include "rendering/Shader.h"
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/passes/GroundDecalPass.h"
+#include "rendering/passes/ParticlePass.h"
 #include "rendering/passes/PlantProcgenPass.h"
 #include <glad/glad.h>
 
@@ -318,6 +320,7 @@ protected:
             plants_.reset_shader();
             decals_.destroy_buffers();
             decals_.reset_shader();
+            ReleaseParticles();
         }
         DiagnosticInspectorFrameGl::TearDown();
     }
@@ -374,12 +377,91 @@ protected:
                           static_cast<GLsizei>(sizeof(pixels)),
                           pixels.data());
     }
+    // One additive emitter whose first particle is a billboard much larger than the
+    // 2x2 target, so every pixel is covered and the contributor plane is deterministic.
+    // The lit-scene target is a plain RGBA16F colour texture, as in the live pipeline.
+    void PrepareParticles() {
+        glGenTextures(1, &lit_texture_);
+        glBindTexture(GL_TEXTURE_2D, lit_texture_);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16F, 2, 2);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glGenFramebuffers(1, &lit_fbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, lit_fbo_);
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, lit_texture_, 0);
+        const GLenum buffer = GL_COLOR_ATTACHMENT0;
+        glDrawBuffers(1, &buffer);
+        ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
+                  static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        // Reversed-Z clear depth of zero: the soft-particle fade must not remove the fixture.
+        const float clear_depth = 0.0f;
+        glClearTexImage(gbuffer_.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &clear_depth);
+        const Luminumbra::TestSupport::ScopedTempFile emitter("particle-capture-", ".json");
+        {
+            std::ofstream out(emitter.Path());
+            out << R"({"schema":"luminumbra.particle_emitter.v1","name":"capture_fixture","type":0,)"
+                   R"("spawn_rate":400.0,"lifetime":2.0,"origin":[0,0,0],"origin_extent":[0,0,0],)"
+                   R"("base_velocity":[0,0,0],"velocity_jitter":0.0,)"
+                   R"("size_curve":[20,20,20,20,20],"color_r_curve":[1,1,1,1,1],)"
+                   R"("color_g_curve":[1,1,1,1,1],"color_b_curve":[1,1,1,1,1],)"
+                   R"("color_a_curve":[1,1,1,1,1],"atlas_layer":0,"blend":"additive"})";
+        }
+        particles_.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        particles_.init_buffers();
+        particles_ready_ = true;
+        ASSERT_TRUE(particles_.shader()->IsValid());
+        ASSERT_NE(particles_.add_emitter(emitter.Path(), {0, 0, -4}),
+                  ParticlePass::kInvalidEmitter);
+        particles_.rebuild_emitter_descriptors(1337, 120);
+        particles_.update(.25f);
+        ASSERT_GT(particles_.frame_instance_count(), 0u);
+        ctx_.lit_scene = FboHandle{lit_fbo_};
+        ctx_.point_lights = &no_lights_;
+        ctx_.sky_ambient_color = {.3f, .3f, .3f};
+    }
+    std::size_t DrawParticles() {
+        const Camera camera({0, 0, 0}, {0, 1, 0}, -90, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, lit_fbo_);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_CULL_FACE);
+        return particles_.execute(
+            ctx_, camera, ParticlePass::CallerState{.cull_enabled = GL_FALSE});
+    }
+    bool LitSceneWritten() const {
+        std::array<float, 16> pixels{};
+        glGetTextureImage(lit_texture_,
+                          0,
+                          GL_RGBA,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(pixels)),
+                          pixels.data());
+        return std::any_of(pixels.begin(), pixels.end(), [](float value) { return value > 0.0f; });
+    }
     PlantProcgenPass plants_;
     GroundDecalPass decals_;
+    ParticlePass particles_;
 
 private:
+    void ReleaseParticles() {
+        if (particles_ready_) {
+            particles_.destroy_buffers();
+            particles_.reset_shader();
+            particles_ready_ = false;
+        }
+        glDeleteFramebuffers(1, &lit_fbo_);
+        glDeleteTextures(1, &lit_texture_);
+        lit_fbo_ = 0;
+        lit_texture_ = 0;
+    }
     Camera camera_;
     bool producers_ready_ = false;
+    bool particles_ready_ = false;
+    GLuint lit_texture_ = 0;
+    GLuint lit_fbo_ = 0;
+    std::vector<PointLight> no_lights_;
 };
 } // namespace
 
@@ -426,6 +508,66 @@ TEST_F(DiagnosticInspectorContributorsGl, SnapshotRecordsPlantsAndDecalsOnSepara
             EXPECT_NEAR(color[channel], expected[channel], 1) << mode;
         }
     }
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST_F(DiagnosticInspectorContributorsGl, ParticleBatchWritesTheSnapshotContributorPlane) {
+    // The snapshot scope owns a forward target, so the particle draw's attachment must be
+    // accepted and its identity must reach every covered pixel of the separate plane.
+    ASSERT_NO_FATAL_FAILURE(BeginCapture());
+    ASSERT_NO_FATAL_FAILURE(PrepareParticles());
+    ASSERT_GT(DrawParticles(), 0u);
+    EXPECT_TRUE(LitSceneWritten());
+    auto* capture = GBufferDiagnosticCapture::Current();
+    ASSERT_NE(capture, nullptr);
+    EXPECT_FALSE(capture->attachment_failed());
+    std::array<DiagnosticId, 4> surfaces{}, contributors{};
+    ASSERT_NO_FATAL_FAILURE(ReadIdentities(false, surfaces));
+    ASSERT_NO_FATAL_FAILURE(ReadIdentities(true, contributors));
+    // Draw 1 is the seeded deferred surface; the particle batch is the next original
+    // submission, Live ownership (1) on the Forward pass (2 << 8).
+    const DiagnosticId particle{2, 2, 0, 513};
+    for (const auto& contributor : contributors) {
+        EXPECT_EQ(contributor, particle);
+    }
+    const DiagnosticId base{1, 1, 3, 257};
+    for (const auto& surface : surfaces) {
+        EXPECT_EQ(surface, base);
+    }
+    // Exact attribution replaces the contributor-only fallback, so nothing blocks coverage.
+    EXPECT_FALSE(capture->refused());
+    EXPECT_TRUE(capture->complete());
+    Pass::end_frame(frame_, ctx_);
+    ExpectReleasedProgram();
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST_F(DiagnosticInspectorContributorsGl, ParticleBatchWithoutForwardStorageNeverClaimsPixels) {
+    // Without a forward target the attachment is refused. The draw may keep its exact
+    // metadata only when it is labelled contributor-only and the capture cannot publish.
+    ASSERT_NO_FATAL_FAILURE(PrepareParticles());
+    DiagnosticTargets targets;
+    DiagnosticDrawTable table;
+    {
+        GBufferDiagnosticCapture capture(targets, table);
+        ASSERT_TRUE(capture.attach(gbuffer_, {2, 2}));
+        capture.detach();
+        ASSERT_TRUE(capture.snapshot_ready());
+        ASSERT_GT(DrawParticles(), 0u);
+        // Frame output is unchanged by the refusal.
+        EXPECT_TRUE(LitSceneWritten());
+        EXPECT_TRUE(capture.attachment_failed());
+        EXPECT_FALSE(capture.snapshot_ready());
+        EXPECT_FALSE(capture.complete());
+    }
+    const auto document = nlohmann::json::parse(table.json());
+    const auto& draws = document.at("draws");
+    ASSERT_FALSE(draws.empty());
+    for (const auto& draw : draws) {
+        EXPECT_NE(draw.at("shader_variant"), "magical_particles");
+    }
+    EXPECT_EQ(draws.back().at("shader_variant"), "magical_particles:contributor_only");
+    EXPECT_EQ(draws.back().at("pass"), DiagnosticPass::Forward);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
