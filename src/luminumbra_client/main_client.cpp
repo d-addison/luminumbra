@@ -4978,20 +4978,23 @@ int main(int argc, char* argv[]) {
             return write_report();
         }
         std::filesystem::path diagnostic_failure_image;
+        std::vector<std::filesystem::path> diagnostic_failure_sidecars;
         if (g_app.capture.frame_scan_active &&
             report == std::filesystem::path(g_app.capture.frame_scan_path)) {
             diagnostic_failure_image = report;
             diagnostic_failure_image.replace_extension(".ppm");
+            diagnostic_failure_sidecars = Luminumbra::Rendering::FrameScanCaptureSidecars(report);
         } else if (!g_app.capture.render_benchmark_screenshot.empty() &&
-                   report ==
-                       std::filesystem::path(g_app.capture.render_benchmark_screenshot + ".json")) {
+                   report == Luminumbra::Rendering::BenchmarkScreenshotFailureReport(
+                                 g_app.capture.render_benchmark_screenshot)) {
             diagnostic_failure_image =
                 std::filesystem::path(g_app.capture.render_benchmark_screenshot);
+            diagnostic_failure_sidecars = {report};
         } else {
             return write_report();
         }
         const Luminumbra::Rendering::RenderPipeline::CaptureDestinationReservation reservation(
-            renderPipeline, diagnostic_failure_image);
+            renderPipeline, diagnostic_failure_image, diagnostic_failure_sidecars);
         return reservation.acquired() && write_report();
     };
     const auto capture_failure = [&](const std::filesystem::path& report,
@@ -7119,9 +7122,14 @@ int main(int argc, char* argv[]) {
                             auto diagnostic_image =
                                 std::filesystem::path(g_app.capture.frame_scan_path);
                             diagnostic_image.replace_extension(".ppm");
+                            // The scan report and health verdict are written by this
+                            // capture too, so they are admitted and reserved with the image.
+                            const auto frame_scan_sidecars =
+                                Luminumbra::Rendering::FrameScanCaptureSidecars(
+                                    std::filesystem::path(g_app.capture.frame_scan_path));
                             const Luminumbra::Rendering::RenderPipeline::
                                 CaptureDestinationReservation destination_reservation(
-                                    renderPipeline, diagnostic_image);
+                                    renderPipeline, diagnostic_image, frame_scan_sidecars);
                             const bool destination_available = destination_reservation.acquired();
                             bool capture_finished =
                                 destination_available &&
@@ -7290,9 +7298,9 @@ int main(int argc, char* argv[]) {
                                                         health.defects.bright_speck_per_megapixel);
                                                 }
                                                 {
-                                                    std::filesystem::path hp(
-                                                        g_app.capture.frame_scan_path);
-                                                    hp.replace_extension(".health.json");
+                                                    const auto hp =
+                                                        Luminumbra::Rendering::FrameScanHealthPath(
+                                                            g_app.capture.frame_scan_path);
                                                     std::ofstream hf(
                                                         hp, std::ios::binary | std::ios::trunc);
                                                     const std::string j =
@@ -7514,8 +7522,11 @@ int main(int argc, char* argv[]) {
             bool screenshot_complete = false;
             const auto screenshot =
                 std::filesystem::path(g_app.capture.render_benchmark_screenshot);
+            // The failure report written beside the screenshot is part of this capture.
+            const std::vector<std::filesystem::path> screenshot_sidecars{
+                Luminumbra::Rendering::BenchmarkScreenshotFailureReport(screenshot)};
             const Luminumbra::Rendering::RenderPipeline::CaptureDestinationReservation
-                destination_reservation(renderPipeline, screenshot);
+                destination_reservation(renderPipeline, screenshot, screenshot_sidecars);
             const bool destination_available = destination_reservation.acquired();
             std::size_t pixel_bytes = 0;
             if (destination_available &&
@@ -7567,7 +7578,8 @@ int main(int argc, char* argv[]) {
                 LUMINUMBRA_CORE_ERROR("Benchmark capture destination occupied or inaccessible: {}",
                                       screenshot.string());
             } else if (!screenshot_complete)
-                capture_failure(g_app.capture.render_benchmark_screenshot + ".json",
+                capture_failure(Luminumbra::Rendering::BenchmarkScreenshotFailureReport(
+                                    g_app.capture.render_benchmark_screenshot),
                                 "benchmark_screenshot_incomplete",
                                 true);
         }
