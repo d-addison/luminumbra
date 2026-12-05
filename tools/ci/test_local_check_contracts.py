@@ -224,7 +224,7 @@ class RegistrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="network phase timing ") as temporary:
             script = Path(temporary) / "phase timing.cmake"
             script.write_text(
-                'cmake_minimum_required(VERSION 3.21)\n'
+                'cmake_minimum_required(VERSION 3.20)\n'
                 'string(TIMESTAMP _started "%s")\nset(_phases "")\n'
                 + helpers +
                 'run_step("Configure first" "${CMAKE_COMMAND}" -E sleep 1)\n'
@@ -245,7 +245,7 @@ class RegistrationTests(unittest.TestCase):
             self.assertGreaterEqual(total, configure)
 
             script.write_text(
-                'cmake_minimum_required(VERSION 3.21)\n' + helpers +
+                'cmake_minimum_required(VERSION 3.20)\n' + helpers +
                 'run_step("Stage broken" "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_LIST_DIR}/missing.cmake")\n',
                 encoding="utf-8")
             result = subprocess.run(["cmake", "-P", str(script)], capture_output=True, text=True)

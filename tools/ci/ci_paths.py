@@ -82,6 +82,7 @@ PYTHON_TESTS = (
     "tools/ci/test_offline_deps.py",
     "tools/ci/test_jolt_startup.py",
     "tools/ci/test_local_check_contracts.py",
+    "tools/ci/test_cmake_minimum_floor.py",
     "tools/ci/test_check_ctest_junit.py",
     "tools/ci/test_containment_link_closure.py",
     "tools/ci/test_shared_test_sources.py",
