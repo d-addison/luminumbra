@@ -226,7 +226,8 @@ std::string ReadFileBytes(const std::filesystem::path& path) {
 }
 
 // Preserve the native identity, length and mtime that publication compares.
-// Change time must still expose the tamper to digest reuse checks.
+// Only change time can still expose the tamper, and only when the write lands in a later
+// timestamp tick than the recorded version.
 bool TamperFirstBytePreservingMtime(const std::filesystem::path& path) {
     Luminumbra::Persistence::SavedInputFile::Version before{}, after{};
     bool missing = false;
@@ -3463,11 +3464,91 @@ TEST(WorldSaveRegionFormat, LoadThenSaveRewritesNoUnchangedRecord) {
     EXPECT_TRUE(errors.empty());
 }
 
+// A same-tick overwrite that restores size and mtime leaves the file version equal to the one
+// recorded with the digest. Recording a wrong digest against the file's current version is that
+// state on every host, with no dependence on the timestamp granularity of the filesystem.
+TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAtCommit) {
+    namespace P = Luminumbra::Persistence;
+    TempSaveDir save("racy_written_digest");
+    WorldStreamingState state;
+    state.get_or_create_chunk({0, 0, 0})->sdf_data.assign(17 * 17 * 17, -2.125f);
+    WorldSaveService::SaveFactsScope facts(save.path);
+    P::SaveTransaction transaction(save.path, 1, {}, &WorldSaveService::member_digest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
+    const auto region = WorldSaveService::region_file_path(save.path, 0, 0);
+    P::SavedInputFile::Version version{};
+    bool missing = false;
+    ASSERT_TRUE(WorldSaveService::artifact_version(region, version, missing));
+    ASSERT_FALSE(missing);
+    P::MemberDigest stale;
+    stale.present = true;
+    stale.bytes = 1;
+    stale.fnv64 = 0x1234;
+    transaction.remember_written_digest(region, stale, version);
+
+    const auto reads = WorldSaveService::region_read_count_for_testing();
+    std::vector<std::string> errors;
+    ASSERT_TRUE(transaction.commit(&errors)) << ::testing::PrintToString(errors);
+    EXPECT_GT(WorldSaveService::region_read_count_for_testing(), reads);
+    P::MemberDigest actual;
+    std::string error;
+    ASSERT_TRUE(
+        WorldSaveService::member_digest(save.path, "chunks/region/r.0.0.lmr", actual, error))
+        << error;
+    P::SnapshotIndex index;
+    ASSERT_TRUE(P::read_snapshot_index(save.path, index, nullptr));
+    const auto member =
+        std::find_if(index.members.begin(), index.members.end(), [](const auto& value) {
+            return value.path == "chunks/region/r.0.0.lmr";
+        });
+    ASSERT_NE(member, index.members.end());
+    EXPECT_EQ(member->bytes, actual.bytes);
+    EXPECT_EQ(member->fnv64, actual.fnv64);
+    EXPECT_NE(member->fnv64, stale.fnv64);
+}
+
+// Blocks until a file created now carries a later change time than the reference, so a write
+// after this point cannot share the reference's timestamp tick.
+bool WaitForLaterTimestampTick(const std::filesystem::path& reference,
+                               const std::filesystem::path& probe) {
+    Luminumbra::Persistence::SavedInputFile::Version base{}, current{};
+    bool missing = false;
+    if (!WorldSaveService::artifact_version(reference, base, missing) || missing)
+        return false;
+    const auto change_time = [](const Luminumbra::Persistence::SavedInputFile::Version& value) {
+        return std::pair{value[6], value[7]};
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::ofstream output(probe, std::ios::binary | std::ios::trunc);
+            output << 'p';
+        }
+        if (WorldSaveService::artifact_version(probe, current, missing) && !missing &&
+            change_time(current) > change_time(base))
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+// Digests count as settled (older than the racy window) only through the test clock offset.
 TEST(WorldSaveRegionFormat, WrittenRegionDigestIsReusedOnlyWhileItsFileVersionMatches) {
     namespace P = Luminumbra::Persistence;
-    for (int change = 0; change < 4; ++change) {
+    struct ResetClock {
+        ~ResetClock() {
+            P::detail::set_written_digest_clock_offset_for_testing(0);
+        }
+    } reset_clock;
+    constexpr std::int64_t kSettled = 3'600'000'000'000;
+    for (int change = 0; change < 5; ++change) {
         SCOPED_TRACE(change);
+        // 2 is the racy tamper: real clock, so the fresh stamp is inside the racy window and
+        // the digest is never trusted. 4 is the settled tamper: the write lands in a later tick,
+        // so the changed version alone must reject the digest.
         const bool tamper = change >= 2;
+        P::detail::set_written_digest_clock_offset_for_testing(change == 2 ? 0 : kSettled);
         TempSaveDir save("written_digest");
         WorldStreamingState state;
         const auto chunk = state.get_or_create_chunk({0, 0, 0});
@@ -3511,6 +3592,14 @@ TEST(WorldSaveRegionFormat, WrittenRegionDigestIsReusedOnlyWhileItsFileVersionMa
             ASSERT_TRUE(injected);
         }
         if (change == 2) {
+            ASSERT_TRUE(TamperFirstBytePreservingMtime(region));
+        }
+        if (change == 4) {
+            const auto probe = std::filesystem::path(save.path.string() + ".tick_probe");
+            const bool later_tick = WaitForLaterTimestampTick(region, probe);
+            std::error_code ignored;
+            std::filesystem::remove(probe, ignored);
+            ASSERT_TRUE(later_tick);
             ASSERT_TRUE(TamperFirstBytePreservingMtime(region));
         }
         const auto reads = WorldSaveService::region_read_count_for_testing();

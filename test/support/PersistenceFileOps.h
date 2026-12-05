@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 
 // Injection for deterministic sharing-violation regressions. Install before
@@ -13,4 +14,7 @@ void set_file_read_observer_for_testing(void (*observer)(const std::filesystem::
 void set_file_publication_hook_for_testing(bool (*hook)(const std::filesystem::path&, bool));
 // Counts only publishers whose nonblocking lock acquisition already failed.
 std::size_t waiting_file_publishers_for_testing(const std::filesystem::path& path);
+// Dates written-region digests as if recorded this many nanoseconds from now. Zero (the
+// default) is the real clock; a large positive offset makes fresh files count as settled.
+void set_written_digest_clock_offset_for_testing(std::int64_t nanoseconds);
 } // namespace Luminumbra::Persistence::detail
