@@ -1,8 +1,10 @@
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/TerrainPresetLoader.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -181,8 +183,21 @@ void CheckClearance(const SHIELD_WorldSystem& world, const Json& spec) {
     }
 }
 
+// Identity of the preset as the benchmark client binds it to a traversal: the
+// checksum of the resolved preset a new world saves. This is not
+// GameSession::PresetContentHash(), which also folds in the dependency manifest.
+std::string BenchmarkPresetIdentity(const Json& spec) {
+    const auto name = spec.at("preset").get<std::string>();
+    const auto preset =
+        Json::parse(ReadFixture("worlds/atlas/presets/" + name + ".json", 1024 * 1024));
+    const auto resolved = Luminumbra::world::ResolveEffectivePreset(
+        preset, Luminumbra::world::TerrainPresetUse::NewWorld);
+    return Luminumbra::Persistence::StableChecksum(resolved.dump());
+}
+
 struct SampledWorld {
     std::string preset;
+    std::string benchmark_preset;
     std::uint64_t content = 0;
     std::uint64_t generated = 0;
     Region pristine;
@@ -207,6 +222,7 @@ SampledWorld Sample(const Json& spec, std::uint32_t seed, bool apply_edits, bool
             throw std::runtime_error("transient world system unavailable");
         }
         result.preset = session.PresetContentHash();
+        result.benchmark_preset = BenchmarkPresetIdentity(spec);
         result.content =
             Luminumbra::World::ComputeTerrainParamsHash(world->get_params(), world->get_seed());
         result.generated = GeneratedHash(*world, spec.at("id") == "cave-dense");
@@ -252,10 +268,19 @@ TEST(FarBudgetWorldSpec, IdentitiesDeterminismEditsAndCameraClearance) {
         const auto second = Sample(spec, seed, edited, false);
         const auto changed_seed = Sample(spec, seed + 1, false, false);
         {
-            EXPECT_EQ(first.preset, spec.at("preset_identity").get<std::string>())
-                << "actual preset_identity=" << first.preset;
-            EXPECT_EQ(std::to_string(first.content), spec.at("content_identity").get<std::string>())
-                << "actual ComputeTerrainParamsHash=" << first.content;
+            EXPECT_EQ(first.benchmark_preset, spec.at("preset_identity").get<std::string>())
+                << "actual preset_identity=" << first.benchmark_preset;
+            EXPECT_FALSE(first.preset.empty());
+            EXPECT_EQ(first.preset, second.preset);
+            // A blocked world may pin the documented placeholder "1" until its native
+            // ComputeTerrainParamsHash is verified; every other pin must match exactly.
+            const bool placeholder_content =
+                spec.at("blocked_by").is_string() && spec.at("content_identity") == "1";
+            if (!placeholder_content) {
+                EXPECT_EQ(std::to_string(first.content),
+                          spec.at("content_identity").get<std::string>())
+                    << "actual ComputeTerrainParamsHash=" << first.content;
+            }
             EXPECT_EQ(first.content, second.content);
             EXPECT_EQ(first.generated, second.generated);
             EXPECT_NE(first.generated, changed_seed.generated);

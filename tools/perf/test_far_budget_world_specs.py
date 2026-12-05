@@ -6,6 +6,7 @@ import io
 import json
 import math
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,51 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import far_budget as budget
 import render_contract
 import run_far_budget as runner
+
+
+def preset_oracle(name):
+    """FNV-1a of the sorted compact preset JSON, as the native client binds it to a traversal."""
+    preset = json.loads((budget.ROOT / 'worlds/atlas/presets' / (name + '.json')).read_text(encoding='utf-8'))
+    identity = 14695981039346656037
+    for byte in json.dumps(preset, sort_keys=True, separators=(',', ':')).encode('utf-8'):
+        identity = ((identity ^ byte) * 1099511628211) & (2**64 - 1)
+    return f'{identity:016x}'
+
+
+def session_hash_compared_to_pin(source):
+    """True when the native spec test compares GameSession::PresetContentHash to a preset_identity pin.
+
+    That hash also folds in the dependency manifest, so it is a different value from the
+    benchmark identity the matrix and the traversal headers pin (#1877 n2 drift)."""
+    fields = set(re.findall(r'result\.(\w+)\s*=\s*session\.PresetContentHash\(\)', source))
+    return any(re.search(r'EXPECT_EQ\(\s*\w+\.' + field + r'\s*,\s*spec\.at\("preset_identity"\)', source)
+               for field in fields)
+
+
+class PresetIdentityPins(unittest.TestCase):
+    def test_every_traversal_and_matrix_pin_matches_the_preset_oracle(self):
+        seen = 0
+        for path in sorted((budget.ROOT / 'tools/perf/fixtures').glob('*.traversal')):
+            header = dict(line.split(' ', 1) for line in path.read_text(encoding='utf-8').splitlines()
+                          if line.split(' ', 1)[0] in ('preset', 'preset_identity'))
+            with self.subTest(traversal=path.name):
+                self.assertEqual(header['preset_identity'], preset_oracle(header['preset']))
+            seen += 1
+        self.assertGreaterEqual(seen, 10)
+        for world in budget.load_matrix()['worlds']:
+            with self.subTest(world=world['id']):
+                self.assertEqual(world['preset_identity'], preset_oracle(world['preset']))
+
+    def test_native_spec_test_compares_the_benchmark_identity_not_the_session_hash(self):
+        source = (budget.ROOT / 'test/common/FarBudgetWorldSpec_test.cpp').read_text(encoding='utf-8')
+        self.assertFalse(session_hash_compared_to_pin(source))
+        self.assertIn('Persistence::StableChecksum(', source)
+        client = (budget.ROOT / 'src/luminumbra_client/main_client.cpp').read_text(encoding='utf-8')
+        self.assertIn('{"preset_identity", Luminumbra::Persistence::StableChecksum(preset.dump())}', client)
+        # The pre-fix test shape must be refused.
+        old = ('result.preset = session.PresetContentHash();\n'
+               'EXPECT_EQ(first.preset, spec.at("preset_identity").get<std::string>())')
+        self.assertTrue(session_hash_compared_to_pin(old))
 
 
 class WorldSpecs(unittest.TestCase):
