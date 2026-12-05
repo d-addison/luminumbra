@@ -422,6 +422,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
           cmake -S . -B build/package-off -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"
           if (Test-Path build/package-off/CPackConfig.cmake) { throw 'binary packaging enabled while disabled' }
+          python -I -B tools/assets/acquire.py
+          if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }
           python -I -B tools/ci/rmlui_source.py init --root build/package-windows
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
           cmake -S . -B build/package-windows -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `
