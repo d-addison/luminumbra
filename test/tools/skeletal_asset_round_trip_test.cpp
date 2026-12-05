@@ -1343,7 +1343,7 @@ TEST(SkinImportQualification, NormalizedIntegerWeightsAndSixteenBitJointsAreAcce
 }
 
 TEST(SkinImportQualification, RefusesMalformedInfluencesByRuleBeforeOutput) {
-    const auto withWeights = [](std::vector<float> weights) {
+    const auto withWeights = [](const std::vector<float>& weights) {
         SkinRig rig;
         rig.weights = RawBytes(weights);
         return rig;
