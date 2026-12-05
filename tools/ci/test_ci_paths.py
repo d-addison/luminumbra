@@ -8,9 +8,12 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -318,7 +321,10 @@ class PathGateTests(unittest.TestCase):
         ), patch.object(gate.subprocess, "run") as run:
             run.return_value.returncode = 0
             self.assertEqual(gate.main(), 0)
-            run.assert_called_once_with([sys.executable, "-B", "tools/ci/test_check_docs.py"], cwd=ROOT)
+            expected = gate._python_test_argv(commands[0])
+            if os.name == "posix":
+                self.assertEqual(expected, [sys.executable, "-B", "tools/ci/test_check_docs.py"])
+            run.assert_called_once_with(expected, cwd=ROOT)
             run.return_value.returncode = 1
             self.assertEqual(gate.main(), 1)
 
@@ -889,6 +895,7 @@ class PathGateTests(unittest.TestCase):
         for test in (
             "tools/ci/test_check_pinned_source_links.py",
             "test/rendering/test_upload_budget_wiring.py",
+            "test/rendering/test_cave_flourish_world_reset_contract.py",
             "test/rendering/test_gl_name_scan_wiring.py",
             "test/tools/test_runtime_config_contract.py", "test/tools/check_profiler_contract.py",
             "test/tools/check_audio_shutdown_contract.py", "tools/ci/test_audio_propagation_metrics.py",
@@ -919,6 +926,69 @@ class PathGateTests(unittest.TestCase):
         for command in commands:
             self.assertTrue((ROOT / command[0]).is_file(), command)
 
+def wait_until_gone(pid, seconds=5.0):
+    """Whether pid is gone within seconds; a delivered SIGKILL takes a moment to take effect."""
+    deadline = time.monotonic() + seconds
+    while pid_alive(pid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+class FakeProcess:
+    """A stand-in for subprocess.Popen driven by the signals the lane delivers.
+
+    A stubborn process ignores SIGINT and SIGTERM; SIGKILL always ends it. The calls list
+    records the signals in order. wait() never sleeps: an unfinished process times out at once.
+    """
+
+    def __init__(self, stubborn=False):
+        self.stubborn = stubborn
+        self.exited = threading.Event()
+        self.calls = []
+
+    def deliver(self, name):
+        self.calls.append(name)
+        if name == "SIGKILL" or not self.stubborn:
+            self.exited.set()
+
+    def poll(self):
+        return -9 if self.exited.is_set() else None
+
+    def wait(self, timeout=None):
+        if not self.exited.is_set():
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("fake", timeout)
+            self.exited.wait(10)
+        return -9
+
+
+def fake_signals():
+    """Route the lane's signalling helpers to FakeProcess.deliver()."""
+    return (patch.object(gate, "_interrupt", lambda process: process.deliver("SIGINT")),
+            patch.object(gate, "_stop_tree",
+                         lambda process, force: process.deliver("SIGKILL" if force else "SIGTERM")))
+
+
+def pid_alive(pid):
+    """Whether pid is a live process; a zombie waiting to be reaped counts as gone."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(") ", 1)[1].split()[0]
+        return state != "Z"
+    except FileNotFoundError:
+        return False
+    except (OSError, IndexError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class PythonTestsRunnerTests(unittest.TestCase):
     """The python-tests lane runs a temp root with fake scripts, never the real list."""
 
@@ -930,6 +1000,120 @@ class PythonTestsRunnerTests(unittest.TestCase):
     def script(self, name, body):
         (self.root / name).write_text(body, encoding="utf-8")
         return (name,)
+
+    @contextlib.contextmanager
+    def break_launcher(self):
+        """Exercise the Windows launcher in real children on either platform.
+
+        POSIX has no SIGBREAK: expose SIGUSR1 under that name in the parent and
+        before the child's bootstrap executes. No mock crosses the process boundary.
+        """
+        if os.name == "nt":
+            yield
+            return
+        original_popen = subprocess.Popen
+
+        def spawn(argv, **kwargs):
+            if len(argv) > 3 and argv[2] == "-c":
+                argv = [*argv[:3], "import signal; signal.SIGBREAK = signal.SIGUSR1\n" + argv[3], *argv[4:]]
+            return original_popen(argv, **kwargs)
+
+        with patch.object(signal, "SIGBREAK", signal.SIGUSR1, create=True), \
+                patch.object(gate.subprocess, "Popen", spawn):
+            yield
+
+    def test_break_interrupt_runs_finally_in_real_buffered_child(self):
+        command = self.script("test_break.py", (
+            "import os, pathlib, signal, time\n"
+            "handler = signal.getsignal(getattr(signal, 'SIGBREAK', signal.SIGTERM))\n"
+            "assert callable(handler), 'SIGBREAK handler is not callable'\n"
+            "try:\n"
+            "    if os.name == 'nt':\n"
+            "        pathlib.Path('break.ready').write_text('ready', encoding='utf-8')\n"
+            "        time.sleep(30)\n"
+            "    else:\n"
+            "        handler(signal.SIGBREAK, None)\n"
+            "finally:\n"
+            "    print('finally ran', flush=True)\n"
+            "    pathlib.Path('break.cleaned').write_text('cleaned', encoding='utf-8')\n"
+        ))
+        with self.break_launcher():
+            if os.name == "nt":
+                code, _, out, err = self.run_real_interrupted_lane([command], ["break.ready"])
+                self.assertEqual(code, 130, out + err)
+            else:
+                processes = gate.ActiveProcesses()
+                self.addCleanup(processes.stop)
+                code, out, _ = gate._run_python_test_buffered(self.root, command, processes)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("KeyboardInterrupt", out)
+        self.assertIn("finally ran", out)
+        self.assertEqual((self.root / "break.cleaned").read_text(encoding="utf-8"), "cleaned")
+
+    def test_break_launcher_preserves_script_arguments_and_exit_codes(self):
+        (self.root / "nested").mkdir()
+        (self.root / "nested/sibling.py").write_text("VALUE = 'sibling imported'\n", encoding="utf-8")
+        arguments = ("", "--flag", "space and unicode \u00e9", "3")
+        for jobs, tail in ((1, False), (2, False), (2, True)):
+            for ending, expected in (("pass", 0), ("raise RuntimeError('failure')", 1),
+                                     ("raise SystemExit(3)", 3)):
+                with self.subTest(jobs=jobs, tail=tail, ending=ending):
+                    command = (*self.script("nested/test script.py", (
+                        "import __main__, json, os, pathlib, signal, sys\n"
+                        "import sibling\n"
+                        "handler = signal.getsignal(getattr(signal, 'SIGBREAK', signal.SIGTERM))\n"
+                        "assert callable(handler), 'SIGBREAK handler is not callable'\n"
+                        "pathlib.Path('execution.json').write_text(json.dumps([\n"
+                        "    sys.argv, __name__, __main__.__dict__ is globals(), os.getcwd(),\n"
+                        "    sys.flags.dont_write_bytecode, sys.flags.isolated, sibling.VALUE]), encoding='utf-8')\n"
+                    ) + ending + "\n"), *arguments)
+                    children = []
+                    original_popen = subprocess.Popen
+
+                    def record(argv, **kwargs):
+                        child = original_popen(argv, **kwargs)
+                        children.append(child)
+                        self.addCleanup(self.reap_child, child)
+                        return child
+
+                    with patch.object(gate.subprocess, "Popen", record), self.break_launcher(), \
+                            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        code = gate.run_python_tests(self.root, [command], jobs, (command,) if tail else ())
+                    self.assertEqual(code, int(expected != 0))
+                    self.assertEqual([child.returncode for child in children], [expected])
+                    self.assertEqual(json.loads((self.root / "execution.json").read_text(encoding="utf-8")), [
+                        list(command), "__main__", True, str(self.root), 1, 0, "sibling imported",
+                    ])
+                    self.assertFalse((self.root / "nested/__pycache__").exists())
+
+    def test_break_launcher_reports_missing_and_invalid_scripts(self):
+        self.script("invalid.py", "this is not valid Python!\n")
+        for name in ("missing.py", "invalid.py"):
+            with self.subTest(name=name), self.break_launcher():
+                processes = gate.ActiveProcesses()
+                self.addCleanup(processes.stop)
+                code, out, _ = gate._run_python_test_buffered(self.root, (name,), processes)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("SyntaxError" if name == "invalid.py" else "No such file", out)
+
+    @unittest.skipUnless(hasattr(sys.flags, "safe_path"),
+                         "sys.flags.safe_path and PYTHONSAFEPATH need Python 3.11+")
+    def test_break_launcher_preserves_safe_path(self):
+        command = self.script("test_safe_path.py", (
+            "import json, pathlib, sys\n"
+            "pathlib.Path('safe-path.json').write_text(json.dumps([\n"
+            "    sys.argv, sys.path, sys.flags.safe_path, sys.flags.isolated]), encoding='utf-8')\n"
+        ))
+        with patch.dict(os.environ, PYTHONSAFEPATH="1"):
+            baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
+                                      capture_output=True, text=True, check=False)
+            self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
+            expected = json.loads((self.root / "safe-path.json").read_text(encoding="utf-8"))
+            for jobs in (1, 2):
+                with self.subTest(jobs=jobs), self.break_launcher(), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(gate.run_python_tests(self.root, [command], jobs), 0)
+                self.assertEqual(json.loads((self.root / "safe-path.json").read_text(encoding="utf-8")), expected)
 
     def barrier_pair(self):
         # Each script creates its own marker, then waits for the other's. Both can
@@ -1038,6 +1222,438 @@ class PythonTestsRunnerTests(unittest.TestCase):
             code = gate.run_python_tests(self.root, commands, 3, serial_only=gate.PYTHON_TESTS_SERIAL_ONLY)
         self.assertEqual(code, 0, out.getvalue() + err.getvalue())
         self.assertEqual(log.read_text().split()[-1], "solo")
+
+    def run_interrupted_lane(self, names, serial_only=(), stubborn=(), jobs=2):
+        """Run a fake lane whose first batch is interrupted once the first `jobs` tests are active."""
+        failsafe = 10  # Only bounds a broken run; a working interrupt never waits on it.
+        started, processes_by_name, ready = [], {}, {name: threading.Event() for name in names}
+        lock = threading.Lock()
+
+        def runner(root, command, processes):
+            name = command[0]
+            with lock:
+                started.append(name)
+            process = FakeProcess(stubborn=name in stubborn)
+            processes_by_name[name] = process
+            processes.register(process)
+            try:
+                ready[name].set()
+                process.exited.wait(failsafe)
+            finally:
+                processes.release(process)
+            return -15, "", 0.0
+
+        def interrupting_as_completed(futures):
+            for name in names[:jobs]:
+                self.assertTrue(ready[name].wait(failsafe), name)
+            raise KeyboardInterrupt
+            yield  # pragma: no cover - makes this a generator like as_completed
+
+        out, err = io.StringIO(), io.StringIO()
+        threads_before = threading.active_count()
+        interrupt_patch, stop_patch = fake_signals()
+        with patch.object(gate, "_run_python_test_buffered", runner), \
+                patch.object(gate, "as_completed", interrupting_as_completed), \
+                interrupt_patch, stop_patch, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.run_python_tests(self.root, [(name,) for name in names], jobs,
+                                         serial_only=tuple((name,) for name in serial_only))
+        # The pool was joined: no worker thread outlives the call.
+        self.assertEqual(threading.active_count(), threads_before)
+        return code, sorted(started), processes_by_name, out.getvalue(), err.getvalue()
+
+    def test_interrupt_cancels_queued_tests_and_reaps_active_processes(self):
+        code, started, processes, out, err = self.run_interrupted_lane(
+            ["a", "b", "c", "d", "e", "solo"], serial_only=("solo",))
+        self.assertEqual(code, gate.INTERRUPTED_EXIT_CODE)
+        self.assertEqual(code, 130)
+        # Only the two active tests ever started: the queued ones were cancelled and
+        # the serial-only test never ran.
+        self.assertEqual(started, ["a", "b"])
+        # A process that exits on the graceful interrupt is never sent SIGTERM; only the
+        # final sweep of its process group follows.
+        for name in ("a", "b"):
+            self.assertEqual(processes[name].calls, ["SIGINT", "SIGKILL"], name)
+        self.assertIn("interrupted", err)
+        self.assertNotIn("Slowest python test files", out)
+        self.assertNotIn("failed:", err)
+
+    def test_interrupt_kills_a_process_that_ignores_terminate(self):
+        code, started, processes, out, err = self.run_interrupted_lane(["a", "b", "c"], stubborn=("a",))
+        self.assertEqual(code, 130)
+        self.assertEqual(started, ["a", "b"])
+        self.assertEqual(processes["a"].calls, ["SIGINT", "SIGTERM", "SIGKILL"])
+        self.assertEqual(processes["b"].calls, ["SIGINT", "SIGKILL"])
+
+    def test_interrupt_in_serial_only_tail_exits_130(self):
+        def runner(root, command, processes):
+            if command == ("solo",):
+                raise KeyboardInterrupt
+            return 0, "ok\n", 0.0
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(gate, "_run_python_test_buffered", runner), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.run_python_tests(self.root, [("a",), ("solo",)], 2, serial_only=(("solo",),))
+        self.assertEqual(code, 130)
+        self.assertIn("Finished: a: ok", out.getvalue())
+        self.assertNotIn("Slowest python test files", out.getvalue())
+
+    def test_process_registered_after_interrupt_is_terminated_and_refused(self):
+        processes = gate.ActiveProcesses()
+        processes.stop()
+        late = FakeProcess()
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch, self.assertRaises(gate.LaneInterrupted):
+            processes.register(late)
+        self.assertEqual(late.exited.is_set(), True)
+        self.assertEqual(late.calls, ["SIGINT", "SIGKILL"])
+
+    def test_released_process_is_not_terminated_by_stop(self):
+        processes = gate.ActiveProcesses()
+        finished = FakeProcess()
+        processes.register(finished)
+        finished.exited.set()
+        finished.wait()
+        processes.release(finished)
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch:
+            processes.stop()
+        self.assertEqual(finished.calls, [])
+
+    def test_release_keeps_a_running_process_registered(self):
+        processes = gate.ActiveProcesses()
+        child = FakeProcess(stubborn=True)
+        processes.register(child)
+        processes.release(child)
+        self.assertEqual(processes._active, {child})
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch:
+            processes.stop(0.0)
+        self.assertEqual(child.calls, ["SIGINT", "SIGTERM", "SIGKILL"])
+        self.assertEqual(processes._active, set())
+
+    def test_reap_timeout_retains_target_for_repeated_stop(self):
+        processes = gate.ActiveProcesses()
+        child = FakeProcess(stubborn=True)
+        processes.register(child)
+        with patch.object(gate, "_interrupt"), patch.object(gate, "_stop_tree"), \
+                patch.object(gate, "_wait_all", return_value=[child]), \
+                patch.object(child, "wait", side_effect=subprocess.TimeoutExpired("fake", gate.REAP_SECONDS)):
+            processes.stop(0.0)
+        self.assertEqual(processes._active, {child})
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch, patch.object(gate, "_wait_all", wraps=gate._wait_all) as waits:
+            processes.stop()
+        self.assertTrue(all(call.args[1] == 0.0 for call in waits.call_args_list))
+        self.assertEqual(child.calls, ["SIGINT", "SIGTERM", "SIGKILL"])
+        self.assertEqual(processes._active, set())
+
+    def test_late_registration_interrupted_during_cleanup_keeps_ownership_until_reap(self):
+        processes = gate.ActiveProcesses()
+        processes.stop()
+        child = FakeProcess(stubborn=True)
+        registered = []
+        original_wait = child.wait
+
+        def wait(timeout=None):
+            registered.append(child in processes._active)
+            return original_wait(timeout=timeout)
+
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch, patch.object(child, "wait", wait), \
+                patch.object(gate, "_wait_all", side_effect=KeyboardInterrupt("late cleanup")), \
+                self.assertRaisesRegex(KeyboardInterrupt, "late cleanup"):
+            processes.register(child)
+        self.assertEqual(registered, [True])
+        self.assertEqual(child.calls, ["SIGINT", "SIGKILL"])
+        self.assertEqual(processes._active, set())
+
+    # ---- Real processes: the interrupt must reach the whole tree of each test. ----
+
+    POSIX_ONLY = unittest.skipUnless(os.name == "posix", "process groups and signals are POSIX only")
+
+    def reap_child(self, process):
+        """Keep a failing regression from leaving its real child or output pipe behind."""
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
+
+    def test_second_interrupt_during_grace_kills_and_reaps_all_targets(self):
+        for phase in ("interrupt", "terminate"):
+            with self.subTest(phase=phase):
+                self.assert_interrupted_grace_reaps_targets(phase)
+
+    def assert_interrupted_grace_reaps_targets(self, phase):
+        processes = gate.ActiveProcesses()
+        children = []
+        body = (
+            "import signal, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "if hasattr(signal, 'SIGBREAK'):\n"
+            "    signal.signal(signal.SIGBREAK, signal.SIG_IGN)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        for _ in range(2):
+            child = subprocess.Popen([sys.executable, "-I", "-B", "-c", body],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     **gate._new_group_kwargs())
+            self.addCleanup(self.reap_child, child)
+            children.append(child)
+            processes.register(child)
+            self.assertEqual(child.stdout.readline().strip(), b"ready")
+
+        registered_during_grace = []
+        registered_during_reap = []
+        killed = []
+        original_stop = gate._stop_tree
+
+        def interrupted_wait(targets, timeout):
+            registered_during_grace.append(set(processes._active))
+            if phase == "terminate" and len(registered_during_grace) == 1:
+                return targets
+            raise KeyboardInterrupt("second interrupt")
+
+        def stop_tree(child, force):
+            if force:
+                killed.append(child)
+            original_stop(child, force)
+
+        def observe_wait(child, original):
+            def wait(timeout=None):
+                self.assertEqual(set(killed), set(children), "reaping started before all trees were killed")
+                registered_during_reap.append(child in processes._active)
+                return original(timeout=timeout)
+            return wait
+
+        with contextlib.ExitStack() as stack:
+            for child in children:
+                stack.enter_context(patch.object(child, "wait", observe_wait(child, child.wait)))
+            stack.enter_context(patch.object(gate, "_wait_all", interrupted_wait))
+            stack.enter_context(patch.object(gate, "_stop_tree", stop_tree))
+            with self.assertRaisesRegex(KeyboardInterrupt, "second interrupt"):
+                processes.stop()
+        self.assertTrue(all(child.returncode is not None for child in children),
+                        "the second interrupt left a child running or unreaped")
+        self.assertEqual(registered_during_grace, [set(children)] * (1 if phase == "interrupt" else 2))
+        self.assertEqual(registered_during_reap, [True, True])
+        self.assertEqual(processes._active, set())
+        for child in children:
+            self.assertFalse(pid_alive(child.pid), "a child survived cleanup")
+
+    def test_reader_start_failure_still_terminates_and_reaps_test(self):
+        for failure in (RuntimeError, KeyboardInterrupt):
+            for boundary in ("construct", "start", "started"):
+                for tail in (False, True):
+                    with self.subTest(failure=failure.__name__, boundary=boundary, tail=tail):
+                        self.assert_reader_failure_reaps_test(failure, boundary, tail)
+
+    def assert_reader_failure_reaps_test(self, failure, boundary, tail):
+        command = self.script("test_reader_start.py", "import time\ntime.sleep(30)\n")
+        children = []
+        original_popen = subprocess.Popen
+        original_init = threading.Thread.__init__
+        original_start = threading.Thread.start
+
+        def spawn(*args, **kwargs):
+            child = original_popen(*args, **kwargs)
+            # Windows tree cleanup also spawns taskkill, which owns its own wait.
+            if kwargs.get("cwd") == self.root:
+                children.append(child)
+                self.addCleanup(self.reap_child, child)
+            return child
+
+        def initialize(thread, *args, **kwargs):
+            if boundary == "construct" and kwargs.get("daemon"):
+                raise failure("reader start failed")
+            original_init(thread, *args, **kwargs)
+
+        def start(thread):
+            if boundary in ("start", "started") and thread.daemon:
+                if boundary == "started":
+                    original_start(thread)
+                raise failure("reader start failed")
+            return original_start(thread)
+
+        with patch.object(gate.subprocess, "Popen", spawn), \
+                patch.object(threading.Thread, "__init__", initialize), \
+                patch.object(threading.Thread, "start", start), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            serial_only = (command,) if tail else ()
+            if failure is KeyboardInterrupt:
+                self.assertEqual(gate.run_python_tests(self.root, [command], 2, serial_only), 130)
+            else:
+                with self.assertRaisesRegex(failure, "reader start failed"):
+                    gate.run_python_tests(self.root, [command], 2, serial_only)
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].returncode,
+                             "reader-start failure left the test running or unreaped")
+
+    def interrupt_once_started(self, markers, failsafe=30.0):
+        """An as_completed stand-in that raises KeyboardInterrupt once every marker file exists."""
+        def interrupting_as_completed(futures):
+            deadline = time.monotonic() + failsafe
+            while not all((self.root / marker).exists() for marker in markers):
+                self.assertLess(time.monotonic(), deadline, f"{markers} never appeared")
+                time.sleep(0.02)
+            raise KeyboardInterrupt
+            yield  # pragma: no cover - makes this a generator like as_completed
+        return interrupting_as_completed
+
+    def run_real_interrupted_lane(self, commands, markers, jobs=2):
+        out, err = io.StringIO(), io.StringIO()
+        begin = time.monotonic()
+        with patch.object(gate, "as_completed", self.interrupt_once_started(markers)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.run_python_tests(self.root, commands, jobs)
+        return code, time.monotonic() - begin, out.getvalue(), err.getvalue()
+
+    def kill_leftovers(self, *names):
+        """Clean up after a broken run, so a red test does not leave writers behind."""
+        for name in names:
+            path = self.root / name
+            if path.exists():
+                with contextlib.suppress(ValueError, OSError):
+                    os.kill(int(path.read_text(encoding="utf-8")), signal.SIGKILL)
+
+    @POSIX_ONLY
+    def test_interrupt_stops_descendants_that_hold_the_output_pipe(self):
+        # The test starts a continuous file writer in its own process group. The writer
+        # inherits the captured stdout, which on the old code kept the lane hanging after the
+        # test was terminated, and survived it.
+        script = self.script("test_tree.py", (
+            "import pathlib, subprocess, sys, time\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "writer = subprocess.Popen([sys.executable, '-c',\n"
+            "    'import sys, time\\n'\n"
+            "    'out = open(sys.argv[1], \"a\", encoding=\"utf-8\")\\n'\n"
+            "    'for _ in range(400):\\n'\n"
+            "    '    out.write(\"x\"); out.flush(); time.sleep(0.05)\\n',\n"
+            "    str(root / 'writer.out')])\n"
+            "(root / 'writer.pid').write_text(str(writer.pid), encoding='utf-8')\n"
+            "while not (root / 'writer.out').exists() or not (root / 'writer.out').stat().st_size:\n"
+            "    time.sleep(0.02)\n"
+            "(root / 'tree.up').write_text('x', encoding='utf-8')\n"
+            "time.sleep(60)\n"))
+        self.addCleanup(self.kill_leftovers, "writer.pid")
+        code, elapsed, out, err = self.run_real_interrupted_lane([script], ["tree.up", "writer.pid"], jobs=2)
+        self.assertEqual(code, 130, out + err)
+        self.assertLess(elapsed, 15.0, "the interrupt waited on the writer holding the pipe")
+        writer = int((self.root / "writer.pid").read_text(encoding="utf-8"))
+        self.assertTrue(wait_until_gone(writer), "the descendant outlived the interrupt")
+        size = (self.root / "writer.out").stat().st_size
+        time.sleep(0.3)
+        self.assertEqual((self.root / "writer.out").stat().st_size, size, "the writer kept writing")
+
+    @POSIX_ONLY
+    def test_interrupt_lets_test_cleanup_run_before_any_kill(self):
+        # The test owns a detached tree (its own session, so no group signal reaches it)
+        # and stops it from a KeyboardInterrupt handler that takes a moment. The handler
+        # must run to the end: it is the only thing that can stop the detached tree.
+        script = self.script("test_cleanup.py", (
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "detached = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            "    start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "(root / 'detached.pid').write_text(str(detached.pid), encoding='utf-8')\n"
+            "(root / 'cleanup.up').write_text('x', encoding='utf-8')\n"
+            "try:\n"
+            "    time.sleep(60)\n"
+            "except KeyboardInterrupt:\n"
+            "    (root / 'cleanup.began').write_text('x', encoding='utf-8')\n"
+            "    time.sleep(0.6)\n"
+            "    os.killpg(detached.pid, signal.SIGKILL)\n"
+            "    detached.wait()\n"
+            "    (root / 'cleanup.done').write_text('x', encoding='utf-8')\n"))
+        self.addCleanup(self.kill_leftovers, "detached.pid")
+        code, elapsed, out, err = self.run_real_interrupted_lane([script], ["cleanup.up", "detached.pid"])
+        self.assertEqual(code, 130, out + err)
+        self.assertTrue((self.root / "cleanup.began").exists(), "the test never saw the interrupt")
+        self.assertTrue((self.root / "cleanup.done").exists(), "the test was killed during its cleanup")
+        self.assertTrue(wait_until_gone(int((self.root / "detached.pid").read_text(encoding="utf-8"))))
+        self.assertLess(elapsed, 20.0)  # Only bounds a hang; cleanup.done proves no early kill.
+
+    @POSIX_ONLY
+    def test_cancelling_many_stubborn_processes_waits_for_one_shared_deadline(self):
+        count, grace = 6, 2.0
+        stubborn = (
+            "import pathlib, signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "pathlib.Path(sys.argv[1]).write_text('x', encoding='utf-8')\n"
+            "time.sleep(60)\n")
+        processes = gate.ActiveProcesses()
+        started = []
+        for index in range(count):
+            marker = self.root / f"stubborn{index}.up"
+            process = subprocess.Popen([sys.executable, "-c", stubborn, str(marker)],
+                                       stdin=subprocess.DEVNULL, start_new_session=True)
+            self.addCleanup(process.kill)
+            processes.register(process)
+            started.append((process, marker))
+        for _, marker in started:
+            deadline = time.monotonic() + 30
+            while not marker.exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+        begin = time.monotonic()
+        processes.stop(grace)
+        elapsed = time.monotonic() - begin
+        for process, _ in started:
+            self.assertIsNotNone(process.poll(), "a process was left running")
+        # One grace for SIGINT, one for SIGTERM, then the kill; one grace per process would
+        # take count * grace for each phase, at least 12 seconds here.
+        self.assertGreaterEqual(elapsed, grace)
+        self.assertLess(elapsed, 2 * grace + 4.0, f"{elapsed:.1f}s is not one shared deadline")
+
+    @POSIX_ONLY
+    def test_a_descendant_holding_the_pipe_does_not_hang_a_finished_test(self):
+        # The test exits at once but leaves a writer in its group that keeps the pipe open.
+        script = self.script("test_leaky.py", (
+            "import pathlib, subprocess, sys\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "leaked = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "(root / 'leaked.pid').write_text(str(leaked.pid), encoding='utf-8')\n"
+            "print('test body done')\n"))
+        self.addCleanup(self.kill_leftovers, "leaked.pid")
+        begin = time.monotonic()
+        with patch.object(gate, "PIPE_DRAIN_SECONDS", 0.5):
+            code, out, err = self.run_lane([script], "--jobs", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertLess(time.monotonic() - begin, 20.0)
+        self.assertIn("test body done", out)
+        self.assertTrue(wait_until_gone(int((self.root / "leaked.pid").read_text(encoding="utf-8"))))
+
+    @POSIX_ONLY
+    def test_a_detached_descendant_holding_the_pipe_cannot_hang_the_lane(self):
+        # A descendant that left the group (setsid) cannot be signalled by the lane. The
+        # output is then reported as read so far instead of waiting for it.
+        script = self.script("test_escapee.py", (
+            "import pathlib, subprocess, sys\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "escapee = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            "    start_new_session=True)\n"
+            "(root / 'escapee.pid').write_text(str(escapee.pid), encoding='utf-8')\n"
+            "print('test body done')\n"))
+        self.addCleanup(self.kill_leftovers, "escapee.pid")
+        begin = time.monotonic()
+        with patch.object(gate, "PIPE_DRAIN_SECONDS", 0.3), patch.object(gate, "PIPE_ABANDON_SECONDS", 0.3):
+            code, out, err = self.run_lane([script], "--jobs", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertLess(time.monotonic() - begin, 20.0)
+        self.assertIn("test body done", out)
+        self.assertIn("output truncated", out)
+
+    def test_serial_mode_does_not_catch_interrupts(self):
+        with patch.object(gate.subprocess, "run", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            gate.run_python_tests(self.root, [("a",)], 1)
 
     def test_serial_only_entries_are_real_commands(self):
         commands = gate.python_test_commands(ROOT)
