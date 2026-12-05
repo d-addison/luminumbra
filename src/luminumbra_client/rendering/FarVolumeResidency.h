@@ -110,7 +110,10 @@ using FarVolumeAuthorityProducer = std::function<std::optional<World::FarVolumeA
 // No callback may re-enter controller methods or require owner-thread service.
 // Destroy/drain before destroying world authority; GPU context/memory live until
 // controller destruction completes. Explicit estimates enable prospective
-// eviction; actual atomic admission can still refuse, with no automatic retry.
+// eviction; a build's actual atomic admission can still refuse, with no retry.
+// Camera motion orders only work that fits. Evictions and budget refusals are
+// taken once nothing in the tier fits, by geometric distance then key, so the
+// latched set is independent of motion. Only settled residents are evicted.
 class FarVolumeResidency {
 public:
     FarVolumeResidency(JobSystem& jobs,
@@ -155,6 +158,8 @@ private:
         FarVolumeEligibility eligibility = FarVolumeEligibility::Wanted;
         std::optional<FarVolumeQueueCompletion> completion;
         FarVolumeUploadedTile uploaded;
+        std::uint64_t lent_gpu_bytes = 0;
+        FarVolumeEligibility eligibility_before_lending = FarVolumeEligibility::Wanted;
         double distance = 0, eviction_distance = 0;
     };
     struct Tier {
@@ -169,10 +174,13 @@ private:
         World::FarVolumeChargedResource resource;
         std::pmr::vector<Entry> entries;
         // First entry_slots indices are sorted live descriptors; the second half
-        // holds at most entry_slots incoming positions during admission.
+        // holds at most entry_slots incoming positions during admission, and
+        // between admissions the frame's eviction order.
         std::pmr::vector<std::size_t> key_index;
         std::size_t index_count = 0;
         std::pmr::vector<std::size_t> order;
+        bool eviction_sorted = false;
+        std::span<const std::size_t> EvictionOrder();
         FarVolumeBuildQueue queue;
         std::size_t completion_slots;
     };
@@ -180,10 +188,24 @@ private:
     void CheckOwner() const;
     Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr);
     const Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr) const;
+    // Transaction: victims are selected against one charge snapshot. A refusal
+    // or a null result changes nothing. Charges are lent while GPU objects stay
+    // alive and charged; the first spend of a lent byte destroys every lent
+    // victim first, so live memory never exceeds the charges. A refusal before
+    // that point restores ownership; after it the victims are evicted.
+    template<typename Operation>
     bool Headroom(std::size_t tier,
                   std::uint64_t bytes,
-                  const World::FarTileKey& preserve,
-                  FarVolumeFrameResult& result);
+                  const Entry& target,
+                  FarVolumeFrameResult* result,
+                  std::uint64_t expected,
+                  const Operation& operation);
+    bool StartBuild(Entry&,
+                    std::size_t held,
+                    const FarVolumeAuthorityProducer&,
+                    FarVolumeFrameResult&,
+                    World::FarVolumeMemoryLease*,
+                    World::FarVolumeMemoryPool::Prepayment*);
     void Reject(Entry&, FarVolumeFrameResult&);
     World::FarVolumeTierMemory& memory_;
     const std::thread::id owner_ = std::this_thread::get_id();

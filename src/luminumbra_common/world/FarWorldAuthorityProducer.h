@@ -3,6 +3,7 @@
 #include "FarFrozenObservation.h"
 #include "FarVolumeMemory.h"
 #include "FarWorldAuthorityChanges.h"
+#include "StreamingBounds.h"
 #include "persistence/WorldSaveService.h"
 #include <array>
 #include <bitset>
@@ -20,6 +21,10 @@ namespace Luminumbra::World {
 class FarWorldAuthorityProducer final {
 public:
     static constexpr std::size_t kSlots = 512;
+    // Chunk membership is independent of the tile/window envelope.
+    // Residents obey the streaming budget; parked chunks obey kMaxParkedChunks,
+    // which the world enforces at every parking site.
+    static constexpr std::size_t kMaxIndexRecords = kMaxResidentAndParkedChunks;
     struct Limits {
         std::size_t index_records = 0;
         std::uint64_t copy_bytes = 0;
@@ -57,6 +62,9 @@ public:
     struct Counters {
         std::uint64_t tick_items = 0, query_items = 0;
         std::uint64_t copied_records = 0, copied_bytes = 0, dirty_overflows = 0;
+        // Records touched, including skip landings. For each query, index_visited
+        // delta <= matched records + sum over windows of (max_x - min_x + 1).
+        std::uint64_t index_visited = 0;
     };
     struct CaptureClock {
         std::uint64_t (*now)(const void*) noexcept = nullptr;

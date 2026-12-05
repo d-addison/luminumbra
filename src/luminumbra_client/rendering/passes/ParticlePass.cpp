@@ -150,6 +150,32 @@ struct ParticlePass::ActiveSlots {
 ParticlePass::ParticlePass() = default;
 ParticlePass::~ParticlePass() = default;
 
+std::size_t ParticlePass::live_precipitation_particle_count() const {
+    if (m_live_count == 0) {
+        return 0;
+    }
+    std::array<std::size_t, 3> indices{kMaxEmitters, kMaxEmitters, m_splash_emitter_index};
+    // Ownership lookup is bounded by kMaxEmitters and the two precipitation ids.
+    for (std::size_t index = 0; index < m_active_emitters.size(); ++index) {
+        for (std::size_t kind = 0; kind < m_precip_emitters.size(); ++kind) {
+            if (m_precip_emitters[kind] != kInvalidEmitter &&
+                m_active_emitters[index].id == m_precip_emitters[kind]) {
+                indices[kind] = index;
+            }
+        }
+    }
+    std::size_t count = 0;
+    // Visit only live slots, bounded by kMaxInstances, without copying particle state.
+    for (auto slot = m_active_slots->next(0); slot < kMaxInstances;
+         slot = m_active_slots->next(slot + 1)) {
+        const auto owner = m_particles[slot].emitter_index;
+        if (owner == indices[0] || owner == indices[1] || owner == indices[2]) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 std::vector<ParticlePass::LiveParticleState> ParticlePass::live_particle_states() const {
     std::vector<LiveParticleState> states;
     states.reserve(m_live_count);
@@ -172,7 +198,6 @@ void ParticlePass::init_shader(const std::filesystem::path& root_path) {
     m_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/magical_particles.vert").string().c_str(),
         (root_path / "res/shaders/magical_particles.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.particles");
     // validate the soft-particle depth sampler against the registry.
     if (m_shader && m_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("magical_particles");
@@ -190,8 +215,9 @@ void ParticlePass::init_buffers() {
     m_live_count = 0;
 
     glGenVertexArrays(1, &m_vao);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "particles.vao");
+
     glBindVertexArray(m_vao);
+    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "particles.vao");
 
     const GLbitfield storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord));
@@ -830,6 +856,8 @@ void ParticlePass::update(float dt) {
         }
     }
 
+    // Splash spawning updates this count, including ring-slot eviction.
+    m_live_count = live;
     // Emit splash bursts for this frame's impacts (bounded; a few particles each).
     if (!impacts.empty() && m_splash_emitter_index != kNoSplashEmitter) {
         ActiveEmitter& splash = m_active_emitters[m_splash_emitter_index];
@@ -840,7 +868,6 @@ void ParticlePass::update(float dt) {
         }
     }
 
-    m_live_count = live;
     m_frame_instance_count = written;
 }
 

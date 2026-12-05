@@ -57,7 +57,7 @@ override declarations.
 Example fixed view (the shader-state checks remain optional for v3):
 
 ```sh
-build/debug/bin/luminumbra_client_app --no-audio \
+build/debug/bin/luminumbra_client_app --no-audio --hidden-window \
   --render-benchmark build/quality.json --render-benchmark-schema v3 \
   --capture-size 3440x1440 --perf-profile quality \
   --render-benchmark-warmup 400 --render-benchmark-frames 240
@@ -178,6 +178,17 @@ and submission refusal. Subsequent mode or reason changes and submission
 suppression/refusal transitions log once per transition. Coverage settling alone
 does not generate a mode-transition log. SLOWFRAME lines include these far-mode
 fields and the settled flag.
+
+`far_world.diagnostics_binding` records diagnostics enablement, attempt, attachment,
+refusal name/error and world epoch separately from per-frame selection refusal.
+With `--far-ladder-diagnostics` active, validation fails if no measured frame has
+effective Ladder, and includes the binding refusal or reports its absence; this
+check applies even without `--ladder-baseline`. The request is detected from
+`debug_overrides.active` or, for v2 captures that omit `debug_overrides`, from
+a `diagnostics_binding` with any of `enabled`, `attempted`, `attached` or
+`refused` true or a non-empty `error`. A binding that contradicts the engine
+lifecycle (`attempted` without `enabled`, `attached` or `refused` without
+`attempted`, or both `attached` and `refused`) is refused as invalid.
 
 Any run submitted as a **Ladder baseline** must use `--ladder-baseline`:
 
@@ -546,7 +557,7 @@ Owner-machine example, with `BENCHMARK_OUTPUT` set to a directory outside the
 checkout:
 
 ```sh
-build/debug/bin/luminumbra_client_app --no-audio \
+build/debug/bin/luminumbra_client_app --no-audio --hidden-window \
   --render-benchmark "$BENCHMARK_OUTPUT/edit.json" --render-benchmark-schema v4 \
   --capture-size 3440x1440 --perf-profile quality \
   --render-benchmark-warmup 400 --traversal tools/perf/fixtures/edit.traversal
@@ -678,6 +689,13 @@ before removing its lock. Aggregate publication uses a sibling temporary file
 and atomic replacement. Prior aggregates and selected cells' captures, verdicts,
 retained captures and receipts are set aside as `.prev-<n>`, including for cells
 that have become unready. An unevaluated cell reports no capture or adapter.
+
+Every native client cell is launched with `--hidden-window`, so qualification and
+far-budget captures never open a visible window on the host. The matrix command
+builder always emits the flag, and the runners refuse to launch a native client
+whose argv lacks it. The Python CI lane also runs
+`tools/ci/check_client_hidden_window.py`, which fails on any client command line in
+`docs/`, `tools/` or a top-level Markdown file that omits the flag.
 
 `--host-record <staged-host.json>` validates Windows OS, PowerShell and GPU driver
 identity before execution, then publishes `host.json` with the aggregate under
@@ -1246,3 +1264,51 @@ an incomplete result, writes a failed capture record where applicable, and exits
 standalone captures with a nonzero status. The existing frame-scan watchdog remains
 in effect. AOV observations are capped at the requested warmup plus measured frames
 and one capture frame (at most 8192 records); settling retries do not append records.
+
+## Continuous per-pass GPU timing (issue #1413)
+
+`--gpu-pass-timing` enables opt-in per-pass GPU timing outside the benchmark. It is off by
+default; when off, no extra GL queries are issued and the render path is unchanged. When on,
+the renderer brackets each pass with GL timestamp queries held in a four-frame ring and reads
+results back without waiting: a result is read only after the driver reports it available, and
+a frame whose results are still pending when its slot is reused is dropped, never waited on.
+
+The process writes two files to `logs/` in its working directory:
+
+- `gpu-pass-timing.csv`: exactly one row per `glfwSwapBuffers` presentation, including boot
+  capture and nested scenario capture presentations. `frame` is a process-local presentation
+  counter starting at 1, independent of render calls and `frame-attribution.csv` (which counts
+  only normal main-loop presentations). Rows also contain a query `sequence` counter, a
+  `status` of `ok`, `dropped` or `unsupported`, and one column per pass in milliseconds.
+- `gpu-pass-timing-summary.csv`: per pass, the frames with a value, unavailable frames,
+  not-run frames, and p50 and p99 in milliseconds from a deterministic uniform reservoir
+  of at most 65,536 values per pass covering the whole run. The final `samples_not_stored`
+  row counts values beyond the reservoir capacity, including values that replace stored samples.
+
+A pass cell is a number only when its measurement is complete. `unavailable` means the
+timestamps were unsupported, not ready, incomplete, repeated within the presentation,
+or did not advance (the end timestamp was less than or equal to the begin timestamp)
+(it is never written as 0). `not_run` means no instrumented submission of that pass occurred
+between the previous present and this present. Cached menu presentations and upload-settling
+or hidden-entry drain presentations still produce a row: every covered pass is `not_run`
+when no passes execute and the row status is `ok`. Passes skipped inside a rendered frame
+are also `not_run`. Several render calls before a swap fold into that presentation's single
+row; repeated pass pairs remain `unavailable`, rather than reporting only the last render.
+`not_instrumented` marks the foliage sub-stage passes that this ring does not cover.
+Each present drains completed rows, including nested captures. On exit, unresolved presented
+frames become `dropped` without waiting. A capture presentation abandoned by a failure is
+discarded without a row; its passes cannot enter the next presentation. A render attempt
+abandoned before presentation on exit also produces no row.
+The timing is a diagnostic: it adds a second set of timestamp queries, so
+compare frame times with and without the flag before reading absolute numbers.
+
+Validate a capture with `python3 tools/perf/check_gpu_pass_timing.py
+logs/gpu-pass-timing-summary.csv --timing-csv logs/gpu-pass-timing.csv`.
+The checker rejects all-zero measured passes, reports invalid input separately (including a
+numeric cell in a `dropped` or `unsupported` row or in a foliage sub-stage column, which the
+writer never emits), and returns unevaluated when no pass has measured values. Exit codes
+are 0 for pass, 1 for failed evidence, 2 for invalid input, and 3 for unevaluated evidence.
+
+For Windows OpenGL frame captures, named groups and resource labels, use the
+[GPU capture recipe](gpu-capture-recipe.md). It covers RenderDoc, Nsight Graphics,
+native evidence and comparison with the separate CPU-side PIX capture.

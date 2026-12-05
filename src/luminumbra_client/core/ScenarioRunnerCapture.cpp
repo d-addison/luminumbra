@@ -506,6 +506,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                                                       Luminumbra::Vec3(g_camera->Position),
                                                       gameSession->GetPhysicsSystem());
             }
+            renderPipeline.begin_gpu_pass_timing_presentation();
             renderPipeline.render_frame(gameSession->GetRegistry(),
                                         *gameSession->GetWorldSystem(),
                                         *g_camera,
@@ -530,6 +531,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                             g_app.overlay.wireframe_mode,
                             Luminumbra::Rendering::UploadPresentation::Settled);
                     })) {
+                renderPipeline.discard_gpu_pass_timing_presentation();
                 renderPipeline.end_diagnostic_capture();
                 return false;
             }
@@ -537,6 +539,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
             if (w <= 0 || h <= 0 ||
                 static_cast<std::size_t>(w) >
                     out_pixels.max_size() / static_cast<std::size_t>(h) / 3u) {
+                renderPipeline.discard_gpu_pass_timing_presentation();
                 renderPipeline.end_diagnostic_capture();
                 return false;
             }
@@ -548,8 +551,10 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
             // Deferred attachments still belong to the backbuffer just read.
             if (!attribution_dir.empty() &&
                 !renderPipeline.capture_terrain_coverage(attribution_dir)) {
+                renderPipeline.discard_gpu_pass_timing_presentation();
                 return false;
             }
+            renderPipeline.end_gpu_pass_timing_presentation();
             LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
             glfwPollEvents();
             frame_cleanup.retain();

@@ -277,7 +277,7 @@ jobs:
           python3 tools/ci/ctest_shards.py plan --profile gcc --shard ${{ matrix.shard }} --directory build/release --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --require-suite PrefabRuntimeTest. --require-suite PrefabDigest. --needs-heavy "$CI_NEEDS_HEAVY"
           ctest --preset release --show-only=json-v1 > build/release/ctest-discovery.json
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a python3 tools/ci/ctest_shards.py run --profile gcc --directory build/release
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" python3 tools/ci/ctest_shards.py run --profile gcc --directory build/release
           # Inventory floor: checked on the full suite here and the shard union below.
           # It exists to catch whole suites silently vanishing (a CMake guard flipping,
           # discovery failing), not to be an exact inventory. Raise it when tests are
@@ -496,7 +496,7 @@ jobs:
           # target name, so a target-name regex matches nothing and --no-tests=error
           # then fails the lane while the backend is perfectly healthy.
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset release --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset release --no-tests=error \
               -R '^RhiDeviceBringupGpu\.' --parallel 1 --timeout 180 \
               --output-on-failure --output-junit ctest-bringup.junit.xml
           # check_ctest_junit.py rejects any skipped test: these suites GTEST_SKIP when no
@@ -504,7 +504,7 @@ jobs:
           # ctest's own non-zero exit still fails the step first (bash -e).
           python3 tools/ci/check_ctest_junit.py build/release/ctest-bringup.junit.xml --minimum-tests 3
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset release --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset release --no-tests=error \
               -R '^RhiPilotParityGpu\.' --parallel 1 --timeout 180 \
               --output-on-failure --output-junit ctest-pilot.junit.xml
           python3 tools/ci/check_ctest_junit.py build/release/ctest-pilot.junit.xml --minimum-tests 2
@@ -642,6 +642,10 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_REMOTE_STORAGE: ""
     steps:
+      - name: Record the job start for the replay time budget
+        # The replay budget is derived from the remaining job timeout, so setup
+        # time (checkout, dependencies, configures) cannot push it past the limit.
+        run: echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Check out repository and comparison history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -781,6 +785,7 @@ jobs:
           python3 -I -B tools/ci/changed_tus.py ci --base-ref "${CI_BASE_SHA:-HEAD}" \
             --build-dir build/fast-gcc --clang-build-dir build/fast-clang \
             --jobs 2 --summary-file "$GITHUB_STEP_SUMMARY" \
+            --job-started-epoch "$CI_JOB_STARTED_EPOCH" \
             --evidence-file build/fast-checks-evidence.json "${full[@]}"
       - name: Upload fast selection and replay evidence
         if: always() && steps.route.outputs.native != 'false'
@@ -894,6 +899,41 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check naming baseline against PR base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Trust the base checker so a PR cannot weaken its own ratchet. Bases
+          # predating the checker use the PR copy to seed it; pushes skip this step.
+          checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_naming.py)
+          if [ -n "$checker_entry" ]; then
+            git show "$BASE:tools/ci/check_naming.py" > "$RUNNER_TEMP/check_naming_base.py"
+            python3 -I -B "$RUNNER_TEMP/check_naming_base.py" --root "$GITHUB_WORKSPACE" --target "$BASE"
+          else
+            python3 -I -B tools/ci/check_naming.py --root "$GITHUB_WORKSPACE" --target "$BASE"
+          fi
+      - name: Check workflow trusted checkout
+        if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # Use trusted policy on pull requests; bootstrap only if the base
+          # predates the checker. Pushes validate with their in-tree policy.
+          if [ "$EVENT_NAME" = 'pull_request' ]; then
+            checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_workflow_trusted_checkout.py)
+            if [ -n "$checker_entry" ]; then
+              git show "$BASE:tools/ci/check_workflow_trusted_checkout.py" > "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py"
+              python3 -I -B "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py" --root "$GITHUB_WORKSPACE"
+            else
+              python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
+            fi
+          else
+            python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
+          fi
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py

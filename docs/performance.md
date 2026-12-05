@@ -22,6 +22,117 @@ logs only while displaying them. Capture overrides suppress developer widgets
 without changing saved preferences. See [Developer console](developer-console.md)
 for bindings, commands, registration and focus behavior.
 
+## Shader program binary cache launch evidence
+
+The cache is on by default. `LUMINUMBRA_SHADER_CACHE=0` disables it;
+`LUMINUMBRA_SHADER_CACHE_DIR` overrides the cache directory. Graphics and compute
+programs share the diagnostics. An unavailable cache emits one WARN line:
+
+```text
+[shader-cache] unavailable reason=<token> formats=<n>
+```
+
+Reason tokens are `missing_entry_points`, `switch_off`, `no_gl_strings`,
+`format_count_out_of_range`, `no_cache_directory`, and `exception`. Store skip
+tokens are `zero_length`, `too_large`, `short_write`, `unlisted_format`,
+`write_failed`, and `exception`.
+
+Client teardown emits this INFO line after renderer shutdown, in this exact order:
+
+```text
+[shader-cache] summary state=<enabled|disabled|unprobed> reason=<token|none> formats=<n> hits=<n> misses=<n> rejects=<n> stores=<n> skip_zero_length=<n> skip_too_large=<n> skip_short_write=<n> skip_unlisted_format=<n> skip_write_failed=<n> skip_exception=<n>
+```
+
+Numbers are unsigned decimal. `formats` is the last observed driver format count,
+or zero before it was read; invalid negative counts are logged as zero. A successful
+probe makes the session enabled, overriding earlier unavailability. Otherwise the
+first unavailable reason is retained. `reason=none` applies to enabled and unprobed
+sessions. Diagnostic fallback still compiles from source.
+
+Teardown prints that summary on refused and failed runs too, so counters alone do
+not prove a run. The client also logs one INFO line, only on its successful exit
+path (exit code 0), after the summary:
+
+```text
+[shader-cache] run complete exit_code=0
+```
+
+Cold/warm launch evidence is only judgeable with that summary line followed by the
+completion marker. Run
+`python3 -I -B tools/perf/check_shader_cache_evidence.py --cold COLD.log --warm WARM.log --json`
+(or supply either log alone). The checker judges the last summary in each log.
+Enabled cold evidence needs stores and zero hits; enabled warm evidence needs hits
+and zero rejects. Cold hits or warm rejects fail (exit 1). Missing summaries,
+missing completion markers, disabled/unprobed sessions, cold runs storing nothing,
+or warm runs without hits are unevaluated (exit 3); malformed input, a malformed or
+repeated completion marker, or a marker before the last summary exits 2. All supplied runs must pass for
+exit 0. Store skip counters explain why a cold run may have stored nothing.
+
+Runtime boot metrics use schema `luminumbra.runtime_boot.v2`. The top-level
+`shader_cache` object in `runtime_boot.json` has the same fields, order and tokens
+as the summary line: `state`, `reason`, `formats`, `hits`, `misses`, `rejects`,
+`stores`, `skip_zero_length`, `skip_too_large`, `skip_short_write`,
+`skip_unlisted_format`, `skip_write_failed`, and `skip_exception`. State and reason
+are strings; the other fields are unsigned integers. Both encodings use the same
+in-memory diagnostic source and field formatter. The JSON snapshot is taken when
+the artifacts are written; stores after that point are not included. The CSV
+continues to contain per-frame metrics.
+
+### Cold, warm and corrupt identity
+
+Counters do not prove the cache is safe: the same fixed capture must render the same
+pixels with an empty cache, a populated cache and a cache with a damaged entry.
+`tools/perf/run_shader_cache_identity.py` runs one fixed capture three times against
+one cache directory. The corrupt run starts after the driver damages the largest
+entry (`--corrupt-entries N|all`, and `--corrupt-mode flip|truncate|garbage`). Every
+client command carries `--hidden-window` and `--no-audio`; `--dry-run` prints the
+plan without starting anything.
+
+The runs only render the same pixels if presentation time and simulation are pinned
+to the same ticks. Under the default benchmark schema both follow elapsed wall time
+and the foliage shaders use that time for sway, so a cold run and a warm run that
+start up in different amounts of time differ even with a healthy cache. Every run
+therefore uses the render benchmark v4 scripted workload (`--render-benchmark-schema
+v4 --traversal`, see `docs/render-benchmark.md`): presentation time holds zero during
+startup, advances one fixed tick per warmup and measured frame, and holds the final
+script tick for the screenshot frame. The script owns the world preset, the camera
+and the measured tick count, so the runner has no camera, preset or frame options.
+`--traversal` selects the script (default `tools/perf/fixtures/edit.traversal`, a
+`luminumbra.traversal.v2` workload that holds the camera still); the runner copies it
+into the evidence directory and records its digest. `--client` takes a bare name (a
+`PATH` lookup) or a path such as `./luminumbra_client_app`, which is made absolute.
+
+```sh
+python3 -I -B tools/perf/run_shader_cache_identity.py --client <client> --out <new-dir> --dry-run
+python3 -I -B tools/perf/run_shader_cache_identity.py --client <client> --out <new-dir>
+python3 -I -B tools/perf/check_shader_cache_identity.py <new-dir> --json
+```
+
+The validator requires, in order:
+
+- Pinned workload. Each run's own `benchmark.json` must be a
+  `luminumbra.render_benchmark.v4` record of the recorded script (the script text must
+  hash to the manifest digest) that completed every script tick, with identical
+  adapters in the three runs. A v2 or v3 record, a missing or different script or an
+  unfinished script exits 1. `--qualified-renderer` requires an exact `GL_RENDERER`;
+  the report always names the adapter, so a software renderer is never mistaken for
+  native evidence.
+- Pixel identity: the warm and corrupt captures equal the cold capture (exact pixels
+  by default; `--max-channel-delta` and `--max-differing-fraction` declare a
+  tolerance).
+- Cache behaviour: the warm run hits the cache, and the corrupt run refuses at least
+  as many entries as were damaged, stores at least as many rebuilds, and replaces
+  every damaged file with an entry that decodes (magic, version, key, length and
+  checksum; the driver binary format is only the driver's to judge). A deleted file,
+  a file left as damaged or a replacement that does not decode exits 1, as do a pixel
+  mismatch, a missing refusal and a warm run without hits.
+
+A driver that reports no program binary formats, or a log with no cache summary,
+yields exit 3 (unevaluated) for the cache claims, never exit 0, while pixel identity
+is still checked. A uniform reference capture is also unevaluated, because identical
+blank images prove nothing. Manifests written by the earlier runner (capture schema
+v1, no pinned workload) are refused with exit 2.
+
 ## Local commands
 
 Use the `perf` preset for comparable measurements and `profile` when collecting a
@@ -270,7 +381,9 @@ Use the lowest layer that reproduces the regression, then correlate upward:
 - Tracy supplies cross-platform CPU zones and frame timelines when enabled in a
   dedicated profiling build.
 - Windows Performance Recorder/Analyzer and GPUView diagnose scheduling, I/O, and
-  CPU/GPU queue interaction; RenderDoc captures frame state.
+  CPU/GPU queue interaction; RenderDoc or Nsight Graphics captures OpenGL frame state.
+  PIX captures D3D12 only, so the client's PIX capture leg reports unsupported on
+  OpenGL and names RenderDoc and Nsight instead of reporting a capture as started.
 - Linux `perf` supplies sampled call stacks and hardware counters where runner
   permissions allow it.
 - macOS Instruments and `xctrace` provide time, allocation, and GPU traces.
@@ -281,6 +394,10 @@ measurement so a change can be traced from end-to-end symptoms to a subsystem an
 then to code.
 
 ## Render capture state
+
+For Windows OpenGL GPU evidence with RenderDoc or Nsight Graphics, follow the
+[GPU capture recipe](gpu-capture-recipe.md), including the separate timestamp run
+and CPU-side PIX comparison.
 
 The default `--render-benchmark` camera is `(8,56,8)`, yaw `35`, pitch `-6`,
 with render time of day `0.04`. Streaming and rendering use that pose after

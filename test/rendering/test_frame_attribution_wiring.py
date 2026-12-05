@@ -21,12 +21,91 @@ def compact(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def block(text, marker):
-    """Extract balanced C++ braces, ignoring comments and string literals."""
-    masked = re.sub(
-        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+def mask_cpp(text):
+    """Preserve offsets while masking comments, quoted literals and C++ raw strings."""
+    return re.sub(
+        r'//[^\n]*|/\*.*?\*/|R"(?P<delimiter>[^ ()\\\t\r\n]{0,16})\(.*?\)(?P=delimiter)"|'
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
         lambda match: " " * len(match.group()), text, flags=re.S,
     )
+
+
+def cpp_functions(masked):
+    """Walk brace depth; nested blocks and lambdas belong to the outer named function.
+
+    Each returned range includes the signature and constructor initializer list.
+    Class scopes qualify inline methods; namespace scopes do not affect registry names.
+    The walk and its prefix scans are bounded by the source file's byte length.
+    """
+    scopes = []
+    functions = []
+    boundary = 0
+    active = None
+    for token in re.finditer(r"[{};]", masked):
+        position = token.start()
+        if token.group() == "{":
+            prefix = masked[boundary:position]
+            scope_name = None
+            function = None
+            if active is None:
+                class_match = re.search(r"\b(?:class|struct)\s+([\w:]+)[^;{}()]*$", prefix)
+                signature = re.search(r"(?<![\w:])((?:\w+::)*~?\w+)\s*\(", prefix)
+                if class_match:
+                    scope_name = class_match[1]
+                elif signature and signature[1] not in (
+                        "if", "for", "while", "switch", "catch", "static_assert", "decltype"):
+                    name = signature[1]
+                    classes = [entry[0] for entry in scopes if entry[0]]
+                    if "::" not in name and classes:
+                        name = "::".join((*classes, name))
+                    function = [name, boundary + signature.start(), position, None]
+                    functions.append(function)
+                    active = function
+            scopes.append((scope_name, function))
+        elif token.group() == "}" and scopes:
+            _, function = scopes.pop()
+            if function is not None:
+                function[3] = position
+                active = None
+        boundary = position + 1
+    return [entry for entry in functions if entry[3] is not None]
+
+
+def program_creation_sites(source):
+    """Find creation calls, excluding factory declarations/definitions themselves."""
+    masked = mask_cpp(source)
+    functions = cpp_functions(masked)
+    pattern = re.compile(
+        r"std\s*::\s*make_unique\s*<\s*(?:Rendering\s*::\s*)?(?:Shader|StaticDrawPass)\s*>\s*\("
+        r"|\b(?:CreateCachedComputeProgram|create_compute_program|compile_compute|compile_compute_program)\s*\("
+        r"|\bAttributedGl\s*::\s*CreateProgram\s*\(\s*glCreateProgram\b"
+    )
+    hits = list(pattern.finditer(masked))
+    # A Shader value member also compiles when its constructor initializer runs.
+    # Discover member names from class declarations rather than pinning 'shader'.
+    members = re.findall(r"\b(?:Rendering::)?Shader\s+(\w+)\s*;", masked)
+    for member in members:
+        hits.extend(re.finditer(r"(?::|,)\s*(" + re.escape(member) + r")\s*\(", masked))
+    sites = []
+    for hit in sorted(hits, key=lambda match: match.start()):
+        owner = next((entry for entry in functions if entry[1] <= hit.start() < entry[3]), None)
+        if owner is None:
+            # Forward declarations have no function body and do not create programs.
+            if (re.search(r"(?:AttributedGl::Program|ComputeProgramResult)\s+$", masked[:hit.start()]) and
+                    re.match(r"\([^;{}]*\)\s*;", masked[masked.index("(", hit.start()):])):
+                continue
+            sites.append(("<global>", hit.start()))
+            continue
+        # A function's own name in its signature is a definition, not a call.
+        if hit.start() < owner[2] and hit.group().split("(")[0].strip() == owner[0].split("::")[-1]:
+            continue
+        sites.append((owner[0], hit.start()))
+    return sites
+
+
+def block(text, marker):
+    """Extract balanced C++ braces, ignoring comments and string literals."""
+    masked = mask_cpp(text)
     start = masked.index("{", text.index(marker))
     depth = 1
     for index in range(start + 1, len(masked)):
@@ -57,6 +136,79 @@ def cpp_expression(expression, **bindings):
     if any(not isinstance(node, allowed) for node in ast.walk(tree)):
         raise AssertionError(f"Unsupported scalar expression: {expression}")
     return eval(compile(tree, "<production predicate>", "eval"), {"__builtins__": {}}, names)
+
+
+GL_GEN_KINDS = {'Buffers': 'GL_BUFFER', 'Textures': 'GL_TEXTURE', 'Framebuffers': 'GL_FRAMEBUFFER',
+                'VertexArrays': 'GL_VERTEX_ARRAY', 'Renderbuffers': 'GL_RENDERBUFFER',
+                'Queries': 'GL_QUERY'}
+
+
+def call_arguments(text, open_at):
+    depth = 0
+    for index in range(open_at, len(text)):
+        depth += (text[index] == '(') - (text[index] == ')')
+        if depth == 0:
+            return text[open_at + 1:index]
+    return text[open_at + 1:]
+
+
+def unbound_gen_labels(sources):
+    """Keys of glGen* names that are labelled before any bind creates the object.
+
+    glGen* only reserves a name: glIs* stays false and label_gl_object skips it
+    until a bind (or glBeginQuery / glQueryCounter) creates the object. glCreate*
+    objects exist at once and are not looked at. A bind counts when it names the
+    object directly, or when a helper that binds receives the object or its owner.
+    Labels issued from another function are pinned by the allocation test.
+    """
+    masked_sources = {name: mask_cpp(text) for name, text in sources.items()}
+    bind = r'\bgl(?:Bind\w*|BeginQuery\w*|QueryCounter)\('
+
+    def binding_offsets(text, destination):
+        alternatives = [re.escape(destination)]
+        owner = re.split(r'\.|->', destination)[:-1]
+        if owner:
+            alternatives.append(r'(?:\.|->)'.join(re.escape(part) for part in owner))
+        token = r'(?<![\w.>])(?:' + '|'.join(alternatives) + r')(?![\w.\[])'
+        found = [m.start() for m in re.finditer(bind + r'[^;]*?' + token, text)]
+        for call in re.finditer(r'\b(\w+)\s*\(', text):
+            callee = call.group(1)
+            if callee.startswith('gl') or callee in ('if', 'while', 'for', 'switch', 'sizeof'):
+                continue
+            if not re.search(token, call_arguments(text, call.end() - 1)):
+                continue
+            for other_name, other in sources.items():
+                for definition in re.finditer(r'\b' + callee + r'\s*\([^;{}]*\)\s*(?:const\s*)?\{',
+                                              masked_sources[other_name]):
+                    if re.search(bind, block(other, definition.group())):
+                        found.append(call.start())
+        return found
+
+    def leaves_scope(text, begin):
+        depth = 0
+        for char in text[begin:]:
+            depth += (char == '{') - (char == '}')
+            if depth < 0:
+                return True
+        return False
+
+    unbound = set()
+    for name, masked in masked_sources.items():
+        for site in re.finditer(r'glGen(Buffers|Textures|Framebuffers|VertexArrays|Renderbuffers|Queries)'
+                                r'\(([^;]+)\);', masked):
+            kind, arguments = site.groups()
+            destination = compact(arguments.split(',')[-1]).removeprefix('&')
+            end = masked.find('\n}\n', site.end())
+            end = end if end >= 0 else len(masked)
+            label = re.search(r'(?:label_gl_object|LabelGlObject)\(\s*(?:' + GL_GEN_KINDS[kind] +
+                              r'|(?:\w+::)*kLabel\w+),\s*' + re.escape(destination) + r'\s*,',
+                              masked[site.end():end])
+            if not label:
+                continue
+            before = masked[site.end():site.end() + label.start()]
+            if not [at for at in binding_offsets(before, destination) if not leaves_scope(before, at)]:
+                unbound.add((name, kind, destination))
+    return unbound
 
 
 class CaptureGateEvaluation:
@@ -448,6 +600,278 @@ class GameplayPhotoRelease(unittest.TestCase):
                                      (4.0, True, True, 0))
 
 
+
+class NamedPassWiring(unittest.TestCase):
+    """The inventory is derived from shipping enums and executors, not a fixed count."""
+
+    def test_every_timer_has_an_unconditional_group_and_name(self):
+        source = read(CLIENT / "rendering/RenderPipeline.cpp")
+        enum = re.sub(r"//[^\n]*", "", block(
+            read(CLIENT / "rendering/RenderPipeline.h"), "enum class GpuTimerPass"))
+        passes = [re.match(r"\s*(\w+)", entry).group(1)
+                  for entry in enum.split(",") if entry.strip()]
+        self.assertEqual(passes.pop(), "Count")
+        names = re.findall(r'"([^"\n]+)"', block(source, 'kGpuTimerPassNames[] ='))
+        for index, name in enumerate(passes):
+            with self.subTest(pass_name=name):
+                self.assertLess(index, len(names), f"{name}: add its kGpuTimerPassNames entry")
+                expected = re.sub(r"(?<!^)([A-Z])", r"_\1", name).lower()
+                self.assertEqual(names[index], {'Particle': 'particles', 'GBuffer': 'gbuffer'}.get(name, expected),
+                                 f"{name}: keep its capture name in enum order")
+                if name in ('FoliageCount', 'FoliagePrefix', 'FoliageEmit'):
+                    scatter = block(read(CLIENT / 'rendering/passes/FoliagePass.cpp'),
+                                    'void FoliagePass::dispatch_scatter()')
+                    self.assertIn(f'PassGl::ScopedDebugGroup group("{names[index]}")', scatter,
+                                  f"{name}: bracket the scatter sub-step independently of timers")
+                    label_at = scatter.index(f'PassGl::ScopedDebugGroup group("{names[index]}")')
+                    opening = scatter.rfind('{', 0, label_at)
+                    self.assertEqual(scatter[opening + 1:label_at].strip(), '',
+                                     f'{name}: open the group at the sub-step scope entry')
+                    before = scatter[:opening].rstrip()
+                    self.assertTrue(before.endswith(';') or before.endswith('}'),
+                                    f'{name}: the sub-step group must not depend on flags')
+                else:
+                    self.assertIn(f'begin_gpu_pass_timer(GpuTimerPass::{name})', source,
+                                  f"{name}: bracket execution with begin/end_gpu_pass_timer")
+                    self.assertIn(f'end_gpu_pass_timer(GpuTimerPass::{name})', source)
+                    for action, operation in (('begin', 'push'), ('end', 'pop')):
+                        body = block(source, f'void RenderPipeline::{action}_gpu_pass_timer(')
+                        body = re.sub(r'//[^\n]*|/\*.*?\*/', '', body, flags=re.S).strip()
+                        first = body.split(';', 1)[0]
+                        self.assertTrue(first.startswith(f'PassGl::{operation}_debug_group('),
+                                        f"{name}: {action} must {operation} before any flag or return")
+                        self.assertEqual(body.count(f'PassGl::{operation}_debug_group('), 1,
+                                         f"{name}: {action} must have exactly one unconditional {operation}")
+        self.assertEqual(len(names), len(passes), 'keep pass names and enum in lockstep')
+
+    def test_every_executor_is_named(self):
+        source = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        table = block(source, 'RenderPipeline::stage_executor_table() {')
+        entries = re.findall(r'{\s*"([^"\n]+)"\s*,\s*&RenderPipeline::(execute_stage_\w+)\s*}', table)
+        self.assertTrue(entries)
+        for node, executor in entries:
+            with self.subTest(stage=node):
+                body = block(source, f'void RenderPipeline::{executor}(')
+                timed = re.search(r'begin_gpu_pass_timer\(GpuTimerPass::(\w+)\)', body)
+                direct = re.search(r'PassGl::ScopedDebugGroup \w+\("' + node + r'"\)', body)
+                self.assertTrue(timed or direct,
+                                f"{node}: add a GpuTimerPass bracket or ScopedDebugGroup to {executor}")
+                if timed:
+                    self.assertIsNone(direct, f"{node}: remove the duplicate stage group")
+                    for pass_name in re.findall(r'begin_gpu_pass_timer\(GpuTimerPass::(\w+)\)', body):
+                        if pass_name == 'GBuffer':
+                            finish = block(source, 'void RenderPipeline::finish_gbuffer_stage()')
+                            self.assertIn('end_gpu_pass_timer(GpuTimerPass::GBuffer)', finish)
+                        else:
+                            begin = f'begin_gpu_pass_timer(GpuTimerPass::{pass_name})'
+                            end = f'end_gpu_pass_timer(GpuTimerPass::{pass_name})'
+                            self.assertEqual(body.count(begin), body.count(end),
+                                             f'{node}: balance every {pass_name} bracket')
+                            interval = body[body.index(begin):body.index(end)]
+                            self.assertNotIn('return;', interval,
+                                             f'{node}: close {pass_name} before an early return')
+                if direct:
+                    prefix = re.sub(r'//[^\n]*|/\*.*?\*/', '', body[:direct.start()], flags=re.S)
+                    self.assertEqual(prefix.replace('{', '').strip(), '',
+                                     f'{node}: open the stage group before flags or early returns')
+        plant = block(source, 'void RenderPipeline::execute_stage_plant_procgen(')
+        # GBuffer spans two executors: the nested plant group must close first.
+        self.assertIn('PassGl::ScopedDebugGroup', plant,
+                      'plant_procgen: add a nested scoped group before finish_gbuffer_stage')
+        group_at = plant.index('PassGl::ScopedDebugGroup')
+        self.assertIn('}', plant[group_at:plant.index('finish_gbuffer_stage();')],
+                      'plant_procgen: close the nested group before finishing GBuffer')
+
+    def test_group_helpers_balance_and_labels_guard_missing_entry_points(self):
+        source = read(CLIENT / 'rendering/passes/PassGlHelpers.h')
+        push = block(source, 'inline void push_debug_group(')
+        pop = block(source, 'inline void pop_debug_group(')
+        self.assertIn('if (glPushDebugGroup && glPopDebugGroup)', push)
+        self.assertIn('++debug_group_depth()', push)
+        self.assertIn('glPopDebugGroup && debug_group_depth() > 0', pop)
+        self.assertIn('--debug_group_depth()', pop)
+        scope = block(source, 'struct ScopedDebugGroup')
+        self.assertIn('push_debug_group(label)', scope)
+        self.assertIn('pop_debug_group()', scope)
+        legacy = read(CLIENT / 'rendering/GlDebugOutput.cpp')
+        self.assertIn('if (glPushDebugGroup && glPopDebugGroup)',
+                      block(legacy, 'GlDebugGroup::GlDebugGroup('))
+        self.assertIn('if (m_pushed && glPopDebugGroup)',
+                      block(legacy, 'GlDebugGroup::~GlDebugGroup()'))
+        for helper in (source, read(CLIENT / 'rendering/RenderPipeline.cpp'),
+                       read(CLIENT / 'rendering/passes/ChunkGeometryPool.cpp')):
+            label = compact(block(helper, 'void label_gl_object('))
+            self.assertTrue(label.startswith('if (name == 0) { return; }'))
+            self.assertIn('if (glObjectLabel && is_valid_gl_object_name(identifier, name))', label)
+        label = compact(block(legacy, 'void LabelGlObject('))
+        self.assertTrue(label.startswith('if (name == 0) { return; }'))
+        self.assertIn('if (glObjectLabel)', label)
+
+    def test_ui_group_covers_hud_menus_and_debug_overlay(self):
+        ui = block(read(CLIENT / 'ui/Rml_UIManager.cpp'), 'void Rml_UIManager::Render()')
+        self.assertIn('PassGl::ScopedDebugGroup group("rml_ui")', ui,
+                      'rml_ui: scope Rml_UIManager::Render so menus and HUD are named')
+        self.assertLess(ui.index('ScopedDebugGroup'), ui.index('BeginFrame('))
+        main = read(CLIENT / 'main_client.cpp')
+        group = main.index('GlDebugGroup ui_group("UI")')
+        end = main.index('if (g_rb_active || frame_attribution_enabled)', group)
+        self.assertIn('g_uiManager->Render()', main[group:end])
+        self.assertIn('ImGui_ImplOpenGL3_RenderDrawData', main[group:end])
+
+    def test_far_world_submission_is_named_where_gl_is_available(self):
+        pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        lambda_at = pipeline.index('gbuffer_input.submit_ladder =')
+        body = pipeline[lambda_at:pipeline.index('};', lambda_at)]
+        self.assertIn('PassGl::ScopedDebugGroup group("far_world")', body)
+        self.assertLess(body.index('ScopedDebugGroup'), body.index('m_far_world->Submit('))
+        for name in ('FarWorldRenderer.cpp', 'FarWorldHandoffRenderer.cpp'):
+            self.assertNotIn('PassGlHelpers.h', read(CLIENT / 'rendering' / name),
+                             f'{name} builds without GL: name the group at the call site')
+
+    def test_every_gl_allocation_has_an_object_label(self):
+        # Reserved names are not GL objects until first use. These owner paths
+        # label after materialization, sometimes in a different member function.
+        deferred = {
+            ('rendering/BenchmarkGpuQueries.h', 'Queries', 'ids'):
+                ('label_gl_object(GL_QUERY, ids[i], "gpu.timestamp")', 'create labels every materialised query'),
+            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.begin_queries.data()'):
+                ('slot.begin_queries[pass], base + ".begin"', 'collect labels issued legacy queries'),
+            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.end_queries.data()'):
+                ('slot.end_queries[pass], base + ".end"', 'collect labels issued legacy queries'),
+            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.begin_queries.data() + first'):
+                ('slot.begin_queries[pass], base + ".begin"', 'collect labels issued extended queries'),
+            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.end_queries.data() + first'):
+                ('slot.end_queries[pass], base + ".end"', 'collect labels issued extended queries'),
+            ('rendering/FarVolumeGlBackend.cpp', 'VertexArrays', 'name'):
+                ('label_gl_object(GL_VERTEX_ARRAY, static_cast<GLuint>(binding), "far_volume.tile.vao")',
+                 'driver labels during initial layout setup'),
+            ('rendering/FarVolumeGlBackend.cpp', 'Buffers', 'name'):
+                ('label_gl_object(GL_BUFFER, static_cast<GLuint>(binding),', 'driver labels during upload'),
+        }
+        used = set()
+        kinds = {'Buffers': 'GL_BUFFER', 'Textures': 'GL_TEXTURE', 'Framebuffers': 'GL_FRAMEBUFFER',
+                 'VertexArrays': 'GL_VERTEX_ARRAY', 'Renderbuffers': 'GL_RENDERBUFFER',
+                 'Queries': 'GL_QUERY'}
+        files = sorted((CLIENT / 'rendering').rglob('*')) + sorted((CLIENT / 'ui/gl3').rglob('*'))
+        for path in files:
+            if path.suffix not in ('.h', '.cpp', '.ipp'):
+                continue
+            source = read(path)
+            relative = path.relative_to(CLIENT).as_posix()
+            for site in re.finditer(r'gl(?:Gen|Create)(Buffers|Textures|Framebuffers|VertexArrays|'
+                                    r'Renderbuffers|Queries)\(([^;]+)\);', source):
+                kind, arguments = site.groups()
+                destination = compact(arguments.split(',')[-1]).removeprefix('&')
+                key = (relative, kind, destination)
+                with self.subTest(site=key):
+                    if key in deferred:
+                        proof, reason = deferred[key]
+                        self.assertTrue(re.sub(r'\s+', '', proof) in re.sub(r'\s+', '', source),
+                                        f'{key}: restore delayed label: {reason}')
+                        used.add(key)
+                        continue
+                    # A direct label must occur in this creation function, after allocation.
+                    end = source.find('\n}\n', site.end())
+                    body = source[site.end():end if end >= 0 else len(source)]
+                    label = (r'(?:label_gl_object|LabelGlObject)\(\s*(?:' + kinds[kind] +
+                             r'|(?:\w+::)*kLabel\w+),\s*' + re.escape(destination) + r'\s*,')
+                    self.assertRegex(body, label,
+                                     f'{key}: label after first bind, or document deferred ownership above')
+            # AttributedGl owns bookkeeping; each program must also be named here.
+            for program in re.finditer(r'\b(\w+)\s*=\s*(?:[\w:]*CreateProgram\(glCreateProgram\)|glCreateProgram\(\));', source):
+                end = source.find('\n}\n', program.end())
+                body = source[program.end():end if end >= 0 else len(source)]
+                self.assertRegex(body, r'(?:label_gl_object|LabelGlObject)\(\s*'
+                                 r'(?:GL_PROGRAM|(?:\w+::)*kLabelProgram),\s*' + program.group(1) + r'\s*,',
+                                 f'{relative}: label program {program.group(1)} after creation')
+        self.assertEqual(used, set(deferred), 'remove stale deferred-label exceptions')
+
+    def test_gen_names_are_labelled_after_their_first_bind(self):
+        sources = {}
+        for path in sorted((CLIENT / 'rendering').rglob('*')) + sorted((CLIENT / 'ui/gl3').rglob('*')):
+            if path.suffix in ('.h', '.cpp', '.ipp'):
+                sources[path.relative_to(CLIENT).as_posix()] = read(path)
+        self.assertEqual(unbound_gen_labels(sources), set(),
+                         'glObjectLabel is skipped before the first bind: label after the bind or use glCreate*')
+
+    def test_first_bind_pin_tells_bound_helper_and_dsa_labels_from_early_ones(self):
+        early = 'void f() { glGenTextures(1, &tex); label_gl_object(GL_TEXTURE, tex, "a"); glBindTexture(GL_TEXTURE_2D, tex); }'
+        bound = 'void f() { glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex); label_gl_object(GL_TEXTURE, tex, "a"); }'
+        branch = ('void f() { glGenBuffers(1, &b); if (x) { glBindBuffer(GL_ARRAY_BUFFER, b); }'
+                  ' label_gl_object(GL_BUFFER, b, "a"); }')
+        direct = 'void f() { glCreateTextures(GL_TEXTURE_2D, 1, &tex); label_gl_object(GL_TEXTURE, tex, "a"); }'
+        helper = ('static void fill(unsigned id) { glBindBuffer(GL_ARRAY_BUFFER, id); }\n'
+                  'void f() { glGenBuffers(1, &b); fill(b); label_gl_object(GL_BUFFER, b, "a"); }')
+        owner = ('void Owner::attach(Item& item) { glBindFramebuffer(GL_FRAMEBUFFER, item.id); }\n'
+                 'void f() { glGenFramebuffers(1, &item.id); attach(item); label_gl_object(GL_FRAMEBUFFER, item.id, "a"); }')
+        commented = ('void f() { glGenTextures(1, &tex); label_gl_object(GL_TEXTURE, tex, "a");'
+                     ' // glBindTexture(GL_TEXTURE_2D, tex);\n}')
+        for name, text, expected in (('early', early, {('x', 'Textures', 'tex')}),
+                                     ('bound', bound, set()),
+                                     ('conditional bind', branch, {('x', 'Buffers', 'b')}),
+                                     ('glCreate', direct, set()),
+                                     ('helper', helper, set()),
+                                     ('owner helper', owner, set()),
+                                     ('commented bind', commented, {('x', 'Textures', 'tex')})):
+            with self.subTest(case=name):
+                self.assertEqual(unbound_gen_labels({'x': text}), expected)
+
+    def test_sky_lut_objects_are_labelled_after_their_first_bind(self):
+        # glObjectLabel is skipped for a generated name that was never bound, so a
+        # label placed between glGen and glBind leaves the object unnamed in captures.
+        source = read(CLIENT / 'rendering/SkyAtmosphereLut.ipp')
+        sites = list(re.finditer(r'glGen(Buffers|Textures)\(1,\s*&([\w.]+)\);', source))
+        self.assertEqual(len(sites), 4, 'name every new sky LUT allocation here')
+        for site in sites:
+            kind, name = site.groups()
+            bind, identifier = (('glBindBuffer', 'GL_BUFFER') if kind == 'Buffers'
+                                else ('glBindTexture', 'GL_TEXTURE'))
+            end = source.find('\n}\n', site.end())
+            body = source[site.end():end]
+            with self.subTest(name=name):
+                bound = re.search(re.escape(bind) + r'\([^;]*\b' + re.escape(name) + r'\);', body)
+                self.assertIsNotNone(bound, f'{name}: bind after generation')
+                labelled = re.search(r'label_gl_object\(\s*' + identifier + r',\s*' + re.escape(name) + r'\s*,', body)
+                self.assertIsNotNone(labelled, f'{name}: label the object')
+                self.assertGreater(labelled.start(), bound.start(), f'{name}: label after the first bind')
+
+    def test_shader_program_names_survive_cache_hits_and_reload(self):
+        shader = read(CLIENT / 'rendering/Shader.cpp')
+        build = block(shader, 'AttributedGl::Program Shader::buildProgram(')
+        self.assertIn('Filesystem::GenericPathString(std::filesystem::path(fragmentPath).stem())', build)
+        self.assertIn('label_gl_object(GL_PROGRAM, cached_program, label)', build)
+        self.assertIn('label_gl_object(GL_PROGRAM, program, label)', build)
+        reload = block(shader, 'bool Shader::Reload(')
+        self.assertIn('buildProgram(m_vertex_path.c_str(), m_fragment_path.c_str())', reload)
+        for path in sorted((CLIENT / 'rendering').rglob('*.cpp')):
+            for label in re.findall(r'label_gl_object\(\s*GL_PROGRAM,[^;]+;', read(path)):
+                self.assertNotIn('->Id()', label,
+                                 f'{path.name}: use the central Shader name so reload preserves it')
+
+    def test_capture_recipe_links_and_flags_match_the_shipping_parsers(self):
+        recipe = read(ROOT / 'docs/gpu-capture-recipe.md')
+        parsers = read(CLIENT / 'main_client.cpp') + read(CLIENT / 'core/RuntimeScenarioConfig.cpp')
+        for flag in sorted(set(re.findall(r'--[a-z][a-z-]+', recipe))):
+            self.assertIn('"' + flag + '"', parsers, f'{flag}: document a shipping CLI option')
+        for name in ('render-benchmark.md', 'performance.md', 'index.md'):
+            self.assertIn('(gpu-capture-recipe.md)', read(ROOT / 'docs' / name))
+        for claim in ('2026-12-01', 'GPU Trace', 'KHR_debug', 'separate runs',
+                      'not_instrumented', 'gpu-pass-timing-summary.csv'):
+            # Coverage limitations are detailed in the linked benchmark document.
+            reference = recipe + read(ROOT / 'docs/render-benchmark.md')
+            self.assertIn(claim, reference)
+
+    def test_csv_failure_latches_but_drains_to_empty(self):
+        pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        header = read(CLIENT / 'rendering/RenderPipeline.h')
+        self.assertIn('bool m_pass_timing_csv_failed = false;', header)
+        drain = block(pipeline, 'while (m_pass_timing->pop(frame))')
+        failed = block(drain, 'if (!m_pass_timing_csv_failed && !m_pass_timing_recorder->record(frame))')
+        self.assertIn('m_pass_timing_csv_failed = true;', failed)
+        self.assertIn('"GPU pass timing CSV write failed"', failed)
+        self.assertNotIn('break;', drain)
+        self.assertNotIn('return', drain)
+
 class GpuStageAttributionWiring(unittest.TestCase):
     stages = (
         ('DepthBlitToLighting', 'depth_blit_to_lighting'),
@@ -651,6 +1075,224 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn('glClientWaitSync', source)
 
 
+    def test_gpu_pass_timers_reject_non_advancing_timestamps(self):
+        init = block(self.pipeline, 'void RenderPipeline::init_gpu_pass_timers()')
+        self.assertIn('!GlBenchmarkTimestamps::supported()', init)
+        backend = read(CLIENT / 'rendering/BenchmarkGpuQueries.h')
+        supported = block(backend, 'static bool supported()')
+        self.assertIn('glGetQueryiv && glQueryCounter && glGetQueryObjectui64v', supported)
+        self.assertIn('glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits)', supported)
+        self.assertIn('bits > 0', supported)
+        counter_bits = block(backend, 'static unsigned counter_bits()')
+        self.assertIn('glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits)', counter_bits)
+        self.assertIn('m_gpu_timers.counter_bits = GlBenchmarkTimestamps::counter_bits();', init)
+        collect = block(self.pipeline, 'void RenderPipeline::collect_gpu_pass_timers()')
+        self.assertIn('gpu_timestamp_pair_ms(', collect)
+        self.assertIn('begin_ns, end_ns, m_gpu_timers.counter_bits', collect)
+        self.assertNotIn('end_ns >= begin_ns', collect)
+        invalid = block(collect, 'if (!duration)')
+        self.assertIn('m_gpu_timers.last_gpu_ms[pass] = 0.0;', invalid)
+        self.assertIn('++m_gpu_timers.non_advancing_pairs;', invalid)
+        self.assertIn('m_gpu_timers.non_advancing_pairs == 0', invalid)
+        self.assertIn('treated as unavailable.', invalid)
+        self.assertIn('continue;', invalid)
+        self.assertNotIn('resolved_sample_this_frame = true', invalid)
+        self.assertLess(collect.index('read_slot.issued[pass] = false;'),
+                        collect.index('if (!duration)'))
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        measurement = read(CLIENT / 'app/RenderMeasurement.h')
+        self.assertIn('pair_ms(begin, end)', block(header, 'void poll()'))
+        self.assertIn('gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_)', header)
+        self.assertIn('counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);',
+                      block(header, 'void initialize(bool enabled)'))
+        # The pair helpers are shared: they live once, in RenderMeasurement.h.
+        self.assertNotIn('inline std::optional<double> gpu_timestamp_pair_ms(', header)
+        helper = block(measurement, 'inline std::optional<double> gpu_timestamp_pair_ms(')
+        self.assertIn('end <= begin', helper)
+        wrapped = block(measurement, 'unsigned counter_bits) {')
+        self.assertIn('(end - begin) & mask', wrapped)
+
+    def test_benchmark_query_ring_uses_the_shared_width_aware_pair(self):
+        measurement = read(CLIENT / 'app/RenderMeasurement.h')
+        interval = block(measurement, 'std::optional<double> read_interval(')
+        self.assertIn('gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_)', interval)
+        self.assertNotIn('end <= begin', interval)
+        self.assertNotIn('end - begin', interval)
+        initialize = block(block(measurement, 'class GpuQueryRing'), 'void initialize()')
+        self.assertIn('counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);', initialize)
+        self.assertLess(initialize.index('backend_.supported()'),
+                        initialize.index('gpu_timestamp_backend_counter_bits'))
+        backend = block(read(CLIENT / 'rendering/BenchmarkGpuQueries.h'), 'struct GlBenchmarkTimestamps')
+        self.assertIn('static unsigned counter_bits()', backend)
+
+    def test_no_raw_timestamp_subtraction_outside_the_pair_helpers(self):
+        raw = re.compile(r'\b(?:end|end_ns|end_ts|stop|stop_ns)\s*-\s*(?:begin|begin_ns|begin_ts|start|start_ns)\b')
+        helper_markers = ('inline std::optional<double> gpu_timestamp_pair_ms(',
+                          'unsigned counter_bits) {')
+        checked = 0
+        for path in sorted(CLIENT.rglob('*')):
+            if path.suffix not in ('.h', '.cpp'):
+                continue
+            text = read(path)
+            if not re.search(r'GL_QUERY_RESULT\b|\bbackend_\.result\(|\bgpu_timestamp_pair_ms\(', text):
+                continue
+            checked += 1
+            masked = list(mask_cpp(text))
+            for marker in helper_markers:
+                if marker in text:
+                    body = block(text, marker)
+                    start = text.index(body, text.index(marker))
+                    masked[start:start + len(body)] = ' ' * len(body)
+            self.assertIsNone(raw.search(''.join(masked)),
+                              f'{path.name} subtracts raw GPU timestamps; use gpu_timestamp_pair_ms')
+        self.assertGreaterEqual(checked, 3)
+
+    def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
+        self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
+        self.assertLess(self.main.index('set_gpu_pass_timing(HasCommandLineFlag('),
+                        self.main.index('glfwSwapBuffers(window)'))
+        drain = block(self.pipeline, 'void RenderPipeline::drain_gpu_pass_timing()')
+        self.assertIn('while (m_pass_timing->pop(frame))', drain)
+        self.assertIn('m_pass_timing_recorder->record(frame)', drain)
+        self.assertIn('renderPipeline.finish_gpu_pass_timing()', self.main)
+        self.assertNotIn('set_gpu_pass_timing_frame', self.main + self.pipeline)
+        for action in ('begin', 'end'):
+            body = compact(block(self.pipeline, f'void RenderPipeline::{action}_gpu_pass_timer('))
+            self.assertIn('if (!stage_timers && !m_pass_timing)', body)
+            guarded = (f'if (m_pass_timing && !m_gpu_timers_suppressed) '
+                       f'm_pass_timing->{action}_pass(index);')
+            self.assertIn(guarded, body)
+            # All pointer uses are either a null test or this guarded dereference.
+            remaining = body.replace(guarded, '').replace('!m_pass_timing', '')
+            self.assertNotIn('m_pass_timing', remaining)
+            self.assertNotIn('if (stage_timers && !m_far_world_paired)', body)
+            self.assertIn('if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed)', body)
+        prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
+        early_return = block(prepare, 'if (!draw_upload_frame(')
+        self.assertIn('return;', early_return)
+        self.assertNotIn('m_pass_timing->begin_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing->end_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing', prepare)
+        finish = block(self.pipeline, 'void RenderPipeline::finish_gpu_pass_timer_frame()')
+        self.assertNotIn('m_pass_timing', finish)
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        for forbidden in ('glFinish', 'glClientWaitSync', 'GL_QUERY_RESULT_NO_WAIT', '#include <glad'):
+            self.assertNotIn(forbidden, header)
+        poll = block(header, 'void poll()')
+        reads = list(re.finditer(r'backend_\.result\((\w+)\)', poll))
+        self.assertEqual(len(reads), 2)
+        for result in reads:
+            checked = poll.index(f'backend_.available({result.group(1)})')
+            self.assertLess(checked, result.start())
+            self.assertIn('continue;', poll[checked:result.start()])
+
+    def test_cached_presentations_end_at_every_swap(self):
+        capture = read(CLIENT / 'core/ScenarioRunnerCapture.cpp')
+        for source, count in ((self.main, 2), (capture, 1)):
+            swaps = list(re.finditer(r'LUMIN_PROFILE_WAIT\("Client present wait", glfwSwapBuffers\(window\)\);', source))
+            self.assertEqual(len(swaps), count)
+            for swap in swaps:
+                boundary = source.rfind('renderPipeline.end_gpu_pass_timing_presentation();',
+                                        0, swap.start())
+                self.assertGreaterEqual(boundary, 0)
+                gap = source[boundary:swap.start()]
+                self.assertNotIn('renderPipeline.render_frame(', gap)
+                self.assertNotIn('glfwSwapBuffers(', gap)
+        # CSV draining belongs to CPU work, outside the measured present wait.
+        self.assertLess(self.main.rindex('renderPipeline.end_gpu_pass_timing_presentation();'),
+                        self.main.index('const auto _beforeSwap ='))
+        end = block(self.pipeline, 'void RenderPipeline::end_gpu_pass_timing_presentation()')
+        self.assertLess(end.index('m_pass_timing->end_presentation()'),
+                        end.index('drain_gpu_pass_timing()'))
+
+    def test_multiple_renders_share_the_presentation_boundary(self):
+        capture = block(read(CLIENT / 'core/ScenarioRunnerCapture.cpp'),
+                        'void ScenarioRunnerImpl::onPreRenderWorldSweep(')
+        begin = capture.index('renderPipeline.begin_gpu_pass_timing_presentation()')
+        render = capture.index('renderPipeline.render_frame(')
+        retry = capture.index('settle_uploads(')
+        end = capture.index('renderPipeline.end_gpu_pass_timing_presentation()')
+        self.assertLess(begin, render)
+        self.assertLess(render, retry)
+        self.assertLess(retry, end)
+        self.assertEqual(capture.count('begin_gpu_pass_timing_presentation()'), 1)
+        self.assertNotIn('m_pass_timing->begin_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing->end_frame(', self.pipeline)
+
+    def test_upload_early_return_is_inside_main_presentation(self):
+        loop = block(self.main, 'while (!glfwWindowShouldClose(window))')
+        begin = loop.index('renderPipeline.begin_gpu_pass_timing_presentation()')
+        self.assertLess(begin, loop.index('renderPipeline.render_frame('))
+        self.assertLess(begin, loop.index('onGameStateInGame(deltaTime)'))
+        prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
+        self.assertIn('return;', block(prepare, 'if (!draw_upload_frame('))
+        self.assertNotIn('m_pass_timing', prepare)
+
+    def test_failed_capture_discards_each_abandoned_presentation(self):
+        capture = block(read(CLIENT / 'core/ScenarioRunnerCapture.cpp'),
+                        'deps.render_and_read =')
+        begin = capture.index('renderPipeline.begin_gpu_pass_timing_presentation();')
+        end = capture.index('renderPipeline.end_gpu_pass_timing_presentation();')
+        open_presentation = capture[begin:end]
+        failures = list(re.finditer(r'\breturn false;', open_presentation))
+        discard = 'renderPipeline.discard_gpu_pass_timing_presentation();'
+        self.assertEqual(len(failures), 3)
+        self.assertEqual(capture.count(discard), 3)
+        for failure in failures:
+            branch = open_presentation[open_presentation.rfind('{', 0, failure.start()):
+                                       failure.start()]
+            self.assertEqual(branch.count(discard), 1)
+            if 'renderPipeline.end_diagnostic_capture();' in branch:
+                self.assertLess(branch.index(discard),
+                                branch.index('renderPipeline.end_diagnostic_capture();'))
+
+    def test_discard_presentation_wrapper_only_forwards_when_enabled(self):
+        wrapper = block(self.pipeline,
+                        'void RenderPipeline::discard_gpu_pass_timing_presentation()')
+        self.assertEqual(compact(wrapper),
+                         'if (m_pass_timing) m_pass_timing->discard_presentation();')
+        self.assertNotIn('drain_gpu_pass_timing', wrapper)
+        self.assertNotIn('end_presentation', wrapper)
+        self.assertIn('void discard_gpu_pass_timing_presentation();',
+                      read(CLIENT / 'rendering/RenderPipeline.h'))
+
+    def test_mixed_presentations_use_one_counter_and_flush_on_exit(self):
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        begin = block(header, 'void begin_presentation()')
+        end = block(header, 'void end_presentation()')
+        self.assertIn('presentation_open_', begin)
+        self.assertNotIn('++presentation_count_', begin)
+        self.assertIn('begin_presentation()', end)
+        self.assertEqual(end.count('++presentation_count_'), 1)
+        finish = block(self.pipeline, 'bool RenderPipeline::finish_gpu_pass_timing()')
+        self.assertLess(finish.index('finish_presentations()'), finish.index('drain_gpu_pass_timing()'))
+        self.assertLess(finish.index('drain_gpu_pass_timing()'),
+                        finish.index('m_pass_timing_recorder->finish()'))
+        runtime = self.main[:self.main.index('const bool wrote_metrics = runtime_boot_recorder.write_artifacts()')]
+        self.assertLess(runtime.index('renderPipeline.begin_gpu_pass_timing_presentation()'),
+                        runtime.index('renderPipeline.render_frame('))
+        self.assertNotIn('set_gpu_pass_timing_frame', self.main + self.pipeline)
+        loop = block(self.main, 'while (!glfwWindowShouldClose(window))')
+        sweep = loop.index('scenario_runner->onPreRenderWorldSweep();')
+        resume = loop.index('renderPipeline.begin_gpu_pass_timing_presentation();', sweep)
+        render = loop.index('renderPipeline.render_frame(', sweep)
+        self.assertLess(resume, render)
+
+
+class PixCaptureLegWiring(unittest.TestCase):
+    def test_pix_leg_is_honest_on_opengl(self):
+        capture = read(CLIENT / 'rendering/CaptureHooks.cpp')
+        pix = block(block(capture, 'FrameCaptureSession BeginFrameCapture('),
+                    'case CaptureBackend::PIX:')
+        self.assertNotIn('->BeginCapture(', pix)
+        self.assertNotIn('session.active = true', pix)
+        for diagnostic in ('D3D12 only', 'OpenGL', 'RenderDoc', 'Nsight'):
+            self.assertIn(diagnostic, pix)
+        available = block(capture, 'bool IsCaptureSdkAvailable(')
+        pix_gate = available.split('case CaptureBackend::PIX:', 1)[1].split('case ', 1)[0]
+        self.assertIn('return false;', pix_gate)
+
+
 class RenderPassMetadataWiring(unittest.TestCase):
     def test_frame_refresh_uses_retained_schema_and_exact_draw_totals(self):
         source = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -678,6 +1320,402 @@ class RenderPassMetadataWiring(unittest.TestCase):
         self.assertIn("BuildSchema();", block(refresh_cache, "if (passes_.empty())"))
         self.assertNotIn("clear()", refresh_cache)
         self.assertIn("++schema_build_count_;", block(cache, "void BuildSchema()"))
+
+
+class ProgramCreationCoverage(unittest.TestCase):
+    # Keys are relative to the client source root and name the outermost function.
+    # Startup values name an anchor file, function, and call; prewarm values name
+    # a call in prewarm_lazy_programs. Exemptions retain their reachability evidence.
+    PROGRAM_SITES = {
+        ('rendering/RenderPipeline.cpp', 'PostPass::init'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::startup', 'm_post_pass->init('),
+        ('rendering/RenderPipeline.cpp', 'RenderPipeline::init_shaders'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::startup', 'init_shaders('),
+        ('rendering/passes/WaterfallPass.cpp', 'WaterfallPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_waterfall_pass->init_shader('),
+        ('rendering/passes/WaterPass.cpp', 'WaterPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_water_pass->init_shader('),
+        ('rendering/passes/TaauPass.cpp', 'TaauPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_taau_pass->init_shader('),
+        ('rendering/passes/SkyboxPass.cpp', 'SkyboxPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_skybox_pass->init_shader('),
+        ('rendering/passes/ShadowPass.cpp', 'ShadowPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_shadow_pass->init_shader('),
+        ('rendering/passes/PlantProcgenPass.cpp', 'PlantProcgenPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_plant_procgen_pass->init_shader('),
+        ('rendering/passes/ParticlePass.cpp', 'ParticlePass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_particle_pass->init_shader('),
+        ('rendering/passes/GroundDecalPass.cpp', 'GroundDecalPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_ground_decal_pass->init_shader('),
+        ('rendering/passes/GodRaysPass.cpp', 'GodRaysPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_god_rays_pass->init_shader('),
+        ('rendering/passes/AerialPass.cpp', 'AerialPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_aerial_pass->init_shader('),
+        ('rendering/passes/FoliagePass.cpp', 'FoliagePass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_shader('),
+        ('rendering/passes/LightingPass.cpp', 'LightingPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_lighting_pass->init_shader('),
+        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_debug_view_pass->init_shader('),
+        ('rendering/passes/SsaoPass.cpp', 'SsaoPass::init_shaders'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_ssao_pass->init_shaders('),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::init_geometry_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_gbuffer_pass->init_geometry_shader('),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::init_instanced_static_mesh'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::startup', 'm_gbuffer_pass->init_instanced_static_mesh('),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::init_skinned_mesh'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::startup', 'm_gbuffer_pass->init_skinned_mesh('),
+        ('rendering/passes/FoliagePass.cpp', 'FoliagePass::init_compute'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_compute('),
+        ('rendering/passes/FoliagePass.cpp', 'compile_compute_program'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_compute('),
+        ('rendering/SkyAtmosphereLut.ipp', 'compile_compute'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::ensure_skyview_compute_resources'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::prewarm_gpu_compute'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::build_sky_lut_gpu_init'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+        ("rendering/WorldLoadingVisualizer.cpp", "WorldLoadingVisualizer::Startup"):
+            ("startup", "main_client.cpp", "main", "g_loading_visualizer->Startup("),
+        ('rendering/passes/FroxelPass.cpp', 'FroxelPass::ensure_initialized'):
+            ("prewarm", 'm_froxel_pass->prewarm('),
+        ('rendering/passes/GlassOitPass.cpp', 'GlassOitPass::build_accum_shader'):
+            ("prewarm", 'm_glass_oit_pass->prewarm('),
+        ('rendering/passes/GlassOitPass.cpp', 'GlassOitPass::build_resolve_shader'):
+            ("prewarm", 'm_glass_oit_pass->prewarm('),
+        ('rendering/passes/LightingPass.cpp', 'LightingPass::build_lightning_overlay_shader'):
+            ("prewarm", 'm_lighting_pass->prewarm_lightning_overlay('),
+        ('rendering/passes/LuminanceMeterPass.cpp', 'create_compute_program'):
+            ("prewarm", 'm_luminance_meter_pass->prewarm('),
+        ('rendering/passes/LuminanceMeterPass.cpp', 'LuminanceMeterPass::ensure_reduce_program'):
+            ("prewarm", 'm_luminance_meter_pass->prewarm('),
+        ('rendering/GBufferTargets.cpp', 'GBufferDiagnosticCapture::variant'):
+            ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
+        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
+            ("exempt", 'Opt-in diagnostic surface variant; developer diagnostics are off by default.'),
+        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::begin_frame'):
+            ("exempt", 'Opt-in identity snapshot variant; developer diagnostics are off by default.'),
+        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::execute'):
+            ("exempt", 'Opt-in contribution view variant; developer diagnostics are off by default.'),
+        ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
+            ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::execute'):
+            ("exempt", 'Dormant authored static draws: set_authored_static_draws has no production caller, pinned below.'),
+        ('rendering/passes/StaticDrawPass.cpp', 'StaticDrawPass::Impl::Impl'):
+            ("exempt", 'Dormant authored static draws in shipped play; static preview constructs this eagerly at startup.'),
+        ('rendering/static_preview/StaticRenderer.cpp', 'StaticRenderer::Impl::Impl'):
+            ("exempt", 'Static preview eagerly builds its program in its renderer constructor, outside the world frame loop.'),
+        ('rendering/ImpostorBake.cpp', 'CompileBakeProgram'):
+            ("exempt", 'Atlas bake helper for offline tooling and startup baking, outside the world frame loop.'),
+        ('rendering/Shader.cpp', 'LoadProgramBinary'):
+            ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
+        ('rendering/Shader.cpp', 'Shader::buildProgram'):
+            ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
+        ('rendering/Shader.cpp', 'CreateCachedComputeProgram'):
+            ("exempt", 'Compute program cache/factory internals; callers are classified separately.'),
+        ('ui/Rml_Interfaces.cpp', 'RmlRenderer::RmlRenderer'):
+            ("exempt", 'UI renderer startup, not the world frame loop.'),
+        ('ui/gl3/RmlUi_Renderer_GL3.cpp', 'CreateProgram'):
+            ("exempt", 'UI renderer startup through CreateShaders, not the world frame loop.'),
+    }
+
+    def test_every_program_creation_has_a_live_startup_prewarm_or_exemption(self):
+        sites = set()
+        for path in sorted(CLIENT.rglob("*")):
+            if path.suffix not in (".cpp", ".ipp"):
+                continue
+            relative = path.relative_to(CLIENT).as_posix()
+            for function, _ in program_creation_sites(read(path)):
+                sites.add((relative, function))
+        for file, function in sorted(sites):
+            with self.subTest(file=file, function=function):
+                entry = self.PROGRAM_SITES.get((file, function))
+                self.assertIsNotNone(
+                    entry, f"{file}: {function}: unclassified program creation; classify it, "
+                    "and if it runs after startup add it to prewarm_lazy_programs")
+                if entry is not None and re.match(
+                        r"(?:execute(?:$|_)|draw|render|geometry_pass)", function.split("::")[-1], re.I):
+                    self.assertIn(entry[0], ("prewarm", "exempt"),
+                                  f"{file}: {function}: per-frame creation needs prewarm or an explicit exemption")
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        prewarm = compact(mask_cpp(block(pipeline, "void RenderPipeline::prewarm_lazy_programs()")))
+        for (file, function), entry in self.PROGRAM_SITES.items():
+            with self.subTest(file=file, function=function):
+                self.assertTrue((file, function) in sites,
+                                f"{file}: {function}: stale registry entry has no creation site")
+            with self.subTest(file=file, function=function, category=entry[0]):
+                if entry[0] == "exempt":
+                    self.assertTrue(entry[1].strip(), f"{file}: {function}: exemption needs a non-empty reason")
+                elif entry[0] == "prewarm":
+                    self.assertIn(entry[1], prewarm,
+                                  f"{file}: {function}: missing prewarm_lazy_programs anchor {entry[1]}")
+                elif entry[0] == "startup":
+                    _, anchor_file, anchor_function, call = entry
+                    source = mask_cpp(read(CLIENT / anchor_file))
+                    bodies = [source[begin + 1:end] for name, _, begin, end in cpp_functions(source)
+                              if name == anchor_function]
+                    self.assertEqual(len(bodies), 1,
+                                     f"{file}: {function}: missing or ambiguous startup function {anchor_function}")
+                    self.assertTrue(call in bodies[0],
+                                    f"{file}: {function}: missing startup anchor {call} in {anchor_function}")
+                else:
+                    self.fail(f"{file}: {function}: unknown category {entry[0]}")
+        # The sky anchor is itself reached during pipeline startup.
+        self.assertIn("init_sky_lut();", block(pipeline, "bool RenderPipeline::startup("))
+
+    def test_authored_static_draws_remain_dormant_in_production(self):
+        references = []
+        for path in sorted((ROOT / "src").rglob("*")):
+            if path.suffix in (".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx",
+                               ".ipp", ".inl", ".inc", ".tpp", ".ixx", ".m", ".mm"):
+                source = mask_cpp(read(path))
+                for match in re.finditer(r"\bset_authored_static_draws\s*\(", source):
+                    references.append((path.relative_to(ROOT).as_posix(), source, match.start()))
+        self.assertEqual(len(references), 1,
+                         "set_authored_static_draws gained a caller under src/: decide its world-entry prewarm")
+        file, source, position = references[0]
+        self.assertEqual(file, "src/luminumbra_client/rendering/RenderPipeline.h")
+        self.assertRegex(source[max(0, position - 8):position], r"void\s+$")
+        self.assertIn("m_authored_draws =", block(source, "void set_authored_static_draws("))
+
+    def test_scanner_masks_literals_and_attributes_lambdas_and_constructor_members(self):
+        source = r'''// std::make_unique<Shader>(ignored);
+            const char* text = "CreateCachedComputeProgram(ignored)";
+            const char* raw = R"code({ glCreateProgram; " std::make_unique<Shader>(ignored); })code";
+            AttributedGl::Program create_compute_program(const char* text);
+            AttributedGl::Program create_compute_program(const char* text) {
+                return CreateCachedComputeProgram(text).program;
+            }
+            struct StaticDrawPass::Impl {
+                Shader kernel;
+                explicit Impl(Path root) : kernel(root, root) {}
+                void execute() {
+                    auto build = [&] { return std::make_unique<Rendering::Shader>(a, b); };
+                    std::make_unique<Shader>(a, b);
+                    create_compute_program(text);
+                    compile_compute(text);
+                    compile_compute_program(text);
+                    AttributedGl::CreateProgram(glCreateProgram);
+                    std::make_unique<StaticDrawPass>(root);
+                }
+            };
+        '''
+        owners = [name for name, _ in program_creation_sites(source)]
+        self.assertEqual(owners, ["create_compute_program", "StaticDrawPass::Impl::Impl"] +
+                         ["StaticDrawPass::Impl::execute"] * 7)
+
+
+class Gl3FramebufferFailureWiring(unittest.TestCase):
+    def setUp(self):
+        self.source = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
+        self.header = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.h")
+
+    def renderer(self, name):
+        return block(self.source, f"RenderInterface_GL3::{name}(")
+
+    def stack(self, name):
+        return block(self.source, f"RenderInterface_GL3::RenderLayerStack::{name}(")
+
+    def test_partial_allocations_share_one_cleanup_before_failure_returns(self):
+        create = block(self.source, "static bool CreateFramebuffer(")
+        cleanup = block(create, "const auto cleanup =")
+        partial = compact(block(cleanup, "FramebufferData partial_fb"))
+        for member in ("width", "height", "framebuffer", "color_tex_buffer",
+                       "color_render_buffer", "depth_stencil_buffer"):
+            self.assertIn(f".{member} = {member}", partial)
+        self.assertIn(".owns_depth_stencil_buffer = !shared_depth_stencil_buffer", partial)
+        self.assertIn("DestroyFramebuffer(partial_fb);", cleanup)
+        for binding in ("glBindFramebuffer(GL_FRAMEBUFFER, 0);",
+                        "glBindTexture(GL_TEXTURE_2D, 0);",
+                        "glBindRenderbuffer(GL_RENDERBUFFER, 0);"):
+            self.assertGreater(cleanup.index(binding), cleanup.index("DestroyFramebuffer("))
+        self.assertIn("out_fb = {};", cleanup)
+        failure = block(create, "if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE)")
+        self.assertIn("Rml::Log::Message", failure)
+        self.assertLess(failure.index("cleanup();"), failure.index("return false;"))
+        self.assertGreater(create.index("out_fb.framebuffer = framebuffer;"),
+                           create.index("if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE)"))
+        # Zero names stop before binding or allocating storage on a default object.
+        for name, generator in (("framebuffer", "glGenFramebuffers"),
+                                ("color_tex_buffer", "glGenTextures"),
+                                ("color_render_buffer", "glGenRenderbuffers"),
+                                ("depth_stencil_buffer", "glGenRenderbuffers")):
+            with self.subTest(name=name):
+                refused = compact(block(create, f"if (!{name})"))
+                self.assertEqual(refused, "cleanup(); return false;")
+                self.assertLess(create.index(f"{generator}(1, &{name});"),
+                                create.index(f"if (!{name})"))
+                self.assertLess(create.index(f"if (!{name})"),
+                                create.index(f', {name});', create.index(f"if (!{name})")))
+
+    def test_shared_depth_stencil_is_deleted_only_by_its_owner(self):
+        destroy = block(self.source, "static void DestroyFramebuffer(FramebufferData& fb) {")
+        self.assertRegex(compact(destroy),
+                         r"if \(fb.owns_depth_stencil_buffer && fb.depth_stencil_buffer\)\s*"
+                         r"(?:\{\s*)?glDeleteRenderbuffers\(1, &fb.depth_stencil_buffer\);")
+        self.assertTrue(compact(destroy).endswith("fb = {};"))
+        teardown = self.stack("DestroyFramebuffers")
+        self.assertIn("Gfx::DestroyFramebuffer(fb);", teardown)
+        self.assertIn("shared_depth_stencil = 0;", teardown)
+        self.assertIn("layer_framebuffers.clear();", teardown)
+
+    def test_layer_retries_failed_slots_and_keeps_balanced_handles(self):
+        push = self.stack("PushLayer")
+        append = block(push, "if (layers_size == (int)fb_layers.size())")
+        self.assertIn("fb_layers.push_back(Gfx::FramebufferData{});", append)
+        self.assertIn("layer_framebuffers.push_back(0);", append)
+        self.assertNotIn("CreateFramebuffer", append)
+        retry = block(push, "if (!fb.IsValid())")
+        success = block(retry, "if (Gfx::CreateFramebuffer(")
+        self.assertIn("shared_depth_stencil = fb.depth_stencil_buffer;", success)
+        self.assertIn("Gfx::FramebufferData& fb = fb_layers[layers_size];", push)
+        self.assertIn("Gfx::FramebufferAttachment::DepthStencil, shared_depth_stencil)",
+                      compact(retry))
+        self.assertLess(push.index("if (!fb.IsValid())"), push.index("layers_size += 1;"))
+        self.assertNotIn("return", retry)
+        self.assertIn("return GetTopLayerHandle();", push)
+        self.assertIn("layers_size -= 1;", self.stack("PopLayer"))
+        self.assertEqual(compact(block(self.source, "bool IsValid() const")),
+                         "return framebuffer != 0;")
+        self.assertEqual(compact(self.stack("IsLayerUsable")), "return GetLayer(layer).IsValid();")
+
+    def test_fallback_bindings_are_cached_per_push_without_scanning_layers(self):
+        push = compact(self.stack("PushLayer"))
+        self.assertIn("layer_framebuffers[layers_size] = fb.IsValid() ? fb.framebuffer : "
+                      "(layers_size > 0 ? layer_framebuffers[layers_size - 1] : 0);", push)
+        binding = self.stack("GetLayerFramebuffer")
+        self.assertIn("return layer_framebuffers[layer];", binding)
+        for body in (push, binding):
+            self.assertNotRegex(body, r"\b(?:for|while)\s*\(")
+        # Covers a usable target, an invalid target above a usable ancestor, and no ancestor.
+        targets = [0, 0, 31, 0, 0, 47, 0]
+        cached = []
+        for target in targets:
+            cached.append(target if target else (cached[-1] if cached else 0))
+        self.assertEqual(cached, [0, 0, 31, 31, 31, 47, 47])
+
+    def test_failed_top_layer_suppresses_content_before_any_gl_changes(self):
+        self.assertIn("bool HasUnusableTopLayer() const;", self.header)
+        self.assertEqual(compact(self.stack("HasUnusableTopLayer")),
+                         "return layers_size > 0 && !fb_layers[layers_size - 1].IsValid();")
+        geometry = self.renderer("RenderGeometry")
+        geometry_guard = ("if (texture != TexturePostprocess && "
+                          "render_layers.HasUnusableTopLayer())")
+        self.assertEqual(compact(block(geometry, geometry_guard)), "return;")
+        self.assertLess(geometry.index(geometry_guard), geometry.index("Gfx::CompiledGeometryData*"))
+        shader = compact(self.renderer("RenderShader"))
+        self.assertTrue(shader.startswith(
+            "RMLUI_ASSERT(shader_handle && geometry_handle); "
+            "if (render_layers.HasUnusableTopLayer()) { return; }"))
+        mask = compact(self.renderer("RenderToClipMask"))
+        self.assertTrue(mask.startswith("if (render_layers.HasUnusableTopLayer()) { return; }"))
+        self.assertLess(mask.index("return;"), mask.index("glClear(GL_STENCIL_BUFFER_BIT);"))
+
+    def test_texture_storage_errors_delete_and_unbind_before_returning_failure(self):
+        create = block(self.source, "static GLuint CreateTexture(")
+        drain = "for (int attempt = 0; attempt < 16 && glGetError() != GL_NO_ERROR; ++attempt)"
+        self.assertIn(drain, compact(create))
+        storage = create.index("glTexImage2D(")
+        check = create.index("if (glGetError() != GL_NO_ERROR)")
+        self.assertLess(create.index("for (int attempt"), storage)
+        self.assertLess(storage, check)
+        self.assertLess(check, create.index("glTexParameteri("))
+        self.assertEqual(compact(block(create, "if (glGetError() != GL_NO_ERROR)")),
+                         "glDeleteTextures(1, &texture_id); "
+                         "glBindTexture(GL_TEXTURE_2D, 0); return 0;")
+
+    def test_postprocess_retries_consume_failure_and_only_allocate_requested_targets(self):
+        ensure = self.stack("EnsureFramebufferPostprocess")
+        failed = block(ensure, "if (!fb.IsValid() &&")
+        self.assertIn("!Gfx::CreateFramebuffer(fb, width, height, 0,", compact(ensure))
+        self.assertEqual(compact(failed), "return fb;")
+        self.assertEqual(ensure.count("Gfx::CreateFramebuffer("), 1)
+        targets = self.stack("HasPostprocessTargets")
+        self.assertIn("count >= 1 && count <= 3", targets)
+        self.assertIn("for (int index = 0; index < count; ++index)", targets)
+        self.assertEqual(compact(block(targets, "if (!EnsureFramebufferPostprocess(index).IsValid())")),
+                         "return false;")
+        self.assertEqual(compact(self.stack("HasBlendMask")),
+                         "return EnsureFramebufferPostprocess(3).IsValid();")
+
+    def test_clears_require_the_layer_itself_and_end_frame_always_unwinds(self):
+        for name, handle in (("BeginFrame", "render_layers.GetTopLayerHandle()"),
+                             ("PushLayer", "layer_handle")):
+            body = self.renderer(name)
+            guard = block(body, f"if (render_layers.IsLayerUsable({handle}))")
+            self.assertIn("glClear(GL_COLOR_BUFFER_BIT);", guard)
+            self.assertEqual(body.count("glClear(GL_COLOR_BUFFER_BIT);"), 1)
+        end = self.renderer("EndFrame")
+        guard = block(end, "if (render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) &&")
+        self.assertIn("render_layers.HasPostprocessTargets(1)", compact(end))
+        for call in ("glBlitFramebuffer(", "DrawFullscreenQuad();"):
+            self.assertIn(call, guard)
+            self.assertEqual(end.count(call), 1)
+        self.assertNotIn("render_layers.EndFrame();", guard)
+        self.assertIn("} else { glBindFramebuffer(GL_FRAMEBUFFER, 0); } "
+                      "render_layers.EndFrame();", compact(end))
+        self.assertGreater(end.index("render_layers.EndFrame();"), end.index("DrawFullscreenQuad();"))
+        self.assertGreater(end.index("// Restore GL state."), end.index("render_layers.EndFrame();"))
+
+    def test_blits_and_composites_refuse_invalid_sources_and_destinations(self):
+        blit = self.renderer("BlitLayerToPostprocessPrimary")
+        guard = block(blit, "if (!render_layers.IsLayerUsable(layer_handle) ||")
+        self.assertEqual(compact(guard), "return false;")
+        self.assertIn("!render_layers.HasPostprocessTargets(1)", blit)
+        self.assertLess(blit.index("return false;"), blit.index("glBindFramebuffer("))
+        self.assertTrue(compact(blit).endswith("return true;"))
+        composite = self.renderer("CompositeLayers")
+        guard = block(composite, "if (!render_layers.IsLayerUsable(source_handle) ||")
+        for condition in ("!render_layers.IsLayerUsable(destination_handle)",
+                          "!BlitLayerToPostprocessPrimary(source_handle)", "!RenderFilters(filters)"):
+            self.assertIn(condition, compact(composite))
+        self.assertIn("render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle())", guard)
+        self.assertTrue(compact(guard).endswith("return;"))
+        self.assertLess(composite.index("return;"), composite.index("DrawFullscreenQuad();"))
+        for declaration in ("bool BlitLayerToPostprocessPrimary(", "bool RenderFilters("):
+            self.assertIn(declaration, self.header)
+
+    def test_each_filter_checks_all_its_targets_before_rendering(self):
+        filters = self.renderer("RenderFilters")
+        for kind, requirement in (("Passthrough", "!render_layers.HasPostprocessTargets(2)"),
+                                  ("Blur", "!render_layers.HasPostprocessTargets(2)"),
+                                  ("DropShadow", "!render_layers.HasPostprocessTargets(filter.sigma >= 0.5f ? 3 : 2)"),
+                                  ("ColorMatrix", "!render_layers.HasPostprocessTargets(2)"),
+                                  ("MaskImage", "!render_layers.HasPostprocessTargets(2) || !render_layers.HasBlendMask()")):
+            with self.subTest(kind=kind):
+                case = block(filters, f"case FilterType::{kind}:")
+                self.assertEqual(compact(block(case, f"if ({requirement})")), "return false;")
+                self.assertTrue(compact(case).startswith(f"if ({requirement})"))
+                self.assertLess(case.index("return false;"), case.index("UseProgram(" if kind != "Blur"
+                                                                           else "glDisable("))
+        self.assertTrue(compact(filters).endswith("return true;"))
+
+    def test_save_targets_are_checked_before_texture_allocation_or_drawing(self):
+        texture = self.renderer("SaveLayerAsTexture")
+        mask = self.renderer("SaveLayerAsMaskImage")
+        for body, count in ((texture, 2), (mask, 1)):
+            guard = block(body, "if (!render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) ||")
+            self.assertIn(f"!render_layers.HasPostprocessTargets({count})", body)
+            self.assertIn("return {};", guard)
+            self.assertIn("render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle())", guard)
+            self.assertLess(body.index("return {};"), body.index("DrawFullscreenQuad();") if body is mask
+                            else body.index("Gfx::CreateTexture("))
+        self.assertIn("!render_layers.HasBlendMask()", mask)
+        self.assertIn("!BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle())", mask)
+        failure = block(texture, "if (!BlitLayerToPostprocessPrimary(")
+        self.assertLess(failure.index("glDeleteTextures(1, &render_texture);"), failure.index("return {};"))
+        self.assertIn("return {};", block(texture, "if (render_texture == 0)"))
+
+    def test_all_layer_binds_use_the_fallback_helper(self):
+        self.assertNotRegex(self.source, r"Get(?:Top)?Layer\([^;]*?\)\.framebuffer")
+        for name in ("BeginFrame", "PushLayer", "PopLayer", "CompositeLayers",
+                     "SaveLayerAsTexture", "SaveLayerAsMaskImage"):
+            with self.subTest(name=name):
+                body = self.renderer(name)
+                self.assertRegex(body, r"glBindFramebuffer\(GL_FRAMEBUFFER,\s*"
+                                 r"render_layers.GetLayerFramebuffer\(")
 
 
 class FrameAttributionWiring(unittest.TestCase):
@@ -1166,7 +2204,7 @@ class FrameAttributionWiring(unittest.TestCase):
         for marker in ("bool WorldgenPreview::render(", "bool WorldgenPreview::render_to_backbuffer("):
             self.assertIn("Phase::MenuScene", block(preview, marker))
         backend = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
-        self.assertIn("Phase::UiFilters", block(backend, "void RenderInterface_GL3::RenderFilters("))
+        self.assertIn("Phase::UiFilters", block(backend, "bool RenderInterface_GL3::RenderFilters("))
         self.assertIn("Phase::ShaderLoad", block(backend, "static bool CreateShaders("))
         self.assertIn("AttributedGl::UseProgram(glUseProgram,",
                       block(backend, "void RenderInterface_GL3::UseProgram("))
@@ -2182,6 +3220,29 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertLess(stage_src.index("m_froxel_pass->execute_inject(ctx, m_root_path)"),
                         stage_src.index("end_gpu_pass_timer(GpuTimerPass::FroxelInject);"))
 
+    def test_luminance_meter_prewarm_shares_one_build_path_with_the_lazy_fallback(self):
+        source = read(CLIENT / "rendering/passes/LuminanceMeterPass.cpp")
+        header = compact(read(CLIENT / "rendering/passes/LuminanceMeterPass.h"))
+        self.assertIn("bool prewarm(const RenderContext& ctx, const std::filesystem::path& root_path);", header)
+        prewarm = compact(block(source, "bool LuminanceMeterPass::prewarm("))
+        self.assertLess(prewarm.index("if (ctx.frozen_replay) { return false; }"),
+                        prewarm.index("return ensure_reduce_program(root_path);"))
+        self.assertNotIn("m_readback", prewarm)
+        build = block(source, "bool LuminanceMeterPass::ensure_reduce_program(")
+        self.assertEqual(build.count("create_compute_program("), 1)
+        self.assertEqual(source.count("create_compute_program("), 2)  # builder call and factory definition
+        self.assertNotIn("m_readback", build)
+        execute = compact(block(source, "bool LuminanceMeterPass::execute("))
+        self.assertIn("if (!ensure_reduce_program(root_path)) { return false; }", execute)
+        pipeline = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                                 "void RenderPipeline::prewarm_lazy_programs()"))
+        self.assertIn("m_luminance_meter_pass->prewarm(program_ctx, m_root_path);", pipeline)
+        self.assertNotIn("if (m_auto_exposure_metered", pipeline)
+        tests = read(ROOT / "test/rendering/pass_context_test.cpp")
+        for name in ("LuminanceMeterPrewarmBuildsProgramBeforeFirstMeteredFrameAndFirstFrameCreatesNothing",
+                     "LuminanceMeterPrewarmKeepsFrozenReplayAndLazyFallbackGates"):
+            self.assertRegex(tests, r"TEST\(PassContext,\s*" + name + r"\)")
+
     def test_glass_and_lightning_prewarm_share_one_build_path_with_the_lazy_fallback(self):
         glass_src = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
         glass_hdr = compact(read(CLIENT / "rendering/passes/GlassOitPass.h"))
@@ -2271,7 +3332,7 @@ class FrameAttributionWiring(unittest.TestCase):
         roster = compact(block(reload, "enumerate_shaders("))
         reload = compact(reload)
         self.assertIn("if (!shader) return; ++report.attempted;", roster)
-        self.assertIn("if (shader->Reload()) { ++report.reloaded; } else { "
+        self.assertIn("if (reload_shader(name, shader)) { ++report.reloaded; } else { "
                       "if (shader->IsValid()) { ++report.kept; } else { ++report.rejected; } "
                       'report.failures.push_back(std::string(name) + ": " + shader->Diagnostic()); }', roster)
         report = block(read(CLIENT / "rendering/RenderPipeline.h"), "struct ShaderReloadReport")
@@ -2354,7 +3415,8 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(assignment, prefix)
         dispatch = compact(block(self.foliage, "void FoliagePass::dispatch_scatter()"))
         self.assertIn("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo); "
-                      "m_scatter_gpu_timers[1].end(); m_scatter_gpu_timers[2].begin(); "
+                      'm_scatter_gpu_timers[1].end(); } { PassGl::ScopedDebugGroup group("foliage_emit"); '
+                      "m_scatter_gpu_timers[2].begin(); "
                       "Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog); "
                       "glUniform1i(m_scatter_uniforms.emit, GL_TRUE);", dispatch)
 
@@ -2835,7 +3897,7 @@ class CloudRenderingWiring(unittest.TestCase):
         return eval(compile(tree, "<cloud scalar>", "eval"), {"__builtins__": {}}, values)
 
     def test_cloud_horizon_is_continuous_for_clear_and_storm(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         fade = block(source, "float cloudHorizonFade(")
         expression = re.search(r"return (.*?);", fade, re.S).group(1)
         march = block(source, "vec3 renderClouds(")
@@ -2851,7 +3913,7 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertEqual(sample(1.0), 1.0)
 
     def test_cloud_volume_has_independent_height_and_advects_both_scales(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         noise = compact(block(source, "float cloudNoise3D("))
         self.assertIn("vec3 cell = floor(p)", noise)
         self.assertEqual(noise.count("hash("), 8)
@@ -2877,7 +3939,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("kLightSteps = 5", march)
 
     def test_cloud_opacity_is_applied_once_and_empty_volume_preserves_sky(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = compact(block(source, "vec3 renderClouds("))
         self.assertIn("vec3 stepColor = sunTerm + ambient;", march)
         self.assertIn("scatter += transmittance * stepColor * (1.0 - stepExt)", march)
@@ -2886,7 +3948,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("float alpha = clamp((1.0 - transmittance) * horizonFade, 0.0, 1.0)", march)
 
     def test_night_clouds_receive_no_sunlight_or_warm_power_grade(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = block(source, "vec3 renderClouds(")
         expression = re.search(r"float sunlight = (.*?);", march, re.S).group(1)
         for elevation in (-1.0, -0.1, -0.08, -0.04, -0.001, 0.0):
@@ -2899,19 +3961,40 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("pow(graded, mix(vec3(1.0), vec3(0.9, 0.95, 1.05), dayFactor))", source)
 
     def test_daylight_lobe_hands_subhorizon_light_to_coloured_twilight(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         main = block(source, "void main()")
         expression = re.search(r"float solarVisibility = (.*?);", main, re.S).group(1)
         for elevation in (-1.0, -0.422618, -0.309017, -0.207912, -0.035):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 0.0)
         for elevation in (0.0, 0.1, 1.0):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 1.0)
-        self.assertIn("lutRadiance * dayFactor * solarVisibility", main)
-        self.assertIn("legacyGradient(viewDir, dayFactor * solarVisibility)", main)
+        self.assertIn("vec3 daylightSky;", main)
+        self.assertRegex(main, r"if \(u_useSkyLut != 0\) \{\s*"
+                               r"daylightSky = sampleSkyView\(viewDir\) \* u_skyExposure;")
+        self.assertIn("} else { daylightSky = legacyGradient(viewDir); }", compact(main))
+        self.assertEqual(main.count("sampleSkyView("), 1)
+        self.assertEqual(main.count("legacyGradient("), 1)
+        composition = ("skyColor = (daylightSky * dayFactor * solarVisibility + "
+                       "nightFloor * nightFactor) * u_atmosDensity;")
+        self.assertEqual(main.count(composition), 1)
+        self.assertIn("} vec3 nightFloor = nightSkyFloor(viewDir); " + composition,
+                      compact(main))
+        self.assertEqual(main.count("skyColor += twilightGlow(viewDir) * nightFactor * "
+                                    "u_atmosDensity;"), 1)
+        gradient = block(source, "vec3 legacyGradient(vec3 viewDir)")
+        self.assertNotIn("nightTop", gradient)
+        self.assertNotIn("nightBottom", gradient)
         self.assertIn("(sunMask + sunCorona + sunCore * 2.2) * solarVisibility", main)
         clouds = block(source, "vec3 renderClouds(")
         self.assertIn("dayFactor * sunlight", clouds)
-        self.assertIn("twilightGlow(viewDir) * (1.0 - dayFactor) * structureWeight", clouds)
+        self.assertIn("twilightGlow(viewDir) * (1.0 - dayFactor) * twilightLightWeight", clouds)
+        expression = re.search(r"float twilightLightWeight = (.*?);", clouds, re.S).group(1)
+        for coverage in (0.0, 0.1, 0.3, 0.5, 0.8, 0.9, 1.0):
+            weight = self.scalar(expression, u_cloudCoverageAmount=coverage)
+            self.assertGreaterEqual(weight, 0.6)
+            self.assertLessEqual(weight, 1.0)
+            if coverage >= 0.8:
+                self.assertEqual(weight, 1.0)
 
     def test_taau_sky_bypass_precedes_history_and_sharpen_in_live_and_replay(self):
         shader = read(ROOT / "res/shaders/taau_resolve.frag")
@@ -3348,7 +4431,7 @@ class StormLightningWiring(unittest.TestCase):
 
     def test_storm_does_not_add_a_night_visibility_floor(self):
         weather = read(ROOT / "res/shaders/weather_system.frag")
-        sky = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        sky = read(ROOT / "res/shaders/skybox.frag")
         self.assertNotIn("floorLift", weather)
         self.assertNotIn("stormMurk", sky)
         self.assertNotIn("nightStormFloor", sky)
@@ -3762,6 +4845,50 @@ class WorldVisualSweepWiring(unittest.TestCase):
         cls.sweep = read(CLIENT / "core/scenarios/WorldVisualSweep.cpp")
         cls.capture = block(read(CLIENT / "core/ScenarioRunnerCapture.cpp"),
                             "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
+
+    def test_native_band_measurements_and_water_audit_use_existing_readback(self):
+        main = read(CLIENT / "main_client.cpp")
+        for text in ("HorizonRowFromTop(", "const auto capture_observation =", "glm::radians(static_cast<double>(capture_observation.vertical_fov_degrees))",
+                     "static_cast<double>(capture_observation.forward[1])", "MeasureHorizonGlow(px, vw, vh, horizon_row)",
+                     "MeasureHorizonRowStep(px, vw, vh, horizon_row)",
+                     "health.sky_band_mean_luminance * 255.0",
+                     "metrics.horizon_band_unsupported = "
+                     "!Luminumbra::Rendering::SkyBandDimensionsSupported(vw, vh);",
+                     "if (glow.judged)", "metrics.horizon_glow = glow;",
+                     "if (row_step.judged)",
+                     "metrics.horizon_row_step_excess = row_step.worst_step_excess;",
+                     "metrics.horizon_bright_band_excess = row_step.bright_band_excess;",
+                     "renderPipeline.measure_water_horizon(eye)", "capture_observation.position[1]",
+                     "metrics.water_mesh_horizon = water;", "if (water.unaudited_chunks != 0)",
+                     'mark_unmeasured("water mesh audit incomplete")',
+                     "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr)"):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", main))
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        upload = block(pipeline, "void RenderPipeline::upload_water_mesh(")
+        header = read(CLIENT / "rendering/RenderPipeline.h")
+        self.assertIn("bool m_water_mesh_audit = false;", header)
+        public_api = header.split("class RenderPipeline {", 1)[1].split("private:", 1)[0]
+        self.assertIn("measure_water_horizon", public_api)
+        self.assertIn("set_water_mesh_audit", public_api)
+        self.assertIn("auto& renderPipeline = *render_pipeline_owner; "
+                      "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);", compact(main))
+        self.assertIn("if (m_water_mesh_audit)", upload)
+        self.assertIn("SummarizeWaterMesh(payload.vertices, payload.indices, origin)", compact(upload))
+        self.assertIn("glm::vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z)", compact(upload))
+        self.assertIn("previous.water_mesh_summary.reset()", upload)
+        measure = block(pipeline, "WaterMeshHorizonFrame RenderPipeline::measure_water_horizon(")
+        self.assertIn("if (!data.water_mesh_summary.has_value())", measure)
+        self.assertIn("++result.unaudited_chunks;", measure)
+        unload = block(pipeline, "void RenderPipeline::unload_water_resources(")
+        self.assertIn("data.water_mesh_summary.reset()", unload)
+        for text in ("MeasureHorizonRowStep(pixels, fb_w, fb_h, fb_h * 0.5)",
+                     "MeasureAuroraColumnSteps(pixels, fb_w, fb_h)",
+                     'failures.push_back("horizon_row_step:" + c.file)',
+                     'failures.push_back("horizon_bright_band:" + c.file)',
+                     'failures.push_back("aurora_panel_steps:" + c.file)',
+                     '"horizon_row_step_excess"', '"horizon_bright_band_excess"',
+                     '"aurora_column_step_excess"', '"aurora_worst_column_fraction"'):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", self.sweep))
 
     def test_produced_sweep_cells_fail_when_expected_deck_metrics_are_unjudged(self):
         source = re.sub(r"\s+", "", compact(self.sweep))
@@ -4759,8 +5886,12 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
 
     def test_shadow_footprint_rejects_every_incomplete_quad_with_the_existing_sentinel(self):
         validity = block(self.lighting, "bool diagnosticPositionAt(")
+        bounds = block(self.lighting, "bool diagnosticUvInsideTarget(")
+        self.assertIn("all(greaterThanEqual(uv, vec2(0.0))) && "
+                      "all(lessThanEqual(uv, vec2(1.0)))", bounds)
+        self.assertIn("diagnosticUvInsideTarget(uv) && reconstructed", validity)
         for statement in ("farWorldPosition(gPosition, u_sceneDepth, uv, position)",
-                          "reconstructed && !any(isnan(position)) && !any(isinf(position))",
+                          "reconstructed && !any(isnan(position)) &&",
                           "dot(position, position) >= 1e-8"):
             self.assertIn(statement, validity)
         main = block(self.lighting, "void main()")
@@ -5015,9 +6146,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0xf8b91213a23a25aa)
+                         0xca0e7a67a2020815)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x7289f9525f762361)
+                         0x959ce4853d492938)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -5053,6 +6184,170 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                           "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
             self.assertEqual(hashlib.sha256(read(ROOT / path).encode()).hexdigest(), expected)
+
+    def test_froxel_sun_visibility_filters_and_floors_comparisons(self):
+        shader = read(ROOT / "res/shaders/froxel_inject.comp")
+        self.assertIn("const float kSunVisibilityFloor = 0.25;", shader)
+        self.assertIn("kFilterRadiusFroxels", shader)
+        self.assertIn("kBiasTexels", shader)
+        self.assertNotIn("(proj.z - 0.002 > occDepth)", shader)
+
+
+class FroxelShadowFetchBudget(unittest.TestCase):
+    MAX_SHADOW_FETCHES_PER_FROXEL = 6
+    FETCH_BUDGET = {"u_shadowCascades": 5, "u_shadowTintCascades": 1}
+    PROFILE_BUDGET = {0: 0, 1: 6}
+    GUARD = "if (sigma * sunPeak * kPhaseHGPeak >= kShadowSkipError) {"
+
+    @staticmethod
+    def strip_comments(source):
+        return re.sub(r"//[^\n]*|/\*.*?\*/", lambda match: " " * len(match.group()),
+                      source, flags=re.S)
+
+    def brace_end(self, source, start):
+        self.assertEqual(source[start], "{")
+        depth = 1
+        for index in range(start + 1, len(source)):
+            depth += (source[index] == "{") - (source[index] == "}")
+            if depth == 0:
+                return index
+        self.fail("Unclosed GLSL block")
+
+    def analyse(self, source):
+        """Count worst-case fetches, following the one gated depth-helper call."""
+        source = self.strip_comments(source)
+        functions = {}
+        for match in re.finditer(r"\b(?:void|float|vec[234])\s+(\w+)\s*\([^;{}]*\)\s*\{", source):
+            start = match.end() - 1
+            functions[match[1]] = (start, self.brace_end(source, start))
+        self.assertIn("main", functions)
+        self.assertIn("froxelSunVisibility", functions)
+        main_start, main_end = functions["main"]
+        helper_start, helper_end = functions["froxelSunVisibility"]
+        self.assertEqual(source.count(self.GUARD), 1, "Missing unique shadow contribution gate")
+        gate_start = source.index(self.GUARD) + len(self.GUARD) - 1
+        gate_end = self.brace_end(source, gate_start)
+        self.assertTrue(main_start < gate_start < gate_end < main_end)
+        calls = list(re.finditer(r"\bfroxelSunVisibility\s*\(", source))
+        main_calls = [call for call in calls if main_start < call.start() < main_end]
+        self.assertEqual(len(main_calls), 1, "Depth helper must be called exactly once from main")
+        self.assertEqual(len(calls), 2, "Only the definition and main's call are allowed")
+        self.assertTrue(gate_start < main_calls[0].start() < gate_end,
+                        "Depth helper call escaped the shadow gate")
+        self.assertIn("textureSize(u_shadowCascades, 0)", source[gate_start:gate_end])
+        self.assertEqual(source.count("textureSize(u_shadowCascades, 0)"), 1)
+
+        constants = dict(re.findall(r"\bconst\s+int\s+(\w+)\s*=\s*(\d+)\s*;", source))
+        loops = []
+        for match in re.finditer(
+                r"\bfor\s*\(\s*int\s+tap\s*=\s*0\s*;\s*tap\s*<\s*(\w+)\s*;"
+                r"\s*\+\+tap\s*\)\s*\{", source):
+            bound = match[1]
+            self.assertTrue(bound.isdecimal() or bound in constants, "Unresolved tap bound")
+            count = int(bound if bound.isdecimal() else constants[bound])
+            self.assertGreater(count, 0)
+            start = match.end() - 1
+            loops.append((start, self.brace_end(source, start), count))
+        # Refuse unmodelled loops rather than silently undercounting their fetches.
+        self.assertEqual(len(loops), len(re.findall(r"\b(?:for|while|do)\b", source)))
+
+        def multiplier(position):
+            return math.prod(count for start, end, count in loops if start < position < end)
+
+        self.assertEqual(multiplier(main_calls[0].start()), 1)
+        fetches = dict.fromkeys(self.FETCH_BUDGET, 0)
+        # Size/query operations inspect metadata, not shadow samples. Include all
+        # texture/gather/projected/offset/gradient and texelFetch overload families.
+        sampler_calls = re.finditer(
+            r"\b(?:texture(?!Size\b|Query\w*\b)\w*|texelFetch\w*)\s*\(\s*(u_shadow\w*)\b",
+            source)
+        for call in sampler_calls:
+            self.assertIn(call[1], fetches, "Unbudgeted shadow sampler")
+            in_helper = helper_start < call.start() < helper_end
+            if not in_helper:
+                self.assertTrue(gate_start < call.start() < gate_end,
+                                "Shadow fetch escaped the contribution gate")
+            fetches[call[1]] += multiplier(call.start())
+        for sampler, budget in self.FETCH_BUDGET.items():
+            self.assertLessEqual(fetches[sampler], budget, f"{sampler} fetch budget exceeded")
+        self.assertLessEqual(sum(fetches.values()), self.MAX_SHADOW_FETCHES_PER_FROXEL)
+
+        def scalar(name):
+            match = re.search(r"\bconst float " + name + r"\s*=\s*([\d.eE+-]+)\s*;", source)
+            self.assertIsNotNone(match, name)
+            return float(match[1])
+
+        self.assertEqual(scalar("kShadowSkipError"), 1.0e-5)
+        self.assertEqual(scalar("kSkippedSunVisibility"), 0.625)
+        peak = scalar("kPhaseHGPeak")
+        self.assertEqual(peak, 0.2112)
+        phase = block(source, "float phaseHG(")
+        g = float(re.search(r"const float g\s*=\s*([\d.]+);", phase)[1])
+        actual_peak = (1 - g * g) / (4 * math.pi * (1 - g) ** 3)
+        self.assertGreaterEqual(peak, actual_peak)
+        self.assertLess(peak - actual_peak, 1e-3)
+        return fetches
+
+    def test_shipping_fetch_budget_and_zero_fetch_skip_path(self):
+        source = read(ROOT / "res/shaders/froxel_inject.comp")
+        self.assertEqual(self.analyse(source), self.FETCH_BUDGET)
+
+    def test_profile_budget_covers_every_accepted_quality(self):
+        self.assertEqual(self.PROFILE_BUDGET, {0: 0, 1: self.MAX_SHADOW_FETCHES_PER_FROXEL})
+        inject = block(read(CLIENT / "rendering/passes/FroxelPass.cpp"),
+                       "bool FroxelPass::execute_inject(")
+        disabled = "if (ctx.volumetric_quality <= 0)"
+        self.assertEqual(compact(block(inject, disabled)), "return true;")
+        self.assertLess(inject.index(disabled), inject.index("glDispatchCompute"))
+        # The disabled profile returns before initialization or any GL work.
+        self.assertLess(inject.index(disabled), inject.index("ensure_initialized"))
+        self.assertNotRegex(inject[:inject.index(disabled)], r"\bgl[A-Z]\w*\s*\(")
+        presets = self.strip_comments(read(ROOT / "src/luminumbra_common/core/GraphicsPresets.cpp"))
+        ultra = block(presets, "constexpr GraphicsValues kUltraRevision1")
+        self.assertRegex(ultra, r"\.volumetric_quality\s*=\s*1,")
+        revision1 = block(presets, "constexpr auto kRevision1")
+        self.assertRegex(revision1, r"std::array values\{kUltraRevision1, kUltraRevision1, "
+                         r"kUltraRevision1, kUltraRevision1\};")
+        self.assertEqual(re.findall(r"values\[(\d+)\]\.volumetric_quality\s*=\s*(\d+);",
+                                    revision1), [("0", "0"), ("1", "0")])
+        revision4 = block(presets, "constexpr auto kRevision4")
+        self.assertRegex(revision4, r"auto values\s*=\s*kRevision1;")
+        self.assertNotIn("volumetric_quality", revision4)
+        header = read(ROOT / "src/luminumbra_common/core/GraphicsPresets.h")
+        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*4;")
+        validation = re.findall(r'if \(key == "volumetric_quality" && (.*?)\)\s*\{', presets)
+        self.assertEqual(validation, ["(*number == 0.0 || *number == 1.0)"],
+                         "A new volumetric quality level needs its own row in the froxel "
+                         "shadow-fetch budget")
+
+    def test_budget_and_gate_reject_mutations(self):
+        source = read(ROOT / "res/shaders/froxel_inject.comp")
+        tint_fetch = "sunTint = texture(u_shadowTintCascades, vec3(proj.xy, ci)).rgb;"
+        mutations = {
+            "sixth tap": source.replace("tap < 5", "tap < 6"),
+            "nine taps": source.replace("tap < 5", "tap < 9"),
+            "gather": source.replace(tint_fetch, tint_fetch +
+                                    "\ntextureGather(u_shadowCascades, vec3(proj.xy, ci));"),
+            "extra tint": source.replace(tint_fetch, tint_fetch + "\n" + tint_fetch),
+            "escaped fetch": source.replace(tint_fetch, "").replace(
+                self.GUARD, "texture(u_shadowTintCascades, vec3(0.5));\n" + self.GUARD),
+            "missing gate": source.replace(self.GUARD, "{"),
+        }
+        for name, mutated in mutations.items():
+            with self.subTest(mutation=name):
+                self.assertNotEqual(source, mutated)
+                with self.assertRaises(AssertionError):
+                    self.analyse(mutated)
+
+    def test_analyser_resolves_constant_loop_bounds_and_ignores_comments(self):
+        source = read(ROOT / "res/shaders/froxel_inject.comp")
+        source = source.replace("tap < 5", "tap < kTapCount")
+        source = "const int kTapCount = 5;\n" + source
+        source += "\n// textureGather(u_shadowCascades, vec3(0.5));\n"
+        source += "/* texture(u_shadowTintCascades, vec3(0.5)); */\n"
+        self.assertEqual(self.analyse(source), self.FETCH_BUDGET)
+        with self.assertRaises(AssertionError):
+            self.analyse(source.replace("kTapCount = 5", "kTapCount = 9"))
 
 
 class LaterDiagnosticSubmissionWiring(unittest.TestCase):
@@ -6048,6 +7343,9 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotIn("GL_CULL_FACE", block(gbuffer, "void GBufferPass::" + entry))
         waterfall = compact(block(read(CLIENT / "rendering/passes/WaterfallPass.cpp"),
                                   "void WaterfallPass::execute("))
+        self.assertIn("const auto uniforms = sheet_uniforms(i);", waterfall)
+        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", waterfall)
+        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", waterfall)
         self.assertIn("const GLboolean cull_was = glIsEnabled(GL_CULL_FACE)", waterfall)
         self.assertIn("if (cull_was) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);", waterfall)
         for name, entry in (("Water", "WaterDrawStats WaterPass::execute("),
@@ -6092,6 +7390,100 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertLess(execute.index("ReplayRollback restore_raster"),
                         execute.index("glClipControl("))
         self.assertNotIn("glPolygonOffset", execute)
+
+    def test_tree_caster_gate_clock_and_scheduled_submission_are_wired(self):
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        settings = compact(block(pipeline, "bool RenderPipeline::apply_graphics("))
+        self.assertIn("m_shadow_pass->set_tree_casters_enabled("
+                      "TreeCastersForPreset(resolved.base_preset))", settings)
+        stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
+        self.assertIn("set_tree_caster_frame(camera.Position, m_wall_clock_time)", stage)
+        context = block(pipeline, "RenderContext RenderPipeline::make_gbuffer_context(")
+        self.assertIn("ctx.time_seconds = m_wall_clock_time", context)
+        constructor = block(pipeline, "RenderPipeline::RenderPipeline()")
+        self.assertEqual(pipeline.count("set_tree_caster_draw("), 1)
+        roster = block(pipeline, "void RenderPipeline::enumerate_shaders(")
+        enabled_roster = compact(block(roster, "if (m_shadow_pass->tree_casters_enabled())"))
+        self.assertIn('visit("shadow_caster", m_shadow_pass->caster_shader().get());', enabled_roster)
+        for binding in ("draw_shadow_casters(", "tree_caster_camera()", "tree_caster_time()",
+                        "return static_model_tex(path)",
+                        ".static_model_texture_array = static_model_texture_array()"):
+            self.assertIn(binding, constructor)
+        shadow = read(CLIENT / "rendering/passes/ShadowPass.cpp")
+        self.assertIn("m_caster_shader.reset()", block(shadow, "void ShadowPass::reset_shader()"))
+        execute = compact(block(shadow, "ShadowPass::execute("))
+        self.assertIn("if (m_tree_casters_enabled && !ctx.frozen_replay && "
+                      "i < kTreeCasterCascades && m_tree_caster_draw && m_caster_shader && "
+                      "m_caster_shader->IsValid())", execute)
+        self.assertLess(execute.index("if (!render_cascade["),
+                        execute.index("input.submit_terrain(cascade_planes)"))
+        self.assertLess(execute.index("input.submit_terrain(cascade_planes)"),
+                        execute.index("m_tree_caster_draw(*m_caster_shader, i)"))
+        self.assertIn("m_tree_caster_draw(*m_caster_shader, i); glCullFace(GL_FRONT);", execute)
+        self.assertLess(execute.index("m_tree_caster_draw(*m_caster_shader, i)"),
+                        execute.rindex("m_shadow_shader->use()"))
+        header = read(CLIENT / "rendering/passes/ShadowPass.h")
+        self.assertIn("kTreeCasterCascades = 2", header)
+        self.assertIn("m_tree_casters_enabled = false", header)
+        self.assertIn("m_schedule.invalidate()", block(header, "void set_tree_casters_enabled("))
+
+    def test_tree_caster_selection_and_reload_paths_share_the_contract(self):
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        reload_one = block(pipeline, "bool RenderPipeline::reload_shader(")
+        self.assertIn("const bool succeeded = shader->Reload()", reload_one)
+        self.assertIn("m_shadow_pass->on_shader_reload(name, succeeded)", reload_one)
+        self.assertIn("reload_shader(name, shader)", read(CLIENT / "main_client.cpp"))
+        self.assertIn("reload_shader(sh_name, sh)", read(CLIENT / "app/DebugOverlays.cpp"))
+        header = read(CLIENT / "rendering/passes/ShadowPass.h")
+        decision = block(header, "inline void InvalidateShadowScheduleAfterReload(")
+        self.assertIn('succeeded && name == "shadow_caster"', decision)
+        self.assertIn("schedule.invalidate()", decision)
+        source = read(CLIENT / "rendering/passes/GBufferPass.cpp")
+        draw = block(source, "void GBufferPass::draw_shadow_casters(")
+        prepare = block(source, "void GBufferPass::prepare_shadow_casters(")
+        self.assertNotIn("m_visibleGroups", draw + prepare)
+        self.assertIn("m_treeCasterIndex->Visit(", prepare)
+        self.assertIn("kTreeCasterCandidateBudget", prepare)
+        self.assertIn("m_staticPropCache[index]", prepare)
+        self.assertIn("static_prop_supported(ctx, cp)", prepare)
+        for body in (draw, prepare):
+            self.assertNotIn("lookup_mesh(", body)
+            self.assertNotIn("request_mesh(", body)
+        stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
+        self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
+        native = read(ROOT / "test/rendering/pass_context_test.cpp")
+        for name in ("ShadowCasterReloadInvalidatesOnlySuccessfulCasterSwaps",
+                     "ShadowTreeCasterContentOrderWinsAcrossDenseForestPermutations",
+                     "ShadowTreeCasterWorkCutoffAndResidentFallbacks",
+                     "ShadowTreeCasterSupportAndCacheChangesApplyOutsideTheView"):
+            self.assertIn(f"TEST(PassContext, {name})", native)
+
+    def test_tree_caster_wind_matches_visible_mesh_shader(self):
+        vertex = read(ROOT / "res/shaders/shadow_map.vert")
+        visible = read(ROOT / "res/shaders/instanced_mesh.vert")
+        self.assertEqual(compact(block(vertex, "vec3 windSway(")),
+                         compact(block(visible, "vec3 windSway(")))
+        caster = vertex.split("#ifdef LUMIN_SHADOW_CASTER", 1)[1].split("#else", 1)[0]
+        self.assertNotIn("aOrigin", caster)
+        self.assertIn("layout (location = 3) in mat4 aInstanceMatrix", caster)
+        self.assertIn("windSway(undisplaced, u_time)", caster)
+        fragment = read(ROOT / "res/shaders/shadow_map.frag")
+        leaf = compact(block(fragment, "if (u_alphaTest == 2)"))
+        visible_leaf = compact(block(read(ROOT / "res/shaders/g_buffer.frag"),
+                                     "if (proceduralLeaf)"))
+        self.assertEqual(leaf, visible_leaf.replace("fs_in.UV", "casterUV"))
+
+    def test_tree_caster_variant_preserves_the_original_terrain_shader_sources(self):
+        expected = {
+            "vert": "1164ab20eb36b8cafa54d70eba427e22abc34b98e79666dc14c05aec5b1ce6fd",
+            "frag": "9da3257d1f28569784be077af23f60d5655529945ee93da78dfc3e611e871091",
+        }
+        for stage, digest in expected.items():
+            with self.subTest(stage=stage):
+                source = read(ROOT / f"res/shaders/shadow_map.{stage}")
+                prefix, variant = source.split("#ifdef LUMIN_SHADOW_CASTER\n", 1)
+                original = prefix + variant.split("#else\n", 1)[1].rsplit("\n#endif", 1)[0]
+                self.assertEqual(hashlib.sha256(original.encode()).hexdigest(), digest)
 
     def test_shadow_external_boundary_and_scene_values_are_explicit(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")

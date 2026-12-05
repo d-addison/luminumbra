@@ -4,6 +4,7 @@
 #include "../GBufferInstanceData.h"
 #include "../GBufferTargets.h"
 #include "DebugViewPass.h"
+#include "ShadowPass.h"
 #include "StaticDrawPass.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
@@ -52,6 +53,128 @@
 
 namespace Luminumbra::Rendering {
 
+// Render-only point BVH. Keys must describe content, independently of insertion order.
+// Equal keys describe interchangeable instances. No GL or registry access in queries.
+class TreeShadowCasterIndex {
+public:
+    struct Item {
+        std::array<float, 2> position{};
+        std::size_t key = 0;
+        std::size_t prop = 0;
+    };
+    void Build(std::vector<Item> items) {
+        if (items.size() > m_nodes.max_size() / 2)
+            throw std::length_error("Tree caster index too large");
+        TreeShadowCasterIndex replacement;
+        replacement.m_items = std::move(items);
+        if (!replacement.m_items.empty())
+            replacement.BuildNode(0, replacement.m_items.size());
+        m_items.swap(replacement.m_items);
+        m_nodes.swap(replacement.m_nodes);
+    }
+
+    // Every popped node, including internal nodes and rejected leaves, consumes one
+    // work unit. At most budget nodes are popped and at most 2*budget+1 entries are
+    // pushed; the frontier holds at most budget+1 entries, regardless of population.
+    // Nodes sort by horizontal distance lower bound then minimum content key. Leaves
+    // therefore reach the visitor in exact distance/key order, even at a work cutoff.
+    template<class Visitor>
+    std::size_t Visit(const std::array<float, 2>& camera,
+                      float distance,
+                      std::size_t budget,
+                      Visitor&& visitor) {
+        m_frontier.clear();
+        if (m_nodes.empty() || !std::isfinite(camera[0]) || !std::isfinite(camera[1]) ||
+            !std::isfinite(distance) || distance < 0 || budget == 0)
+            return 0;
+        const double limit = double{distance} * distance;
+        const auto enqueue = [&](std::size_t node) {
+            const auto& bounds = m_nodes[node];
+            double squared = 0;
+            for (std::size_t axis = 0; axis < 2; ++axis) {
+                const double delta = std::max({0.0,
+                                               bounds.low[axis] - camera[axis],
+                                               double{camera[axis]} - bounds.high[axis]});
+                squared += delta * delta;
+            }
+            if (squared <= limit) {
+                m_frontier.push_back({squared, bounds.key, node});
+                std::push_heap(m_frontier.begin(), m_frontier.end(), Later);
+            }
+        };
+        enqueue(0);
+        std::size_t visits = 0;
+        while (!m_frontier.empty() && visits < budget) {
+            std::pop_heap(m_frontier.begin(), m_frontier.end(), Later);
+            const auto entry = m_frontier.back();
+            m_frontier.pop_back();
+            ++visits;
+            const auto& node = m_nodes[entry.node];
+            if (node.end - node.begin == 1) {
+                if (!visitor(m_items[node.begin].prop))
+                    break;
+            } else {
+                enqueue(node.left);
+                enqueue(node.right);
+            }
+        }
+        return visits;
+    }
+
+private:
+    struct Node {
+        std::array<double, 2> low{INFINITY, INFINITY};
+        std::array<double, 2> high{-INFINITY, -INFINITY};
+        std::size_t key = std::numeric_limits<std::size_t>::max();
+        std::size_t begin = 0, end = 0, left = 0, right = 0;
+    };
+    struct Entry {
+        double squared = 0;
+        std::size_t key = 0, node = 0;
+    };
+    static bool Later(const Entry& a, const Entry& b) {
+        return a.squared != b.squared ? a.squared > b.squared : a.key > b.key;
+    }
+    std::size_t BuildNode(std::size_t begin, std::size_t end) {
+        const auto index = m_nodes.size();
+        m_nodes.push_back({});
+        m_nodes[index].begin = begin;
+        m_nodes[index].end = end;
+        for (std::size_t i = begin; i < end; ++i) {
+            const auto& item = m_items[i];
+            m_nodes[index].key = std::min(m_nodes[index].key, item.key);
+            for (std::size_t axis = 0; axis < 2; ++axis) {
+                m_nodes[index].low[axis] =
+                    std::min(m_nodes[index].low[axis], double{item.position[axis]});
+                m_nodes[index].high[axis] =
+                    std::max(m_nodes[index].high[axis], double{item.position[axis]});
+            }
+        }
+        if (end - begin > 1) {
+            const auto& node = m_nodes[index];
+            const std::size_t axis =
+                node.high[0] - node.low[0] >= node.high[1] - node.low[1] ? 0 : 1;
+            const auto middle = begin + (end - begin) / 2;
+            std::nth_element(m_items.begin() + static_cast<std::ptrdiff_t>(begin),
+                             m_items.begin() + static_cast<std::ptrdiff_t>(middle),
+                             m_items.begin() + static_cast<std::ptrdiff_t>(end),
+                             [axis](const Item& a, const Item& b) {
+                                 return a.position[axis] != b.position[axis]
+                                            ? a.position[axis] < b.position[axis]
+                                            : a.key < b.key;
+                             });
+            const auto left = BuildNode(begin, middle);
+            const auto right = BuildNode(middle, end);
+            m_nodes[index].left = left;
+            m_nodes[index].right = right;
+        }
+        return index;
+    }
+    std::vector<Item> m_items;
+    std::vector<Node> m_nodes;
+    std::vector<Entry> m_frontier;
+};
+
 // capacity of the shared per-(mesh,material) instance-matrix VBO. The draw
 // path clamps uploads + draw counts to this so a group larger than capacity can
 // never run glBufferSubData past the buffer end (GL_INVALID_VALUE -> garbage /
@@ -63,6 +186,213 @@ namespace Luminumbra::Rendering {
 // (worst case ~84k); the GPU-driven path replaces this with a
 // per-instance SSBO sized for the total set + growth.
 static constexpr GLsizei kStaticInstanceCapacity = 131072;
+
+GBufferPass::ShadowCasterMaterial
+GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
+                                    const ShadowCasterView& view) {
+    const auto* texture = view.static_model_tex ? view.static_model_tex(batch.basePath) : nullptr;
+    if (texture && view.static_model_texture_array != 0) {
+        return {.alpha_test = texture->alphaTest ? 3 : 0,
+                .albedo_layer = texture->albedoLayer,
+                .two_sided = texture->doubleSided,
+                .wind_strength = 1.0f};
+    }
+    // Match geometry_pass_static_meshes, including its procedural fallback when no array exists.
+    const bool isLeaf = batch.basePath.ends_with("_leaf");
+    const bool isBush = batch.basePath.starts_with("procgen://bush_");
+    const bool isFarLod = batch.drawPath.find(".lod") != std::string::npos;
+    const bool leafCards = isLeaf || (isBush && !isFarLod);
+    return {.alpha_test = leafCards ? 2 : 0,
+            .albedo_layer = -1,
+            .two_sided = leafCards,
+            .wind_strength = leafCards ? 0.85f : 0.0f};
+}
+
+bool GBufferPass::static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp) {
+    if (cp.anchorSlot < m_anchorChunks.size() && ctx.world_system) {
+        AnchorChunkSlot& slot = m_anchorChunks[cp.anchorSlot];
+        if (!slot.resolved) {
+            slot.resolved = true;
+            m_resolvedAnchorSlots.push_back(cp.anchorSlot);
+            auto chunk = ctx.world_system->find_streamed_chunk(slot.coords);
+            if (chunk && chunk->has_terrain_authority()) {
+                slot.chunk = std::move(chunk);
+                // Support answers stay valid while the same resident chunk keeps
+                // its voxel revision and SDF storage; any change re-evaluates.
+                const bool same_owner = !slot.supportOwner.owner_before(slot.chunk) &&
+                                        !slot.chunk.owner_before(slot.supportOwner);
+                const auto revision = slot.chunk->voxel_revision();
+                const float* const sdf = slot.chunk->sdf_data.data();
+                if (!same_owner || slot.supportRevision != revision || slot.supportSdf != sdf) {
+                    slot.supportOwner = slot.chunk;
+                    slot.supportRevision = revision;
+                    slot.supportSdf = sdf;
+                    slot.supportGeneration =
+                        slot.supportGeneration == std::numeric_limits<std::uint32_t>::max()
+                            ? 1u
+                            : slot.supportGeneration + 1u;
+                }
+            }
+        }
+        if (slot.chunk) {
+            // At most eight lattice reads per prop per support change, not per frame.
+            if (cp.supportGeneration != slot.supportGeneration) {
+                cp.supportRemoved = EditedTerrainRemovesAnchor(slot.chunk.get(), cp.position);
+                cp.supportGeneration = slot.supportGeneration;
+            }
+            if (cp.supportRemoved) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void GBufferPass::release_anchor_chunks() {
+    for (const std::uint32_t index : m_resolvedAnchorSlots) {
+        m_anchorChunks[index].chunk.reset();
+        m_anchorChunks[index].resolved = false;
+    }
+    m_resolvedAnchorSlots.clear();
+}
+
+void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
+                                         entt::registry& registry,
+                                         bool impostors) {
+    prepare_static_props(registry, ctx.frozen_replay);
+    m_shadowCasterGroups.clear();
+    m_shadowCasterPositions.clear();
+    m_shadowCasterPreparedVisits = 0;
+    if (!ctx.camera || ctx.frozen_replay)
+        return;
+    const auto& camera = ctx.camera->Position;
+    std::size_t selected = 0;
+    m_shadowCasterPreparedVisits = m_treeCasterIndex->Visit(
+        {camera.x, camera.z},
+        kTreeCasterMaxDistance,
+        kTreeCasterCandidateBudget,
+        [&](std::size_t index) {
+            const auto& cp = m_staticPropCache[index];
+            if (!static_prop_supported(ctx, cp))
+                return true;
+            const auto& basePath = m_propMeshPaths[cp.pathIndex];
+            // Atlas billboards have no caster mesh; use mesh LOD2 for that band,
+            // as the camera's mesh fallback does. Other procedural trees clamp to LOD2.
+            const int lod =
+                std::min(2,
+                         SelectTreeLod(glm::length(cp.position - camera),
+                                       cp.authoredTree ? AuthoredTreeLodConfig(impostors)
+                                                       : TreeLodConfig{}));
+            // Match the camera's resident fallback chain, then try the closest resident
+            // LOD (lower detail index wins ties). Never request or load a missing mesh.
+            Mesh* mesh = nullptr;
+            const std::string* drawPath = nullptr;
+            const auto probe = [&](int level) {
+                if (mesh)
+                    return;
+                const auto& path = m_propLodPaths[cp.pathIndex][static_cast<std::size_t>(level)];
+                const auto found = m_meshCache.find(path);
+                if (found != m_meshCache.end() && found->second) {
+                    mesh = found->second.get();
+                    drawPath = &path;
+                }
+            };
+            probe(lod);
+            if (cp.authoredTree) {
+                for (int level = lod - 1; level >= 0; --level)
+                    probe(level);
+            } else {
+                probe(0);
+            }
+            for (int offset = 1; offset < kTreeLodCount; ++offset) {
+                if (lod - offset >= 0)
+                    probe(lod - offset);
+                if (lod + offset < kTreeLodCount)
+                    probe(lod + offset);
+            }
+            if (!mesh || !drawPath ||
+                mesh->indexCount > static_cast<std::uint32_t>(std::numeric_limits<GLsizei>::max()))
+                return true;
+            auto batch = std::find_if(
+                m_shadowCasterGroups.begin(), m_shadowCasterGroups.end(), [&](const auto& group) {
+                    return group.mesh == mesh && group.basePath == basePath &&
+                           group.materialId == cp.materialId;
+                });
+            if (batch == m_shadowCasterGroups.end()) {
+                // Stop at the first new group over the draw cap: retained instances
+                // remain a distance-ordered prefix, rather than admitting later trees.
+                if (m_shadowCasterGroups.size() == kTreeCasterGroupBudget)
+                    return false;
+                m_shadowCasterGroups.push_back({.mesh = mesh,
+                                                .drawPath = *drawPath,
+                                                .basePath = basePath,
+                                                .materialId = cp.materialId,
+                                                .mats = {},
+                                                .tints = {},
+                                                .selection = {},
+                                                .active = true});
+                batch = std::prev(m_shadowCasterGroups.end());
+            }
+            batch->mats.push_back(cp.model);
+            m_shadowCasterPositions.push_back(cp.position);
+            return ++selected < kTreeCasterInstanceBudget / kTreeCasterCascades;
+        });
+    release_anchor_chunks();
+}
+
+void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& view) {
+    m_shadowCasterWork = {};
+    if (view.cascade < 0 || view.cascade >= kTreeCasterCascades || !caster.IsValid() ||
+        m_instanceMatrixVBO == 0)
+        return;
+    constexpr std::size_t kCascadeInstanceBudget = kTreeCasterInstanceBudget / kTreeCasterCascades;
+    static_assert(kCascadeInstanceBudget <= static_cast<std::size_t>(kStaticInstanceCapacity));
+    static_assert(kCascadeInstanceBudget <=
+                  static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()) /
+                      sizeof(glm::mat4));
+    caster.setFloat("u_time", view.time_seconds);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, view.static_model_texture_array);
+    m_shadowCasterWork.candidate_visits = m_shadowCasterPreparedVisits;
+    for (const auto& batchValue : m_shadowCasterGroups) {
+        const auto* batch = &batchValue;
+        const auto material = classify_shadow_caster(*batch, view);
+        caster.setInt("u_alphaTest", material.alpha_test);
+        caster.setInt("u_albedoLayer", material.albedo_layer);
+        caster.setFloat("u_windStrength", material.wind_strength);
+        if (material.two_sided)
+            glDisable(GL_CULL_FACE);
+        else
+            glEnable(GL_CULL_FACE);
+        glCullFace(GL_FRONT);
+        glBindVertexArray(batch->mesh->vao);
+        glBindBuffer(GL_ARRAY_BUFFER, m_instanceMatrixVBO);
+        glBufferSubData(GL_ARRAY_BUFFER,
+                        0,
+                        static_cast<GLsizeiptr>(batch->mats.size() * sizeof(glm::mat4)),
+                        batch->mats.data());
+        for (GLuint column = 0; column < 4; ++column) {
+            glEnableVertexAttribArray(3 + column);
+            glVertexAttribPointer(3 + column,
+                                  4,
+                                  GL_FLOAT,
+                                  GL_FALSE,
+                                  sizeof(glm::mat4),
+                                  reinterpret_cast<void*>(sizeof(glm::vec4) * column));
+            glVertexAttribDivisor(3 + column, 1);
+        }
+        AttributedGl::Submit(glDrawElementsInstanced,
+                             GLenum{GL_TRIANGLES},
+                             static_cast<GLsizei>(batch->mesh->indexCount),
+                             GLenum{GL_UNSIGNED_INT},
+                             nullptr,
+                             static_cast<GLsizei>(batch->mats.size()));
+        m_shadowCasterWork.submitted_instances += batch->mats.size();
+    }
+    glBindVertexArray(0);
+    // ShadowPass restores its known caller enable state after this callback.
+    glEnable(GL_CULL_FACE);
+}
 
 namespace {
 // Registry-owned signal state survives either registry/pass destruction order.
@@ -154,7 +484,8 @@ struct GBufferPass::MeshPreparation {
 };
 
 GBufferPass::GBufferPass()
-    : m_mesh_preparation(std::make_unique<MeshPreparation>()) {}
+    : m_mesh_preparation(std::make_unique<MeshPreparation>())
+    , m_treeCasterIndex(std::make_unique<TreeShadowCasterIndex>()) {}
 
 GBufferPass::~GBufferPass() = default;
 
@@ -261,6 +592,9 @@ void GBufferPass::register_cached_mesh(const std::string& key, std::unique_ptr<M
         m_staticPropIndexValid = false;
         m_resolveMemo.clear();
         m_visibleGroups.clear();
+        m_shadowCasterGroups.clear();
+        m_shadowCasterPositions.clear();
+        m_shadowCasterPreparedVisits = 0;
     }
 }
 bool GBufferPass::has_cached_mesh(const std::string& key) const {
@@ -435,8 +769,6 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
             m_geometry_ladder_shader.reset();
         }
     }
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_geometry_shader ? m_geometry_shader->Id() : 0u, "shader.geometry");
     // validate g_buffer.frag's sampler bindings against the registry.
     if (m_geometry_shader && m_geometry_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_geometry");
@@ -467,10 +799,6 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
             m_instanced_static_mesh_ladder_shader.reset();
         }
     }
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_instanced_static_mesh_shader ? m_instanced_static_mesh_shader->Id()
-                                                           : 0u,
-                            "shader.instanced_static_mesh");
     // Real mesh UVs retain the authored normal-map sampler.
     if (m_instanced_static_mesh_shader && m_instanced_static_mesh_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_static");
@@ -480,8 +808,9 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
         }
     }
     glGenBuffers(1, &m_instanceMatrixVBO);
-    PassGl::label_gl_object(GL_BUFFER, m_instanceMatrixVBO, "static_mesh.instance_matrices");
+
     glBindBuffer(GL_ARRAY_BUFFER, m_instanceMatrixVBO);
+    PassGl::label_gl_object(GL_BUFFER, m_instanceMatrixVBO, "static_mesh.instance_matrices");
     // capacity must cover the largest single (mesh, material) instance group
     // after frustum culling; glBufferSubData does NOT resize, so the draw path
     // also clamps to kStaticInstanceCapacity.
@@ -489,8 +818,9 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
         GL_ARRAY_BUFFER, kStaticInstanceCapacity * sizeof(glm::mat4), nullptr, GL_DYNAMIC_DRAW);
     // Per-instance albedo tint VBO (vast-forest genetic/seasonal leaf+bark colour variation).
     glGenBuffers(1, &m_instanceTintVBO);
-    PassGl::label_gl_object(GL_BUFFER, m_instanceTintVBO, "static_mesh.instance_tints");
+
     glBindBuffer(GL_ARRAY_BUFFER, m_instanceTintVBO);
+    PassGl::label_gl_object(GL_BUFFER, m_instanceTintVBO, "static_mesh.instance_tints");
     glBufferData(
         GL_ARRAY_BUFFER, kStaticInstanceCapacity * sizeof(glm::vec3), nullptr, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -502,9 +832,6 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     m_tree_impostor_shader =
         std::make_unique<Shader>((root_path / "res/shaders/tree_impostor.vert").string().c_str(),
                                  (root_path / "res/shaders/tree_impostor.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_tree_impostor_shader ? m_tree_impostor_shader->Id() : 0u,
-                            "shader.tree_impostor");
     if (m_tree_impostor_shader && m_tree_impostor_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_impostor");
             layout && !m_tree_impostor_shader->ValidateLayout(*layout)) {
@@ -513,12 +840,16 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     }
     glGenBuffers(1, &m_impostorInstanceVBO);
     glBindBuffer(GL_ARRAY_BUFFER, m_impostorInstanceVBO);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, m_impostorInstanceVBO, "g_buffer_pass.impostorinstancevbo");
     glBufferData(GL_ARRAY_BUFFER,
                  kStaticInstanceCapacity * sizeof(ImpostorInstance),
                  nullptr,
                  GL_DYNAMIC_DRAW);
     glGenVertexArrays(1, &m_impostorVAO);
     glBindVertexArray(m_impostorVAO);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_VERTEX_ARRAY, m_impostorVAO, "g_buffer_pass.impostorvao");
     glBindBuffer(GL_ARRAY_BUFFER, m_impostorInstanceVBO);
     for (GLuint column = 0; column < 5; ++column) {
         glEnableVertexAttribArray(column);
@@ -555,9 +886,6 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
             m_skinned_mesh_ladder_shader.reset();
         }
     }
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_skinned_mesh_shader ? m_skinned_mesh_shader->Id() : 0u,
-                            "shader.skinned_mesh");
     // Shares g_buffer.frag with the chunk geometry program -> same sampler layout.
     if (m_skinned_mesh_shader && m_skinned_mesh_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_skinned");
@@ -567,10 +895,11 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
         }
     }
     glGenBuffers(1, &m_jointPaletteSSBO);
-    PassGl::label_gl_object(GL_BUFFER, m_jointPaletteSSBO, "skinned_mesh.joint_palette");
+
     // 256 joints (the LMS2 skeleton cap) of column-major mat4.
     m_jointPaletteSSBOCapacityBytes = 256u * sizeof(glm::mat4);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
+    PassGl::label_gl_object(GL_BUFFER, m_jointPaletteSSBO, "skinned_mesh.joint_palette");
     glBufferData(GL_SHADER_STORAGE_BUFFER,
                  static_cast<GLsizeiptr>(m_jointPaletteSSBOCapacityBytes),
                  nullptr,
@@ -1061,6 +1390,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     m_impostorSelection = {};
     m_impostorInstances.clear();
     m_propMeshPaths.clear();
+    m_propLodPaths.clear();
     m_resolveMemo.clear();
     m_visibleGroups.clear();
     m_anchorChunks.clear();
@@ -1073,6 +1403,10 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
             return it->second;
         const std::uint32_t idx = static_cast<std::uint32_t>(m_propMeshPaths.size());
         m_propMeshPaths.push_back(p);
+        std::array<std::string, kTreeLodCount> lodPaths;
+        for (int lod = 0; lod < kTreeLodCount; ++lod)
+            lodPaths[static_cast<std::size_t>(lod)] = LodMeshPath(p, lod);
+        m_propLodPaths.push_back(std::move(lodPaths));
         pathIntern.emplace(p, idx);
         return idx;
     };
@@ -1140,6 +1474,41 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         cp.materialId = mesh_info.materialId;
         m_staticPropCache.push_back(cp);
     }
+    // Canonical content order: matrix components, base path, then material. This is
+    // independent of registry ids, insertion order, hashes and mesh arrival timing.
+    // Exact duplicates are interchangeable: every draw-affecting property is equal.
+    std::vector<std::size_t> order;
+    order.reserve(m_staticPropCache.size());
+    for (std::size_t i = 0; i < m_staticPropCache.size(); ++i) {
+        const auto& cp = m_staticPropCache[i];
+        bool finite = cp.impostorTree;
+        for (int column = 0; column < 4; ++column)
+            for (int row = 0; row < 4; ++row)
+                finite = finite && std::isfinite(cp.model[column][row]);
+        if (finite)
+            order.push_back(i);
+    }
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        const auto& lhs = m_staticPropCache[a];
+        const auto& rhs = m_staticPropCache[b];
+        for (int column = 0; column < 4; ++column)
+            for (int row = 0; row < 4; ++row)
+                if (lhs.model[column][row] != rhs.model[column][row])
+                    return lhs.model[column][row] < rhs.model[column][row];
+        return std::tie(m_propMeshPaths[lhs.pathIndex], lhs.materialId) <
+               std::tie(m_propMeshPaths[rhs.pathIndex], rhs.materialId);
+    });
+    std::vector<TreeShadowCasterIndex::Item> items;
+    items.reserve(order.size());
+    for (std::size_t rank = 0; rank < order.size(); ++rank) {
+        const auto index = order[rank];
+        const auto& cp = m_staticPropCache[index];
+        items.push_back({.position = {cp.position.x, cp.position.z}, .key = rank, .prop = index});
+    }
+    m_treeCasterIndex->Build(std::move(items));
+    m_shadowCasterGroups.clear();
+    m_shadowCasterPositions.clear();
+    m_shadowCasterPreparedVisits = 0;
     // The per-frame loop records each resolved slot once, so this never grows there.
     m_resolvedAnchorSlots.reserve(m_anchorChunks.size());
     m_staticPropCachePopulation = registry.view<const Components::StaticMeshComponent>().size();
@@ -1433,42 +1802,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         }
         if (culled)
             continue;
-        if (cp.anchorSlot < m_anchorChunks.size() && ctx.world_system) {
-            AnchorChunkSlot& slot = m_anchorChunks[cp.anchorSlot];
-            if (!slot.resolved) {
-                slot.resolved = true;
-                m_resolvedAnchorSlots.push_back(cp.anchorSlot);
-                auto chunk = ctx.world_system->find_streamed_chunk(slot.coords);
-                if (chunk && chunk->has_terrain_authority()) {
-                    slot.chunk = std::move(chunk);
-                    // Support answers stay valid while the same resident chunk keeps
-                    // its voxel revision and SDF storage; any change re-evaluates.
-                    const bool same_owner = !slot.supportOwner.owner_before(slot.chunk) &&
-                                            !slot.chunk.owner_before(slot.supportOwner);
-                    const auto revision = slot.chunk->voxel_revision();
-                    const float* const sdf = slot.chunk->sdf_data.data();
-                    if (!same_owner || slot.supportRevision != revision || slot.supportSdf != sdf) {
-                        slot.supportOwner = slot.chunk;
-                        slot.supportRevision = revision;
-                        slot.supportSdf = sdf;
-                        slot.supportGeneration =
-                            slot.supportGeneration == std::numeric_limits<std::uint32_t>::max()
-                                ? 1u
-                                : slot.supportGeneration + 1u;
-                    }
-                }
-            }
-            if (slot.chunk) {
-                // At most eight lattice reads per prop per support change, not per frame.
-                if (cp.supportGeneration != slot.supportGeneration) {
-                    cp.supportRemoved = EditedTerrainRemovesAnchor(slot.chunk.get(), cp.position);
-                    cp.supportGeneration = slot.supportGeneration;
-                }
-                if (cp.supportRemoved) {
-                    continue;
-                }
-            }
-        }
+        if (!static_prop_supported(ctx, cp))
+            continue;
         // Group by a cheap uint64 (no per-instance string alloc/copy/compare).
         const std::uint64_t gkey =
             rkey ^ (static_cast<std::uint64_t>(cp.materialId) * std::uint64_t{0x100000001B3ull});
@@ -1487,11 +1822,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             batch.tints.push_back(cp.tint);
         }
     }
-    for (const std::uint32_t index : m_resolvedAnchorSlots) {
-        m_anchorChunks[index].chunk.reset();
-        m_anchorChunks[index].resolved = false;
-    }
-    m_resolvedAnchorSlots.clear();
+    release_anchor_chunks();
     for (auto& kv : m_visibleGroups) {
         if (kv.second.selection.Finish()) {
             kv.second.mats.resize(kv.second.selection.size());

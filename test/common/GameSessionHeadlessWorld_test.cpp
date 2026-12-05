@@ -93,6 +93,7 @@
 #include "luminumbra_common/systems/IrrigationSystem.h"
 #include "luminumbra_common/systems/PlantGrowthSystem.h"
 #include "luminumbra_common/systems/RegionalFoliage.h"
+#include "luminumbra_common/systems/RegionalWater.h"
 #include "luminumbra_common/systems/SoilNutrientSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
@@ -5429,6 +5430,7 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionMatchesWorkAndAllResidentOwnersh
         P::WorldSaveService::save_metadata_and_active_regions(metadata.dump(), staged, save));
     ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
     ASSERT_EQ(session.GetActiveRegionLedger().records().size(), keys.size());
+    session.GetWorldSystem()->debug_set_waterfall_crest_columns({});
     session.SetReplicatedSimulationAnchors({});
 
     for (const auto key : {resident, pristine, loading, pristine_loading}) {
@@ -8916,6 +8918,64 @@ TEST(GameSessionHeadlessWorldTest, DespawnAfterRemovesObjectAndPublishesGroundDe
     EXPECT_EQ(FirstPayload(seen, "ground.despawned"), "1,7,5200,0,-1500");
 }
 
+// Production publishes every ground notification at the current world tick and drains it on the
+// next ordered drain, so the pending queue never holds a future-tick event. Sorting the whole
+// queue therefore only touches events that are about to be delivered, and a queue kept ordered on
+// insertion would not reduce that work.
+TEST(GameSessionHeadlessWorldTest, GroundNotificationQueueNeverHoldsFutureEventsAcrossDrains) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+    CreateGroundWorld(session, root, jobs, "Ground queue depth");
+    auto& bus = session.GetSimulationEventBus();
+    std::size_t delivered_in_tick = 0;
+    bus.subscribe([&delivered_in_tick](const auto&) { ++delivered_in_tick; });
+
+    constexpr std::size_t kBurst = 512;
+    constexpr std::size_t kPerTick = 16;
+    constexpr std::size_t kTicks = 64;
+    std::size_t spawned = 0;
+    for (std::size_t i = 0; i < kBurst; ++i) {
+        ASSERT_NE(SpawnGround(session, 5200, -1500, 8), 0u);
+        ++spawned;
+    }
+    std::size_t delivered_total = 0;
+    std::size_t max_pending_before = 0;
+    std::size_t max_comparisons = 0;
+    std::size_t total_comparisons = 0;
+    for (std::size_t tick = 0; tick < kTicks; ++tick) {
+        if (tick != 0) {
+            for (std::size_t i = 0; i < kPerTick; ++i) {
+                ASSERT_NE(SpawnGround(session, 5200, -1500, 4), 0u);
+                ++spawned;
+            }
+        }
+        const std::size_t pending_before = bus.pending_count();
+        const std::size_t comparisons_before = bus.drain_work().sort_comparisons;
+        delivered_in_tick = 0;
+        TickOnce(session);
+        const std::size_t comparisons = bus.drain_work().sort_comparisons - comparisons_before;
+        // Every queued event is due at the drain, so nothing is left pending afterwards.
+        EXPECT_EQ(bus.pending_count(), 0u) << "tick " << tick;
+        EXPECT_GE(delivered_in_tick, pending_before) << "tick " << tick;
+        // One stable sort over a queue that is entirely delivered this tick.
+        const auto sorted = std::max<std::size_t>(delivered_in_tick, 1);
+        EXPECT_LE(comparisons, sorted * (static_cast<std::size_t>(std::bit_width(sorted)) + 1))
+            << "tick " << tick;
+        delivered_total += delivered_in_tick;
+        max_pending_before = std::max(max_pending_before, pending_before);
+        max_comparisons = std::max(max_comparisons, comparisons);
+        total_comparisons += comparisons;
+    }
+    const std::size_t despawned = spawned - session.GetGroundObjects().size();
+    EXPECT_EQ(delivered_total, spawned + despawned);
+    std::cout << "[ground queue depth] ticks=" << kTicks << " spawned=" << spawned
+              << " despawned=" << despawned << " max_pending_before_drain=" << max_pending_before
+              << " max_sort_comparisons_per_drain=" << max_comparisons
+              << " total_sort_comparisons=" << total_comparisons << std::endl;
+}
+
 TEST(GameSessionHeadlessWorldTest, FrozenRegionDoesNotAgeItsGroundObjects) {
     const HeadlessRoot root;
     JobSystem jobs;
@@ -10337,6 +10397,12 @@ ActiveRegionLedger ScheduledFieldLedger(std::uint64_t tick,
     return ledger;
 }
 
+// Reopened and parallel sessions must run the same crest columns as the session they mirror.
+void MirrorCrestColumns(GameSession& from, GameSession& to) {
+    to.GetWorldSystem()->debug_set_waterfall_crest_columns(
+        from.GetWorldSystem()->waterfall_crest_columns());
+}
+
 void LoadScheduledFieldFixture(GameSession& session,
                                const HeadlessRoot& root,
                                JobSystem& jobs,
@@ -10372,6 +10438,9 @@ void LoadScheduledFieldFixture(GameSession& session,
     ASSERT_TRUE(session.LoadWorldStateFrom(input)) << session.GetWorldOpenError();
     ASSERT_EQ(session.GetFieldPages().serialize(), fields.serialize());
     session.SetReplicatedSimulationAnchors({});
+    // These fixtures prescribe their own owners and work counts, so detected crest
+    // columns must not add water participation.
+    session.GetWorldSystem()->debug_set_waterfall_crest_columns({});
 }
 
 void CheckScheduledFieldOrderAndCompletedWork() {
@@ -10422,6 +10491,7 @@ void CheckScheduledFieldOrderAndCompletedWork() {
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.CreateTransientWorld("Field continuation", "1337", "default"));
     ASSERT_TRUE(reopened.LoadWorldStateFrom(save)) << reopened.GetWorldOpenError();
+    reopened.GetWorldSystem()->debug_set_waterfall_crest_columns({});
     reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(reopened.GetActiveRegionLedger().completed_work(), work);
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
@@ -10620,6 +10690,7 @@ TEST(GameSessionHeadlessWorldTest, FreshDueRegionCreatesAmbientAuthority) {
             GameSession session(profile, GameSession::AuthorityProfileTestOnly{});
             EnableSnapshotSession(session, root, jobs);
             ASSERT_TRUE(session.CreateTransientWorld("Ambient activation", seed, "default"));
+            session.GetWorldSystem()->debug_set_waterfall_crest_columns({});
             session.SetReplicatedSimulationAnchors({});
             session.PinActiveRegion(kFieldOwner, true);
             ASSERT_TRUE(session.GetFieldPages().empty());
@@ -10755,6 +10826,7 @@ TEST(GameSessionHeadlessWorldTest, FirstActivationRetainsSavedStormIdentity) {
     ASSERT_TRUE(loaded.LoadWorld(source.GetMetadata().worldId)) << loaded.GetWorldOpenError();
     ASSERT_TRUE(state_loaded.LoadWorldStateFrom(source.GetWorldSaveDir()));
     for (auto* session : {&source, &loaded, &state_loaded}) {
+        session->GetWorldSystem()->debug_set_waterfall_crest_columns({});
         session->SetReplicatedSimulationAnchors({});
         ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
         ASSERT_FALSE(session->GetRegionSchedulerFault());
@@ -10807,6 +10879,7 @@ TEST(GameSessionHeadlessWorldTest, ActivatedPagesReopenWithoutCatchup) {
             EXPECT_FALSE(target->SaveWorldStateTo(export_path));
             EXPECT_EQ(target->GetFieldPages().serialize(), fields);
         }
+        MirrorCrestColumns(source, *target);
         target->SetReplicatedSimulationAnchors({});
     }
     // Enough active ticks to cross strike cadence; frozen owners and absolute storm
@@ -11188,6 +11261,7 @@ void ReopenSessionWeather(GameSession& original,
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.CreateTransientWorld("Weather continuation", "1337", "default"));
     ASSERT_TRUE(reopened.LoadWorldStateFrom(save)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(original, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(reopened.GetFieldPages().serialize(), fields);
     EXPECT_EQ(SessionWorldSubHashes(reopened), SessionWorldSubHashes(original));
@@ -13437,6 +13511,7 @@ void CheckActiveScentContinuation(bool moved_spawn) {
     ASSERT_TRUE(session.SaveWorld());
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     ASSERT_NO_FATAL_FAILURE(CheckSpawnScentConsumers(reopened));
     ASSERT_NO_FATAL_FAILURE(CheckSessionScentProjection(reopened));
@@ -13509,6 +13584,7 @@ void CheckHistoricalSessionScent() {
     EXPECT_EQ(bytes, session.GetFieldPages().serialize());
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     EXPECT_EQ(SessionScentBits(reopened), live);
     EXPECT_EQ(reopened.GetFieldPages().scent_cells(), scent);
     EXPECT_EQ(reopened.ComputeScentSubHash(), hash);
@@ -13576,8 +13652,10 @@ void CheckScentOnlyWeatherContinuation(bool stored_scent) {
     EnableSnapshotSession(reopened, root, jobs);
     EnableSnapshotSession(control_reopened, root, jobs);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     ASSERT_TRUE(control_reopened.LoadWorld(control.GetMetadata().worldId))
         << control_reopened.GetWorldOpenError();
+    MirrorCrestColumns(control, control_reopened);
     reopened.SetReplicatedSimulationAnchors({});
     control_reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(reopened.GetFieldPages().serialize(), scent);
@@ -13897,6 +13975,7 @@ void CheckScentCallbackSpawnMove(float offset) {
     ASSERT_TRUE(session.SaveWorld());
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(SessionScentBits(reopened), live);
     EXPECT_EQ(reopened.GetFieldPages().serialize(), session.GetFieldPages().serialize());
@@ -14215,6 +14294,7 @@ void CheckRegionalEnergyContinuation() {
     EnableSnapshotSession(reopened, root, jobs);
     reopened.SetAetherStateEnabled(true);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(reopened.GetFieldPages().serialize(), session.GetFieldPages().serialize());
     EXPECT_EQ(reopened.GetActiveRegionLedger().energy_ages(), ages);
@@ -14268,6 +14348,7 @@ void CheckEmptyRegionalEnergyAge() {
     EnableSnapshotSession(reopened, root, jobs);
     reopened.SetAetherStateEnabled(true);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     for (auto* current : {&session, &reopened}) {
         EXPECT_EQ(current->GetActiveRegionLedger().energy_ages().at(kFieldOwner), 7u);
@@ -14422,6 +14503,7 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
         reopened.SetAetherStateEnabled(true);
         ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId))
             << reopened.GetWorldOpenError();
+        MirrorCrestColumns(session, reopened);
         EXPECT_EQ(reopened.GetEnergyFieldState()->page_count(), pages);
         EXPECT_EQ(reopened.GetEnergyFieldState()->SerializeRegionalRecord(), record);
         EXPECT_EQ(reopened.GetActiveRegionLedger().energy_ages(),
@@ -14469,6 +14551,7 @@ void CheckDenseLegacyEnergyContinuation() {
         reopened.SetAetherStateEnabled(true);
         ASSERT_TRUE(reopened.LoadWorld(control.GetMetadata().worldId))
             << reopened.GetWorldOpenError();
+        MirrorCrestColumns(control, reopened);
         reopened.SetReplicatedSimulationAnchors({});
         EXPECT_TRUE(reopened.GetEnergyFieldState()->SerializeRegionalRecord() == expected);
     }
@@ -14592,6 +14675,7 @@ void CheckLegacyEnergyMigration(std::uint64_t remaining, bool empty, bool missin
             ASSERT_TRUE(control.SaveWorld());
             ASSERT_TRUE(reopened.LoadWorld(control.GetMetadata().worldId))
                 << reopened.GetWorldOpenError();
+            MirrorCrestColumns(control, reopened);
             reopened.SetReplicatedSimulationAnchors({});
         }
         for (auto* session : {&control, &reopened}) {
@@ -14654,6 +14738,7 @@ void CheckLegacyBoundaryEnergySaveReopen(bool in_world) {
     EnableSnapshotSession(reopened, root, jobs);
     reopened.SetAetherStateEnabled(true);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     EXPECT_EQ(reopened.GetEnergyFieldState()->CanonicalRegionalBytes(), state);
     EXPECT_EQ(reopened.GetEnergyFieldState()->SerializeRegionalRecord(), expected);
     EXPECT_EQ(reopened.GetActiveRegionLedger().energy_ages(), ages);
@@ -20799,7 +20884,11 @@ TEST(GameSessionHeadlessWorldTest, BoundaryWaterAndFreezeIgnoreCameraFramesAndRe
     ASSERT_TRUE(resident.CreateWorld("Boundary resident", "1337", "default"));
     ASSERT_TRUE(moving.CreateWorld("Boundary moving", "1337", "default"));
     const std::array keys{RegionKey{0, 0}, RegionKey{1, 0}};
-    const std::array anchors{Vec3(504, 8, 8)};
+    // The 5x5 ring spans chunk rows 0 to 4, so the only cross-region seams are the five
+    // x=512 faces. The seven-window budget funds three of them per tick and the funded
+    // window rotates with the tick, so the tested row-0 seam exchanges water on some tick
+    // of the first rotation rather than on the first tick.
+    const std::array anchors{Vec3(504, 8, 40)};
     for (auto* session : {&resident, &moving}) {
         ASSERT_TRUE(session->SetHostSimulationAnchors(anchors));
         for (const auto coords : {IVec3(31, 0, 0), IVec3(32, 0, 0)}) {
@@ -20815,19 +20904,22 @@ TEST(GameSessionHeadlessWorldTest, BoundaryWaterAndFreezeIgnoreCameraFramesAndRe
         }
     };
     const auto dt = resident.GetSimulationClock().fixed_dt();
+    std::array<bool, 2> transferred{};
     for (int tick = 0; tick < 8; ++tick) {
         SCOPED_TRACE(tick);
         const auto before = moving.ComputeChunkStateHash();
         camera_frames();
         EXPECT_EQ(moving.ComputeChunkStateHash(), before);
+        std::size_t index = 0;
         for (auto* session : {&resident, &moving}) {
             ASSERT_EQ(session->TickSimulation(dt), 1u);
             ASSERT_FALSE(session->GetRegionSchedulerFault());
             EXPECT_EQ(session->GetPhysicsSystem()->simulation_collision_sample_count(), 9u);
-            if (tick == 0) {
-                EXPECT_GT(session->GetWaterSystem()->dbg_seam_wet_pairs(), 0);
+            if (!transferred[index] && session->GetWaterSystem()->dbg_seam_wet_pairs() > 0) {
+                transferred[index] = true;
                 ASSERT_NO_FATAL_FAILURE(ExpectBoundaryWaterTransfer(*session));
             }
+            ++index;
         }
         ExpectHostAuthorityEqual(moving, resident);
         for (const auto key : keys) {
@@ -20841,6 +20933,8 @@ TEST(GameSessionHeadlessWorldTest, BoundaryWaterAndFreezeIgnoreCameraFramesAndRe
                           moving.GetWorldSystem()->region_digest_inputs(key.x, key.z)));
         }
     }
+    EXPECT_TRUE(transferred[0]);
+    EXPECT_TRUE(transferred[1]);
     const auto flowing = resident.GetWorldSystem()->resolve_water_column({31, 0, 0});
     ASSERT_NE(flowing, nullptr);
     EXPECT_NE(flowing->water_depth_mm, BoundaryFlowingChunk({31, 0, 0})->water_depth_mm);
@@ -20933,10 +21027,16 @@ TEST(GameSessionHeadlessWorldTest, HostBoundaryInputsShareAuthoritySequenceWitho
         for (auto* session : {&server, &networked, &local}) {
             ASSERT_FALSE(session->GetRegionSchedulerFault());
             EXPECT_EQ(session->GetPhysicsSystem()->simulation_collision_sample_count(), 9u);
-            EXPECT_LE(session->GetWaterSystem()->regional_work().participants_visited, 9u);
-            // Admission visits the nine selected descriptors, independent of
+            const auto columns = Luminumbra::Systems::RegionalWater::SelectColumns(
+                anchors,
+                {},
+                session->GetActiveRegionLedger(),
+                session->GetWorldSystem()->waterfall_crest_columns());
+            EXPECT_LE(session->GetWaterSystem()->regional_work().participants_visited,
+                      columns.size);
+            // Admission visits the selected ring and crest descriptors, independent of
             // whether their payloads are resident, parked or still unseeded.
-            EXPECT_EQ(session->GetWaterSystem()->regional_work().residents_visited, 9u);
+            EXPECT_EQ(session->GetWaterSystem()->regional_work().residents_visited, columns.size);
             // One published anchor and one registered sphere share the same nine columns.
             EXPECT_EQ(session->GetPhysicsSystem()->simulation_collision_owner_visit_count(), 2u);
         }
@@ -21020,15 +21120,22 @@ TEST(GameSessionHeadlessWorldTest, DefaultSimulationSmokeHasPositiveWetRegionSea
         int wet_pairs = 0;
         // Funding reserves border endpoints before inspecting their payloads.
         // At resolution 16 the seven-window budget leaves one interior credit
-        // per tick. Exercise two rounds of the nine-column ring so fractional
-        // owner credit and cursor rotation can seed both sampled endpoints.
-        constexpr int columns = 9;
-        for (int tick = 0; tick < 2 * columns; ++tick) {
+        // per tick. Exercise two rounds of the admitted ring and crest columns so
+        // fractional owner credit and cursor rotation can seed both sampled endpoints.
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        const auto columns = Luminumbra::Systems::RegionalWater::SelectColumns(
+                                 anchors,
+                                 {},
+                                 session.GetActiveRegionLedger(),
+                                 session.GetWorldSystem()->waterfall_crest_columns())
+                                 .size;
+        for (std::size_t tick = 0; tick < 2 * columns; ++tick) {
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
             ASSERT_FALSE(session.GetRegionSchedulerFault());
             const auto& work = session.GetWaterSystem()->regional_work();
-            EXPECT_EQ(work.residents_visited, 9u);
-            EXPECT_LE(work.participants_visited, high_resolution ? 7u : 9u);
+            EXPECT_EQ(work.residents_visited, columns);
+            EXPECT_LE(work.participants_visited, high_resolution ? 7u : columns);
             EXPECT_LE(work.total_cells, 4096u);
             wet_pairs = std::max(wet_pairs, session.GetWaterSystem()->dbg_seam_wet_pairs());
         }

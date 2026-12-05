@@ -1,5 +1,7 @@
 #pragma once
 
+#include "world/StreamingBounds.h"
+
 #include "../../../include/luminumbra/core/Types.h"
 #include "../core/JobSystem.h"
 #include "../world/ActivationResidencyIndex.h"
@@ -163,8 +165,8 @@ struct TerrainGenParams {
     // the +10 noise selects the rivers where it falls in the VALLEYS band
     // [river_pv_min, river_pv_max] = [-1.0, -0.85] (research Area 1); the same
     // +10 noise modulates width/wobble. Carving lowers the terrain floor below
-    // SEA_LEVEL so the EXISTING global water plane fills the channel (no
-    // WaterSystem changes; regression review). Bank material is the biome filler.
+    // SEA_LEVEL where the carve cap permits; perched courses start with finite
+    // generated water bounded by the carved bank. Bank material is the biome filler.
     // Applied inside ComputeShapedHeight so near chunks AND far tiles agree at
     // the seam. With rivers_enabled false the height path is bit-identical to
     // pre-river generation (byte-zero drift).
@@ -172,15 +174,15 @@ struct TerrainGenParams {
     float river_frequency = 0.0016f;
     float river_pv_min = -1.0f;    // valleys band lower edge (folded PV)
     float river_pv_max = -0.85f;   // valleys band upper edge (folded PV)
-    float river_depth = 8.0f;      // metres the channel floor sits below SEA_LEVEL
+    float river_depth = 8.0f;      // metres of generated depth at full river influence
     float river_max_carve = 60.0f; // clamp on terrain lowered into the channel
     // Lakes (elevation lakes): where the lake field (smooth FBM, seed +11) exceeds
     // lake_threshold, the terrain is carved into a basin BELOW the LOCAL surface
     // level (ContinentalBaseHeight - lake_bank_offset), not below SEA_LEVEL — so a
     // basin on a mountain or in a valley gets a lake at THAT elevation (alpine
     // tarns, valley pools), held by its higher rim. WaterLevelAt returns that local
-    // surface for the water mesh + the WaterSystem rest level (which pins the lake
-    // so the flow sim can't drain it). Sea-level oceans still form wherever the
+    // surface for the water mesh + the WaterSystem initial rest level. Finite
+    // hydrology can drain it. Sea-level oceans still form wherever the
     // continental base dips below SEA_LEVEL. Disabled -> byte-zero drift.
     bool lakes_enabled = true;
     float lake_frequency = 0.0009f; // ~1100 m feature scale
@@ -549,10 +551,9 @@ public:
     SurfaceBreakInfo SurfaceBreakInCell(int cell_x, int cell_z) const;
     float SurfaceBreakCellSize() const;
     float SurfaceBreakMaxRadius() const;
-    // Elevation-aware water surface level at a column: the local lake surface
-    // inside a lake basin (held above the carved floor by its rim), or SEA_LEVEL
-    // elsewhere. The WaterSystem seeds + pins its per-cell rest level from this so
-    // lakes sit at their basin elevation (mountain/valley) and never drain. Pure.
+    // Generated initial surface: sea, lake, or river bed plus generated river
+    // depth, bounded by its carved bank. Pure; finite hydrology seeds this once
+    // and subsequently evolves saved integer volumes without restoring the surface.
     float WaterLevelAt(float world_x, float world_z) const;
     // Owner-thread, read-only volume query for presentation. Uses resident water
     // beds/depths (including edits and rainfall), with worldgen fallback before
@@ -685,6 +686,19 @@ public:
     float RiverInfluenceAt(float world_x, float world_z) const;
 
     static IVec3 world_to_chunk_coords(const Vec3& position);
+
+    // Generated crest columns, sorted and unique by packed Y=0 id. First use
+    // synchronously surveys the default fixed lattice, once per generated identity.
+    // Concurrent readers are safe; as with get_params(), returned references must
+    // not outlive an owner-thread seed/parameter reset. Chunk clearing and water
+    // edits preserve this cache because neither changes generated-world queries.
+    [[nodiscard]] const std::vector<ChunkID>& waterfall_crest_columns() const;
+    // Const diagnostic: completed default scans in the current generated identity.
+    [[nodiscard]] std::uint64_t waterfall_crest_scan_count() const;
+    // Test seam: installs a sorted, unique crest list in place of the detected one
+    // until the next generated-identity reset. Call it on the owner thread before
+    // simulation reads the list, and do not hold references from the accessor across it.
+    void debug_set_waterfall_crest_columns(std::vector<ChunkID> columns);
 
     // --- API for WorldGenViewer ---
     const TerrainGenParams& get_params() const {
@@ -852,7 +866,23 @@ public:
     // before dispatch.
     // Unindexed chunks retain their own inputs. No simulation authority is changed.
     const Chunk& column_water_mesh_source(const Chunk& chunk) const;
+    // Owner-thread rendering only. Fills the ring of water cells (see
+    // MarchingCubes::WaterRingIndex) around the owner column's grid, copied from the eight
+    // XZ-adjacent columns' water sources, so neighbouring chunks derive
+    // bit-identical corner heights along their shared edge. Cells whose column
+    // is absent, incomplete or of a different resolution stay NaN and are
+    // ignored by the mesher, which then keeps the owner-only corner.
+    void capture_water_mesh_ring(const Chunk& owner,
+                                 int resolution,
+                                 std::vector<float>& ring_level,
+                                 std::vector<std::int32_t>& ring_depth_mm) const;
     void invalidate_column_water_mesh(const Chunk& chunk);
+
+private:
+    // Refresh the shared perimeter and wake adjacent owners only, on the owner thread.
+    void refresh_column_water_mesh_border(const Chunk& chunk);
+
+public:
     struct WaterColumnMeshWork {
         std::uint64_t pending_visits = 0;
         std::uint64_t owner_visits = 0;
@@ -1118,7 +1148,7 @@ public:
         std::size_t parked_count = 0;
         std::size_t parked_bytes = 0;
         std::int64_t oldest_parked_tick = -1; // m_current_sim_tick at parking time; -1 when empty
-        std::size_t blocked_dirty = 0; // dirty authoritative chunks kept resident by the byte limit
+        std::size_t blocked_dirty = 0; // dirty chunks kept resident by the byte or count limit
         bool save_requested = false;
     };
     void set_durable_residency(bool on);
@@ -1148,7 +1178,7 @@ public:
     bool durable_residency() const {
         return m_durable_residency;
     }
-    // 0 = unlimited. Default 256 MiB.
+    // Byte limit: 0 = unlimited, default 256 MiB. The parked count cap still applies.
     void set_parked_bytes_limit(std::size_t bytes) {
         if (bytes != m_parked_bytes_limit) {
             ++m_dirty_generation; // re-run activation so a changed limit takes effect
@@ -1183,6 +1213,12 @@ public:
     bool reserve_water_columns(std::span<const ChunkID> ids);
     // Maximum simultaneous unsaved columns, independent of resident storage.
     [[nodiscard]] std::size_t water_column_capacity() const;
+    // Owner-thread, non-loading reservation queries. Headroom accounts for existing
+    // reservations plus every required id, including columns not funded this tick.
+    // Required ids must be sorted and unique, bounded by kMaxSimulationColumns.
+    [[nodiscard]] std::size_t
+    water_column_reservation_headroom(std::span<const ChunkID> required) const;
+    [[nodiscard]] bool has_water_column_reservation(ChunkID id) const;
     // A fixed 128 KiB charge covers full terrain plus a 32x32 water grid;
     // using a fixed charge keeps admission identical across supported ABIs.
     static constexpr std::size_t kWaterColumnReservationBytes = 128 * 1024;
@@ -1191,8 +1227,9 @@ public:
                       std::size_t{32} * 32 *
                           (5 * sizeof(std::int32_t) + 3 * sizeof(float) + sizeof(Vec2)) <=
                   kWaterColumnReservationBytes);
-    // Retire matching unclaimed parked admissions; at most 832 per span. Live
-    // caches keep their reservations until a clean committed save or retirement.
+    // Retire matching unclaimed parked admissions; each span is bounded by
+    // RegionalWater::kMaxSimulationColumns. Live caches keep their reservations
+    // until a clean committed save or retirement.
     void discard_unclaimed_water_columns(std::span<const std::shared_ptr<Chunk>> candidates,
                                          std::span<const ChunkID> reservations = {});
     // Const work diagnostic: full terrain generations performed by column admission.
@@ -1314,6 +1351,8 @@ private:
 
     StreamingState m_streaming_state;
     // the worldgen-epoch gate (see acquire_worldgen_sample_scope).
+    struct WaterfallCrestCache;
+    std::unique_ptr<WaterfallCrestCache> m_waterfall_crest_cache;
     mutable std::shared_mutex m_worldgen_epoch_mutex;
     mutable std::atomic<bool> m_worldgen_writer_pending{false};
     std::atomic<std::uint64_t> m_water_seed_terrain_generation{0};
@@ -1474,7 +1513,8 @@ private:
     // until a clean committed save; at most 4096 fixed charges, also byte-limited.
     static constexpr std::size_t kMaxWaterReservations = 4096;
     std::set<ChunkID> m_water_column_reservations;
-    // Canonical handles after successful resolution; at most 832 candidates.
+    // Canonical handles after successful resolution; at most
+    // RegionalWater::kMaxSimulationColumns candidates.
     // Cleanup and residency retirement release these independently of saving.
     std::unordered_set<ChunkID> m_admitted_water_columns;
     std::uint64_t m_water_columns_generated = 0;
@@ -1484,7 +1524,7 @@ private:
     std::shared_ptr<ChunkWaterChanges> m_water_changes = std::make_shared<ChunkWaterChanges>();
     std::vector<ChunkID> m_pending_water_changes;
     u64 m_water_authority_input_items = 0;
-    std::size_t m_parked_bytes_limit = static_cast<std::size_t>(256) * 1024u * 1024u;
+    std::size_t m_parked_bytes_limit = World::kDefaultParkedBytesLimit;
     bool m_persistence_save_requested = false;
     std::int64_t m_persistence_tick = -1;
     std::size_t m_parking_blocked_dirty = 0;
@@ -1560,6 +1600,18 @@ private:
     void publish_generated_column_span(const ::Luminumbra::Chunk& chunk);
     void propagate_column_water_mesh_invalidations();
     WaterColumnMeshWork m_water_column_mesh_work;
+    struct WaterMeshBorder {
+        // Zero records capture of a usable source before its first invalidation.
+        int resolution = 0;
+        // Exact level/depth bits for at most 4*32-4 perimeter cells. Render-only;
+        // retaining the last usable border also detects loss to a dry stack.
+        std::array<u64, 124> cells{};
+        bool operator==(const WaterMeshBorder&) const = default;
+    };
+    static WaterMeshBorder capture_water_mesh_border(const Chunk& source);
+    // Owner-thread cache, including const presentation capture. One entry per
+    // resident column observed with a usable source; erased on loss or reset.
+    mutable std::unordered_map<u64, WaterMeshBorder> m_water_mesh_borders;
     World::ActivationResidencyIndex m_activation_index;
     bool m_activation_plan_valid = false;
     int m_activation_plan_radius = -1;

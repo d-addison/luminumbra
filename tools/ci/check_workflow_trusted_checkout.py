@@ -1,0 +1,1619 @@
+#!/usr/bin/env python3
+"""Reject privileged workflow jobs that check out an untrusted ref without a trusted-history guard.
+
+A privileged job runs with runner labels the repository does not control (a self-hosted
+runner, or an expression that selects labels) or with a token that can write (any
+`write` permission, including `id-token`). Checking out and running a commit chosen by
+a dispatch input, a pull request head or a workflow_run payload in such a job hands
+that commit's code the runner and the token.
+
+Untrusted ref sources are `inputs.*`, `github.event.inputs.*`,
+`github.event.pull_request.*` except the trusted `base.*`, `github.head_ref`,
+`github.event.workflow_run.*`, `github.event.merge_group.head_*`, review/comment/issue
+payloads and `github.event.client_payload.*`. They are traced transitively through
+`needs.<job>.outputs.*`, job outputs, `steps.<id>.outputs.*`, step `env` and `env.*`
+into the `ref` and `repository` of every `actions/checkout` step.
+On pull_request, pull_request_review, pull_request_review_comment and merge_group, the default
+checkout ref and `github.sha`, `github.ref` and `github.ref_name` also carry pull
+request code. Reusable workflows are evaluated as pull_request callers.
+
+A privileged job may check out such a ref only when one of these guards holds:
+
+* an earlier step receives the exact checkout expression through `env`, rejects
+  anything but a full 40-hex SHA and proves trusted history there (the compare API
+  against main/devel, or `git merge-base --is-ancestor` against main/devel). Bash
+  guards start with `[[ "$X" =~ ^[0-9a-fA-F]{40}$ ]]`; PowerShell guards start with
+  `$ErrorActionPreference = 'Stop'` and a fatal `-cnotmatch` check of that pattern.
+  Only a complete, untransformed context reference is credited. Environment
+  references require the same workflow/job binding, no step overrides, no nested
+  env expressions, and no intervening executable steps (actions/scripts can write
+  GITHUB_ENV indirectly). Guards must succeed, without continue-on-error; or
+* for pull request head sources only, the job `if:` can pass under `pull_request`
+  solely for a same-repository head and an allowlisted trust label (`windows-proof`,
+  as used in windows-build.yml). Only the exact immutable
+  `github.event.pull_request.head.sha` expression is authorized by labels.
+
+The analysis fails closed. A value counts as trusted only when it is proven:
+
+* Taint tracing is memoized per (job, step, output) and bounded by an explicit work
+  budget (`MAX_TAINT_VISITS`); exhausting the budget is itself a finding, never a pass.
+* A step output is untrusted (`unresolved ...`) unless a recognized write (`echo`,
+  `printf` or a PowerShell string redirect to GITHUB_OUTPUT) establishes its exact value
+  from trusted expressions, step `env` or known runner references. Any other script,
+  an action step, or a reassigned variable leaves the output unresolved, and that
+  propagates through `needs.<job>.outputs.*`.
+* An output computed from the workspace (`git rev-parse HEAD`) carries the refs of the
+  checkouts that ran earlier in the producing job; an unprovable checkout, a moved HEAD
+  or a checkout into a sub-path is unresolved. The trust label credits such a value
+  only when the producer job carries the label condition and the value is exactly
+  `github.event.pull_request.head.sha`.
+* API guards are bound to the trusted repository identity: the compare API path must
+  name `${{ github.repository }}`, this repository's literal owner and name, or a
+  `GH_REPO` variable bound to one of those. A foreign, unbound or unknown repository is
+  not a guard.
+
+The workflow YAML is read by a small standard-library reader, so the checker needs no
+installed YAML package. The reader rejects constructs it does not model (anchors,
+aliases, tags, extra documents) instead of guessing.
+
+Usage: check_workflow_trusted_checkout.py [--root DIR] [WORKFLOW.yml ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import re
+import sys
+from pathlib import Path
+from typing import Any, NamedTuple
+
+
+class YamlError(ValueError):
+    """The workflow uses YAML this reader does not model."""
+
+
+# --------------------------------------------------------------------------------------
+# Minimal YAML reader (block mappings and sequences, scalars, single-document flow style)
+# --------------------------------------------------------------------------------------
+
+_KEY = re.compile(
+    r"""^(?P<key>"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#'"\[\]{},&*!|>%@`\-][^#]*?|-[^\s#][^#]*?)\s*:(?:\s+|$)"""
+)
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", '"': '"', "\\": "\\", "/": "/", " ": " "}
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _closing_quote(text: str, quote: str) -> int | None:
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote == '"' and char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            if quote == "'" and text[index + 1 : index + 2] == "'":
+                index += 2
+                continue
+            return index
+        index += 1
+    return None
+
+
+def _strip_comment(text: str) -> str:
+    """Drop a trailing ` #` comment from a one-line value, honoring a leading quoted scalar."""
+    text = text.strip()
+    if text[:1] in ("'", '"'):
+        end = _closing_quote(text[1:], text[0])
+        if end is not None:
+            rest = text[end + 2 :]
+            hash_at = re.search(r"(?:^|\s)#", rest)
+            return (text[: end + 2] + (rest[: hash_at.start()] if hash_at else rest)).strip()
+        return text
+    if text[:1] in ("[", "{"):
+        quote = ""
+        for index, char in enumerate(text):
+            if quote:
+                if char == quote:
+                    quote = ""
+            elif char in ("'", '"') and (index == 0 or text[index - 1] in " [{,:"):
+                quote = char
+            elif char == "#" and index > 0 and text[index - 1] in " \t":
+                return text[:index].rstrip()
+        return text
+    return re.split(r"\s+#", text, maxsplit=1)[0].rstrip() if " #" in text or "\t#" in text else text
+
+
+def _unquote_double(body: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        char = match.group(1)
+        if char in _ESCAPES:
+            return _ESCAPES[char]
+        if char in "xuU":
+            raise YamlError("numeric escapes in double-quoted scalars are not supported")
+        return char
+
+    return re.sub(r"\\(.)", replace, body)
+
+
+def _resolve_plain(text: str) -> Any:
+    if text in ("", "~", "null", "Null", "NULL"):
+        return None
+    if text in ("true", "True", "TRUE"):
+        return True
+    if text in ("false", "False", "FALSE"):
+        return False
+    return text
+
+
+class _Reader:
+    def __init__(self, text: str) -> None:
+        self.lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    # -- helpers ----------------------------------------------------------------------
+
+    def _skip(self, index: int) -> int:
+        while index < len(self.lines) and (
+            not self.lines[index].strip() or self.lines[index].lstrip().startswith("#")
+        ):
+            index += 1
+        return index
+
+    def _fail(self, index: int, message: str) -> YamlError:
+        return YamlError(f"line {index + 1}: {message}")
+
+    # -- entry ------------------------------------------------------------------------
+
+    def document(self) -> Any:
+        index = self._skip(0)
+        if index < len(self.lines) and self.lines[index].rstrip() == "---":
+            index = self._skip(index + 1)
+        value, index = self._node(index, 0)
+        index = self._skip(index)
+        if index < len(self.lines):
+            raise self._fail(index, "unexpected content (extra document or bad indentation)")
+        return value
+
+    # -- nodes ------------------------------------------------------------------------
+
+    def _node(self, index: int, min_indent: int) -> tuple[Any, int]:
+        index = self._skip(index)
+        if index >= len(self.lines):
+            return None, index
+        line = self.lines[index]
+        indent = _indent(line)
+        if indent < min_indent:
+            return None, index
+        text = line[indent:]
+        if text == "-" or text.startswith("- "):
+            return self._sequence(index, indent)
+        if _KEY.match(text):
+            return self._mapping(index, indent)
+        return self._scalar(index, text, min_indent - 1)
+
+    def _sequence(self, index: int, indent: int) -> tuple[list[Any], int]:
+        items: list[Any] = []
+        while True:
+            index = self._skip(index)
+            if index >= len(self.lines):
+                break
+            line = self.lines[index]
+            current = _indent(line)
+            text = line[current:]
+            if current < indent or not (text == "-" or text.startswith("- ")):
+                if current > indent:
+                    raise self._fail(index, "unexpected indentation inside a sequence")
+                break
+            if current > indent:
+                raise self._fail(index, "unexpected indentation inside a sequence")
+            rest = text[1:]
+            if not rest.strip() or rest.strip().startswith("#"):
+                value, index = self._node(index + 1, indent + 1)
+            else:
+                # Blank the dash so the item body keeps its column.
+                self.lines[index] = " " * (indent + 1) + rest
+                value, index = self._node(index, indent + 1)
+            items.append(value)
+        return items, index
+
+    def _mapping(self, index: int, indent: int) -> tuple[dict[str, Any], int]:
+        result: dict[str, Any] = {}
+        while True:
+            index = self._skip(index)
+            if index >= len(self.lines):
+                break
+            line = self.lines[index]
+            current = _indent(line)
+            if current < indent:
+                break
+            if current > indent:
+                raise self._fail(index, "unexpected indentation inside a mapping")
+            text = line[indent:]
+            match = _KEY.match(text)
+            if match is None:
+                raise self._fail(index, "expected a `key:` entry")
+            key = match.group("key")
+            if key[:1] == '"':
+                key = _unquote_double(key[1:-1])
+            elif key[:1] == "'":
+                key = key[1:-1].replace("''", "'")
+            if key in result:
+                raise self._fail(index, f"duplicate key {key!r}")
+            rest = text[match.end() :]
+            inline = rest.strip()
+            if not inline or inline.startswith("#"):
+                following = self._skip(index + 1)
+                if (
+                    following < len(self.lines)
+                    and _indent(self.lines[following]) == indent
+                    and (self.lines[following][indent:] == "-" or self.lines[following][indent:].startswith("- "))
+                ):
+                    value, index = self._sequence(following, indent)
+                else:
+                    value, index = self._node(index + 1, indent + 1)
+            else:
+                value, index = self._scalar(index, rest, indent)
+            result[key] = value
+        return result, index
+
+    # -- scalars ----------------------------------------------------------------------
+
+    def _scalar(self, index: int, text: str, parent_indent: int) -> tuple[Any, int]:
+        text = text.strip()
+        first = text[:1]
+        if first in ("|", ">"):
+            return self._block_scalar(index, _strip_comment(text), parent_indent)
+        if first in ("&", "*", "!") or text.startswith("%") or text.startswith("@") or text.startswith("`"):
+            raise self._fail(index, "anchors, aliases and tags are not supported")
+        if first in ("'", '"'):
+            return self._quoted(index, text)
+        if first in ("[", "{"):
+            return self._flow(index, text)
+        value = _strip_comment(text)
+        index += 1
+        while index < len(self.lines):
+            line = self.lines[index]
+            if not line.strip() or line.lstrip().startswith("#") or _indent(line) <= parent_indent:
+                break
+            if _KEY.match(line.strip()):
+                raise self._fail(index, "unexpected `key:` inside a plain scalar (bad indentation)")
+            value += " " + _strip_comment(line)
+            index += 1
+        if text.startswith("---") or text.startswith("..."):
+            raise self._fail(index - 1, "document markers are not supported")
+        return _resolve_plain(value), index
+
+    def _quoted(self, index: int, text: str) -> tuple[str, int]:
+        quote = text[0]
+        buffer = text[1:]
+        cursor = index
+        while True:
+            end = _closing_quote(buffer, quote)
+            if end is not None:
+                break
+            cursor += 1
+            if cursor >= len(self.lines):
+                raise self._fail(index, "unterminated quoted scalar")
+            buffer += "\n" + self.lines[cursor].strip()
+        trailing = buffer[end + 1 :].strip()
+        if trailing and not trailing.startswith("#"):
+            raise self._fail(cursor, "unexpected text after a quoted scalar")
+        body = re.sub(r"[ \t]*\n[ \t]*", " ", buffer[:end])
+        value = body.replace("''", "'") if quote == "'" else _unquote_double(body)
+        return value, cursor + 1
+
+    def _block_scalar(self, index: int, header: str, parent_indent: int) -> tuple[str, int]:
+        match = re.fullmatch(r"([|>])([+-]?)", header)
+        if match is None:
+            raise self._fail(index, f"unsupported block scalar header {header!r}")
+        style, chomp = match.groups()
+        cursor = index + 1
+        raw: list[str] = []
+        while cursor < len(self.lines):
+            line = self.lines[cursor]
+            if line.strip() and _indent(line) <= parent_indent:
+                break
+            raw.append(line)
+            cursor += 1
+        while raw and not raw[-1].strip():
+            raw.pop()
+            # Trailing blanks only matter for `keep`, which workflows do not use for analysis.
+        indents = [_indent(line) for line in raw if line.strip()]
+        base = min(indents) if indents else 0
+        body = [line[base:] if line.strip() else "" for line in raw]
+        if style == "|":
+            text = "\n".join(body)
+        else:
+            text = ""
+            for position, line in enumerate(body):
+                if position:
+                    previous = body[position - 1]
+                    if line == "":
+                        text += "\n"
+                    elif previous == "":
+                        pass
+                    elif line.startswith(" ") or previous.startswith(" "):
+                        text += "\n"
+                    else:
+                        text += " "
+                text += line
+        if body and chomp != "-":
+            text += "\n"
+        return text, cursor
+
+    def _flow(self, index: int, text: str) -> tuple[Any, int]:
+        cursor = index
+        buffer = _strip_comment(text)
+        while not self._flow_closed(buffer, index):
+            cursor += 1
+            if cursor >= len(self.lines):
+                raise self._fail(index, "unterminated flow collection")
+            buffer += " " + _strip_comment(self.lines[cursor])
+        value, end = self._flow_value(buffer, 0, index)
+        if buffer[end:].strip():
+            raise self._fail(index, "unexpected text after a flow collection")
+        return value, cursor + 1
+
+    def _flow_closed(self, text: str, line: int) -> bool:
+        closing: list[str] = []
+        quote = ""
+        index = 0
+        while index < len(text):
+            char = text[index]
+            if quote:
+                if char == "\\" and quote == '"':
+                    index += 1
+                elif char == quote:
+                    quote = ""
+            elif text.startswith("${{", index):
+                end = text.find("}}", index)
+                if end < 0:
+                    return False
+                index = end + 1
+            elif char in ("'", '"') and (index == 0 or text[index - 1] in " [{,:"):
+                quote = char
+            elif char in "[{":
+                closing.append("]" if char == "[" else "}")
+            elif char in "]}":
+                if not closing or closing.pop() != char:
+                    raise self._fail(line, "mismatched closing delimiter in a flow collection")
+            index += 1
+        return not closing and not quote
+
+    def _flow_value(self, text: str, position: int, line: int) -> tuple[Any, int]:
+        while text[position : position + 1] == " ":
+            position += 1
+        char = text[position : position + 1]
+        if not char:
+            raise self._fail(line, "unexpected end of a flow collection")
+        if char in ("}", "]", ",", ":"):
+            raise self._fail(line, "unexpected delimiter in a flow collection")
+        if char == "[":
+            items: list[Any] = []
+            position += 1
+            while True:
+                while text[position : position + 1] == " ":
+                    position += 1
+                if text[position : position + 1] == "]":
+                    return items, position + 1
+                start = position
+                value, position = self._flow_value(text, position, line)
+                if position <= start:
+                    raise self._fail(line, "flow sequence did not advance")
+                items.append(value)
+                while text[position : position + 1] == " ":
+                    position += 1
+                if text[position : position + 1] == ",":
+                    position += 1
+                elif text[position : position + 1] != "]":
+                    raise self._fail(line, "expected a flow sequence separator")
+        if char == "{":
+            mapping: dict[str, Any] = {}
+            position += 1
+            while True:
+                while text[position : position + 1] == " ":
+                    position += 1
+                if text[position : position + 1] == "}":
+                    return mapping, position + 1
+                start = position
+                key, position = self._flow_value(text, position, line)
+                while text[position : position + 1] == " ":
+                    position += 1
+                value: Any = None
+                if text[position : position + 1] == ":":
+                    position += 1
+                    while text[position : position + 1] == " ":
+                        position += 1
+                    if text[position : position + 1] not in (",", "}"):
+                        value, position = self._flow_value(text, position, line)
+                if position <= start:
+                    raise self._fail(line, "flow mapping did not advance")
+                if str(key) in mapping:
+                    raise self._fail(line, f"duplicate key {key!r} in a flow collection")
+                mapping[str(key)] = value
+                while text[position : position + 1] == " ":
+                    position += 1
+                if text[position : position + 1] == ",":
+                    position += 1
+                elif text[position : position + 1] != "}":
+                    raise self._fail(line, "expected a flow mapping separator")
+        if char in ("'", '"'):
+            end = _closing_quote(text[position + 1 :], char)
+            if end is None:
+                raise self._fail(line, "unterminated quoted scalar in a flow collection")
+            body = text[position + 1 : position + 1 + end]
+            value = body.replace("''", "'") if char == "'" else _unquote_double(body)
+            return value, position + end + 2
+        if char in ("&", "*", "!"):
+            raise self._fail(line, "anchors, aliases and tags are not supported")
+        start = position
+        while position < len(text):
+            if text.startswith("${{", position):
+                end = text.find("}}", position)
+                if end < 0:
+                    raise self._fail(line, "unterminated expression in a flow collection")
+                position = end + 2
+                continue
+            here = text[position]
+            if here in ",]}" or (here == ":" and text[position + 1 : position + 2] in (" ", "")):
+                break
+            position += 1
+        if position <= start:
+            raise self._fail(line, "flow scalar did not advance")
+        return _resolve_plain(text[start:position].strip()), position
+
+
+def load_yaml(text: str) -> Any:
+    """Parse the workflow YAML subset; raises YamlError on anything not modelled."""
+    try:
+        return _Reader(text).document()
+    except RecursionError as error:
+        raise YamlError("workflow nesting exceeds the reader's recursion depth") from error
+
+
+# --------------------------------------------------------------------------------------
+# Expressions
+# --------------------------------------------------------------------------------------
+
+EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
+
+# Sources that carry a commit or repository the workflow does not control.
+SOURCE_PATTERNS = (
+    re.compile(r"(?<![\w.])inputs\b(?:\.[\w*-]+)?", re.I),
+    re.compile(r"(?<![\w.])github\.event\.inputs\b(?:\.[\w*-]+)?", re.I),
+    re.compile(r"(?<![\w.])github\.event\.pull_request\.(?!base\b)[\w*-]+(?:\.[\w*-]+)*", re.I),
+    re.compile(r"(?<![\w.])github\.head_ref\b", re.I),
+    re.compile(r"(?<![\w.])github\.event\.workflow_run\b(?:\.[\w*-]+)*", re.I),
+    re.compile(r"(?<![\w.])github\.event\.merge_group\.head[\w-]*(?:\.[\w*-]+)*", re.I),
+    re.compile(r"(?<![\w.])github\.event\.(?:review|comment|issue)\b(?:\.[\w*-]+)*", re.I),
+    re.compile(r"(?<![\w.])github\.event\.client_payload\b(?:\.[\w*-]+)*", re.I),
+)
+PULL_REQUEST_HEAD_SHA = "github.event.pull_request.head.sha"
+CONTEXT_REF_SOURCE = re.compile(r"(?<![\w.])github\.(?:sha|ref|ref_name)\b", re.I)
+PULL_REQUEST_DEFAULT_EVENTS = ("pull_request", "pull_request_review", "pull_request_review_comment")
+UNTRUSTED_DEFAULT_EVENTS = (*PULL_REQUEST_DEFAULT_EVENTS, "merge_group")
+NEEDS_REFERENCE = re.compile(r"(?<![\w.])needs\.([\w-]+)\.outputs\.([\w-]+)", re.I)
+STEPS_REFERENCE = re.compile(r"(?<![\w.])steps\.([\w-]+)\.outputs\.([\w-]+)", re.I)
+ENV_REFERENCE = re.compile(r"(?<![\w.])env\.([\w-]+)", re.I)
+MATRIX_REFERENCE = re.compile(r"(?<![\w.])matrix\.([\w-]+)", re.I)
+
+
+def _normalize(expression: str) -> str:
+    """Expression body with string literals blanked and property access dotted."""
+    # Normalize quoted property names before blanking string literals, so
+    # github['sha'] and github.sha retain the same context reference.
+    text = re.sub(r"\[\s*'?\"?([\w*-]+)'?\"?\s*\]", r".\1", expression)
+    text = STRING_LITERAL.sub("''", text)
+    text = re.sub(r"\s*\.\s*", ".", text)
+    return text.strip()
+
+
+def expressions(text: str) -> list[str]:
+    """Normalized bodies of every `${{ ... }}` in a string."""
+    return [_normalize(body) for body in EXPRESSION.findall(text)]
+
+
+def references(text: str) -> list[str]:
+    """Context references an expression string depends on: sources, needs, steps, env, matrix."""
+    found: list[str] = []
+    for body in expressions(text):
+        for pattern in SOURCE_PATTERNS:
+            found.extend(match.group(0) for match in pattern.finditer(body))
+        for pattern in (CONTEXT_REF_SOURCE, NEEDS_REFERENCE, STEPS_REFERENCE, ENV_REFERENCE, MATRIX_REFERENCE):
+            found.extend(match.group(0) for match in pattern.finditer(body))
+    return list(dict.fromkeys(found))
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _strings(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in _strings(item)]
+    if isinstance(value, bool) or value is None:
+        return []
+    return [str(value)]
+
+
+class Finding(NamedTuple):
+    path: str
+    job: str
+    step: str
+    field: str
+    expression: str
+    atoms: tuple[str, ...]
+    reasons: tuple[str, ...]
+
+    def render(self) -> str:
+        return (
+            f"{self.path}: job '{self.job}' step '{self.step}': checkout `{self.field}` "
+            f"`{self.expression}` derives from untrusted {', '.join(self.atoms)}; the job is "
+            f"privileged ({'; '.join(self.reasons)}) and has no trusted-history guard "
+            "(a successful guard of the exact full-SHA value and main/devel ancestry, "
+            "or an immutable head SHA with a same-repository trust-label job condition)"
+        )
+
+
+# --------------------------------------------------------------------------------------
+# Taint tracing
+# --------------------------------------------------------------------------------------
+
+
+def _lookup(mapping: Any, name: str) -> Any:
+    """Case-insensitive mapping lookup (context property names are case-insensitive); None when absent."""
+    if isinstance(mapping, dict):
+        for key, value in mapping.items():
+            if str(key).lower() == name.lower():
+                return value
+    return None
+
+
+# Upper bound on distinct taint nodes resolved per workflow. Memoization keeps real
+# workflows far below it; exceeding it is reported as a finding, never ignored.
+MAX_TAINT_VISITS = 2000
+BUDGET_ATOM = "unresolved analysis work budget exceeded"
+
+_OUTPUT_FILE = r'(?:"?\$\{?GITHUB_OUTPUT\}?"?|"?\$env:GITHUB_OUTPUT"?)'
+_OUTPUT_NAME = r"[A-Za-z_][\w-]*"
+_OUTPUT_WRITERS = (
+    # echo "name=value" >> "$GITHUB_OUTPUT"
+    re.compile(r"""echo\s+(?P<q>["'])(?P<body>.*)(?P=q)\s*>>\s*""" + _OUTPUT_FILE),
+    # printf 'a=1\nb=2\n' >> "$GITHUB_OUTPUT"
+    re.compile(r"""printf\s+(?P<q>["'])(?P<body>.*)(?P=q)\s*>>\s*""" + _OUTPUT_FILE),
+    # 'name=value' >> $env:GITHUB_OUTPUT
+    re.compile(r"""(?P<q>["'])(?P<body>.*)(?P=q)\s*>>\s*""" + _OUTPUT_FILE),
+)
+_KNOWN_RUNNER_REFERENCES = {
+    "GITHUB_SHA": "github.sha",
+    "GITHUB_REF": "github.ref",
+    "GITHUB_REF_NAME": "github.ref_name",
+    "GITHUB_HEAD_REF": "github.head_ref",
+}
+
+
+def _output_writes(script: str) -> tuple[dict[str, list[tuple[str, str]]], bool]:
+    """Recognized `name=value` writes to the step output file, and whether any other use exists.
+
+    Only whole-line `echo`, `printf` and PowerShell string redirections are modelled. A
+    line that mentions the output file in any other way (a tool, a heredoc, a grouped
+    command, a redirect split over lines) makes every output of the step unprovable.
+    """
+    writes: dict[str, list[tuple[str, str]]] = {}
+    opaque = False
+    for raw in script.splitlines():
+        line = raw.strip()
+        if "GITHUB_OUTPUT" not in line.upper():
+            continue
+        recognized = False
+        for pattern in _OUTPUT_WRITERS:
+            match = pattern.fullmatch(line)
+            if match is None:
+                continue
+            quote, body = match.group("q"), match.group("body")
+            if quote in body or "\\" in body.replace("\\n", "") or "`" in body:
+                break
+            parts = body.split("\\n") if pattern is _OUTPUT_WRITERS[1] else [body]
+            if pattern is _OUTPUT_WRITERS[1] and parts and parts[-1] == "":
+                parts.pop()
+            pairs = [re.fullmatch(r"(" + _OUTPUT_NAME + r")=(.*)", part, re.S) for part in parts]
+            if not parts or any(pair is None for pair in pairs):
+                break
+            for pair in pairs:
+                assert pair is not None
+                writes.setdefault(pair.group(1).lower(), []).append((quote, pair.group(2)))
+            recognized = True
+            break
+        if not recognized:
+            opaque = True
+    return writes, opaque
+
+
+def _reassigned(script: str, name: str) -> bool:
+    """True when the script may rebind a variable before the output line reads it."""
+    escaped = re.escape(name)
+    if re.search(r"(?<![\w$.])(?:export\s+|declare\s+(?:-\w+\s+)?|local\s+|readonly\s+)?" + escaped + r"\s*\+?=", script):
+        return True
+    if re.search(r"\$env:" + escaped + r"\s*\+?=", script, re.I):
+        return True
+    return re.search(r"(?<![\w$])(?:eval|unset|read)\b", script) is not None
+
+
+class _Taint:
+    """Resolves which untrusted sources reach a string, within one workflow.
+
+    Every (job, scope, reference) node is resolved once and counted against a work
+    budget. Anything the analysis cannot prove, including a spent budget, is reported
+    as an `unresolved` atom, so a hard-to-analyze workflow fails closed.
+    """
+
+    def __init__(self, document: dict[str, Any], budget: int | None = None) -> None:
+        self.document = document
+        self.jobs: dict[str, Any] = document.get("jobs") or {}
+        self.default_events = pull_request_default_events(document)
+        self.budget = MAX_TAINT_VISITS if budget is None else budget
+        self.visits = 0
+        self.exceeded = False
+        self._memo: dict[tuple[str, int | None, str], frozenset[str]] = {}
+
+    def _job_steps(self, job_id: str) -> list[dict[str, Any]]:
+        job = _lookup(self.jobs, job_id)
+        steps = job.get("steps") if isinstance(job, dict) else None
+        return [step for step in steps or [] if isinstance(step, dict)]
+
+    def atoms(self, text: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any] = frozenset()) -> set[str]:
+        found: set[str] = set()
+        for reference in references(text):
+            found |= self.reference_atoms(reference, job_id, step, seen)
+        return found
+
+    def reference_atoms(
+        self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any] = frozenset()
+    ) -> set[str]:
+        if any(pattern.fullmatch(reference) for pattern in SOURCE_PATTERNS):
+            return {reference}
+        if self.default_events and CONTEXT_REF_SOURCE.fullmatch(reference):
+            return {reference}
+        # Only `env.*` resolution depends on the asking step.
+        scope = id(step) if step is not None and ENV_REFERENCE.fullmatch(reference) else None
+        key = (str(job_id).lower(), scope, reference.lower())
+        cached = self._memo.get(key)
+        if cached is not None:
+            return set(cached)
+        if key in seen:
+            return {f"unresolved {reference}"}
+        self.visits += 1
+        if self.visits > self.budget:
+            self.exceeded = True
+            return {BUDGET_ATOM}
+        result = self._resolve(reference, job_id, step, seen | {key})
+        self._memo[key] = frozenset(result)
+        return result
+
+    def _resolve(
+        self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any]
+    ) -> set[str]:
+        needs = NEEDS_REFERENCE.fullmatch(reference)
+        if needs:
+            source_job, name = needs.groups()
+            outputs = _lookup(_lookup(self.jobs, source_job), "outputs")
+            declared = _lookup(outputs, name)
+            if declared is None:
+                return {f"unresolved {reference}"}
+            return self.atoms("\n".join(_strings(declared)), source_job, None, seen)
+        steps = STEPS_REFERENCE.fullmatch(reference)
+        if steps:
+            step_id, name = steps.groups()
+            source = next((item for item in self._job_steps(job_id) if str(item.get("id")).lower() == step_id.lower()), None)
+            if source is None:
+                return {f"unresolved {reference}"}
+            return self._step_output(reference, job_id, source, name, seen)
+        env = ENV_REFERENCE.fullmatch(reference)
+        if env:
+            name = env.group(1)
+            job = _lookup(self.jobs, job_id) or {}
+            for scope in (step or {}, job, self.document):
+                bindings = scope.get("env", {})
+                if not isinstance(bindings, dict):
+                    return {f"unresolved {reference}"}
+                if any(str(key).lower() == name.lower() for key in bindings):
+                    declared = _lookup(bindings, name)
+                    text = "\n".join(_strings(declared))
+                    atoms = self.atoms(text, job_id, step, seen)
+                    # Step env wins over GITHUB_ENV. In inherited scopes,
+                    # earlier scripts/actions may have changed the runtime
+                    # binding, even when its declaration is a trusted literal.
+                    if scope is not step:
+                        for earlier in self._job_steps(job_id):
+                            if earlier is step:
+                                break
+                            if "run" in earlier or "uses" in earlier:
+                                atoms.add(f"unresolved runtime {reference}")
+                                break
+                    return atoms if text.strip() else {f"unresolved {reference}"}
+            return {f"unresolved {reference}"}
+        matrix = MATRIX_REFERENCE.fullmatch(reference)
+        if matrix:
+            strategy = (_lookup(self.jobs, job_id) or {}).get("strategy")
+            return self.atoms("\n".join(_strings(strategy)), job_id, None, seen)
+        return set()
+
+    def _step_output(
+        self, reference: str, job_id: str, source: dict[str, Any], name: str, seen: frozenset[Any]
+    ) -> set[str]:
+        """Atoms of one step output; unproven runtime values (scripts, actions, the workspace) stay tainted.
+
+        Only a recognized `name=value` write whose value is literal text, expressions and
+        step-environment variables is traced. Reading the event payload, a command
+        result such as `git rev-parse HEAD`, a shell variable or any other script
+        output is unresolved, so it cannot launder an untrusted ref into a checkout.
+        """
+        unresolved = {f"unresolved {reference}"}
+        script = source.get("run")
+        if not isinstance(script, str):
+            # An action's outputs are its own business; keep the untrusted inputs visible too.
+            inputs = "\n".join(_strings(source.get("env")) + _strings(source.get("with")))
+            return unresolved | self.atoms(inputs, job_id, source, seen)
+        body = _script_body(script)
+        writes, opaque = _output_writes(body)
+        values = writes.get(name.lower())
+        if opaque or not values:
+            return unresolved
+        found: set[str] = set()
+        for quote, value in values:
+            found |= self._written_value(reference, job_id, source, body, quote, value, seen)
+        return found
+
+    def _written_value(
+        self, reference: str, job_id: str, source: dict[str, Any], script: str, quote: str, value: str,
+        seen: frozenset[Any],
+    ) -> set[str]:
+        found: set[str] = set()
+        for match in EXPRESSION.finditer(value):
+            found |= self.atoms(match.group(0), job_id, source, seen)
+        rest = EXPRESSION.sub("", value)
+        # Shell and PowerShell expand variables only inside double quotes; a
+        # single-quoted value is literal text.
+        if quote != '"':
+            return found
+        if _WORKSPACE_REVISION_SUBSTITUTION.search(rest):
+            found |= self._workspace_atoms(reference, job_id, source)
+            rest = _WORKSPACE_REVISION_SUBSTITUTION.sub("", rest)
+        for variable in re.finditer(r"\$(?:env:)?(\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)|\$[({\w@*#?!$-]", rest):
+            name = variable.group(1)
+            if name is None:
+                return found | {f"unresolved {reference}"}
+            name = name.strip("{}")
+            bindings = source.get("env")
+            if isinstance(bindings, dict) and any(str(key).lower() == name.lower() for key in bindings):
+                if _reassigned(script, name):
+                    return found | {f"unresolved {reference}"}
+                found |= self.reference_atoms(f"env.{name}", job_id, source, seen)
+            elif name in _KNOWN_RUNNER_REFERENCES and not _reassigned(script, name):
+                found |= self.reference_atoms(_KNOWN_RUNNER_REFERENCES[name], job_id, source, seen)
+            elif not variable.group(0).startswith("$env:") and _workspace_variable(script, name):
+                found |= self._workspace_atoms(reference, job_id, source)
+            else:
+                return found | {f"unresolved {reference}"}
+        return found
+
+    def _workspace_atoms(self, reference: str, job_id: str, source: dict[str, Any]) -> set[str]:
+        """Taint of `git rev-parse HEAD`: the refs the job checked out before the step ran.
+
+        Without an earlier checkout the workspace is whatever the runner kept, and a step
+        that can move HEAD makes the value unprovable. Pull request code in a job that
+        no trust label guards could have moved HEAD before it was read, so that job's
+        revision is never credited to the label guard of a consumer.
+        """
+        unresolved = {f"unresolved {reference}"}
+        job = _lookup(self.jobs, job_id) or {}
+        atoms: set[str] = set()
+        checked_out = False
+        for earlier in self._job_steps(job_id):
+            if earlier is source:
+                break
+            if _is_checkout(earlier):
+                checked_out = True
+                atoms |= self.checkout_atoms(job_id, job, earlier)
+            elif isinstance(earlier.get("run"), str) and _MOVES_HEAD.search(earlier["run"]):
+                return unresolved
+        if not checked_out:
+            return unresolved
+        if atoms and not label_guard_holds(job.get("if"), pull_request_events(self.document)):
+            atoms.add(f"unresolved {reference}")
+        return atoms
+
+    def checkout_atoms(self, job_id: str, job: dict[str, Any], step: dict[str, Any]) -> set[str]:
+        """Untrusted sources that select the commit one checkout step produces."""
+        with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
+        inputs = {str(name).lower(): value for name, value in with_block.items()}
+        if "path" in inputs and str(inputs["path"]).strip():
+            return {f"unresolved checkout path of {_step_label(step, 0)}"}
+        default_events = tuple(event for event in self.default_events
+                               if _may_run_on_event(job.get("if"), event) and _may_run_on_event(step.get("if"), event))
+        atoms: set[str] = set()
+        for field in ("ref", "repository"):
+            text = "\n".join(_strings(inputs.get(field)))
+            if field == "ref" and (not text.strip() or re.fullmatch(r"\$\{\{\s*''\s*\}\}", text.strip())) and default_events:
+                atoms.add("pull request default ref")
+            found = self.atoms(text, job_id, step)
+            if not default_events:
+                found = {atom for atom in found if not CONTEXT_REF_SOURCE.fullmatch(atom)}
+            atoms |= found
+        return atoms
+
+
+_WORKSPACE_REVISION = r"git rev-parse HEAD"
+_WORKSPACE_REVISION_SUBSTITUTION = re.compile(r"\$\(\s*" + _WORKSPACE_REVISION + r"\s*\)")
+_MOVES_HEAD = re.compile(
+    r"\bgit\s+(?:-C\s+\S+\s+)?(?:checkout|switch|reset|pull|merge|rebase|cherry-pick|am|commit|update-ref|symbolic-ref|worktree)(?![\w-])"
+)
+
+
+def _workspace_variable(script: str, name: str) -> bool:
+    """True when the only assignment of a variable is `git rev-parse HEAD` (bash or PowerShell)."""
+    escaped = re.escape(name)
+    assignments = re.findall(r"(?<![\w.$])\$?" + escaped + r"\s*\+?=(?![=~])", script, re.I)
+    clean = [
+        line for line in (raw.strip() for raw in script.splitlines())
+        if re.fullmatch(escaped + r'=\$\(\s*' + _WORKSPACE_REVISION + r'\s*\)|\$' + escaped + r"\s*=\s*" + _WORKSPACE_REVISION,
+                        line, re.I)
+    ]
+    return len(assignments) == 1 and len(clean) == 1
+
+
+# --------------------------------------------------------------------------------------
+# Privilege
+# --------------------------------------------------------------------------------------
+
+
+def _matrix_values(job: dict[str, Any], key: str) -> list[str] | None:
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    if not isinstance(matrix, dict):
+        return None
+    values: list[str] = []
+    listed = matrix.get(key)
+    if isinstance(listed, list):
+        values.extend(_strings(listed))
+    elif listed is not None:
+        return None
+    includes = matrix.get("include")
+    if isinstance(includes, list):
+        for entry in includes:
+            if isinstance(entry, dict) and key in entry:
+                values.extend(_strings(entry[key]))
+    return values or None
+
+
+def privilege_reasons(job: dict[str, Any], workflow_permissions: Any, permissions_declared: bool) -> list[str]:
+    reasons: list[str] = []
+    runs_on = job.get("runs-on")
+    labels = _strings(runs_on)
+    if isinstance(runs_on, dict) and "group" in runs_on:
+        reasons.append("runs-on names a runner group")
+    for label in labels:
+        if "${{" in label:
+            body = label.strip()
+            matrix = re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", body)
+            values = _matrix_values(job, matrix.group(1)) if matrix else None
+            if values is None or any("${{" in value or "self-hosted" in value.lower() for value in values):
+                reasons.append(f"runs-on `{body}` can select runner labels")
+        elif "self-hosted" in label.lower():
+            reasons.append("runs-on names self-hosted")
+    if "permissions" in job:
+        permissions: Any = job["permissions"]
+        declared = True
+    else:
+        permissions = workflow_permissions
+        declared = permissions_declared
+    if not declared:
+        reasons.append("no permissions are declared (default token scope)")
+    elif isinstance(permissions, str):
+        if permissions.strip() == "write-all":
+            reasons.append("permissions: write-all")
+    elif isinstance(permissions, dict):
+        for scope, level in permissions.items():
+            if str(level).strip() == "write":
+                reasons.append(f"permissions: {scope}: write")
+    return reasons
+
+
+# --------------------------------------------------------------------------------------
+# Guards
+# --------------------------------------------------------------------------------------
+
+TRUSTED_REF = r"(?:origin/|refs/heads/|refs/remotes/origin/)?(?:main|devel)"
+# The repository whose main/devel history a compare-API guard may consult. A guard that
+# compares against any other repository (a fork's main) proves nothing about this one.
+TRUSTED_REPOSITORIES = frozenset({"d-addison/luminumbra"})
+_TRUSTED_REPOSITORY_EXPRESSION = r"\$\{\{\s*github\.repository\s*\}\}"
+
+
+def _repository_pattern(env: Any, style: str) -> str:
+    """Regex of the repository spellings a guard may use, bound to the trusted repository.
+
+    Accepted: the literal trusted `owner/repo`, an inline `${{ github.repository }}`, and
+    `GH_REPO` (`$env:GH_REPO` in PowerShell, `$GH_REPO` in Bash) only when the guard step's
+    own `env` binds it to `${{ github.repository }}` or the trusted literal. Anything else,
+    including an unbound or foreign `GH_REPO`, is not a guard.
+    """
+    options = [re.escape(slug) for slug in sorted(TRUSTED_REPOSITORIES)] + [_TRUSTED_REPOSITORY_EXPRESSION]
+    if isinstance(env, dict):
+        for key, value in env.items():
+            if str(key) != "GH_REPO":
+                continue
+            bound = _simple_value(value)
+            literal = str(value).strip() if isinstance(value, str) else ""
+            if (bound is not None and bound.lower() == "github.repository") or literal in TRUSTED_REPOSITORIES:
+                options.append(r"\$env:GH_REPO" if style == "pwsh" else r"\$GH_REPO|\$\{GH_REPO\}")
+    return "(?:" + "|".join(options) + ")"
+
+
+def _script_body(script: str) -> str:
+    return "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _effective_shell(step: dict[str, Any], job: dict[str, Any], document: dict[str, Any]) -> str | None:
+    for owner in (step, job, document):
+        settings = owner if owner is step else owner.get("defaults", {})
+        if owner is not step:
+            settings = settings.get("run", {}) if isinstance(settings, dict) else None
+        if not isinstance(settings, dict):
+            return None
+        if "shell" in settings:
+            shell = settings["shell"]
+            return shell if shell in ("bash", "pwsh") else None
+    labels = [label.lower() for label in _strings(job.get("runs-on"))]
+    # An implicit shell is trusted only on a known Linux runner, never an unknown matrix.
+    if any("${{" in label or "windows" in label or "macos" in label for label in labels):
+        return None
+    return "bash" if any(label == "linux" or label.startswith("ubuntu-") for label in labels) else None
+
+
+def _nonzero_exit(command: str) -> bool:
+    match = re.fullmatch(r"exit\s+(-?[0-9]{1,3})", command)
+    # Keep exit codes in the portable nonzero range (bash's exit 256 succeeds).
+    return match is not None and 0 < abs(int(match.group(1))) < 256
+
+
+def _bash_prefix(line: str) -> bool:
+    # Only simple, inert setup is modelled. Unknown syntax may hide a condition,
+    # function, heredoc, early success, reassignment, or a disabled errexit.
+    return re.fullmatch(r"git fetch(?: --no-tags)? origin (?:main|devel)|set -e(?:u|uo pipefail)?", line) is not None
+
+
+def _bash_failure(lines: list[str], index: int) -> bool:
+    return (index + 1 < len(lines) and lines[index + 1] == "fi"
+            and (lines[index] == "false" or _nonzero_exit(lines[index])))
+
+
+def _bash_proves(lines: list[str], name: str) -> bool:
+    variable = r'\$(?:' + re.escape(name) + r'|\{' + re.escape(name) + r'\})'
+    variable = r'(?:' + variable + r'|"' + variable + r'")'
+    # The complete command must consist of exactly these two arguments.
+    trusted = r"(?:" + TRUSTED_REF + r'|"' + TRUSTED_REF + r'"|\x27' + TRUSTED_REF + r'\x27)'
+    proof = r"git merge-base --is-ancestor " + variable + " " + trusted
+    for index, line in enumerate(lines):
+        if re.fullmatch(proof, line):
+            return index + 1 == len(lines)
+        match = re.fullmatch(r"if ! " + proof + r"; then(?: (.*); fi)?", line)
+        if match:
+            command = match.group(1)
+            return ((_nonzero_exit(command) or command == "false") and index + 1 == len(lines)) if command else (
+                index + 3 == len(lines) and _bash_failure(lines, index + 1))
+        if not _bash_prefix(line):
+            return False
+    return False
+
+
+def _bash_sha_checked(lines: list[str], name: str) -> list[str]:
+    """Strip the mandatory fatal full-SHA check, or return no provable commands."""
+    variable = r'"\$(?:' + re.escape(name) + r'|\{' + re.escape(name) + r'\})"'
+    validation = r"\[\[ " + variable + r" =~ \^\[0-9a-f(?:A-F)?\]\{40\}\$ \]\]"
+    index = 0
+    while index < len(lines) and _bash_prefix(lines[index]):
+        index += 1
+    if index < len(lines) and re.fullmatch(validation, lines[index]):
+        return lines[index + 1:]
+    return []
+
+
+def _pwsh_failure(command: str, response: str = "") -> bool:
+    if _nonzero_exit(command):
+        return True
+    if re.fullmatch(r"throw '[^'\n]*'", command):
+        return True
+    # Permit the repository's diagnostic interpolations, not executable subexpressions.
+    message = re.sub(r"\$env:[\w]+", "value", command, flags=re.I)
+    if response:
+        message = message.replace("$(" + response + ".status)", "status")
+    return re.fullmatch(r'throw "[^"$`\n]*"', message) is not None
+
+
+def _pwsh_proves(lines: list[str], name: str, env: Any = None) -> bool:
+    if not lines or lines[0].lower() != "$erroractionpreference = 'stop'":
+        return False
+    index = 1
+    # Mandatory full-SHA validation; a branch name can move after comparison.
+    validation = r"if \(\$env:" + re.escape(name) + r" -cnotmatch '\^\[0-9a-f(?:A-F)?\]\{40\}\$'\) \{"
+    if index >= len(lines) or not re.fullmatch(validation, lines[index]):
+        return False
+    if index + 2 >= len(lines) or not _pwsh_failure(lines[index + 1]) or lines[index + 2] != "}":
+        return False
+    index += 3
+    if index < len(lines) and lines[index] == "$headers = @{":
+        index += 1
+        while index < len(lines) and lines[index] != "}":
+            if not re.fullmatch(
+                r'''Authorization = "Bearer \$env:\w+"|Accept = 'application/vnd.github\+json'|'X-GitHub-Api-Version' = '[0-9-]+'\s*''',
+                lines[index],
+            ):
+                return False
+            index += 1
+        if index >= len(lines):
+            return False
+        index += 1
+    variable = r"\$\(\$env:" + re.escape(name) + r"\)"
+    # The repository must be the trusted one, literally or through a bound GH_REPO.
+    uri = (r'\$uri = "https://api\.github\.com/repos/' + _repository_pattern(env, "pwsh") + r'/compare/'
+           + variable + r'\.\.\.(?:main|devel)(?:\?per_page=1)?"')
+    # Environment variable names (on Linux) and Git ref names are case-sensitive.
+    if index >= len(lines) or not re.fullmatch(uri, lines[index]):
+        return False
+    index += 1
+    if index >= len(lines):
+        return False
+    request = re.fullmatch(
+        r"(\$\w+) = Invoke-RestMethod -Uri \$uri(?: -Headers \$headers)?(?: -Method Get)?(?: -ErrorAction Stop)?",
+        lines[index], re.I,
+    )
+    if request is None:
+        return False
+    response = request.group(1)
+    index += 1
+    if index >= len(lines):
+        return False
+    status = (r"if \(" + re.escape(response) + r"\.status -notin @\('ahead', 'identical'\)"
+              + r"(?: -or " + re.escape(response) + r"\.behind_by -ne 0)?\) \{")
+    condition = re.fullmatch(status + r"(?: (.*) \})?", lines[index], re.I)
+    if condition is None:
+        return False
+    if condition.group(1) is not None:
+        return index + 1 == len(lines) and _pwsh_failure(condition.group(1), response)
+    # A later PowerShell trap is active throughout its scope, so reject any
+    # unmodelled suffix as well as prefixes that could catch the failure.
+    return (index + 3 == len(lines) and _pwsh_failure(lines[index + 1], response)
+            and lines[index + 2] == "}")
+
+
+def _bash_api_proves(lines: list[str], name: str, env: Any = None) -> bool:
+    variable = r"\$(?:" + re.escape(name) + r"|\{" + re.escape(name) + r"\})"
+    endpoint = _repository_pattern(env, "bash") + r'/compare/' + variable + r'\.\.\.(?:main|devel)(?:\?per_page=1)?'
+    index = 0
+    while index < len(lines) and _bash_prefix(lines[index]):
+        index += 1
+    if index >= len(lines):
+        return False
+    # Deliberately model just two complete request/status idioms. No arbitrary
+    # pipelines or jq programs: their success need not mean a response was checked.
+    gh = re.fullmatch(r'''status=\$\(gh api "repos/''' + endpoint + r'''" --jq '\.status'\)''', lines[index])
+    curl = re.fullmatch(r'''comparison=\$\(curl --fail --silent --show-error "https://api\.github\.com/repos/'''
+                        + endpoint + r'''"\)''', lines[index])
+    if gh:
+        index += 1
+    elif curl and index + 1 < len(lines) and lines[index + 1] == '''status=$(jq -er '.status' <<< "$comparison")''':
+        index += 2
+    else:
+        return False
+    if index >= len(lines):
+        return False
+    condition = re.fullmatch(r'''if \[\[ "\$status" != ahead && "\$status" != identical \]\]; then(?: (.*); fi)?''', lines[index])
+    if condition is None:
+        return False
+    if condition.group(1) is not None:
+        return index + 1 == len(lines) and _nonzero_exit(condition.group(1))
+    return index + 3 == len(lines) and _nonzero_exit(lines[index + 1]) and lines[index + 2] == "fi"
+
+
+def _simple_value(value: Any) -> str | None:
+    """Complete, untransformed expression; retain spelling, normalize whitespace only."""
+    if not isinstance(value, str):
+        return None
+    match = EXPRESSION.fullmatch(value.strip())
+    if match is None:
+        return None
+    body = match.group(1).strip()
+    if not re.fullmatch(r"[\w-]+(?:\s*\.\s*[\w-]+)+", body):
+        return None
+    return re.sub(r"\s+", "", body)
+
+
+def _can_ignore_failure(owner: dict[str, Any]) -> bool:
+    value = owner.get("continue-on-error", False)
+    body = EXPRESSION.sub(lambda match: match.group(1), str(value)).strip().lower()
+    return value is not False and body != "false"
+
+
+def _requires_success(owner: dict[str, Any]) -> bool:
+    condition = str(owner.get("if", ""))
+    # These status functions suppress GitHub's implicit success() dependency.
+    if re.search(r"\b(?:always|cancelled|failure)\s*\(", condition, re.I):
+        return False
+    if re.search(r"\bsuccess\s*\(", condition, re.I):
+        body = EXPRESSION.sub(lambda match: match.group(1), condition).strip()
+        tree = _split_condition(body)
+        if tree is None:
+            return False
+        atoms = list(dict.fromkeys(_atoms_of(tree)))
+        success = {atom: False for atom in atoms if re.fullmatch(r"success\s*\(\s*\)", atom, re.I)}
+        free = [atom for atom in atoms if atom not in success]
+        if len(free) > 12:
+            return False
+        # Explicit success() must be required, never negated or bypassable.
+        return all(not _evaluate(tree, {**success, **dict(zip(free, values))})
+                   for values in itertools.product((False, True), repeat=len(free)))
+    return True
+
+
+def _guard_references(step: dict[str, Any], job: dict[str, Any], document: dict[str, Any]) -> set[str] | None:
+    """Complete values used by a proof that must terminate the step on failure.
+
+    This is a small allowlist of line forms, not a shell parser. Unmodelled setup
+    or control flow fails closed rather than crediting a proof hidden inside it.
+    """
+    script = step.get("run")
+    if not isinstance(script, str):
+        return None
+    shell = _effective_shell(step, job, document)
+    if shell is None:
+        return None
+    if _can_ignore_failure(step) or _can_ignore_failure(job):
+        return None
+    condition = step.get("if")
+    if condition is not None:
+        stripped = EXPRESSION.sub(lambda match: match.group(1), str(condition)).strip().lower()
+        if stripped not in ("success()", "true"):
+            return None
+    env = step.get("env")
+    if not isinstance(env, dict):
+        return None
+    # Windows aliases differently cased environment names. Ambiguous bindings
+    # must not let a proof of one value credit another on either platform.
+    names = [str(name).lower() for name in env]
+    if len(names) != len(set(names)):
+        return None
+    lines = [line.strip() for line in _script_body(script).splitlines() if line.strip()]
+    received: set[str] = set()
+    for name, value in env.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", str(name)):
+            continue
+        sha_lines = _bash_sha_checked(lines, str(name)) if shell == "bash" else []
+        proved = (_pwsh_proves(lines, str(name), env) if shell == "pwsh" else
+                  _bash_proves(sha_lines, str(name)) or _bash_api_proves(sha_lines, str(name), env))
+        expression = _simple_value(value)
+        if proved and expression is not None:
+            received.add(expression)
+    return received or None
+
+
+def _same_env_binding(expression: str, guard: dict[str, Any], checkout: dict[str, Any],
+                      between: list[dict[str, Any]], job: dict[str, Any], document: dict[str, Any]) -> bool:
+    match = ENV_REFERENCE.fullmatch(expression)
+    if match is None:
+        return True
+    name = match.group(1)
+    for step in (guard, checkout):
+        env = step.get("env", {})
+        if not isinstance(env, dict) or any(str(key).lower() == name.lower() for key in env):
+            return False
+    # A script or action can write GITHUB_ENV through another script/process;
+    # a textual search for a variable name cannot establish absence of writes.
+    if any("run" in step or "uses" in step for step in between):
+        return False
+    for scope in (job, document):
+        env = scope.get("env", {})
+        if not isinstance(env, dict):
+            return False
+        names = [str(key).lower() for key in env]
+        if len(names) != len(set(names)):
+            return False
+        if name.lower() in names:
+            binding = _lookup(env, name)
+            bound = _simple_value(binding)
+            return bound is not None and not ENV_REFERENCE.fullmatch(bound)
+    return False
+
+
+def _split_condition(text: str) -> Any:
+    """Parse a GitHub `if` expression into ('and'|'or'|'not'|'atom', ...) or None when unmodelled."""
+    tokens: list[str] = []
+    index = 0
+    atom_start: int | None = None
+    depth = 0
+    quote = ""
+
+    def flush(end: int) -> None:
+        nonlocal atom_start
+        if atom_start is not None:
+            atom = text[atom_start:end].strip()
+            if atom:
+                tokens.append(atom)
+            atom_start = None
+
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "'":
+            quote = char
+            if atom_start is None:
+                atom_start = index
+        elif depth == 0 and text.startswith(("&&", "||"), index):
+            flush(index)
+            tokens.append(text[index : index + 2])
+            index += 2
+            continue
+        elif char == "(" and (atom_start is None or not text[atom_start:index].strip()):
+            flush(index)
+            tokens.append("(")
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            if depth:
+                depth -= 1
+            else:
+                flush(index)
+                tokens.append(")")
+        elif char == "!" and text[index + 1 : index + 2] != "=" and (atom_start is None or not text[atom_start:index].strip()):
+            flush(index)
+            tokens.append("!")
+        elif not char.isspace() and atom_start is None:
+            atom_start = index
+        index += 1
+    if quote or depth:
+        return None
+    flush(len(text))
+    position = 0
+
+    def parse_or() -> Any:
+        nonlocal position
+        node = parse_and()
+        while position < len(tokens) and tokens[position] == "||":
+            position += 1
+            node = ("or", node, parse_and())
+        return node
+
+    def parse_and() -> Any:
+        nonlocal position
+        node = parse_unary()
+        while position < len(tokens) and tokens[position] == "&&":
+            position += 1
+            node = ("and", node, parse_unary())
+        return node
+
+    def parse_unary() -> Any:
+        nonlocal position
+        if position >= len(tokens):
+            raise ValueError("incomplete condition")
+        token = tokens[position]
+        position += 1
+        if token == "!":
+            return ("not", parse_unary())
+        if token == "(":
+            node = parse_or()
+            if position >= len(tokens) or tokens[position] != ")":
+                raise ValueError("unbalanced parentheses")
+            position += 1
+            return node
+        if token in ("&&", "||", ")"):
+            raise ValueError("unexpected operator")
+        return ("atom", token)
+
+    try:
+        tree = parse_or()
+    except ValueError:
+        return None
+    return tree if position == len(tokens) else None
+
+
+_SAME_REPOSITORY = re.compile(
+    r"^(?:github\.event\.pull_request\.head\.repo\.full_name==github\.repository"
+    r"|github\.repository==github\.event\.pull_request\.head\.repo\.full_name)$"
+)
+TRUST_LABELS = frozenset({"windows-proof"})
+_LABEL = re.compile(
+    r"^contains\s*\(\s*github\s*\.\s*event\s*\.\s*pull_request\s*\.\s*"
+    r"labels\s*\.\s*\*\s*\.\s*name\s*,\s*'([^']+)'\s*\)$", re.IGNORECASE
+)
+_EVENT_NAME = re.compile(r"^github\.event_name(==|!=)'([\w-]+)'$")
+
+
+def _atoms_of(tree: Any) -> list[str]:
+    if tree[0] == "atom":
+        return [tree[1]]
+    return [atom for child in tree[1:] for atom in _atoms_of(child)]
+
+
+def _evaluate(tree: Any, values: dict[str, bool]) -> bool:
+    kind = tree[0]
+    if kind == "atom":
+        return values[tree[1]]
+    if kind == "not":
+        return not _evaluate(tree[1], values)
+    if kind == "and":
+        return _evaluate(tree[1], values) and _evaluate(tree[2], values)
+    return _evaluate(tree[1], values) or _evaluate(tree[2], values)
+
+
+def label_guard_holds(condition: Any, events: tuple[str, ...] = ("pull_request",)) -> bool:
+    """True when the job `if` requires a same-repository head and an allowlisted trust label.
+
+    Atoms other than the same-repository and trust-label checks and the event name are
+    unknown and may take any value, so a disjunction with an unrelated clause defeats the guard.
+    Only the given pull request events are evaluated.
+    """
+    if condition is None:
+        return False
+    body = EXPRESSION.sub(lambda match: match.group(1), str(condition)).strip()
+    tree = _split_condition(body)
+    if tree is None:
+        return False
+    kinds: dict[str, str] = {}
+    for atom in _atoms_of(tree):
+        compact = re.sub(r"\s*\.\s*", ".", re.sub(r"\s+", "", atom)).lower()
+        # Match label contents before normalization. Treat names as exact,
+        # case-sensitive strings in the label array; never fold or trim them.
+        label_match = _LABEL.match(atom)
+        if _SAME_REPOSITORY.match(compact):
+            kinds[atom] = "repo"
+        elif label_match and label_match.group(1) in TRUST_LABELS:
+            kinds[atom] = "label"
+        elif _EVENT_NAME.match(compact):
+            kinds[atom] = "event"
+        else:
+            kinds[atom] = "free"
+    free = [atom for atom, kind in kinds.items() if kind == "free"]
+    if len(free) > 12:
+        return False
+    for event in events:
+        for repo, label, *others in itertools.product((False, True), repeat=2 + len(free)):
+            values: dict[str, bool] = dict(zip(free, others))
+            for atom, kind in kinds.items():
+                if kind == "repo":
+                    values[atom] = repo
+                elif kind == "label":
+                    values[atom] = label
+                elif kind == "event":
+                    match = _EVENT_NAME.match(re.sub(r"\s*\.\s*", ".", re.sub(r"\s+", "", atom)).lower())
+                    assert match is not None
+                    equal = match.group(2) == event
+                    values[atom] = equal if match.group(1) == "==" else not equal
+            if _evaluate(tree, values) and not (repo and label):
+                return False
+    return True
+
+
+def _may_run_on_event(condition: Any, event: str) -> bool:
+    """Prove event exclusion only; all other atoms may be either truth value."""
+    body = EXPRESSION.sub(lambda match: match.group(1), str(condition)).strip()
+    tree = _split_condition(body)
+    if tree is None:
+        return True
+    fixed: dict[str, bool] = {}
+    free: list[str] = []
+    for atom in dict.fromkeys(_atoms_of(tree)):
+        match = _EVENT_NAME.fullmatch(re.sub(r"\s+", "", atom).lower())
+        if match:
+            fixed[atom] = (event == match.group(2)) == (match.group(1) == "==")
+        else:
+            free.append(atom)
+    # Same finite truth-table bound as the label guard, fail closed above it.
+    if len(free) > 12:
+        return True
+    return any(_evaluate(tree, {**fixed, **dict(zip(free, values))})
+               for values in itertools.product((False, True), repeat=len(free)))
+
+
+# --------------------------------------------------------------------------------------
+# Workflow analysis
+# --------------------------------------------------------------------------------------
+
+
+def _is_checkout(step: dict[str, Any]) -> bool:
+    uses = step.get("uses")
+    return isinstance(uses, str) and re.match(r"^actions/checkout(?:@|$)", uses.strip(), re.I) is not None
+
+
+def _step_label(step: dict[str, Any], index: int) -> str:
+    return str(step.get("name") or step.get("id") or f"#{index + 1}")
+
+
+class Analysis(NamedTuple):
+    findings: list[Finding]
+    privileged_checkouts: int
+
+
+def _event_names(document: dict[str, Any]) -> set[str]:
+    triggers = document.get("on")
+    return set(_strings(list(triggers) if isinstance(triggers, (dict, list)) else triggers))
+
+
+def pull_request_default_events(document: dict[str, Any]) -> tuple[str, ...]:
+    """Events on which an omitted checkout ref selects pull request or merge-group code."""
+    names = _event_names(document)
+    if "workflow_call" in names:
+        return ("pull_request",)
+    return tuple(event for event in UNTRUSTED_DEFAULT_EVENTS if event in names)
+
+
+def pull_request_events(document: dict[str, Any]) -> tuple[str, ...]:
+    """Events a guard of an explicit pull request head source must constrain.
+
+    A reusable workflow cannot see its caller's events, so it is held to pull_request.
+    Explicit head sources remain untrusted even when the default ref is the base.
+    """
+    names = _event_names(document)
+    if "workflow_call" in names:
+        return ("pull_request",)
+    return ("pull_request",) + tuple(
+        event for event in (*PULL_REQUEST_DEFAULT_EVENTS[1:], "pull_request_target", "merge_group") if event in names
+    )
+
+
+def analyze(path: str, document: Any) -> Analysis:
+    findings: list[Finding] = []
+    examined = 0
+    if not isinstance(document, dict) or not isinstance(document.get("jobs"), dict):
+        return Analysis(findings, examined)
+    taint = _Taint(document)
+    events = pull_request_events(document)
+    permissions_declared = "permissions" in document
+    workflow_permissions = document.get("permissions")
+    for job_id, job in document["jobs"].items():
+        if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+            continue
+        reasons = privilege_reasons(job, workflow_permissions, permissions_declared)
+        if not reasons:
+            continue
+        steps = [step if isinstance(step, dict) else {} for step in job["steps"]]
+        label_ok = label_guard_holds(job.get("if"), events)
+        for index, step in enumerate(steps):
+            if not _is_checkout(step):
+                continue
+            examined += 1
+            with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
+            inputs: dict[str, Any] = {}
+            ambiguous: set[str] = set()
+            for name, value in with_block.items():
+                name = str(name).lower()
+                if name in inputs:
+                    ambiguous.add(name)
+                inputs[name] = value
+            if ambiguous:
+                findings.append(
+                    Finding(path, str(job_id), _step_label(step, index), "with", ", ".join(sorted(ambiguous)),
+                            ("ambiguous case-insensitive input names",), tuple(reasons))
+                )
+                continue
+            guards = [(position, received) for position, earlier in enumerate(steps[:index])
+                      if (received := _guard_references(earlier, job, document))]
+            default_events = tuple(event for event in taint.default_events
+                                   if _may_run_on_event(job.get("if"), event)
+                                   and _may_run_on_event(step.get("if"), event))
+            for field in ("ref", "repository"):
+                value = inputs.get(field)
+                text = "\n".join(_strings(value))
+                # An omitted/empty ref never establishes the exact guarded SHA.
+                empty_ref = not text.strip() or re.fullmatch(r"\$\{\{\s*''\s*\}\}", text.strip()) is not None
+                if field == "ref" and empty_ref and default_events:
+                    findings.append(
+                        Finding(path, str(job_id), _step_label(step, index), field, "(default ref)",
+                                ("pull request default ref",), tuple(reasons))
+                    )
+                unguarded: set[str] = set()
+                expression = _simple_value(text)
+                step_ok = expression is not None and _requires_success(step) and any(
+                    expression in received and _same_env_binding(
+                        expression, steps[position], step, steps[position + 1:index], job, document)
+                    for position, received in guards)
+                # Across jobs, only workflow-global references have identical
+                # scope. No symbol/atom overlap or output-alias equivalence.
+                if expression is not None and (
+                    expression.startswith(("inputs.", "github.event."))
+                    or expression in {"github.head_ref", "github.sha", "github.ref", "github.ref_name"}
+                ):
+                    needs = job.get("needs")
+                    dependencies = needs if isinstance(needs, list) else [needs]
+                    if _requires_success(job) and _requires_success(step):
+                        for dependency in dependencies:
+                            producer = _lookup(document["jobs"], str(dependency))
+                            if not isinstance(producer, dict):
+                                continue
+                            for earlier in producer.get("steps") or []:
+                                if isinstance(earlier, dict) and expression in (_guard_references(earlier, producer, document) or set()):
+                                    step_ok = True
+                for reference in references(text):
+                    atoms = taint.reference_atoms(reference, job_id, step)
+                    if not default_events:
+                        atoms = {atom for atom in atoms if not CONTEXT_REF_SOURCE.fullmatch(atom)}
+                    if not atoms:
+                        continue
+                    # The label guard covers the immutable head SHA, named directly or reached
+                    # through outputs that provably carry nothing else (never an unresolved value).
+                    label_value_ok = (field == "ref" and expression is not None and label_ok
+                                      and all(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in atoms))
+                    if step_ok or label_value_ok:
+                        continue
+                    unguarded.update(atoms)
+                if unguarded:
+                    findings.append(
+                        Finding(path, str(job_id), _step_label(step, index), field, text.strip(),
+                                tuple(sorted(unguarded)), tuple(reasons))
+                    )
+    if taint.exceeded:
+        findings.append(
+            Finding(path, "(workflow)", "(taint analysis)", "ref", "(analysis work budget)",
+                    (BUDGET_ATOM,), ("the workflow exceeds the taint analysis work budget of "
+                                     f"{taint.budget} steps, so it cannot be proven safe",))
+        )
+    return Analysis(findings, examined)
+
+
+def check_text(text: str, path: str = "workflow.yml") -> Analysis:
+    return analyze(path, load_yaml(text))
+
+
+def workflow_files(root: Path) -> list[Path]:
+    directory = root / ".github" / "workflows"
+    return sorted(list(directory.glob("*.yml")) + list(directory.glob("*.yaml")))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("workflows", nargs="*", type=Path, help="workflow files (default: .github/workflows/*.yml)")
+    arguments = parser.parse_args(argv)
+    root: Path = arguments.root
+    files = [path if path.is_absolute() else Path.cwd() / path for path in arguments.workflows] or workflow_files(root)
+    if not files:
+        print("check_workflow_trusted_checkout: no workflow files found", file=sys.stderr)
+        return 2
+    findings: list[Finding] = []
+    examined = 0
+    for path in files:
+        try:
+            display = path.relative_to(root).as_posix()
+        except ValueError:
+            display = path.as_posix()
+        try:
+            result = check_text(path.read_text(encoding="utf-8"), display)
+        except (OSError, UnicodeDecodeError, YamlError) as error:
+            print(f"check_workflow_trusted_checkout: {display}: {error}", file=sys.stderr)
+            return 2
+        findings.extend(result.findings)
+        examined += result.privileged_checkouts
+    for finding in findings:
+        print(finding.render())
+    if findings:
+        print(
+            f"check_workflow_trusted_checkout: {len(findings)} unguarded privileged checkout(s)",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"check_workflow_trusted_checkout: OK ({len(files)} workflows, "
+        f"{examined} privileged checkout steps examined)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -5,12 +5,24 @@
 #include "RenderWorkload.h"
 #include "luminumbra_client/rendering/FarWorldDiagnostics.h"
 #include "luminumbra_common/core/Environment.h"
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <ostream>
 
 namespace Luminumbra::Client::Measurement {
+
+inline void add_far_ladder_binding(nlohmann::json& report,
+                                   const Rendering::FarLadderBindingReport& binding) {
+    report["far_world"]["diagnostics_binding"] = {{"enabled", binding.enabled},
+                                                  {"attempted", binding.attempted},
+                                                  {"attached", binding.attached},
+                                                  {"refused", binding.refused},
+                                                  {"refusal", binding.refusal},
+                                                  {"error", binding.error},
+                                                  {"epoch", binding.epoch}};
+}
 
 inline nlohmann::json optional_value(const std::optional<double>& value) {
     return value ? nlohmann::json(*value) : nlohmann::json(nullptr);
@@ -349,10 +361,14 @@ inline bool write_render_benchmark(const std::filesystem::path& path,
 
 inline nlohmann::json render_overrides(int argc, char** argv) {
     nlohmann::json result = nlohmann::json::object();
-    // Treat every non-workload CLI option as an override requiring an exact declaration.
+    // CLI options outside workload and window controls require an exact declaration.
     // Roots select file locations; --systems-config still requires a declaration.
     const std::vector<std::string> flags = {
         "--no-audio", "--auto-create-world", "--auto-enter-world", "--no-menu-backdrop"};
+    // Window visibility does not change benchmark pixels: --capture-size pins
+    // and verifies the framebuffer independently. Like --window-mode below,
+    // these controls belong to window metadata, not render overrides.
+    constexpr std::array<std::string_view, 1> window_control_flags = {"--hidden-window"};
     const std::vector<std::string> options = {"--render-benchmark",
                                               "--render-benchmark-schema",
                                               "--render-benchmark-frames",
@@ -375,7 +391,9 @@ inline nlohmann::json render_overrides(int argc, char** argv) {
         const auto assignment = arg.find('=');
         const auto name = arg.substr(0, assignment);
         if (assignment == std::string::npos &&
-            std::find(flags.begin(), flags.end(), name) != flags.end())
+            (std::find(flags.begin(), flags.end(), name) != flags.end() ||
+             std::find(window_control_flags.begin(), window_control_flags.end(), name) !=
+                 window_control_flags.end()))
             continue;
         const bool hasValue = assignment == std::string::npos && i + 1 < argc &&
                               std::string_view(argv[i + 1]).rfind("--", 0) != 0;

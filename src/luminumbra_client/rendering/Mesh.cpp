@@ -3,6 +3,7 @@
 #include "core/Log.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
+#include "passes/PassGlHelpers.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -237,12 +238,15 @@ std::unique_ptr<Mesh> MeshLoader::CreateFromArrays(const std::vector<Vertex>& ve
     glGenBuffers(1, &mesh->vbo);
     glGenBuffers(1, &mesh->ebo);
     glBindVertexArray(mesh->vao);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_VERTEX_ARRAY, mesh->vao, "mesh.vao");
     glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->vbo, "mesh.vbo");
     glBufferData(GL_ARRAY_BUFFER,
                  static_cast<GLsizeiptr>(vertices.size() * sizeof(Vertex)),
                  vertices.data(),
                  GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->ebo);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->ebo, "mesh.ebo");
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                  static_cast<GLsizeiptr>(indices.size() * sizeof(uint32_t)),
                  indices.data(),
@@ -326,7 +330,9 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
     glGenBuffers(1, &mesh->vbo);
     glGenBuffers(1, &mesh->ebo);
     glBindVertexArray(mesh->vao);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_VERTEX_ARRAY, mesh->vao, "mesh.vao");
     glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->vbo, "mesh.vbo");
     const auto vertexBytes = skinned ? count * sizeof(SkinnedVertex) : count * sizeof(Vertex);
     glBufferData(GL_ARRAY_BUFFER,
                  static_cast<GLsizeiptr>(vertexBytes),
@@ -334,6 +340,7 @@ std::unique_ptr<Mesh> MeshLoader::Adopt(const MeshPayload& payload) {
                          : static_cast<const void*>(payload.vertices.data()),
                  GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->ebo);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_BUFFER, mesh->ebo, "mesh.ebo");
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                  static_cast<GLsizeiptr>(payload.indices.size() * sizeof(uint32_t)),
                  payload.indices.data(),

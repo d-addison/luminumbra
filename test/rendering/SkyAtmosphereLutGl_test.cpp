@@ -109,6 +109,57 @@ void APIENTRY RejectShader(GLuint, GLenum, GLint* status) {
     *status = GL_FALSE;
 }
 
+struct FenceTracker {
+    PFNGLFENCESYNCPROC fence = nullptr;
+    GLsync first = nullptr;
+    GLsync signalled = nullptr;
+};
+
+FenceTracker& Tracker() {
+    static FenceTracker tracker;
+    return tracker;
+}
+
+GLsync APIENTRY RecordFirstFence(GLenum condition, GLbitfield flags) {
+    const auto fence = Tracker().fence;
+    if (fence == nullptr) {
+        return nullptr;
+    }
+    GLsync sync = fence(condition, flags);
+    if (Tracker().first == nullptr) {
+        Tracker().first = sync;
+    }
+    return sync;
+}
+
+GLenum APIENTRY SignalOnlyTrackedFence(GLsync sync, GLbitfield, GLuint64) {
+    if (sync == Tracker().signalled) {
+        glFinish();
+        return GL_ALREADY_SIGNALED;
+    }
+    return GL_TIMEOUT_EXPIRED;
+}
+
+struct TextureTracker {
+    PFNGLGENTEXTURESPROC gen = nullptr;
+    std::vector<GLuint> names;
+};
+
+TextureTracker& Textures() {
+    static TextureTracker tracker;
+    return tracker;
+}
+
+void APIENTRY RecordTextures(GLsizei count, GLuint* textures) {
+    const auto gen = Textures().gen;
+    if (gen == nullptr) {
+        std::fill_n(textures, count, 0u);
+        return;
+    }
+    gen(count, textures);
+    Textures().names.insert(Textures().names.end(), textures, textures + count);
+}
+
 class SkyAtmosphereLutGl : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -124,6 +175,8 @@ protected:
         m_loaded = gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)) != 0;
         ASSERT_TRUE(m_loaded);
         Driver() = ReadbackDriver{};
+        Tracker() = FenceTracker{};
+        Textures() = TextureTracker{};
     }
 
     void TearDown() override {
@@ -243,6 +296,62 @@ TEST_F(SkyAtmosphereLutGl, InitializationReadbackDeadlineMatchesCpu) {
         ASSERT_TRUE(lut.initialize(dusk));
     }
     MatchesCpu(lut, reference);
+}
+
+TEST_F(SkyAtmosphereLutGl, TimedOutReadbackIsNotConsumedByLaterSameFrameRefresh) {
+    const glm::vec3 noon(0.0f, 1.0f, 0.0f);
+    const glm::vec3 dusk = glm::normalize(glm::vec3(-1.0f, 0.01f, -0.2f));
+    const glm::vec3 dawn = glm::normalize(glm::vec3(1.0f, 0.1f, 0.2f));
+    SkyAtmosphereLut reference;
+    ASSERT_TRUE(reference.initialize(dawn));
+    SkyAtmosphereLut lut;
+    lut.set_gpu_skyview_enabled(true);
+    {
+        const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> complete(glad_glClientWaitSync,
+                                                              CompleteReadback);
+        ASSERT_TRUE(lut.initialize(noon));
+    }
+    // The dusk request times out and falls back to the CPU, leaving its ring
+    // slot in flight with the dusk payload.
+    Tracker().fence = glad_glFenceSync;
+    {
+        const ScopedGlEntry<PFNGLFENCESYNCPROC> record(glad_glFenceSync, RecordFirstFence);
+        const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> expire(glad_glClientWaitSync, ExpireReadback);
+        ASSERT_TRUE(lut.refresh_sky_view(dusk));
+    }
+    ASSERT_NE(Tracker().first, nullptr);
+    Tracker().signalled = Tracker().first;
+    // The dawn request times out too, but the older dusk slot now signals. Its
+    // payload belongs to another sun direction and must not be published.
+    {
+        const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> older_only(glad_glClientWaitSync,
+                                                                SignalOnlyTrackedFence);
+        ASSERT_TRUE(lut.refresh_sky_view(dawn));
+    }
+    MatchesCpu(lut, reference);
+}
+
+TEST_F(SkyAtmosphereLutGl, InitializationFallbackReleasesGpuAllocatedTextures) {
+    const glm::vec3 dusk = glm::normalize(glm::vec3(-1.0f, 0.01f, -0.2f));
+    Textures().gen = glad_glGenTextures;
+    {
+        const ScopedGlEntry<PFNGLGENTEXTURESPROC> record(glad_glGenTextures, RecordTextures);
+        SkyAtmosphereLut lut;
+        lut.set_gpu_skyview_enabled(true);
+        {
+            const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> expire(glad_glClientWaitSync,
+                                                                ExpireReadback);
+            ASSERT_TRUE(lut.initialize(dusk));
+        }
+        // GPU initialization allocated the three LUT textures before its
+        // readback timed out; the CPU fallback must reuse them, not orphan them.
+        EXPECT_EQ(Textures().names.size(), 3u);
+        lut.destroy();
+    }
+    ASSERT_FALSE(Textures().names.empty());
+    for (const GLuint name : Textures().names) {
+        EXPECT_EQ(glIsTexture(name), GL_FALSE) << "texture " << name << " outlived destroy()";
+    }
 }
 
 TEST_F(SkyAtmosphereLutGl, DeferredReadbackPublishesIdenticalBytesOnlyOnSignal) {

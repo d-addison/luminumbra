@@ -2,6 +2,7 @@
 
 #include "FarVolumeUpload.h"
 #include "FarWorldOwnership.h"
+#include "FarWorldSelection.h"
 
 #include <array>
 #include <cstddef>
@@ -27,19 +28,34 @@ struct FarVolumePoolSlot {
     }
 };
 
-// Only the six per-tile values uploaded by FarWorldPassUniforms::Prepare.
-// Tier edge/radii/ray bias and pass mode/live-cell count stay pass uniforms.
+// Per-tile and tier values uploaded by FarWorldPassUniforms::Prepare.
+// Pass mode/live-cell count stay pass uniforms. Tier values use the same
+// tile edge, outer radius, table-derived finer radius and ray bias as Prepare.
 struct FarDrawRecordValues {
     std::array<float, 3> relative_origin{}, world_origin{};
     std::array<std::int32_t, 3> origin_chunk{};
     std::array<float, 3> origin_remainder{};
     std::array<std::array<float, 2>, 4> child_local_y_spans{};
     std::int32_t arrival_eligible = 0;
+    std::array<float, 4> tier_values{};
 };
+
+inline FarDrawRecordValues MakeFarDrawRecordValues(const FarWorldDrawCommand& command) noexcept {
+    return {.relative_origin = command.relative_origin,
+            .world_origin = command.world_origin,
+            .origin_chunk = command.origin_chunk,
+            .origin_remainder = command.origin_remainder,
+            .child_local_y_spans = command.child_local_y_spans,
+            .arrival_eligible = command.arrival_eligible ? 1 : 0,
+            .tier_values = {command.tile_edge_meters,
+                            static_cast<float>(command.horizontal_outer_clip_meters),
+                            FarWorldFinerOuterRadius(command.tile_edge_meters),
+                            static_cast<float>(command.view_ray_bias_meters)}};
+}
 
 // std430: 32-bit scalars align to 4, vec3/ivec3 to 16 (size 12),
 // vec2 to 8 (size/array stride 8). A scalar can fill a vec3's fourth word.
-// The struct aligns to 16 and its array stride is its size rounded to 16: 96.
+// vec4 aligns to 16 (size 16). The struct aligns to 16 with array stride 112.
 // Mirror these offsets in GLSL; the explicit reserved word is always zero.
 struct alignas(16) FarDrawRecord {
     std::array<float, 3> relative_origin{};
@@ -51,9 +67,10 @@ struct alignas(16) FarDrawRecord {
     std::array<float, 3> origin_remainder{};
     std::uint32_t reserved = 0;
     std::array<std::array<float, 2>, 4> child_local_y_spans{};
+    std::array<float, 4> tier_values{}; // Tile edge, outer radius, finer radius, ray bias.
 };
 static_assert(alignof(FarDrawRecord) == 16);
-static_assert(sizeof(FarDrawRecord) == 96);
+static_assert(sizeof(FarDrawRecord) == 112);
 static_assert(offsetof(FarDrawRecord, relative_origin) == 0);
 static_assert(offsetof(FarDrawRecord, arrival_eligible) == 12);
 static_assert(offsetof(FarDrawRecord, world_origin) == 16);
@@ -63,6 +80,7 @@ static_assert(offsetof(FarDrawRecord, index_base) == 44);
 static_assert(offsetof(FarDrawRecord, origin_remainder) == 48);
 static_assert(offsetof(FarDrawRecord, reserved) == 60);
 static_assert(offsetof(FarDrawRecord, child_local_y_spans) == 64);
+static_assert(offsetof(FarDrawRecord, tier_values) == 96);
 
 // Only the operations used by the uploader. Attribute formats are fixed:
 // 0 position = 3 float, 1 normal = 3 float, 2 material = 1 unsigned integer.
@@ -106,22 +124,28 @@ public:
         (void)index_count;
         return false;
     }
-    // Owner thread/current context only. Dormant until shaders and renderers opt in.
+    // Owner thread/current context only. Optional pooled record submission.
     // Never use the record route while GBufferDiagnosticCapture::Current() is set;
     // the renderer must select the per-tile route to preserve capture identities.
     virtual bool FarDrawRecordsAvailable() const noexcept {
         return false;
     }
-    // Begin resets staging; append refuses without changing the output index.
+    // Begin resets staging; append atomically stages the record and its indirect
+    // command, or refuses without changing the staged prefix or output index.
     virtual bool BeginFarDrawRecords() noexcept {
         return false;
     }
     virtual bool AppendFarDrawRecord(const FarVolumePoolSlot& slot,
                                      const FarDrawRecordValues& values,
+                                     std::int32_t index_count,
                                      std::uint32_t& record_index) noexcept {
         (void)slot;
         (void)values;
+        (void)index_count;
         (void)record_index;
+        return false;
+    }
+    virtual bool DrawOwnedFarDrawRecords() noexcept {
         return false;
     }
     virtual bool UploadFarDrawRecords() noexcept {
@@ -130,7 +154,10 @@ public:
     // After BindLiveOwnership and upload: bind whole stores once. Ownership
     // unbind restores all bindings, including the record SSBO, once per pass.
     // Submit the record group before per-tile fallbacks change the VAO or 5/6.
-    virtual void BindFarDrawRecordPass() noexcept {}
+    virtual bool BindFarDrawRecordPass() noexcept {
+        return false;
+    }
+    // Single-record oracle; production uses DrawOwnedFarDrawRecords multi-draw.
     // Requires an uploaded record for this slot and an owned record pass.
     // One pre-draw error read; draw errors belong to the end-of-pass drain.
     virtual bool DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,

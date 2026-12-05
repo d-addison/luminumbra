@@ -264,7 +264,8 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertIn("kInitSettleCap = 50", settle)
         self.assertIn("kPostInitSettleTicks = 240", settle)
         self.assertIn("TryCompleteBootWaterSettle(m_registry, settle_anchors, phys, skipped)", settle)
-        self.assertIn('"chunks total, {} settle passes{}"', settle)
+        self.assertIn('"crest-only columns not yet inited, {} chunks total, {} settle passes{}"',
+                      settle)
         # Regional boots report canonical participants, including restored and
         # parked columns; legacy boots retain the streamed snapshot.
         self.assertIn("const auto chunks = water_snapshot();", settle)
@@ -286,9 +287,7 @@ class ReplaySourceContract(unittest.TestCase):
                       observation)
         self.assertIn("std::optional<std::span<const Vec3>>(projected_anchors)", observation)
         self.assertNotIn("m_activeRegionLedger.schedule(", settle)
-        self.assertIn(
-            "Systems::RegionalWater::SelectColumns(projected_anchors, {}, boot_ledger)",
-            observation)
+        self.assertIn("select_boot_columns(projected_anchors, boot_ledger);", observation)
         self.assertRegex(runner, r"if \(boot_anchors.empty\(\) && m_session->ActiveRegionsEnabled\(\)\) \{"
                          r"[^}]*if \(!m_session->SimulationHostIntegrationEnabled\(\)\) \{\s*"
                          r"m_session->SetReplicatedSimulationAnchors\(\{\}\);\s*"
@@ -978,6 +977,40 @@ class ReplaySourceContract(unittest.TestCase):
             self.assertEqual(registered[1].split().count(target), 1, target)
         self.assertIn("gtest_discover_tests(${_lum_gtest_target}", cmake)
 
+    def test_frame_health_defects_reach_all_capture_consumers(self):
+        main = read_source("src/luminumbra_client/main_client.cpp")
+        survey = read_source("src/luminumbra_client/rendering/SceneSurvey.cpp")
+        self.assertEqual(main.count(".defects = health.defects"), 2)
+        self.assertEqual(survey.count(".defects = health.defects"), 1)
+        for source, expected in ((main, 2), (survey, 1)):
+            calls = re.findall(r'\.set_rendered_weather\((.*?)\);', source, re.DOTALL)
+            self.assertEqual(len(calls), expected)
+            self.assertEqual(source.count(".live_precipitation_particle_count()"), len(calls))
+            for call in calls:
+                self.assertEqual(call.count(".live_precipitation_particle_count()"), 1)
+        self.assertIn("scan_metrics.bright_specks_evaluated()", main)
+        self.assertIn("scan_metrics.likely_bright_specks()", main)
+        self.assertIn("health.defects.likely_edge_black_wedge()", main)
+
+    def test_frame_health_analyzer_is_registered_without_gl(self):
+        cmake = read_source("test/CMakeLists.txt")
+        graph = TEST_SOURCES["test_targets"](ROOT, cmake)
+        sources = TEST_SOURCES["source_closure"](graph, "frame_health_test")
+        self.assertIn(Path("test/rendering/frame_health_test.cpp"),
+                      graph["frame_health_test"]["sources"])
+        for source in ("src/luminumbra_client/rendering/FrameHealth.cpp",
+                       "src/luminumbra_client/rendering/CaptureVerdict.cpp"):
+            self.assertEqual(sources[Path(source)], 1, source)
+        libraries = re.search(r'target_link_libraries\(frame_health_test\s+PRIVATE\s+(.*?)\)',
+                              cmake, re.DOTALL)
+        self.assertIsNotNone(libraries)
+        self.assertEqual(libraries[1].split(),
+                         ["gtest_main", "frame_health_test_support"])
+        registered = re.search(r'^set\(LUMINUMBRA_GTEST_TARGETS\s+(.*?)^\)', cmake,
+                               re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(registered)
+        self.assertEqual(registered[1].split().count("frame_health_test"), 1)
+
     def test_diagnostic_bundle_and_runtime_consumers_keep_current_dependencies(self):
         self.assert_diagnostic_bundle_build_graph(read_source("test/CMakeLists.txt"))
 
@@ -1655,13 +1688,13 @@ class SessionUsabilitySourceContract(unittest.TestCase):
     def assert_transaction_receipt_integration(self, source):
         parse = self.function(source, "ParseJournalRecord", "")
         self.assertIn('schema->get<std::string>() != "luminumbra.journal.v4"', parse)
-        self.assertIn('parsed.modern = schema->get<std::string>() != "luminumbra.journal.v4";', parse)
+        self.assertIn('parsed.current_schema = schema->get<std::string>() != "luminumbra.journal.v4";', parse)
         self.assertIn('root.size() != expected_fields', parse)
         self.assertIn('phase->get<std::uint64_t>() > 3', parse)
         stream = self.function(source, "ApplyJournalRecords", "")
         self.assertIn('ApplyJournalRecords(bytes, out, error, true)',
                       self.function(source, "ParseJournal", ""))
-        self.assertIn('record.modern != out.modern', stream)
+        self.assertIn('record.current_schema != out.current_schema', stream)
         self.assertIn('journal receipt transition invalid', stream)
         completion = self.function(source, "CompleteReceipts", "")
         self.assertIn('!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)', completion)
@@ -1692,7 +1725,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertLess(finish.index('PrepareReceipts('), finish.index('WorldSaveService::publish_restoration('))
         self.assertLess(finish.index('document.external_control = true;'), finish.index('bool all_retired'))
         self.assertLess(finish.index('if (!all_retired)'), finish.index('"crash-before-receipt-retirement"'))
-        self.assertIn('if (!document.modern)', finish)
+        self.assertIn('if (!document.current_schema)', finish)
         self.assertIn('return FinishLegacyJournal(', finish)
         aliases = self.function(source, "ControlAliasLinks", "")
         self.assertIn('"undo/cleanup.txn.json"', aliases)
@@ -1954,7 +1987,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
     def test_transaction_v5_receipts_survive_control_cleanup_and_complete_absent_retries(self):
         source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
         self.assert_transaction_receipt_integration(source)
-        for token in ('record.modern != out.modern',
+        for token in ('record.current_schema != out.current_schema',
                       '"crash-receipt-before-publication"',
                       'root.size() != expected_fields',
                       'phase->get<std::uint64_t>() > 3',

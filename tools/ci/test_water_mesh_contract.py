@@ -23,11 +23,20 @@ class WaterSpecularContract(unittest.TestCase):
         # Evaluate the shipping expression's signs, rather than an independent
         # corrected formula. Unknown expressions fail instead of using a fallback.
         expression = re.search(
-            r"vec3 half_vector = normalize\(\s*(-?)\s*u_sun_direction\s*([+-])\s*view_dir\s*\);",
+            r"water_specular_power\(\s*surface_normal,\s*(-?)\s*u_sun_direction,"
+            r"\s*(-?)\s*view_dir\s*\)",
             shader)
         self.assertIsNotNone(expression)
         self.light_sign = -1 if expression[1] == "-" else 1
         self.view_sign = -1 if expression[2] == "-" else 1
+        function = re.search(r"float water_specular_power\([^)]*\) \{(.*?)\n?\} void main",
+                             shader)
+        self.assertIsNotNone(function)
+        body = function[1]
+        self.assertIn("vec3 half_sum = to_light + to_eye;", body)
+        # The zero-length guard must return before normalize() sees the sum.
+        self.assertIn("if (dot(half_sum, half_sum) < 1e-6) { return 0.0; }", body)
+        self.assertLess(body.index("return 0.0;"), body.index("normalize(half_sum)"))
         self.assertIn('setVec3("u_sun_direction", ctx.sun.direction);',
                       source("src/luminumbra_client/rendering/passes/WaterPass.cpp"))
 
@@ -92,25 +101,25 @@ class WaterMeshContract(unittest.TestCase):
         self.producer = self.mesh.split("void GenerateWaterMesh(", 1)[1]
 
     def test_dry_bed_samples_cannot_contribute_to_a_wet_surface(self):
-        self.assertIn("const std::array<std::size_t, 4> samples", self.sampler)
-        self.assertIn("const std::array<float, 4> weights", self.sampler)
-        self.assertIn("corner < samples.size()", self.sampler)
-        self.assertIn("const float level = chunk.water_level_data[index];", self.sampler)
-        self.assertRegex(self.sampler, r"if \(weights\[corner\] > 0.0f && std::isfinite\(level\) && "
-                         r"\(!have_depth \|\| chunk.water_depth_mm\[index\] > "
-                         r"kMinRenderableWaterDepthMm\)\) \{ "
-                         r"contributors\[contributor_count\+\+\] = \{level, weights\[corner\]\}; \}")
+        # The footprint is the four cells around a corner, in a fixed world order.
+        self.assertIn("for (int offset_z = -1; offset_z <= 0; ++offset_z)", self.sampler)
+        self.assertIn("for (int offset_x = -1; offset_x <= 0; ++offset_x)", self.sampler)
+        self.assertIn("level = chunk.water_level_data[index];", self.sampler)
+        self.assertIn("standing = !have_depth || chunk.water_depth_mm[index] > "
+                      "kMinRenderableWaterDepthMm;", self.sampler)
+        self.assertRegex(self.sampler, r"if \(std::isfinite\(level\) && standing\) \{ "
+                         r"contributors\[contributor_count\+\+\] = \{level, 1.0f\}; \}")
         # Clustering depends only on the footprint, so every quad at a corner agrees.
         self.assertIn("contributors[end].level - cluster_min <= 2.0f * kMaxWaterCornerBandM",
                       self.sampler)
         self.assertIn("std::clamp(height, lower, upper)", self.sampler)
-        self.assertIn("int resolution, float reference_surface)", self.sampler)
+        self.assertIn("float reference_surface,", self.sampler)
         self.assertIn("constexpr float kMaxWaterCornerBandM = 0.5f;", self.mesh)
         calls = re.findall(r"SampleChunkWaterLevel\(([^;]+)\);", self.producer)
         self.assertEqual(len(calls), 4)
         for call in calls:
             self.assertTrue(call.startswith("water_source,"))
-            self.assertTrue(call.endswith("resolution, surface"))
+            self.assertTrue(call.endswith("resolution, surface, ring"))
 
     def test_sampling_and_quad_culling_use_one_strict_threshold(self):
         self.assertEqual(self.mesh.count("constexpr std::int32_t kMinRenderableWaterDepthMm"), 1)
@@ -140,6 +149,23 @@ class WaterMeshContract(unittest.TestCase):
                         "presentation.water_mesh_inputs_captured = true;"):
             self.assertIn(capture, world)
 
+    def test_border_corners_read_adjacent_columns_through_a_captured_ring(self):
+        # Corners on a chunk border read the neighbouring chunk's cells, so both
+        # chunks derive one height. The ring is captured with the other inputs.
+        self.assertIn("ring.level->size() == WaterRingCellCount(resolution)", self.sampler)
+        self.assertIn("level = (*ring.level)[slot];", self.sampler)
+        self.assertNotIn("std::clamp(x0", self.sampler)
+        self.assertIn("world_system.capture_water_mesh_ring(", self.producer)
+        self.assertIn("chunk.water_mesh_inputs_captured", self.producer)
+        world = source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        for capture in ("snapshot.water_mesh_ring_level,", "presentation.water_mesh_ring_level,"):
+            self.assertIn(capture, world)
+        refresh = world.split("void SHIELD_WorldSystem::refresh_column_water_mesh_border(", 1)[1]
+        refresh, invalidate = refresh.split("void SHIELD_WorldSystem::invalidate_column_water_mesh(", 1)
+        self.assertIn("horizontal_chunk_key(coords.x + dx, coords.z + dz)", refresh)
+        invalidate = invalidate.split("const std::vector<Luminumbra::Chunk*>&", 1)[0]
+        self.assertIn("refresh_column_water_mesh_border(chunk);", invalidate)
+
     def test_native_and_source_regressions_are_registered(self):
         native = source("test/shield/async_water_meshing_test.cpp")
         for name in ("DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations",
@@ -147,8 +173,20 @@ class WaterMeshContract(unittest.TestCase):
                      "NonFiniteNeighboursCannotRemoveFiniteSurfaceQuads",
                      "WetGradientsAndIncompleteDepthGridsKeepBilinearHeights",
                      "MultiLevelGradientsShareOneHeightPerCorner",
-                     "RoundedBandIntersectionCollapsesToSharedBoundary"):
+                     "RoundedBandIntersectionCollapsesToSharedBoundary",
+                     "AdjacentChunksShareBitIdenticalEdgeAndCornerHeights",
+                     "SeamBlendIgnoresDryAbsentAndMismatchedNeighbours",
+                     "RingSlotsCoverEveryBorderCellExactlyOnce"):
             self.assertIn(f"TEST(WaterMesh, {name})", native)
+        self.assertIn("TEST(AsyncWaterMeshing, NeighbourWaterChangeRemeshesAdjacentColumnsOnly)",
+                      native)
+        for name in ("PendingMeshCannotRetireLaterNeighbourAdoptionWake",
+                     "LosingLastUsableSourceWithDryResidentsWakesAdjacentWater",
+                     "InteriorOnlyCadencesDoNotWakeEightWetNeighbours",
+                     "BorderMetadataChangesWakeNeighboursOnlyWhenCapturedCellsChange",
+                     "EquivalentSourceReplacementAndWorldResetDoNotWakeNeighbours",
+                     "DirectRingCaptureRemembersSourceInitializedAfterAdoption"):
+            self.assertIn(f"TEST(AsyncWaterMeshing, {name})", native)
         self.assertIn("shield/async_water_meshing_test.cpp", source("test/CMakeLists.txt"))
         spec = importlib.util.spec_from_file_location("water_ci_paths", ROOT / "tools/ci/ci_paths.py")
         gate = importlib.util.module_from_spec(spec)

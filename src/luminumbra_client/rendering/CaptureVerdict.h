@@ -1,10 +1,13 @@
 #pragma once
 
 #include "FrameHealth.h"
+#include "SkyBandMetrics.h"
+#include "WaterMeshAudit.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,10 +37,29 @@ struct CaptureVerdictFrame {
     double wind_strength = 0.0;
     double wind_direction_degrees = 0.0;
     double weather_intensity = 0.0;
-    double mean_display_luma = 0.0; // Rec.709 RGB8 display luma, [0,255].
+    double mean_display_luma = 0.0;                        // Rec.709 RGB8 display luma, [0,255].
+    std::optional<double> ground_band_luma = std::nullopt; // Rec.709 RGB8 [0,255], if measured.
     FrameHealthVerdict frame_health;
-    // Match the overlay's driven-state / legacy type-and-intensity resolution.
-    void set_rendered_weather(const WeatherRenderState& state, WeatherType type, float intensity);
+    std::optional<double> sky_band_luma = std::nullopt;
+    std::optional<HorizonGlowFrame> horizon_glow = std::nullopt;
+    std::optional<double> horizon_row_step_excess = std::nullopt;
+    std::optional<double> horizon_bright_band_excess = std::nullopt;
+    // The capture's dimensions are outside what the horizon band audit can measure, so the
+    // band checks cannot pass for this frame. Serialized in the frame records so the release
+    // validator recomputes the same checks; such a frame carries no band measurements.
+    bool horizon_band_unsupported = false;
+    std::optional<WaterMeshHorizonFrame> water_mesh_horizon = std::nullopt;
+    FrameDefectMetrics defects{};
+    std::uint64_t precipitation_particles = 0; // Live rain, snow and splash particles.
+    // Evaluate specks only with a non-empty analysis image, after weather is dry and rendered
+    // precipitation has drained.
+    bool bright_specks_evaluated() const;
+    bool likely_bright_specks() const;
+    // Match overlay weather resolution and retain live rain, snow and impact splash counts.
+    void set_rendered_weather(const WeatherRenderState& state,
+                              WeatherType type,
+                              float intensity,
+                              std::size_t live_precipitation_particles);
 };
 
 struct CaptureVerdictResult {
@@ -55,6 +77,7 @@ public:
     // O(1) amortized. Refusals retain accepted frames and latch an unmeasured check.
     bool append(const CaptureVerdictFrame& frame);
     void mark_unmeasured(std::string_view reason);
+    void set_weather_pin(bool clear);
     CaptureVerdictResult evaluate() const;
     static std::string IncompleteRunJson(CaptureVerdictMode mode,
                                          std::string_view reason = "run did not complete");
@@ -64,6 +87,7 @@ public:
 
 private:
     CaptureVerdictMode mode_;
+    bool pin_clear_weather_ = false;
     std::vector<CaptureVerdictFrame> frames_;
     std::string refusal_;
 };

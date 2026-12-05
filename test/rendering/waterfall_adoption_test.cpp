@@ -1,3 +1,8 @@
+#include "../fixtures/TerrainFixtureParams.h"
+#include "luminumbra_common/systems/WaterSystem.h"
+#include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/FarLodStore.h"
+#include "rendering/WaterfallDetect.h"
 #include "rendering/passes/ParticlePass.h"
 #include "rendering/passes/WaterfallPass.h"
 #include "world/TerrainPresetLoader.h"
@@ -8,17 +13,715 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace {
 using Luminumbra::Rendering::ParticlePass;
 using Luminumbra::Rendering::WaterfallPass;
+
+TEST(WaterfallSheetDefects, MeasuredFloatingMissingDryAndSupportedSheets) {
+    using namespace Luminumbra::Rendering;
+    EXPECT_EQ(ClassifyWaterfallSheet(18.08f, 14.26f, 1.0f, 1, false), WATERFALL_SHEET_FLOATING);
+    // Generation alone never proves a live draw: the faint outlet drained.
+    EXPECT_EQ(ClassifyWaterfallSheet(19.03f, 19.03f, 0.0f, 0, true, 19.03f),
+              WATERFALL_SHEET_HEALTHY);
+    EXPECT_EQ(ClassifyWaterfallSheet(19.03f, 19.03f, 0.019f, 0, false), WATERFALL_SHEET_HEALTHY);
+    EXPECT_EQ(ClassifyWaterfallSheet(19.03f, 19.03f, 0.02f, 0, false), WATERFALL_NOT_DRAWN);
+    EXPECT_EQ(ClassifyWaterfallSheet(14.26f, 14.26f, 1.0f, 1, false), WATERFALL_SHEET_HEALTHY);
+    EXPECT_EQ(ClassifyWaterfallSheet(18.08f, 14.26f, 1.0f, 1, true, 18.08f),
+              WATERFALL_SHEET_HEALTHY);
+    EXPECT_EQ(ClassifyWaterfallSheet(18.24f, 14.26f, 1.0f, 1, true, 18.08f),
+              WATERFALL_SHEET_FLOATING);
+    EXPECT_EQ(ClassifyWaterfallSheet(14.26f, 14.26f, 0.0f, 0, true, 14.0f),
+              WATERFALL_SHEET_HEALTHY);
+    EXPECT_EQ(ClassifyWaterfallSheet(0.15f, 0.0f, 1.0f, 1, false), WATERFALL_SHEET_HEALTHY);
+    EXPECT_EQ(ClassifyWaterfallSheet(0.151f, 0.0f, 1.0f, 0, false),
+              static_cast<WaterfallSheetDefects>(WATERFALL_NOT_DRAWN | WATERFALL_SHEET_FLOATING));
+}
+
+TEST(WaterfallAdoption, GeneratedResidentRiverCrestExceedsLiveWaterDrawThreshold) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    Luminumbra::Systems::WaterSystem water(nullptr, &world);
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(0, 0, 0));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    Luminumbra::Rendering::WaterfallSite site;
+    site.crest = {0.5f, world.GetTerrainHeightAt(0.5f, 0.5f), 0.5f};
+    ASSERT_GT(site.crest.y, Luminumbra::SEA_LEVEL);
+    ASSERT_TRUE(world.debug_water_grid_at(site.crest.x, site.crest.z));
+    EXPECT_GT(Luminumbra::Rendering::LiveWaterFactorAt(world, site), 0.02f);
+    std::fill(chunk->water_depth_mm.begin(), chunk->water_depth_mm.end(), 0);
+    chunk->water_level_data = chunk->water_sim_terrain_height;
+    EXPECT_EQ(Luminumbra::Rendering::LiveWaterFactorAt(world, site), 0.0f);
+}
+
+// A fixed course over steep, high terrain has exactly a tenth metre of generated
+// water at every crest. A zero-frequency course has constant influence; scale
+// the depth by that measured influence without a search or external terrain data.
+Luminumbra::Systems::TerrainGenParams ShallowRiverParams() {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.base_amplitude = 70.0f;
+    params.base_frequency = 0.04f;
+    params.octaves = 1;
+    params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    params.river_frequency = 0.0f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    const Luminumbra::Systems::SHIELD_WorldSystem probe(nullptr, nullptr, params, 777);
+    // The wide band contains every PV value, so influence is always at least 0.5.
+    params.river_depth = 0.1f / probe.RiverInfluenceAt(0.0f, 0.0f);
+    params.river_max_carve = 1.0f;
+    return params;
+}
+
+TEST(WaterfallDetection, DefaultAdmitsTenthMetreCrestsAndStrictThresholdRejectsThem) {
+    using namespace Luminumbra::Rendering;
+    EXPECT_FLOAT_EQ(WaterfallDetectParams{}.min_crest_water_depth, 0.05f);
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    WaterfallDetectParams defaults;
+    defaults.half_extent = 64; // A bounded 33 by 33 lattice over steep synthetic terrain.
+    const auto sites = DetectWaterfalls(world, defaults);
+    ASSERT_FALSE(sites.empty());
+    for (const auto& site : sites) {
+        const float bed = world.GetTerrainHeightAt(site.crest.x, site.crest.z);
+        const float surface = world.WaterLevelAt(site.crest.x, site.crest.z);
+        const float depth = surface - bed;
+        EXPECT_GE(depth, 0.05f);
+        EXPECT_LT(depth, 0.25f);
+        // Compare the surface addition directly to account for float spacing at 200 m.
+        EXPECT_FLOAT_EQ(surface, bed + 0.1f);
+    }
+    auto strict = defaults;
+    strict.min_crest_water_depth = 0.25f;
+    EXPECT_TRUE(DetectWaterfalls(world, strict).empty());
+}
+
+TEST(WaterfallDetection, CacheHonoursSubMillimetreThresholdDifferences) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    WaterfallDetectParams lower;
+    lower.half_extent = 64; // A bounded 33 by 33 lattice, as in the shallow-crest test.
+    const auto baseline = DetectWaterfalls(world, lower);
+    ASSERT_FALSE(baseline.empty());
+    float minimum_depth = std::numeric_limits<float>::infinity();
+    for (const auto& site : baseline) {
+        // Match the detection subtraction, including float rounding at the crest.
+        const float crest_water = world.WaterLevelAt(site.crest.x, site.crest.z);
+        const float crest_bed = world.GetTerrainHeightAt(site.crest.x, site.crest.z);
+        minimum_depth = std::min(minimum_depth, crest_water - crest_bed);
+    }
+    lower.min_crest_water_depth = minimum_depth;
+    auto upper = lower;
+    upper.min_crest_water_depth =
+        std::nextafter(minimum_depth, std::numeric_limits<float>::infinity());
+    ASSERT_LT(lower.min_crest_water_depth, upper.min_crest_water_depth);
+    ASSERT_EQ(std::lround(static_cast<double>(lower.min_crest_water_depth) * 1000.0),
+              std::lround(static_cast<double>(upper.min_crest_water_depth) * 1000.0));
+    const std::array parameters{lower, upper};
+    const std::array uncached{DetectWaterfalls(world, lower), DetectWaterfalls(world, upper)};
+    ASSERT_FALSE(uncached[0].empty());
+    // The measured minimum crest must disappear above its exact depth. Assert
+    // differing uncached output so cache checks cannot pass vacuously.
+    ASSERT_NE(HashWaterfallSites(uncached[0]), HashWaterfallSites(uncached[1]));
+    EXPECT_FALSE(MakeWaterfallDetectKey(world, lower) == MakeWaterfallDetectKey(world, upper));
+    for (const std::size_t first : {0u, 1u}) {
+        SCOPED_TRACE(first);
+        const std::size_t second = 1u - first;
+        WaterfallSiteCache cache; // Two entries, below the eight-entry eviction cap.
+        const auto& first_sites = cache.sites_for(world, parameters[first]);
+        EXPECT_EQ(first_sites.size(), uncached[first].size());
+        EXPECT_EQ(HashWaterfallSites(first_sites), HashWaterfallSites(uncached[first]));
+        const auto& second_sites = cache.sites_for(world, parameters[second]);
+        EXPECT_EQ(second_sites.size(), uncached[second].size());
+        EXPECT_EQ(HashWaterfallSites(second_sites), HashWaterfallSites(uncached[second]));
+        EXPECT_NE(&first_sites, &second_sites);
+        EXPECT_EQ(cache.cached_world_count(), 2u);
+    }
+}
+
+TEST(WaterfallDetection, SignedZeroParametersShareCacheKey) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+    WaterfallDetectParams positive;
+    positive.min_crest_water_depth = 0.0f;
+    auto negative = positive;
+    negative.min_crest_water_depth = -0.0f;
+    EXPECT_TRUE(MakeWaterfallDetectKey(world, positive) == MakeWaterfallDetectKey(world, negative));
+}
+
+TEST(WaterfallLatticeStep, CountUsesFloatDivisionAndCoversTheWindowForAnyStep) {
+    using Luminumbra::World::MakeWaterfallLattice;
+    // The shipped defaults keep their historical 385 by 385 lattice.
+    const auto defaults = MakeWaterfallLattice(768, 4.0f);
+    EXPECT_FLOAT_EQ(defaults.step, 4.0f);
+    EXPECT_EQ(defaults.side, 385);
+
+    for (const int half : {0, 1, 64, 100, 768}) {
+        for (const float requested : {0.5f, 0.6f, 0.75f, 1.0f, 1.5f, 2.5f, 3.0f, 4.0f, 7.25f}) {
+            const auto lattice = MakeWaterfallLattice(half, requested);
+            ASSERT_FLOAT_EQ(lattice.step, requested);
+            ASSERT_GE(lattice.side, 1);
+            const double step = static_cast<double>(lattice.step);
+            const double last = -static_cast<double>(half) + (lattice.side - 1) * step;
+            // The last sample stays inside the window and no further sample fits.
+            EXPECT_LE(last, static_cast<double>(half) + 1.0e-4)
+                << "half " << half << " step " << requested;
+            EXPECT_GT(last + step, static_cast<double>(half))
+                << "half " << half << " step " << requested;
+        }
+    }
+    // Exact fractional counts: 128 / 0.75 = 170.67 and 128 / 1.5 = 85.33.
+    EXPECT_EQ(MakeWaterfallLattice(64, 0.5f).side, 257);
+    EXPECT_EQ(MakeWaterfallLattice(64, 0.75f).side, 171);
+    EXPECT_EQ(MakeWaterfallLattice(64, 1.5f).side, 86);
+}
+
+TEST(WaterfallLatticeStep, InvalidInputsAreValidatedAndBounded) {
+    using Luminumbra::World::MakeWaterfallLattice;
+    constexpr float kDefaultStep = Luminumbra::World::WaterfallDetectParams{}.lattice_step;
+    EXPECT_FLOAT_EQ(MakeWaterfallLattice(64, 0.1f).step, 0.5f);
+    EXPECT_FLOAT_EQ(MakeWaterfallLattice(64, -3.0f).step, 0.5f);
+    EXPECT_FLOAT_EQ(MakeWaterfallLattice(64, std::numeric_limits<float>::quiet_NaN()).step,
+                    kDefaultStep);
+    EXPECT_FLOAT_EQ(MakeWaterfallLattice(64, std::numeric_limits<float>::infinity()).step,
+                    kDefaultStep);
+    EXPECT_EQ(MakeWaterfallLattice(-5, 4.0f).side, 1);
+    EXPECT_EQ(MakeWaterfallLattice(-5, 4.0f).half, 0);
+    const auto huge = MakeWaterfallLattice(std::numeric_limits<int>::max(), 0.5f);
+    EXPECT_GE(huge.side, 1);
+    EXPECT_LE(huge.side, Luminumbra::World::kMaxWaterfallLatticeSide);
+}
+
+// Every lattice must stay inside the sample budget, must keep covering the whole requested
+// window with its effective step, and must raise the step no more than the budget needs.
+void ExpectBoundedCoveringLattice(int half, float requested) {
+    using Luminumbra::World::kMaxWaterfallLatticeSamples;
+    using Luminumbra::World::MakeWaterfallLattice;
+    SCOPED_TRACE(testing::Message() << "half " << half << " step " << requested);
+    const auto lattice = MakeWaterfallLattice(half, requested);
+    ASSERT_GE(lattice.side, 1);
+    const std::int64_t side = lattice.side;
+    EXPECT_LE(side * side, kMaxWaterfallLatticeSamples);
+    EXPECT_EQ(lattice.half, half);
+    EXPECT_GE(lattice.step, requested);
+    const double step = static_cast<double>(lattice.step);
+    const double last = -static_cast<double>(half) + static_cast<double>(side - 1) * step;
+    // The whole window is surveyed: the last sample is inside it and no further one fits.
+    EXPECT_LE(last, static_cast<double>(half) + 1.0e-4);
+    EXPECT_GT(last + step, static_cast<double>(half));
+    if (lattice.step > requested) {
+        // The raised step is the smallest float that fits: the next smaller one needs too
+        // many samples.
+        const float smaller = std::nextafter(lattice.step, 0.0f);
+        const double smaller_count =
+            std::floor(2.0 * static_cast<double>(half) / static_cast<double>(smaller)) + 1.0;
+        EXPECT_GT(smaller_count, static_cast<double>(Luminumbra::World::kMaxWaterfallLatticeSide));
+    }
+}
+
+TEST(WaterfallLatticeStep, ExtremeExtentsFitTheSampleBudgetAndStillCoverTheWindow) {
+    using Luminumbra::World::kMaxWaterfallLatticeSamples;
+    using Luminumbra::World::kMaxWaterfallLatticeSide;
+    constexpr int kIntMax = std::numeric_limits<int>::max();
+    for (const int half : {kIntMax, 1 << 20, 1 << 16, 100000, 8192, 4096, 2049, 768}) {
+        for (const float requested : {0.5f, 0.6f, 1.0f, 3.7f, 4.0f, 1000.0f}) {
+            ExpectBoundedCoveringLattice(half, requested);
+        }
+    }
+    const auto extreme = Luminumbra::World::MakeWaterfallLattice(kIntMax, 0.5f);
+    const std::int64_t extreme_side = extreme.side;
+    EXPECT_LE(extreme_side * extreme_side, kMaxWaterfallLatticeSamples);
+    EXPECT_LE(extreme_side, kMaxWaterfallLatticeSide);
+    EXPECT_GT(extreme.step, 0.5f);
+    // A request that already fits is never changed, right up to the budget edge: 4096 samples
+    // per axis need a span below 4096 steps.
+    const auto edge = Luminumbra::World::MakeWaterfallLattice(2047, 1.0f);
+    EXPECT_EQ(edge.side, 4095);
+    EXPECT_FLOAT_EQ(edge.step, 1.0f);
+    const auto over = Luminumbra::World::MakeWaterfallLattice(2048, 1.0f);
+    EXPECT_EQ(over.side, 4096);
+    EXPECT_GT(over.step, 1.0f);
+}
+
+TEST(WaterfallLatticeStep, ShippedDefaultAndMinimumStepLatticesAreUnchanged) {
+    using Luminumbra::World::MakeWaterfallLattice;
+    using Luminumbra::World::WaterfallDetectParams;
+    const WaterfallDetectParams defaults;
+    const auto shipped = MakeWaterfallLattice(defaults.half_extent, defaults.lattice_step);
+    EXPECT_EQ(shipped.side, 385);
+    EXPECT_FLOAT_EQ(shipped.step, 4.0f);
+    EXPECT_EQ(shipped.half, 768);
+    const auto fine = MakeWaterfallLattice(defaults.half_extent, 0.5f);
+    EXPECT_EQ(fine.side, 3073);
+    EXPECT_FLOAT_EQ(fine.step, 0.5f);
+}
+
+TEST(WaterfallLatticeStep, ExtremeExtentSurveyIsBoundedByTheSampleBudget) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::World::kMaxWaterfallLatticeSamples;
+    using Luminumbra::World::MakeWaterfallLattice;
+    using Luminumbra::World::WaterfallSurveyStats;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+
+    // A bounded survey reports exactly the lattice it visited.
+    WaterfallDetectParams compact_params;
+    compact_params.half_extent = 32;
+    WaterfallSurveyStats small_stats;
+    (void)DetectWaterfalls(world, compact_params, &small_stats);
+    EXPECT_EQ(small_stats.lattice.side, 17);
+    EXPECT_FLOAT_EQ(small_stats.lattice.step, 4.0f);
+    EXPECT_EQ(small_stats.river_samples, 17 * 17);
+    EXPECT_EQ(small_stats.lake_samples, 0);
+
+    // The detector surveys the lattice from MakeWaterfallLattice, so check that first: an
+    // unbounded lattice must fail here instead of running for hours.
+    WaterfallDetectParams extreme;
+    extreme.half_extent = 1 << 20;
+    extreme.lattice_step = 0.5f;
+    // Every sample is off the river course, which keeps this survey of the full budget cheap.
+    extreme.river_threshold = std::numeric_limits<float>::max();
+    const auto lattice = MakeWaterfallLattice(extreme.half_extent, extreme.lattice_step);
+    const std::int64_t side = lattice.side;
+    ASSERT_LE(side * side, kMaxWaterfallLatticeSamples);
+
+    WaterfallSurveyStats stats;
+    const auto sites = DetectWaterfalls(world, extreme, &stats);
+    EXPECT_TRUE(sites.empty());
+    EXPECT_EQ(stats.lattice.side, lattice.side);
+    EXPECT_FLOAT_EQ(stats.lattice.step, lattice.step);
+    EXPECT_GT(stats.lattice.step, extreme.lattice_step);
+    EXPECT_EQ(stats.river_samples, side * side);
+    EXPECT_LE(stats.river_samples, kMaxWaterfallLatticeSamples);
+    EXPECT_EQ(stats.lake_samples, 0);
+}
+
+TEST(WaterfallLatticeStep, SubMetreStepsSurveyWithoutDividingByZero) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    WaterfallDetectParams params;
+    params.half_extent = 32;
+    for (const float step : {0.5f, 0.75f}) {
+        params.lattice_step = step;
+        const auto sites = DetectWaterfalls(world, params);
+        for (const auto& site : sites) {
+            EXPECT_GE(site.crest.x, -32.0f) << "step " << step;
+            EXPECT_LE(site.crest.x, 32.0f) << "step " << step;
+            EXPECT_GE(site.crest.z, -32.0f) << "step " << step;
+            EXPECT_LE(site.crest.z, 32.0f) << "step " << step;
+        }
+        EXPECT_EQ(HashWaterfallSites(sites), HashWaterfallSites(DetectWaterfalls(world, params)));
+    }
+}
+
+TEST(WaterfallLatticeStep, FractionalStepsDoNotSurveyBeyondTheWindow) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    WaterfallDetectParams params;
+    params.half_extent = 64;
+    for (const float step : {1.5f, 2.5f}) {
+        params.lattice_step = step;
+        const auto sites = DetectWaterfalls(world, params);
+        ASSERT_FALSE(sites.empty()) << "step " << step;
+        for (const auto& site : sites) {
+            EXPECT_GE(site.crest.x, -64.0f) << "step " << step;
+            EXPECT_LE(site.crest.x, 64.0f) << "step " << step;
+            EXPECT_GE(site.crest.z, -64.0f) << "step " << step;
+            EXPECT_LE(site.crest.z, 64.0f) << "step " << step;
+        }
+    }
+}
+
+// The survey reads only generated noise (terrain height, river and lake surfaces), so a
+// terraform edit advances the water epoch and re-keys the render cache without changing
+// the site set. The simulation's crest-column cache is therefore correct to stay keyed on
+// the generated identity: it must keep agreeing with a fresh detector pass after an edit.
+TEST(WaterfallCrestColumns, BedEditAdvancesEpochButDetectorAndCrestCacheStayInAgreement) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::Systems::SHIELD_WorldSystem;
+    SHIELD_WorldSystem world(nullptr, nullptr, ShallowRiverParams(), 777);
+    Luminumbra::Systems::WaterSystem water(nullptr, &world);
+    world.SetWaterSystem(&water);
+
+    const auto crest_columns_of = [](const std::vector<WaterfallSite>& sites) {
+        std::vector<Luminumbra::ChunkID> columns;
+        for (const auto& site : sites) {
+            columns.push_back(Luminumbra::Chunk::calculate_id(
+                SHIELD_WorldSystem::world_to_chunk_coords({site.crest.x, 0.0f, site.crest.z})));
+        }
+        std::sort(columns.begin(), columns.end());
+        columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+        return columns;
+    };
+
+    const auto sites_before = DetectWaterfalls(world);
+    ASSERT_FALSE(sites_before.empty());
+    const std::vector<Luminumbra::ChunkID> columns_before = world.waterfall_crest_columns();
+    ASSERT_FALSE(columns_before.empty());
+    EXPECT_EQ(columns_before, crest_columns_of(sites_before));
+    ASSERT_EQ(world.waterfall_crest_scan_count(), 1u);
+    const auto key_before = MakeWaterfallDetectKey(world, WaterfallDetectParams{});
+    const std::uint64_t epoch_before = world.water_epoch();
+
+    // Dig the bed under the first crest so the edit lands on a real fall.
+    const glm::vec3 crest = sites_before.front().crest;
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(
+        SHIELD_WorldSystem::world_to_chunk_coords({crest.x, 0.0f, crest.z}));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    const std::unordered_map<Luminumbra::ChunkID, std::shared_ptr<Luminumbra::Chunk>> owners = {
+        {chunk->get_id(), chunk}};
+    ASSERT_GT(water.EditTerrainBed({crest.x, 0.0f, crest.z}, -4000, 12.0f, &owners), 0);
+
+    EXPECT_GT(world.water_epoch(), epoch_before);
+    EXPECT_FALSE(MakeWaterfallDetectKey(world, WaterfallDetectParams{}) == key_before)
+        << "the render cache key must still re-key on the epoch";
+    const auto sites_after = DetectWaterfalls(world);
+    EXPECT_EQ(HashWaterfallSites(sites_after), HashWaterfallSites(sites_before));
+    EXPECT_EQ(world.waterfall_crest_columns(), columns_before);
+    EXPECT_EQ(world.waterfall_crest_columns(), crest_columns_of(sites_after));
+    EXPECT_EQ(world.waterfall_crest_scan_count(), 1u)
+        << "a bed edit must not trigger a second crest scan";
+    WaterfallSiteCache cache;
+    EXPECT_EQ(cache.sites_for(world, WaterfallDetectParams{}).size(), sites_before.size());
+}
+
+TEST(WaterfallDetection, EveryFloatParameterRekeysCacheOnExactBits) {
+    using namespace Luminumbra::Rendering;
+    const auto terrain = Luminumbra::Test::SyntheticTerrainParams();
+    const Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, terrain, 777);
+    struct Parameter {
+        const char* name;
+        float WaterfallDetectParams::*member;
+    };
+    // All eleven float fields, including all seven formerly omitted inputs.
+    constexpr std::array parameters{
+        Parameter{"lattice_step", &WaterfallDetectParams::lattice_step},
+        Parameter{"min_drop", &WaterfallDetectParams::min_drop},
+        Parameter{"min_steepness", &WaterfallDetectParams::min_steepness},
+        Parameter{"max_run", &WaterfallDetectParams::max_run},
+        Parameter{"river_threshold", &WaterfallDetectParams::river_threshold},
+        Parameter{"cluster_radius", &WaterfallDetectParams::cluster_radius},
+        Parameter{"lake_surface_epsilon", &WaterfallDetectParams::lake_surface_epsilon},
+        Parameter{"lake_outlet_min_drop", &WaterfallDetectParams::lake_outlet_min_drop},
+        Parameter{"lake_outlet_min_steepness", &WaterfallDetectParams::lake_outlet_min_steepness},
+        Parameter{"lake_outlet_max_run", &WaterfallDetectParams::lake_outlet_max_run},
+        Parameter{"min_crest_water_depth", &WaterfallDetectParams::min_crest_water_depth}};
+    static_assert(parameters.size() * sizeof(float) + sizeof(int) == sizeof(WaterfallDetectParams),
+                  "Add new detection parameters to this coverage table");
+    for (const auto& parameter : parameters) {
+        SCOPED_TRACE(parameter.name);
+        WaterfallDetectParams initial;
+        initial.half_extent = 8;
+        const auto equivalent = initial;
+        auto adjacent = initial;
+        adjacent.*parameter.member =
+            std::nextafter(initial.*parameter.member, std::numeric_limits<float>::infinity());
+        auto changed = initial;
+        changed.*parameter.member += 1.0f;
+        const auto initial_key = MakeWaterfallDetectKey(world, initial);
+        EXPECT_TRUE(initial_key == MakeWaterfallDetectKey(world, equivalent));
+        EXPECT_FALSE(initial_key == MakeWaterfallDetectKey(world, adjacent));
+        EXPECT_FALSE(initial_key == MakeWaterfallDetectKey(world, changed));
+        WaterfallSiteCache cache; // Three entries per row, below the eight-entry eviction cap.
+        const auto* original = &cache.sites_for(world, initial);
+        EXPECT_EQ(cache.cached_world_count(), 1u);
+        EXPECT_EQ(&cache.sites_for(world, equivalent), original);
+        EXPECT_EQ(cache.cached_world_count(), 1u);
+        const auto* adjacent_entry = &cache.sites_for(world, adjacent);
+        EXPECT_NE(adjacent_entry, original);
+        EXPECT_EQ(cache.cached_world_count(), 2u);
+        const auto* changed_entry = &cache.sites_for(world, changed);
+        EXPECT_NE(changed_entry, original);
+        EXPECT_NE(changed_entry, adjacent_entry);
+        EXPECT_EQ(cache.cached_world_count(), 3u);
+        EXPECT_EQ(&cache.sites_for(world, initial), original);
+
+        // Key construction preserves NaN payloads without running detection on them.
+        auto first_nan = initial;
+        first_nan.*parameter.member = std::bit_cast<float>(std::uint32_t{0x7fc00001});
+        const auto identical_nan = first_nan;
+        auto second_nan = first_nan;
+        second_nan.*parameter.member = std::bit_cast<float>(std::uint32_t{0x7fc00002});
+        const auto nan_key = MakeWaterfallDetectKey(world, first_nan);
+        EXPECT_TRUE(nan_key == MakeWaterfallDetectKey(world, identical_nan));
+        EXPECT_FALSE(nan_key == MakeWaterfallDetectKey(world, second_nan));
+    }
+}
+
+TEST(WaterfallDetection, TerrainGenerationParametersRekeyCache) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::Systems::SHIELD_WorldSystem;
+    using Luminumbra::Systems::TerrainGenParams;
+    auto terrain = Luminumbra::Test::SyntheticTerrainParams();
+    terrain.rivers_enabled = true;
+    terrain.lakes_enabled = true;
+    const SHIELD_WorldSystem world(nullptr, nullptr, terrain, 777);
+    WaterfallDetectParams detect;
+    detect.half_extent = 0; // Each cache miss surveys only one lattice cell.
+    const auto key = MakeWaterfallDetectKey(world, detect);
+    const auto identical = terrain;
+    const SHIELD_WorldSystem identical_world(nullptr, nullptr, identical, 777);
+    EXPECT_TRUE(key == MakeWaterfallDetectKey(identical_world, detect));
+    EXPECT_EQ(key.terrain_params_hash,
+              Luminumbra::World::ComputeTerrainParamsHash(world.get_params(), world.get_seed()));
+
+    struct FloatParameter {
+        const char* name;
+        float TerrainGenParams::*member;
+    };
+    // Keep the world-input pins alongside the detection-input table above.
+    // Each source is enabled so a changed tuning field is actually consumed.
+    constexpr std::array float_parameters{
+        FloatParameter{"river_frequency", &TerrainGenParams::river_frequency},
+        FloatParameter{"river_pv_min", &TerrainGenParams::river_pv_min},
+        FloatParameter{"river_pv_max", &TerrainGenParams::river_pv_max},
+        FloatParameter{"river_depth", &TerrainGenParams::river_depth},
+        FloatParameter{"river_max_carve", &TerrainGenParams::river_max_carve},
+        FloatParameter{"lake_frequency", &TerrainGenParams::lake_frequency},
+        FloatParameter{"lake_threshold", &TerrainGenParams::lake_threshold},
+        FloatParameter{"lake_depth", &TerrainGenParams::lake_depth},
+        FloatParameter{"lake_max_carve", &TerrainGenParams::lake_max_carve},
+        FloatParameter{"lake_bank_offset", &TerrainGenParams::lake_bank_offset},
+        FloatParameter{"base_amplitude", &TerrainGenParams::base_amplitude},
+        FloatParameter{"height_offset", &TerrainGenParams::height_offset}};
+    for (const auto& parameter : float_parameters) {
+        SCOPED_TRACE(parameter.name);
+        auto changed = terrain;
+        changed.*parameter.member += 0.001f;
+        const SHIELD_WorldSystem changed_world(nullptr, nullptr, changed, 777);
+        EXPECT_FALSE(key == MakeWaterfallDetectKey(changed_world, detect));
+        WaterfallSiteCache cache;
+        const auto* original = &cache.sites_for(world, detect);
+        EXPECT_EQ(&cache.sites_for(identical_world, detect), original);
+        EXPECT_NE(&cache.sites_for(changed_world, detect), original);
+        EXPECT_EQ(cache.cached_world_count(), 2u);
+        EXPECT_EQ(&cache.sites_for(world, detect), original);
+    }
+    struct GateParameter {
+        const char* name;
+        bool TerrainGenParams::*member;
+        bool WaterfallDetectKey::*key_member;
+    };
+    constexpr std::array gates{GateParameter{"rivers_enabled",
+                                             &TerrainGenParams::rivers_enabled,
+                                             &WaterfallDetectKey::rivers_enabled},
+                               GateParameter{"lakes_enabled",
+                                             &TerrainGenParams::lakes_enabled,
+                                             &WaterfallDetectKey::lakes_enabled}};
+    for (const auto& gate : gates) {
+        SCOPED_TRACE(gate.name);
+        auto changed = terrain;
+        changed.*gate.member = false;
+        const SHIELD_WorldSystem changed_world(nullptr, nullptr, changed, 777);
+        const auto changed_key = MakeWaterfallDetectKey(changed_world, detect);
+        EXPECT_TRUE(key.*gate.key_member);
+        EXPECT_FALSE(changed_key.*gate.key_member);
+        EXPECT_FALSE(key == changed_key);
+        // Exact scan gates still distinguish worlds if the terrain hashes collide.
+        auto colliding = changed_key;
+        colliding.terrain_params_hash = key.terrain_params_hash;
+        EXPECT_FALSE(key == colliding);
+    }
+}
+
+TEST(WaterfallDetection, BiomeReliefInputsSupplementSharedTerrainIdentity) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::Systems::SHIELD_WorldSystem;
+    auto terrain = Luminumbra::Test::SyntheticTerrainParams();
+    // An empty table path loads no content, but enabling biomes still constructs
+    // the temperature generator consumed by the heightfield's relief modulation.
+    terrain.biomes_enabled = true;
+    terrain.biome_relief_enabled = true;
+    const SHIELD_WorldSystem world(nullptr, nullptr, terrain, 777);
+    WaterfallDetectParams detect;
+    detect.half_extent = 0;
+    const auto key = MakeWaterfallDetectKey(world, detect);
+
+    auto changed_frequency = terrain;
+    changed_frequency.temperature_frequency = std::nextafter(terrain.temperature_frequency, 1.0f);
+    const SHIELD_WorldSystem frequency_world(nullptr, nullptr, changed_frequency, 777);
+    const auto frequency_key = MakeWaterfallDetectKey(frequency_world, detect);
+    EXPECT_EQ(key.terrain_params_hash, frequency_key.terrain_params_hash);
+    EXPECT_EQ(frequency_key.temperature_frequency_bits,
+              std::bit_cast<std::uint32_t>(changed_frequency.temperature_frequency));
+    EXPECT_FALSE(key == frequency_key);
+
+    auto changed_gate = terrain;
+    changed_gate.biomes_enabled = false;
+    const SHIELD_WorldSystem biome_world(nullptr, nullptr, changed_gate, 777);
+    const auto biome_key = MakeWaterfallDetectKey(biome_world, detect);
+    EXPECT_EQ(key.terrain_params_hash, biome_key.terrain_params_hash);
+    EXPECT_TRUE(key.biomes_enabled);
+    EXPECT_FALSE(biome_key.biomes_enabled);
+    EXPECT_FALSE(key == biome_key);
+
+    WaterfallSiteCache cache;
+    const auto* original = &cache.sites_for(world, detect);
+    EXPECT_NE(&cache.sites_for(frequency_world, detect), original);
+    EXPECT_NE(&cache.sites_for(biome_world, detect), original);
+    EXPECT_EQ(cache.cached_world_count(), 3u);
+    EXPECT_EQ(&cache.sites_for(world, detect), original);
+}
+
+TEST(WaterfallDetection, LakeToggleResurveysSharedCacheInEitherOrder) {
+    {
+        using namespace Luminumbra::Rendering;
+        using Luminumbra::Systems::SHIELD_WorldSystem;
+        const auto preset = Luminumbra::world::LoadTerrainPreset(
+            std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets/mountains.json");
+        ASSERT_TRUE(preset.ok);
+        auto terrain = preset.params;
+        terrain.rivers_enabled = false;
+        terrain.lakes_enabled = true;
+        const SHIELD_WorldSystem lakes_on(nullptr, nullptr, terrain, 424242);
+        terrain.lakes_enabled = false; // The two worlds differ only in this scan gate.
+        const SHIELD_WorldSystem lakes_off(nullptr, nullptr, terrain, 424242);
+        const WaterfallDetectParams detect; // Bounded 385 by 385 lattice; same as the visual gate.
+        ASSERT_EQ(lakes_on.get_seed(), lakes_off.get_seed());
+        ASSERT_EQ(lakes_on.water_epoch(), lakes_off.water_epoch());
+        const auto expected = DetectWaterfalls(lakes_on, detect);
+        ASSERT_FALSE(expected.empty());
+        EXPECT_TRUE(std::all_of(
+            expected.begin(), expected.end(), [](const auto& site) { return site.lake_outlet; }));
+        EXPECT_TRUE(DetectWaterfalls(lakes_off, detect).empty());
+        EXPECT_FALSE(MakeWaterfallDetectKey(lakes_on, detect) ==
+                     MakeWaterfallDetectKey(lakes_off, detect));
+
+        WaterfallSiteCache enabled_first;
+        const auto& enabled = enabled_first.sites_for(lakes_on, detect);
+        ASSERT_FALSE(enabled.empty());
+        EXPECT_EQ(HashWaterfallSites(enabled), HashWaterfallSites(expected));
+        EXPECT_TRUE(enabled_first.sites_for(lakes_off, detect).empty());
+        EXPECT_EQ(enabled_first.cached_world_count(), 2u);
+        EXPECT_EQ(&enabled_first.sites_for(lakes_on, detect), &enabled);
+
+        WaterfallSiteCache disabled_first;
+        EXPECT_TRUE(disabled_first.sites_for(lakes_off, detect).empty());
+        const auto& resurveyed = disabled_first.sites_for(lakes_on, detect);
+        EXPECT_FALSE(resurveyed.empty());
+        EXPECT_EQ(HashWaterfallSites(resurveyed), HashWaterfallSites(expected));
+        EXPECT_EQ(disabled_first.cached_world_count(), 2u);
+        EXPECT_TRUE(disabled_first.sites_for(lakes_off, detect).empty());
+    }
+    {
+        using namespace Luminumbra::Rendering;
+        auto lake_params = ShallowRiverParams();
+        lake_params.lakes_enabled = true;
+        // A constant lake field floods the entire bounded river survey. Its flat
+        // surface removes the falls; disabling lakes restores the shallow river lips.
+        lake_params.lake_frequency = 0.0f;
+        lake_params.lake_threshold = -4.0f;
+        lake_params.lake_depth = 50.0f;
+        lake_params.lake_max_carve = 200.0f;
+        auto river_params = lake_params;
+        river_params.lakes_enabled = false;
+        const Luminumbra::Systems::SHIELD_WorldSystem lake_world(
+            nullptr, nullptr, lake_params, 424242);
+        const Luminumbra::Systems::SHIELD_WorldSystem river_world(
+            nullptr, nullptr, river_params, 424242);
+        WaterfallDetectParams detection;
+        detection.half_extent = 64; // At most two 33 by 33 candidate scans per survey.
+        const auto lake_sites = Luminumbra::World::DetectWaterfalls(lake_world, detection);
+        const auto river_sites = Luminumbra::World::DetectWaterfalls(river_world, detection);
+        ASSERT_TRUE(lake_sites.empty());
+        ASSERT_FALSE(river_sites.empty());
+        ASSERT_EQ(lake_world.water_epoch(), river_world.water_epoch());
+        ASSERT_FALSE(MakeWaterfallDetectKey(lake_world, detection) ==
+                     MakeWaterfallDetectKey(river_world, detection));
+        const auto lake_hash = HashWaterfallSites(lake_sites);
+        const auto river_hash = HashWaterfallSites(river_sites);
+        for (const bool lake_first : {false, true}) {
+            SCOPED_TRACE(lake_first);
+            WaterfallSiteCache cache;
+            const auto& first = lake_first ? lake_world : river_world;
+            const auto& second = lake_first ? river_world : lake_world;
+            EXPECT_EQ(HashWaterfallSites(cache.sites_for(first, detection)),
+                      lake_first ? lake_hash : river_hash);
+            EXPECT_EQ(HashWaterfallSites(cache.sites_for(second, detection)),
+                      lake_first ? river_hash : lake_hash);
+            EXPECT_EQ(cache.cached_world_count(), 2u);
+            EXPECT_EQ(HashWaterfallSites(cache.sites_for(first, detection)),
+                      lake_first ? lake_hash : river_hash);
+            EXPECT_EQ(cache.cached_world_count(), 2u);
+        }
+    }
+}
+
+TEST(WaterfallDetection, ChangedClusteringReturnsFreshSurveyInsteadOfCachedSites) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    WaterfallDetectParams separate;
+    separate.half_extent = 64;
+    separate.min_crest_water_depth = 0.05f; // Isolate cache behaviour from the default change.
+    separate.cluster_radius = 0.0f;
+    const auto original = DetectWaterfalls(world, separate);
+    ASSERT_GT(original.size(), 1u);
+    auto merged = separate;
+    merged.cluster_radius = 1000.0f; // Larger than the entire bounded survey diagonal.
+    const auto fresh = DetectWaterfalls(world, merged);
+    ASSERT_EQ(fresh.size(), 1u);
+    ASSERT_NE(HashWaterfallSites(original), HashWaterfallSites(fresh));
+    WaterfallSiteCache cache;
+    EXPECT_EQ(HashWaterfallSites(cache.sites_for(world, separate)), HashWaterfallSites(original));
+    EXPECT_EQ(HashWaterfallSites(cache.sites_for(world, merged)), HashWaterfallSites(fresh));
+    EXPECT_EQ(cache.cached_world_count(), 2u);
+}
+
+TEST(WaterfallDetection, ResolvedTerrainSettingsRekeyCache) {
+    using namespace Luminumbra::Rendering;
+    const auto initial = ShallowRiverParams();
+    const Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, initial, 777);
+    WaterfallDetectParams detection;
+    detection.half_extent = 8; // Bound each cache probe to a 5 by 5 lattice.
+    const auto initial_key = MakeWaterfallDetectKey(world, detection);
+    std::array<Luminumbra::Systems::TerrainGenParams, 5> variants{
+        initial, initial, initial, initial, initial};
+    variants[0].height_offset += 10.0f;
+    variants[1].river_depth *= 2.0f;
+    variants[2].rivers_enabled = false;
+    variants[3].continental_spline[0][1] += 10.0f;
+    variants[4].temperature_frequency *= 2.0f;
+    for (std::size_t index = 0; index < variants.size(); ++index) {
+        SCOPED_TRACE(index);
+        const Luminumbra::Systems::SHIELD_WorldSystem changed(
+            nullptr, nullptr, variants[index], 777);
+        EXPECT_FALSE(initial_key == MakeWaterfallDetectKey(changed, detection));
+        WaterfallSiteCache cache;
+        const auto* original = &cache.sites_for(world, detection);
+        EXPECT_NE(&cache.sites_for(changed, detection), original);
+        EXPECT_EQ(cache.cached_world_count(), 2u);
+        EXPECT_EQ(&cache.sites_for(world, detection), original);
+    }
+    const Luminumbra::Systems::SHIELD_WorldSystem equivalent(nullptr, nullptr, initial, 777);
+    EXPECT_TRUE(initial_key == MakeWaterfallDetectKey(equivalent, detection));
+}
 
 template<typename Result, typename... Args>
 Result GLAPIENTRY IgnoreParticleCall(Args...) {
@@ -90,7 +793,23 @@ private:
             names[index] = Active()->fail_generation ? 0u : static_cast<GLuint>(index + 1);
     }
     static void GLAPIENTRY BindArray(GLuint) {}
-    static void GLAPIENTRY BindBuffer(GLenum, GLuint) {}
+    // At most 64 named buffers per capture, including repeated loads and particle
+    // rings. Unique names let in-place writes address the selected page too.
+    std::array<std::size_t, 64> m_page_bases{};
+    GLuint m_bound_buffer = 0;
+    GLuint m_next_buffer = 1;
+    static void GLAPIENTRY GenBuffers(GLsizei count, GLuint* names) {
+        for (GLsizei index = 0; index < count; ++index) {
+            ASSERT_LT(Active()->m_next_buffer, Active()->m_page_bases.size());
+            names[index] = Active()->fail_generation ? 0u : Active()->m_next_buffer++;
+        }
+    }
+    static void GLAPIENTRY BindBuffer(GLenum, GLuint name) {
+        Active()->m_bound_buffer = name;
+        if (name != 0 && name < Active()->m_page_bases.size()) {
+            Active()->current_page_base = Active()->m_page_bases[name];
+        }
+    }
     static void GLAPIENTRY Attribute(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*) {}
     static void GLAPIENTRY Enable(GLuint) {}
     static GLboolean GLAPIENTRY IsObject(GLuint) {
@@ -102,6 +821,8 @@ private:
         ASSERT_GE(bytes, 0);
         ASSERT_LE(bytes, static_cast<GLsizeiptr>(64 * 1024));
         Active()->current_page_base = Active()->received.size();
+        ASSERT_LT(Active()->m_bound_buffer, Active()->m_page_bases.size());
+        Active()->m_page_bases[Active()->m_bound_buffer] = Active()->current_page_base;
         const auto count = static_cast<std::size_t>(bytes) / sizeof(float);
         ASSERT_LE(Active()->received.size(), 1000u * 72u - count);
         Active()->received.resize(Active()->received.size() + count);
@@ -124,7 +845,7 @@ private:
         Active()->deleted_arrays += static_cast<unsigned>(count);
     }
     ReplaceEntryPoint<PFNGLGENVERTEXARRAYSPROC> m_gen_arrays{glad_glGenVertexArrays, Gen};
-    ReplaceEntryPoint<PFNGLGENBUFFERSPROC> m_gen_buffers{glad_glGenBuffers, Gen};
+    ReplaceEntryPoint<PFNGLGENBUFFERSPROC> m_gen_buffers{glad_glGenBuffers, GenBuffers};
     ReplaceEntryPoint<PFNGLBINDVERTEXARRAYPROC> m_bind_array{glad_glBindVertexArray, BindArray};
     ReplaceEntryPoint<PFNGLBINDBUFFERPROC> m_bind_buffer{glad_glBindBuffer, BindBuffer};
     ReplaceEntryPoint<PFNGLBUFFERDATAPROC> m_data{glad_glBufferData, Data};
@@ -188,6 +909,127 @@ TEST(WaterfallAdoption, UploadIsBoundedAndRetainsEveryVertexInOrder) {
     pass.destroy_geometry();
     EXPECT_EQ(capture.deleted_buffers, 5u);
     EXPECT_EQ(capture.deleted_arrays, 5u);
+}
+
+void ExpectSheetUniformsMatchUploadedTop(const WaterfallPass& pass,
+                                         std::size_t index,
+                                         float top_y) {
+    const auto uniforms = pass.sheet_uniforms(index);
+    EXPECT_FLOAT_EQ(uniforms.crest_y, top_y);
+    EXPECT_FLOAT_EQ(uniforms.crest_y, pass.sheet_diagnostic(index).top_y);
+    EXPECT_NE(uniforms.crest_y, pass.waterfall_sites()[index].crest.y);
+    EXPECT_FLOAT_EQ(uniforms.foot_y, pass.waterfall_sites()[index].foot.y);
+    EXPECT_FLOAT_EQ(uniforms.live_factor, pass.sheet_diagnostic(index).live_factor);
+}
+
+void ExpectMissingSheetUniforms(const WaterfallPass& pass, std::size_t index) {
+    EXPECT_FLOAT_EQ(pass.sheet_uniforms(index).crest_y, 0.0f);
+    EXPECT_FLOAT_EQ(pass.sheet_uniforms(index).foot_y, 0.0f);
+    EXPECT_FLOAT_EQ(pass.sheet_uniforms(index).live_factor, 0.0f);
+}
+
+void ExpectAdoptedSheetUniforms(const WaterfallPass& pass, const std::vector<float>& vertices) {
+    const auto count = pass.waterfall_sites().size();
+    ASSERT_EQ(vertices.size(), count * 72);
+    for (std::size_t index = 0; index < count; ++index) {
+        ExpectSheetUniformsMatchUploadedTop(pass, index, vertices[index * 72 + 1]);
+        EXPECT_FLOAT_EQ(pass.sheet_uniforms(index).live_factor, 0.0f);
+    }
+    ExpectMissingSheetUniforms(pass, count);
+    ExpectMissingSheetUniforms(pass, std::numeric_limits<std::size_t>::max());
+}
+
+TEST(WaterfallAdoption, TopUpdatesBoundVisitsPreservePagesAndFollowGridTransitions) {
+    UploadCapture capture;
+    WaterfallPass pass;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    constexpr std::size_t kSiteCount = 230; // Cross the 227-site page boundary.
+    constexpr std::size_t kUpdateFrames = (kSiteCount + 15) / 16;
+    const float bed = world.GetTerrainHeightAt(0.5f, 0.5f);
+    auto geometry = Geometry(kSiteCount);
+    for (auto& site : geometry.sites) {
+        site.crest = {0.5f, bed + 3.82f, 0.5f};
+    }
+    auto expected = geometry.vertices;
+    pass.begin_adoption(std::move(geometry));
+    // Adoption already owns the uploaded top, even before a liveness update.
+    ExpectAdoptedSheetUniforms(pass, expected);
+    pass.update_liveness(world, nullptr); // Partial adoption must not touch GL storage.
+    EXPECT_TRUE(capture.writes.empty());
+    EXPECT_FALSE(pass.adopt_next(nullptr, {}));
+    ASSERT_TRUE(pass.adopt_next(nullptr, {}));
+    ASSERT_EQ(capture.allocations, 2u);
+    const auto expect_updates = [&](float target) {
+        const auto writes_before = capture.writes.size();
+        for (std::size_t frame = 0; frame < kUpdateFrames; ++frame) {
+            const auto previous = capture.writes.size();
+            pass.update_liveness(world, nullptr);
+            EXPECT_LE(capture.writes.size() - previous, 16u * 3u);
+        }
+        EXPECT_EQ(capture.writes.size() - writes_before, kSiteCount * 3u);
+        for (std::size_t index = 0; index < kSiteCount; ++index) {
+            EXPECT_FLOAT_EQ(pass.sheet_diagnostic(index).top_y, target);
+            ExpectSheetUniformsMatchUploadedTop(pass, index, target);
+            for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
+                expected[index * 72 + vertex * 6 + 1] = target;
+            }
+        }
+        EXPECT_EQ(capture.received, expected); // Includes every foot, pool and normal component.
+        EXPECT_EQ(capture.allocations, 2u);    // In-place writes never allocate GL storage.
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_updates(bed));
+    const auto expect_quiet = [&] {
+        const auto previous = capture.writes.size();
+        for (std::size_t frame = 0; frame < kUpdateFrames; ++frame) {
+            pass.update_liveness(world, nullptr);
+        }
+        EXPECT_EQ(capture.writes.size(), previous);
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_quiet());
+    Luminumbra::Systems::WaterSystem water(nullptr, &world);
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(0, 0, 0));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    ASSERT_TRUE(world.debug_water_grid_at(0.5f, 0.5f));
+    std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), bed + 0.04f);
+    ASSERT_NO_FATAL_FAILURE(expect_updates(bed + 0.04f)); // Grid flip updates even below 5 cm.
+    ASSERT_NO_FATAL_FAILURE(expect_quiet());
+    std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), bed + 0.08f);
+    ASSERT_NO_FATAL_FAILURE(expect_quiet()); // Compare against the last uploaded surface.
+    std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), bed + 0.101f);
+    ASSERT_NO_FATAL_FAILURE(expect_updates(bed + 0.101f));
+    std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), bed - 1.0f);
+    ASSERT_NO_FATAL_FAILURE(expect_updates(bed)); // Live surfaces below the bed clamp to it.
+    chunk->has_water_sim.store(false);
+    ASSERT_NO_FATAL_FAILURE(expect_updates(bed)); // Losing a grid is still one state change.
+    ASSERT_NO_FATAL_FAILURE(expect_quiet());
+    pass.destroy_geometry();
+    EXPECT_FLOAT_EQ(pass.sheet_diagnostic(0).top_y, 0.0f);
+    for (const auto index : {std::size_t{0}, kSiteCount, std::numeric_limits<std::size_t>::max()}) {
+        ExpectMissingSheetUniforms(pass, index);
+    }
+    pass.update_liveness(world, nullptr);
+    EXPECT_TRUE(pass.adopt_next(nullptr, {}));
+    auto supported_geometry = Geometry(1);
+    supported_geometry.sites[0].crest = {0.5f, bed + 3.82f, 0.5f};
+    for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
+        supported_geometry.vertices[vertex * 6 + 1] = bed;
+    }
+    pass.begin_adoption(std::move(supported_geometry));
+    ASSERT_TRUE(pass.adopt_next(nullptr, {}));
+    const auto writes_after_adoption = capture.writes.size();
+    pass.update_liveness(world, nullptr);
+    pass.update_liveness(world, nullptr);
+    EXPECT_EQ(capture.writes.size(), writes_after_adoption);
+    EXPECT_FLOAT_EQ(pass.sheet_diagnostic(0).top_y, bed);
+    pass.destroy_geometry();
 }
 
 TEST(WaterfallAdoption, CancelDuringUploadReleasesObjectsAndCanRestart) {
@@ -256,7 +1098,7 @@ TEST(WaterfallAdoption, SameSeedAndEpochWithDifferentPresetResurveysSites) {
             "features": {
                 "caves_enabled": false, "cave_frequency": 0.02,
                 "rivers_enabled": true, "river_pv_min": -0.5, "river_pv_max": -0.49,
-                "river_max_carve": 0.0
+                "river_max_carve": 1.0
             }
         }
     })");
@@ -274,6 +1116,24 @@ TEST(WaterfallAdoption, SameSeedAndEpochWithDifferentPresetResurveysSites) {
     WaterfallPass pass;
     auto wet_geometry = pass.build_geometry(wet_world);
     ASSERT_FALSE(wet_geometry.sites.empty());
+    using namespace Luminumbra::Rendering;
+    WaterfallDetectParams defaults;
+    auto strict = defaults;
+    strict.min_crest_water_depth = 0.25f; // Explicit full-depth probe; admission defaults to 5 cm.
+    auto submillimetre_change = defaults;
+    submillimetre_change.min_crest_water_depth += 0.0001f;
+    const auto default_key = MakeWaterfallDetectKey(wet_world, defaults);
+    EXPECT_EQ(default_key.min_crest_water_depth_bits, std::bit_cast<std::uint32_t>(0.05f));
+    EXPECT_FALSE(default_key == MakeWaterfallDetectKey(wet_world, submillimetre_change));
+    EXPECT_FALSE(default_key == MakeWaterfallDetectKey(wet_world, strict));
+    WaterfallSiteCache cache;
+    const auto default_hash = HashWaterfallSites(cache.sites_for(wet_world, defaults));
+    EXPECT_EQ(default_hash, HashWaterfallSites(wet_geometry.sites));
+    EXPECT_EQ(default_hash, HashWaterfallSites(DetectWaterfalls(wet_world, defaults)));
+    EXPECT_EQ(default_hash, HashWaterfallSites(cache.sites_for(wet_world, defaults)));
+    strict.min_crest_water_depth = 10000.0f;
+    EXPECT_TRUE(cache.sites_for(wet_world, strict).empty());
+    EXPECT_EQ(cache.cached_world_count(), 2u);
     ASSERT_EQ(pass.waterfall_cache().cached_world_count(), 1u);
     const auto* wet_sites = &pass.waterfall_sites(wet_world);
     pass.begin_adoption(std::move(wet_geometry));
@@ -510,6 +1370,7 @@ TEST(WaterfallAdoption, CancellationBeforeAdoptionPreservesOldSpray) {
 
     Luminumbra::Systems::TerrainGenParams params;
     params.rivers_enabled = false;
+    params.lakes_enabled = false; // This cancellation fixture intentionally prepares no sites.
     const Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 123);
     auto pending = pass.build_geometry(world);
     particles.rebuild_emitter_descriptors(123, 0);

@@ -57,8 +57,8 @@ share tag numbers. There are no assigned due dates or invented completion percen
 - **Qualification:** Complete native render qualification, the ladder horizon gate,
   authoritative ground/high/cave-air poses and fixed-view workloads, cave-walk and
   edited-world traversal producers, and outstanding acceptance capture/pinning are
-  deferred to v0.3.1. Current-candidate Windows results are pending native verification; the owner
-  runs the required release smoke on Windows.
+  deferred to v0.3.1. Current-candidate Windows results are pending native verification;
+  gate 6 uses the automated native Windows smoke described in `tools/release/README.md`.
   These obligations are not recorded as passed. The five-tier contract retains
   16,384 m outer coverage and qualification within 32 km of the origin. Quality
   (1.0) and Performance (0.67), at 3840×1600 and 3440×1440, retain the p99
@@ -73,9 +73,9 @@ share tag numbers. There are no assigned due dates or invented completion percen
   release carries no uploaded assets: no SBOM, no checksums, no build attestation, and
   no independent release-download verification. Attaching those artifacts and
   verifying the download remain open under issues #70 and #119. The v0.3.1 tag is also
-  source-only; it waits on the native acceptance checklist (the owner Windows smoke:
-  launch the client, create a world, edit, save, quit, reload and confirm the edit
-  persists, then the server smoke; native captures; and the packaged checks tracked by
+  source-only; it waits on the native acceptance checklist (the automated Windows
+  smoke: boot the menu, create a world, sweep time of day, edit, save, quit, reload
+  and confirm persistence with clean shutdown; native captures; and the packaged checks tracked by
   the open v0.3.1 issues) and on all required CI checks green on the release commit.
   None of these checks is reported as passed here; see the
   [acceptance record](v0.3-acceptance.md) for the full gate.
@@ -232,8 +232,8 @@ section.
 Complete native render qualification, the ladder horizon gate, authoritative
 ground/high/cave-air poses and fixed-view workloads, cave-walk and edited-world
 traversal producers, and outstanding acceptance capture/pinning are deferred to v0.3.1.
-Current-candidate Windows results are pending native verification; the owner runs the required
-release smoke on Windows. The v0.3.1 tag is source-only and waits on that native
+Current-candidate Windows results are pending native verification; gate 6 uses the
+automated native Windows smoke described in `tools/release/README.md`. The v0.3.1 tag is source-only and waits on that native
 checklist.
 
 Performance work to ship regional continuation on by default is planned for v0.4.0 as

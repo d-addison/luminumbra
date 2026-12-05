@@ -86,7 +86,7 @@ bool HasFarSubmissionAccess(const std::string& source) {
     static const std::regex forbidden(
         R"(\b(m_far_world|m_farlod)\b|)"
         R"(\b(FarWorldRenderer|FarLodSystem)\b|)"
-        R"(\b(far_world_renderer|legacy_far_compatibility|submit_ladder|SubmitSelectedFarWorld|DrawFarVolumeGpu)\s*\()");
+        R"(\b(far_world_renderer|legacy_far_compatibility|submit_ladder|SubmitSelectedFarWorld|DrawFarVolumeGpu|DrawOwnedFarDrawRecords|DrawOwnedPooledTileRecord)\s*\()");
     return std::regex_search(source, forbidden);
 }
 
@@ -773,7 +773,7 @@ TEST(FarWorldPositionContract, EveryGbufferDepthWriterConsumesTheSharedLadderPro
 }
 
 TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
-    const std::string source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
     ExpectContains(source, "float lowCov = cloudCoverageAt(viewDir.xz * tEnter)");
@@ -784,7 +784,7 @@ TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
 }
 
 TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteForTheDisc) {
-    const auto source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const auto source = ReadShader("res/shaders/skybox.frag");
     const auto main = ExtractBlock(source, "void main()");
     const auto clouds = ExtractBlock(source, "vec3 renderClouds(");
     ExpectContains(clouds, "dot(cloudColor, lumaWeights)");
@@ -812,7 +812,7 @@ TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteF
 }
 
 TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
-    const std::string source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
     const std::string stars =
@@ -830,7 +830,7 @@ TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
 }
 
 TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizon) {
-    const auto source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const auto source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
     ExpectContains(source, "uniform float u_skyTwilight = 0.0;");
     ExpectContains(source, "uniform float u_skyTwilightWarmth = 0.0;");
@@ -841,8 +841,12 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
     ExpectContains(floor, "vec3(0.004, 0.009, 0.028)");
 
     const auto main = ExtractBlock(source, "void main()");
-    EXPECT_EQ(main.find("vec3(0.006, 0.012, 0.03), vec3(0.002, 0.004, 0.012)"), std::string::npos);
+    EXPECT_EQ(source.find("vec3(0.006, 0.012, 0.03)"), std::string::npos);
+    EXPECT_EQ(source.find("vec3(0.002, 0.004, 0.012)"), std::string::npos);
     ExpectContains(main, "vec3 nightFloor = nightSkyFloor(viewDir);");
+    ExpectContains(main,
+                   "skyColor = (daylightSky * dayFactor * solarVisibility + nightFloor * "
+                   "nightFactor) * u_atmosDensity;");
     const auto twilight_pos =
         main.find("skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;");
     const auto stars_pos = main.find("skyColor += renderStars(viewDir, nightFactor);");
@@ -860,6 +864,7 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
     ExpectContains(glow, "if (viewLen > 1e-4 && sunLen > 1e-4)");
     ExpectContains(glow, "0.12 + 0.88 * az * az * az");
     ExpectContains(glow, "1.0 - smoothstep(-0.25, 0.65, viewDir.y)");
+    ExpectContains(glow, "vec3 cool = vec3(0.030, 0.040, 0.110);");
     ExpectContains(main, "float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);");
     ExpectContains(main, "duskWarm, lowSunAmount");
     ExpectContains(main, "pow(max(0.0, moonDot), 48.0)");
@@ -1804,6 +1809,8 @@ TEST(FarWorldShadowContract, SubmissionPredicateAllowsReplayStateAndRejectsDrawA
              "input.submit_ladder (prepare);",
              "SubmitSelectedFarWorld (input, prepare);",
              "DrawFarVolumeGpu (allocation, driver);",
+             "driver.DrawOwnedFarDrawRecords();",
+             "driver.DrawOwnedPooledTileRecord(slot, 3, 0);",
              "FarWorldRenderer::Submit(camera, prepare);",
              "FarLodSystem \n\t:: draw();",
              "FarLodSystem \t:: draw();",
