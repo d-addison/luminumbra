@@ -262,13 +262,14 @@ TEST(SocialIdentityOrder, InvalidOrDuplicateAdmissionLeavesEverySocialFieldUncha
                     : invalid == 2 ? std::uint64_t{1} << 63
                     : invalid == 3 ? kFirstId
                                    : UINT64_MAX;
-            if (system == 0)
+            if (system == 0) {
                 EXPECT_THROW(ai::RunHerdAlarmOnTick(registry, Luminumbra::SECONDS_PER_TICK),
                              std::logic_error);
-            else if (system == 1)
+            } else if (system == 1) {
                 EXPECT_THROW(ai::RunPredatorPackOnTick(registry, 0), std::logic_error);
-            else
+            } else {
                 EXPECT_THROW(ai::RunTerritoryOnTick(registry), std::logic_error);
+            }
             for (const auto entity : {first, second}) {
                 EXPECT_FLOAT_EQ(registry.get<Comp::AlarmComponent>(entity).level, 0.75f);
                 EXPECT_EQ(registry.get<Comp::TerritoryComponent>(entity).established, 0u);
