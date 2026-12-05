@@ -2159,6 +2159,8 @@ luminumbra_configure_first_party_target(gamepad_input_test)
 
 # Gamepad frames through the real PlayerController (hidden no-API window, no physics).
 add_executable(gamepad_player_controller_test client/gamepad_player_controller_test.cpp)
+target_include_directories(gamepad_player_controller_test PRIVATE
+    ../src ../src/luminumbra_client)
 target_link_libraries(gamepad_player_controller_test PRIVATE gtest_main luminumbra_client)
 
 # CPU-only ImGui acceptance compiles the pinned core directly, without GL backends
