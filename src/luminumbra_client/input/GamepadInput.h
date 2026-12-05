@@ -13,6 +13,11 @@
 // replays when a capturing surface closes, and a stick pushed through a capture must
 // return to centre before it moves the player again.
 //
+// The single exception is dismissal. When the host reports that a closable gameplay screen
+// (the Codex) owns input, a fresh press of the screen's toggle button or of B raises
+// GamepadFrame::dismiss_screen, which the host routes to the same UI-owner close path the
+// keyboard uses. No action, stick or trigger is released by it.
+//
 // Gamepad input reaches the simulation only through the existing PlayerController
 // command path (PlayerReplayInputFrame and the per-action press handlers).
 //
@@ -74,8 +79,9 @@ using GamepadActionSet = std::bitset<kInputActionCount>;
 // kGamepadPhysicalButtonCount are ignored (triggers are derived from the axes).
 struct GamepadRawState {
     bool connected = false;
-    // Identifies the physical device. A change while connected is treated as a
-    // disconnect followed by a connect.
+    // Identifies one connection of a physical device. A change while connected is treated
+    // as a disconnect followed by a connect, so it must also change when a slot is vacated
+    // and re-assigned to another pad between two polls.
     int device_id = -1;
     GamepadButtonSet buttons;
     std::array<float, kGamepadAxisCount> axes{};
@@ -125,10 +131,12 @@ private:
 
 // Whether gameplay input is currently allowed, as decided by the keyboard ownership
 // router. `revision` changes whenever ownership changes, including a surface that opens
-// and closes between two polls.
+// and closes between two polls. `dismissible_screen_open` is true while a gameplay screen
+// that a controller must be able to close (the Codex) is what blocks gameplay.
 struct GamepadGate {
     bool gameplay_allowed = true;
     std::uint64_t revision = 0;
+    bool dismissible_screen_open = false;
 };
 
 struct GamepadFrame {
@@ -144,6 +152,9 @@ struct GamepadFrame {
     float look_y = 0.0f;
     float left_trigger = 0.0f;
     float right_trigger = 0.0f;
+    // A fresh press of the screen toggle button or B while the gate reported an open
+    // dismissible screen and gameplay was blocked. Never set while gameplay is allowed.
+    bool dismiss_screen = false;
     // Actions whose bound button is held, and the subset that went down in this poll.
     GamepadActionSet held;
     GamepadActionSet pressed;
@@ -175,6 +186,8 @@ public:
     }
 
 private:
+    GamepadButtonSet DismissButtons() const;
+
     IGamepadBackend& m_backend;
     GamepadConfig m_config;
     GamepadBindings m_bindings;
@@ -184,6 +197,9 @@ private:
     bool m_haveRevision = false;
     GamepadButtonSet m_triggerDown;
     GamepadButtonSet m_previous;
+    // Physical buttons (including digital triggers) down at the previous poll, kept across
+    // blocked polls so a screen can be dismissed on a fresh press only.
+    GamepadButtonSet m_dismissHeld;
     GamepadButtonSet m_quarantined;
     bool m_leftStickQuarantined = false;
     bool m_rightStickQuarantined = false;

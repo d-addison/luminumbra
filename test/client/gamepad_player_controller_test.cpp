@@ -1,6 +1,8 @@
 // Gamepad frames reach the player only through the existing PlayerController command
 // path (press handlers and PlayerReplayInputFrame), and the whole chain obeys the
 // keyboard ownership router. Uses a hidden window without a GL context and no physics.
+#include "app/ClientAppContext.h"
+#include "app/InputCallbacks.h"
 #include "app/UiInputRouter.h"
 #include "input/GamepadGate.h"
 #include "input/GamepadInput.h"
@@ -218,6 +220,69 @@ TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfter
     backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::DpadUp));
     step(0.1f);
     EXPECT_TRUE(player->photo_mode_active());
+}
+
+// The frame loop main_client runs around the Codex: the router reflects the Codex at the top
+// of each frame, the pad is polled through that gate with the Codex flag, a dismissal closes
+// it through the shared close path, and a toggle press is consumed as the Codex overlay does.
+TEST_F(GamepadPlayerController, ControllerClosesTheCodexItOpenedWhileOtherActionsStaySuppressed) {
+    ScriptedBackend backend;
+    backend.state.connected = true;
+    backend.state.device_id = 0;
+    GamepadInput pad(backend);
+    App::UiInputRouter router;
+    App::ClientAppContext app;
+    const auto frame_step = [&]() {
+        App::UiInputOwnership ownership;
+        ownership.in_world = true;
+        ownership.rml_interaction = app.hud.codexOpen;
+        router.SetOwnership(ownership);
+        const GamepadFrame frame = pad.Poll(Input::MakeGamepadGate(router, app.hud.codexOpen));
+        if (frame.dismiss_screen && app.hud.codexOpen)
+            App::CloseCodexScreen(app, nullptr);
+        player->ApplyGamepadFrame(frame, 0.016f);
+        if (player->consume_codex_toggle())
+            app.hud.codexOpen = !app.hud.codexOpen;
+        player->Update(0.016f);
+    };
+    const auto set = [&](GamepadButton button, bool down) {
+        backend.state.buttons.set(static_cast<std::size_t>(button), down);
+    };
+    frame_step();
+    ASSERT_FALSE(app.hud.codexOpen);
+
+    set(GamepadButton::DpadDown, true);
+    frame_step();
+    ASSERT_TRUE(app.hud.codexOpen);
+
+    // Holding the opening press does not close it; nothing else reaches the player.
+    frame_step();
+    EXPECT_TRUE(app.hud.codexOpen);
+    set(GamepadButton::A, true);
+    set(GamepadButton::DpadUp, true);
+    backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 1.0f;
+    frame_step();
+    EXPECT_TRUE(app.hud.codexOpen);
+    EXPECT_FALSE(player->CaptureReplaySnapshot().wantsToJump);
+    EXPECT_FALSE(player->photo_mode_active());
+    set(GamepadButton::A, false);
+    set(GamepadButton::DpadUp, false);
+    backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 0.0f;
+
+    set(GamepadButton::DpadDown, false);
+    frame_step();
+    EXPECT_TRUE(app.hud.codexOpen);
+    set(GamepadButton::DpadDown, true);
+    frame_step();
+    EXPECT_FALSE(app.hud.codexOpen);
+    // Still held after closing: it must not reopen it.
+    frame_step();
+    EXPECT_FALSE(app.hud.codexOpen);
+    set(GamepadButton::DpadDown, false);
+    frame_step();
+    set(GamepadButton::DpadDown, true);
+    frame_step();
+    EXPECT_TRUE(app.hud.codexOpen);
 }
 } // namespace
 } // namespace Luminumbra::Client

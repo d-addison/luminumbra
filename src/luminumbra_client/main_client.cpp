@@ -5828,8 +5828,15 @@ int main(int argc, char* argv[]) {
                            g_playerController && !benchmark_v4 && advance_frame_simulation) {
                     g_playerController->SetLiveInputGate(
                         [&](int key) { return uiInputRouter.GameplayKeyAllowed(key); });
-                    const auto gamepadFrame = gamepadInput.Poll(
-                        Luminumbra::Client::Input::MakeGamepadGate(uiInputRouter));
+                    const auto gamepadFrame =
+                        gamepadInput.Poll(Luminumbra::Client::Input::MakeGamepadGate(
+                            uiInputRouter, g_app.hud.codexOpen));
+                    if (gamepadFrame.dismiss_screen && g_app.hud.codexOpen) {
+                        // The Codex owns input, so gameplay presses are suppressed; the pad
+                        // closes it through the same UI-owner path as the keyboard.
+                        CloseCodexScreen(g_app, g_uiManager.get());
+                        RefreshInputOwnership(window);
+                    }
                     if (gamepadFrame.connected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad connected ({} backend)",
                                              gamepadInput.BackendName());

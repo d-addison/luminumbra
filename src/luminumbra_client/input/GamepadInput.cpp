@@ -82,6 +82,14 @@ GamepadInput::GamepadInput(IGamepadBackend& backend, GamepadConfig config, Gamep
     , m_config(config)
     , m_bindings(bindings) {}
 
+GamepadButtonSet GamepadInput::DismissButtons() const {
+    GamepadButtonSet buttons;
+    buttons.set(Index(GamepadButton::B));
+    if (const auto toggle = m_bindings.Get(InputAction::ToggleCodex))
+        buttons.set(Index(*toggle));
+    return buttons;
+}
+
 GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     GamepadFrame frame;
     const GamepadRawState raw = m_backend.Poll();
@@ -94,6 +102,7 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     if (m_connected && (!connected || swapped)) {
         frame.disconnected_event = true;
         m_previous.reset();
+        m_dismissHeld.reset();
         m_quarantined.reset();
         m_triggerDown.reset();
         m_leftStickQuarantined = false;
@@ -130,6 +139,13 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
         m_triggerDown.set(bit, now);
         down.set(bit, now);
     }
+
+    // Dismissal is the one thing a blocked gate still lets through, and only as a fresh press:
+    // buttons already held when the screen opened (or the pad appeared) never count.
+    const GamepadButtonSet dismiss_edges = down & DismissButtons() & ~m_dismissHeld;
+    m_dismissHeld = down;
+    if (!fresh && gate.dismissible_screen_open && !gate.gameplay_allowed && dismiss_edges.any())
+        frame.dismiss_screen = true;
 
     // A fresh device starts with everything it already holds quarantined, and so does any
     // ownership change (or capture) since the previous poll.
