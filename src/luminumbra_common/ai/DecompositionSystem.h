@@ -38,6 +38,7 @@
 #include "../components/DecayComponents.h"
 #include "../components/MortalComponents.h"
 #include "CreatureTickAdmission.h"
+#include "LifespanSystem.h"
 
 namespace luminumbra::ai {
 
@@ -130,31 +131,25 @@ inline void AdvanceParticipants(entt::registry& reg,
                                 const ::Luminumbra::world::RegionConsumerGate& gate,
                                 DecompositionStats& stats,
                                 bool use_elapsed) {
-    for (auto next = ents.begin(); next != ents.end();) {
-        const auto current = next++;
-        const auto e = *current;
-        // Only an owned, mutable roster can retire entries. Borrowed detached
-        // candidates leave the live roster intact until successful publication.
-        const auto retire = [&] {
-            if constexpr (std::is_same_v<Participants, std::set<entt::entity>>) {
-                ents.erase(current);
-            }
-        };
+    // Explicit candidate-path selection; shipping registries never install the context.
+    auto* traversal = reg.ctx().find<SimulationTraversalContext>();
+    // Advances one participant. Returns true when it should leave an owned live roster:
+    // it is gone, already finished, or reached full decomposition in this call.
+    const auto advance = [&](entt::entity e) {
         ++stats.visited;
         auto* decay = reg.try_get<Comp::DecayComponent>(e);
         if (!decay || decay->fully_decomposed != 0) {
-            retire();
-            continue; // A detached candidate can omit a live participant.
+            return true; // A detached candidate can omit a live participant.
         }
         const bool captured = admission && reg.all_of<Comp::CreatureComponent>(e);
         const bool allowed = captured ? admission->Allows(e) : gate.Allows(e);
         if (!allowed) {
-            continue;
+            return false;
         }
         const auto ticks =
             use_elapsed ? (captured ? admission->ElapsedTicks(e) : gate.ElapsedTicks(e)) : 1u;
         if (ticks == 0) {
-            continue;
+            return false;
         }
         auto& dc = *decay;
 
@@ -162,7 +157,7 @@ inline void AdvanceParticipants(entt::registry& reg,
         // divide-by-zero and keeps the contract: a 0-duration corpse releases its full load at
         // once). A live entity still must not advance.
         if (!DecompIsDead(reg, e))
-            continue; // LIVE -> does not decay.
+            return false; // LIVE -> does not decay.
 
         // The pre-tick cumulative release for this corpse (already accounted in the component).
         const std::uint32_t prev_total = dc.nutrient_released_milli;
@@ -194,7 +189,40 @@ inline void AdvanceParticipants(entt::registry& reg,
         if (dc.decay_ticks >= dc.decay_duration) {
             dc.fully_decomposed = 1;
             ++stats.finished;
-            retire();
+        }
+        if (traversal) {
+            traversal->PublishDecay({.id = reg.get<Comp::SimulationIdentityComponent>(e).id,
+                                     .released_milli = new_total - prev_total,
+                                     .finished = dc.fully_decomposed != 0});
+        }
+        return dc.fully_decomposed != 0;
+    };
+
+    if (traversal) {
+        // Stage only this roster, validate and order it by session identity, and reserve
+        // the event buffer before the first component write.
+        auto& staged = traversal->BeginParticipants();
+        for (const auto e : ents)
+            staged.push_back(e);
+        traversal->OrderParticipants(reg);
+        traversal->BeginDecay(staged.size());
+        for (const auto e : staged) {
+            // Only an owned, mutable roster can retire entries. Borrowed detached
+            // candidates leave the live roster intact until successful publication.
+            if (advance(e)) {
+                if constexpr (std::is_same_v<Participants, std::set<entt::entity>>) {
+                    ents.erase(e);
+                }
+            }
+        }
+        return;
+    }
+    for (auto next = ents.begin(); next != ents.end();) {
+        const auto current = next++;
+        if (advance(*current)) {
+            if constexpr (std::is_same_v<Participants, std::set<entt::entity>>) {
+                ents.erase(current);
+            }
         }
     }
 }
