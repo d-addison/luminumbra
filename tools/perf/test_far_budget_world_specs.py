@@ -155,14 +155,22 @@ class WorldSpecs(unittest.TestCase):
                 (blocked if reasons else ready).append(cell)
                 self.assertEqual(cell['state'], 'incomplete')
                 self.assertNotIn('metrics', cell)
+                # A world is offered exactly when the matrix leaves it unblocked.
+                self.assertEqual(bool(reasons), world['blocked_by'] is not None)
                 if reasons:
-                    self.assertEqual(world['id'], 'edited')
+                    self.assertIn(world['blocked_by'], reasons)
+                if world['id'] == 'edited':
                     self.assertTrue(all('issue #132' in reason for reason in reasons))
                     with self.assertRaisesRegex(ValueError, 'issue #132'):
                         budget.evaluate({}, index['matrix'], cell, world)
-            self.assertEqual(len(ready), 24)
-            self.assertEqual(len(blocked), 8)
-            self.assertEqual({c['world'] for c in ready}, {'default', 'mountains', 'cave-dense'})
+            worlds = index['matrix']['worlds']
+            per_world = len(index['cells']) // len(worlds)
+            open_worlds = {w['id'] for w in worlds if w['blocked_by'] is None}
+            self.assertEqual(len(ready), per_world * len(open_worlds))
+            self.assertEqual(len(blocked), per_world * (len(worlds) - len(open_worlds)))
+            self.assertEqual({c['world'] for c in ready}, open_worlds)
+            self.assertIn('default', open_worlds)
+            self.assertNotIn('edited', open_worlds)
 
     def test_edit_grammar_accepts_sequences_and_refuses_invalid_actions(self):
         world = budget.load_matrix()['worlds'][3]
