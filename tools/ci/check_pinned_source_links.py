@@ -15,9 +15,12 @@ Commands aimed at that repository drop the caller's repository-selection variabl
 (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...), bind GIT_DIR to it explicitly and run
 from the checked clone's directory, so relative transport paths (core.sshCommand,
 credential helpers, certificate files) resolve as they do in the clone. The clone's
-repository-level transport settings (local, worktree and command scope) are replayed
-once into the scratch repository; system and global settings reach it by the usual
-inheritance and are not copied. Config values are never printed.
+effective transport listing (credentials, proxies, certificates; the selected remote's
+proxy and upload-pack renamed to origin's) is replayed once at command scope. The scratch
+repository reads no system or global configuration: every scope, include and conditional
+include is resolved by Git in the clone, and the full transport listing is replayed in
+Git's own order, empty resets included, so Git sees exactly the clone's sequence. Config
+values are never printed.
 Object probes never fetch implicitly, including in partial clones.
 Every path handed to Git is a literal pathspec, never a glob or magic pattern.
 """
@@ -111,9 +114,10 @@ def git(root, *arguments, network=False, alternate=None, config=(), scratch=Fals
     scratch=True is for the temporary store: every repository-selection variable
     of the caller (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY,
     GIT_COMMON_DIR, config injection, ...) is dropped and GIT_DIR is bound to
-    root, so nothing can redirect those commands into the checked clone. cwd is
-    the directory the process runs in, which decides what relative paths in the
-    configuration mean; it defaults to root.
+    root, so nothing can redirect those commands into the checked clone. System
+    and global configuration files are disabled; transport settings are replayed
+    from the clone instead. cwd is the directory the process runs in, which
+    decides how relative configuration paths resolve; it defaults to root.
     """
     environment = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
     # Link paths are names, never patterns: a directory called "*" or ":(top)x" must
@@ -127,6 +131,13 @@ def git(root, *arguments, network=False, alternate=None, config=(), scratch=Fals
         for name in [name for name in environment if name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
             del environment[name]
         environment["GIT_DIR"] = str(root)
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = os.devnull
+        environment["GIT_CONFIG_SYSTEM"] = os.devnull
+        # Keep HOME and XDG_CONFIG_HOME for SSH keys, ~ paths and credential stores.
+        # Git before 2.32 ignores GIT_CONFIG_GLOBAL: inherited global values then
+        # come first, and the full replay restores single values and empty resets.
+        # At worst, a multivalued entry is duplicated on those older versions.
     if not network:
         # Older Git ignores GIT_NO_LAZY_FETCH; block transports for probes too.
         environment["GIT_ALLOW_PROTOCOL"] = "none"
@@ -152,15 +163,11 @@ class ScratchStore:
     probes read this store as an alternate, and close() deletes it.
     """
 
-    # Transport settings of the checked clone (credentials, proxies) that a fresh
-    # repository would otherwise lack; the values travel by environment, not argv.
-    TRANSPORT = re.compile(r"^(http\.|credential\.|protocol\.|core\.sshcommand$)")
+    # Replay the clone's transport settings from every scope in order, since the
+    # scratch store reads no system/global files. Values travel by environment, not argv.
+    TRANSPORT = re.compile(r"^(http\.|credential\.|protocol\.|core\.(sshcommand|askpass|gitproxy)$|ssh\.variant$)")
     # Per-remote transport settings; they are copied to the scratch repository's origin.
     REMOTE_TRANSPORT = frozenset(("proxy", "proxyauthmethod", "uploadpack"))
-    # The scratch repository inherits system and global configuration by itself, so
-    # only the scopes it cannot see are replayed; forwarding the others would apply
-    # multivalued settings such as http.extraHeader twice.
-    REPLAYED_SCOPES = frozenset((b"local", b"worktree", b"command"))
 
     def __init__(self, root, remote):
         self.root = root
@@ -173,6 +180,7 @@ class ScratchStore:
 
     def _git(self, *arguments, **options):
         # Run from the checked clone so relative paths in its settings keep their meaning.
+        # System/global files are disabled; fetch supplies the clone's transport listing.
         return git(self.path, *arguments, scratch=True, cwd=self.root, **options)
 
     def _open(self):
@@ -189,32 +197,35 @@ class ScratchStore:
             return False
         return True
 
-    def _settings(self):
-        """Key/value pairs of the clone's repository-level configuration, in order."""
-        listed = git(self.root, "config", "-z", "--list", "--show-scope")
-        if listed.returncode == 0:
-            tokens = listed.stdout.split(b"\0")
-            records = [(tokens[index], tokens[index + 1]) for index in range(0, len(tokens) - 1, 2)]
-        else:  # Git before 2.26 cannot name scopes; the repository file is the one that matters.
-            listed = git(self.root, "config", "-z", "--list", "--local")
-            records = [(b"local", entry) for entry in listed.stdout.split(b"\0") if entry] \
-                if listed.returncode == 0 else []
-        for scope, entry in records:
-            if scope not in self.REPLAYED_SCOPES:
-                continue
-            key, separator, value = entry.decode(errors="replace").partition("\n")
-            # An entry with no value at all is the boolean true, not the empty string.
-            yield key, value if separator else "true"
+    @staticmethod
+    def _settings(listed):
+        """Key/value pairs of one `git config -z --list` result, in order."""
+        if listed.returncode != 0:
+            return
+        for entry in listed.stdout.split(b"\0"):
+            if entry:
+                key, separator, value = entry.decode(errors="replace").partition("\n")
+                # An entry with no value at all is the boolean true, not the empty string.
+                yield key, value if separator else "true"
+
+    def _transport(self, listed, remote):
+        """Transport settings of a listing, with remote's per-remote ones renamed to origin's."""
+        prefix = f"remote.{remote}."
+        for key, value in self._settings(listed):
+            if self.TRANSPORT.match(key):
+                yield key, value
+            elif key.startswith(prefix) and key[len(prefix):].lower() in self.REMOTE_TRANSPORT:
+                yield "remote.origin." + key[len(prefix):], value
 
     def _transport_config(self):
-        prefix = f"remote.{self.remote}."
-        config = []
-        for key, value in self._settings():
-            if self.TRANSPORT.match(key):
-                config.append((key, value))
-            elif key.startswith(prefix) and key[len(prefix):].lower() in self.REMOTE_TRANSPORT:
-                config.append(("remote.origin." + key[len(prefix):], value))
-        return config
+        """The clone's full ordered transport listing, for replay at command scope.
+
+        The clone's effective configuration (every scope, conditional includes and
+        worktree configuration resolved by Git itself, no scope reporting needed)
+        is replayed once, including empty resets. The scratch repository reads no
+        system/global files, so inherited and clone-only entries keep their order.
+        """
+        return list(self._transport(git(self.root, "config", "-z", "--list"), self.remote))
 
     def fetch(self, commit):
         """Fetch one commit and its trees; True only when Git reports success."""

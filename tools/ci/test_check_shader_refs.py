@@ -2,6 +2,7 @@
 """Deterministic tests and the live repository check for tools/ci/check_shader_refs.py."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import importlib.util
 import io
 import json
@@ -167,6 +168,14 @@ class AllowlistTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             MODULE.load_allowlist(root)
 
+    def test_an_allowlist_that_cannot_be_opened_is_reported_as_unreadable(self):
+        directory, root = repository({})
+        self.addCleanup(directory.cleanup)
+        with mock.patch.object(MODULE.os, "open", side_effect=PermissionError(errno.EACCES, "Permission denied")):
+            with self.assertRaises(ValueError) as caught:
+                MODULE.load_allowlist(root)
+        self.assertEqual(str(caught.exception), f"cannot read {ALLOWLIST}: Permission denied")
+
 
 class ScanTests(unittest.TestCase):
     def scan(self, files, allowed=()):
@@ -325,6 +334,69 @@ class ScanTests(unittest.TestCase):
         self.assertIn("stale entry 'real.frag' for docs/a.md (no longer a missing-shader mention)", joined)
         self.assertIn("stale entry 'ghost.frag' for docs/gone.md (file is gone)", joined)
 
+    def refuse_to_read(self, *blocked, error=None):
+        """Patch the open path so the named files cannot be read; every other file opens."""
+        real_open = MODULE.os.open
+        error = error or PermissionError(errno.EACCES, "Permission denied")
+
+        def opener(path, *args, **kwargs):
+            if Path(path).name in blocked:
+                raise error
+            return real_open(path, *args, **kwargs)
+
+        return mock.patch.object(MODULE.os, "open", side_effect=opener)
+
+    def test_unreadable_allowlisted_file_is_reported_and_not_called_stale(self):
+        files = {"docs/a.md": "ghost.frag\n", "docs/b.md": "ghost.frag\n"}
+        allowed = [entry("docs/a.md", "ghost.frag", "spare.vert"), entry("docs/b.md", "ghost.frag")]
+        for kind, error in (("denied", PermissionError(errno.EACCES, "Permission denied")),
+                            ("sharing", PermissionError(errno.EACCES, "The process cannot access the file "
+                                                                      "because it is being used by another process"))):
+            with self.subTest(kind=kind), self.refuse_to_read("a.md", error=error):
+                errors, stats = self.scan(files, allowed)
+                self.assertEqual(errors, [f"docs/a.md: cannot read file ({error.strerror}); not scanned"])
+                self.assertEqual(stats["files"], 1)  # only docs/b.md was scanned
+                self.assertNotIn("stale", "\n".join(errors))
+
+    def test_other_files_exemptions_are_still_validated_next_to_an_unreadable_one(self):
+        files = {"docs/a.md": "ghost.frag\n", "docs/b.md": "fine\n", "docs/c.md": "ghost.frag\n"}
+        allowed = [entry("docs/a.md", "ghost.frag"), entry("docs/b.md", "other.vert"),
+                   entry("docs/c.md", "ghost.frag"), entry("docs/gone.md", "missing.comp")]
+        with self.refuse_to_read("a.md"):
+            errors, _ = self.scan(files, allowed)
+        self.assertEqual(len(errors), 3)
+        self.assertCountEqual(errors, [
+            ALLOWLIST + ": stale entry 'missing.comp' for docs/gone.md (file is gone); remove it",
+            ALLOWLIST + ": stale entry 'other.vert' for docs/b.md (no longer a missing-shader mention); remove it",
+            "docs/a.md: cannot read file (Permission denied); not scanned"])
+
+    def test_unreadable_file_without_an_exemption_is_still_reported(self):
+        with self.refuse_to_read("a.md"):
+            errors, _ = self.scan({"docs/a.md": "ghost.frag\n"})
+        self.assertEqual(errors, ["docs/a.md: cannot read file (Permission denied); not scanned"])
+
+    def test_ignored_content_keeps_its_old_behaviour_next_to_an_unreadable_file(self):
+        files = {"docs/binary.md": "ghost.frag\0", "docs/locked.md": "ghost.frag\n"}
+        allowed = [entry("docs/binary.md", "ghost.frag"), entry("docs/locked.md", "ghost.frag")]
+        with self.refuse_to_read("locked.md"):
+            errors, stats = self.scan(files, allowed)
+        # Binary content is skipped silently, so its exemption is stale exactly as before;
+        # only the file that failed to read is exempt from that judgement.
+        self.assertEqual(errors, ["docs/locked.md: cannot read file (Permission denied); not scanned",
+                                  ALLOWLIST + ": stale entry 'ghost.frag' for docs/binary.md "
+                                              "(no longer a missing-shader mention); remove it"])
+        self.assertEqual(stats["files"], 0)
+
+    def test_main_reports_an_unreadable_file_as_a_failure(self):
+        directory, root = repository({"docs/a.md": "ghost.frag\n"}, [entry("docs/a.md", "ghost.frag")])
+        self.addCleanup(directory.cleanup)
+        out, err = io.StringIO(), io.StringIO()
+        with self.refuse_to_read("a.md"), redirect_stdout(out), redirect_stderr(err):
+            status = MODULE.main(["--root", str(root)])
+        self.assertEqual(status, 1)
+        self.assertIn("docs/a.md: cannot read file (Permission denied); not scanned", err.getvalue())
+        self.assertNotIn("stale", err.getvalue())
+
     def test_the_allowlist_file_is_not_scanned_for_names(self):
         errors, _ = self.scan({}, [entry("docs/a.md", "ghost.frag")])
         self.assertEqual([error for error in errors if "names shader" in error], [])
@@ -379,10 +451,34 @@ class ReadTextTests(unittest.TestCase):
             with mock.patch.object(MODULE.os, "fstat", return_value=original_info):
                 self.assertIsNone(MODULE.read_text(self.root, "docs/a.md"))
 
-    def test_unreadable_file_is_ignored(self):
-        with (mock.patch.object(MODULE.os, "open", side_effect=PermissionError),
-              mock.patch.object(Path, "open", side_effect=PermissionError)):
-            self.assertIsNone(MODULE.read_text(self.root, "docs/a.md"))
+    def test_unreadable_file_is_a_read_failure_not_ignored_content(self):
+        with (mock.patch.object(MODULE.os, "open", side_effect=PermissionError(errno.EACCES, "Permission denied")),
+              mock.patch.object(Path, "open", side_effect=PermissionError(errno.EACCES, "Permission denied"))):
+            with self.assertRaises(MODULE.ReadFailureError) as caught:
+                MODULE.read_text(self.root, "docs/a.md")
+        self.assertEqual(str(caught.exception), "docs/a.md: cannot read file (Permission denied); not scanned")
+        self.assertNotIn(str(self.root), str(caught.exception))
+
+    def test_a_read_error_without_a_message_still_names_its_kind(self):
+        with mock.patch.object(MODULE.os, "open", side_effect=PermissionError):
+            with self.assertRaises(MODULE.ReadFailureError) as caught:
+                MODULE.read_text(self.root, "docs/a.md")
+        self.assertEqual(str(caught.exception), "docs/a.md: cannot read file (PermissionError); not scanned")
+
+    def test_io_failure_while_reading_is_a_read_failure(self):
+        with mock.patch.object(MODULE.os, "fstat", side_effect=OSError(errno.EIO, "Input/output error")):
+            with self.assertRaises(MODULE.ReadFailureError) as caught:
+                MODULE.read_text(self.root, "docs/a.md")
+        self.assertIn("Input/output error", str(caught.exception))
+
+    def test_vanished_and_non_file_errors_stay_ignored(self):
+        for code in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ELOOP):
+            with self.subTest(code=code):
+                with mock.patch.object(MODULE.os, "open", side_effect=OSError(code, os.strerror(code))):
+                    self.assertIsNone(MODULE.read_text(self.root, "docs/a.md"))
+        # Windows reports a directory as PermissionError; it is still not a file.
+        with mock.patch.object(MODULE.os, "open", side_effect=PermissionError(errno.EACCES, "Access is denied")):
+            self.assertIsNone(MODULE.read_text(self.root, "docs"))
 
     def test_directory_replacing_a_shader_is_not_in_the_inventory(self):
         directory, root = repository({"res/shaders/old.frag": "", "docs/a.md": "old.frag\n"})
@@ -508,6 +604,42 @@ class SymlinkTests(unittest.TestCase):
         self.assertIsInstance(caught.exception, MODULE.OutsideRepositoryError)
         self.assertEqual(errors, [MODULE.UNVERIFIABLE_MESSAGE])
         self.assertNotIn("ghost.frag", "\n".join(errors))
+
+    def test_aborted_scan_does_not_report_unscanned_exemptions_as_stale(self):
+        files = {"docs/a.md": "ghost.frag\n", "docs/b.md": "other.vert\n"}
+        allowed = [entry("docs/a.md", "ghost.frag"), entry("docs/b.md", "other.vert"),
+                   entry("docs/gone.md", "missing.comp")]
+        directory, root = repository(files, allowed)
+        self.addCleanup(directory.cleanup)
+        real_handle_path = MODULE.handle_path
+
+        def allowlist_only(descriptor):
+            """Name the allowlist's location, then lose it for every scanned file."""
+            state["calls"] += 1
+            return real_handle_path(descriptor) if state["calls"] % 2 else None
+
+        def run(call):
+            state["calls"] = 0
+            with mock.patch.object(MODULE, "handle_path", side_effect=allowlist_only):
+                return call()
+
+        state = {"calls": 0}
+        errors, _ = run(lambda: MODULE.scan(root))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = run(lambda: MODULE.main(["--root", str(root)]))
+        self.assertEqual(errors, [MODULE.UNVERIFIABLE_MESSAGE])
+        self.assertNotIn("stale", "\n".join(errors) + err.getvalue())
+        self.assertEqual(status, 1)
+        self.assertIn(MODULE.UNVERIFIABLE_MESSAGE, err.getvalue())
+
+    def test_completed_scan_still_reports_stale_entries_next_to_used_ones(self):
+        files = {"docs/a.md": "ghost.frag\n", "docs/b.md": "fine\n"}
+        directory, root = repository(files, [entry("docs/a.md", "ghost.frag"), entry("docs/b.md", "other.vert")])
+        self.addCleanup(directory.cleanup)
+        errors, _ = MODULE.scan(root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("stale entry 'other.vert' for docs/b.md (no longer a missing-shader mention)", errors[0])
 
     def test_swap_back_and_forth_around_the_fallback_recheck_is_not_trusted(self):
         """The window the path-based fallback left open: the parent points outside at

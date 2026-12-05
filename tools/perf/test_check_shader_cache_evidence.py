@@ -167,6 +167,29 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn('cannot be called warm', result['reason'])
 
+    def test_corrupt_run_must_refuse_and_store_a_rebuild(self):
+        refused = ENABLED.replace('rejects=3', 'rejects=1')
+        code, result = self.judge(complete(refused), 'corrupt')
+        self.assertEqual(code, 0)
+        self.assertEqual(result['verdict'], 'pass')
+        reused = refused.replace('rejects=1', 'rejects=0')
+        code, result = self.judge(complete(reused), 'corrupt')
+        self.assertEqual(code, 1)
+        self.assertIn('was not refused', result['reason'])
+        code, result = self.judge(complete(refused.replace('stores=4', 'stores=0')), 'corrupt')
+        self.assertEqual(code, 1)
+        self.assertIn('not rebuilt', result['reason'])
+
+    def test_corrupt_run_is_unevaluated_without_an_enabled_completed_cache(self):
+        self.assertEqual(self.judge(complete(DISABLED), 'corrupt')[0], 3)
+        self.assertEqual(self.judge(ENABLED.replace('rejects=3', 'rejects=1'), 'corrupt')[0], 3)
+
+    def test_corrupt_log_alone_satisfies_the_argument_requirement(self):
+        path = self.log(complete(ENABLED))
+        code, out, _ = self.cli('--corrupt', str(path), '--json')
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['runs'][0]['run'], 'corrupt')
+
     def test_aggregate_failure_and_invalid_input_dominate_missing_evidence(self):
         missing = self.log('ordinary client log', 'missing.log')
         failed = self.log(complete(ENABLED), 'failed.log')

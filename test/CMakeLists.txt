@@ -482,6 +482,10 @@ add_executable(common_tests
     sim/gamelibs_hardening_test.cpp
 )
 
+# Source properties apply in this directory only: the client build has no checkpoints.
+set_property(SOURCE ../src/luminumbra_client/rendering/FarVolumeResidency.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS LUMINUMBRA_TEST_RESIDENCY_ADMISSION)
+
 target_compile_definitions(common_tests PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
 )
@@ -602,6 +606,7 @@ luminumbra_configure_first_party_target(frame_health_test_support)
 
 add_executable(capture_verdict_test rendering/capture_verdict_test.cpp)
 target_include_directories(capture_verdict_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(capture_verdict_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support frame_health_test_support)
 luminumbra_configure_first_party_target(capture_verdict_test)
 
