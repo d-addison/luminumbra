@@ -20,6 +20,9 @@ capture gap, acceptance check, retained evidence and approval state. The
 [original requirement snapshot](visual-catalog-original-contract.json) freezes
 the restored identities, goals and minimum variants. Current rows may add proof
 requirements but may not silently reduce the original contract.
+Optional `reconciliation.source_paths_at_commit` maps current fixture source paths
+to their historical paths at `reconciliation.source_commit` for source links,
+without changing fixture or requirement identities.
 
 ## Reconciliation and execution
 

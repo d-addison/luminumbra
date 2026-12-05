@@ -1,0 +1,1652 @@
+#!/usr/bin/env python3
+"""Contract tests for check_workflow_trusted_checkout.py. Run as: python3 tools/ci/test_check_workflow_trusted_checkout.py"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+FIXTURES = HERE / "workflow_trusted_checkout_fixtures"
+SPEC = importlib.util.spec_from_file_location("check_workflow_trusted_checkout", HERE / "check_workflow_trusted_checkout.py")
+assert SPEC is not None and SPEC.loader is not None
+checker = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = checker
+SPEC.loader.exec_module(checker)
+
+SELF_HOSTED = "[self-hosted, windows, x64]"
+WINDOWS_PROOF_IF = (
+    "${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == "
+    "github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof')) }}"
+)
+
+
+def workflow(jobs: str, *, permissions: str = "permissions:\n  contents: read\n", on: str = "on:\n  workflow_dispatch:\n") -> str:
+    return on + permissions + "jobs:\n" + textwrap.indent(textwrap.dedent(jobs), "  ")
+
+
+def privileged_job(ref: str, *, extra_steps: str = "", before: str = "", job_if: str = "", name: str = "build") -> str:
+    """One self-hosted job whose checkout uses `ref`; `before` steps run ahead of the checkout."""
+    condition = f"    if: {job_if}\n" if job_if else ""
+    return (
+        f"{name}:\n{condition}    runs-on: {SELF_HOSTED}\n    steps:\n"
+        + textwrap.indent(textwrap.dedent(before), "      ")
+        + f"      - name: Check out\n        uses: actions/checkout@v4\n        with:\n          ref: {ref}\n"
+        + textwrap.indent(textwrap.dedent(extra_steps), "      ")
+    )
+
+
+def findings(text: str) -> list:
+    return checker.check_text(text, "wf.yml").findings
+
+
+PROOF_STEP = """\
+- name: Prove trusted history
+  shell: pwsh
+  env:
+    REQUESTED: ${{ inputs.commit }}
+    GH_REPO: ${{ github.repository }}
+  run: |
+    $ErrorActionPreference = 'Stop'
+    if ($env:REQUESTED -cnotmatch '^[0-9a-f]{40}$') {
+      throw 'bad sha'
+    }
+    $uri = "https://api.github.com/repos/$env:GH_REPO/compare/$($env:REQUESTED)...main?per_page=1"
+    $result = Invoke-RestMethod -Uri $uri
+    if ($result.status -notin @('ahead', 'identical')) { throw 'untrusted commit' }
+"""
+
+
+class GuardValueContractTests(unittest.TestCase):
+    """Guards must prove the complete immutable value under the checkout's condition."""
+
+    def document(self, expression="${{ inputs.commit }}"):
+        proof = PROOF_STEP
+        return checker.load_yaml(workflow(privileged_job(expression, before=proof)))
+
+    def result(self, document):
+        return checker.analyze("wf.yml", document).findings
+
+    def test_merge_and_review_payload_sources(self):
+        for source in ("pull_request.merge_commit_sha", "pull_request.head.ref", "workflow_run.head_sha",
+                       "workflow_run.head_branch", "workflow_run.pull_requests.*.head.sha",
+                       "merge_group.head_sha", "merge_group.head_ref", "review.commit_id",
+                       "comment.commit_id", "comment.original_commit_id", "issue.pull_request.head.sha"):
+            with self.subTest(source=source):
+                self.assertEqual(len(findings(workflow(privileged_job("${{ github.event." + source + " }}")))), 1)
+        for ref in ("${{ github.sha }}", "${{ github.ref }}", "${{ github.ref_name }}", "''",
+                    "${{ github.event.pull_request.head.sha }}"):
+            for condition in ("", WINDOWS_PROOF_IF):
+                with self.subTest(event="merge_group", ref=ref, condition=condition):
+                    self.assertEqual(len(findings(workflow(privileged_job(ref, job_if=condition),
+                                                           on="on: merge_group\n"))), 1)
+
+    def test_checkout_status_and_ignored_guard_failures(self):
+        wide = "success() && " + " && ".join("inputs.x" + str(i) for i in range(13))
+        for condition in (None, "success()", "${{ inputs.enabled }}", "always()", "${{ !cancelled() }}",
+                          "FAILURE ()", "success() && !CANCELLED()", "success() || failure()",
+                          "!success()", "success() || inputs.enabled", "success() && inputs.enabled",
+                          "(success()) && !inputs.disabled", "success() && inputs.commit != ''",
+                          "success() &&", wide):
+            document = self.document()
+            checkout = document["jobs"]["build"]["steps"][-1]
+            if condition is not None:
+                checkout["if"] = condition
+            with self.subTest(condition=condition):
+                self.assertEqual(len(self.result(document)), int(condition is not None and (any(
+                    name in condition.lower() for name in ("always", "cancelled", "failure"))
+                    or condition in ("!success()", "success() || inputs.enabled", "success() &&", wide))))
+        for owner in ("step", "job"):
+            for value in (True, "${{ true }}", "${{ inputs.ignore }}", None, "", False, "${{ false }}", "${{false}}"):
+                document = self.document()
+                job = document["jobs"]["build"]
+                (job["steps"][0] if owner == "step" else job)["continue-on-error"] = value
+                with self.subTest(owner=owner, value=value):
+                    self.assertEqual(len(self.result(document)), int(value not in (False, "${{ false }}", "${{false}}")))
+
+    def test_exact_complete_expression_and_environment_scope(self):
+        for expression in ("${{ inputs.commit && 'main' }}", "${{ inputs.commit || 'main' }}",
+                           "${{ format('{0}', inputs.commit) }}", "${{ fromJSON(inputs.commit) }}",
+                           "prefix-${{ inputs.commit }}"):
+            document = self.document()
+            document["jobs"]["build"]["steps"][0]["env"]["REQUESTED"] = expression
+            with self.subTest(expression=expression):
+                self.assertEqual(len(self.result(document)), 1)
+                document["jobs"]["build"]["steps"][-1]["with"]["ref"] = expression
+                self.assertEqual(len(self.result(document)), 1)
+        document = self.document()
+        document["jobs"]["build"]["steps"][-1]["with"]["ref"] = "${{  inputs.commit  }}"
+        self.assertEqual(self.result(document), [])
+        for level in ("job", "workflow"):
+            for mutation in (None, "guard-override", "checkout-override", "null-guard", "null-checkout",
+                             "write-env", "action", "nested-env", "missing", "ambiguous", "unmodelled"):
+                document = self.document("${{ env.TARGET }}")
+                job = document["jobs"]["build"]
+                guard, checkout = job["steps"]
+                guard["env"]["REQUESTED"] = "${{ env.TARGET }}"
+                scope = job if level == "job" else document
+                scope["env"] = {"TARGET": "${{ inputs.commit }}"}
+                if mutation == "guard-override":
+                    guard["env"]["TARGET"] = "${{ inputs.other }}"
+                elif mutation == "checkout-override":
+                    checkout["env"] = {"TARGET": "${{ inputs.other }}"}
+                elif mutation == "null-guard":
+                    guard["env"]["TARGET"] = None
+                elif mutation == "null-checkout":
+                    checkout["env"] = {"TARGET": None}
+                elif mutation == "write-env":
+                    job["steps"].insert(1, {"run": 'echo "TARGET=$OTHER" >> "$GITHUB_ENV"'})
+                elif mutation == "action":
+                    job["steps"].insert(1, {"uses": "other/action@v1"})
+                elif mutation == "nested-env":
+                    scope["env"] = {"TARGET": "${{ env.ALIAS }}", "ALIAS": "${{ inputs.commit }}"}
+                elif mutation == "missing":
+                    guard["env"]["TARGET"] = "${{ inputs.commit }}"
+                    scope.pop("env")
+                elif mutation == "ambiguous":
+                    scope["env"]["target"] = "main"
+                elif mutation == "unmodelled":
+                    checkout["env"] = []
+                with self.subTest(level=level, mutation=mutation):
+                    self.assertEqual(len(self.result(document)), int(mutation is not None))
+
+    def test_history_requires_sha_validation_and_label_requires_head_sha(self):
+        branch = workflow(privileged_job("${{ inputs.commit }}", before=PROOF_STEP.replace(
+            "    if ($env:REQUESTED -cnotmatch '^[0-9a-f]{40}$') {\n      throw 'bad sha'\n    }\n", "")))
+        self.assertEqual(len(findings(branch)), 1)
+        self.assertEqual(self.result(self.document()), [])
+        for ref in ("github.head_ref", "github.event.pull_request.head.ref", "github.event.pull_request.head.sha",
+                    "github.event.pull_request.merge_commit_sha", "github.ref", "github.sha"):
+            text = workflow(privileged_job("${{ " + ref + " }}", job_if=WINDOWS_PROOF_IF), on="on: pull_request\n")
+            with self.subTest(ref=ref):
+                self.assertEqual(len(findings(text)), int(ref != "github.event.pull_request.head.sha"))
+
+    def test_guard_across_jobs_requires_successful_needs_and_global_scope(self):
+        for dependency in (None, "prove", ["prove"], "missing", "${{ inputs.job }}"):
+            for condition in (None, "success()", "always()", "${{ !cancelled() }}", "failure()", "!success()"):
+                document = self.document()
+                job = document["jobs"]["build"]
+                guard = job["steps"].pop(0)
+                document["jobs"]["prove"] = {"runs-on": "ubuntu-24.04", "steps": [guard]}
+                if dependency is not None:
+                    job["needs"] = dependency
+                if condition is not None:
+                    job["if"] = condition
+                with self.subTest(dependency=dependency, condition=condition):
+                    clean = dependency in ("prove", ["prove"]) and condition in (None, "success()")
+                    self.assertEqual(len(self.result(document)), int(not clean))
+        for ignored in ("step", "job"):
+            document = self.document()
+            job = document["jobs"]["build"]
+            guard = job["steps"].pop(0)
+            producer = {"runs-on": "ubuntu-24.04", "steps": [guard]}
+            (guard if ignored == "step" else producer)["continue-on-error"] = True
+            document["jobs"]["prove"] = producer
+            job["needs"] = "prove"
+            self.assertEqual(len(self.result(document)), 1)
+        document = self.document("${{ env.TARGET }}")
+        job = document["jobs"]["build"]
+        guard = job["steps"].pop(0)
+        guard["env"]["REQUESTED"] = "${{ env.TARGET }}"
+        job["env"] = {"TARGET": "${{ inputs.commit }}"}
+        document["jobs"]["prove"] = {"runs-on": "ubuntu-24.04", "env": job["env"], "steps": [guard]}
+        job["needs"] = "prove"
+        self.assertEqual(len(self.result(document)), 1)
+
+    def test_all_history_paths_require_complete_fatal_sha_validation(self):
+        validation = '[[ "$REQUESTED" =~ ^[0-9a-fA-F]{40}$ ]]'
+        scripts = ('git merge-base --is-ancestor "$REQUESTED" origin/main',
+                   '''status=$(gh api "repos/d-addison/luminumbra/compare/$REQUESTED...main" --jq '.status')
+if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi''',
+                   '''comparison=$(curl --fail --silent --show-error "https://api.github.com/repos/d-addison/luminumbra/compare/$REQUESTED...main")
+status=$(jq -er '.status' <<< "$comparison")
+if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi''')
+        for script in scripts:
+            for prefix, suffix, expected in ((validation + "\n", "", 0), ("", "", 1),
+                                              (validation + " || true\n", "", 1),
+                                              (validation.replace("REQUESTED", "OTHER") + "\n", "", 1),
+                                              (validation.replace("{40}", "{1,40}") + "\n", "", 1),
+                                              (validation[:-1] + "\n", "", 1),
+                                              (validation + "\n", '\necho "TARGET=main" >> "$GITHUB_ENV"', 1)):
+                document = self.document()
+                guard = document["jobs"]["build"]["steps"][0]
+                guard.update(shell="bash", run=prefix + script + suffix)
+                with self.subTest(script=script, prefix=prefix, suffix=suffix):
+                    self.assertEqual(len(self.result(document)), expected)
+
+    def test_runtime_environment_changes_cannot_hide_behind_trusted_declarations(self):
+        for declared in ("main", "${{ inputs.commit }}", "", None):
+            document = self.document("${{ env.TARGET }}")
+            job = document["jobs"]["build"]
+            job["env"] = {"TARGET": declared}
+            job["steps"][0]["env"]["REQUESTED"] = "${{ env.TARGET }}"
+            job["steps"].insert(1, {"env": {"OTHER": "${{ inputs.other }}"},
+                                   "run": 'echo "TARGET=$OTHER" >> "$GITHUB_ENV"'})
+            with self.subTest(declared=declared):
+                self.assertEqual(len(self.result(document)), 1)
+        # An explicit trusted step binding wins over the mutable job binding.
+        job["steps"][-1]["env"] = {"TARGET": "main"}
+        self.assertEqual(self.result(document), [])
+
+    def test_event_exclusion_is_proved_under_both_job_and_step_conditions(self):
+        for owner in ("job", "step"):
+            for condition, expected in (("github.event_name != 'pull_request'", 0),
+                                        ("github.event_name == 'push'", 0),
+                                        ("github.event_name != 'pull_request' || inputs.bypass", 1),
+                                        ("(((", 1), ("", 1),
+                                        (" && ".join("inputs.x" + str(i) for i in range(13)), 1)):
+                document = checker.load_yaml(workflow(privileged_job("${{ github.sha }}"), on="on: pull_request\n"))
+                job = document["jobs"]["build"]
+                (job if owner == "job" else job["steps"][0])["if"] = condition
+                with self.subTest(owner=owner, condition=condition):
+                    self.assertEqual(len(self.result(document)), expected)
+
+
+class ReaderTests(unittest.TestCase):
+    def assert_flow_rejected(self, text, *, direct=False):
+        # Bound every malformed-flow regression, including private-reader EOF
+        # paths that formerly appended forever. The child imports this checkout.
+        parse = "module._Reader('')._flow_value(sys.argv[2], 0, 0)" if direct else "module.load_yaml(sys.argv[2])"
+        program = (
+            "import importlib.util, sys; "
+            "spec = importlib.util.spec_from_file_location('checker', sys.argv[1]); "
+            "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+            f"try: {parse}\n"
+            "except module.YamlError: pass\n"
+            "else: raise AssertionError('malformed flow collection accepted')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", program, str(HERE / "check_workflow_trusted_checkout.py"), text],
+            capture_output=True, text=True, timeout=2,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_flow_boundaries_and_separators(self):
+        for text in ('x: ["a" "b"]', 'x: {a: "b" c: "d"}', 'x: [,]',
+                     'x: {,}', 'x: [1,,2]', 'x: {a: 1,,b: 2}', 'x: {a: 1, a: 2}',
+                     'x: ["unterminated]', 'x: [${{ inputs.commit]', 'x: [!tag]', 'x: [:]'):
+            with self.subTest(text=text):
+                self.assert_flow_rejected(text)
+        self.assertEqual(checker.load_yaml('x: [[], {}, {a: }, {b}, "}", ${{ inputs.commit }},]'),
+                         {"x": [[], {}, {"a": None}, {"b": None}, "}", "${{ inputs.commit }}"]})
+        self.assertEqual(checker.load_yaml('x: [\n  {a: [1, 2]},\n  3,\n]\n'),
+                         {"x": [{"a": ["1", "2"]}, "3"]})
+        for text in ("", "}", "]", ",", ":", "[", "{", "{a:", "['", "[${{ x", "[!x]"):
+            with self.subTest(value=text):
+                self.assert_flow_rejected(text, direct=True)
+        with self.assertRaises(checker.YamlError):
+            checker.load_yaml("x: " + "[" * 2000 + "]" * 2000)
+
+    def test_malformed_flow_collections_raise_promptly(self):
+        for text in ("name: [}", "x: {a: 1]", "x: [1, 2", "x: {a", "x: [[}]"):
+            with self.subTest(text=text):
+                self.assert_flow_rejected(text)
+
+    def test_reads_the_block_and_flow_forms_used_by_workflows(self):
+        document = checker.load_yaml(
+            textwrap.dedent(
+                """\
+                name: Demo  # trailing comment
+                on:
+                  push:
+                    branches: [main, devel]
+                jobs:
+                  a:
+                    runs-on: [self-hosted, 'win dows']
+                    env: {A: "x y", B: 'it''s'}
+                    steps:
+                      - name: One
+                        run: |
+                          echo "a: b"
+                          # kept
+                          exit 0
+                      - uses: actions/checkout@v4
+                        with:
+                          ref: ${{ inputs.commit }}
+                      - run: >-
+                          folded
+                          text
+                      - run: 'multi
+                          line'
+                    list:
+                    - x
+                    - y: 1
+                      z: ~
+                """
+            )
+        )
+        self.assertEqual(document["name"], "Demo")
+        self.assertEqual(document["on"]["push"]["branches"], ["main", "devel"])
+        job = document["jobs"]["a"]
+        self.assertEqual(job["runs-on"], ["self-hosted", "win dows"])
+        self.assertEqual(job["env"], {"A": "x y", "B": "it's"})
+        self.assertEqual(job["steps"][0]["run"], 'echo "a: b"\n# kept\nexit 0\n')
+        self.assertEqual(job["steps"][1]["with"]["ref"], "${{ inputs.commit }}")
+        self.assertEqual(job["steps"][2]["run"], "folded text")
+        self.assertEqual(job["steps"][3]["run"], "multi line")
+        self.assertEqual(job["list"], ["x", {"y": "1", "z": None}])
+
+    def test_rejects_constructs_it_does_not_model(self):
+        for text in ("a: &anchor 1\n", "a: *alias\n", "a: !tag x\n", "a: 1\na: 2\n", "a: 1\n---\nb: 2\n", "a:\n  b: 1\n   c: 2\n"):
+            with self.subTest(text=text), self.assertRaises(checker.YamlError):
+                checker.load_yaml(text)
+
+    def test_reads_every_repository_workflow_without_a_yaml_package(self):
+        for path in checker.workflow_files(ROOT):
+            with self.subTest(path=path.name):
+                self.assertIsInstance(checker.load_yaml(path.read_text(encoding="utf-8"))["jobs"], dict)
+
+    def test_agrees_with_a_full_yaml_parser_on_every_workflow_and_fixture(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is unavailable")
+
+        def reference(value):
+            if isinstance(value, dict):
+                return {("on" if key is True else str(key)): reference(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [reference(item) for item in value]
+            if value is None or isinstance(value, bool):
+                return value
+            return " ".join(str(value).split())
+
+        def mine(value):
+            if isinstance(value, dict):
+                return {key: mine(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [mine(item) for item in value]
+            return " ".join(value.split()) if isinstance(value, str) else value
+
+        for path in checker.workflow_files(ROOT) + sorted(FIXTURES.glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=path.name):
+                self.assertEqual(mine(checker.load_yaml(text)), reference(yaml.safe_load(text)))
+
+
+class TaintSourceTests(unittest.TestCase):
+    SOURCES = (
+        "${{ inputs.commit }}",
+        "${{ github.event.inputs.commit }}",
+        "${{ github.event.pull_request.head.sha }}",
+        "${{ github.head_ref }}",
+        "${{ github.event.workflow_run.head_sha }}",
+        "${{ github.event.client_payload.sha }}",
+        "${{ inputs['commit'] }}",
+        "${{ github.event.pull_request.head.sha || github.sha }}",
+        "${{ format('{0}', inputs.commit) }}",
+    )
+
+    def test_each_untrusted_source_in_a_privileged_checkout_ref_is_reported(self):
+        for source in self.SOURCES:
+            with self.subTest(source=source):
+                result = findings(workflow(privileged_job(source)))
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].field, "ref")
+                self.assertEqual(result[0].job, "build")
+                self.assertEqual(result[0].step, "Check out")
+
+    def test_repository_is_also_a_checkout_sink(self):
+        text = workflow(
+            f"""\
+            build:
+              runs-on: {SELF_HOSTED}
+              steps:
+                - uses: actions/checkout@v4
+                  with:
+                    repository: ${{{{ github.event.pull_request.head.repo.full_name }}}}
+            """
+        )
+        result = findings(text)
+        self.assertEqual([item.field for item in result], ["repository"])
+        self.assertEqual(result[0].atoms, ("github.event.pull_request.head.repo.full_name",))
+
+    def test_trusted_values_are_quiet(self):
+        for ref in (
+            "${{ github.sha }}",
+            "${{ github.event.pull_request.base.sha }}",
+            "devel",
+            "${{ github.event_name == 'schedule' && 'devel' || github.sha }}",
+            "${{ github.event_name == 'x' && 'inputs.commit' || github.sha }}",
+        ):
+            with self.subTest(ref=ref):
+                self.assertEqual(findings(workflow(privileged_job(ref))), [])
+
+    def test_finding_names_workflow_job_step_and_source_expression(self):
+        text = findings(workflow(privileged_job("${{ inputs.commit }}")))[0].render()
+        for part in ("wf.yml", "job 'build'", "step 'Check out'", "${{ inputs.commit }}", "self-hosted"):
+            self.assertIn(part, text)
+
+
+class CheckoutInputTests(unittest.TestCase):
+    def test_ref_input_names_are_case_insensitive(self):
+        for name in ("Ref", "REF", "rEf", "ref"):
+            for flow in (True, False):
+                text = workflow(privileged_job("${{ inputs.commit }}"))
+                text = text.replace("ref: ${{ inputs.commit }}", name + ": ${{ inputs.commit }}")
+                if flow:
+                    text = text.replace("with:\n            " + name + ": ${{ inputs.commit }}",
+                                        "with: {" + name + ": ${{ inputs.commit }}}")
+                with self.subTest(name=name, flow=flow):
+                    self.assertEqual([item.field for item in findings(text)], ["ref"])
+                    self.assertEqual(findings(text.replace("${{ inputs.commit }}", "devel")), [])
+                    guarded = workflow(privileged_job("${{ inputs.commit }}", before=PROOF_STEP))
+                    self.assertEqual(findings(guarded.replace("ref:", name + ":")), [])
+
+    def test_repository_input_names_are_case_insensitive(self):
+        for name in ("REPOSITORY", "Repository", "repository"):
+            text = workflow(privileged_job("${{ github.event.pull_request.head.repo.full_name }}"))
+            text = text.replace("ref:", name + ":")
+            with self.subTest(name=name):
+                self.assertEqual([item.field for item in findings(text)], ["repository"])
+
+    def test_checkout_owner_and_repository_are_case_insensitive(self):
+        for action in ("Actions/Checkout@v4", "ACTIONS/CHECKOUT@v4", "actions/Checkout@v4"):
+            text = workflow(privileged_job("${{ inputs.commit }}"))
+            with self.subTest(action=action):
+                self.assertEqual(len(findings(text.replace("actions/checkout@v4", action))), 1)
+        for action in ("other/checkout@v4", "actions/checkout-extra@v4", "./Actions/Checkout", "actions/checkout/path@v4"):
+            with self.subTest(action=action):
+                self.assertEqual(findings(text.replace("actions/checkout@v4", action)), [])
+
+    def test_case_collisions_in_any_input_fail_closed_even_with_guards(self):
+        for block in ("{ref: devel, Ref: main}", "{Ref: main, ref: devel}",
+                      "{repository: base/repo, REPOSITORY: base/repo}",
+                      "{fetch-depth: 1, FETCH-DEPTH: 1}", "{ref: null, REF: ''}"):
+            for guard in ("", WINDOWS_PROOF_IF):
+                text = workflow(privileged_job("devel", before=PROOF_STEP, job_if=guard))
+                text = text.replace("with:\n            ref: devel", "with: " + block)
+                with self.subTest(block=block, guard=guard):
+                    result = findings(text)
+                    self.assertEqual(len(result), 1)
+                    self.assertEqual(result[0].field, "with")
+                    self.assertIn("ambiguous", result[0].render())
+
+
+class PullRequestDefaultTests(unittest.TestCase):
+    DEFAULTS = (None, {}, {"ref": None}, {"ref": ""}, {"Ref": "  "}, {"ref": "${{ '' }}"},
+                {"repository": "${{ github.repository }}"}, {"ref": "", "repository": "base/repo"})
+    CONTEXT_REFS = ("github.sha", "github.ref", "github.ref_name", "github.head_ref")
+    EVENTS = ("pull_request", "pull_request_review", "pull_request_review_comment", "workflow_call")
+
+    def document(self, inputs=None, *, event="pull_request", condition="", before=""):
+        document = checker.load_yaml(workflow(privileged_job("devel", job_if=condition, before=before), on="on: " + event + "\n"))
+        checkout = document["jobs"]["build"]["steps"][-1]
+        checkout.pop("with")
+        if inputs is not None:
+            checkout["with"] = inputs
+        return document
+
+    def result(self, document):
+        return checker.analyze("wf.yml", document).findings
+
+    def test_missing_and_empty_refs_are_untrusted_on_each_pull_request_event(self):
+        for event in self.EVENTS:
+            for inputs in self.DEFAULTS:
+                with self.subTest(event=event, inputs=inputs):
+                    result = self.result(self.document(inputs, event=event))
+                    self.assertEqual([item.field for item in result], ["ref"])
+                    self.assertEqual((result[0].job, result[0].step), ("build", "Check out"))
+
+    def test_context_refs_are_untrusted_on_each_pull_request_event(self):
+        for event in self.EVENTS:
+            for ref in self.CONTEXT_REFS:
+                for expression in ("${{ " + ref + " }}", "${{ " + ref.upper() + " }}",
+                                   "${{ " + ref.replace(".", "['") + "'] }}",
+                                   "${{ format('{0}', " + ref + ") }}"):
+                    for name in ("ref", "Ref"):
+                        with self.subTest(event=event, expression=expression, name=name):
+                            self.assertEqual(len(self.result(self.document({name: expression}, event=event))), 1)
+                for literal in (ref, ref.replace(".", "[") + "]"):
+                    with self.subTest(event=event, literal=literal):
+                        self.assertEqual(self.result(self.document({"ref": "${{ '" + literal + "' }}"}, event=event)), [])
+
+    def test_defaults_and_context_refs_need_privilege(self):
+        for inputs in self.DEFAULTS + tuple({"ref": "${{ " + ref + " }}"} for ref in self.CONTEXT_REFS):
+            document = self.document(inputs)
+            self.assertEqual(len(self.result(document)), 1)
+            job = document["jobs"]["build"]
+            job["runs-on"] = "ubuntu-24.04"
+            self.assertEqual(self.result(document), [])
+            job["permissions"] = {"contents": "write"}
+            self.assertEqual(len(self.result(document)), 1)
+
+    def test_non_pull_request_defaults_remain_quiet(self):
+        self.assertEqual(len(self.result(self.document())), 1)
+        for event in ("push", "workflow_dispatch", "schedule", "release", "workflow_run", "pull_request_target"):
+            for inputs in self.DEFAULTS + tuple({"ref": "${{ " + ref + " }}"} for ref in self.CONTEXT_REFS[:-1]):
+                with self.subTest(event=event, inputs=inputs):
+                    self.assertEqual(self.result(self.document(inputs, event=event)), [])
+        head = {"ref": "${{ github.event.pull_request.head.sha }}"}
+        self.assertEqual(len(self.result(self.document(head, event="pull_request_target"))), 1)
+
+    def test_trigger_forms_and_mixed_events_keep_default_taint(self):
+        for trigger in ("pull_request", ["push", "pull_request"], {"pull_request": None},
+                        {"push": None, "pull_request_review": {"types": ["submitted"]}},
+                        {"workflow_call": None, "push": None}, {"pull_request_target": None, "pull_request": None}):
+            document = self.document()
+            document["on"] = trigger
+            with self.subTest(trigger=trigger):
+                self.assertEqual(len(self.result(document)), 1)
+        for trigger in (None, [], {}, {"unknown_event": None}):
+            document["on"] = trigger
+            with self.subTest(trigger=trigger):
+                self.assertEqual(self.result(document), [])
+
+    def test_label_guard_never_covers_defaults_or_mutable_context_refs(self):
+        inputs_list = self.DEFAULTS + tuple({"ref": "${{ " + ref + " }}"} for ref in self.CONTEXT_REFS)
+        strict = ("github.event.pull_request.head.repo.full_name == github.repository && "
+                  "contains(github.event.pull_request.labels.*.name, 'windows-proof')")
+        for event in self.EVENTS:
+            for inputs in inputs_list:
+                for condition in (WINDOWS_PROOF_IF, strict):
+                    with self.subTest(event=event, inputs=inputs, condition=condition):
+                        self.assertEqual(len(self.result(self.document(inputs, event=event, condition=condition))), 1)
+
+    def test_incomplete_and_unmodelled_label_guards_do_not_clear_defaults(self):
+        for condition in ("", "(((", "contains(github.event.pull_request.labels.*.name, 'windows-proof')",
+                          "github.event.pull_request.head.repo.full_name == github.repository",
+                          WINDOWS_PROOF_IF[4:-3] + " || inputs.bypass"):
+            with self.subTest(condition=condition):
+                self.assertEqual(len(self.result(self.document(condition=condition))), 1)
+
+    def test_history_proof_cannot_clear_a_default_ref(self):
+        for ref in self.CONTEXT_REFS:
+            proof = PROOF_STEP.replace("inputs.commit", ref)
+            with self.subTest(ref=ref):
+                self.assertEqual(len(self.result(self.document(before=proof))), 1)
+                self.assertEqual(self.result(self.document({"ref": "${{ " + ref + " }}"}, before=proof)), [])
+                partial = proof.replace("if ($result.status", "# if ($result.status")
+                self.assertEqual(len(self.result(self.document({"ref": "${{ " + ref + " }}"}, before=partial))), 1)
+
+    def test_context_taint_is_traced_through_env_and_outputs(self):
+        for ref in self.CONTEXT_REFS:
+            document = self.document({"ref": "${{ env.TARGET }}"})
+            job = document["jobs"]["build"]
+            job["env"] = {"TARGET": "${{ " + ref + " }}"}
+            self.assertEqual(len(self.result(document)), 1)
+            job["if"] = WINDOWS_PROOF_IF
+            self.assertEqual(len(self.result(document)), 1)
+            job.pop("if")
+            job["steps"].insert(0, {"id": "pick", "env": job.pop("env"), "run": 'echo "sha=$TARGET" >> "$GITHUB_OUTPUT"'})
+            job["steps"][-1]["with"]["ref"] = "${{ needs.plan.outputs.commit }}"
+            document["jobs"]["plan"] = {"runs-on": "ubuntu-24.04", "steps": [job["steps"].pop(0)],
+                                       "outputs": {"commit": "${{ steps.pick.outputs.sha }}"}}
+            self.assertEqual(len(self.result(document)), 1)
+
+
+class TransitiveTaintTests(unittest.TestCase):
+    def test_needs_output_that_reaches_a_step_output_that_reads_an_input(self):
+        text = workflow(
+            f"""\
+            plan:
+              runs-on: ubuntu-24.04
+              outputs:
+                commit: ${{{{ steps.pick.outputs.sha }}}}
+              steps:
+                - id: pick
+                  env:
+                    REQUESTED: ${{{{ inputs.commit }}}}
+                  run: echo "sha=$REQUESTED" >> "$GITHUB_OUTPUT"
+            """
+        ) + textwrap.indent(privileged_job("${{ needs.plan.outputs.commit }}").replace("build:", "build:\n    needs: plan", 1), "  ")
+        result = findings(text)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].atoms, ("inputs.commit",))
+        self.assertEqual(result[0].expression, "${{ needs.plan.outputs.commit }}")
+
+    def test_needs_chain_across_two_jobs(self):
+        text = workflow(
+            """\
+            first:
+              runs-on: ubuntu-24.04
+              outputs:
+                sha: ${{ github.event.pull_request.head.sha }}
+              steps:
+                - run: echo
+            second:
+              needs: first
+              runs-on: ubuntu-24.04
+              outputs:
+                sha: ${{ needs.first.outputs.sha }}
+              steps:
+                - run: echo
+            """
+        ) + textwrap.indent(privileged_job("${{ needs.second.outputs.sha }}").replace("build:", "build:\n    needs: second", 1), "  ")
+        result = findings(text)
+        self.assertEqual([item.atoms for item in result], [("github.event.pull_request.head.sha",)])
+
+    def test_step_output_in_the_same_job_from_inline_expression_in_run(self):
+        text = workflow(
+            privileged_job(
+                "${{ steps.pick.outputs.sha }}",
+                before="""\
+                - id: pick
+                  run: echo "sha=${{ github.head_ref }}" >> "$GITHUB_OUTPUT"
+                """,
+            )
+        )
+        self.assertEqual([item.atoms for item in findings(text)], [("github.head_ref",)])
+
+    def test_step_output_from_with_input_of_an_action_step(self):
+        text = workflow(
+            privileged_job(
+                "${{ steps.pick.outputs.value }}",
+                before="""\
+                - id: pick
+                  uses: some/action@v1
+                  with:
+                    ref: ${{ github.event.workflow_run.head_branch }}
+                """,
+            )
+        )
+        self.assertEqual([item.atoms for item in findings(text)],
+                         [("github.event.workflow_run.head_branch", "unresolved steps.pick.outputs.value")])
+
+    def test_env_context_at_step_job_and_workflow_level(self):
+        for scope in ("step", "job", "workflow"):
+            with self.subTest(scope=scope):
+                step_env = "        env:\n          TARGET: ${{ inputs.commit }}\n" if scope == "step" else ""
+                job_env = "    env:\n      TARGET: ${{ inputs.commit }}\n" if scope == "job" else ""
+                top_env = "env:\n  TARGET: ${{ inputs.commit }}\n" if scope == "workflow" else ""
+                text = (
+                    "on:\n  workflow_dispatch:\npermissions:\n  contents: read\n" + top_env + "jobs:\n  build:\n"
+                    f"    runs-on: {SELF_HOSTED}\n" + job_env + "    steps:\n      - uses: actions/checkout@v4\n"
+                    + step_env + "        with:\n          ref: ${{ env.TARGET }}\n"
+                )
+                self.assertEqual([item.atoms for item in findings(text)], [("inputs.commit",)])
+
+    def test_matrix_values_from_an_untrusted_expression(self):
+        text = workflow(
+            f"""\
+            build:
+              runs-on: {SELF_HOSTED}
+              strategy:
+                matrix:
+                  sha: ${{{{ fromJSON(inputs.shas) }}}}
+              steps:
+                - uses: actions/checkout@v4
+                  with:
+                    ref: ${{{{ matrix.sha }}}}
+            """
+        )
+        self.assertEqual([item.atoms for item in findings(text)], [("inputs.shas",)])
+
+    def test_trusted_chains_are_quiet(self):
+        text = workflow(
+            """\
+            plan:
+              runs-on: ubuntu-24.04
+              outputs:
+                commit: ${{ steps.plan.outputs.commit }}
+              steps:
+                - id: plan
+                  env:
+                    QUALIFIED: ${{ github.sha }}
+                  run: echo "commit=$QUALIFIED" >> "$GITHUB_OUTPUT"
+            """
+        ) + textwrap.indent(privileged_job("${{ needs.plan.outputs.commit }}").replace("build:", "build:\n    needs: plan", 1), "  ")
+        self.assertEqual(findings(text), [])
+
+    def test_a_cycle_does_not_loop_and_unresolved_outputs_are_not_trusted(self):
+        cycle = workflow(
+            """\
+            a:
+              runs-on: ubuntu-24.04
+              outputs:
+                x: ${{ needs.a.outputs.x }}
+              steps:
+                - run: echo
+            """
+        ) + textwrap.indent(privileged_job("${{ needs.a.outputs.x }}"), "  ")
+        self.assertEqual(len(findings(cycle)), 1)
+        missing = workflow(privileged_job("${{ needs.ghost.outputs.sha }}"))
+        self.assertEqual([item.atoms for item in findings(missing)], [("unresolved needs.ghost.outputs.sha",)])
+
+
+class PrivilegeTests(unittest.TestCase):
+    def run_job(self, header: str, *, top: str = "permissions:\n  contents: read\n") -> list:
+        text = workflow(
+            f"build:\n{textwrap.indent(header, '  ')}\n  steps:\n    - uses: actions/checkout@v4\n      with:\n"
+            "        ref: ${{ inputs.commit }}\n",
+            permissions=top,
+        )
+        return findings(text)
+
+    def test_non_privileged_job_is_quiet_even_with_an_untrusted_ref(self):
+        self.assertEqual(self.run_job("runs-on: ubuntu-24.04"), [])
+        self.assertEqual(self.run_job("runs-on: ubuntu-24.04\npermissions:\n  contents: read\n  actions: read"), [])
+        self.assertEqual(self.run_job("runs-on: ubuntu-24.04\npermissions: {}"), [])
+        self.assertEqual(self.run_job("runs-on: ubuntu-24.04\npermissions: read-all"), [])
+
+    def test_self_hosted_runner_forms_are_privileged(self):
+        for header in (
+            "runs-on: self-hosted",
+            "runs-on: [self-hosted, linux]",
+            "runs-on:\n  - Self-Hosted\n  - linux",
+            "runs-on:\n  group: ci-runners",
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(len(self.run_job(header)), 1)
+
+    def test_runs_on_expression_that_selects_labels_is_privileged(self):
+        result = self.run_job("runs-on: ${{ fromJSON(inputs.runner) }}")
+        self.assertEqual(len(result), 1)
+        self.assertIn("can select runner labels", result[0].reasons[0])
+
+    def test_matrix_runner_is_privileged_only_when_a_value_is_not_a_hosted_label(self):
+        hosted = (
+            "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    os: [ubuntu-24.04, windows-2025]"
+        )
+        self.assertEqual(self.run_job(hosted), [])
+        selfhosted = "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    os: [ubuntu-24.04, self-hosted]"
+        self.assertEqual(len(self.run_job(selfhosted)), 1)
+        self.assertEqual(len(self.run_job("runs-on: ${{ matrix.os }}")), 1)
+
+    def test_any_write_permission_is_privileged_including_id_token(self):
+        for scope in ("contents", "id-token", "attestations", "issues", "pull-requests"):
+            with self.subTest(scope=scope):
+                result = self.run_job(f"runs-on: ubuntu-24.04\npermissions:\n  {scope}: write")
+                self.assertEqual(len(result), 1)
+                self.assertIn(f"permissions: {scope}: write", result[0].reasons)
+        self.assertEqual(len(self.run_job("runs-on: ubuntu-24.04\npermissions: write-all")), 1)
+
+    def test_workflow_level_write_is_inherited_and_a_job_block_overrides_it(self):
+        top = "permissions:\n  contents: write\n"
+        self.assertEqual(len(self.run_job("runs-on: ubuntu-24.04", top=top)), 1)
+        self.assertEqual(self.run_job("runs-on: ubuntu-24.04\npermissions:\n  contents: read", top=top), [])
+
+    def test_undeclared_permissions_fall_back_to_the_default_token_and_are_privileged(self):
+        self.assertEqual(len(self.run_job("runs-on: ubuntu-24.04", top="")), 1)
+        self.assertEqual(self.run_job("runs-on: ubuntu-24.04\npermissions:\n  contents: read", top=""), [])
+
+    def test_jobs_without_steps_are_skipped(self):
+        text = workflow(
+            "call:\n  uses: ./.github/workflows/other.yml\n  with:\n    runner: ${{ inputs.runner }}\n"
+            "  permissions:\n    id-token: write\n"
+        )
+        self.assertEqual(findings(text), [])
+
+
+class StepGuardTests(unittest.TestCase):
+    def test_guard_step_before_the_checkout_that_proves_main_history_is_quiet(self):
+        self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=PROOF_STEP))), [])
+
+    def test_bash_merge_base_guard_is_quiet(self):
+        guard = """\
+        - name: Prove trusted history
+          shell: bash
+          env:
+            COMMIT: ${{ inputs.commit }}
+          run: |
+            [[ "$COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]
+            git fetch --no-tags origin main
+            git merge-base --is-ancestor "$COMMIT" origin/main
+        """
+        self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=guard))), [])
+
+    def bash_findings(self, script, shell="bash", runner="ubuntu-24.04", defaults="", extra_env=""):
+        script = '[[ "$REQUESTED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]\n' + script
+        guard = (
+            "- name: Prove trusted history\n"
+            + (f"  shell: {shell}\n" if shell is not None else "")
+            + "  env:\n    REQUESTED_COMMIT: ${{ inputs.commit }}\n"
+            + textwrap.indent(extra_env, "    ")
+            + "  run: |\n"
+            + textwrap.indent(script + "\n", "    ")
+        )
+        job = privileged_job("${{ inputs.commit }}", before=guard).replace(SELF_HOSTED, runner)
+        return findings(workflow(job, permissions="permissions: write-all\n" + defaults))
+
+    def test_bash_proof_must_be_a_fatal_command_using_the_received_value(self):
+        proof = 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main'
+        for script in (
+            proof + " || true", proof + " || :", proof + " || echo bad",
+            proof + "; true", proof + " && echo ok", proof + " | cat", proof + " &",
+            "set +e\n" + proof, "set +o errexit\n" + proof,
+            "if " + proof + "; then echo ok; fi",
+            "if ! " + proof + "; then echo bad; fi",
+            "echo $REQUESTED_COMMIT\n" + proof.replace("REQUESTED_COMMIT", "OTHER"),
+            "(\n" + proof + "\n)", "for x in 1; do\n" + proof + "\ndone",
+            "exit 0\n" + proof, "REQUESTED_COMMIT=main\n" + proof,
+            "echo '\n" + proof + "\n'", "cat <<'EOF'\n" + proof + "\nEOF",
+            "if ! " + proof + "; then exit 0; fi",
+            "if ! " + proof + "; then false; echo ok; fi",
+            "if ! " + proof + "; then exit 256; fi",
+            "if ! " + proof + "; then\n  exit 0\nfi",
+            "if ! " + proof + "; then\n  echo bad\nfi",
+            "if ! " + proof + "; then\n  exit 1\nelse\n  true\nfi",
+            proof.replace('"$REQUESTED_COMMIT"', '"$REQUESTED_COMMIT'),
+            proof.replace('origin/main', 'origin/main"'),
+            proof.replace('origin/main', 'origin/maintopic'),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(len(self.bash_findings(script)), 1)
+        for script in (proof, "if ! " + proof + "; then exit 1; fi",
+                       "if ! " + proof + "; then\n  exit 2\nfi",
+                       "if ! " + proof + "; then\n  false\nfi",
+                       "set -euo pipefail\n" + proof.replace('"$REQUESTED_COMMIT"', '"${REQUESTED_COMMIT}"'),
+                       proof.replace('origin/main', "'refs/remotes/origin/devel'")):
+            with self.subTest(script=script):
+                self.assertEqual(self.bash_findings(script), [])
+
+    def test_effective_shell_must_enforce_the_proof(self):
+        proof = 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main'
+        for shell in ("bash {0}", "sh {0}", "bash -e {0}", "pwsh", "sh", "${{ inputs.shell }}"):
+            with self.subTest(shell=shell):
+                self.assertEqual(len(self.bash_findings(proof, shell=shell)), 1)
+        self.assertEqual(self.bash_findings(proof, shell=None), [])
+        for runner in ("windows-2022", "macos-14", "${{ inputs.runner }}", "[self-hosted, x64]"):
+            with self.subTest(runner=runner):
+                self.assertEqual(len(self.bash_findings(proof, shell=None, runner=runner)), 1)
+        self.assertEqual(self.bash_findings(proof, shell=None, runner="[self-hosted, linux, x64]"), [])
+        defaults = "defaults:\n  run:\n    shell: bash {0}\n"
+        self.assertEqual(len(self.bash_findings(proof, shell=None, defaults=defaults)), 1)
+        self.assertEqual(self.bash_findings(proof, shell="bash", defaults=defaults), [])
+
+    def test_job_shell_overrides_workflow_default_and_step_overrides_job(self):
+        proof = 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main'
+        for default, step_shell, expected in (("bash", None, 0), ("bash {0}", None, 1),
+                                             ("pwsh", None, 1), ("bash {0}", "bash", 0)):
+            with self.subTest(default=default, step_shell=step_shell):
+                step = {"run": '[[ "$REQUESTED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]\n' + proof, "env": {"REQUESTED_COMMIT": "${{ inputs.commit }}"}}
+                if step_shell is not None:
+                    step["shell"] = step_shell
+                job = {"runs-on": "windows-2022", "defaults": {"run": {"shell": default}},
+                       "steps": [step, {"uses": "actions/checkout@v4", "with": {"ref": "${{ inputs.commit }}"}}]}
+                document = {"permissions": "write-all", "defaults": {"run": {"shell": "bash {0}"}}, "jobs": {"job": job}}
+                self.assertEqual(len(checker.analyze("wf.yml", document).findings), expected)
+
+    def test_bash_api_status_must_be_from_the_compare_response_and_exit_on_rejection(self):
+        gh = '''status=$(gh api "repos/d-addison/luminumbra/compare/$REQUESTED_COMMIT...main" --jq '.status')'''
+        curl = '''comparison=$(curl --fail --silent --show-error "https://api.github.com/repos/d-addison/luminumbra/compare/$REQUESTED_COMMIT...main")\nstatus=$(jq -er '.status' <<< "$comparison")'''
+        reject = 'if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi'
+        for request in (gh, curl):
+            script = request + "\n" + reject
+            with self.subTest(request=request):
+                self.assertEqual(self.bash_findings(script), [])
+                self.assertEqual(self.bash_findings(script.replace("then exit 1; fi", "then\n  exit 2\nfi")), [])
+            for bad in (request, request + "\ntrue", script.replace("exit 1", "exit 0"),
+                        script.replace("exit 1", "exit 256"), script.replace("exit 1", "echo bad"),
+                        script.replace('"$status"', '"$other"'), "set +e\n" + script,
+                        script.replace("$REQUESTED_COMMIT", "$OTHER") + "\necho $REQUESTED_COMMIT",
+                        script.replace("then exit 1; fi", "then\n  exit 0\nfi"),
+                        request + "\n" + reject[:-1], request + "\n" + reject.replace(" != ", " == ")):
+                with self.subTest(bad=bad):
+                    self.assertEqual(len(self.bash_findings(bad)), 1)
+        self.assertEqual(len(self.bash_findings((curl + "\n" + reject).replace("api.github.com", "example.invalid"))), 1)
+
+    def test_api_proof_requires_the_request_and_a_fatal_response_check(self):
+        for guard in (
+            PROOF_STEP.replace("    if ($result.status", "    # if ($result.status"),
+            PROOF_STEP.replace("Invoke-RestMethod -Uri $uri", "Invoke-RestMethod -Uri $uri -ErrorAction SilentlyContinue"),
+            PROOF_STEP.replace("Invoke-RestMethod -Uri $uri", "Invoke-RestMethod -Uri $uri -ErrorAction Ignore"),
+            PROOF_STEP.replace("Invoke-RestMethod -Uri $uri", "Invoke-RestMethod -Uri $uri -ErrorAction Continue"),
+            PROOF_STEP.replace("    $ErrorActionPreference = 'Stop'\n", ""),
+            PROOF_STEP.replace("    $result =", "    try {\n    $result =") + "    } catch {}\n",
+            PROOF_STEP.replace("throw 'untrusted commit'", "Write-Host 'untrusted commit'"),
+            PROOF_STEP.replace("throw 'untrusted commit'", "exit 0"),
+            PROOF_STEP.replace("$result.status", "$other.status"),
+            PROOF_STEP.replace("-notin", "-in"),
+            PROOF_STEP.replace("$($env:REQUESTED)", "main") + "    Write-Host $env:REQUESTED\n",
+            PROOF_STEP.replace("    $result =", "    $uri = 'https://example.invalid'\n    $result ="),
+            PROOF_STEP.replace("    if ($result", "    $result = @{status='ahead'}\n    if ($result"),
+            PROOF_STEP.replace("    $uri =", "    exit 0\n    $uri ="),
+            PROOF_STEP.replace("  shell: pwsh", "  shell: pwsh {0}"),
+            PROOF_STEP.replace("-Uri $uri", "-Uri $other"),
+            PROOF_STEP.replace("$uri =", "$env:REQUESTED = 'main'\n    $uri ="),
+            PROOF_STEP.replace("throw 'untrusted commit'", 'throw "$(exit 0)"'),
+            PROOF_STEP.replace("throw 'untrusted commit'", 'throw "bad"; exit 0'),
+            PROOF_STEP.replace("main?", "maintopic?"),
+            PROOF_STEP.replace("api.github.com", "example.invalid"),
+            PROOF_STEP + "    trap { continue }\n",
+            PROOF_STEP.replace(
+                "    if ($result.status -notin @('ahead', 'identical')) { throw 'untrusted commit' }",
+                "    if ($result.status -notin @('ahead', 'identical')) {\n      throw 'untrusted commit'\n    }\n    trap { continue }"),
+        ):
+            with self.subTest(guard=guard):
+                self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=guard)))), 1)
+        self.assertEqual(len(self.bash_findings('curl "https://api.github.com/repos/x/compare/$REQUESTED_COMMIT...main"')), 1)
+        self.assertEqual(len(self.bash_findings('gh api "repos/x/compare/$REQUESTED_COMMIT...devel"')), 1)
+        for ending in ("exit 1", "exit -1", 'throw "bad $env:REQUESTED"'):
+            with self.subTest(ending=ending):
+                guard = PROOF_STEP.replace("throw 'untrusted commit'", ending)
+                self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=guard))), [])
+        explicit_stop = PROOF_STEP.replace("Invoke-RestMethod -Uri $uri", "Invoke-RestMethod -Uri $uri -ErrorAction Stop")
+        self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=explicit_stop))), [])
+        different_case = PROOF_STEP.replace("$($env:REQUESTED)", "$($env:requested)")
+        linux_job = privileged_job("${{ inputs.commit }}", before=different_case).replace(
+            SELF_HOSTED, "ubuntu-24.04").replace("    steps:\n", "    env:\n      requested: main\n    steps:\n")
+        self.assertEqual(len(findings(workflow(linux_job, permissions="permissions: write-all\n"))), 1)
+        self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=PROOF_STEP.replace(
+            "...main?", "...MAIN?"))))), 1)
+        for length in range(1, len(PROOF_STEP.splitlines())):
+            partial = "\n".join(PROOF_STEP.splitlines()[:length]) + "\n"
+            with self.subTest(partial=partial):
+                self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=partial)))), 1)
+
+    def test_missing_or_unknown_guard_metadata_is_not_trusted(self):
+        proof = ('[[ "$REQUESTED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]\n'
+                 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main')
+        variants = ({"run": None}, {"run": ""}, {"env": None}, {"env": {}},
+                    {"env": {"BAD-NAME": "${{ inputs.commit }}"}}, {"shell": None},
+                    {"env": {"REQUESTED_COMMIT": "${{ inputs.commit }}", "requested_commit": "main"}},
+                    {"continue-on-error": "${{ inputs.ignore }}"}, {"if": "always()"})
+        for patch in variants:
+            step = {"shell": "bash", "run": proof, "env": {"REQUESTED_COMMIT": "${{ inputs.commit }}"}, **patch}
+            job = {"runs-on": "ubuntu-24.04", "steps": [step, {"uses": "actions/checkout@v4", "with": {"ref": "${{ inputs.commit }}"}}]}
+            with self.subTest(patch=patch):
+                self.assertEqual(len(checker.analyze("wf.yml", {"permissions": "write-all", "jobs": {"j": job}}).findings), 1)
+        for defaults in (None, [], {"run": None}, {"run": []}, {"run": {"shell": []}}):
+            step = {"run": proof, "env": {"REQUESTED_COMMIT": "${{ inputs.commit }}"}}
+            job = {"runs-on": "ubuntu-24.04", "defaults": defaults,
+                   "steps": [step, {"uses": "actions/checkout@v4", "with": {"ref": "${{ inputs.commit }}"}}]}
+            with self.subTest(defaults=defaults):
+                self.assertEqual(len(checker.analyze("wf.yml", {"permissions": "write-all", "jobs": {"j": job}}).findings), 1)
+
+    def test_guard_that_checks_a_different_value_is_still_red(self):
+        different = PROOF_STEP.replace("${{ inputs.commit }}", "${{ inputs.other }}")
+        result = findings(workflow(privileged_job("${{ inputs.commit }}", before=different)))
+        self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+    def test_guard_that_receives_the_value_but_never_reads_it_is_red(self):
+        unused = PROOF_STEP.replace("$($env:REQUESTED)", "deadbeef")
+        self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=unused)))), 1)
+
+    def test_guard_placed_after_the_checkout_is_still_red(self):
+        text = workflow(privileged_job("${{ inputs.commit }}", extra_steps=PROOF_STEP))
+        self.assertEqual(len(findings(text)), 1)
+
+    def test_guard_in_another_job_is_still_red(self):
+        other = "prove:\n  runs-on: ubuntu-24.04\n  steps:\n" + textwrap.indent(PROOF_STEP, "    ")
+        text = workflow(other) + textwrap.indent(privileged_job("${{ inputs.commit }}"), "  ")
+        self.assertEqual(len(findings(text)), 1)
+
+    def test_a_check_that_does_not_prove_trusted_history_is_red(self):
+        format_only = """\
+        - name: Validate format
+          shell: pwsh
+          env:
+            REQUESTED_COMMIT: ${{ inputs.commit }}
+          run: |
+            if ($env:REQUESTED_COMMIT -cnotmatch '^[0-9a-f]{40}$') { throw 'bad sha' }
+        """
+        self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=format_only)))), 1)
+        wrong_branch = PROOF_STEP.replace("...main?", "...feature?")
+        self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=wrong_branch)))), 1)
+        commented = PROOF_STEP.replace("    $uri", "    # compare/x...main\n    $uri").replace("compare/$(", "compare-$(")
+        self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=commented)))), 1)
+
+    def test_a_guard_that_can_be_skipped_or_ignored_is_red(self):
+        for variant in (
+            PROOF_STEP.replace("  shell: pwsh\n", "  shell: pwsh\n  continue-on-error: true\n"),
+            PROOF_STEP.replace("  shell: pwsh\n", "  shell: pwsh\n  if: github.event_name == 'push'\n"),
+        ):
+            with self.subTest(variant=variant):
+                self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=variant)))), 1)
+        always = PROOF_STEP.replace("  shell: pwsh\n", "  shell: pwsh\n  if: ${{ success() }}\n")
+        self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=always))), [])
+
+    def test_guard_may_receive_the_traced_reference_itself(self):
+        text = workflow(
+            """\
+            plan:
+              runs-on: ubuntu-24.04
+              outputs:
+                commit: ${{ inputs.commit }}
+              steps:
+                - run: echo
+            """
+        ) + textwrap.indent(
+            privileged_job(
+                "${{ needs.plan.outputs.commit }}",
+                before=PROOF_STEP.replace("${{ inputs.commit }}", "${{ needs.plan.outputs.commit }}"),
+            ).replace("build:", "build:\n    needs: plan", 1),
+            "  ",
+        )
+        self.assertEqual(findings(text), [])
+
+    def test_guard_covers_only_the_values_it_receives(self):
+        text = workflow(
+            privileged_job("${{ inputs.commit }}", before=PROOF_STEP).replace(
+                "ref: ${{ inputs.commit }}", "ref: ${{ inputs.commit }}\n          repository: ${{ inputs.repo }}"
+            )
+        )
+        result = findings(text)
+        self.assertEqual([(item.field, item.atoms) for item in result], [("repository", ("inputs.repo",))])
+
+
+class LabelGuardTests(unittest.TestCase):
+    PR_HEAD = "${{ github.event.pull_request.head.sha }}"
+    PR_TRIGGER = "on:\n  pull_request:\n"
+
+    def run_if(self, condition: str, ref: str = PR_HEAD, on: str = PR_TRIGGER) -> list:
+        return findings(workflow(privileged_job(ref, job_if=condition), on=on))
+
+    def test_windows_proof_pattern_is_quiet(self):
+        self.assertEqual(self.run_if(WINDOWS_PROOF_IF), [])
+        self.assertEqual(len(self.run_if(WINDOWS_PROOF_IF, "${{ github.head_ref }}")), 1)
+
+    def test_only_exact_trust_labels_authorize_pull_request_heads(self):
+        for label, expected in (("windows-proof", 0), ("bug", 1), ("Windows-Proof", 1),
+                                ("windows -proof", 1), (" windows-proof", 1),
+                                ("windows-proof ", 1), ("windows-proof-extra", 1), ("", 1)):
+            condition = (
+                "github.event.pull_request.head.repo.full_name == github.repository && "
+                f"contains(github.event.pull_request.labels.*.name, '{label}')"
+            )
+            for ref in (self.PR_HEAD, "", "${{ github.sha }}"):
+                with self.subTest(label=label, ref=ref):
+                    self.assertEqual(len(self.run_if(condition, ref)), expected if ref == self.PR_HEAD else 1)
+
+    def test_untrusted_label_disjunction_does_not_authorize_checkout(self):
+        repo = "github.event.pull_request.head.repo.full_name == github.repository"
+        bug = "contains(github.event.pull_request.labels.*.name, 'bug')"
+        trust = "contains(github.event.pull_request.labels.*.name, 'windows-proof')"
+        for labels in (f"{bug} || {trust}", f"{trust} || {bug}"):
+            with self.subTest(labels=labels):
+                self.assertEqual(len(self.run_if(f"{repo} && ({labels})")), 1)
+        self.assertEqual(self.run_if(f"{repo} && {bug} && {trust}"), [])
+
+    def test_trust_label_syntax_keeps_context_case_and_spacing_support(self):
+        condition = (
+            "GITHUB.EVENT.PULL_REQUEST.HEAD.REPO.FULL_NAME == GITHUB.REPOSITORY && "
+            "CONTAINS ( GITHUB . EVENT . PULL_REQUEST . LABELS . * . NAME , 'windows-proof' )"
+        )
+        self.assertEqual(self.run_if(condition), [])
+
+    def test_extra_conjuncts_keep_the_guard(self):
+        condition = "${{ " + WINDOWS_PROOF_IF[4:-3] + " && needs.changes.result == 'success' && !cancelled() }}"
+        self.assertEqual(self.run_if(condition), [])
+
+    def test_missing_label_is_red(self):
+        condition = "github.event.pull_request.head.repo.full_name == github.repository"
+        self.assertEqual(len(self.run_if(condition)), 1)
+
+    def test_missing_same_repository_check_is_red(self):
+        condition = "contains(github.event.pull_request.labels.*.name, 'windows-proof')"
+        self.assertEqual(len(self.run_if(condition)), 1)
+
+    def test_label_or_same_repository_is_red(self):
+        condition = (
+            "github.event.pull_request.head.repo.full_name == github.repository || "
+            "contains(github.event.pull_request.labels.*.name, 'windows-proof')"
+        )
+        self.assertEqual(len(self.run_if(condition)), 1)
+
+    def test_an_unrelated_disjunct_defeats_the_guard(self):
+        condition = "(" + WINDOWS_PROOF_IF[4:-3] + ") || github.event.pull_request.draft == false"
+        self.assertEqual(len(self.run_if(condition)), 1)
+
+    def test_a_job_without_an_if_is_red(self):
+        self.assertEqual(len(self.run_if("")), 1)
+
+    def test_label_guard_does_not_cover_dispatch_or_payload_sources(self):
+        for ref in ("${{ inputs.commit }}", "${{ github.event.client_payload.sha }}", "${{ github.event.workflow_run.head_sha }}"):
+            with self.subTest(ref=ref):
+                self.assertEqual(len(self.run_if(WINDOWS_PROOF_IF, ref)), 1)
+
+    def test_pull_request_target_trigger_needs_the_guard_to_hold_there_too(self):
+        both = "on:\n  pull_request:\n  pull_request_target:\n"
+        self.assertEqual(len(self.run_if(WINDOWS_PROOF_IF, on=both)), 1)
+        strict = (
+            "github.event.pull_request.head.repo.full_name == github.repository && "
+            "contains(github.event.pull_request.labels.*.name, 'windows-proof')"
+        )
+        self.assertEqual(self.run_if(strict, on=both), [])
+
+    def test_unparsable_conditions_are_not_trusted(self):
+        for condition in ("(((", "github.event.pull_request.head.repo.full_name == github.repository &&", "&& x"):
+            with self.subTest(condition=condition):
+                self.assertFalse(checker.label_guard_holds(condition))
+
+    def test_label_guard_and_step_guard_compose_per_source(self):
+        text = workflow(
+            privileged_job(
+                "${{ github.event.pull_request.head.sha }}",
+                before=PROOF_STEP,
+                job_if=WINDOWS_PROOF_IF,
+            ).replace(
+                "ref: ${{ github.event.pull_request.head.sha }}",
+                "ref: ${{ github.event.pull_request.head.sha }}\n          repository: ${{ inputs.commit }}",
+            ),
+            on=self.PR_TRIGGER,
+        )
+        self.assertEqual(findings(text), [])
+
+
+class FixtureAndRepositoryTests(unittest.TestCase):
+    def test_pre_guard_native_smoke_is_red(self):
+        result = checker.check_text((FIXTURES / "native_smoke_unguarded.yml").read_text(encoding="utf-8"), "native-smoke.yml")
+        self.assertEqual(result.privileged_checkouts, 1)
+        self.assertEqual(len(result.findings), 1)
+        finding = result.findings[0]
+        self.assertEqual((finding.job, finding.step, finding.field), ("smoke", "Check out qualified commit", "ref"))
+        self.assertEqual(finding.expression, "${{ inputs.commit }}")
+        self.assertIn("permissions: id-token: write", finding.reasons)
+        self.assertIn("runs-on names self-hosted", finding.reasons)
+
+    def test_guarded_native_smoke_is_quiet(self):
+        result = checker.check_text((FIXTURES / "native_smoke_guarded.yml").read_text(encoding="utf-8"), "native-smoke.yml")
+        self.assertEqual(result.privileged_checkouts, 1)
+        self.assertEqual(result.findings, [])
+
+    def test_repository_pwsh_shape_requires_complete_headers_and_fatal_status_check(self):
+        text = (FIXTURES / "native_smoke_guarded.yml").read_text(encoding="utf-8")
+        for fragment in ("$ErrorActionPreference = 'Stop'", "'^[0-9a-fA-F]{40}$'",
+                         '/compare/$($env:REQUESTED_COMMIT)...main?per_page=1',
+                         "$comparison = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get",
+                         "if ($comparison.status -notin @('ahead', 'identical') -or $comparison.behind_by -ne 0)"):
+            self.assertIn(fragment, text)
+        self.assertEqual(checker.check_text(text).findings, [])
+        document = checker.load_yaml(text)
+        job = document["jobs"]["smoke"]
+        guard, checkout = job["steps"][:2]
+        lines = guard["run"].splitlines()
+        # Every truncated setup/request/status branch must fail closed, including
+        # EOF inside the SHA validator and the request's header mapping.
+        for length in range(len(lines)):
+            partial = {**guard, "run": "\n".join(lines[:length])}
+            partial_document = {**document, "jobs": {"smoke": {**job, "steps": [partial, checkout]}}}
+            with self.subTest(length=length):
+                self.assertEqual(len(checker.analyze("wf.yml", partial_document).findings), 1)
+        for old, new in (("Authorization =", "Unknown ="), ("-ne 0", "-eq 0"),
+                         ("throw 'commit must be a full 40-hex SHA'", "exit 0"),
+                         ('throw "commit $env:REQUESTED_COMMIT is not on trusted main history (status $($comparison.status))"', "exit 0")):
+            with self.subTest(old=old):
+                self.assertNotEqual(text.replace(old, new), text)
+                self.assertEqual(len(checker.check_text(text.replace(old, new)).findings), 1)
+
+    def test_guard_removed_from_the_guarded_fixture_turns_it_red(self):
+        text = (FIXTURES / "native_smoke_guarded.yml").read_text(encoding="utf-8")
+        self.assertIn("/compare/", text)
+        self.assertEqual(len(checker.check_text(text.replace("/compare/", "/commits/"), "x.yml").findings), 1)
+
+    def test_every_workflow_on_this_tree_is_quiet(self):
+        files = checker.workflow_files(ROOT)
+        if not files:
+            self.skipTest("no .github/workflows in this tree")
+        for path in files:
+            with self.subTest(path=path.name):
+                result = checker.check_text(path.read_text(encoding="utf-8"), path.name)
+                self.assertEqual([item.render() for item in result.findings], [])
+
+    def test_known_privileged_checkouts_are_examined_and_quiet(self):
+        expected = {
+            "windows-build.yml": {"changes", "windows-msvc"},
+            "release-records.yml": {"capture"},
+            "release-cut.yml": {"cut"},
+        }
+        for name, jobs in expected.items():
+            path = ROOT / ".github" / "workflows" / name
+            if not path.is_file():
+                self.skipTest("workflow missing from this tree")
+            document = checker.load_yaml(path.read_text(encoding="utf-8"))
+            for job_id in jobs:
+                with self.subTest(workflow=name, job=job_id):
+                    job = document["jobs"][job_id]
+                    self.assertTrue(checker.privilege_reasons(job, document.get("permissions"), "permissions" in document))
+                    self.assertTrue(any(checker._is_checkout(step) for step in job["steps"]))
+        # performance.yml checks out the pull request head, but only in an unprivileged hosted job.
+        performance = checker.load_yaml((ROOT / ".github" / "workflows" / "performance.yml").read_text(encoding="utf-8"))
+        job = performance["jobs"]["server-smoke-comparison"]
+        self.assertEqual(checker.privilege_reasons(job, performance.get("permissions"), True), [])
+
+    def test_windows_build_checkout_chain_reaches_no_untrusted_source(self):
+        path = ROOT / ".github" / "workflows" / "windows-build.yml"
+        if not path.is_file():
+            self.skipTest("workflow missing from this tree")
+        document = checker.load_yaml(path.read_text(encoding="utf-8"))
+        taint = checker._Taint(document)
+        # The revision is read from the workspace after the label-guarded head checkout, so it
+        # carries exactly that immutable head SHA and nothing unresolved.
+        self.assertEqual(taint.reference_atoms("needs.changes.outputs.head_sha", "windows-msvc", None),
+                         {"github.event.pull_request.head.sha"})
+        self.assertTrue(checker.label_guard_holds(document["jobs"]["windows-msvc"]["if"]))
+        self.assertEqual(checker.check_text(path.read_text(encoding="utf-8"), path.name).findings, [])
+
+
+def step_chain(length: int, seed: str = "1") -> str:
+    """Steps s0..s<length>; every output of a step joins BOTH outputs of its predecessor."""
+    text = f'- id: s0\n  run: |\n    echo "a={seed}" >> "$GITHUB_OUTPUT"\n    echo "b={seed}" >> "$GITHUB_OUTPUT"\n'
+    for index in range(1, length + 1):
+        joined = "${{ steps.s%d.outputs.a }}${{ steps.s%d.outputs.b }}" % (index - 1, index - 1)
+        text += (f'- id: s{index}\n  run: |\n    echo "a={joined}" >> "$GITHUB_OUTPUT"\n'
+                 f'    echo "b={joined}" >> "$GITHUB_OUTPUT"\n')
+    return text
+
+
+def job_chain(length: int, seed: str = "1") -> str:
+    """Jobs j0..j<length>; every job output joins BOTH outputs of the job it needs."""
+    text = f"j0:\n  runs-on: ubuntu-24.04\n  outputs:\n    a: {seed}\n    b: {seed}\n  steps:\n    - run: echo\n"
+    for index in range(1, length + 1):
+        joined = "${{ needs.j%d.outputs.a }}${{ needs.j%d.outputs.b }}" % (index - 1, index - 1)
+        text += (f"j{index}:\n  needs: j{index - 1}\n  runs-on: ubuntu-24.04\n  outputs:\n    a: {joined}\n"
+                 f"    b: {joined}\n  steps:\n    - run: echo\n")
+    return text
+
+
+class TaintWorkBudgetTests(unittest.TestCase):
+    """Taint tracing resolves each node once and fails closed when its work budget is spent."""
+
+    def test_step_chain_with_two_references_per_step_is_linear_and_resolves(self):
+        text = workflow(privileged_job("${{ steps.s30.outputs.a }}", before=step_chain(30)))
+        taint = checker._Taint(checker.load_yaml(text))
+        self.assertEqual(taint.reference_atoms("steps.s30.outputs.a", "build", None), set())
+        self.assertFalse(taint.exceeded)
+        # Two outputs per step plus slack; exponential traversal would need about 2**30 visits.
+        self.assertLessEqual(taint.visits, 4 * 31)
+        self.assertEqual(findings(text), [])
+
+    def test_step_chain_still_carries_an_untrusted_seed_to_the_checkout(self):
+        text = workflow(privileged_job("${{ steps.s30.outputs.b }}", before=step_chain(30, "${{ inputs.commit }}")))
+        taint = checker._Taint(checker.load_yaml(text))
+        self.assertEqual(taint.reference_atoms("steps.s30.outputs.b", "build", None), {"inputs.commit"})
+        self.assertLessEqual(taint.visits, 4 * 31)
+        self.assertEqual([item.atoms for item in findings(text)], [("inputs.commit",)])
+
+    def test_job_output_chain_is_linear_and_carries_the_seed(self):
+        for seed, expected in (("1", []), ("${{ inputs.commit }}", [("inputs.commit",)])):
+            with self.subTest(seed=seed):
+                consumer = privileged_job("${{ needs.j25.outputs.a }}").replace("build:", "build:\n    needs: j25", 1)
+                text = workflow(job_chain(25, seed)) + textwrap.indent(consumer, "  ")
+                document = checker.load_yaml(text)
+                taint = checker._Taint(document)
+                self.assertEqual(taint.reference_atoms("needs.j25.outputs.a", "build", None),
+                                 {atom for atom, in expected})
+                self.assertLessEqual(taint.visits, 4 * 26)
+                self.assertEqual([item.atoms for item in checker.analyze("wf.yml", document).findings], expected)
+
+    def test_exhausting_the_work_budget_is_a_finding_never_a_pass(self):
+        text = workflow(privileged_job("${{ steps.s30.outputs.a }}", before=step_chain(30)))
+        taint = checker._Taint(checker.load_yaml(text), budget=10)
+        atoms = taint.reference_atoms("steps.s30.outputs.a", "build", None)
+        self.assertTrue(taint.exceeded)
+        self.assertIn(checker.BUDGET_ATOM, atoms)
+        with mock.patch.object(checker, "MAX_TAINT_VISITS", 10):
+            result = findings(text)
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result))
+
+    def test_memoized_results_do_not_leak_between_scopes(self):
+        text = workflow(
+            """\
+            build:
+              runs-on: [self-hosted]
+              steps:
+                - id: first
+                  env:
+                    VALUE: ${{ inputs.commit }}
+                  run: echo "v=$VALUE" >> "$GITHUB_OUTPUT"
+                - id: second
+                  env:
+                    VALUE: fixed
+                  run: echo "v=$VALUE" >> "$GITHUB_OUTPUT"
+            """
+        )
+        taint = checker._Taint(checker.load_yaml(text))
+        self.assertEqual(taint.reference_atoms("steps.first.outputs.v", "build", None), {"inputs.commit"})
+        self.assertEqual(taint.reference_atoms("steps.second.outputs.v", "build", None), set())
+
+
+class UnprovenStepOutputTests(unittest.TestCase):
+    """A step output is untrusted unless its exact value comes from recognized trusted expressions."""
+
+    def checkout_of(self, script, *, shell="bash", env=""):
+        before = (f"- id: pick\n  shell: {shell}\n" + textwrap.indent(env, "  ") + "  run: |\n"
+                  + textwrap.indent(script, "    "))
+        return findings(workflow(privileged_job("${{ steps.pick.outputs.sha }}", before=before)))
+
+    def test_scripts_that_read_the_event_payload_or_run_commands_are_unresolved(self):
+        for script in (
+            '''sha=$(jq -r '.pull_request.head.sha' "$GITHUB_EVENT_PATH")\necho "sha=$sha" >> "$GITHUB_OUTPUT"\n''',
+            '''echo "sha=$(jq -r '.pull_request.head.sha' "$GITHUB_EVENT_PATH")" >> "$GITHUB_OUTPUT"\n''',
+            '''python3 tools/pick.py --github-output "$GITHUB_OUTPUT"\n''',
+            '''cat <<EOF >> "$GITHUB_OUTPUT"\nsha=abc\nEOF\n''',
+            '''out="$GITHUB_OUTPUT"\necho "sha=abc" >> "$out"\n''',
+            '''echo hello\n''',
+            '''echo "other=1" >> "$GITHUB_OUTPUT"\n''',
+            '''echo "sha=abc" >> "$GITHUB_OUTPUT"\npython3 tools/pick.py --github-output "$GITHUB_OUTPUT"\n''',
+        ):
+            with self.subTest(script=script):
+                result = self.checkout_of(script)
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].atoms, ("unresolved steps.pick.outputs.sha",))
+
+    def test_powershell_event_payload_output_is_unresolved(self):
+        script = ('$sha = (Get-Content $env:GITHUB_EVENT_PATH | ConvertFrom-Json).pull_request.head.sha\n'
+                  '"sha=$sha" >> $env:GITHUB_OUTPUT\n')
+        self.assertEqual(len(self.checkout_of(script, shell="pwsh")), 1)
+
+    def test_reassigned_environment_variable_is_unresolved(self):
+        env = "env:\n  SHA: ${{ github.sha }}\n"
+        for script in ('SHA=$(jq -r .pull_request.head.sha "$GITHUB_EVENT_PATH")\necho "sha=$SHA" >> "$GITHUB_OUTPUT"\n',
+                       'eval "$PICK"\necho "sha=$SHA" >> "$GITHUB_OUTPUT"\n'):
+            with self.subTest(script=script):
+                self.assertEqual(len(self.checkout_of(script, env=env)), 1)
+
+    def test_unresolved_output_propagates_through_job_outputs(self):
+        producer = """\
+            pick:
+              runs-on: ubuntu-24.04
+              outputs:
+                sha: ${{ steps.read.outputs.sha }}
+              steps:
+                - id: read
+                  run: |
+                    sha=$(jq -r '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
+                    echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            """
+        consumer = privileged_job("${{ needs.pick.outputs.sha }}").replace("build:", "build:\n    needs: pick", 1)
+        result = findings(workflow(producer) + textwrap.indent(consumer, "  "))
+        self.assertEqual([item.atoms for item in result], [("unresolved steps.read.outputs.sha",)])
+
+    def test_recognized_trusted_writes_stay_quiet(self):
+        env = "env:\n  COMMIT: ${{ github.sha }}\n"
+        for script, step_env in (
+            ('echo "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"\n', ""),
+            ('echo "sha=$COMMIT" >> "$GITHUB_OUTPUT"\n', env),
+            ('echo "sha=${COMMIT}" >> "$GITHUB_OUTPUT"\n', env),
+            ("printf 'other=1\\nsha=${{ github.sha }}\\n' >> \"$GITHUB_OUTPUT\"\n", ""),
+            ('echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"\n', ""),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.checkout_of(script, env=step_env), [])
+
+    def test_recognized_write_of_an_untrusted_value_is_still_traced(self):
+        env = "env:\n  COMMIT: ${{ inputs.commit }}\n"
+        for script, step_env in (('echo "sha=${{ inputs.commit }}" >> "$GITHUB_OUTPUT"\n', ""),
+                                 ('echo "sha=$COMMIT" >> "$GITHUB_OUTPUT"\n', env)):
+            with self.subTest(script=script):
+                self.assertEqual([item.atoms for item in self.checkout_of(script, env=step_env)], [("inputs.commit",)])
+
+
+PREPARE_JOB = """\
+prep:
+  runs-on: ubuntu-24.04
+{condition}  outputs:
+    sha: ${{{{ steps.rev.outputs.sha }}}}
+  steps:
+{checkout}    - id: rev
+{shell}      run: |
+{script}"""
+HEAD_CHECKOUT = "    - uses: actions/checkout@v4\n      with:\n        ref: ${{ github.event.pull_request.head.sha }}\n"
+PULL_REQUEST = "on:\n  pull_request:\n"
+DISPATCH = "on:\n  workflow_dispatch:\n"
+
+
+def prepare_job(script='echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n', *, checkout=HEAD_CHECKOUT,
+                condition="", shell="", between=""):
+    return PREPARE_JOB.format(
+        condition=f"  if: {condition}\n" if condition else "", checkout=checkout + between,
+        shell=f"      shell: {shell}\n" if shell else "", script=textwrap.indent(script, "        "))
+
+
+def consumer_of_prepared(job_if=""):
+    job = privileged_job("${{ needs.prep.outputs.sha }}", job_if=job_if)
+    return textwrap.indent(job.replace("build:", "build:\n    needs: prep", 1), "  ")
+
+
+class WorkspaceDerivedOutputTests(unittest.TestCase):
+    """An output computed from the workspace carries the refs the job checked out before reading it."""
+
+    def result(self, prepare, *, job_if="", on=PULL_REQUEST):
+        return findings(workflow(textwrap.indent(prepare, ""), on=on) + consumer_of_prepared(job_if))
+
+    def test_unprivileged_pull_request_head_checkout_cannot_feed_a_privileged_checkout(self):
+        for script, shell in (
+            ('echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n', ""),
+            ('rev=$(git rev-parse HEAD)\necho "sha=$rev" >> "$GITHUB_OUTPUT"\n', ""),
+            ('$rev = git rev-parse HEAD\n"sha=$rev" >> $env:GITHUB_OUTPUT\n', "pwsh"),
+        ):
+            with self.subTest(script=script):
+                result = self.result(prepare_job(script, shell=shell))
+                self.assertEqual(len(result), 1)
+                self.assertIn("github.event.pull_request.head.sha", result[0].atoms)
+                self.assertEqual(result[0].expression, "${{ needs.prep.outputs.sha }}")
+
+    def test_dispatch_input_checkout_in_the_producer_taints_its_revision(self):
+        checkout = "    - uses: actions/checkout@v4\n      with:\n        ref: ${{ inputs.commit }}\n"
+        result = self.result(prepare_job(checkout=checkout), on=DISPATCH)
+        self.assertEqual(len(result), 1)
+        self.assertIn("inputs.commit", result[0].atoms)
+
+    def test_revision_with_no_provable_checkout_or_with_a_moved_head_is_unresolved(self):
+        devel = "    - uses: actions/checkout@v4\n      with:\n        ref: devel\n"
+        for prepare in (prepare_job(checkout=""),
+                        prepare_job(checkout=devel, between='    - run: git checkout "$OTHER"\n'),
+                        prepare_job(checkout=devel + "        path: sub\n")):
+            with self.subTest(prepare=prepare):
+                result = self.result(prepare, on=DISPATCH)
+                self.assertEqual(len(result), 1)
+                self.assertTrue(all(atom.startswith("unresolved") for atom in result[0].atoms))
+
+    def test_revision_from_a_trusted_checkout_is_quiet(self):
+        for checkout in ("    - uses: actions/checkout@v4\n      with:\n        ref: devel\n",
+                         "    - uses: actions/checkout@v4\n"):
+            with self.subTest(checkout=checkout):
+                self.assertEqual(self.result(prepare_job(checkout=checkout), on=DISPATCH), [])
+
+    def test_trust_label_guard_credits_only_a_label_guarded_head_producer(self):
+        guarded = prepare_job(condition=WINDOWS_PROOF_IF)
+        self.assertEqual(self.result(guarded, job_if=WINDOWS_PROOF_IF), [])
+        # The consumer guard alone is not enough: the producer ran pull request code unguarded.
+        self.assertEqual(len(self.result(prepare_job(), job_if=WINDOWS_PROOF_IF)), 1)
+        # The producer guard alone is not enough: the consumer has no trust-label condition.
+        self.assertEqual(len(self.result(guarded)), 1)
+        # A label never authorizes a revision that also depends on a dispatch input.
+        mixed = prepare_job(condition=WINDOWS_PROOF_IF,
+                            checkout=HEAD_CHECKOUT + "    - uses: actions/checkout@v4\n      with:\n        ref: ${{ inputs.commit }}\n")
+        self.assertEqual(len(self.result(mixed, job_if=WINDOWS_PROOF_IF)), 1)
+
+
+class ApiGuardRepositoryBindingTests(unittest.TestCase):
+    """The compare API must be asked about this repository, not a fork the caller names."""
+
+    def pwsh(self, repository, env_repository="${{ github.repository }}"):
+        guard = PROOF_STEP.replace("repos/$env:GH_REPO/", f"repos/{repository}/")
+        if env_repository is None:
+            guard = guard.replace("    GH_REPO: ${{ github.repository }}\n", "")
+        else:
+            guard = guard.replace("GH_REPO: ${{ github.repository }}", f"GH_REPO: {env_repository}")
+        return findings(workflow(privileged_job("${{ inputs.commit }}", before=guard)))
+
+    def test_powershell_guard_repository_binding(self):
+        self.assertEqual(self.pwsh("$env:GH_REPO"), [])
+        self.assertEqual(self.pwsh("$env:GH_REPO", "d-addison/luminumbra"), [])
+        self.assertEqual(self.pwsh("d-addison/luminumbra"), [])
+        self.assertEqual(self.pwsh("${{ github.repository }}"), [])
+        for repository, env_repository in (("attacker/fork", "${{ github.repository }}"),
+                                           ("$env:GH_REPO", "attacker/fork"),
+                                           ("$env:GH_REPO", "${{ inputs.repository }}"),
+                                           ("$env:GH_REPO", "${{ github.event.pull_request.head.repo.full_name }}"),
+                                           ("$env:GH_REPO", None),
+                                           ("${{ inputs.repository }}", "${{ github.repository }}")):
+            with self.subTest(repository=repository, env=env_repository):
+                self.assertEqual(len(self.pwsh(repository, env_repository)), 1)
+
+    def test_bash_api_guard_repository_binding(self):
+        validation = 'if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi'
+
+        def gh(repository):
+            return f'''status=$(gh api "repos/{repository}/compare/$REQUESTED_COMMIT...main" --jq '.status')\n{validation}'''
+
+        def curl(repository):
+            return ('comparison=$(curl --fail --silent --show-error '
+                    f'"https://api.github.com/repos/{repository}/compare/$REQUESTED_COMMIT...main")\n'
+                    f"status=$(jq -er '.status' <<< \"$comparison\")\n{validation}")
+
+        helper = StepGuardTests("bash_findings")
+        bound = "GH_REPO: ${{ github.repository }}\n"
+        for request in (gh, curl):
+            for repository, extra_env, expected in (
+                ("d-addison/luminumbra", "", 0),
+                ("${{ github.repository }}", "", 0),
+                ("$GH_REPO", bound, 0),
+                ("${GH_REPO}", bound, 0),
+                ("$GH_REPO", "GH_REPO: d-addison/luminumbra\n", 0),
+                ("attacker/fork", "", 1),
+                ("attacker/fork", bound, 1),
+                ("$GH_REPO", "", 1),
+                ("$GH_REPO", "GH_REPO: attacker/fork\n", 1),
+                ("$GH_REPO", "GH_REPO: ${{ inputs.repository }}\n", 1),
+                ("$GH_REPO", "GH_REPO: ${{ github.event.pull_request.head.repo.full_name }}\n", 1),
+                ("$GITHUB_REPOSITORY", "", 1),
+            ):
+                with self.subTest(request=request.__name__, repository=repository, env=extra_env):
+                    self.assertEqual(len(helper.bash_findings(request(repository), extra_env=extra_env)), expected)
+
+
+class ReleaseCutGuardShapeTests(unittest.TestCase):
+    """The privileged cut job's guard is credited in its exact shape and in no near-miss."""
+
+    GUARD_RUN = (
+        '          set -euo pipefail\n'
+        '          [[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]]\n'
+        '          status=$(gh api "repos/${{ github.repository }}/compare/$DECIDED_SHA...main" --jq \'.status\')\n'
+        '          if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi\n'
+    )
+
+    @classmethod
+    def release_cut(cls) -> str:
+        return (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+
+    def mutated(self, old: str, new: str) -> list:
+        text = self.release_cut()
+        self.assertEqual(text.count(old), 1, old)
+        return [item for item in checker.check_text(text.replace(old, new), "release-cut.yml").findings
+                if item.job == "cut"]
+
+    def test_the_real_guard_text_is_the_shape_under_test(self):
+        self.assertIn(self.GUARD_RUN, self.release_cut())
+        self.assertEqual([item for item in checker.check_text(self.release_cut(), "release-cut.yml").findings], [])
+
+    def test_removing_the_guard_step_is_a_finding(self):
+        text = self.release_cut()
+        start = text.index("      - name: Prove the decided commit is on main\n")
+        end = text.index("      - name: Check out qualified commit\n")
+        result = [item for item in checker.check_text(text[:start] + text[end:], "release-cut.yml").findings
+                  if item.job == "cut"]
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].atoms, ("unresolved steps.decide.outputs.sha",))
+
+    def test_near_misses_are_not_credited(self):
+        compare = 'gh api "repos/${{ github.repository }}/compare/$DECIDED_SHA...main"'
+        for label, old, new in (
+            ("foreign repository", "repos/${{ github.repository }}/compare", "repos/attacker/fork/compare"),
+            ("unbound repository variable", "repos/${{ github.repository }}/compare", "repos/$TARGET_REPO/compare"),
+            ("missing exit on failure", "then exit 1; fi", "then echo off; fi"),
+            ("failure swallowed", "then exit 1; fi", "then exit 0; fi"),
+            ("status check widened", '"$status" != identical ]]', '"$status" != identical && "$status" != behind ]]'),
+            ("inline expression in the compare", "compare/$DECIDED_SHA...main", "compare/${{ needs.decide.outputs.sha }}...main"),
+            ("compare against another ref", "$DECIDED_SHA...main", "$DECIDED_SHA...topic"),
+            ("guard on a different value", compare, compare.replace("$DECIDED_SHA", "$GITHUB_SHA")),
+            ("no full-sha validation", '          [[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]]\n', ""),
+            ("validation not fatal", '[[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]]', '[[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]] || true'),
+            ("fatal option dropped", "set -euo pipefail\n          [[", "set +e\n          [["),
+            ("guard env bound to a different output", "DECIDED_SHA: ${{ needs.decide.outputs.sha }}",
+             "DECIDED_SHA: ${{ needs.decide.outputs.tag }}"),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(len(self.mutated(old, new)), 1)
+
+    def test_guard_after_the_checkout_is_not_credited(self):
+        text = self.release_cut()
+        start = text.index("      - name: Prove the decided commit is on main\n")
+        end = text.index("      - name: Check out qualified commit\n")
+        guard = text[start:end]
+        after = text[:start] + text[end:]
+        marker = "      - name: Sign tag and dispatch release\n"
+        after = after.replace(marker, guard + marker, 1)
+        self.assertEqual(len([item for item in checker.check_text(after, "release-cut.yml").findings
+                              if item.job == "cut"]), 1)
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_malformed_flow_is_a_named_cli_parse_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "malformed.yml"
+            for text in ("name: [}", "x: {a: 1]", "x: [1, 2", "x: {a", "x: [[}]"):
+                with self.subTest(text=text):
+                    path.write_text(text, encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(HERE / "check_workflow_trusted_checkout.py"), str(path)],
+                        capture_output=True, text=True, timeout=2,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(path.name, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def run_main(self, arguments: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = checker.main(arguments)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_exit_codes_and_messages(self):
+        code, out, err = self.run_main([str(FIXTURES / "native_smoke_unguarded.yml")])
+        self.assertEqual(code, 1)
+        self.assertIn("job 'smoke'", out)
+        self.assertIn("1 unguarded privileged checkout", err)
+        code, out, _ = self.run_main([str(FIXTURES / "native_smoke_guarded.yml")])
+        self.assertEqual(code, 0)
+        self.assertIn("OK", out)
+        code, out, _ = self.run_main(["--root", str(ROOT)])
+        self.assertEqual(code, 0)
+
+    def test_relocated_checker_uses_the_explicit_workspace_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "checker.py"
+            script.write_bytes((HERE / "check_workflow_trusted_checkout.py").read_bytes())
+            workspace = root / "workspace"
+            workflows = workspace / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            fixture = workflows / "fixture.yml"
+            for source, expected in (("native_smoke_guarded.yml", 0), ("native_smoke_unguarded.yml", 1)):
+                fixture.write_bytes((FIXTURES / source).read_bytes())
+                with self.subTest(source=source):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(script), "--root", str(workspace)],
+                        cwd=root, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertIn("1 privileged checkout" if expected == 0 else ".github/workflows/fixture.yml",
+                                  result.stdout)
+
+    def test_unreadable_yaml_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / ".github" / "workflows" / "a.yml").write_text("jobs:\n  a: &x\n    runs-on: y\n", encoding="utf-8")
+            code, _, err = self.run_main(["--root", str(root)])
+            self.assertEqual(code, 2)
+            self.assertIn("a.yml", err)
+            empty = Path(directory) / "empty"
+            empty.mkdir()
+            self.assertEqual(self.run_main(["--root", str(empty)])[0], 2)
+
+    def test_checker_is_registered_in_the_python_lane_and_the_public_tree_job(self):
+        sys.path.insert(0, str(HERE))
+        import ci_paths
+
+        self.assertEqual(ci_paths.PYTHON_TESTS.count("tools/ci/test_check_workflow_trusted_checkout.py"), 1)
+        self.assertIn("tools/ci/check_workflow_trusted_checkout.py", ci_paths.PYTHON_MODULES)
+        workflow_path = ROOT / ".github" / "workflows" / "ci.yml"
+        document = checker.load_yaml(workflow_path.read_text(encoding="utf-8"))
+        steps = {step["name"]: step for step in document["jobs"]["public-tree"]["steps"]}
+        self.assertIn('python3 -I -B "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py" --root "$GITHUB_WORKSPACE"',
+                      steps["Check workflow trusted checkout"]["run"])
+        self.assertNotIn("check_workflow_trusted_checkout.py", steps["Validate publishable tree"]["run"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,6 +1,7 @@
 #include "SkyAtmosphereLut.h"
 #include "app/FrameAttribution.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/Shader.h"
 
 #include "passes/PassGlHelpers.h"
 
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <thread>
 
 namespace Luminumbra::Rendering {
@@ -21,14 +23,17 @@ namespace {
 float ray_sphere_nearest(const glm::vec3& origin, const glm::vec3& dir, float radius) {
     const float b = glm::dot(origin, dir);
     const float c = glm::dot(origin, origin) - radius * radius;
-    if (c > 0.0f && b > 0.0f) return -1.0f;
+    if (c > 0.0f && b > 0.0f)
+        return -1.0f;
     const float disc = b * b - c;
-    if (disc < 0.0f) return -1.0f;
+    if (disc < 0.0f)
+        return -1.0f;
     const float sqrt_disc = std::sqrt(disc);
     const float t0 = -b - sqrt_disc;
     const float t1 = -b + sqrt_disc;
-    if (t1 < 0.0f) return -1.0f;
-    return t0 < 0.0f ? t1: t0;
+    if (t1 < 0.0f)
+        return -1.0f;
+    return t0 < 0.0f ? t1 : t0;
 }
 
 // Density-ratio of Rayleigh / Mie at a given altitude (metres above ground).
@@ -50,10 +55,38 @@ float mie_phase(float cos_theta, float g) {
 }
 
 constexpr float kEpsilonM = 10.0f; // lift the viewer off the exact ground sphere
+constexpr std::size_t kSkyViewTexels =
+    static_cast<std::size_t>(SkyAtmosphereLut::kSkyViewWidth) * SkyAtmosphereLut::kSkyViewHeight;
+constexpr std::size_t kSkyViewBytes = kSkyViewTexels * 3u * sizeof(float);
+static_assert(kSkyViewTexels <= std::numeric_limits<std::size_t>::max() / (3u * sizeof(float)));
+static_assert(kSkyViewBytes <= static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()));
+static_assert(sizeof(glm::vec3) == 3u * sizeof(float));
+
+// Populated 256x64 or 32x32 nonperiodic LUTs use texel-centred bilinear sampling.
+// Nearest sampling jumps at mu=0 during dusk integration, leaving a meridian
+// in the sky-view LUT even though its final azimuth sampling is seamless.
+glm::vec3
+sample_lut_linear(const std::vector<glm::vec3>& lut, int width, int height, float u, float v) {
+    const float x =
+        glm::clamp(u * static_cast<float>(width) - 0.5f, 0.0f, static_cast<float>(width - 1));
+    const float y =
+        glm::clamp(v * static_cast<float>(height) - 0.5f, 0.0f, static_cast<float>(height - 1));
+    const int x0 = static_cast<int>(x);
+    const int y0 = static_cast<int>(y);
+    const int x1 = std::min(x0 + 1, width - 1);
+    const int y1 = std::min(y0 + 1, height - 1);
+    const auto at = [&](int column, int row) {
+        return lut[static_cast<std::size_t>(row) * static_cast<std::size_t>(width) +
+                   static_cast<std::size_t>(column)];
+    };
+    return glm::mix(glm::mix(at(x0, y0), at(x1, y0), x - static_cast<float>(x0)),
+                    glm::mix(at(x0, y1), at(x1, y1), x - static_cast<float>(x0)),
+                    y - static_cast<float>(y0));
+}
 
 //  GPU-compute port of build_sky_view_cpu. One invocation per sky-view texel
 // (192x108), marching kMarchSamples=30 single+multi scatter, sampling the already-uploaded
-// transmittance/multiscatter textures with the SAME nearest indexing as the CPU helpers. Writes
+// transmittance/multiscatter textures with the same bilinear sampling as the CPU helpers. Writes
 // L (vec3) into an std430 float[] SSBO (3 per texel) so it can be uploaded to the RGB16F sky-view
 // texture via a PIXEL_UNPACK_BUFFER (RGB16F is not image-store-able) and read back for the CPU
 // ambient reduction. The math mirrors the CPU reference line-for-line.
@@ -99,13 +132,15 @@ float miePhase(float ct, float g) {
   float den = (2.0 + g2) * pow(1.0 + g2 - 2.0 * g * ct, 1.5);
   return 3.0 / (8.0 * PI) * num / max(den, 1e-6);
 }
+vec3 sampleLutLinear(sampler2D lut, vec2 uv) {
+  vec2 halfTexel = 0.5 / vec2(textureSize(lut, 0));
+  return textureLod(lut, clamp(uv, halfTexel, vec2(1.0) - halfTexel), 0.0).rgb;
+}
 vec3 sampleTransmittance(float alt, float cz) {
   float top = ATMO_TOP - PLANET_R;
   float v = clamp(alt / top, 0.0, 1.0);
   float u = clamp((cz + 1.0) * 0.5, 0.0, 1.0);
-  int x = min(TW - 1, int(u * float(TW)));
-  int y = min(TH - 1, int(v * float(TH)));
-  return texelFetch(u_transmittance, ivec2(x, y), 0).rgb;
+  return sampleLutLinear(u_transmittance, vec2(u, v));
 }
 void main() {
   ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -152,9 +187,7 @@ void main() {
       vec3 single = (sigmaSr * phaseR + sigmaSm * phaseM) * tSun;
       float msU = clamp((cosSun + 1.0) * 0.5, 0.0, 1.0);
       float msV = clamp(alt / (ATMO_TOP - PLANET_R), 0.0, 1.0);
-      int msx = min(MSW - 1, int(msU * float(MSW)));
-      int msy = min(MSH - 1, int(msV * float(MSH)));
-      vec3 ms = texelFetch(u_multiscatter, ivec2(msx, msy), 0).rgb;
+      vec3 ms = sampleLutLinear(u_multiscatter, vec2(msU, msV));
       vec3 multi = (sigmaSr + sigmaSm) * ms;
       vec3 stepTr = exp(-sigmaE * dt);
       vec3 inScatter = single + multi;
@@ -214,7 +247,8 @@ void main() {
 )GLSL";
 
 // GPU-compute port of build_multiscatter_cpu (32x32, 16 dirs x 20 samples; samples
-// the transmittance texture). Hillaire isotropic 1-bounce, folded as the analytic series L2/(1-fms).
+// the transmittance texture). Hillaire isotropic 1-bounce, folded as the analytic series
+// L2/(1-fms).
 const char* kMultiscatterComputeSrc = R"GLSL(
 #version 450 core
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -235,11 +269,14 @@ float raySphere(vec3 o, vec3 d, float r) {
   if (t1 < 0.0) return -1.0; return t0 < 0.0 ? t1: t0;
 }
 vec2 densityRatio(float a) { return vec2(exp(-a / RAYLEIGH_H), exp(-a / MIE_H)); }
+vec3 sampleLutLinear(sampler2D lut, vec2 uv) {
+  vec2 halfTexel = 0.5 / vec2(textureSize(lut, 0));
+  return textureLod(lut, clamp(uv, halfTexel, vec2(1.0) - halfTexel), 0.0).rgb;
+}
 vec3 sampleTransmittance(float alt, float cz) {
   float top = ATMO_TOP - PLANET_R;
   float v = clamp(alt / top, 0.0, 1.0); float u = clamp((cz + 1.0) * 0.5, 0.0, 1.0);
-  int x = min(TW - 1, int(u * float(TW))); int y = min(TH - 1, int(v * float(TH)));
-  return texelFetch(u_transmittance, ivec2(x, y), 0).rgb;
+  return sampleLutLinear(u_transmittance, vec2(u, v));
 }
 void main() {
   ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -289,29 +326,10 @@ void main() {
 }
 )GLSL";
 
-// Compile + link a compute program from source. Returns 0 on failure (caller falls back to CPU).
+// Compile + link a compute program from source through the shared cached factory. Returns 0 on
+// failure (caller falls back to CPU).
 AttributedGl::Program compile_compute(const char* src) {
-    const Luminumbra::Client::Attribution::PhaseScope shader_phase(
-        Luminumbra::Client::Attribution::Phase::ShaderLoad);
-    GLuint s = glCreateShader(GL_COMPUTE_SHADER);
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = GL_FALSE;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        glDeleteShader(s);
-        return {};
-    }
-    auto p = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
-    glAttachShader(p, s);
-    glLinkProgram(p);
-    glDeleteShader(s);
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, p);
-        return {};
-    }
-    return p;
+    return CreateCachedComputeProgram(src).program;
 }
 
 } // namespace
@@ -330,7 +348,8 @@ void SkyAtmosphereLut::build_transmittance_cpu() {
     const glm::vec3 beta_m_ext = glm::vec3(kMieScatteringPerM + kMieAbsorptionPerM);
     const float top = kAtmosphereTopM - kPlanetRadiusM;
 
-    m_transmittance_cpu.assign(static_cast<std::size_t>(kTransmittanceWidth) * kTransmittanceHeight, glm::vec3(0.0f));
+    m_transmittance_cpu.assign(static_cast<std::size_t>(kTransmittanceWidth) * kTransmittanceHeight,
+                               glm::vec3(0.0f));
     constexpr int kSamples = 40;
 
     for (int y = 0; y < kTransmittanceHeight; ++y) {
@@ -338,7 +357,8 @@ void SkyAtmosphereLut::build_transmittance_cpu() {
         const float altitude = v * top;
         const float r = kPlanetRadiusM + altitude;
         for (int x = 0; x < kTransmittanceWidth; ++x) {
-            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kTransmittanceWidth);
+            const float u =
+                (static_cast<float>(x) + 0.5f) / static_cast<float>(kTransmittanceWidth);
             const float mu = u * 2.0f - 1.0f; // cos(zenith)
             // Viewer at (0, r, 0); sun direction with zenith cosine mu.
             const glm::vec3 origin(0.0f, r, 0.0f);
@@ -368,14 +388,12 @@ glm::vec3 SkyAtmosphereLut::sample_transmittance(float altitude_m, float cos_zen
     const float top = kAtmosphereTopM - kPlanetRadiusM;
     const float v = glm::clamp(altitude_m / top, 0.0f, 1.0f);
     const float u = glm::clamp((cos_zenith + 1.0f) * 0.5f, 0.0f, 1.0f);
-    const int x = std::min(kTransmittanceWidth - 1, static_cast<int>(u * kTransmittanceWidth));
-    const int y = std::min(kTransmittanceHeight - 1, static_cast<int>(v * kTransmittanceHeight));
-    return m_transmittance_cpu[static_cast<std::size_t>(y) * kTransmittanceWidth +
-                               static_cast<std::size_t>(x)];
+    return sample_lut_linear(m_transmittance_cpu, kTransmittanceWidth, kTransmittanceHeight, u, v);
 }
 
 glm::vec3 SkyAtmosphereLut::sun_transmittance(float sun_cos_zenith) const {
-    if (m_transmittance_cpu.empty()) return glm::vec3(1.0f);
+    if (m_transmittance_cpu.empty())
+        return glm::vec3(1.0f);
     return sample_transmittance(kEpsilonM, sun_cos_zenith);
 }
 
@@ -390,10 +408,11 @@ void SkyAtmosphereLut::build_multiscatter_cpu() {
     const glm::vec3 beta_m_ext = glm::vec3(kMieScatteringPerM + kMieAbsorptionPerM);
     const float top = kAtmosphereTopM - kPlanetRadiusM;
 
-    m_multiscatter_cpu.assign(static_cast<std::size_t>(kMultiScatterWidth) * kMultiScatterHeight, glm::vec3(0.0f));
+    m_multiscatter_cpu.assign(static_cast<std::size_t>(kMultiScatterWidth) * kMultiScatterHeight,
+                              glm::vec3(0.0f));
 
-    constexpr int kDirSamples = 16;     // sphere directions
-    constexpr int kMarchSamples = 20;   // along each direction
+    constexpr int kDirSamples = 16;   // sphere directions
+    constexpr int kMarchSamples = 20; // along each direction
     const float uniform_phase = 1.0f / (4.0f * glm::pi<float>());
 
     for (int y = 0; y < kMultiScatterHeight; ++y) {
@@ -403,24 +422,28 @@ void SkyAtmosphereLut::build_multiscatter_cpu() {
         for (int x = 0; x < kMultiScatterWidth; ++x) {
             const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kMultiScatterWidth);
             const float mu_sun = u * 2.0f - 1.0f;
-            const glm::vec3 sun_dir(std::sqrt(std::max(0.0f, 1.0f - mu_sun * mu_sun)), mu_sun, 0.0f);
+            const glm::vec3 sun_dir(
+                std::sqrt(std::max(0.0f, 1.0f - mu_sun * mu_sun)), mu_sun, 0.0f);
             const glm::vec3 origin(0.0f, r, 0.0f);
 
-            glm::vec3 L2nd(0.0f);   // single-scatter gathered over sphere
-            glm::vec3 fms(0.0f);    // multi-scatter feedback factor
+            glm::vec3 L2nd(0.0f); // single-scatter gathered over sphere
+            glm::vec3 fms(0.0f);  // multi-scatter feedback factor
 
             for (int d = 0; d < kDirSamples; ++d) {
                 // Spread sample directions over the sphere (Fibonacci-ish).
                 const float fd = (static_cast<float>(d) + 0.5f) / static_cast<float>(kDirSamples);
                 const float cos_t = 1.0f - 2.0f * fd;
                 const float sin_t = std::sqrt(std::max(0.0f, 1.0f - cos_t * cos_t));
-                const float phi = fd * glm::pi<float>() * (3.0f - std::sqrt(5.0f)) * static_cast<float>(d);
+                const float phi =
+                    fd * glm::pi<float>() * (3.0f - std::sqrt(5.0f)) * static_cast<float>(d);
                 const glm::vec3 dir(sin_t * std::cos(phi), cos_t, sin_t * std::sin(phi));
 
                 float t_max = ray_sphere_nearest(origin, dir, kAtmosphereTopM);
                 const float t_planet = ray_sphere_nearest(origin, dir, kPlanetRadiusM);
-                if (t_planet > 0.0f) t_max = std::min(t_max, t_planet);
-                if (t_max <= 0.0f) continue;
+                if (t_planet > 0.0f)
+                    t_max = std::min(t_max, t_planet);
+                if (t_max <= 0.0f)
+                    continue;
                 const float dt = t_max / static_cast<float>(kMarchSamples);
 
                 glm::vec3 throughput(1.0f);
@@ -438,10 +461,12 @@ void SkyAtmosphereLut::build_multiscatter_cpu() {
                     const glm::vec3 step_tr = glm::exp(-sigma_e * dt);
                     // Uniform-phase single scatter contributing to the feedback.
                     const glm::vec3 scattered = sigma_s * uniform_phase * t_sun;
-                    const glm::vec3 integ = (scattered - scattered * step_tr) / glm::max(sigma_e, glm::vec3(1e-9f));
+                    const glm::vec3 integ =
+                        (scattered - scattered * step_tr) / glm::max(sigma_e, glm::vec3(1e-9f));
                     L2nd += throughput * integ;
                     // Multi-scatter feedback: integral of scattering * throughput.
-                    const glm::vec3 integ_f = (sigma_s - sigma_s * step_tr) / glm::max(sigma_e, glm::vec3(1e-9f));
+                    const glm::vec3 integ_f =
+                        (sigma_s - sigma_s * step_tr) / glm::max(sigma_e, glm::vec3(1e-9f));
                     fms += throughput * integ_f;
                     throughput *= step_tr;
                 }
@@ -462,6 +487,20 @@ void SkyAtmosphereLut::build_multiscatter_cpu() {
 // the sun, y = view zenith. Each texel ray-marches single + multi scatter.
 // Sun-dependent: recomputed on sun motion.
 void SkyAtmosphereLut::build_sky_view_cpu(const glm::vec3& sun_dir_world) {
+    // GPU initialization can leave both CPU base LUTs absent. Validate once per
+    // CPU build, before either integration samples them, including after a GPU
+    // readback failure or a GPU-to-CPU mode change. Pinned dimensions bound the
+    // lazy allocations to 16,384 + 1,024 vec3 texels; size_t products fit even on
+    // 32-bit hosts. Correctly sized buffers are reused without rebuilding.
+    if (m_transmittance_cpu.size() !=
+        static_cast<std::size_t>(kTransmittanceWidth) * kTransmittanceHeight) {
+        build_transmittance_cpu();
+    }
+    if (m_multiscatter_cpu.size() !=
+        static_cast<std::size_t>(kMultiScatterWidth) * kMultiScatterHeight) {
+        build_multiscatter_cpu();
+    }
+
     const glm::vec3 beta_r = rayleigh_scattering_per_m();
     const glm::vec3 beta_m_sca = glm::vec3(kMieScatteringPerM);
     const glm::vec3 beta_r_ext = beta_r;
@@ -485,7 +524,8 @@ void SkyAtmosphereLut::build_sky_view_cpu(const glm::vec3& sun_dir_world) {
     // bearing, right is the orthogonal horizontal axis.
     glm::vec3 sun_horiz(sun_dir_world.x, 0.0f, sun_dir_world.z);
     const float sun_horiz_len = glm::length(sun_horiz);
-    glm::vec3 forward = sun_horiz_len > 1e-4f ? sun_horiz / sun_horiz_len: glm::vec3(0.0f, 0.0f, 1.0f);
+    glm::vec3 forward =
+        sun_horiz_len > 1e-4f ? sun_horiz / sun_horiz_len : glm::vec3(0.0f, 0.0f, 1.0f);
     const glm::vec3 right(-forward.z, 0.0f, forward.x); // 90 deg CCW about +Y
 
     constexpr int kMarchSamples = 30;
@@ -504,11 +544,13 @@ void SkyAtmosphereLut::build_sky_view_cpu(const glm::vec3& sun_dir_world) {
             // View ray in the sun-relative horizontal frame: azimuth 0 points at
             // the sun's bearing, so column u mirrors the shader's sun-relative az.
             const glm::vec3 view_dir =
-                up * cos_view + (forward * std::cos(azimuth) + right * std::sin(azimuth)) * sin_view;
+                up * cos_view +
+                (forward * std::cos(azimuth) + right * std::sin(azimuth)) * sin_view;
 
             float t_max = ray_sphere_nearest(origin, view_dir, kAtmosphereTopM);
             const float t_planet = ray_sphere_nearest(origin, view_dir, kPlanetRadiusM);
-            if (t_planet > 0.0f) t_max = std::min(t_max, t_planet);
+            if (t_planet > 0.0f)
+                t_max = std::min(t_max, t_planet);
             if (t_max <= 0.0f) {
                 continue;
             }
@@ -535,19 +577,21 @@ void SkyAtmosphereLut::build_sky_view_cpu(const glm::vec3& sun_dir_world) {
                 // Single scatter (phase-weighted) + isotropic multi-scatter.
                 const glm::vec3 single = (sigma_s_r * phase_r + sigma_s_m * phase_m) * t_sun;
                 const float ms_u = glm::clamp((cos_sun + 1.0f) * 0.5f, 0.0f, 1.0f);
-                const float ms_v = glm::clamp(std::max(0.0f, alt) / (kAtmosphereTopM - kPlanetRadiusM), 0.0f, 1.0f);
-                const int msx = std::min(kMultiScatterWidth - 1, static_cast<int>(ms_u * kMultiScatterWidth));
-                const int msy = std::min(kMultiScatterHeight - 1, static_cast<int>(ms_v * kMultiScatterHeight));
-                const glm::vec3 ms =
-                    m_multiscatter_cpu.empty()
-                        ? glm::vec3(0.0f)
-                        : m_multiscatter_cpu[static_cast<std::size_t>(msy) * kMultiScatterWidth +
-                                             static_cast<std::size_t>(msx)];
+                const float ms_v = glm::clamp(
+                    std::max(0.0f, alt) / (kAtmosphereTopM - kPlanetRadiusM), 0.0f, 1.0f);
+                const glm::vec3 ms = m_multiscatter_cpu.empty()
+                                         ? glm::vec3(0.0f)
+                                         : sample_lut_linear(m_multiscatter_cpu,
+                                                             kMultiScatterWidth,
+                                                             kMultiScatterHeight,
+                                                             ms_u,
+                                                             ms_v);
                 const glm::vec3 multi = (sigma_s_r + sigma_s_m) * ms;
 
                 const glm::vec3 step_tr = glm::exp(-sigma_e * dt);
                 const glm::vec3 in_scatter = single + multi;
-                const glm::vec3 integ = (in_scatter - in_scatter * step_tr) / glm::max(sigma_e, glm::vec3(1e-9f));
+                const glm::vec3 integ =
+                    (in_scatter - in_scatter * step_tr) / glm::max(sigma_e, glm::vec3(1e-9f));
                 L += throughput * integ;
                 throughput *= step_tr;
             }
@@ -565,7 +609,8 @@ void SkyAtmosphereLut::build_sky_view_cpu(const glm::vec3& sun_dir_world) {
     }
 
     m_skyview_sun_dir = sun_dir_world;
-    m_sky_ambient = ambient_weight > 0.0f ? ambient_accum / ambient_weight * glm::pi<float>(): glm::vec3(0.0f);
+    m_sky_ambient =
+        ambient_weight > 0.0f ? ambient_accum / ambient_weight * glm::pi<float>() : glm::vec3(0.0f);
     (void)sun_cos_zenith;
 }
 
@@ -574,16 +619,19 @@ void SkyAtmosphereLut::build_sky_view_cpu(const glm::vec3& sun_dir_world) {
 bool SkyAtmosphereLut::ensure_skyview_compute_resources() {
     if (m_skyview_compute_prog == 0) {
         m_skyview_compute_prog = compile_compute(kSkyViewComputeSrc);
-        if (m_skyview_compute_prog == 0) return false;
+        if (m_skyview_compute_prog == 0)
+            return false;
     }
     if (m_skyview_ssbo == 0) {
         glGenBuffers(1, &m_skyview_ssbo);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_skyview_ssbo);
+        PassGl::label_gl_object(GL_BUFFER, m_skyview_ssbo, "sky.lut.compute_ssbo");
         // Sized to the LARGEST LUT (sky-view 192x108 > transmittance 256x64 > multiscatter 32x32),
         // so the same SSBO is reused as the dispatch target + PBO upload source for all three.
         glBufferData(GL_SHADER_STORAGE_BUFFER,
                      static_cast<GLsizeiptr>(sizeof(float) * 3u * kSkyViewWidth * kSkyViewHeight),
-                     nullptr, GL_DYNAMIC_DRAW);
+                     nullptr,
+                     GL_DYNAMIC_DRAW);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     }
     return m_skyview_ssbo != 0;
@@ -592,10 +640,11 @@ bool SkyAtmosphereLut::ensure_skyview_compute_resources() {
 namespace {
 // Allocate an empty RGB16F texture (GPU init fills it via glTexSubImage2D from the PBO).
 void allocate_empty_lut_texture(GLuint& tex, int width, int height, const char* label) {
-    if (tex != 0) return;
+    if (tex != 0)
+        return;
     glGenTextures(1, &tex);
-    PassGl::label_gl_object(GL_TEXTURE, tex, label);
     glBindTexture(GL_TEXTURE_2D, tex);
+    PassGl::label_gl_object(GL_TEXTURE, tex, label); // a texture name is only labelable once bound
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -603,29 +652,38 @@ void allocate_empty_lut_texture(GLuint& tex, int width, int height, const char* 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindTexture(GL_TEXTURE_2D, 0);
 }
-}  // namespace
+} // namespace
 
 void SkyAtmosphereLut::prewarm_gpu_compute() {
-    if (!m_use_gpu_skyview) return;
-    ensure_skyview_compute_resources();  // compiles sky-view prog + allocates the shared SSBO
-    if (m_transmittance_compute_prog == 0) m_transmittance_compute_prog = compile_compute(kTransmittanceComputeSrc);
-    if (m_multiscatter_compute_prog == 0) m_multiscatter_compute_prog = compile_compute(kMultiscatterComputeSrc);
+    if (!m_use_gpu_skyview)
+        return;
+    ensure_skyview_compute_resources(); // compiles sky-view prog + allocates the shared SSBO
+    if (m_transmittance_compute_prog == 0)
+        m_transmittance_compute_prog = compile_compute(kTransmittanceComputeSrc);
+    if (m_multiscatter_compute_prog == 0)
+        m_multiscatter_compute_prog = compile_compute(kMultiscatterComputeSrc);
 }
 
 bool SkyAtmosphereLut::build_sky_lut_gpu_init(const glm::vec3& sun_dir_world) {
-    if (!ensure_skyview_compute_resources()) return false;
+    if (!ensure_skyview_compute_resources())
+        return false;
     if (m_transmittance_compute_prog == 0) {
         m_transmittance_compute_prog = compile_compute(kTransmittanceComputeSrc);
-        if (m_transmittance_compute_prog == 0) return false;
+        if (m_transmittance_compute_prog == 0)
+            return false;
     }
     if (m_multiscatter_compute_prog == 0) {
         m_multiscatter_compute_prog = compile_compute(kMultiscatterComputeSrc);
-        if (m_multiscatter_compute_prog == 0) return false;
+        if (m_multiscatter_compute_prog == 0)
+            return false;
     }
-    allocate_empty_lut_texture(m_transmittance_tex, kTransmittanceWidth, kTransmittanceHeight, "sky.lut.transmittance");
-    allocate_empty_lut_texture(m_multiscatter_tex, kMultiScatterWidth, kMultiScatterHeight, "sky.lut.multiscatter");
+    allocate_empty_lut_texture(
+        m_transmittance_tex, kTransmittanceWidth, kTransmittanceHeight, "sky.lut.transmittance");
+    allocate_empty_lut_texture(
+        m_multiscatter_tex, kMultiScatterWidth, kMultiScatterHeight, "sky.lut.multiscatter");
     allocate_empty_lut_texture(m_skyview_tex, kSkyViewWidth, kSkyViewHeight, "sky.lut.skyview");
-    if (m_transmittance_tex == 0 || m_multiscatter_tex == 0 || m_skyview_tex == 0) return false;
+    if (m_transmittance_tex == 0 || m_multiscatter_tex == 0 || m_skyview_tex == 0)
+        return false;
 
     auto dispatch_and_upload = [&](const AttributedGl::Program& prog, int w, int h, GLuint tex) {
         Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, prog);
@@ -633,7 +691,7 @@ bool SkyAtmosphereLut::build_sky_lut_gpu_init(const glm::vec3& sun_dir_world) {
         Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute,
                                                     static_cast<GLuint>((w + 7) / 8),
                                                     static_cast<GLuint>((h + 7) / 8),
-                                                    1);
+                                                    1u);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_PIXEL_BUFFER_BARRIER_BIT);
         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_skyview_ssbo);
         glBindTexture(GL_TEXTURE_2D, tex);
@@ -647,28 +705,35 @@ bool SkyAtmosphereLut::build_sky_lut_gpu_init(const glm::vec3& sun_dir_world) {
     };
 
     // 1. Transmittance (no input). 2. Multiscatter (samples transmittance). 3. Sky-view + ambient.
-    dispatch_and_upload(m_transmittance_compute_prog, kTransmittanceWidth, kTransmittanceHeight, m_transmittance_tex);
+    dispatch_and_upload(m_transmittance_compute_prog,
+                        kTransmittanceWidth,
+                        kTransmittanceHeight,
+                        m_transmittance_tex);
 
     Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_multiscatter_compute_prog);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_transmittance_tex);
     glUniform1i(glGetUniformLocation(m_multiscatter_compute_prog, "u_transmittance"), 0);
-    dispatch_and_upload(m_multiscatter_compute_prog, kMultiScatterWidth, kMultiScatterHeight, m_multiscatter_tex);
+    dispatch_and_upload(
+        m_multiscatter_compute_prog, kMultiScatterWidth, kMultiScatterHeight, m_multiscatter_tex);
 
     Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
-    return build_sky_view_gpu(sun_dir_world);  // dispatch + upload + ambient readback
+    return build_sky_view_gpu(sun_dir_world); // dispatch + upload + ambient readback
 }
 
-bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
-    // Needs the transmittance/multiscatter textures (the compute samples them) and the sky-view
-    // texture (the compute writes it); all three are uploaded by the CPU initialize. Refuse if
-    // any is missing or the compute program/SSBO can't be created -> caller falls back to CPU.
-    if (m_transmittance_tex == 0 || m_multiscatter_tex == 0 || m_skyview_tex == 0) return false;
-    if (!ensure_skyview_compute_resources()) return false;
+bool SkyAtmosphereLut::dispatch_sky_view_gpu(const glm::vec3& sun_dir_world) {
+    // Compute samples the base LUTs and writes only the SSBO. Publication is
+    // handled by the same-frame or deferred consumer after this dispatch.
+    if (m_transmittance_tex == 0 || m_multiscatter_tex == 0 || m_skyview_tex == 0)
+        return false;
+    if (!ensure_skyview_compute_resources())
+        return false;
 
     Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_skyview_compute_prog);
     glUniform3f(glGetUniformLocation(m_skyview_compute_prog, "u_sunDir"),
-                sun_dir_world.x, sun_dir_world.y, sun_dir_world.z);
+                sun_dir_world.x,
+                sun_dir_world.y,
+                sun_dir_world.z);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_transmittance_tex);
     glUniform1i(glGetUniformLocation(m_skyview_compute_prog, "u_transmittance"), 0);
@@ -680,39 +745,52 @@ bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
     Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute,
                                                 static_cast<GLuint>((kSkyViewWidth + 7) / 8),
                                                 static_cast<GLuint>((kSkyViewHeight + 7) / 8),
-                                                1);
+                                                1u);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_PIXEL_BUFFER_BARRIER_BIT);
+    return true;
+}
+
+bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
+    if (!dispatch_sky_view_gpu(sun_dir_world))
+        return false;
 
     // RGB16F is not image-store-able, so upload the SSBO into the sky-view texture through a
     // PIXEL_UNPACK_BUFFER: 3 tightly-packed floats per texel match GL_RGB/GL_FLOAT exactly.
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_skyview_ssbo);
     glBindTexture(GL_TEXTURE_2D, m_skyview_tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kSkyViewWidth, kSkyViewHeight, GL_RGB, GL_FLOAT, nullptr);
+    glTexSubImage2D(
+        GL_TEXTURE_2D, 0, 0, 0, kSkyViewWidth, kSkyViewHeight, GL_RGB, GL_FLOAT, nullptr);
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
-    // the blocking glGetBufferSubData ambient readback is
-    // retired onto the asynchronous-readback ring — submit + a BOUNDED zero-timeout poll, so a
-    // wedged GPU can no longer stall this call indefinitely (on timeout the
-    // caller falls back to the CPU sky-view path). Same-invocation consumption
-    // is retained because m_sky_ambient must match the LUT this call built and
-    // the path is the default-OFF debug-stall fix ("the readback stall is
-    // acceptable for the use case"); a fully deferred stale-safe consumer is
-    // the implementation note if this ever ships default-ON.
+    // Same-frame publication is contractual for the existing preset, replay
+    // and capture consumers. Retain their bounded wait and CPU timeout fallback.
     const std::size_t skyview_bytes =
         sizeof(float) * 3u * static_cast<std::size_t>(kSkyViewWidth) * kSkyViewHeight;
     m_skyview_cpu.assign(static_cast<std::size_t>(kSkyViewWidth) * kSkyViewHeight, glm::vec3(0.0f));
     bool readback_ok = false;
     if (m_skyview_readback.ensure(skyview_bytes) && m_skyview_readback.begin()) {
         m_skyview_readback.copy_region(m_skyview_ssbo, 0, 0, skyview_bytes);
-        m_skyview_readback.submit();
+        // A request that timed out earlier leaves its slot in flight; the ring can deliver that
+        // older payload later. Tag this submission and accept only a result carrying the tag.
+        const std::uint64_t request_tag = ++m_skyview_request_tag;
+        m_skyview_readback.submit(request_tag);
         glFlush();
         const void* mapped = nullptr;
         std::size_t mapped_bytes = 0;
         const auto readback_deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-        while (!(readback_ok = m_skyview_readback.consume(&mapped, &mapped_bytes))) {
+        for (;;) {
+            std::uint64_t result_tag = 0;
+            if (m_skyview_readback.consume(&mapped, &mapped_bytes, &result_tag)) {
+                if (result_tag == request_tag) {
+                    readback_ok = true;
+                    break;
+                }
+                // consume() has retired that older slot; keep waiting for this request's own.
+                continue;
+            }
             if (std::chrono::steady_clock::now() >= readback_deadline) {
                 break;
             }
@@ -726,16 +804,94 @@ bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
     }
     Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
     if (!readback_ok) {
-        return false;  // caller falls back to the CPU sky-view path
+        return false; // caller falls back to the CPU sky-view path
     }
 
+    reduce_sky_view_ambient(sun_dir_world);
+    return true;
+}
+
+void SkyAtmosphereLut::release_deferred_readback() {
+    if (m_deferred_fence != nullptr) {
+        glDeleteSync(m_deferred_fence);
+        m_deferred_fence = nullptr;
+    }
+    if (m_deferred_pbo != 0) {
+        if (m_deferred_mapped != nullptr) {
+            glBindBuffer(GL_COPY_WRITE_BUFFER, m_deferred_pbo);
+            glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+            glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+        }
+        glDeleteBuffers(1, &m_deferred_pbo);
+        m_deferred_pbo = 0;
+    }
+    m_deferred_mapped = nullptr;
+}
+
+bool SkyAtmosphereLut::submit_deferred_sky_view(const glm::vec3& sun_dir_world) {
+    if (m_deferred_pbo == 0) {
+        glGenBuffers(1, &m_deferred_pbo);
+        if (m_deferred_pbo == 0)
+            return false;
+        glBindBuffer(GL_COPY_WRITE_BUFFER, m_deferred_pbo);
+        PassGl::label_gl_object(GL_BUFFER, m_deferred_pbo, "sky.lut.deferred_readback");
+        constexpr GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        glBufferStorage(
+            GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(kSkyViewBytes), nullptr, flags);
+        m_deferred_mapped = glMapBufferRange(
+            GL_COPY_WRITE_BUFFER, 0, static_cast<GLsizeiptr>(kSkyViewBytes), flags);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+        if (m_deferred_mapped == nullptr) {
+            release_deferred_readback();
+            return false;
+        }
+    }
+    if (!dispatch_sky_view_gpu(sun_dir_world))
+        return false;
+    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glBindBuffer(GL_COPY_READ_BUFFER, m_skyview_ssbo);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, m_deferred_pbo);
+    glCopyBufferSubData(
+        GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, static_cast<GLsizeiptr>(kSkyViewBytes));
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    m_deferred_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (m_deferred_fence == nullptr) {
+        release_deferred_readback();
+        return false;
+    }
+    m_deferred_sun = sun_dir_world;
+    glFlush();
+    return true;
+}
+
+SkyAtmosphereLut::DeferredResult SkyAtmosphereLut::adopt_deferred_sky_view() {
+    const GLenum status = glClientWaitSync(m_deferred_fence, 0, 0);
+    if (status == GL_TIMEOUT_EXPIRED)
+        return DeferredResult::Pending;
+    if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) {
+        release_deferred_readback();
+        return DeferredResult::Failed;
+    }
+    glDeleteSync(m_deferred_fence);
+    m_deferred_fence = nullptr;
+    m_skyview_cpu.resize(kSkyViewTexels);
+    std::memcpy(m_skyview_cpu.data(), m_deferred_mapped, kSkyViewBytes);
+    update_texture(m_skyview_tex, kSkyViewWidth, kSkyViewHeight, m_skyview_cpu);
+    reduce_sky_view_ambient(m_deferred_sun);
+    return DeferredResult::Adopted;
+}
+
+void SkyAtmosphereLut::reduce_sky_view_ambient(const glm::vec3& sun_dir_world) {
     glm::vec3 ambient_accum(0.0f);
     float ambient_weight = 0.0f;
     for (int y = 0; y < kSkyViewHeight; ++y) {
         const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kSkyViewHeight);
         const float view_zenith = v * glm::pi<float>();
         const float cos_view = std::cos(view_zenith);
-        if (cos_view <= 0.0f) continue;
+        if (cos_view <= 0.0f)
+            continue;
         const float sin_view = std::sin(view_zenith);
         for (int x = 0; x < kSkyViewWidth; ++x) {
             const glm::vec3 L = m_skyview_cpu[static_cast<std::size_t>(y) * kSkyViewWidth +
@@ -745,17 +901,20 @@ bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
         }
     }
     m_skyview_sun_dir = sun_dir_world;
-    m_sky_ambient = ambient_weight > 0.0f ? ambient_accum / ambient_weight * glm::pi<float>(): glm::vec3(0.0f);
-    return true;
+    m_sky_ambient =
+        ambient_weight > 0.0f ? ambient_accum / ambient_weight * glm::pi<float>() : glm::vec3(0.0f);
 }
 
 // --- GL upload --------------------------------------------------------------
 
-void SkyAtmosphereLut::upload_texture(GLuint& tex, int width, int height,
-                                      const std::vector<glm::vec3>& cpu, const char* label) {
-    glGenTextures(1, &tex);
-    PassGl::label_gl_object(GL_TEXTURE, tex, label);
+void SkyAtmosphereLut::upload_texture(
+    GLuint& tex, int width, int height, const std::vector<glm::vec3>& cpu, const char* label) {
+    // GPU initialization may already have allocated this texture before its readback failed;
+    // reuse the handle so the CPU fallback does not orphan it (destroy() deletes only handles).
+    if (tex == 0)
+        glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
+    PassGl::label_gl_object(GL_TEXTURE, tex, label); // a texture name is only labelable once bound
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, cpu.data());
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -764,14 +923,21 @@ void SkyAtmosphereLut::upload_texture(GLuint& tex, int width, int height,
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-void SkyAtmosphereLut::update_texture(GLuint tex, int width, int height, const std::vector<glm::vec3>& cpu) {
-    if (tex == 0) return;
+void SkyAtmosphereLut::update_texture(GLuint tex,
+                                      int width,
+                                      int height,
+                                      const std::vector<glm::vec3>& cpu) {
+    if (tex == 0)
+        return;
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_FLOAT, cpu.data());
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
 bool SkyAtmosphereLut::initialize(const glm::vec3& sun_dir_world, double* out_full_precompute_ms) {
+    // Direct reinitialization must retire both pending and published resources.
+    if (m_base_built)
+        destroy();
     const auto t0 = std::chrono::steady_clock::now();
 
     // build all three LUTs on the GPU when render.sky_lut_gpu is on (the CPU
@@ -786,9 +952,18 @@ bool SkyAtmosphereLut::initialize(const glm::vec3& sun_dir_world, double* out_fu
         build_multiscatter_cpu();
         build_sky_view_cpu(glm::normalize(sun_dir_world));
 
-        upload_texture(m_transmittance_tex, kTransmittanceWidth, kTransmittanceHeight, m_transmittance_cpu, "sky.lut.transmittance");
-        upload_texture(m_multiscatter_tex, kMultiScatterWidth, kMultiScatterHeight, m_multiscatter_cpu, "sky.lut.multiscatter");
-        upload_texture(m_skyview_tex, kSkyViewWidth, kSkyViewHeight, m_skyview_cpu, "sky.lut.skyview");
+        upload_texture(m_transmittance_tex,
+                       kTransmittanceWidth,
+                       kTransmittanceHeight,
+                       m_transmittance_cpu,
+                       "sky.lut.transmittance");
+        upload_texture(m_multiscatter_tex,
+                       kMultiScatterWidth,
+                       kMultiScatterHeight,
+                       m_multiscatter_cpu,
+                       "sky.lut.multiscatter");
+        upload_texture(
+            m_skyview_tex, kSkyViewWidth, kSkyViewHeight, m_skyview_cpu, "sky.lut.skyview");
     }
 
     m_base_built = true;
@@ -799,9 +974,37 @@ bool SkyAtmosphereLut::initialize(const glm::vec3& sun_dir_world, double* out_fu
     return ready();
 }
 
-bool SkyAtmosphereLut::refresh_sky_view(const glm::vec3& sun_dir_world, double* out_refresh_ms) {
-    if (!m_base_built) return false;
-    const glm::vec3 sun = glm::normalize(sun_dir_world);
+bool SkyAtmosphereLut::refresh_sky_view(const glm::vec3& sun_dir_world,
+                                        double* out_refresh_ms,
+                                        Publication publication) {
+    if (!m_base_built)
+        return false;
+    glm::vec3 sun = glm::normalize(sun_dir_world);
+    bool deferred_failed = false;
+    if (m_deferred_fence != nullptr) {
+        if (publication == Publication::Deferred && m_use_gpu_skyview) {
+            const auto adoption_start = std::chrono::steady_clock::now();
+            const auto result = adopt_deferred_sky_view();
+            if (result == DeferredResult::Pending) {
+                return false;
+            }
+            if (result == DeferredResult::Adopted) {
+                if (out_refresh_ms) {
+                    *out_refresh_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - adoption_start)
+                                          .count();
+                }
+                return true;
+            }
+            // Failure falls back for the submitted input, even if the caller's
+            // sun moved again while that readback was in flight.
+            sun = m_deferred_sun;
+            deferred_failed = true;
+        } else {
+            // A policy/mode switch must never publish an older deferred input.
+            release_deferred_readback();
+        }
+    }
     // Only refresh when the sun has moved past the threshold (cosine of arc).
     if (glm::dot(sun, m_skyview_sun_dir) >= 1.0f - kSunRefreshCosThreshold) {
         return false;
@@ -810,8 +1013,13 @@ bool SkyAtmosphereLut::refresh_sky_view(const glm::vec3& sun_dir_world, double* 
     //  GPU compute path when render.sky_lut_gpu is on (it writes the texture +
     // ambient itself); fall back to the CPU march if the path is off or its resources fail.
     bool gpu_done = false;
-    if (m_use_gpu_skyview) {
-        gpu_done = build_sky_view_gpu(sun);
+    if (m_use_gpu_skyview && !deferred_failed) {
+        if (publication == Publication::Deferred) {
+            if (submit_deferred_sky_view(sun))
+                return false;
+        } else {
+            gpu_done = build_sky_view_gpu(sun);
+        }
     }
     if (!gpu_done) {
         build_sky_view_cpu(sun);
@@ -825,9 +1033,19 @@ bool SkyAtmosphereLut::refresh_sky_view(const glm::vec3& sun_dir_world, double* 
 }
 
 void SkyAtmosphereLut::destroy() {
-    if (m_transmittance_tex) { glDeleteTextures(1, &m_transmittance_tex); m_transmittance_tex = 0; }
-    if (m_multiscatter_tex) { glDeleteTextures(1, &m_multiscatter_tex); m_multiscatter_tex = 0; }
-    if (m_skyview_tex) { glDeleteTextures(1, &m_skyview_tex); m_skyview_tex = 0; }
+    release_deferred_readback();
+    if (m_transmittance_tex) {
+        glDeleteTextures(1, &m_transmittance_tex);
+        m_transmittance_tex = 0;
+    }
+    if (m_multiscatter_tex) {
+        glDeleteTextures(1, &m_multiscatter_tex);
+        m_multiscatter_tex = 0;
+    }
+    if (m_skyview_tex) {
+        glDeleteTextures(1, &m_skyview_tex);
+        m_skyview_tex = 0;
+    }
     //  GPU sky-view resources.
     if (m_skyview_compute_prog) {
         Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_skyview_compute_prog);
@@ -843,7 +1061,10 @@ void SkyAtmosphereLut::destroy() {
                                                            m_multiscatter_compute_prog);
         m_multiscatter_compute_prog = {};
     }
-    if (m_skyview_ssbo) { glDeleteBuffers(1, &m_skyview_ssbo); m_skyview_ssbo = 0; }
+    if (m_skyview_ssbo) {
+        glDeleteBuffers(1, &m_skyview_ssbo);
+        m_skyview_ssbo = 0;
+    }
     m_base_built = false;
 }
 

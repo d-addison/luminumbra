@@ -112,6 +112,34 @@ jobs:
 
   # Drafts cannot merge. ready_for_review reruns these jobs on the same head;
   # maintainers must wait for that run's required checks to pass before merging.
+  python-contracts:
+    name: Linux / Python contracts
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Reject draft pull requests
+        shell: bash
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          if [ "$CI_EVENT_NAME" = "pull_request" ] && [ "$CI_PR_DRAFT" != "false" ]; then
+            echo "::error::Draft pull requests cannot merge. Mark ready for review and wait for the full checks."
+            exit 1
+          fi
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install standalone Python test dependencies
+        if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil python3-jsonschema
+      - name: Run standalone Python contracts (including CTest-registered suites)
+        if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
+        run: python3 -B tools/ci/ci_paths.py python-tests
+
   linux:
     name: ${{ matrix.shard == 0 && 'Linux / GCC full qualification' || format('Linux / GCC shard {0}/2', matrix.shard) }}
     # The required-name aggregate and the producer guard both reject drafts.
@@ -160,11 +188,6 @@ jobs:
           echo "$message"
           echo "$message" >> "$GITHUB_STEP_SUMMARY"
           echo "route=$route" >> "$GITHUB_OUTPUT"
-      - name: Install standalone Python test dependencies
-        if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil python3-jsonschema
       - name: Run registered local-check deadlines
         id: local-contracts
         shell: bash
@@ -186,9 +209,6 @@ jobs:
             build/local-check-contracts/Testing/Temporary
           if-no-files-found: warn
           retention-days: 14
-      - name: Run standalone Python contracts (including CTest-registered suites)
-        if: ${{ matrix.shard != 2 && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') }}
-        run: python3 -B tools/ci/ci_paths.py python-tests
       - name: Verify manual qualification identity and dependencies
         id: identity
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
@@ -257,7 +277,7 @@ jobs:
           python3 tools/ci/ctest_shards.py plan --profile gcc --shard ${{ matrix.shard }} --directory build/release --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --require-suite PrefabRuntimeTest. --require-suite PrefabDigest. --needs-heavy "$CI_NEEDS_HEAVY"
           ctest --preset release --show-only=json-v1 > build/release/ctest-discovery.json
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a python3 tools/ci/ctest_shards.py run --profile gcc --directory build/release
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" python3 tools/ci/ctest_shards.py run --profile gcc --directory build/release
           # Inventory floor: checked on the full suite here and the shard union below.
           # It exists to catch whole suites silently vanishing (a CMake guard flipping,
           # discovery failing), not to be an exact inventory. Raise it when tests are
@@ -476,7 +496,7 @@ jobs:
           # target name, so a target-name regex matches nothing and --no-tests=error
           # then fails the lane while the backend is perfectly healthy.
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset release --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset release --no-tests=error \
               -R '^RhiDeviceBringupGpu\.' --parallel 1 --timeout 180 \
               --output-on-failure --output-junit ctest-bringup.junit.xml
           # check_ctest_junit.py rejects any skipped test: these suites GTEST_SKIP when no
@@ -484,7 +504,7 @@ jobs:
           # ctest's own non-zero exit still fails the step first (bash -e).
           python3 tools/ci/check_ctest_junit.py build/release/ctest-bringup.junit.xml --minimum-tests 3
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset release --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset release --no-tests=error \
               -R '^RhiPilotParityGpu\.' --parallel 1 --timeout 180 \
               --output-on-failure --output-junit ctest-pilot.junit.xml
           python3 tools/ci/check_ctest_junit.py build/release/ctest-pilot.junit.xml --minimum-tests 2
@@ -501,10 +521,10 @@ jobs:
 
   linux-result:
     name: Linux / GCC
-    needs: [changes, linux]
+    needs: [changes, linux, python-contracts]
     # Keep invalid dependencies on the explicit failure path during cancellation.
     # Otherwise cancellation must stop the job even after its first guard.
-    if: ${{ !cancelled() || needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') }}
+    if: ${{ !cancelled() || needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -524,7 +544,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Reject invalid dependencies
-        if: ${{ always() && (needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped')) }}
+        if: ${{ always() && (needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success') }}
         run: |
           echo "Aggregate dependencies did not pass" >&2
           exit 1
@@ -615,50 +635,91 @@ jobs:
     # Advisory during warning and duration calibration; never a required gate.
     name: Fast compile / GCC + clang-tidy
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       CCACHE_DIR: ${{ github.workspace }}/scratch/fast-ccache
       CCACHE_MAXSIZE: 250M
       CCACHE_COMPILERCHECK: content
       CCACHE_REMOTE_STORAGE: ""
     steps:
+      - name: Record the job start for the replay time budget
+        # The replay budget is derived from the remaining job timeout, so setup
+        # time (checkout, dependencies, configures) cannot push it past the limit.
+        run: echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Check out repository and comparison history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Resolve the merged comparison base
+        id: compare-base
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_PAYLOAD_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # GitHub can build the pull-request merge commit against a newer base than
+          # the payload records. Diffing against the payload base would then select
+          # base-branch changes, so compare against the merge commit's first parent.
+          base="$CI_PAYLOAD_BASE"
+          if [ "$CI_EVENT" = pull_request ]; then
+            if [ "$(git rev-parse -q --verify 'HEAD^2' || true)" = "$CI_PR_HEAD" ]; then
+              base="$(git rev-parse 'HEAD^1')"
+            else
+              echo "::warning::checked-out commit is not the pull-request merge; using the payload base"
+            fi
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
       - name: Route explicit non-native paths or conservative validation
         id: route
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
         run: |
           python3 -I -B tools/ci/changed_tus.py route --base-ref "${CI_BASE_SHA:-HEAD}" \
             --output "$GITHUB_OUTPUT" --summary-file "$GITHUB_STEP_SUMMARY"
       - name: Validate shared selector contracts
         run: python3 -I -B tools/ci/test_changed_tus.py
-      - name: Install fast validation dependencies
-        if: steps.route.outputs.native != 'false'
+      - name: Classify software shader scenes
+        id: shader-scenes
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 -I -B tools/ci/ci_paths.py classify-shader-scenes
+      - name: Validate shader scene contracts
+        run: python3 -I -B tools/gates/test_shader_scenes.py
+      - name: Install offline shader compiler
+        # Slow Ubuntu mirrors stretch apt to 10-17 minutes; bound the index refresh
+        # and retry fetches. This refresh also serves the dependency step below.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends glslang-tools
+      - name: Validate shader compiler contracts and all shader permutations
+        run: |
+          python3 -I -B tools/ci/test_compile_shaders.py --validator glslangValidator
+          python3 -I -B tools/ci/compile_shaders.py
+      - name: Install fast validation dependencies
+        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
+        run: |
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             build-essential ccache clang-18 clang-tidy-18 cmake extra-cmake-modules \
             libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev \
             libxkbcommon-dev ninja-build pkg-config python3-numpy python3-pil \
-            wayland-protocols xorg-dev
+            wayland-protocols xorg-dev xvfb libgl1-mesa-dri
       - name: Restore fast dependency sources
         id: fast-deps
-        if: steps.route.outputs.native != 'false'
+        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: scratch/fast-deps
           key: fast-deps-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'vendor/CMakeLists.txt', 'tools/ci/deps-lock.json', 'tools/ci/offline_deps.py', 'tools/ci/path_safety.py', 'tools/ci/jolt_startup.py', 'cmake/jolt_startup.cmake', 'cmake/patches/jolt-startup.*') }}
       - name: Populate missing fast dependency sources
-        if: steps.route.outputs.native != 'false' && steps.fast-deps.outputs.cache-hit != 'true'
+        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true') && steps.fast-deps.outputs.cache-hit != 'true'
         run: >-
           python3 -I -B tools/ci/offline_deps.py snapshot
           --cache scratch/fast-deps/sources --lock scratch/fast-deps/lock.json
       - name: Verify and stage isolated fast dependency sources
         id: stage-deps
-        if: steps.route.outputs.native != 'false'
+        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         run: |
           for compiler in gcc clang; do
             python3 -I -B tools/ci/offline_deps.py stage --build-local \
@@ -680,26 +741,41 @@ jobs:
           path: scratch/fast-deps
           key: ${{ steps.fast-deps.outputs.cache-primary-key }}
       - name: Configure GCC and Clang databases and generate headers
-        if: steps.route.outputs.native != 'false'
+        if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/fast-gcc
           cmake -C scratch/fast-gcc-init.cmake -S . -B build/fast-gcc -G Ninja "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
-            -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON \
+            -DLUMINUMBRA_SHADER_SCENES="${{ steps.shader-scenes.outputs.needs_shader_scenes }}" \
+            -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
             -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
           cmake --build build/fast-gcc --target glad --parallel 2
           python3 -I -B tools/ci/rmlui_source.py init --root build/fast-clang
           cmake -C scratch/fast-clang-init.cmake -S . -B build/fast-clang -G Ninja "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON \
-            -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON \
+            -DLUMINUMBRA_SHADER_SCENES="${{ steps.shader-scenes.outputs.needs_shader_scenes }}" \
+            -DLUMINUMBRA_ENABLE_DILIGENT=OFF -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON -DLUMINUMBRA_BUILD_TOOLS=ON \
             -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
           cmake --build build/fast-clang --target glad --parallel 2
+      - name: Render and compare software shader scenes
+        if: steps.shader-scenes.outputs.needs_shader_scenes == 'true'
+        run: |
+          cmake --build build/fast-gcc --target shader_scene_render_test --parallel 2
+          python3 -I -B tools/static_preview/run_software_gl.py --binary build/fast-gcc/bin/shader_scene_render_test --profile shader-scenes --output build/fast-gcc/shader-scene-capture
+          python3 -I -B tools/gates/shader-scenes.py compare --manifest test/rendering/shader_scenes/scenes.json --capture build/fast-gcc/shader-scene-capture
+      - name: Upload software shader scenes
+        if: always() && steps.shader-scenes.outputs.needs_shader_scenes == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shader-scene-capture
+          path: build/fast-gcc/shader-scene-capture
+          if-no-files-found: error
       - name: Replay selected compiles and both tidy configurations
         if: steps.route.outputs.native != 'false'
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
           CI_FULL_SELECTION: ${{ steps.route.outputs.full }}
         run: |
           ccache --max-size 250M
@@ -709,6 +785,7 @@ jobs:
           python3 -I -B tools/ci/changed_tus.py ci --base-ref "${CI_BASE_SHA:-HEAD}" \
             --build-dir build/fast-gcc --clang-build-dir build/fast-clang \
             --jobs 2 --summary-file "$GITHUB_STEP_SUMMARY" \
+            --job-started-epoch "$CI_JOB_STARTED_EPOCH" \
             --evidence-file build/fast-checks-evidence.json "${full[@]}"
       - name: Upload fast selection and replay evidence
         if: always() && steps.route.outputs.native != 'false'
@@ -822,6 +899,41 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check naming baseline against PR base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Trust the base checker so a PR cannot weaken its own ratchet. Bases
+          # predating the checker use the PR copy to seed it; pushes skip this step.
+          checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_naming.py)
+          if [ -n "$checker_entry" ]; then
+            git show "$BASE:tools/ci/check_naming.py" > "$RUNNER_TEMP/check_naming_base.py"
+            python3 -I -B "$RUNNER_TEMP/check_naming_base.py" --root "$GITHUB_WORKSPACE" --target "$BASE"
+          else
+            python3 -I -B tools/ci/check_naming.py --root "$GITHUB_WORKSPACE" --target "$BASE"
+          fi
+      - name: Check workflow trusted checkout
+        if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # Use trusted policy on pull requests; bootstrap only if the base
+          # predates the checker. Pushes validate with their in-tree policy.
+          if [ "$EVENT_NAME" = 'pull_request' ]; then
+            checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_workflow_trusted_checkout.py)
+            if [ -n "$checker_entry" ]; then
+              git show "$BASE:tools/ci/check_workflow_trusted_checkout.py" > "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py"
+              python3 -I -B "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py" --root "$GITHUB_WORKSPACE"
+            else
+              python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
+            fi
+          else
+            python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
+          fi
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py
@@ -832,9 +944,10 @@ jobs:
           python3 tools/ci/test_asan_shards.py
           python3 -I -B tools/ci/test_ctest_shards.py
           python3 tools/ci/test_check_acceptance_matrix.py
-          python3 tools/ci/check_acceptance_matrix.py --check-doc docs/acceptance-matrix.md
+          python3 tools/ci/check_acceptance_matrix.py
           python3 tools/ci/test_tidy_cache.py
           python3 tools/ci/test_tidy_shard.py
+          python3 -I -B tools/ci/check_tidy_suppressions.py
           python3 tools/ci/test_validate_visual_catalog.py
           python3 tools/ci/validate_visual_catalog.py
           python3 tools/ci/render_visual_catalog.py --check
@@ -844,3 +957,14 @@ jobs:
           python3 tools/check_sdf_contract_doc.py
           python3 tools/config_codegen.py --check
           python3 tools/config_codegen.py --check-constants
+      - name: Generate acceptance matrix
+        run: |
+          mkdir -p build
+          python3 tools/ci/check_acceptance_matrix.py --write-doc build/acceptance-matrix.md --check-doc build/acceptance-matrix.md --preparation-receipt-file "$RUNNER_TEMP/acceptance-doc-custody.json"
+      - name: Upload acceptance matrix
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acceptance-matrix
+          path: build/acceptance-matrix.md
+          if-no-files-found: error
+          retention-days: 30

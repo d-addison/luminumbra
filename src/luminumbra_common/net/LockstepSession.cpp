@@ -28,6 +28,7 @@
 #endif
 
 #include "net/LockstepSession.h"
+#include "persistence/WorldSaveService.h"
 
 #include <algorithm>
 #include <array>
@@ -47,6 +48,7 @@
 #include "core/EngineVersion.h"
 #include "core/Log.h"
 #include "replay/ReplayStream.h"
+#include "systems/WeatherSystem.h"
 
 namespace Luminumbra::Net {
 namespace {
@@ -56,6 +58,22 @@ namespace fs = std::filesystem;
 bool HasValidHorizons(const HelloMsg& hello) {
     return hello.horizon_min > 0 && hello.horizon_min <= hello.horizon_start &&
            hello.horizon_start <= hello.horizon_max;
+}
+
+bool ReplayBootMatches(const Replay::ReplayHeader& captured, const LockstepConfig& config) {
+    const bool complete_boot = captured.version == Replay::kLrec1BootVersion &&
+                               captured.authority_boot &&
+                               captured.authority_boot->resolved_world_seed == config.seed;
+    Systems::WeatherSchedule schedule;
+    // Decode bounds both work and storage to WeatherSchedule::kMaxPhases (32).
+    const bool scheduled_boot =
+        captured.version == Replay::kLrec1WeatherVersion && !captured.authority_boot &&
+        Systems::WeatherSchedule::Decode(captured.weather_schedule, schedule);
+    return (complete_boot || scheduled_boot) &&
+           captured.seed == (Replay::kResolvedSeedTag | config.seed) &&
+           captured.preset == config.preset && captured.tick_rate_hz == config.tick_rate_hz &&
+           Replay::ConfigurationMatches(
+               captured, config.system_config_identity, config.preset_content_hash);
 }
 
 // --- Little-endian fixed-width append helpers (the only on-wire encoders). Identical
@@ -1139,7 +1157,25 @@ LockstepAdmissionStatus LockstepSession::AdmissionStatus() const {
 }
 
 bool LockstepSession::Handshake() {
+    if (m_disconnect_pending || m_status.peer_disconnected || m_status.desynced)
+        return false;
+    if (m_handshaken)
+        return true;
     m_receive_work = {};
+    const auto refuse = [this] {
+        TransportDisconnected();
+        return false;
+    };
+    // Scheduled authorities must supply the complete profile captured before tick one.
+    // Generic callers without that capture retain the legacy refusal.
+    if (m_config.system_config_identity.starts_with(Systems::WeatherSchedule::kIdentityPrefix) &&
+        (!m_config.replay_header ||
+         m_config.replay_header->version != Replay::kLrec1WeatherVersion ||
+         !ReplayBootMatches(*m_config.replay_header, m_config))) {
+        m_status.handshake_error = "scheduled weather is unsupported by lockstep";
+        TransportDisconnected();
+        return false;
+    }
     // Send our Hello, then drain until the peer's Hello arrives (loopback: the peer's
     // Hello must already be queued by the single-process driver). A mismatched
     // protocol/version/seed/preset/tick-rate/config identity is rejected loudly.
@@ -1150,15 +1186,15 @@ bool LockstepSession::Handshake() {
             "invalid local lockstep horizons: require 0 < min <= start <= max";
         LUMINUMBRA_CORE_ERROR(
             "lockstep[{}]: {}", m_config.local_client_id, m_status.handshake_error);
-        TransportDisconnected();
-        return false;
+        return refuse();
     }
-    if (!m_transport->SendFrame(EncodeHello(mine))) {
-        LUMINUMBRA_CORE_ERROR("lockstep[{}]: handshake send failed (peer gone)",
-                              m_config.local_client_id);
-        TransportDisconnected();
-        return false;
+    if (!m_hello_sent && !m_transport->SendFrame(EncodeHello(mine))) {
+        LUMINUMBRA_CORE_ERROR("lockstep[{}]: handshake send refused", m_config.local_client_id);
+        // A connected backend can refuse transiently without closing. No
+        // Hello has been sent or peer frame consumed, so a later call may retry.
+        return m_transport->IsPeerConnected() ? false : refuse();
     }
+    m_hello_sent = true;
 
     // Drain frames looking for the peer Hello. Non-Hello frames before the handshake are
     // a protocol error.
@@ -1174,19 +1210,19 @@ bool LockstepSession::Handshake() {
             LUMINUMBRA_CORE_ERROR("lockstep[{}]: expected Hello first, got type {}",
                                   m_config.local_client_id,
                                   frame.empty() ? -1 : static_cast<int>(frame[0]));
-            return false;
+            return refuse();
         }
         if (!DecodeHello(frame, peer)) {
             LUMINUMBRA_CORE_ERROR("lockstep[{}]: malformed or unsupported Hello version (requires "
                                   "Hello v4 identity and admission limits)",
                                   m_config.local_client_id);
-            return false;
+            return refuse();
         }
         got_peer = true;
     }
     if (!got_peer) {
-        LUMINUMBRA_CORE_ERROR("lockstep[{}]: peer never sent Hello", m_config.local_client_id);
-        return false;
+        // No frame yet is a pending handshake, not an identity refusal.
+        return m_transport->IsPeerConnected() ? false : refuse();
     }
 
     if (peer.protocol_version != mine.protocol_version) {
@@ -1194,28 +1230,28 @@ bool LockstepSession::Handshake() {
                               m_config.local_client_id,
                               mine.protocol_version,
                               peer.protocol_version);
-        return false;
+        return refuse();
     }
     if (peer.seed != mine.seed) {
         LUMINUMBRA_CORE_ERROR("lockstep[{}]: seed mismatch (local {} != peer {})",
                               m_config.local_client_id,
                               mine.seed,
                               peer.seed);
-        return false;
+        return refuse();
     }
     if (peer.preset != mine.preset) {
         LUMINUMBRA_CORE_ERROR("lockstep[{}]: preset mismatch (local '{}' != peer '{}')",
                               m_config.local_client_id,
                               mine.preset,
                               peer.preset);
-        return false;
+        return refuse();
     }
     if (peer.tick_rate_hz != mine.tick_rate_hz) {
         LUMINUMBRA_CORE_ERROR("lockstep[{}]: tick-rate mismatch (local {} != peer {})",
                               m_config.local_client_id,
                               mine.tick_rate_hz,
                               peer.tick_rate_hz);
-        return false;
+        return refuse();
     }
 
     if (mine.preset_content_hash.empty() || peer.preset_content_hash.empty() ||
@@ -1223,12 +1259,12 @@ bool LockstepSession::Handshake() {
         LUMINUMBRA_CORE_ERROR(
             "lockstep[{}]: resolved preset/species content hash mismatch or missing identity",
             m_config.local_client_id);
-        return false;
+        return refuse();
     }
     if (!HelloMatches(mine, peer)) {
         LUMINUMBRA_CORE_ERROR("lockstep[{}]: simulation configuration identity mismatch",
                               m_config.local_client_id);
-        return false;
+        return refuse();
     }
 
     // This is a direct two-peer protocol, with no input relay role. Bind Hello to
@@ -1237,23 +1273,25 @@ bool LockstepSession::Handshake() {
         ++m_status.rejected_peer_messages;
         LUMINUMBRA_CORE_ERROR(
             "lockstep[{}]: unexpected peer client id {}", m_config.local_client_id, peer.client_id);
-        return false;
+        return refuse();
     }
     if (!ConfigureRetention(mine, peer)) {
         LUMINUMBRA_CORE_ERROR(
             "lockstep[{}]: {}", m_config.local_client_id, m_status.handshake_error);
-        TransportDisconnected();
-        return false;
+        return refuse();
     }
     // Disk setup and worker startup belong to handshake, never the tick path.
     // Recorder failure affects diagnostics only, not handshake or simulation.
     OpenReplayRecorder();
+    if (m_status.desynced) {
+        return false;
+    }
     // Pre-schedule the local input for ticks [1.. horizon]: delay-based lockstep sends
     // inputs `horizon` ticks ahead, so the first `horizon` ticks' local inputs are in
     // flight before the first tick runs.
     for (std::uint64_t t = 1; t <= m_horizon; ++t) {
         if (!ScheduleLocalInput(t))
-            return false;
+            return refuse();
     }
     m_handshaken = true;
     m_status.handshaken = true;
@@ -1505,6 +1543,9 @@ bool LockstepSession::ConfigureRetention(const HelloMsg& mine, const HelloMsg& p
     }
     const auto unconfirmed_ticks =
         cadence == 0 ? 0 : m_checkpoint_window * cadence + lead + cadence;
+    // Replacing two input frames (21 bytes each) and a hash frame (29 bytes)
+    // with replay framing (46 bytes) and a private trace frame (29 bytes) still
+    // fits this existing bound: 3 * frame_limit - 71 + 75 <= 3 * frame_limit + 46.
     if (m_frame_limit > (size_max - 46) / 3 ||
         !m_replay->Configure(3 * m_frame_limit + 46, unconfirmed_ticks)) {
         m_status.handshake_error = "lockstep replay retention size overflows this platform";
@@ -1586,6 +1627,10 @@ bool LockstepSession::DrainPeerMessages() {
         // Transports enforce kMaxFramePayloadBytes before allocating. The byte
         // budget is checked before each poll, so this sum cannot overflow.
         m_receive_work.payload_bytes += frame.size();
+        // A refused handshake drains received bytes under the usual budget,
+        // but must never admit inputs, hashes or replay data from that peer.
+        if (!m_handshaken && m_disconnect_pending)
+            continue;
         MessageType type;
         if (!PeekMessageType(frame, type))
             continue;
@@ -1697,6 +1742,11 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
     };
     if (m_status.desynced || m_status.peer_disconnected)
         return terminal_result();
+    if (!m_handshaken) {
+        if (m_disconnect_pending || !m_transport->IsPeerConnected())
+            TransportDisconnected();
+        return terminal_result();
+    }
     // 1) Drain peer messages (inputs, hash compares, disconnect). A fatal state stops here.
     if (!DrainPeerMessages())
         return terminal_result();
@@ -1851,8 +1901,21 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
     if (hash_due) {
         HashMsg local;
         local.tick = want;
-        if (m_hooks.capture_hashes) {
-            m_hooks.capture_hashes(want, local, m_hooks.user);
+        try {
+            if (m_hooks.capture_hashes) {
+                m_hooks.capture_hashes(want, local, m_hooks.user);
+            }
+        } catch (const Persistence::AuthorityCaptureRefused&) {
+            // Preserve the executed input without publishing a refused checkpoint, in the
+            // session's own recording and in a caller-owned sink: the hook runs once per
+            // executed tick, so it still sees this tick's merged inputs (with no hash).
+            RecordReplayTick(want, recorded_inputs, nullptr);
+            if (m_hooks.record_replay_tick) {
+                m_hooks.record_replay_tick(want, merged, nullptr, m_hooks.user);
+            }
+            EmitDesyncDump(want, "authority_capture");
+            result.outcome = TickOutcome::Desync;
+            return result;
         }
         m_local_hashes[want] = std::make_shared<const HashMsg>(std::move(local));
     }
@@ -1944,6 +2007,19 @@ bool LockstepSession::OpenReplayRecorder() {
         return true;
     if (m_replay_failed)
         return false;
+    HashMsg boot;
+    try {
+        if (m_hooks.capture_hashes) {
+            m_hooks.capture_hashes(0, boot, m_hooks.user);
+        }
+    } catch (const Persistence::AuthorityCaptureRefused&) {
+        m_replay_failed = true;
+        m_status.desynced = true;
+        m_status.desync_tick = 0;
+        m_status.desync_section = "authority_capture";
+        m_status.replay_error = "authority capture refused";
+        return false;
+    }
     Luminumbra::Replay::ReplayHeader header;
     header.version = Luminumbra::Replay::kLrec1Version;
     header.system_config_identity = m_config.system_config_identity;
@@ -1955,12 +2031,19 @@ bool LockstepSession::OpenReplayRecorder() {
     header.preset_hash =
         std::strtoull(Luminumbra::Replay::Fnv1a64Hex(m_config.preset).c_str(), nullptr, 16);
     header.engine_version = std::string(luminumbra::core::GetEngineVersionString());
-    if (m_hooks.capture_hashes) {
-        HashMsg boot;
-        m_hooks.capture_hashes(0, boot, m_hooks.user);
-        header.start_world_hash = std::move(boot.world_hash);
+    if (m_config.replay_header) {
+        const auto& captured = *m_config.replay_header;
+        if (!ReplayBootMatches(captured, m_config)) {
+            m_replay_failed = true;
+            m_status.replay_error = "replay boot conflicts with session configuration";
+            return false;
+        }
+        header = captured;
     }
-    m_replay_open = m_replay->Open(m_dump_path, header);
+    header.start_world_hash = std::move(boot.world_hash);
+    const bool regions =
+        m_hooks.region_schedule_digest && m_hooks.region_schedule_digest(m_hooks.user) != nullptr;
+    m_replay_open = m_replay->Open(m_dump_path, header, regions);
     m_replay_failed = !m_replay_open;
     if (m_replay_failed) {
         // The recorder's refusal is fixed-size text naming the failing setup
@@ -1983,7 +2066,13 @@ void LockstepSession::RecordReplayTick(std::uint64_t tick,
     if (!m_replay_open || m_replay_failed)
         return;
     const auto confirmed = m_config.hash_cadence_ticks == 0 ? tick : m_confirmed_peer_hash_tick;
-    if (!m_replay->RecordTick(tick, std::move(merged), std::move(hash), confirmed)) {
+    const auto* digest =
+        m_hooks.region_schedule_digest ? m_hooks.region_schedule_digest(m_hooks.user) : nullptr;
+    if (!m_replay->RecordTick(tick,
+                              std::move(merged),
+                              std::move(hash),
+                              confirmed,
+                              digest ? std::string_view(*digest) : std::string_view{})) {
         m_replay_failed = true;
         m_status.replay_error = m_replay->FailureReason();
         // Do not wait, log to disk, or discard accepted work on the tick path.

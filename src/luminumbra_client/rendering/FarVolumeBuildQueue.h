@@ -129,7 +129,7 @@ public:
     FarVolumeBuildQueue(const FarVolumeBuildQueue&) = delete;
     FarVolumeBuildQueue& operator=(const FarVolumeBuildQueue&) = delete;
 
-    // Equal identity freezes intent and numeric/cave semantics. Replacement
+    // Equal live identity freezes intent and numeric/cave semantics. Replacement
     // cancels old work, then starts the latest only after its handle is reaped.
     FarVolumeSubmitStatus Submit(const FarVolumeQueueRequest& request);
     // Reap completed handles, then start at most max_dispatches Normal jobs.
@@ -138,12 +138,22 @@ public:
     // Empty order retains generic descriptor order. No order storage is owned.
     // Taken results retain their reservation until uploaded/discarded. Owners
     // pass their retained count so it shares result_slots with occupied slots.
+    // Optional prepaid bytes fund only the selected dispatch. Ownership moves
+    // to its stable slot before enqueue; enqueue failure returns them to caller.
     std::size_t Pump(std::size_t max_dispatches,
                      std::span<const World::FarTileKey> order = {},
-                     std::size_t retained_results = 0);
+                     std::size_t retained_results = 0,
+                     World::FarVolumeMemoryLease* prepaid = nullptr);
     // Constant-time admission check; call after Pump(0) to reap finished work.
     std::size_t ResultCapacity(std::size_t retained_results = 0) const;
+    // A replacement cannot dispatch until its cancelled predecessor is reaped.
+    // Const owner diagnostic; no worker-owned request is read or changed.
+    bool WaitingForWorker(const World::FarTileKey& key) const;
+    // True while a worker still owns the key's slot, before any new Submit.
+    bool WorkerRunning(const World::FarTileKey& key) const;
     void Cancel(const World::FarTileKey& key);
+    // End the key's contract immediately; returning work may use fresh intent.
+    // Cancelled worker storage stays reserved until its handle is reaped.
     void Forget(const World::FarTileKey& key);
     // Visit each descriptor once for a transactional owner's retirement pass.
     // The nonthrowing predicate borrows a key; it must not mutate/reenter this
@@ -189,6 +199,7 @@ private:
         std::optional<FarVolumeQueueCompletion> result;
         std::atomic<bool> cancelled{false}, published{false};
         JobHandle handle;
+        World::FarVolumeMemoryLease prepaid;
     };
     static void Run(Slot* slot) noexcept;
     void CheckOwner() const;

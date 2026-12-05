@@ -318,6 +318,82 @@ class ArchiveTests(SbomFixture):
             with self.assertRaisesRegex(ValueError, "file/directory archive path collision"):
                 generator.archive_inventory(archive)
 
+    def load_document(self) -> dict:
+        return json.loads(self.output.read_text(encoding="utf-8"))
+
+    def test_archive_generation_is_byte_stable_and_code_recomputed_from_tar(self):
+        archive = self.base / "source.tar.gz"
+        entries = [("pkg/", None), ("pkg/b.txt", b"same"), ("pkg/a.txt", b"same"), ("pkg/c.bin", b"\0\xff")]
+        write_archive(archive, entries)
+        self.cli("--archive", archive)
+        first = self.output.read_bytes()
+        self.cli("--archive", archive)
+        self.assertEqual(self.output.read_bytes(), first)
+        # Re-packing the same members changes container bytes but not the inventory.
+        repacked = self.base / "repacked.tar"
+        write_archive(repacked, list(reversed(entries)))
+        self.assertNotEqual(repacked.read_bytes(), archive.read_bytes())
+        self.cli("--archive", repacked)
+        self.assertEqual(self.output.read_bytes(), first)
+        # The package verification code is recomputed here straight from the tar members.
+        with tarfile.open(archive) as stream:
+            sha1s = sorted(hashlib.sha1(stream.extractfile(member).read()).hexdigest()
+                           for member in stream if member.isfile())
+        document = json.loads(first)
+        self.assertEqual(document["packages"][0]["packageVerificationCode"]["packageVerificationCodeValue"],
+                         hashlib.sha1("".join(sha1s).encode("ascii")).hexdigest())
+        self.assertEqual(len(document["files"]), len(sha1s))
+
+    def test_archive_content_or_member_change_changes_document_identity(self):
+        archive = self.base / "source.tar.gz"
+        write_archive(archive, [("pkg/a.txt", b"same"), ("pkg/b.txt", b"other")])
+        self.cli("--archive", archive)
+        seen = {self.load_document()["documentNamespace"]}
+        variants = {
+            "same-size content": [("pkg/a.txt", b"samf"), ("pkg/b.txt", b"other")],
+            "renamed member": [("pkg/a.txt", b"same"), ("pkg/c.txt", b"other")],
+            "added member": [("pkg/a.txt", b"same"), ("pkg/b.txt", b"other"), ("pkg/c.txt", b"x")],
+        }
+        for label, entries in variants.items():
+            write_archive(archive, entries)
+            self.cli("--archive", archive)
+            changed = self.load_document()
+            with self.subTest(variant=label):
+                self.assertNotIn(changed["documentNamespace"], seen)
+                seen.add(changed["documentNamespace"])
+                validator.validate_semantics(changed)
+
+    def test_archive_validation_rejects_member_and_digest_mismatch_of_equal_size(self):
+        archive = self.base / "source.tar.gz"
+        entries = [("pkg/a.txt", b"same"), ("pkg/b.txt", b"other")]
+        write_archive(archive, entries)
+        self.cli("--archive", archive)
+        document = self.load_document()
+        validator.validate_archive(document, archive)
+        write_archive(archive, [("pkg/a.txt", b"samf"), entries[1]])
+        with self.assertRaisesRegex(ValueError, "archive/SBOM checksum mismatch: pkg/a.txt"):
+            validator.validate_archive(document, archive)
+        # Same member count and contents under one different name.
+        write_archive(archive, [("pkg/a.txt", b"same"), ("pkg/z.txt", b"other")])
+        with self.assertRaisesRegex(ValueError, "archive/SBOM member set mismatch"):
+            validator.validate_archive(document, archive)
+        # A document whose digests were edited no longer matches the archive.
+        write_archive(archive, entries)
+        edited = copy.deepcopy(document)
+        edited["files"][0]["checksums"][1]["checksumValue"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "archive/SBOM checksum mismatch"):
+            validator.validate_archive(edited, archive)
+
+    def test_cli_fails_closed_on_unsupported_archive_entry_and_keeps_old_output(self):
+        archive = self.base / "bad.tar.gz"
+        self.output.write_bytes(b"old sidecar")
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE):
+            write_archive(archive, [("pkg/ok", b"data"), ("pkg/bad", b"data")], kind)
+            with self.subTest(kind=kind):
+                result = self.cli("--archive", archive, success=False)
+                self.assertIn("unsupported archive entry", result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"old sidecar")
+
     def test_empty_archive_verification_code(self):
         archive = self.base / "empty.tar.gz"
         write_archive(archive, [])

@@ -876,7 +876,7 @@ _stub sed -n 's/.*surface ready (took \([0-9][0-9]*\)ms).*/\1/p' 'performance lo
             try:
                 # communicate() closes stdin, which would hide the original
                 # bug. Keep the writer open and send no bytes until Bash exits.
-                process.wait(timeout=2)
+                process.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()

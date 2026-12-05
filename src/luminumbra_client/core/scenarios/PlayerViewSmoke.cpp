@@ -62,10 +62,6 @@ constexpr double kPlayerViewMaxBelowHorizonSkyRatio = 0.005;
 constexpr std::uint64_t kPlayerViewMaxNearBlackClusters = 0;
 // Sim-side coverage range: the LOD0 near field (12 chunks).
 constexpr float kPlayerViewCoverageDistance = 192.0f;
-// Skybox signature at the pinned noon time of day (0.04): the horizon band
-// measures ~(21-24, 60-63, 99-102) in captures - strongly blue-dominant.
-// Terrain materials (grass/soil/stone/sand) are warm or grey and never
-// satisfy b >= r + 35.
 } // namespace
 
 Luminumbra::Vec3 PlayerViewEyePosition(Luminumbra::world::GameSession* game_session) {
@@ -191,9 +187,11 @@ ExtractCameraFrustumPlanes(const Luminumbra::Rendering::Camera& camera, int widt
 }
 
 PlayerViewPixelStats AnalyzePlayerViewPixels(const std::vector<unsigned char>& pixels,
+                                             const SkyPixelMask& sky_mask,
                                              int width,
                                              int height,
                                              int horizon_row_from_top) {
+    ValidateScenarioPixelBuffers(pixels, sky_mask, width, height);
     PlayerViewPixelStats stats;
     stats.width = width;
     stats.height = height;
@@ -210,7 +208,6 @@ PlayerViewPixelStats AnalyzePlayerViewPixels(const std::vector<unsigned char>& p
     const int roi_top = std::min(height, stats.horizon_row_from_top + margin);
     const int min_x = width / 64;
     const int max_x = width - min_x;
-    const std::size_t row_stride = static_cast<std::size_t>(width) * 3u;
 
     for (int y = 0; y < height; ++y) {
         const int y_from_top = height - 1 - y; // glReadPixels rows are bottom-up
@@ -218,11 +215,9 @@ PlayerViewPixelStats AnalyzePlayerViewPixels(const std::vector<unsigned char>& p
             continue;
         }
         for (int x = min_x; x < max_x; ++x) {
-            const std::size_t offset =
-                static_cast<std::size_t>(y) * row_stride + static_cast<std::size_t>(x) * 3u;
             ++stats.below_horizon_pixels;
-            if (IsBelowHorizonSkyPixel(
-                    pixels[offset + 0u], pixels[offset + 1u], pixels[offset + 2u])) {
+            if (sky_mask.pixels[static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                                static_cast<std::size_t>(x)] != 0) {
                 ++stats.below_horizon_sky_pixels;
             }
         }
@@ -233,13 +228,10 @@ PlayerViewPixelStats AnalyzePlayerViewPixels(const std::vector<unsigned char>& p
                                         static_cast<double>(stats.below_horizon_pixels);
     }
 
-    // Strict-void cluster pass (see PlayerViewPixelStats): connected
-    // components of max(r,g,b) <= 2 pixels over the same below-horizon ROI
-    // as the sky metric. The gate's premise - everything below the eye-level
-    // horizon over loaded terrain must be rendered geometry - is what makes
-    // a void cluster a defect there; above the horizon, point-blank cliff
-    // faces in full shadow legitimately reach RGB 0-2 (lighting domain, not
-    // coverage).
+    // Apply the unchanged 8-connected, >= 12-pixel void budget to uncovered
+    // pixels in the below-horizon ROI. Exact clear depth replaces RGB <= 2;
+    // finite-depth shadowed cliffs remain legitimate geometry at every colour.
+    // The validated extent bounds both mask and flood stack to 4096 x 4096 entries.
     std::vector<std::uint8_t> void_mask(
         static_cast<std::size_t>(width) * static_cast<std::size_t>(height), 0u);
     for (int y = 0; y < height; ++y) {
@@ -248,9 +240,9 @@ PlayerViewPixelStats AnalyzePlayerViewPixels(const std::vector<unsigned char>& p
             continue;
         }
         for (int x = min_x; x < max_x; ++x) {
-            const std::size_t offset =
-                static_cast<std::size_t>(y) * row_stride + static_cast<std::size_t>(x) * 3u;
-            if (pixels[offset] <= 2u && pixels[offset + 1u] <= 2u && pixels[offset + 2u] <= 2u) {
+            const auto index = static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                               static_cast<std::size_t>(x);
+            if (sky_mask.pixels[index] != 0) {
                 void_mask[static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
                           static_cast<std::size_t>(x)] = 1u;
             }
@@ -356,6 +348,7 @@ void WritePlayerViewAnalysis(
             {"pitch_degrees", capture.station.pitch_degrees},
             {"aim_at_target", capture.station.aim_at_target},
             {"target", Vec3ToJson(capture.station.target)},
+            {"terrain_peak", capture.terrain_peak},
             {"file", capture.file},
             {"coverage",
              {
@@ -372,13 +365,11 @@ void WritePlayerViewAnalysis(
                  {"below_horizon_pixels", capture.sky.below_horizon_pixels},
                  {"below_horizon_sky_pixels", capture.sky.below_horizon_sky_pixels},
                  {"below_horizon_sky_ratio", capture.sky.below_horizon_sky_ratio},
-                 // Enforced void clusters: strict predicate max(r,g,b) <= 2
-                 // (legit mountain shadow has a continuous dark tail at the
-                 // LOD-seam gate's <= 10 bound; true voids stay at 0-2).
+                 // Legacy field names retain the unchanged uncovered-cluster budget.
                  {"near_black_cluster_count", capture.sky.void_cluster_count},
                  {"largest_near_black_cluster_px", capture.sky.largest_void_cluster_px},
-                 {"void_predicate", "max_rgb<=2"},
-                 // Informative: the LOD-seam-tuned (<= 10) hole statistics.
+                 {"void_predicate", "reversed_z_depth_water"},
+                 // Informative: uncovered-pixel statistics in the LOD-seam ROI.
                  {"holes", LodHolePixelStatsToJson(capture.holes)},
              }},
             {"passed", station_passed},
@@ -387,6 +378,7 @@ void WritePlayerViewAnalysis(
 
     const nlohmann::json artifact = {
         {"schema", "luminumbra.player_view.v1"},
+        {"sky_classifier", "reversed_z_depth_water"},
         {"timestamp_utc", TimestampUtc()},
         {"scenario", "player_view_smoke"},
         {"world_preset", world_preset},

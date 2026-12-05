@@ -67,11 +67,11 @@ removed before Git runs. Top-level source `.git` directories cannot be symlinks.
 Internal metadata links are checked before Git runs; a linked config receives the same
 execution restrictions as an ordinary config.
 
-All 17 generic FetchContent dependencies must be present:
+All 16 generic FetchContent dependencies must be present:
 
 ```text
 entt glm glfw glad nlohmann_json joltphysics freetype soil2
-miniaudio meshoptimizer lua_upstream sol2 spdlog imgui_src stb
+miniaudio meshoptimizer luau spdlog imgui_src stb
 googletest lz4_upstream
 ```
 
@@ -456,8 +456,7 @@ any sources. The uncompressed bundle, including Git metadata and resolved lock,
 must fit a 500,000,000-byte save cap; an oversized bundle remains runner-local.
 PRs and manual runs only restore. The existing cleanup policy retains the newest
 source generation per branch within its unchanged 9.5 GB repository budget,
-with its existing head and six-hour recency protections. Compiler cache caps
-remain unchanged. Misses still work, and invalid restored sources fail verification.
+with its existing head and one-hour creation-recency protections. Misses still work, and invalid restored sources fail verification.
 
 The fast job has no `needs` consumers. Required GCC, full tidy, ASan, preview
 and performance jobs do not depend on it. ASan's separate `fast-lane` job runs
@@ -494,6 +493,36 @@ over-budget decision can turn omitted replay into success; refusals, missing
 database entries, unreadable or malformed inputs, publication failures and
 compiler/tidy failures remain failures. At or below 5 variants replay proceeds.
 Dependency scans remain exhaustive; the budget bounds replay work only.
+
+Dependency scans stay exhaustive whenever they prove something: a changed
+or deleted source or a changed header, or a full selection that fits the replay budget. A full
+selection with no changed or deleted source and no changed header (an empty or uncertain diff,
+or a non-C++ input) selects every variant regardless of scans, so when a compiler's
+database alone exceeds the replay budget the deferral is certain and the scans
+are skipped. The report records `scan_skipped` and the
+`*_unconfigured_sources` field says it was not evaluated.
+
+The `route` step never selects translation units: its summary always shows
+`selected: []` and carries a `selection_note` saying so. The `ci` step prints
+why it selected (changed paths, or the full-selection reason), the selected
+count and its first entries, and one progress line per finished scan, compile
+and tidy unit on stderr.
+
+The `ci` command also owns a wall-clock budget, `CI_TIME_BUDGET_SECONDS`
+(1200, overridable with `--time-budget-seconds`, which must be finite and
+positive), covering scans, compiles, tidy and the compiler header-search probes
+that replay admission runs. The fast-compile job has `timeout-minutes: 35`
+(`CI_JOB_TIMEOUT_SECONDS`, pinned to the workflow by a test) and spends an
+unpredictable time on checkout, dependency restore and two configures first.
+The job therefore records its start time in its first step and passes it as
+`--job-started-epoch`; the command shortens its budget so it ends
+`CI_JOB_RESERVE_SECONDS` (180) before the job timeout, and stops at once with
+the named result when setup alone used that time. Units that have not started
+when the budget ends are skipped, and any external tool still running is killed
+at the deadline. The command then publishes evidence with
+`status: budget_exceeded`, a `reason`, the `unfinished` units per phase and a
+`progress` snapshot, and exits with status 3 instead of being cancelled by the
+job timeout with no evidence.
 
 The sizing estimate is 60 CPU-seconds per GCC compile and 90 CPU-seconds per
 tidy configuration, with two tidy configurations per Clang variant. Five total
@@ -621,14 +650,17 @@ invocation, including tool fallback and failure propagation.
 ## Acceptance inventory checks
 
 Acceptance refresh and restart custody are specified in
-[acceptance-refresh.md](acceptance-refresh.md). Its 24 contract partitions include
+[acceptance-refresh.md](acceptance-refresh.md). Its registered contract partitions include
 recovery and custody tests, with four separate public-tree partitions; all keep
 the existing labels and 30-second deadlines. Run the complete Python suite and
-static inventories without a project build:
+static inventories without a project build. For document generation, choose a
+fresh receipt path in an existing caller metadata directory outside the checkout
+and Git metadata (the `callerMetadata` variable below):
 
 ```bash
 python3 -I -B tools/ci/test_check_acceptance_matrix.py
-python3 -I -B tools/ci/check_acceptance_matrix.py --check-doc docs/acceptance-matrix.md
+mkdir -p build
+python3 -I -B tools/ci/check_acceptance_matrix.py --write-doc build/acceptance-matrix.md --check-doc build/acceptance-matrix.md --preparation-receipt-file "$callerMetadata/document.json"
 python3 -I -B tools/ci/validate_public_tree.py --root .
 python3 -I -B tools/ci/test_validate_public_tree.py
 python3 -I -B tools/ci/validate_assets.py --check config/public-asset-inventory.json

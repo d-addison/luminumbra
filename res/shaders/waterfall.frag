@@ -16,9 +16,17 @@
 // flow on world Y (height down the fall) and the horizontal channel coordinate.
 // ===========================================================================
 
+#ifdef LUMIN_DIAG_IDS
+layout (location = 6) out uvec4 gDiagnosticIds;
+uniform uvec4 u_diagnosticIds;
+#endif
+
 in vec3 FragPos;
 in vec3 Normal;
 
+#ifdef LUMIN_DIAG_IDS
+layout (location = 0)
+#endif
 out vec4 o_frag_color;
 
 uniform float u_time;
@@ -87,7 +95,7 @@ void main() {
 
     // --- Foam bands at the crest and the plunge foot (widened so they read). ---
     // Crest froth (top ~18%) and plunge-pool foam (bottom ~30%) churn white.
-    float crest_foam = smoothstep(0.18, 0.0, fall_t);
+    float crest_foam = 1.0 - smoothstep(0.0, 0.18, fall_t);
     float plunge_foam = smoothstep(0.70, 1.0, fall_t);
     // Animate the plunge foam so the pool roils.
     float roil = 0.5 + 0.5 * value_noise(vec2(lane * 4.0, u_time * 2.2));
@@ -112,4 +120,8 @@ void main() {
     alpha *= clamp(u_live_factor, 0.0, 1.0);
 
     o_frag_color = vec4(lit, alpha);
+#ifdef LUMIN_DIAG_IDS
+    if (alpha <= 0.0) { discard; }
+    gDiagnosticIds = u_diagnosticIds;
+#endif
 }

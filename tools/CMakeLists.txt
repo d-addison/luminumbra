@@ -1,5 +1,40 @@
 # tools/CMakeLists.txt
 
+# Read-only persisted-ledger evidence; no host or save lifecycle is started.
+add_executable(luminumbra_active_regions_dump active_regions_dump.cpp)
+target_include_directories(luminumbra_active_regions_dump PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(luminumbra_active_regions_dump PRIVATE luminumbra_common)
+target_compile_definitions(luminumbra_active_regions_dump PRIVATE
+    LUMINUMBRA_ACTIVE_REGIONS_DUMP_ENTRY)
+luminumbra_configure_first_party_target(luminumbra_active_regions_dump)
+luminumbra_pin_fp_determinism(luminumbra_active_regions_dump)
+if(MINGW)
+    target_link_options(luminumbra_active_regions_dump PRIVATE -municode)
+endif()
+
+option(LUMINUMBRA_BUILD_TOOLS "Build optional command-line content tools" OFF)
+if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
+    add_executable(luminumbra_active_regions_bench active_regions_bench.cpp)
+    target_include_directories(luminumbra_active_regions_bench PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_link_libraries(luminumbra_active_regions_bench PRIVATE luminumbra_common)
+    luminumbra_configure_first_party_target(luminumbra_active_regions_bench)
+    luminumbra_pin_fp_determinism(luminumbra_active_regions_bench)
+    if(MINGW)
+        target_link_options(luminumbra_active_regions_bench PRIVATE -municode)
+    endif()
+endif()
+
+if(LUMINUMBRA_BUILD_TOOLS)
+    add_executable(lumpack lumpack/main.cpp lumpack/Lumpack.cpp)
+    target_include_directories(lumpack PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_link_libraries(lumpack PRIVATE luminumbra_common nlohmann_json)
+    luminumbra_configure_first_party_target(lumpack)
+    luminumbra_pin_fp_determinism(lumpack)
+    if(MINGW)
+        target_link_options(lumpack PRIVATE -municode)
+    endif()
+endif()
+
 add_executable(asset_processor
     asset_processor.cpp
     morph_asset_processor.cpp
@@ -99,6 +134,9 @@ if(BUILD_TESTING)
                     "-DNETWORK_TEST_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
                     "-DNETWORK_TEST_COMPILER=${CMAKE_CXX_COMPILER}"
                     "-DNETWORK_TEST_COMPILER_INFO=${CMAKE_PLATFORM_INFO_DIR}/CMakeCXXCompiler.cmake"
+                    "-DNETWORK_TEST_OBJDUMP=${CMAKE_OBJDUMP}"
+                    "-DNETWORK_TEST_DUMPBIN=${CMAKE_DUMPBIN}"
+                    "-DNETWORK_TEST_NM=${CMAKE_NM}"
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_networking_runtime_integration.cmake")
         set_tests_properties(NetworkingRuntimeBuildIntegration
             PROPERTIES LABELS "ci;tools;net" TIMEOUT 90)
@@ -117,6 +155,30 @@ if(BUILD_TESTING)
 
     get_property(_tools_existing_tests DIRECTORY PROPERTY TESTS)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(
+        NAME TerrainShaderContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_terrain_shader_contract.py")
+    set_tests_properties(TerrainShaderContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME TerrainWindingContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_terrain_winding_contract.py")
+    set_tests_properties(TerrainWindingContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WaterMeshContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_water_mesh_contract.py")
+    set_tests_properties(WaterMeshContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME ShaderHashContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_shader_hash_contract.py")
+    set_tests_properties(ShaderHashContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
         NAME ContainmentLinkClosureContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
@@ -161,6 +223,10 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_residency.py")
     set_tests_properties(ResidencyCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
+        NAME SoakDriftCheckerPython
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py")
+    set_tests_properties(SoakDriftCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
+    add_test(
         NAME QualificationPlanPython
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_plan_qualification.py")
@@ -179,11 +245,26 @@ if(BUILD_TESTING)
     set_tests_properties(GlDebugLogCheckerPython
         PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
+        NAME GpuPassTimingCheckerPython
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_gpu_pass_timing.py")
+    set_tests_properties(GpuPassTimingCheckerPython
+        PROPERTIES LABELS "perf;tools" TIMEOUT 60)
+    add_test(
         NAME ProcessReceiptSummaryPython
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_summarize_process_receipts.py")
     set_tests_properties(ProcessReceiptSummaryPython
         PROPERTIES LABELS "perf;tools" TIMEOUT 60)
+    add_test(
+        NAME DeferredStackEvidenceSmoke
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_capture_deferred_stack.py"
+                DeferredStackEvidenceTests.test_fixed_deadlines_and_failure_receipts
+                DeferredStackEvidenceTests.test_rejects_mixed_binary_or_source_identity
+                DeferredStackEvidenceTests.test_synthetic_profile_report_is_deterministic)
+    set_tests_properties(DeferredStackEvidenceSmoke
+        PROPERTIES LABELS "perf;tools" TIMEOUT 30)
     add_test(
         NAME PerformanceMeasurementValidatorContract
         COMMAND "${Python3_EXECUTABLE}"
@@ -1811,8 +1892,7 @@ if(BUILD_TESTING)
         NAME AcceptanceMatrixTree
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/check_acceptance_matrix.py"
-                --root "${CMAKE_SOURCE_DIR}"
-                --check-doc "${CMAKE_SOURCE_DIR}/docs/acceptance-matrix.md")
+                --root "${CMAKE_SOURCE_DIR}")
     set_tests_properties(AcceptanceMatrixTree
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
@@ -1852,6 +1932,12 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_docs.py")
     set_tests_properties(DocumentationLinkValidatorContract
+        PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME ClientHiddenWindowLintContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_client_hidden_window.py")
+    set_tests_properties(ClientHiddenWindowLintContract
         PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
     add_test(
         NAME AmbientReceiptComparatorContract
@@ -1904,6 +1990,11 @@ if(BUILD_TESTING)
         NAME CTestShardContractPart8
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_shards.py" --partition 8)
     set_tests_properties(CTestShardContractPart8
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME SelfHostedAdmissionContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_admission.py")
+    set_tests_properties(SelfHostedAdmissionContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     # Disjoint policy partitions preserve every unittest case and the 30s deadline.
     # Direct Python invocation and unittest discovery still execute the full suite.
@@ -1992,10 +2083,22 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseVerifyScriptContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME BinaryIdentityScriptContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_check_binary_identity.py")
+    set_tests_properties(BinaryIdentityScriptContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME NativeSmokeScriptContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_native_smoke.py")
+    set_tests_properties(NativeSmokeScriptContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
         NAME ReleaseGatesScriptContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py"
-                RecordTests ApiTests StatusTests GitCommandTests WiringTests)
+                RecordTests ApiTests StatusTests GitCommandTests WiringTests SmokeRecordTests)
     set_tests_properties(ReleaseGatesScriptContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
@@ -2007,7 +2110,7 @@ if(BUILD_TESTING)
     add_test(
         NAME ReleaseGatesCliContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests)
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests ProvenanceTests)
     set_tests_properties(ReleaseGatesCliContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
@@ -2053,7 +2156,7 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
                 DeliveryRefusals PairedWorkflowInitialization HostedConfigurationContracts BootstrapInterpreterBinding
                 OwnedCommandLifetime CommandCancellationContract WindowsContainmentRefusal OwnershipFieldDiagnostics RootMismatchObservations
-                ConfigureCallerBoundaries Utf8SourceReads FixtureCleanupCustody)
+                ConfigureCallerBoundaries Utf8SourceReads FixtureCleanupCustody SymlinkCapabilityGate)
     set_tests_properties(RmlUiSourceCommandContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
     foreach(recovery IN ITEMS

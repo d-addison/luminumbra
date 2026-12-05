@@ -99,7 +99,15 @@ constexpr std::int64_t
 //    DEPTH-flux gain (volume gain / cell area) goes as 1/L^2. The same scaling preserves the
 //    slope-driven steady discharge: q_ss = k*f/(1-f)*dSurf with dSurf across one cell ∝
 //    slope*L, so the volume flux per metre of front, q_ss*L, goes as k*L^2 — invariant
-//    exactly when k ∝ 1/L^2. High (1 m cells): 4x Medium's K_ACCEL.
+//    exactly when k ∝ 1/L^2. High (1 m cells): 4x Medium's K_ACCEL for overlapping
+//    water columns. This derivation REQUIRES dSurf = slope*L.
+//  FREE FALL — when the lower surface is at or below the upper bed, the columns do not
+//    overlap: dSurf is a finite drop at a rim, not slope*L. Applying the smooth-slope gain
+//    here gives q*L ∝ dSurf/L, doubling High's discharge per metre of rim. Instead use
+//    k ∝ 1/L for these edges, so q*L is invariant for the same drop and carried momentum
+//    scales the same way. Medium retains its calibrated gain; High uses 2x, not 4x.
+//    This changes neither the donor's available-depth limit nor symmetric mass transfer.
+//    Once the lower surface submerges the upper bed, the overlapping-column law resumes.
 //  FRICTION — a per-TICK multiplicative damping (q *= 200/256 each tick) discretizing
 //    dq/dt = -gamma*q in TIME only; the tick length does not change with resolution, so the
 //    factor is resolution-INDEPENDENT and stays as calibrated.
@@ -122,6 +130,15 @@ constexpr std::int64_t KAccelForResolution(int res) {
     const std::int64_t r = res;
     const std::int64_t m = FLOW_CALIBRATION_RES;
     return (K_ACCEL * r * r) / (m * m); // k ∝ 1/L^2 == res^2 (exact at every legal res)
+}
+constexpr std::int64_t KAccelForEdge(int res,
+                                     std::int64_t surface_a,
+                                     std::int32_t bed_a,
+                                     std::int64_t surface_b,
+                                     std::int32_t bed_b) {
+    const bool free_fall = (surface_a > surface_b && surface_b <= bed_a) ||
+                           (surface_b > surface_a && surface_a <= bed_b);
+    return free_fall ? (K_ACCEL * res) / FLOW_CALIBRATION_RES : KAccelForResolution(res);
 }
 constexpr std::int32_t MinFlowForResolution(int res) {
     const auto scaled = static_cast<std::int32_t>(
@@ -307,6 +324,7 @@ void InvalidateWaterMesh(Chunk& chunk, std::unordered_set<ChunkID>& mesh_invalid
     chunk.water_mesh_generated.store(false);
     chunk.water_mesh_dirty_ticks = 0;
     mesh_invalidations.insert(chunk.get_id());
+    ++chunk.water_mesh_invalidation_version;
 }
 
 //  integer virtual-pipes step for ONE chunk (INTERNAL edges only — cross-chunk flux
@@ -460,10 +478,10 @@ void StepChunkWaterFixed(Chunk& c,
         surf[i] = static_cast<std::int64_t>(bed[i]) + depth[i];
     // Per-edge constants at THIS chunk's resolution (see the resolution-scaling block above).
     // At the Medium default these are the exact historical integers -> byte-identical.
-    const std::int64_t k_accel = KAccelForResolution(res);
     const std::int32_t min_flow_mm = MinFlowForResolution(res);
     auto compute_edge = [&](std::size_t i, std::size_t j, std::size_t eidx) {
         const std::int64_t dSurf = surf[i] - surf[j];
+        const auto k_accel = KAccelForEdge(res, surf[i], bed[i], surf[j], bed[j]);
         std::int64_t q =
             static_cast<std::int64_t>(flux[eidx]) + WaterFloorShift(k_accel * dSurf, FLOW_SHIFT);
         q = WaterFloorShift(q * FRICTION_NUM, FRICTION_SHIFT);
@@ -633,6 +651,7 @@ bool WaterKernels::AdvanceWaterMeshCadence(Chunk& chunk) noexcept {
     if (chunk.water_mesh_dirty_ticks >= WATER_MESH_DIRTY_TICK_INTERVAL - 1) {
         chunk.water_mesh_generated.store(false);
         chunk.water_mesh_dirty_ticks = 0;
+        ++chunk.water_mesh_invalidation_version;
         return true;
     }
     ++chunk.water_mesh_dirty_ticks;
@@ -695,7 +714,6 @@ WaterKernels::StepSharedFace(Chunk& owner, Chunk& neighbor, bool is_x, OverflowP
     const bool isX = is_x;
     const bool have_mirror_A = A->water_level_data.size() == cells;
     const bool have_mirror_B = B->water_level_data.size() == cells;
-    const auto k_accel = KAccelForResolution(res);
     const auto min_flow_mm = MinFlowForResolution(res);
     // Mutations are recorded once per chunk after the face pass, not per sample.
     bool mutated_a = false;
@@ -719,6 +737,8 @@ WaterKernels::StepSharedFace(Chunk& owner, Chunk& neighbor, bool is_x, OverflowP
         const std::int64_t surfB =
             static_cast<std::int64_t>(B->water_bed_mm[bi]) + B->water_depth_mm[bi];
         const std::int64_t dSurf = surfA - surfB;
+        const auto k_accel =
+            KAccelForEdge(res, surfA, A->water_bed_mm[ai], surfB, B->water_bed_mm[bi]);
         std::int64_t q = static_cast<std::int64_t>(A->water_edge_flux[slot]) +
                          WaterFloorShift(k_accel * dSurf, FLOW_SHIFT);
         q = WaterFloorShift(q * FRICTION_NUM, FRICTION_SHIFT);
@@ -860,6 +880,18 @@ WaterScheduling::Selection WaterScheduling::SelectPriorityWindow(std::vector<Can
 WaterSystem::WaterSystem(JobSystem* job_system, SHIELD_WorldSystem* shield_system)
     : m_job_system(job_system)
     , m_shield_system(shield_system) {}
+
+void WaterSystem::ResetRegionalTimeline() {
+    m_last_regional_tick.reset();
+    m_regional_work = {};
+    m_mesh_invalidations.clear();
+    m_active_chunks = nullptr;
+    m_cells_stepped_last_update = 0;
+    m_grid_candidates_visited_last_update = 0;
+    m_debug_sources_seen = 0;
+    m_debug_source_injected_mm = 0;
+    m_water_activity_cache.clear();
+}
 
 void WaterSystem::set_camera_entity(EntityID camera_entity) {
     m_camera_entity = camera_entity;
@@ -1124,7 +1156,7 @@ void WaterSystem::initialize_water_chunks(std::span<Chunk* const> pending,
                 MarkRuntimeWaterMutation(*to_init[i], deterministic_authority);
             }
             m_water_activity_cache.erase(to_init[i]->get_id());
-            m_mesh_invalidations.insert(to_init[i]->get_id());
+            InvalidateWaterMesh(*to_init[i], m_mesh_invalidations);
         }
         if (WaterAttribution::CurrentFrame()) {
             m_dbg_water.initialization +=
@@ -1137,6 +1169,9 @@ void WaterSystem::initialize_water_chunks(std::span<Chunk* const> pending,
 }
 
 void WaterSystem::InitializeGeneratedWater(Chunk& chunk, std::span<const float> terrain) const {
+    if (chunk.has_water_sim.load()) {
+        return;
+    }
     seed_chunk_water(&chunk, terrain, nullptr);
     if (chunk.has_water_authority()) {
         MarkRuntimeWaterMutation(chunk);
@@ -1157,6 +1192,11 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     // sized samples; retain the exact inline queries and rounding on fallback.
     if (inputs && !inputs->ready_for(initial_resolution))
         inputs = nullptr;
+    // A published or prepared grid already owns its finite water, including a
+    // drained grid or an edited bed. Initialization must never refill it.
+    if (cp->has_water_sim.load()) {
+        return;
+    }
     cp->current_water_resolution.store(initial_resolution);
     // The validated session resolution divides the 16 m chunk: at most 256 cells.
     const size_t sim_size =
@@ -1166,14 +1206,24 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     cp->water_sim_terrain_height.resize(sim_size);
     cp->water_rest_level.assign(sim_size, SEA_LEVEL);
     // fixed-point flowing-water state (HASHED). bed = terrain, depth = standing water
-    // above bed; lakes/sea start filled, dry land + perched channels fill from the sources.
+    // above bed; sea, lakes and generated rivers start with finite water volumes.
     cp->water_depth_mm.assign(sim_size, 0);
     cp->water_bed_mm.assign(sim_size, 0);
     cp->water_edge_flux.assign(2 * sim_size, 0);
     const IVec3 c_coords = cp->get_coords();
     const float cell_width_x = CHUNK_SIZE_X / (float)initial_resolution;
     const float cell_width_z = CHUNK_SIZE_Z / (float)initial_resolution;
-    const bool have_terrain = (terrain.size() == sim_size); // main thread pre-read the heightmap
+    const bool edited_bed = cp->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
+    const bool rivers_enabled = m_shield_system->get_params().rivers_enabled;
+    // Legacy session resolutions have at most 256 cells. An explicit complete
+    // bed takes precedence; otherwise an edited chunk owns its heightmap.
+    std::array<float, HighWaterSeedInputs::kCells> edited_terrain{};
+    if (rivers_enabled && edited_bed && terrain.size() != sim_size &&
+        SampleWaterSeedHeightmap(
+            std::span(edited_terrain).first(sim_size), cp->heightmap_data, initial_resolution)) {
+        terrain = std::span(edited_terrain).first(sim_size);
+    }
+    const bool have_terrain = (terrain.size() == sim_size);
     const auto cell_world_x = [&](int x) {
         return static_cast<float>(c_coords.x * CHUNK_SIZE_X) +
                (static_cast<float>(x) + 0.5f) * cell_width_x;
@@ -1207,8 +1257,8 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
             const float world_x = cell_world_x(x);
             const float world_z = cell_world_z(z);
             const std::size_t cell = static_cast<std::size_t>(z * initial_resolution + x);
-            // Seed the resting surface from worldgen: sea level, raised to the local lake
-            // surface inside basins so perched lakes start (and stay) filled.
+            // Shared worldgen surface, including bank-bounded river depth. Prepared
+            // inputs use the identical query; finite hydrology does not refill it.
             const float rest =
                 inputs ? inputs->rest[cell] : m_shield_system->WaterLevelAt(world_x, world_z);
             // Reuse the mesher's heightmap (byte-identical) when the main thread provided it;
@@ -1224,6 +1274,18 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
             const auto depth0 =
                 QuantizedWaterMm(std::round(static_cast<double>(rest - terrain_h) * MM_PER_M));
             cp->water_depth_mm[cell] = ClampWaterDepth(depth0);
+        }
+    }
+    // An admitted edit owns its supplied bed. The shared quadrature describes
+    // generated terrain only; it must not seed water through a raised edit.
+    if (rivers_enabled && initial_resolution != 16 && !edited_bed) {
+        ComputeConservativeWaterSeedDepths(
+            cp->water_depth_mm, c_coords, initial_resolution, *m_shield_system);
+        for (std::size_t cell = 0; cell < sim_size; ++cell) {
+            cp->water_level_data[cell] =
+                static_cast<float>(static_cast<std::int64_t>(cp->water_bed_mm[cell]) +
+                                   cp->water_depth_mm[cell]) /
+                static_cast<float>(MM_PER_M);
         }
     }
     cp->has_water_sim.store(true);
@@ -1323,9 +1385,93 @@ void WaterSystem::inject_water_sources(entt::registry& registry, bool determinis
     }
 }
 
+bool WaterSystem::TryContinueSleepingBootPasses(
+    entt::registry& registry,
+    const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>& chunks,
+    std::uint64_t skipped) {
+    if (skipped == 0 || skipped > 240 || m_active_chunks != &chunks || !m_boot_settle_mode ||
+        m_boot_paused || m_regional_scheduling || m_rain_mm_per_tick > 0 ||
+        (m_weather_rain && m_weather_rain_scale_mm > 0))
+        return false;
+    // Boot-only proof, bounded by the resident set already participating in every boot pass.
+    // Read directly: public snapshots also advance observation diagnostics.
+    for (const auto& [id, chunk] : chunks) {
+        (void)id;
+        if (!chunk || !chunk->has_water_sim.load(std::memory_order_acquire) ||
+            !chunk->is_water_sleeping.load(std::memory_order_relaxed) ||
+            chunk->pending_lod.load(std::memory_order_acquire) >= 0 ||
+            (chunk->get_state() != ChunkState::Ready && chunk->get_state() != ChunkState::Idle) ||
+            GetWaterResolution(*chunk) != m_sim_resolution ||
+            !HasCompleteWaterGrid(*chunk, m_sim_resolution) ||
+            chunk->water_edge_flux.size() != 2u * GetWaterCellCount(m_sim_resolution))
+            return false;
+    }
+    std::int64_t sources = 0;
+    if (!chunks.empty()) {
+        const auto source_view = registry.view<const Components::TransformComponent,
+                                               const Components::FlowingWaterSourceComponent>();
+        for (const auto entity : source_view) {
+            // Observations count every registry source, including nonresident sources.
+            if (sources == std::numeric_limits<std::int64_t>::max())
+                return false;
+            ++sources;
+            const auto& position =
+                source_view.get<const Components::TransformComponent>(entity).position;
+            const auto rate =
+                source_view.get<const Components::FlowingWaterSourceComponent>(entity).flow_rate;
+            // Refuse malformed source coordinates before the legacy float-to-int conversion.
+            if (!world::ActiveRegionLedger::valid_anchor(position) ||
+                position.y < static_cast<float>(Chunk::kPackedMinY) * CHUNK_SIZE_Y ||
+                position.y >= (static_cast<float>(Chunk::kPackedMaxY) + 1.0f) * CHUNK_SIZE_Y ||
+                !std::isfinite(rate))
+                return false;
+            auto coords = SHIELD_WorldSystem::world_to_chunk_coords(position);
+            auto resident = chunks.find(Chunk::calculate_id(coords));
+            if (resident == chunks.end()) {
+                coords.y = 0;
+                resident = chunks.find(Chunk::calculate_id(coords));
+            }
+            if (resident == chunks.end())
+                continue;
+            const float cell_area =
+                (static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(m_sim_resolution)) *
+                (static_cast<float>(CHUNK_SIZE_Z) / static_cast<float>(m_sim_resolution));
+            const float water_added = rate * SECONDS_PER_TICK / cell_area;
+            // Even a saturated grid wakes on a positive attempt, regardless of accepted volume.
+            if (QuantizedWaterMm(water_added * 1000.0f + 0.5f) > 0)
+                return false;
+        }
+    }
+    if (m_debug_sources_seen < 0)
+        return false;
+    const auto remaining = std::numeric_limits<std::int64_t>::max() - m_debug_sources_seen;
+    if (static_cast<std::uint64_t>(sources) > static_cast<std::uint64_t>(remaining) / skipped)
+        return false;
+
+    m_debug_sources_seen += sources * static_cast<std::int64_t>(skipped);
+    m_cells_stepped_last_update = 0;
+    m_grid_candidates_visited_last_update = chunks.size();
+    // Empty-map updates return before normalizing these legacy counters.
+    if (!chunks.empty()) {
+        m_dbg_awake_water_chunks = 0;
+        m_dbg_cells_simmed = 0;
+        m_dbg_last_source_mm = 0;
+        m_dbg_last_sink_mm = 0;
+        m_dbg_mass_ok = true;
+        m_dbg_seam_wet_pairs = 0;
+    }
+    m_seed_attribution.precomputed_columns = 0;
+    m_seed_attribution.fallback_columns = 0;
+    m_seed_attribution.stale_columns = 0;
+    return true;
+}
+
 void WaterSystem::update(entt::registry& registry,
                          const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>& active_chunks,
                          bool deterministic_authority) {
+    if (m_shield_system && m_shield_system->durable_read_failed()) {
+        throw std::runtime_error("water update refused after durable chunk read error");
+    }
     if (m_regional_scheduling) {
         m_active_chunks = &active_chunks;
         return;
@@ -1763,6 +1909,9 @@ void WaterSystem::update(entt::registry& registry,
 }
 
 f32 WaterSystem::get_water_level_at(float world_x, float world_z) const {
+    if (m_shield_system && m_shield_system->durable_read_failed()) {
+        throw std::runtime_error("water query refused after durable chunk read error");
+    }
     if (!m_active_chunks)
         return SEA_LEVEL;
 
@@ -1806,6 +1955,9 @@ f32 WaterSystem::get_water_level_at(float world_x, float world_z) const {
 }
 
 Vec2 WaterSystem::get_water_flow_at(float world_x, float world_z) const {
+    if (m_shield_system && m_shield_system->durable_read_failed()) {
+        throw std::runtime_error("water query refused after durable chunk read error");
+    }
     if (!m_active_chunks) {
         return Vec2(0.0f);
     }
@@ -1853,6 +2005,9 @@ Vec2 WaterSystem::get_water_flow_at(float world_x, float world_z) const {
 }
 
 void WaterSystem::apply_displacement(const Vec3& world_pos, f32 volume) {
+    if (m_shield_system && m_shield_system->durable_read_failed()) {
+        throw std::runtime_error("water edit refused after durable chunk read error");
+    }
     if (!m_active_chunks)
         return;
 
@@ -1962,6 +2117,9 @@ int WaterSystem::EditTerrainBed(const Vec3& world_pos,
                                 std::int32_t delta_mm,
                                 float radius_m,
                                 const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>* chunks) {
+    if (m_shield_system && m_shield_system->durable_read_failed()) {
+        throw std::runtime_error("water bed edit refused after durable chunk read error");
+    }
     const auto* owners = chunks ? chunks : m_active_chunks;
     if (!owners || delta_mm == 0)
         return 0;
@@ -2042,6 +2200,14 @@ void WaterSystem::SetSimResolution(int cells_per_side) {
 
 std::size_t WaterSystem::MigrateChunksToSimResolution(
     const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>& chunks) {
+    if (m_shield_system && m_shield_system->durable_read_failed()) {
+        throw std::runtime_error("water migration refused after durable chunk read error");
+    }
+    // Regional preparation owns resizing, including sleeping saved columns. Eager
+    // boot or streaming migration would make eligibility depend on residency.
+    if (m_regional_scheduling) {
+        return 0;
+    }
     const auto target_level = static_cast<WaterDetailLevel>(m_sim_resolution);
     std::size_t migrated = 0;
     for (const auto& entry : chunks) {
@@ -2095,6 +2261,10 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
         if (rebuild_flow) {
             chunk.water_flow_data.assign(cells, Vec2(0.0f));
         }
+        // The rest-level mirror is optional; a stale size would make the column incomplete.
+        if (!chunk.water_rest_level.empty() && chunk.water_rest_level.size() != cells) {
+            chunk.water_rest_level.clear();
+        }
         if (rebuild_surface || rebuild_terrain || rebuild_flow) {
             // Mirror repair changes render inputs, never integer authority or save ownership.
             InvalidateWaterMesh(chunk, m_mesh_invalidations);
@@ -2107,6 +2277,7 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
         chunk.water_level_data.clear();
         chunk.water_flow_data.clear();
         chunk.water_sim_terrain_height.clear();
+        chunk.water_rest_level.clear();
         chunk.has_water_sim.store(false);
         InvalidateWaterMesh(chunk, m_mesh_invalidations);
         chunk.current_water_resolution.store(0);
@@ -2142,11 +2313,9 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
         const auto index = static_cast<std::size_t>(z * current_resolution + x);
         return index < old_flow_data.size() ? old_flow_data[index] : Vec2(0.0f);
     };
-    // fixed-point water: the HASHED depth interpolates NATIVELY in the mm
-    // domain from the OLD mm truth — integer bilinear with 1/256 fixed-point
-    // weights — killing the old float->mm feedback (the mirror was interpolated
-    // in float, then mm re-derived from it via lround, so the Render-class float
-    // mirror sat on the sim-truth path). The mirror now regenerates FROM mm.
+    // Remap hashed depth by covered area in integer mm. Beds retain their
+    // elevation interpolation. Neither operation reads the float mirrors;
+    // mirrors regenerate from the resulting integer state.
     const std::vector<std::int32_t> old_depth_mm = std::move(chunk.water_depth_mm);
     const std::vector<std::int32_t> old_bed_mm = std::move(chunk.water_bed_mm);
     // Endpoint-aligned bilinear sampling with 1/256 weights, all integer.
@@ -2179,6 +2348,9 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
     chunk.water_level_data.resize(new_sim_size);
     chunk.water_flow_data.resize(new_sim_size);
     chunk.water_sim_terrain_height.resize(new_sim_size);
+    // The seed-time rest level belongs to the old grid. It is an optional mirror, so drop it
+    // rather than leave a mis-sized copy that makes the resized column incomplete.
+    chunk.water_rest_level.clear();
 
     // Regenerate terrain height data for new resolution
     const IVec3 c_coords = chunk.get_coords();
@@ -2247,6 +2419,10 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
     chunk.water_depth_mm.assign(new_sim_size, 0);
     chunk.water_bed_mm.assign(new_sim_size, 0);
     chunk.water_edge_flux.assign(2 * new_sim_size, 0);
+    if (complete_integer_pair) {
+        // Source/destination sizes and supported resolutions were checked above.
+        ResampleWaterDepths(old_depth_mm, current_resolution, chunk.water_depth_mm, new_resolution);
+    }
     for (int z = 0; z < new_resolution; ++z) {
         for (int x = 0; x < new_resolution; ++x) {
             const std::size_t idx = static_cast<std::size_t>(z * new_resolution + x);
@@ -2255,9 +2431,7 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
                 complete_integer_pair
                     ? sample_mm(old_bed_mm, x, z)
                     : QuantizedWaterMm(std::round(terr * static_cast<float>(MM_PER_M)));
-            if (complete_integer_pair) {
-                chunk.water_depth_mm[idx] = ClampWaterDepth(sample_mm(old_depth_mm, x, z));
-            } else {
+            if (!complete_integer_pair) {
                 // No old mm truth (fresh/legacy chunk): fall back to the resampled
                 // float surface minus terrain, retaining normal-range legacy rounding.
                 const auto d = QuantizedWaterMm(std::round((chunk.water_level_data[idx] - terr) *

@@ -1,15 +1,48 @@
 #pragma once
 
+#include <cstdint>
+#include <cstdio>
 #include <string_view>
 
 namespace luminumbra::core {
 
 inline constexpr std::string_view kEngineVersion = "@LUMINUMBRA_ENGINE_VERSION@";
+inline constexpr std::string_view kEngineVersionNumeric = "@LUMINUMBRA_ENGINE_VERSION_NUMERIC@";
+inline constexpr std::string_view kEngineVersionPrerelease =
+    "@LUMINUMBRA_ENGINE_VERSION_PRERELEASE@";
 inline constexpr std::string_view kEngineGitSha = "@LUMINUMBRA_ENGINE_GIT_SHA@";
 inline constexpr std::string_view kEngineVersionString = "@LUMINUMBRA_ENGINE_VERSION_STRING@";
 
 std::string_view GetEngineVersion() noexcept;
 std::string_view GetEngineGitSha() noexcept;
 std::string_view GetEngineVersionString() noexcept;
+
+// Call before runtime initialization; the authority revision is a compiled constant.
+inline bool
+PrintEngineVersionIfRequested(int argc, char* argv[], std::uint32_t authority_rules_revision) {
+    // Work is bounded by the process argument count; no runtime resources are opened.
+    for (int index = 1; index < argc; ++index) {
+        const std::string_view argument(argv[index]);
+        if (argument == "--version-json") {
+            // Strict SemVer and hexadecimal SHA strings require no JSON escaping.
+            std::printf("{\"version\":\"%s\",\"numeric\":\"%s\",\"prerelease\":\"%s\","
+                        "\"git_sha\":\"%s\",\"authority_rules_revision\":%llu}\n",
+                        kEngineVersionString.data(),
+                        kEngineVersionNumeric.data(),
+                        kEngineVersionPrerelease.data(),
+                        kEngineGitSha.data(),
+                        static_cast<unsigned long long>(authority_rules_revision));
+            return true;
+        }
+        if (argument == "--version") {
+            std::printf("%s git_sha=%s authority_rules_revision=%llu\n",
+                        kEngineVersionString.data(),
+                        kEngineGitSha.data(),
+                        static_cast<unsigned long long>(authority_rules_revision));
+            return true;
+        }
+    }
+    return false;
+}
 
 } // namespace luminumbra::core

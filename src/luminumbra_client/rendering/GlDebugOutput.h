@@ -6,7 +6,7 @@
 //  / DIAGNOSTIC. None of this touches sim state, the registry, or the
 // world_hash. Installing the debug callback only changes how the *driver* reports
 // errors/warnings to us (it routes them to the engine logger); it never alters a
-// rendered pixel and never feeds determinism. The whole module is a no-op unless
+// rendered pixel and never feeds determinism. Callback installation is a no-op unless
 // the player opts in via the LUMIN_GL_DEBUG=1 environment variable, because
 // GL_DEBUG_OUTPUT_SYNCHRONOUS forces a CPU/GPU sync at every GL call and is far
 // too slow to leave on by default.
@@ -24,9 +24,10 @@
 //                               human names in capture tools instead of bare ids.
 //
 // Everything degrades to a silent no-op on contexts that lack KHR_debug (the entry
-// points are null) or when the install was never requested, so it is safe to call
-// the markers unconditionally from the render passes.
+// points are null). Markers and labels work independently of callback installation,
+// so captures can name passes without enabling synchronous debug output.
 
+#include "GlObjectLabel.h"
 #include <glad/glad.h>
 
 #include <string>
@@ -45,16 +46,26 @@ namespace Luminumbra::Rendering::GlDebug {
 //   * glEnable(GL_DEBUG_OUTPUT) and glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS) so each
 //     message is delivered on the thread/callstack of the GL call that caused it.
 //   * glDebugMessageCallback(...) -> the logger router below.
-//   * Suppresses GL_DEBUG_SEVERITY_NOTIFICATION (and a few chatty NVIDIA buffer-
-//     residency / redundant-state ids) via glDebugMessageControl, unless the env
-//     value is "verbose" (LUMIN_GL_DEBUG=verbose) which keeps notifications.
+//   * Suppresses GL_DEBUG_SEVERITY_NOTIFICATION via glDebugMessageControl unless
+//     LUMIN_GL_DEBUG=verbose. The router always suppresses known noisy driver ids.
 bool InstallGlDebugCallback();
 
 // True once InstallGlDebugCallback has actually installed the callback. Lets
 // callers cheaply skip building debug-group label strings when nothing consumes them.
 bool IsGlDebugInstalled();
 
-// Cumulative message counters since install (diagnostic; render-only telemetry).
+// Driver callback shared by installation and direct diagnostic message delivery.
+// Records runtime health telemetry without requiring a GL context. Suppresses the
+// known noisy driver ids before counting; ERROR type or HIGH severity is an error.
+void GLAPIENTRY debug_message_router(GLenum source,
+                                     GLenum type,
+                                     GLuint id,
+                                     GLenum severity,
+                                     GLsizei length,
+                                     const GLchar* message,
+                                     const void* user_param);
+
+// Cumulative message counters shared with runtime health (render-only telemetry).
 // Useful for a "GL emitted N errors this run" health line / FrameScan-style report.
 struct GlDebugCounters {
     unsigned long long total = 0;
@@ -64,12 +75,7 @@ struct GlDebugCounters {
 };
 GlDebugCounters GetGlDebugCounters();
 
-// ---------------------------------------------------------------------------
-// LabelGlObject — name a GL object for capture tools (no-op pre-4.3 / null entry).
-// identifier is the GL namespace enum: GL_TEXTURE, GL_FRAMEBUFFER, GL_BUFFER,
-// GL_VERTEX_ARRAY, GL_PROGRAM, GL_RENDERBUFFER, GL_QUERY,... `name` is the id.
-// ---------------------------------------------------------------------------
-void LabelGlObject(GLenum identifier, GLuint name, const std::string& label);
+// LabelGlObject is declared in GlObjectLabel.h for callers with a separate GL loader.
 
 // ---------------------------------------------------------------------------
 // GlDebugGroup — RAII glPushDebugGroup on construct, glPopDebugGroup on destruct.

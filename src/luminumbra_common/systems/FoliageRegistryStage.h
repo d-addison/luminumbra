@@ -1,6 +1,8 @@
 #pragma once
 
+#include "../ai/DecompositionSystem.h"
 #include "../components/AlarmComponents.h"
+#include "../components/CircadianComponents.h"
 #include "../components/CombustionComponents.h"
 #include "../components/CoreComponents.h"
 #include "../components/CreatureComponents.h"
@@ -9,18 +11,23 @@
 #include "../components/DiseaseComponents.h"
 #include "../components/GrazeableComponent.h"
 #include "../components/IrrigationComponents.h"
+#include "../components/MigratoryComponents.h"
 #include "../components/MortalComponents.h"
 #include "../components/PackHunterComponents.h"
 #include "../components/PlantComponents.h"
 #include "../components/PollinationComponents.h"
+#include "../components/SimulationIdentityComponent.h"
 #include "../components/SoilComponents.h"
+#include "../components/TerritoryComponents.h"
 #include "../core/WaterComponents.h"
 #include "../world/ActiveRegionLedger.h"
+#include "PlantGrowthSystem.h"
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <entt/entt.hpp>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -44,7 +51,7 @@ void Copy(const entt::registry& from,
     }
 }
 template<typename Function>
-void Participants(const Function& function) {
+void Participants(const Function& function, bool secondary = false) {
     function.template operator()<C::PlantTag>();
     function.template operator()<C::PollinationTag>();
     function.template operator()<C::CropLifecycleComponent>();
@@ -57,10 +64,16 @@ void Participants(const Function& function) {
     function.template operator()<C::CreatureComponent>();
     function.template operator()<C::AlarmComponent>();
     function.template operator()<C::DecayComponent>();
+    if (secondary) {
+        function.template operator()<C::CircadianComponent>();
+        function.template operator()<C::TerritoryComponent>();
+        function.template operator()<C::MigratoryComponent>();
+    }
 }
 template<typename Function>
-void Components(const Function& function) {
+void Components(const Function& function, bool secondary = false) {
     function.template operator()<C::TransformComponent>();
+    function.template operator()<C::SimulationIdentityComponent>();
     function.template operator()<C::PlantTag>();
     function.template operator()<C::PlantRegionComponent>();
     function.template operator()<C::PlantGenomeComponent>();
@@ -80,25 +93,50 @@ void Components(const Function& function) {
     function.template operator()<C::PackHunterComponent>();
     function.template operator()<C::AlarmComponent>();
     function.template operator()<C::DecayComponent>();
+    if (secondary) {
+        function.template operator()<C::CircadianComponent>();
+        function.template operator()<C::TerritoryComponent>();
+        function.template operator()<C::TerritoryBiasComponent>();
+        function.template operator()<C::MigratoryComponent>();
+    }
 }
 inline void CopyFoliage(const entt::registry& from,
                         entt::entity source,
                         entt::registry& to,
-                        entt::entity target) {
-    Components([&]<typename T> { Copy<T>(from, source, to, target); });
+                        entt::entity target,
+                        bool secondary = false) {
+    Components([&]<typename T> { Copy<T>(from, source, to, target); }, secondary);
+}
+// Selection is in ascending handle order, just like Begin's retained roster.
+// EnTT views and each() then visit every component pool in descending handle order,
+// independently of the live pools' insertion, deletion and recycling history.
+inline entt::registry CopySelectedFoliage(const entt::registry& original,
+                                          std::span<const entt::entity> ordered,
+                                          bool secondary = false) {
+    entt::registry selected;
+    // The caller supplies only participating handles, bounded by EnTT's entity mask.
+    for (const auto entity : ordered) {
+        if (selected.create(entity) != entity) {
+            throw std::runtime_error("Foliage handle refused");
+        }
+        CopyFoliage(original, entity, selected, entity, secondary);
+    }
+    return selected;
 }
 } // namespace stage_detail
-// Candidate storage; the owner keeps live pools stable and free of mutation listeners.
+// Candidate storage; the owner keeps live pools stable. Publication listeners
+// must reserve their storage beforehand and must not throw.
 // Retained handles stay stable; births acquire live handles after consumers succeed.
 class FoliageRegistryStage {
 public:
-    static bool HasWork(const entt::registry& original) {
+    static bool HasWork(const entt::registry& original, bool secondary = false) {
         bool has_work = false;
         stage_detail::Participants(
-            [&]<typename T> { has_work = has_work || !original.view<const T>().empty(); });
+            [&]<typename T> { has_work = has_work || !original.view<const T>().empty(); },
+            secondary);
         return has_work;
     }
-    void Begin(const entt::registry& original, std::uint64_t next_id) {
+    void Begin(const entt::registry& original, std::uint64_t next_id, bool secondary = false) {
         if (m_prepared && !m_committed) {
             throw std::runtime_error("Unfinished foliage publication");
         }
@@ -106,24 +144,48 @@ public:
         m_prepared = false;
         m_committed = false;
         m_initialId = m_nextId = next_id;
+        m_simulationIdentity = false;
+        m_secondary = secondary;
+        m_addedBias.clear();
         m_registry.clear();
         m_retained.clear();
         // EnTT pools have the entity-mask bound; known capacities survive ticks.
-        stage_detail::Participants([&]<typename T> { Collect<T>(original); });
+        stage_detail::Participants([&]<typename T> { Collect<T>(original); }, m_secondary);
         std::sort(m_retained.begin(), m_retained.end());
-        stage_detail::Components([&]<typename T> {
+        Components([&]<typename T> {
             if (const auto* storage = original.storage<T>()) {
                 m_registry.storage<T>().reserve(std::min(storage->size(), m_retained.size()));
             }
         });
         for (const auto entity : m_retained) {
-            stage_detail::CopyFoliage(original, entity, m_registry, entity);
+            stage_detail::CopyFoliage(original, entity, m_registry, entity, m_secondary);
         }
+    }
+    // Detached v2 preparation. The live ledger remains the sole published cursor;
+    // its existing register preparation must admit next_id() before Commit. Never
+    // copy ledger records on the tick path: only the scalar cursor is staged.
+    void Begin(const entt::registry& original,
+               const ::Luminumbra::world::ActiveRegionLedger& allocator,
+               bool secondary = false) {
+        Begin(original, allocator.next_persistent_id(), secondary);
+        m_identityAllocator = ::Luminumbra::world::ActiveRegionLedger{};
+        if (!m_identityAllocator.reserve_persistent_ids(m_initialId))
+            throw std::runtime_error("Invalid foliage allocator cursor");
+        m_simulationIdentity = true;
+    }
+    // Candidate factories reserve through the same checked allocator as live factories.
+    // Discarding this stage is allowed only while none of its new identities escaped.
+    ::Luminumbra::world::ActiveRegionLedger& identity_allocator() {
+        if (!m_simulationIdentity)
+            throw std::runtime_error("Foliage simulation identity path is not selected");
+        return m_identityAllocator;
     }
     entt::registry& registry() {
         return m_registry;
     }
     bool AllocatePersistentId(std::uint64_t& id) {
+        if (m_simulationIdentity)
+            return m_identityAllocator.allocate_persistent_id(id);
         if (m_nextId >= ::Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit) {
             return false;
         }
@@ -134,7 +196,7 @@ public:
         return m_initialId;
     }
     std::uint64_t next_id() const {
-        return m_nextId;
+        return m_simulationIdentity ? m_identityAllocator.next_persistent_id() : m_nextId;
     }
     std::uint64_t visits() const {
         return m_visits;
@@ -155,6 +217,7 @@ public:
         if (m_prepared || m_committed) {
             throw std::runtime_error("Repeated foliage preparation");
         }
+        m_addedBias.clear();
         for (const auto entity : m_retained) {
             ++m_publicationEntityVisits;
             if (!original.valid(entity)) {
@@ -163,7 +226,22 @@ public:
             if (!m_registry.valid(entity)) {
                 continue;
             }
-            stage_detail::Components([&]<typename T> {
+            if (m_simulationIdentity) {
+                using Identity = ::Luminumbra::Components::SimulationIdentityComponent;
+                const auto* previous = original.try_get<const Identity>(entity);
+                const auto* candidate = m_registry.try_get<const Identity>(entity);
+                if (previous &&
+                    (!candidate || previous->id != candidate->id || previous->id >= initial_id()))
+                    throw std::runtime_error("Foliage simulation identity changed");
+            }
+            Components([&]<typename T> {
+                if constexpr (std::is_same_v<T, stage_detail::C::TerritoryBiasComponent>) {
+                    if (!original.all_of<T>(entity) && m_registry.all_of<T>(entity) &&
+                        original.all_of<stage_detail::C::TerritoryComponent>(entity)) {
+                        m_addedBias.push_back(entity);
+                        return;
+                    }
+                }
                 if (original.all_of<T>(entity) != m_registry.all_of<T>(entity)) {
                     throw std::runtime_error("Foliage component topology changed");
                 }
@@ -178,15 +256,47 @@ public:
                 m_newPlants.push_back(entity);
             }
         }
-        // Persistent identities retain birth order even when candidate handles recycle.
-        std::sort(m_newPlants.begin(), m_newPlants.end(), [this](auto left, auto right) {
-            using Region = ::Luminumbra::Components::PlantRegionComponent;
-            const auto* left_region = m_registry.try_get<const Region>(left);
-            const auto* right_region = m_registry.try_get<const Region>(right);
-            const auto left_id = left_region ? left_region->persistent_id : std::uint64_t{0};
-            const auto right_id = right_region ? right_region->persistent_id : std::uint64_t{0};
-            return left_id == right_id ? left < right : left_id < right_id;
-        });
+        if (m_simulationIdentity) {
+            // A consumed identity cannot become a birth, even if its former owner died.
+            // Retained identities were checked separately against the committed roster.
+            for (const auto entity : m_newPlants) {
+                ++m_publicationEntityVisits;
+                const auto id = RequirePlantSimulationId(m_registry, entity);
+                if (id < initial_id() || id >= next_id())
+                    throw std::runtime_error("Unissued foliage birth identity");
+            }
+            // The candidate contains only participating residents and their births.
+            // Validate every plant, including unowned plants, before live preparation.
+            for (const auto entity : plants) {
+                ++m_publicationEntityVisits;
+                const auto id = RequirePlantSimulationId(m_registry, entity);
+                const auto* region =
+                    m_registry.try_get<const ::Luminumbra::Components::PlantRegionComponent>(
+                        entity);
+                if (id >= next_id() || (region && region->persistent_id != id))
+                    throw std::runtime_error("Inconsistent foliage simulation identity");
+            }
+            m_identified.clear();
+            for (const auto entity :
+                 m_registry.view<const ::Luminumbra::Components::SimulationIdentityComponent>()) {
+                ++m_publicationEntityVisits;
+                m_identified.push_back(entity);
+            }
+            OrderPlantsBySimulationIdentity(
+                m_registry, m_identified, m_identityScratch, &m_publicationEntityVisits);
+            OrderPlantsBySimulationIdentity(
+                m_registry, m_newPlants, m_identityScratch, &m_publicationEntityVisits);
+        } else {
+            // Legacy birth ordering remains selected by shipping sessions.
+            std::sort(m_newPlants.begin(), m_newPlants.end(), [this](auto left, auto right) {
+                using Region = ::Luminumbra::Components::PlantRegionComponent;
+                const auto* left_region = m_registry.try_get<const Region>(left);
+                const auto* right_region = m_registry.try_get<const Region>(right);
+                const auto left_id = left_region ? left_region->persistent_id : std::uint64_t{0};
+                const auto right_id = right_region ? right_region->persistent_id : std::uint64_t{0};
+                return left_id == right_id ? left < right : left_id < right_id;
+            });
+        }
         m_births.clear();
         m_births.reserve(m_newPlants.size());
         {
@@ -210,13 +320,16 @@ public:
             ReleaseHandles(detached.storage);
             detached.keep_cursor = true;
         }
-        stage_detail::Components([&]<typename T> {
+        Components([&]<typename T> {
             auto& storage = original.storage<T>();
             std::size_t count = 0;
             static_assert(entt::storage<T>::storage_policy == entt::deletion_policy::swap_and_pop);
             for (const auto entity : m_newPlants) {
                 ++m_publicationEntityVisits;
                 count += static_cast<std::size_t>(m_registry.all_of<T>(entity));
+            }
+            if constexpr (std::is_same_v<T, stage_detail::C::TerritoryBiasComponent>) {
+                count += m_addedBias.size();
             }
             if (count == 0) {
                 return;
@@ -247,6 +360,12 @@ public:
                         detached.storage.push(m_births[index]);
                     }
                 }
+                if constexpr (std::is_same_v<T, stage_detail::C::TerritoryBiasComponent>) {
+                    for (const auto entity : m_addedBias) {
+                        ++m_publicationEntityVisits;
+                        detached.storage.push(entity);
+                    }
+                }
             } catch (...) {
                 TrimIndex(detached.storage, size);
                 throw;
@@ -255,20 +374,31 @@ public:
         });
         m_prepared = true;
     }
+    // Reserved live handles after PreparePublication, before Commit or Abort.
+    // Incremental consumers can reserve their notification storage before publication.
+    [[nodiscard]] std::span<const entt::entity> birth_handles() const {
+        return m_births;
+    }
     void Commit(entt::registry& original) noexcept {
         if (!m_prepared || m_committed) {
             return;
         }
+        auto* decay_roster = original.ctx().find<ai::decomposition_detail::Roster>();
         // Preparation reserved every dense slot, payload page and sparse page.
         // Publish births before deaths so reserved handle order stays unchanged.
         for (std::size_t index = 0; index < m_newPlants.size(); ++index) {
             ++m_publicationEntityVisits;
             const auto live = original.create();
             assert(live == m_births[index]);
-            stage_detail::Components([&]<typename T> {
+            Components([&]<typename T> {
                 static_assert(std::is_nothrow_copy_constructible_v<T>);
                 stage_detail::Copy<T>(m_registry, m_newPlants[index], original, live);
             });
+        }
+        for (const auto entity : m_addedBias) {
+            ++m_publicationEntityVisits;
+            stage_detail::Copy<stage_detail::C::TerritoryBiasComponent>(
+                m_registry, entity, original, entity);
         }
         for (const auto entity : m_retained) {
             ++m_publicationEntityVisits;
@@ -276,11 +406,18 @@ public:
                 original.destroy(entity);
                 continue;
             }
-            stage_detail::Components([&]<typename T> {
+            Components([&]<typename T> {
                 static_assert(std::is_nothrow_copy_assignable_v<T>);
                 if constexpr (!std::is_empty_v<T>) {
                     if (const auto* value = m_registry.try_get<const T>(entity)) {
                         original.get<T>(entity) = *value;
+                        if constexpr (std::is_same_v<T, stage_detail::C::DecayComponent>) {
+                            // Retire completed live roster entries only after publication,
+                            // within this already bounded retained-entity walk.
+                            if (decay_roster && value->fully_decomposed != 0) {
+                                decay_roster->active.erase(entity);
+                            }
+                        }
                     }
                 }
             });
@@ -295,6 +432,14 @@ public:
     }
 
 private:
+    template<typename Function>
+    void Components(const Function& function) const {
+        stage_detail::Components(function, m_secondary);
+    }
+    bool m_secondary = false;
+    // At most one new territory output per retained participant; prepared before commit.
+    std::vector<entt::entity> m_addedBias;
+
     template<typename Storage>
     struct DetachedStorage {
         Storage& original;
@@ -326,10 +471,13 @@ private:
     }
     entt::registry m_registry;
     std::vector<entt::entity> m_retained, m_births, m_newPlants;
+    std::vector<entt::entity> m_identified, m_identityScratch;
+    ::Luminumbra::world::ActiveRegionLedger m_identityAllocator;
     std::uint64_t m_initialId = 1, m_nextId = 1;
     std::uint64_t m_visits = 0, m_entityVisits = 0, m_publications = 0;
     std::uint64_t m_publicationEntityVisits = 0;
     bool m_prepared = false, m_committed = false;
+    bool m_simulationIdentity = false;
     template<typename T>
     void Collect(const entt::registry& original) {
         const auto view = original.view<const T>();

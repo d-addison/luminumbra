@@ -2,6 +2,8 @@
 #include "../support/UniqueTempPath.h"
 #include "../support/WorldgenTestData.h"
 #include "luminumbra_client/app/RenderConfiguration.h"
+#include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/LogDispatcherSink.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/GameSession.h"
 
@@ -29,7 +31,7 @@ class VerifiedSnapshotRegion : public testing::Test {
 protected:
     fs::path root;
     std::ostringstream logs;
-    std::shared_ptr<spdlog::logger> previous_logger;
+    std::shared_ptr<spdlog::sinks::ostream_sink_mt> log_sink;
 
     void SetUp() override {
         root = Luminumbra::TestSupport::CreateUniqueTempDirectory("verified-region-");
@@ -37,13 +39,12 @@ protected:
         fs::copy_file(fs::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets/default.json",
                       root / "worlds/atlas/presets/default.json");
         Luminumbra::TestSupport::CopyWorldgenTestData(LUMINUMBRA_SOURCE_ROOT, root);
-        previous_logger = Log::GetCoreLogger();
-        Log::GetCoreLogger() = std::make_shared<spdlog::logger>(
-            "verified-region", std::make_shared<spdlog::sinks::ostream_sink_mt>(logs));
+        log_sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(logs);
+        Log::GetDispatcherSink()->Attach(log_sink);
     }
 
     void TearDown() override {
-        Log::GetCoreLogger() = previous_logger;
+        Log::GetDispatcherSink()->Detach(log_sink);
         std::error_code error;
         fs::remove_all(root, error);
     }
@@ -54,13 +55,19 @@ protected:
             session.RecordActiveRegionWork({kDistantRegion, 5, 0, 0, 0});
             (void)event;
         });
+        std::string before_freeze;
         for (std::uint64_t tick = 1; tick <= 3; ++tick) {
+            if (tick == 3) {
+                before_freeze = session.GetFieldPages().region_bytes(kDistantRegion);
+                ASSERT_FALSE(before_freeze.empty());
+            }
             session.GetSimulationEventBus().publish(tick, "region-pressure", "");
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
             ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
         }
         const auto& record = session.GetActiveRegionLedger().records().at(kDistantRegion);
         ASSERT_EQ(record.state, Luminumbra::world::RegionState::Frozen);
+        EXPECT_EQ(session.GetFieldPages().region_bytes(kDistantRegion), before_freeze);
     }
 
     void CheckFieldSnapshotRestoration() {
@@ -149,8 +156,6 @@ TEST_F(VerifiedSnapshotRegion, LivePartialRegionCannotChangeFreezeAfterFailedSav
         const Measurement::VerifiedSaveSnapshot snapshot(
             directory, Measurement::saved_world_digest(directory), id);
         ASSERT_TRUE(session.LoadWorldFrom(id, snapshot.root()));
-        const auto expected = WorldSaveService::region_simulation_digest(
-            snapshot.root() / "worlds/saves" / id, kDistantRegion, {});
         const auto live_region =
             WorldSaveService::region_file_path(directory, kDistantRegion.x, kDistantRegion.z);
         if (replacement) {
@@ -163,8 +168,14 @@ TEST_F(VerifiedSnapshotRegion, LivePartialRegionCannotChangeFreezeAfterFailedSav
         const auto metadata = directory / "world_info.json";
         ASSERT_TRUE(fs::remove(metadata));
         ASSERT_TRUE(fs::create_directory(metadata));
+        const auto fields_before_save = session.GetFieldPages().canonical_bytes();
         EXPECT_FALSE(session.SaveWorld());
+        EXPECT_EQ(session.GetFieldPages().canonical_bytes(), fields_before_save);
         ASSERT_NO_FATAL_FAILURE(FreezeDistantRegion(session));
+        Luminumbra::Persistence::RegionDigestInputs inputs;
+        inputs.field_page_bytes = session.GetFieldPages().region_bytes(kDistantRegion);
+        const auto expected = WorldSaveService::region_simulation_digest(
+            snapshot.root() / "worlds/saves" / id, kDistantRegion, inputs);
         EXPECT_EQ(session.GetActiveRegionLedger().records().at(kDistantRegion).frozen_digest,
                   expected);
     }
