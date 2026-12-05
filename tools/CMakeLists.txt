@@ -64,6 +64,22 @@ if(MINGW)
     target_link_options(luminumbra_station_discovery PRIVATE -municode)
 endif()
 luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/station_discovery.cpp")
+
+# CPU-only geometric diagnostics; placement computation has no graphics dependencies.
+add_executable(luminumbra_world_anomaly_sweep
+    world_anomaly_sweep.cpp
+    ../src/luminumbra_client/WorldDressing.cpp
+)
+target_include_directories(luminumbra_world_anomaly_sweep PRIVATE
+    ../src ../src/luminumbra_client)
+target_link_libraries(luminumbra_world_anomaly_sweep PRIVATE luminumbra_common)
+luminumbra_configure_first_party_target(luminumbra_world_anomaly_sweep)
+luminumbra_pin_fp_determinism(luminumbra_world_anomaly_sweep)
+if(MINGW)
+    target_link_options(luminumbra_world_anomaly_sweep PRIVATE -municode)
+endif()
+luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/world_anomaly_sweep.cpp")
+
 set(LUMINUMBRA_STATION_ENGINE_REVISION "" CACHE STRING "Pinned discovery source revision")
 if(NOT LUMINUMBRA_STATION_ENGINE_REVISION)
     find_package(Git QUIET)

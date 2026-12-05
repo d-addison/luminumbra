@@ -1,0 +1,141 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace Luminumbra::Systems {
+class SHIELD_WorldSystem;
+}
+
+namespace Luminumbra::world {
+
+// Diagnostic-only limits, independent of streaming, simulation and persistence.
+inline constexpr std::size_t kSweepMaxSamplesPerClass = 16;
+inline constexpr std::size_t kSweepMaxCandidatesPerClass = 4096;
+inline constexpr std::size_t kSweepMaxCatalogueCells = 4096;
+inline constexpr std::size_t kSweepMaxDensitySamples = 262144;
+inline constexpr std::size_t kSweepMaxPropAnchors = 2;
+inline constexpr std::size_t kSweepMaxPropsPerAnchor = 65536;
+// A prop producer must bound its own placement queries by this additional limit
+// per anchor. Thus total density work is at most 3 * kSweepMaxDensitySamples.
+inline constexpr double kSweepPropRadiusM = 48.0;
+inline constexpr double kSweepColumnStepM = 0.25;
+inline constexpr double kSweepColumnDepthM = 64.0;
+inline constexpr double kSweepColumnAboveM = 8.0;
+inline constexpr double kSweepPropSearchAboveM = 64.0;
+inline constexpr int kSweepRefinementSteps = 16;
+
+struct SweepOptions {
+    int seed = 424242;
+    std::size_t samples_per_class = 4;
+    double extent_m = 4096.0;
+    std::size_t candidate_pool_per_class = 256;
+    double floating_tolerance_m = 0.5;
+    double buried_tolerance_m = 0.75;
+    double thin_roof_threshold_m = 1.0;
+    double lod_seam_tolerance_m = 0.25;
+};
+
+struct SweepProp {
+    std::string kind;
+    double x = 0, y = 0, z = 0;
+    double base_offset_m = 0; // positive intended settle depth: y + offset = base
+};
+
+struct SweepSurfaceBreak {
+    bool found = false;
+    double x = 0, z = 0, radius = 0, depth = 0;
+};
+
+// Pure callbacks, invoked synchronously with bounded work, never on a tick path.
+// Required: height, coarse_height, density. Missing optional providers are reported.
+// The caller retains the world and its immutable generation epoch throughout RunSweep.
+// The prop producer returns at most kSweepMaxPropsPerAnchor placements and performs
+// at most kSweepMaxDensitySamples density queries per call (including rejected props).
+struct SweepSource {
+    std::function<double(double, double)> height;
+    std::function<double(double, double, int)> coarse_height;
+    std::function<double(double, double, double)> density;
+    std::function<double(double, double)> water_level;
+    std::function<std::uint8_t(double, double)> biome_id;
+    std::function<SweepSurfaceBreak(int, int)> surface_break;
+    std::function<std::vector<SweepProp>(double, double)> props;
+    double surface_break_cell_size_m = 0;
+    bool biomes_enabled = false;
+};
+
+struct SweepSample {
+    double x = 0, z = 0;
+    double radius_m = 0;
+    double depth_m = 0;
+};
+
+struct SweepClassResult {
+    std::string class_id;
+    std::size_t examined = 0;
+    std::size_t selected = 0;
+    std::string skipped_reason;
+    std::vector<SweepSample> samples;
+};
+
+struct SweepFinding {
+    std::string class_id;
+    std::size_t sample_index = 0;
+    std::string check_id;
+    double x = 0, y = 0, z = 0;
+    double measured_m = 0, threshold_m = 0;
+    std::string detail;
+    bool no_ground_found = false;
+    double fine_height_m = 0, coarse_height_m = 0; // seam checks only
+};
+
+struct SweepSkip {
+    std::string class_id;
+    std::string reason;
+};
+
+struct SweepReport {
+    SweepOptions options;
+    std::vector<SweepClassResult> classes;
+    std::vector<SweepFinding> findings;
+    std::vector<SweepSkip> skipped_classes;
+    std::size_t density_samples = 0;
+    std::size_t prop_anchors = 0;
+    std::size_t props_checked = 0;
+};
+
+// Selection order and rules:
+// steep_slope: seeded integer-metre pool, central differences at +/-4 m;
+// descending squared slope, ties signed X/Z. cave_mouth: catalogue cells in Z/X
+// order, capped at kSweepMaxCatalogueCells, descending radius+depth, ties cell Z/X.
+// water_edge: seeded 32 m axis pairs crossing positive water depth to dry terrain,
+// 16 bisections; rivers and lakes deliberately share this class. biome_border:
+// seeded 32 m axis pairs with different valid biome IDs, 16 bisections.
+// lod_seam: seeded camera anchors; each selected anchor probes every boundary:
+// F1/F2 at 768 m, both 512 m region edges, and each adjacent volumetric tier radius.
+// Boundary edges snap to the shared sampling lattice; odd fine vertices compare
+// against interpolated coarse endpoints. Volumetric results are height proxies;
+// the actual volume mesh check is explicitly skipped. Full-resolution/F1 heights
+// are also compared at the legacy handover. Counts refer to camera anchors, so
+// each boundary receives samples_per_class probes without exceeding class counts.
+// Roof checks scan one column per sample and two extra seeded columns inside each
+// cave footprint. Only the first sky-facing solid layer can be a thin roof.
+// Prop checks cover the first kSweepMaxPropAnchors non-LOD samples, with coverage
+// truncation reported. Every scan and allocation is capped by the limits above.
+// Invalid options/providers or non-finite query outputs throw; density exhaustion
+// returns a partial report with an explicit skipped_classes entry.
+void ValidateSweepOptions(const SweepOptions& options);
+SweepSource MakeSweepSource(const Systems::SHIELD_WorldSystem& world);
+SweepReport RunSweep(const SweepSource& source, const SweepOptions& options);
+// Holds the world's public generation scope for the complete sweep. Optional prop
+// callbacks must use the same world without acquiring that non-recursive scope.
+SweepReport RunSweep(const Systems::SHIELD_WorldSystem& world,
+                     const SweepOptions& options,
+                     const std::function<std::vector<SweepProp>(double, double)>& props = {});
+std::string ToJson(const SweepReport& report);
+std::string ToSummary(const SweepReport& report);
+
+} // namespace Luminumbra::world
