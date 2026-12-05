@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path, PurePosixPath
+import signal
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -51,10 +53,12 @@ PYTHON_TESTS = (
     "test/rendering/test_frame_attribution_wiring.py",
     "tools/ci/test_replay_workspace.py",
     "test/rendering/test_upload_budget_wiring.py",
+    "test/rendering/test_cave_flourish_world_reset_contract.py",
     "test/rendering/test_gl_name_scan_wiring.py",
     "tools/ci/test_ci_paths.py",
     "tools/ci/test_ratchet.py",
     "tools/ci/test_check_naming.py",
+    "tools/ci/test_strict_ratchet.py",
     "tools/ci/test_check_shader_refs.py",
     "tools/ci/test_asan_shards.py",
     "tools/ci/test_ctest_shards.py",
@@ -168,6 +172,7 @@ PYTHON_MODULES = {
     "tools/ci/devel_issue_sync.py",
     "tools/ci/checklist_xref.py",
     "tools/ci/ratchet.py", "tools/ci/check_naming.py", "tools/ci/check_shader_refs.py",
+    "tools/ci/strict_ratchet.py",
     "tools/ci/check_pinned_source_links.py",
     "tools/ci/check_range_for_temporaries.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
@@ -492,12 +497,213 @@ PYTHON_TESTS_SERIAL_ONLY: tuple[tuple[str, ...], ...] = ()
 DURATION_SUMMARY_LIMIT = 10
 
 
-def _run_python_test_buffered(root: Path, command: tuple[str, ...]) -> tuple[int, str, float]:
+# Exit status of a lane stopped by Ctrl+C (128 + SIGINT), as shells report it.
+INTERRUPTED_EXIT_CODE = 130
+# How long the test processes get, all together, to exit on their own after the interrupt
+# (SIGINT, or SIGBREAK with a Python handler on Windows). One shared deadline.
+INTERRUPT_GRACE_SECONDS = 5.0
+# How long the survivors then get, all together, after their process groups get SIGTERM.
+TERMINATE_GRACE_SECONDS = 2.0
+# How long a SIGKILLed process may take to be reaped before the lane stops waiting for it.
+REAP_SECONDS = 5.0
+# How long output can stay open after a test exits before the rest of its process group is killed.
+PIPE_DRAIN_SECONDS = 5.0
+# The same once the lane is being interrupted (its process groups were already killed).
+INTERRUPT_DRAIN_SECONDS = 1.0
+# How long to wait for the output after the group kill, before abandoning the pipe.
+PIPE_ABANDON_SECONDS = 2.0
+
+
+class LaneInterrupted(Exception):
+    """Raised in a worker that tries to start a test after the lane was interrupted."""
+
+
+def _python_test_argv(command: tuple[str, ...]) -> list[str]:
+    """Launch script commands with the same KeyboardInterrupt cleanup on Windows.
+
+    Every registered command is a script path followed by its arguments. Ctrl+Break
+    delivers SIGBREAK, whose default action would terminate Python without cleanup.
+    POSIX keeps its original argv and default SIGINT handler. The child retains -B,
+    its script's import directory, and the caller's remaining arguments; run_path
+    supplies __main__ and lets SystemExit propagate unchanged.
+    """
+    if not hasattr(signal, "SIGBREAK"):
+        return [sys.executable, "-B", *command]
+    bootstrap = (
+        "import os, runpy, signal, sys\n"
+        "if hasattr(signal, 'SIGBREAK'):\n"
+        "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
+        "del sys.argv[0]\n"
+        "if not getattr(sys.flags, 'safe_path', False):\n"
+        "    sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    return [sys.executable, "-B", "-c", bootstrap, *command]
+
+
+def _new_group_kwargs() -> dict:
+    """Popen arguments that put a test in its own process group, so its whole tree can be stopped.
+
+    On POSIX the test also gets its own session, so a terminal Ctrl+C no longer reaches it
+    directly: the lane delivers the interrupt itself (see ActiveProcesses.stop).
+    """
+    if os.name == "posix":
+        return {"start_new_session": True}
+    return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+
+
+def _interrupt(process: subprocess.Popen) -> None:
+    """Deliver the graceful interrupt to the test process only, so its own cleanup can run."""
+    try:
+        if os.name == "posix":
+            process.send_signal(signal.SIGINT)
+        else:
+            process.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
+    except (OSError, ValueError):
+        pass
+
+
+def _stop_tree(process: subprocess.Popen, force: bool) -> None:
+    """Terminate (or kill, when force) the test's process group, ignoring one that is already gone.
+
+    Covers the test and every descendant that stayed in the group the test was started in.
+    A descendant that created its own session or group (setsid, a detached start) is outside
+    it and is not reached; such a descendant has to be stopped by the test's own interrupt
+    cleanup. On Windows the group is not signalled; taskkill /T stops the process tree.
+    """
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        else:
+            command = ["taskkill", "/PID", str(process.pid), "/T"]
+            subprocess.run(command + (["/F"] if force else []), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except (OSError, ValueError):
+        pass
+
+
+def _wait_all(processes: list[subprocess.Popen], timeout: float) -> list[subprocess.Popen]:
+    """Wait for all processes under ONE deadline and return the ones still running."""
+    deadline = time.monotonic() + timeout
+    for process in processes:
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    return [process for process in processes if process.poll() is None]
+
+
+class ActiveProcesses:
+    """The test processes of a parallel lane, so an interrupt can stop all of them."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: set[subprocess.Popen] = set()
+        self._stopping = False
+
+    @property
+    def stopping(self) -> bool:
+        return self._stopping
+
+    def register(self, process: subprocess.Popen) -> None:
+        """Track a started process; after stop() it is killed and refused instead."""
+        with self._lock:
+            self._active.add(process)
+            if not self._stopping:
+                return
+        self._shutdown([process], 0.0, 0.0)
+        raise LaneInterrupted
+
+    def release(self, process: subprocess.Popen) -> None:
+        with self._lock:
+            if process.poll() is not None:
+                self._active.discard(process)
+
+    def stop(self, grace: float = INTERRUPT_GRACE_SECONDS) -> None:
+        """Refuse new processes and stop the active ones, with their process trees, and reap them.
+
+        The total wait is bounded by grace plus TERMINATE_GRACE_SECONDS however many
+        processes are active. A second stop() (a repeated Ctrl+C) skips the graceful phases.
+        """
+        with self._lock:
+            repeated = self._stopping
+            self._stopping = True
+            active = list(self._active)
+        if repeated:
+            grace = 0.0
+        self._shutdown(active, grace, min(grace, TERMINATE_GRACE_SECONDS))
+
+    def _shutdown(self, processes: list[subprocess.Popen], grace: float, terminate_grace: float) -> None:
+        """Graceful interrupt, one shared deadline, then SIGTERM, then SIGKILL of every group."""
+        try:
+            for process in processes:
+                _interrupt(process)
+            survivors = _wait_all(processes, grace)
+            for process in survivors:
+                _stop_tree(process, force=False)
+            _wait_all(survivors, terminate_grace)
+        finally:
+            # Even a second interrupt must kill every group before waiting for any leader.
+            # Include descendants of tests that exited during the graceful phases.
+            for process in processes:
+                _stop_tree(process, force=True)
+            for process in processes:
+                try:
+                    process.wait(timeout=REAP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+                finally:
+                    # A timed-out reap retains ownership for the next stop().
+                    self.release(process)
+
+
+def _drain(stream, chunks: list[bytes]) -> None:
+    """Collect a test's combined output until every writer has closed it."""
+    try:
+        while True:
+            chunk = stream.read1(65536)
+            if not chunk:
+                return
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        return
+
+
+def _run_python_test_buffered(root: Path, command: tuple[str, ...],
+                              processes: ActiveProcesses) -> tuple[int, str, float]:
+    """Run one test with its output buffered; its process group is stopped when it ends the lane.
+
+    The output is read on a helper thread, so a descendant that keeps the pipe open after
+    the test exited cannot hang the lane: once the test is gone the lane waits a bounded
+    time for the output, kills what is left of the test's process group, and, if a
+    descendant outside that group still holds the pipe, reports the output read so far.
+    """
     started = time.monotonic()
-    result = subprocess.run([sys.executable, "-B", *command], cwd=root, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    output = result.stdout.decode("utf-8", errors="replace")
-    return result.returncode, output, time.monotonic() - started
+    chunks: list[bytes] = []
+    reader = None
+    note = ""
+    process = subprocess.Popen(_python_test_argv(command), cwd=root, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **_new_group_kwargs())
+    try:
+        processes.register(process)
+        reader = threading.Thread(target=_drain, args=(process.stdout, chunks), daemon=True)
+        reader.start()
+        process.wait()
+        reader.join(INTERRUPT_DRAIN_SECONDS if processes.stopping else PIPE_DRAIN_SECONDS)
+        if reader.is_alive():
+            _stop_tree(process, force=True)
+            reader.join(PIPE_ABANDON_SECONDS)
+        if reader.is_alive():
+            note = "\n[output truncated: a descendant outside the test's process group kept the pipe open]\n"
+    finally:
+        # A process that is still running here ends the lane through ActiveProcesses.stop(),
+        # which interrupts it gracefully first; it stays registered until then.
+        if process.poll() is not None:
+            processes.release(process)
+            if (reader is None or not reader.is_alive()) and process.stdout is not None:
+                process.stdout.close()
+    output = b"".join(chunks).decode("utf-8", errors="replace") + note
+    return process.returncode, output, time.monotonic() - started
 
 
 def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall: float) -> None:
@@ -525,7 +731,7 @@ def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
         for command in commands:
             print("Running:", " ".join(command), flush=True)
             begin = time.monotonic()
-            code = subprocess.run([sys.executable, "-B", *command], cwd=root).returncode
+            code = subprocess.run(_python_test_argv(command), cwd=root).returncode
             durations.append((command, time.monotonic() - begin))
             if code != 0:
                 failed.append(command)
@@ -547,12 +753,28 @@ def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
             sys.stdout.write(block)
             sys.stdout.flush()
 
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = {pool.submit(_run_python_test_buffered, root, command): command for command in batch}
+        processes = ActiveProcesses()
+        pool = ThreadPoolExecutor(max_workers=jobs)
+        try:
+            futures = {pool.submit(_run_python_test_buffered, root, command, processes): command
+                       for command in batch}
             for future in as_completed(futures):
                 report(futures[future], *future.result())
-        for command in tail:
-            report(command, *_run_python_test_buffered(root, command))
+            pool.shutdown()
+            for command in tail:
+                report(command, *_run_python_test_buffered(root, command, processes))
+        except KeyboardInterrupt:
+            # Queued tests must not start, and active ones must not outlive the lane.
+            pool.shutdown(wait=False, cancel_futures=True)
+            processes.stop()
+            pool.shutdown(wait=True)
+            print("python-tests interrupted; queued test files were cancelled.", file=sys.stderr)
+            return INTERRUPTED_EXIT_CODE
+        finally:
+            # Nothing is active after a clean run; after an unexpected error this stops the
+            # test processes before the pool joins their workers.
+            processes.stop()
+            pool.shutdown(wait=True, cancel_futures=True)
 
     _print_duration_summary(durations, time.monotonic() - started)
     if failed:
