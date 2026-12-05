@@ -5361,8 +5361,11 @@ int main(int argc, char* argv[]) {
             scenario_failed = true;
             scenario_failure_reason = "memory_watermark_exceeded";
             exit_code = 3;
-            runtime_state_recorder.write_memory_watermark(
-                "main_loop", watermark_memory, watermark_measured_bytes);
+            if (!runtime_state_recorder.write_memory_watermark(
+                    "main_loop", watermark_memory, watermark_measured_bytes)) {
+                LUMINUMBRA_CORE_ERROR("Memory watermark record was not written completely; the "
+                                      "exceeded-watermark evidence for this run is unreliable");
+            }
             runtime_state_recorder.capture("memory_watermark_exceeded",
                                            &jobSystem,
                                            gameSession.get(),
@@ -8672,13 +8675,18 @@ int main(int argc, char* argv[]) {
         // (complete=false) so a teardown hang localizes to the last stage reached; the
         // final write_shutdown marks it complete. Off by default: the record is then
         // written once at the end exactly as before.
-        if (incremental_shutdown_record)
-            runtime_state_recorder.write_shutdown_progress(shutdown_milestones);
+        if (incremental_shutdown_record &&
+            !runtime_state_recorder.write_shutdown_progress(shutdown_milestones)) {
+            LUMINUMBRA_CORE_ERROR("Shutdown progress record after '{}' was not written completely",
+                                  milestone);
+        }
     };
     if (incremental_shutdown_record) {
         // Publish a fresh, empty, incomplete record before any teardown stage so a hang
         // in the first stage cannot leave a previous run's completed record in place.
-        runtime_state_recorder.write_shutdown_progress(shutdown_milestones);
+        if (!runtime_state_recorder.write_shutdown_progress(shutdown_milestones)) {
+            LUMINUMBRA_CORE_ERROR("Initial shutdown progress record was not written completely");
+        }
     }
 
     auto trace_shutdown = [&](const std::string& milestone) {
@@ -8759,7 +8767,10 @@ int main(int argc, char* argv[]) {
         jobSystem.shutdown();
         mark_shutdown("job_system_shutdown");
         const auto shutdown_job_stats = jobSystem.get_runtime_stats();
-        runtime_state_recorder.write_shutdown(shutdown_milestones, shutdown_job_stats);
+        if (!runtime_state_recorder.write_shutdown(shutdown_milestones, shutdown_job_stats)) {
+            LUMINUMBRA_CORE_ERROR("Final shutdown record was not written completely; this run's "
+                                  "shutdown is not recorded as complete");
+        }
         if (hang_watchdog) {
             CancelPendingHangReport();
             hang_watchdog->stop();
