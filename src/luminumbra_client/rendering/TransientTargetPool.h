@@ -119,11 +119,20 @@ struct TransientPoolStats {
     std::size_t pooled_bytes = 0;      // storage of those objects
     std::size_t saved_bytes = 0;       // storage the pooled targets would need without sharing
     std::size_t high_water_pooled_bytes = 0; // largest pooled_bytes seen (see TransientPoolTracker)
+    std::size_t declared_targets = 0;
+    std::size_t declared_bytes = 0;
+    std::size_t physical_objects = 0;
+    std::size_t physical_bytes = 0;
+    bool refused = false;
+    std::size_t high_water_physical_bytes = 0;
 };
 
 struct TransientTargetPlan {
     std::vector<TransientSlot> slots;
     std::vector<std::string> permanent; // targets that keep their own storage, in input order
+    std::size_t permanent_bytes = 0;
+    std::size_t declared_bytes = 0; // storage if every requested target owned its object
+    std::vector<std::string> violations;
 
     // The slot index of `resource`, or -1 when it is not in any slot.
     int slot_of(const std::string& resource) const {
@@ -151,18 +160,26 @@ struct TransientTargetPlan {
 
     TransientPoolStats stats() const {
         TransientPoolStats result;
+        result.declared_targets = permanent.size();
+        result.declared_bytes = declared_bytes;
+        result.physical_objects = slots.size() + permanent.size();
+        result.physical_bytes = permanent_bytes;
+        result.refused = !violations.empty();
         for (const TransientSlot& slot : slots) {
+            result.declared_targets += slot.members.size();
+            result.physical_bytes += slot.bytes;
             if (slot.members.size() > 1) {
                 result.pooled_targets += slot.members.size();
                 ++result.backing_objects;
                 result.pooled_bytes += slot.bytes;
-                result.saved_bytes += slot.bytes * (slot.members.size() - 1);
             } else {
                 ++result.permanent_targets;
             }
         }
         result.permanent_targets += permanent.size();
+        result.saved_bytes = result.declared_bytes - result.physical_bytes;
         result.high_water_pooled_bytes = result.pooled_bytes;
+        result.high_water_physical_bytes = result.physical_bytes;
         return result;
     }
 
@@ -171,7 +188,12 @@ struct TransientTargetPlan {
         const TransientPoolStats s = stats();
         return "pooled " + std::to_string(s.pooled_targets) + " / permanent " +
                std::to_string(s.permanent_targets) + ", " + std::to_string(s.backing_objects) +
-               " shared object(s), " + std::to_string(s.saved_bytes) + " bytes saved";
+               " shared object(s), " + std::to_string(s.saved_bytes) + " bytes saved" +
+               ", declared " + std::to_string(s.declared_targets) + " targets / " +
+               std::to_string(s.declared_bytes) + " bytes, physical " +
+               std::to_string(s.physical_objects) + " objects / " +
+               std::to_string(s.physical_bytes) + " bytes, refused " +
+               (s.refused ? "true" : "false");
     }
 };
 
@@ -189,9 +211,11 @@ inline TransientTargetPlan PlanTransientTargets(const RenderGraph& graph,
     TransientTargetPlan plan;
     std::vector<std::size_t> eligible;
     for (std::size_t i = 0; i < targets.size(); ++i) {
+        plan.declared_bytes += targets[i].bytes;
         const TransientLifetime& lifetime = lifetimes[i];
         if (targets[i].history || !lifetime.touched() || lifetime.read_before_write) {
             plan.permanent.push_back(targets[i].resource);
+            plan.permanent_bytes += targets[i].bytes;
         } else {
             eligible.push_back(i);
         }
@@ -220,6 +244,104 @@ inline TransientTargetPlan PlanTransientTargets(const RenderGraph& graph,
     return plan;
 }
 
+// Independent of slot assignment: re-derive all spans and check every pair, including members
+// separated by another member in an incorrectly ordered slot. Work is bounded by the requested
+// targets and the static graph schedule; this runs only when a plan is rebuilt.
+inline std::vector<std::string>
+VerifyTransientTargetPlan(const RenderGraph& graph,
+                          const std::vector<std::string>& order,
+                          const std::vector<TransientTargetDesc>& targets,
+                          const TransientTargetPlan& plan) {
+    std::vector<std::string> names;
+    for (const auto& target : targets) {
+        names.push_back(target.resource);
+    }
+    const auto lifetimes = DeriveTransientLifetimes(graph, order, names);
+    std::vector<std::string> violations;
+    const auto index_of = [&](const std::string& name) {
+        return static_cast<std::size_t>(std::find(names.begin(), names.end(), name) -
+                                        names.begin());
+    };
+    std::vector<std::size_t> occurrences(targets.size(), 0);
+    const auto record = [&](const std::string& name) {
+        const std::size_t index = index_of(name);
+        if (index == targets.size()) {
+            violations.push_back("unrequested target '" + name + "'");
+        } else {
+            ++occurrences[index];
+        }
+    };
+    for (const auto& name : plan.permanent) {
+        record(name);
+    }
+    for (const auto& slot : plan.slots) {
+        for (std::size_t i = 0; i < slot.members.size(); ++i) {
+            const auto& name = slot.members[i];
+            record(name);
+            const std::size_t index = index_of(name);
+            if (index == targets.size()) {
+                continue;
+            }
+            const auto& target = targets[index];
+            const auto& lifetime = lifetimes[index];
+            if (target.shape != slot.shape) {
+                violations.push_back("slot shape mismatch for '" + name + "'");
+            }
+            if (target.history) {
+                violations.push_back("history target in slot: '" + name + "'");
+            }
+            if (!lifetime.touched()) {
+                violations.push_back("untouched target in slot: '" + name + "'");
+            }
+            if (lifetime.read_before_write) {
+                violations.push_back("read-before-write target in slot: '" + name + "'");
+            }
+            for (std::size_t j = i + 1; j < slot.members.size(); ++j) {
+                const std::size_t other = index_of(slot.members[j]);
+                if (other == targets.size() || !lifetime.touched() || !lifetimes[other].touched()) {
+                    continue;
+                }
+                if (!(lifetime.last < lifetimes[other].first ||
+                      lifetimes[other].last < lifetime.first)) {
+                    violations.push_back("overlapping slot lifetimes: '" + name + "' and '" +
+                                         slot.members[j] + "'");
+                }
+            }
+        }
+    }
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        if (occurrences[i] != 1) {
+            violations.push_back("target '" + names[i] + "' appears " +
+                                 std::to_string(occurrences[i]) + " times (expected once)");
+        }
+    }
+    return violations;
+}
+
+// Conservative refusal policy: every requested target keeps its own object, with diagnostics
+// retained for the caller. No donor can be returned from this plan.
+inline TransientTargetPlan
+RefuseUnsafeTransientPlan(const std::vector<TransientTargetDesc>& targets,
+                          const std::vector<std::string>& violations) {
+    TransientTargetPlan plan;
+    plan.violations = violations;
+    for (const auto& target : targets) {
+        plan.permanent.push_back(target.resource);
+        plan.permanent_bytes += target.bytes;
+    }
+    plan.declared_bytes = plan.permanent_bytes;
+    return plan;
+}
+
+inline TransientTargetPlan
+PlanTransientTargetsChecked(const RenderGraph& graph,
+                            const std::vector<std::string>& order,
+                            const std::vector<TransientTargetDesc>& targets) {
+    TransientTargetPlan plan = PlanTransientTargets(graph, order, targets);
+    const auto violations = VerifyTransientTargetPlan(graph, order, targets, plan);
+    return violations.empty() ? plan : RefuseUnsafeTransientPlan(targets, violations);
+}
+
 // Keeps the high-water mark of pooled bytes across replans (a resize replans at the new extent).
 class TransientPoolTracker {
 public:
@@ -227,6 +349,8 @@ public:
         m_stats = plan.stats();
         m_high_water = std::max(m_high_water, m_stats.pooled_bytes);
         m_stats.high_water_pooled_bytes = m_high_water;
+        m_high_water_physical = std::max(m_high_water_physical, m_stats.physical_bytes);
+        m_stats.high_water_physical_bytes = m_high_water_physical;
     }
     const TransientPoolStats& stats() const {
         return m_stats;
@@ -235,6 +359,7 @@ public:
 private:
     TransientPoolStats m_stats;
     std::size_t m_high_water = 0;
+    std::size_t m_high_water_physical = 0;
 };
 
 } // namespace Luminumbra::Rendering
