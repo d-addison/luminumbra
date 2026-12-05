@@ -14,6 +14,8 @@ from unittest import mock
 
 import numpy as np
 from PIL import Image, ImageDraw
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("visual_lint", Path(__file__).with_name("visual_lint.py"))
 TOOL = importlib.util.module_from_spec(SPEC)
@@ -356,7 +358,7 @@ class VisualLint(unittest.TestCase):
             (self.shots / "frame.png").unlink()
             os.mkfifo(self.shots / "frame.png")
             result = subprocess.run([sys.executable, "-I", "-B", str(Path(TOOL.__file__)), str(self.shots)],
-                                    capture_output=True, text=True, timeout=5, check=False)
+                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False)
             self.assertEqual(result.returncode, 2)
             alias = self.root / "redirected"
             alias.symlink_to(self.shots, target_is_directory=True)

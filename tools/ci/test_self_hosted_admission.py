@@ -17,6 +17,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+sys.path.append(str(Path(__file__).resolve().parent))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -319,7 +321,7 @@ class AdmissionTests(unittest.TestCase):
             bash = shutil.which("bash")
             self.assertIsNotNone(bash)
             environment = dict(os.environ, BASH_ENV=str(startup), STARTUP_SENTINEL=str(sentinel))
-            subprocess.run([bash, "--noprofile", "--norc", "-c", "exit 0"], env=environment, check=True, timeout=5)
+            subprocess.run([bash, "--noprofile", "--norc", "-c", "exit 0"], env=environment, check=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(sentinel.read_text(), "executed")
             sentinel.unlink()
             body = (
@@ -424,7 +426,7 @@ class AdmissionTests(unittest.TestCase):
 
     def test_standalone_invocation_cannot_report_admission(self):
         result = subprocess.run([sys.executable, "-I", "-B", str(Path(ADMISSION.__file__))],
-                                capture_output=True, text=True, timeout=5, check=False)
+                                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
         self.assertIn("Standalone execution denied", result.stderr)
