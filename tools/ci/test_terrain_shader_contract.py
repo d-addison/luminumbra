@@ -101,8 +101,10 @@ class TerrainShaderContract(unittest.TestCase):
         kernel = source("src/luminumbra_client/rendering/NearTerrainRefinement.cpp")
         self.assertIn("if (vertex.material_id > 255u) { return false; }", kernel)
         foliage = source("src/luminumbra_client/rendering/FoliageGroundMesh.h")
-        self.assertIn("const u32 material = (a.material_id & 0x80000000u) != 0u ? "
-                      "a.material_id & 255u : a.material_id;", foliage)
+        self.assertIn("return (v.material_id & 0x80000000u) != 0u ? "
+                      "v.material_id & 255u : v.material_id;", foliage)
+        self.assertIn("const u32 material = (c.material_id & 0x80000000u) != 0u ? "
+                      "flat_id(c) : flat_id(a);", foliage)
         self.assertIn("if (material < 1 || material > 5 ||", foliage)
         encoding = re.search(r"return material >= (\d+)u && material <= (\d+)u \? "
                              r"numerator << \((\d+)u \+ (\d+)u \* \(material - (\d+)u\)\) : 0u;",
