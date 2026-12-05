@@ -36,8 +36,8 @@ T = {
     "weather_min_exceedances": 3,  # a single legitimate front cannot block
 }
 NATIVE_CHECKS = ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn",
-                 "predawn_glow", "night_horizon_row_step", "water_above_horizon",
-                 "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
+                 "predawn_glow", "night_horizon_row_step", "night_horizon_bright_band",
+                 "water_above_horizon", "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
 HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
 HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS)
 # --strict also rejects a native check that is not a pass (unmeasured, unjudged, missing
@@ -59,7 +59,7 @@ MANDATORY_CHECKS = {
 # tools/release/validate_release_gates.py. Timelapse mode only.
 BAND_CHECK_INPUTS = {
     "horizon_glow": ("predawn_glow",),
-    "horizon_row_step_excess": ("night_horizon_row_step",),
+    "horizon_row_step_excess": ("night_horizon_row_step", "night_horizon_bright_band"),
     "water_mesh_horizon": ("water_above_horizon", "water_near_vertical"),
 }
 HARD_FLAGS.update("NATIVE_MISSING_" + identifier.upper()
@@ -120,6 +120,7 @@ VERDICT_FRAME_BYTES = _object_bytes({
     "sky_band_luma": VERDICT_DOUBLE_BYTES,
     "horizon_row_step_excess": VERDICT_DOUBLE_BYTES,
     "horizon_bright_band_excess": VERDICT_DOUBLE_BYTES,
+    "horizon_band_unsupported": len("false"),
     "horizon_glow": _object_bytes(dict(judged=5, excess_rgb=2+3*VERDICT_DOUBLE_BYTES+2,
         excess_luma=VERDICT_DOUBLE_BYTES, chroma_ratio=VERDICT_DOUBLE_BYTES,
         peak_column_fraction=VERDICT_DOUBLE_BYTES)),
@@ -158,6 +159,7 @@ VERDICT_BAND_CHECK_BYTES = sum(_check_bytes(identifier, VERDICT_DOUBLE_BYTES, VE
     2+len(detail)) for identifier, detail in (
     ("predawn_glow", "maximum judged horizon glow excess: sun < -18"),
     ("night_horizon_row_step", "maximum judged horizon row step excess: sun < -18"),
+    ("night_horizon_bright_band", "maximum judged horizon bright band excess: sun < -18"),
     ("water_above_horizon", "tilted chunk water triangles entirely above the eye plane"),
     ("water_near_vertical", "near-vertical nondegenerate chunk water triangles")))
 VERDICT_BAND_CHECK_BYTES += _object_bytes(dict(achromatic_frames=VERDICT_COUNT_BYTES,
@@ -194,7 +196,7 @@ VERDICT_TOP_LEVEL_BYTES = 1+_object_bytes(dict(
 VERDICT_PRODUCER_BYTES = (VERDICT_TOP_LEVEL_BYTES + MAX_FRAMES*(VERDICT_FRAME_BYTES+1)-1
                           + VERDICT_TWILIGHT_BYTES + VERDICT_MOON_BYTES + VERDICT_CHURN_BYTES
                           + VERDICT_HEALTH_BYTES + VERDICT_REFUSAL_BYTES + VERDICT_BAND_CHECK_BYTES
-                          + VERDICT_EDGE_CHECK_BYTES + VERDICT_SPECK_CHECK_BYTES + 10)  # Commas between eleven checks.
+                          + VERDICT_EDGE_CHECK_BYTES + VERDICT_SPECK_CHECK_BYTES + 11)  # Commas between twelve checks.
 VERDICT_SAFETY_PERCENT = 25  # Allow serialization growth beyond the counted schema.
 VERDICT_MIB = 1024*1024
 MAX_VERDICT_BYTES = ((VERDICT_PRODUCER_BYTES*(100+VERDICT_SAFETY_PERCENT)
@@ -456,10 +458,17 @@ def md(report):
     return "\n".join(lines)
 
 
+# A frame the band audit cannot take (horizon_band_unsupported) still owes the glow and row
+# step checks, which are emitted and cannot pass (recompute_band_checks does the same).
+UNSUPPORTED_BAND_INPUTS = ("horizon_glow", "horizon_row_step_excess")
+
+
 def owed_band_checks(records):
     """Band checks that the frame records oblige a time-lapse verdict to carry."""
+    unsupported = any(record.get("horizon_band_unsupported") is True for record in records)
     return tuple(check for key, checks in BAND_CHECK_INPUTS.items()
-                 if any(record.get(key) is not None for record in records) for check in checks)
+                 if any(record.get(key) is not None for record in records)
+                 or (unsupported and key in UNSUPPORTED_BAND_INPUTS) for check in checks)
 
 
 def read_native_verdict(path):

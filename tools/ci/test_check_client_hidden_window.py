@@ -810,6 +810,96 @@ class ReviewFollowUpTests(unittest.TestCase):
         self.assertEqual(self.flagged(fence(f"env -S './{APP} --no-audio'"), "docs/a.md"), [2])
 
 
+class HiddenWindowLintFollowUpTests(unittest.TestCase):
+    """Regressions for the review follow-ups of the shell recognizer: env -S, ssh clusters, comments, scopes."""
+
+    def flagged(self, text: str, name: str = "tools/x.sh") -> list[int]:
+        return [finding.line for finding in lint.scan_text(name, text)]
+
+    def check(self, good: list[str], bad: list[str], name: str = "tools/x.sh") -> None:
+        for command in good:
+            with self.subTest(accepted=command):
+                self.assertEqual(self.flagged(command + "\n", name), [])
+        for command in bad:
+            with self.subTest(rejected=command):
+                self.assertEqual(self.flagged(command + "\n", name), [1])
+
+    def test_env_split_string_appends_later_arguments_without_reparsing_them(self):
+        self.check(
+            [f"env -S './{APP}' --render-benchmark 'capture (1).json' --hidden-window",
+             f"env -S './{APP} --hidden-window' --render-benchmark 'capture (1).json'",
+             f"env -S \"./{APP} --render-benchmark 'cap (1).json'\" --hidden-window",
+             f"env --split-string='./{APP}' --render-benchmark 'a;b.json' --hidden-window"],
+            [f"env -S './{APP}' --render-benchmark 'capture (1).json'",
+             f"env -S './{APP}' --render-benchmark 'out --hidden-window'",
+             f"env -S './{APP} --no-audio' 'x (1).json'",
+             f"env -S \"./{APP} --render-benchmark 'cap (1).json'\"",
+             f"env -S './{APP} --no-audio' 'a;--hidden-window'"])
+
+    def test_env_split_string_follows_env_quoting_rules(self):
+        self.check(
+            [f"env -S './{APP} --title \"a b\" --hidden-window'", f"env -S './{APP} --hidden-window #--no-audio'"],
+            [f"env -S './{APP} --title \"a --hidden-window\"'", f"env -S './{APP} --title \"a b'"])
+
+    def test_ssh_clustered_options_consume_their_separate_values(self):
+        self.check(
+            [f"ssh -tp 22 host ./{APP} --hidden-window", f"ssh -tp22 host ./{APP} --no-audio --hidden-window",
+             f"ssh -Tp 22 -o X=y host './{APP} --no-audio --hidden-window'", f"ssh -tp 22 host echo ./{APP}"],
+            [f"ssh -tp 22 host ./{APP}", f"ssh -tp 22 host ./{APP} --no-audio", f"ssh -tp22 host ./{APP} --no-audio",
+             f"ssh -tp 22 -i key host './{APP} --no-audio'", f"ssh -t -p 22 host ./{APP}",
+             f"ssh -qtl user host ./{APP} --no-audio"])
+
+    def test_escaped_whitespace_does_not_start_a_comment_in_a_substitution(self):
+        title = '--title "$(printf %s release\\ #1)"'
+        self.check([f"./{APP} --hidden-window {title}"], [f"./{APP} --no-audio {title}"])
+        self.check([f"./{APP} --hidden-window --title \"$(printf %s a\\;#1)\""], [])
+        # A real comment still hides its parenthesis, and an escaped backslash is not an escaped space.
+        real = f'x="$(echo a # )\n./{APP} --no-audio --hidden-window\n)"'
+        self.assertFalse(lint._launches(real, set()))
+        self.assertTrue(lint._launches(real.replace(" --hidden-window", ""), set()))
+        self.assertFalse(lint._launches(f'./{APP} --hidden-window --title "$(echo a\\\\ #1\n)"\n', set()))
+
+    def test_sibling_substitutions_do_not_share_variable_state(self):
+        tracked = f"client=./{APP}; "
+        self.check(
+            [tracked + 'echo "$(client=other)" "$("$client" --no-audio --hidden-window)"',
+             f'client=other; echo "$(client=./{APP})" "$("$client" --no-audio)"',
+             f'client=other; echo "$(client=./{APP})" "$(client=./{APP})" "$("$client" --no-audio)"'],
+            [tracked + 'echo "$(client=other)" "$("$client" --no-audio)"',
+             tracked + 'echo "$(client=other)" "$(client=other)" "$("$client" --no-audio)"',
+             tracked + 'echo $(client=other) $("$client" --no-audio)',
+             tracked + 'echo "$(echo "$(client=other)" "$("$client" --no-audio)")"'])
+        text = f'client=./{APP}\necho "$(client=other)" "$(client=./{APP})"\n"$client" --no-audio\n'
+        self.assertEqual(self.flagged(text), [3])
+
+    def test_assignment_tracking_ignores_comments(self):
+        for comment in ("echo ready # client=other", "echo ready # x; client=other", "echo ready #client=other"):
+            with self.subTest(comment=comment):
+                text = f'client=./{APP}\n{comment}\n"$client" --no-audio\n'
+                self.assertEqual(self.flagged(text), [3])
+                self.assertEqual(self.flagged(text.replace("--no-audio", "--hidden-window")), [])
+        # A comment never tracks a client either.
+        self.assertEqual(self.flagged(f'client=other # ./{APP}\n"$client" --no-audio\n'), [])
+        self.assertEqual(self.flagged(f'client=other # client=./{APP}\n"$client" --no-audio\n'), [])
+        # A # inside a word or a quote is not a comment.
+        self.assertEqual(self.flagged(f'client=./{APP}\necho a#b; client=other\n"$client" --no-audio\n'), [])
+        self.assertEqual(self.flagged(f"client=./{APP}\necho 'x # y'; client=other\n\"$client\" --no-audio\n"), [])
+
+    def test_over_nested_scopes_keep_their_top_level_assignments(self):
+        deep = "echo " + "$(echo " * 60 + ")" * 60
+        marker = "# hidden-window-lint: exempt"
+        self.assertEqual(self.flagged(f'{marker}\nclient=./{APP}; {deep}\n"$client" --no-audio\n'), [3])
+        self.assertEqual(self.flagged(f'{marker}\n{deep}; client=./{APP}\n"$client" --no-audio\n'), [3])
+        self.assertEqual(self.flagged(f'client=./{APP}\n{marker}\n{deep}; client=other\n"$client" --no-audio\n'), [])
+        # The marker also exempts the line below it, so the launch is two lines further down.
+        self.assertEqual(self.flagged(f'client=./{APP}; {deep} {marker}\ntrue\n"$client" --no-audio\n'), [3])
+        self.assertEqual(self.flagged(f'{deep}; client=./{APP} {marker}\ntrue\n"$client" --no-audio\n'), [3])
+        self.assertEqual(self.flagged(f'{marker}\nclient=./{APP}; {deep}\n"$client" --no-audio --hidden-window\n'), [])
+        # The over-nested text itself stays rejected when it names the client and the scope is not exempt.
+        self.assertEqual(self.flagged(f"echo {'$(echo ' * 60}./{APP} --no-audio{')' * 60}\n"), [1])
+        self.assertEqual(self.flagged(f"echo {'$(echo ' * 60}./{APP} --no-audio{')' * 60} {marker}\n"), [])
+
+
 class MovingHitchGateContractTests(unittest.TestCase):
     """Static contract for the PowerShell gate: no PowerShell is available to run it here."""
 
