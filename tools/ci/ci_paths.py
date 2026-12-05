@@ -509,6 +509,8 @@ PIPE_DRAIN_SECONDS = 5.0
 INTERRUPT_DRAIN_SECONDS = 1.0
 # How long to wait for the output after the group kill, before abandoning the pipe.
 PIPE_ABANDON_SECONDS = 2.0
+# At most 64 MiB of raw output is retained per test, even while writers keep running.
+MAX_BUFFERED_OUTPUT_BYTES = 64 * 1024 * 1024
 
 
 class LaneInterrupted(Exception):
@@ -549,6 +551,176 @@ def _new_group_kwargs() -> dict:
     return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
 
 
+def _load_windows_job_api():
+    """Load pointer-sized Win32 bindings lazily; importing this module needs no Windows types."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in
+                    ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                     "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    native = ctypes.WinDLL("ntdll", use_last_error=True)
+
+    class Api:
+        CreateJobObjectW = kernel.CreateJobObjectW
+        SetInformationJobObject = kernel.SetInformationJobObject
+        AssignProcessToJobObject = kernel.AssignProcessToJobObject
+        TerminateJobObject = kernel.TerminateJobObject
+        CloseHandle = kernel.CloseHandle
+        NtResumeProcess = native.NtResumeProcess
+
+        def configure_job(self, handle):
+            limits = ExtendedLimits()
+            limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not self.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+    bindings = (
+        (Api.CreateJobObjectW, [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE),
+        (Api.SetInformationJobObject, [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
+        (Api.AssignProcessToJobObject, [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
+        (Api.TerminateJobObject, [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
+        (Api.CloseHandle, [wintypes.HANDLE], wintypes.BOOL),
+        (Api.NtResumeProcess, [wintypes.HANDLE], wintypes.LONG),
+    )
+    for function, arguments, result in bindings:
+        function.argtypes = arguments
+        function.restype = result
+    return Api()
+
+
+class _WindowsJob:
+    """Own a test tree independently of its leader; serialize termination and handle release."""
+
+    def __init__(self, api):
+        self.api = api
+        self._lock = threading.Lock()
+        self.handle = api.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError("CreateJobObjectW failed")
+        try:
+            api.configure_job(self.handle)
+        except BaseException:
+            self.close()
+            raise
+
+    def terminate(self):
+        with self._lock:
+            if self.handle is not None:
+                try:
+                    if self.api.TerminateJobObject(self.handle, 1):
+                        return
+                except OSError:
+                    pass
+                try:
+                    print("python-tests: TerminateJobObject failed; closing job to stop tree", file=sys.stderr)
+                finally:
+                    # Closing the last handle also kills the owned tree.
+                    self._close_locked()
+
+    def _close_locked(self):
+        if self.handle is not None:
+            self.api.CloseHandle(self.handle)
+            self.handle = None
+
+    def close(self):
+        with self._lock:
+            self._close_locked()
+
+
+def _job_fallback(error) -> None:
+    print(f"python-tests: job object unavailable ({error}); falling back to taskkill", file=sys.stderr)
+
+
+def _resume_python_test(process: subprocess.Popen, job: _WindowsJob) -> None:
+    resumed = False
+    try:
+        handle = int(getattr(process, "_handle", None))
+        if job.api.NtResumeProcess(handle) < 0:
+            raise OSError("NtResumeProcess failed")
+        resumed = True
+    except (OSError, AttributeError, TypeError, ValueError) as error:
+        process._ci_start_error = f"python-tests: could not resume test ({error}); killed suspended process\n"
+        print(process._ci_start_error, end="", file=sys.stderr)
+    finally:
+        if not resumed:
+            process.kill()
+
+
+def _start_python_test(root: Path, command: tuple[str, ...]) -> subprocess.Popen:
+    """Assign a suspended Windows leader before it can launch descendants, then always resume it."""
+    job = None
+    if os.name == "nt":
+        try:
+            api = _load_windows_job_api()
+            if api is None:
+                raise OSError("Windows job API unavailable")
+            job = _WindowsJob(api)
+        except (OSError, AttributeError) as error:
+            _job_fallback(error)
+    kwargs = _new_group_kwargs()
+    if job is not None:
+        kwargs["creationflags"] |= 0x4  # CREATE_SUSPENDED, only with an owned job handle.
+    process = None
+    try:
+        try:
+            process = subprocess.Popen(_python_test_argv(command), cwd=root, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+            process._ci_job = None
+            if job is not None:
+                try:
+                    handle = int(getattr(process, "_handle", None))
+                    if not job.api.AssignProcessToJobObject(job.handle, handle):
+                        raise OSError("AssignProcessToJobObject failed")
+                    process._ci_job = job
+                except (OSError, AttributeError, TypeError, ValueError) as error:
+                    _job_fallback(error)
+        finally:
+            if job is not None and process is not None:
+                _resume_python_test(process, job)
+        if job is not None:
+            if process._ci_job is None:
+                job.close()
+        return process
+    except BaseException:
+        # Startup never transfers a suspended or unregistered process to lane shutdown.
+        try:
+            if process is not None:
+                _stop_tree(process, force=True)
+                process.kill()
+                try:
+                    process.wait(timeout=REAP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+                if process.stdout is not None:
+                    process.stdout.close()
+        finally:
+            if job is not None:
+                job.close()
+        raise
+
+
 def _interrupt(process: subprocess.Popen) -> None:
     """Deliver the graceful interrupt to the test process only, so its own cleanup can run."""
     try:
@@ -566,11 +738,14 @@ def _stop_tree(process: subprocess.Popen, force: bool) -> None:
     Covers the test and every descendant that stayed in the group the test was started in.
     A descendant that created its own session or group (setsid, a detached start) is outside
     it and is not reached; such a descendant has to be stopped by the test's own interrupt
-    cleanup. On Windows the group is not signalled; taskkill /T stops the process tree.
+    cleanup. Windows jobs retain descendants even after the leader exits; taskkill /T
+    is a best-effort fallback when job setup failed, and handles non-force termination.
     """
     try:
         if os.name == "posix":
             os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        elif force and getattr(process, "_ci_job", None) is not None:
+            process._ci_job.terminate()
         else:
             command = ["taskkill", "/PID", str(process.pid), "/T"]
             subprocess.run(command + (["/F"] if force else []), stdin=subprocess.DEVNULL,
@@ -614,6 +789,9 @@ class ActiveProcesses:
     def release(self, process: subprocess.Popen) -> None:
         with self._lock:
             if process.poll() is not None:
+                job = getattr(process, "_ci_job", None)
+                if job is not None:
+                    job.close()
                 self._active.discard(process)
 
     def stop(self, grace: float = INTERRUPT_GRACE_SECONDS) -> None:
@@ -654,16 +832,32 @@ class ActiveProcesses:
                     self.release(process)
 
 
-def _drain(stream, chunks: list[bytes]) -> None:
-    """Collect a test's combined output until every writer has closed it."""
+def _drain(stream, chunks: list[bytes], abandoned: threading.Event, lock,
+           limit: int, limited: threading.Event) -> None:
+    """Retain at most limit bytes; keep draining discarded output until every writer closes."""
+    retained = 0
     try:
         while True:
             chunk = stream.read1(65536)
             if not chunk:
                 return
-            chunks.append(chunk)
+            with lock:
+                if abandoned.is_set():
+                    continue
+                remaining = max(0, limit - retained)
+                if len(chunk) > remaining:
+                    limited.set()
+                if remaining:
+                    piece = chunk[:remaining]
+                    chunks.append(piece)
+                    retained += len(piece)
     except (OSError, ValueError):
         return
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
 
 
 def _run_python_test_buffered(root: Path, command: tuple[str, ...],
@@ -678,28 +872,46 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
     started = time.monotonic()
     chunks: list[bytes] = []
     reader = None
+    abandoned, limited = threading.Event(), threading.Event()
+    output_lock = threading.Lock()
+    tree_stopped = False
     note = ""
-    process = subprocess.Popen(_python_test_argv(command), cwd=root, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **_new_group_kwargs())
+    process = _start_python_test(root, command)
     try:
         processes.register(process)
-        reader = threading.Thread(target=_drain, args=(process.stdout, chunks), daemon=True)
+        reader = threading.Thread(target=_drain, args=(process.stdout, chunks, abandoned, output_lock,
+                                                      MAX_BUFFERED_OUTPUT_BYTES, limited), daemon=True)
         reader.start()
         process.wait()
         reader.join(INTERRUPT_DRAIN_SECONDS if processes.stopping else PIPE_DRAIN_SECONDS)
+        # The group id is the leader pid, and this kill follows its reap immediately:
+        # remaining members still own that id; an empty group is harmless to signal.
+        # Do this even at EOF: descendants may have redirected their output elsewhere.
+        _stop_tree(process, force=True)
+        tree_stopped = True
         if reader.is_alive():
-            _stop_tree(process, force=True)
             reader.join(PIPE_ABANDON_SECONDS)
         if reader.is_alive():
+            with output_lock:
+                abandoned.set()
             note = "\n[output truncated: a descendant outside the test's process group kept the pipe open]\n"
     finally:
+        if reader is not None and reader.is_alive():
+            with output_lock:
+                abandoned.set()
         # A process that is still running here ends the lane through ActiveProcesses.stop(),
         # which interrupts it gracefully first; it stays registered until then.
         if process.poll() is not None:
+            if not tree_stopped:
+                _stop_tree(process, force=True)
             processes.release(process)
             if (reader is None or not reader.is_alive()) and process.stdout is not None:
                 process.stdout.close()
-    output = b"".join(chunks).decode("utf-8", errors="replace") + note
+    with output_lock:
+        output = b"".join(chunks).decode("utf-8", errors="replace")
+        if limited.is_set():
+            output += "\n[output truncated: buffer limit reached]\n"
+    output += note + getattr(process, "_ci_start_error", "")
     return process.returncode, output, time.monotonic() - started
 
 

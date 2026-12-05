@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import importlib.util
@@ -1518,7 +1518,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
             path = self.root / name
             if path.exists():
                 with contextlib.suppress(ValueError, OSError):
-                    os.kill(int(path.read_text(encoding="utf-8")), signal.SIGKILL)
+                    os.kill(int(path.read_text(encoding="utf-8")), getattr(signal, "SIGKILL", signal.SIGTERM))
 
     @POSIX_ONLY
     def test_interrupt_stops_descendants_that_hold_the_output_pipe(self):
@@ -1610,6 +1610,306 @@ class PythonTestsRunnerTests(unittest.TestCase):
         # take count * grace for each phase, at least 12 seconds here.
         self.assertGreaterEqual(elapsed, grace)
         self.assertLess(elapsed, 2 * grace + 4.0, f"{elapsed:.1f}s is not one shared deadline")
+
+    @POSIX_ONLY
+    def test_closed_pipe_descendant_is_stopped_after_leader_exits(self):
+        command = self.script("test_closed_pipe.py", (
+            "import pathlib, subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c',\n"
+            "    'import time; time.sleep(15)', 'ci_paths_closed_writer'],\n"
+            "    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "pathlib.Path('closed.pid').write_text(str(child.pid), encoding='utf-8')\n"))
+        self.addCleanup(self.kill_leftovers, "closed.pid")
+        code, out, elapsed = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
+        self.assertEqual(code, 0, out)
+        self.assertLess(elapsed, gate.PIPE_DRAIN_SECONDS)
+        self.assertTrue(wait_until_gone(int((self.root / "closed.pid").read_text()), 0.5))
+
+    @POSIX_ONLY
+    def test_abandoned_pipe_stops_growing_the_buffer(self):
+        self.assert_abandoned_buffer(64 * 1024 * 1024)
+
+    @POSIX_ONLY
+    def test_abandoned_pipe_reports_both_truncation_reasons(self):
+        self.assert_abandoned_buffer(64)
+
+    def assert_abandoned_buffer(self, limit):
+        command = self.script("test_writing_escapee.py", (
+            "import pathlib, subprocess, sys, time\n"
+            "body = ('import os,pathlib,time\\nos.write(1, b\"x\" * 128)\\n'\n"
+            "        'pathlib.Path(\"writer.ready\").write_text(\"ready\")\\n'\n"
+            "        'for _ in range(1500):\\n os.write(1, b\"x\" * 128); time.sleep(.01)')\n"
+            "child = subprocess.Popen([sys.executable, '-c', body, 'ci_paths_detached_writer'],\n"
+            "    start_new_session=True)\n"
+            "pathlib.Path('writer.pid').write_text(str(child.pid), encoding='utf-8')\n"
+            "deadline = time.monotonic() + 5\n"
+            "while not pathlib.Path('writer.ready').exists():\n"
+            "    if time.monotonic() >= deadline: raise RuntimeError('writer never ready')\n"
+            "    time.sleep(.01)\n"))
+        self.addCleanup(self.kill_leftovers, "writer.pid")
+        captured = []
+        original = gate._drain
+
+        def spy(*args, **kwargs):
+            captured.append(args[1])
+            return original(*args, **kwargs)
+
+        with patch.object(gate, "_drain", spy), patch.object(gate, "PIPE_DRAIN_SECONDS", 0.1), \
+                patch.object(gate, "PIPE_ABANDON_SECONDS", 0.1), \
+                patch.object(gate, "MAX_BUFFERED_OUTPUT_BYTES", limit, create=True):
+            code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
+        self.assertEqual(code, 0, out)
+        self.assertIn("kept the pipe open", out)
+        self.assertEqual("buffer limit reached" in out, limit == 64)
+        size = sum(map(len, captured[0]))
+        time.sleep(0.5)
+        self.assertEqual(sum(map(len, captured[0])), size)
+
+    def test_buffer_limit_preserves_exit_code(self):
+        command = self.script("test_large_output.py", "print('x' * 20000)\nraise SystemExit(3)\n")
+        with patch.object(gate, "MAX_BUFFERED_OUTPUT_BYTES", 4096):
+            code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
+        self.assertEqual(code, 3)
+        self.assertIn("[output truncated: buffer limit reached]", out)
+        self.assertLessEqual(len(out), 4096 + 100)
+
+    def test_drain_discards_after_abandonment_and_limit(self):
+        for abandon_at in (0, 1, None):
+            with self.subTest(abandon_at=abandon_at):
+                abandoned, limited = threading.Event(), threading.Event()
+                chunks = []
+                reads = []
+
+                class Stream:
+                    def close(self):
+                        pass
+
+                    def read1(self, size):
+                        index = len(reads)
+                        reads.append(size)
+                        if index == abandon_at:
+                            abandoned.set()
+                        return b"abcd" if index < 4 else b""
+
+                gate._drain(Stream(), chunks, abandoned, threading.Lock(), 6, limited)
+                self.assertEqual(b"".join(chunks), {0: b"", 1: b"abcd", None: b"abcdab"}[abandon_at])
+                self.assertEqual(limited.is_set(), abandon_at is None)
+                self.assertEqual(len(reads), 5, "discarding must still drain to EOF")
+
+    def test_drain_empty_exact_limit_and_stream_errors(self):
+        for blocks, limit, expected, truncated in (([], 0, b"", False),
+                ([b"ab"], 2, b"ab", False), ([b"a"], 0, b"", True),
+                ([b"ab", OSError("read")], 3, b"ab", False),
+                ([ValueError("closed")], 3, b"", False)):
+            with self.subTest(blocks=blocks, limit=limit):
+                stream = Mock()
+                stream.read1.side_effect = [*blocks, b""]
+                stream.close.side_effect = OSError("close")
+                chunks, limited = [], threading.Event()
+                gate._drain(stream, chunks, threading.Event(), threading.Lock(), limit, limited)
+                self.assertEqual(b"".join(chunks), expected)
+                self.assertEqual(limited.is_set(), truncated)
+                stream.close.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Objects require Windows")
+    def test_windows_job_owns_descendant_after_leader_exit(self):
+        command = self.script("test_job_writer.py", (
+            "import pathlib, subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'],\n"
+            "    stdout=sys.stdout.fileno(), stderr=sys.stderr.fileno())\n"
+            "pathlib.Path('job.pid').write_text(str(child.pid), encoding='utf-8')\n"
+            "print('suspended test resumed', flush=True)\n"))
+        self.addCleanup(self.kill_leftovers, "job.pid")
+        jobs = []
+        original = gate._WindowsJob.close
+
+        def close(job):
+            jobs.append(job)
+            return original(job)
+
+        with patch.object(gate._WindowsJob, "close", close), \
+                patch.object(gate, "PIPE_DRAIN_SECONDS", 0.1), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code, out, elapsed = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
+        self.assertEqual(code, 0, out)
+        self.assertIn("suspended test resumed", out)
+        self.assertEqual(err.getvalue(), "", "job setup fell back")
+        self.assertLess(elapsed, 5.0)
+        self.assertTrue(jobs)
+        self.assertTrue(all(job.handle is None for job in jobs))
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        pid = int((self.root / "job.pid").read_text())
+        deadline = time.monotonic() + 2.0
+        while True:
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if not handle:
+                break
+            try:
+                status = wintypes.DWORD()
+                self.assertTrue(kernel.GetExitCodeProcess(handle, ctypes.byref(status)))
+                if status.value != 259:
+                    break
+            finally:
+                kernel.CloseHandle(handle)
+            self.assertLess(time.monotonic(), deadline, "job descendant survived")
+            time.sleep(0.02)
+
+    def test_windows_job_fallbacks_and_ownership(self):
+        for failure in ("create", "configure", "assign", "handle", "resume", "resume_raise", "assign_raise", None):
+            with self.subTest(failure=failure):
+                api = Mock()
+                api.CreateJobObjectW.return_value = None if failure == "create" else 101
+                api.configure_job.side_effect = OSError("configure") if failure == "configure" else None
+                api.AssignProcessToJobObject.return_value = failure != "assign"
+                if failure == "assign_raise":
+                    api.AssignProcessToJobObject.side_effect = OSError("assign")
+                api.NtResumeProcess.return_value = -1 if failure == "resume" else 0
+                if failure == "resume_raise":
+                    api.NtResumeProcess.side_effect = OSError("resume")
+                process = Mock(pid=123, _handle=None if failure == "handle" else 202)
+                with patch.object(gate, "_load_windows_job_api", return_value=api), \
+                        patch.object(gate.os, "name", "nt"), \
+                        patch.object(gate.subprocess, "Popen", return_value=process) as spawn, \
+                        patch.object(gate.subprocess, "run") as taskkill, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    gate._start_python_test(self.root, ("test.py",))
+                    flags = spawn.call_args.kwargs["creationflags"]
+                    self.assertEqual(bool(flags & 0x4), failure not in ("create", "configure"))
+                    if failure not in ("create", "configure", "handle"):
+                        api.NtResumeProcess.assert_called_once_with(202)
+                    if failure in ("resume", "resume_raise", "handle"):
+                        process.kill.assert_called_once()
+                        self.assertIn("resume", process._ci_start_error)
+                    gate._stop_tree(process, force=True)
+                    if failure is None:
+                        taskkill.assert_not_called()
+                        api.TerminateJobObject.assert_called_once_with(101, 1)
+                        gate._stop_tree(process, force=False)
+                        taskkill.assert_called_once()
+                    elif failure not in ("resume", "resume_raise"):
+                        taskkill.assert_called_once()
+                    if failure is not None:
+                        self.assertIn("python-tests:", err.getvalue())
+                    else:
+                        self.assertEqual(err.getvalue(), "")
+                    processes = gate.ActiveProcesses()
+                    process.poll.return_value = None
+                    processes.register(process)
+                    processes.release(process)
+                    if failure is None:
+                        api.CloseHandle.assert_not_called()
+                    process.poll.return_value = 0
+                    processes.release(process)
+                    processes.release(process)
+                    if failure != "create":
+                        api.CloseHandle.assert_called_once_with(101)
+
+    def test_resume_failure_is_visible_in_buffered_output(self):
+        api = Mock()
+        api.CreateJobObjectW.return_value = 101
+        api.NtResumeProcess.return_value = -1
+        process = Mock(pid=123, _handle=202, returncode=-9, stdout=io.BytesIO(b""))
+        process.poll.return_value = -9
+        with patch.object(gate, "_load_windows_job_api", return_value=api), \
+                patch.object(gate.os, "name", "nt"), \
+                patch.object(gate.subprocess, "Popen", return_value=process), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code, output, _ = gate._run_python_test_buffered(self.root, ("test.py",), gate.ActiveProcesses())
+        self.assertNotEqual(code, 0)
+        self.assertIn("could not resume test", output)
+        process.kill.assert_called_once()
+        api.CloseHandle.assert_called_once_with(101)
+
+    def test_abnormal_runner_abandons_reader_and_stops_exited_tree(self):
+        process = Mock(returncode=0, stdout=io.BytesIO(), _ci_job=None)
+        process.poll.return_value = 0
+        process.wait.side_effect = RuntimeError("wait failed")
+        self.addCleanup(process.stdout.close)
+        processes = gate.ActiveProcesses()
+        with patch.object(gate, "_start_python_test", return_value=process), \
+                patch.object(gate.threading, "Thread") as reader, \
+                patch.object(gate, "_stop_tree") as stop_tree, \
+                self.assertRaisesRegex(RuntimeError, "wait failed"):
+            reader.return_value.is_alive.return_value = True
+            gate._run_python_test_buffered(self.root, ("test.py",), processes)
+        self.assertTrue(reader.call_args.kwargs["args"][2].is_set())
+        stop_tree.assert_called_once_with(process, force=True)
+        self.assertEqual(processes._active, set())
+
+    def test_windows_start_failure_closes_job(self):
+        api = Mock()
+        api.CreateJobObjectW.return_value = 101
+        for error in (OSError("spawn"), KeyboardInterrupt("spawn")):
+            with self.subTest(error=error), \
+                    patch.object(gate, "_load_windows_job_api", return_value=api), \
+                    patch.object(gate.os, "name", "nt"), \
+                    patch.object(gate.subprocess, "Popen", side_effect=error), \
+                    self.assertRaises(type(error)):
+                gate._start_python_test(self.root, ("test.py",))
+        self.assertEqual(api.CloseHandle.call_count, 2)
+
+    def test_windows_api_unavailable_starts_without_suspension(self):
+        for api, error in ((None, None), (None, OSError("load"))):
+            with self.subTest(error=error), \
+                    patch.object(gate, "_load_windows_job_api", return_value=api, side_effect=error), \
+                    patch.object(gate.os, "name", "nt"), \
+                    patch.object(gate.subprocess, "Popen") as spawn, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                gate._start_python_test(self.root, ("test.py",))
+                self.assertFalse(spawn.call_args.kwargs["creationflags"] & 0x4)
+                self.assertIn("falling back to taskkill", err.getvalue())
+
+    def test_windows_assignment_interrupt_resumes_then_reaps(self):
+        self.assert_windows_assignment_interrupt_reaps(None)
+
+    def test_windows_startup_reap_timeout_still_closes_job(self):
+        self.assert_windows_assignment_interrupt_reaps(subprocess.TimeoutExpired("test.py", gate.REAP_SECONDS))
+
+    def assert_windows_assignment_interrupt_reaps(self, wait_error):
+        api = Mock()
+        api.CreateJobObjectW.return_value = 101
+        api.AssignProcessToJobObject.side_effect = KeyboardInterrupt("assign")
+        api.NtResumeProcess.return_value = 0
+        process = Mock(_handle=202)
+        process.wait.side_effect = wait_error
+        with patch.object(gate, "_load_windows_job_api", return_value=api), \
+                patch.object(gate.os, "name", "nt"), \
+                patch.object(gate.subprocess, "Popen", return_value=process), \
+                patch.object(gate, "_stop_tree") as stop_tree, \
+                self.assertRaisesRegex(KeyboardInterrupt, "assign"):
+            gate._start_python_test(self.root, ("test.py",))
+        api.NtResumeProcess.assert_called_once_with(202)
+        process.kill.assert_called_once()
+        stop_tree.assert_called_once_with(process, force=True)
+        process.wait.assert_called_once_with(timeout=gate.REAP_SECONDS)
+        process.stdout.close.assert_called_once()
+        api.CloseHandle.assert_called_once_with(101)
+
+    def test_windows_terminate_failure_closes_job_and_release_is_idempotent(self):
+        for result in (False, OSError("terminate")):
+            with self.subTest(result=result):
+                api = Mock()
+                api.CreateJobObjectW.return_value = 101
+                api.TerminateJobObject.return_value = result
+                if isinstance(result, Exception):
+                    api.TerminateJobObject.side_effect = result
+                job = gate._WindowsJob(api)
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    job.terminate()
+                job.terminate()
+                job.close()
+                job.close()
+                self.assertIn("closing job", err.getvalue())
+                api.TerminateJobObject.assert_called_once_with(101, 1)
+                api.CloseHandle.assert_called_once_with(101)
 
     @POSIX_ONLY
     def test_a_descendant_holding_the_pipe_does_not_hang_a_finished_test(self):
