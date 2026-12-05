@@ -13,8 +13,10 @@
 #include "WeatherSystem.h" // Weather-driven per-cell rain.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono> // (water-kernel perf) sub-phase wall timers — telemetry only, never hashed
 #include <cmath>
+#include <exception>
 #include <glm/gtx/compatibility.hpp>
 #include <limits>
 #include <memory>
@@ -304,7 +306,16 @@ int PositiveMod(int value, int divisor) {
     return result < 0 ? result + divisor : result;
 }
 
+// While a worker steps one chunk of the parallel interior pass, the kernel's dirty marks are
+// only counted here. The marks feed shared, order-sensitive queues (distant-world change
+// notices and the water-change queue), so update() replays them in chunk-id order after the join.
+thread_local int* t_deferred_water_marks = nullptr;
+
 void MarkRuntimeWaterMutation(Chunk& chunk, bool make_authoritative = false) {
+    if (t_deferred_water_marks != nullptr && !make_authoritative) {
+        ++*t_deferred_water_marks;
+        return;
+    }
     if (make_authoritative || chunk.has_water_authority())
         chunk.mark_water_data_dirty();
     else
@@ -1466,6 +1477,75 @@ bool WaterSystem::TryContinueSleepingBootPasses(
     return true;
 }
 
+namespace {
+
+// Interior kernels of one update() window, spread over the job system. Each kernel reads and
+// writes only its own chunk (plus thread-local scratch), so chunks are independent. Everything
+// shared and order-sensitive (dirty-mark queues, mesh invalidations, mass totals) stays in
+// update()'s id-ordered serial pass, which consumes `results` and `marks` afterwards: the
+// outcome is byte-identical to stepping the window serially.
+//
+// The calling thread drains the window too, so progress never depends on worker availability.
+// Late jobs find `closed` set and return without touching chunk memory; the caller waits only
+// for workers that are mid-chunk, and a job that never gets scheduled costs nothing.
+struct ParallelInteriorStep {
+    std::vector<Chunk*> chunks;
+    std::vector<WaterKernels::Result> results;
+    std::vector<std::uint8_t> marks;
+    SHIELD_WorldSystem* shield = nullptr;
+    WaterKernels::InteriorInputs inputs;
+    std::atomic<std::size_t> next{0};
+    std::atomic<int> in_flight{0};
+    std::atomic<bool> closed{false};
+    std::atomic<bool> failed{false};
+    std::exception_ptr error;
+
+    void fail(std::exception_ptr cause) {
+        bool expected = false;
+        if (failed.compare_exchange_strong(expected, true))
+            error = std::move(cause);
+        next.store(chunks.size(), std::memory_order_relaxed);
+    }
+
+    void drain() {
+        struct MarkScope {
+            int count = 0;
+            MarkScope() {
+                t_deferred_water_marks = &count;
+            }
+            ~MarkScope() {
+                t_deferred_water_marks = nullptr;
+            }
+        };
+        for (;;) {
+            const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= chunks.size())
+                return;
+            try {
+                MarkScope scope;
+                results[i] = WaterKernels::StepInterior(
+                    *chunks[i], *shield, inputs, WaterKernels::OverflowPolicy::Saturate);
+                marks[i] = static_cast<std::uint8_t>(std::min(scope.count, 255));
+            } catch (...) {
+                fail(std::current_exception());
+                return;
+            }
+        }
+    }
+
+    void run_on_worker() {
+        in_flight.fetch_add(1, std::memory_order_seq_cst);
+        if (!closed.load(std::memory_order_seq_cst))
+            drain();
+        in_flight.fetch_sub(1, std::memory_order_seq_cst);
+    }
+};
+
+constexpr std::size_t kParallelInteriorMinChunks = 16;
+constexpr std::size_t kParallelInteriorChunksPerJob = 8;
+
+} // namespace
+
 void WaterSystem::update(entt::registry& registry,
                          const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>& active_chunks,
                          bool deterministic_authority) {
@@ -1814,19 +1894,57 @@ void WaterSystem::update(entt::registry& registry,
     // argument — they feed only the debug mass invariant below, never the hash).
     std::int64_t depth_before = 0, depth_after = 0;
     std::int64_t src_mm = 0, sink_mm = 0;
+    const WaterKernels::InteriorInputs interior_inputs{.finite_hydrology = m_finite_hydrology,
+                                                       .rain_mm = m_rain_mm_per_tick,
+                                                       .evap_mm = m_evap_mm_per_tick,
+                                                       .weather_rain = m_weather_rain,
+                                                       .weather_scale_mm = m_weather_rain_scale_mm};
+    // Large windows step their chunk kernels in parallel (see ParallelInteriorStep); the id-ordered
+    // loop below then replays each chunk's dirty marks exactly where the serial kernel made them.
+    std::shared_ptr<ParallelInteriorStep> parallel;
+    if (m_job_system != nullptr && m_weather_rain == nullptr &&
+        chunks_to_sim.size() >= kParallelInteriorMinChunks && !m_job_system->is_current_worker()) {
+        const std::size_t workers = m_job_system->get_runtime_stats().worker_count;
+        if (workers > 0) {
+            parallel = std::make_shared<ParallelInteriorStep>();
+            parallel->chunks = chunks_to_sim;
+            parallel->results.assign(chunks_to_sim.size(), WaterKernels::Result{});
+            parallel->marks.assign(chunks_to_sim.size(), 0);
+            parallel->shield = m_shield_system;
+            parallel->inputs = interior_inputs;
+            const std::size_t job_count =
+                std::min(workers,
+                         (chunks_to_sim.size() + kParallelInteriorChunksPerJob - 1) /
+                             kParallelInteriorChunksPerJob);
+            std::vector<Job> jobs;
+            jobs.reserve(job_count);
+            for (std::size_t j = 0; j < job_count; ++j) {
+                jobs.emplace_back([state = parallel] { state->run_on_worker(); });
+            }
+            (void)m_job_system->dispatch_batch(jobs, JobPriority::High);
+            parallel->drain();
+            parallel->closed.store(true, std::memory_order_seq_cst);
+            while (parallel->in_flight.load(std::memory_order_seq_cst) > 0)
+                std::this_thread::yield();
+            if (parallel->failed.load(std::memory_order_seq_cst))
+                std::rethrow_exception(parallel->error);
+        }
+    }
+    std::size_t window_index = 0;
     for (Chunk* chunk : chunks_to_sim) {
         if (deterministic_authority && !chunk->has_water_authority()) {
             chunk->mark_water_data_dirty();
         }
-        const auto result =
-            WaterKernels::StepInterior(*chunk,
-                                       *m_shield_system,
-                                       {.finite_hydrology = m_finite_hydrology,
-                                        .rain_mm = m_rain_mm_per_tick,
-                                        .evap_mm = m_evap_mm_per_tick,
-                                        .weather_rain = m_weather_rain,
-                                        .weather_scale_mm = m_weather_rain_scale_mm},
-                                       WaterKernels::OverflowPolicy::Saturate);
+        WaterKernels::Result result;
+        if (parallel) {
+            result = parallel->results[window_index];
+            for (int mark = 0; mark < parallel->marks[window_index]; ++mark)
+                MarkRuntimeWaterMutation(*chunk);
+        } else {
+            result = WaterKernels::StepInterior(
+                *chunk, *m_shield_system, interior_inputs, WaterKernels::OverflowPolicy::Saturate);
+        }
+        ++window_index;
         src_mm += result.source_mm;
         sink_mm += result.sink_mm;
         depth_before += result.depth_before;

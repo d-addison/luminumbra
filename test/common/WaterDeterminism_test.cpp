@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1476,7 +1477,21 @@ TEST(WaterDeterminism, BootSessionSmallRadiusMatchesForcedFullPreparation) {
     jobs.shutdown();
 }
 
-// Emit deterministic observations for calibrating issue #1592's boot budgets and goldens.
+// Boot settle budgets and goldens for issue #1592. The controlled-legacy fixture is the CI
+// server-smoke configuration: every optional system off, perpetual river sources, so the settle
+// never goes quiet and runs to its pass cap. The streaming cap bounds the world so the fixture
+// settles in seconds; the numbers below are the unmodified devel values at that cap.
+constexpr int kLegacyStreamingRadiusCap = 6;
+constexpr int kLegacyBootSettlePassBudget = 241;
+constexpr std::size_t kLegacyBootAwakeChunkBudget = 107;
+constexpr std::uint64_t kLegacyBootCellsSteppedBudget = 4476224;
+constexpr std::size_t kLegacyBootWaterChunks = 354;
+constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 3645728005710254336ULL;
+constexpr const char* kLegacyBootWaterHash = "7f574da9a8b95103|waterSimCursor:v1:aef6cab640fe21d6";
+constexpr const char* kLegacyBootChunkHash = "02320dd589c3a92a";
+constexpr const char* kLegacyBootDiagnosticsJson =
+    R"({"bookkeeping":[193,0,0,0,0,0,0,0,1,8,1],"budget":[4,32,0,0,320,8192,354,354,354,202,0,0,0,0,0,0,0,0,0,0,0,193,167,167,26,0,false,true],"index":[9516,514,14671,467,334,738,709],"telemetry":[354,354,3598,840,1,0,0,0,0,false,0,257],"water":[0,0,222,14208,14208,354,55608,48519,true,427,54,0,0,0,0],"work":[5987,11800,0,0,0,6071,40768,0,0,0,0,1]})";
+
 // Independent full preparation must produce the same water bytes and authority hashes.
 TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
     using namespace Luminumbra;
@@ -1492,8 +1507,12 @@ TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
         FAIL() << "Cannot read system configuration schema";
     }
     const auto schema = nlohmann::json::parse(schema_input);
-    JobSystem jobs;
-    jobs.startup(1);
+    // The controlled-legacy settle steps its interior chunks on the job system. Settling with
+    // one worker and with several must produce the same bytes, so the two sessions differ here.
+    JobSystem jobs_one;
+    jobs_one.startup(1);
+    JobSystem jobs_many;
+    jobs_many.startup(6);
     for (const bool regional : {false, true}) {
         SCOPED_TRACE(regional ? "regional" : "controlled_legacy");
         auto systems = shipping_systems;
@@ -1518,13 +1537,13 @@ TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
                 session->SetCircadianAmplitude(1.0f);
                 session->SetPlantMutationRate(0.05f);
             }
-            session->SetJobSystem(&jobs);
+            session->SetJobSystem(session == &full ? &jobs_many : &jobs_one);
             session->SetRootPath(root.root_string());
             if (!session->CreateWorld("BootRiverPreset", "1337", "default")) {
                 FAIL() << "Cannot create river preset world";
             }
             auto* world = session->GetWorldSystem();
-            world->debug_set_streaming_radius_cap(1);
+            world->debug_set_streaming_radius_cap(regional ? 1 : kLegacyStreamingRadiusCap);
             if (!regional) {
                 world->SetWaterHydrology(false, 0, 0);
             }
@@ -1534,11 +1553,16 @@ TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
             }
         }
         GameSession::BootSettleStats early_stats, full_stats;
+        double early_settle_ms = 0.0;
         {
             const BootSettleReferenceControl control("0");
+            const auto started = std::chrono::steady_clock::now();
             if (!early.SettleInitialSimulation({}, early_stats)) {
                 FAIL() << "River preset settle refused";
             }
+            early_settle_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count();
         }
         {
             const BootSettleReferenceControl control("1");
@@ -1581,6 +1605,8 @@ TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
         EXPECT_EQ(diagnostics,
                   BootSettleDiagnostics(*full.GetWorldSystem(), *full.GetWaterSystem()));
         if (!regional) {
+            // Floors: the fixture must keep seeded rivers awake, or the budgets below prove
+            // nothing.
             EXPECT_GT(early_stats.awake, 0u);
             EXPECT_GT(early_stats.legacy_water_cells_stepped, 0u);
             std::size_t river_source_cells = 0;
@@ -1591,6 +1617,27 @@ TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
                                   [](std::int32_t source) { return source > 0; }));
             }
             EXPECT_GT(river_source_cells, 0u);
+            // Budgets are the unmodified devel values at the fixed streaming cap. They are
+            // ratchets: a change that steps more cells, wakes more chunks or needs more passes
+            // than devel did fails here instead of showing up as a CI smoke regression.
+            EXPECT_LE(early_stats.iterations, kLegacyBootSettlePassBudget);
+            EXPECT_LE(early_stats.awake, kLegacyBootAwakeChunkBudget);
+            EXPECT_LE(early_stats.legacy_water_cells_stepped, kLegacyBootCellsSteppedBudget);
+            // Goldens captured from unmodified devel. The settle is byte-identical for any
+            // worker count, so both sessions must reproduce them exactly.
+            const auto full_snapshot =
+                Persistence::SerializeWorldStreamingStateSnapshotJson(full_state, true);
+            EXPECT_EQ(Core::Fnv1a64(snapshot.data(), snapshot.size(), Core::kFnv1a64StandardBasis),
+                      kLegacyBootSnapshotFnv1a64);
+            EXPECT_EQ(Core::Fnv1a64(
+                          full_snapshot.data(), full_snapshot.size(), Core::kFnv1a64StandardBasis),
+                      kLegacyBootSnapshotFnv1a64);
+            EXPECT_EQ(early_hash.capture->sub.water, kLegacyBootWaterHash);
+            EXPECT_EQ(full_hash.capture->sub.water, kLegacyBootWaterHash);
+            EXPECT_EQ(early_hash.capture->chunk, kLegacyBootChunkHash);
+            EXPECT_EQ(full_hash.capture->chunk, kLegacyBootChunkHash);
+            EXPECT_EQ(diagnostics.dump(), kLegacyBootDiagnosticsJson);
+            EXPECT_EQ(early_stats.water_chunks, kLegacyBootWaterChunks);
         } else {
             EXPECT_EQ(early_stats.legacy_water_cells_stepped, 0u);
         }
@@ -1608,8 +1655,11 @@ TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
             {"diagnostics", diagnostics}};
         RecordProperty(regional ? "regional_boot_observation" : "legacy_boot_observation",
                        observation.dump());
+        RecordProperty(regional ? "regional_boot_settle_ms" : "legacy_boot_settle_ms",
+                       std::to_string(early_settle_ms));
     }
-    jobs.shutdown();
+    jobs_many.shutdown();
+    jobs_one.shutdown();
 }
 
 TEST(WaterDeterminism, BootPositiveResidentSourceFallsBackEvenWhenSaturated) {
@@ -2356,6 +2406,51 @@ TEST(WaterDeterminism, RawSchedulerCursorDistinguishesEqualPresentAndDifferentFu
             EXPECT_EQ(second.Capture().sub.terrain, other.sub.terrain);
         }
     }
+}
+
+// The legacy interior pass steps large windows on the job system and replays each chunk's dirty
+// marks in chunk-id order afterwards. A serial world and a worker-stepped world must agree on
+// every byte, on every chunk's mark counters and on the order of the water-change promotions.
+TEST(WaterDeterminism, ParallelInteriorWindowMatchesSerialBytesMarksAndOrder) {
+    using Luminumbra::TestSupport::SchedulerWorld;
+    JobSystem jobs;
+    jobs.startup(4);
+    for (const std::size_t count : {std::size_t{20}, std::size_t{40}, std::size_t{65}}) {
+        SCOPED_TRACE(count);
+        SchedulerWorld serial(false, 8, count, nullptr);
+        SchedulerWorld parallel(false, 8, count, &jobs);
+        std::vector<Luminumbra::IVec3> serial_order, parallel_order;
+        serial.world.SetWaterAuthorityObserver(
+            [&](const Luminumbra::IVec3& coords) { serial_order.push_back(coords); });
+        parallel.world.SetWaterAuthorityObserver(
+            [&](const Luminumbra::IVec3& coords) { parallel_order.push_back(coords); });
+        for (int step = 0; step < 6; ++step) {
+            SCOPED_TRACE(step);
+            serial.Step();
+            parallel.Step();
+            EXPECT_EQ(serial.water.cells_stepped_last_update(),
+                      parallel.water.cells_stepped_last_update());
+            EXPECT_EQ(serial.water.mesh_invalidations(), parallel.water.mesh_invalidations());
+            std::size_t marked = 0;
+            for (const auto& [id, chunk] : serial.chunks) {
+                const auto& other = parallel.chunks.at(id);
+                EXPECT_EQ(chunk->water_depth_mm, other->water_depth_mm);
+                EXPECT_EQ(chunk->water_edge_flux, other->water_edge_flux);
+                EXPECT_EQ(chunk->water_revision(), other->water_revision());
+                EXPECT_EQ(chunk->authority_hash_revision(), other->authority_hash_revision());
+                EXPECT_EQ(chunk->is_water_state_dirty(), other->is_water_state_dirty());
+                EXPECT_EQ(chunk->is_water_sleeping.load(), other->is_water_sleeping.load());
+                marked += chunk->water_revision() > 0 ? 1 : 0;
+            }
+            EXPECT_GT(marked, 0u);
+            EXPECT_EQ(serial.Capture().sub.water, parallel.Capture().sub.water);
+            serial.world.sync_water_authority();
+            parallel.world.sync_water_authority();
+            EXPECT_EQ(serial_order, parallel_order);
+        }
+        EXPECT_FALSE(serial_order.empty());
+    }
+    jobs.shutdown();
 }
 
 TEST(WaterDeterminism, BelowBudgetAndEmptyWorldRetainRawCursorUntilLaterActivation) {
