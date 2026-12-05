@@ -1223,7 +1223,9 @@ void DebugViewPass::execute(const RenderContext& ctx) {
         storage_binding.emplace();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_snapshot->sample_buffer);
     }
-    if (identity_view || replay_mode(mode())) {
+    // Every fullscreen overlay draws filled triangles, even while a caller left GL_LINE bound.
+    const bool force_fill = identity_view || contribution_view || replay_mode(mode());
+    if (force_fill) {
         glGetIntegerv(GL_POLYGON_MODE, polygon_mode.data());
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     }
@@ -1297,7 +1299,7 @@ void DebugViewPass::execute(const RenderContext& ctx) {
         }
     }
     glBindVertexArray(0);
-    if (identity_view) {
+    if (force_fill) {
         glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(polygon_mode[0]));
     }
 }
