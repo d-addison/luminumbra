@@ -1965,8 +1965,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "d803f0250aad6f51de8c4cdf503413d40677b6375da21f84f3f8dfc6f74d4230",
-            "windows-ucrt64": "0ae474df3586baed030dc5494ff59d9a91669ae94521f2d786410f80a2cba728",
+            "windows-msvc": "625571491049c6ecaf1cd96d9e6673488f23957c7935891999c44daaee40313f",
+            "windows-ucrt64": "0331d341ce4437220c318a8a6defe25609a3bc6e24ce6bab6f88cff6a91cb5d9",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }

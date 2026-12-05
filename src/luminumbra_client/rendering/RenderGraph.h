@@ -91,6 +91,7 @@ struct FrameGraphFacts {
     bool glass_can_resolve = true;     // the resolve stage can run (fullscreen quad, usable shader)
     bool glass_capture_active = false; // a diagnostic capture reads the accumulation draws
     bool snapshot_read_outside = false; // terrain coverage or water visibility reads the snapshot
+    bool weather_overlay_runs = true;
 };
 
 // Map the frame facts onto the graph's per-frame inputs. Glass resolve is the only reader of the
@@ -100,6 +101,9 @@ inline RenderGraphFrameInputs BuildFrameGraphInputs(const FrameGraphFacts& facts
     RenderGraphFrameInputs inputs;
     if (!facts.water_has_draws) {
         inputs.idle_nodes.push_back("water");
+    }
+    if (!facts.weather_overlay_runs) {
+        inputs.idle_nodes.push_back("weather_overlay");
     }
     if (!facts.glass_has_work) {
         inputs.idle_nodes.push_back("glass_oit_accum");

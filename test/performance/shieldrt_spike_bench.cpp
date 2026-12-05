@@ -145,7 +145,6 @@ MarchResult MarchHeightfield(const HeightField& hf,
     MarchResult r;
     double t = 0.0;
     const double base_cell = hf.step; // finest cell size in meters
-    double prev_diff = origin.y - hf.sample(origin.x, origin.z);
     while (t < t_max && r.steps < kMaxMarchSteps) {
         ++r.steps;
         const double px = origin.x + dir.x * t;
@@ -201,7 +200,6 @@ MarchResult MarchHeightfield(const HeightField& hf,
             r.t = hi;
             return r;
         }
-        prev_diff = diff;
 
         // Advance: safe skip = the horizontal span of the chosen mip cell along
         // the ray, clamped so we never overshoot the vertical clearance margin.
@@ -319,7 +317,6 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
     // This probe uses a 3-region block (1536 m wide) at F1 (4 m) spacing.
     // The legacy runtime streams F2 to 3000 m; FarTierTable.h declares future
     // far ranges. Offset the probe away from spawn to sample far terrain.
-    constexpr i32 kRx0 = 4, kRz0 = 4, kRegions = 3;
     constexpr double kBlockSpan = kRegions * 512.0;
     const double cx = (kRx0 + kRegions * 0.5) * 512.0;
     const double cz = (kRz0 + kRegions * 0.5) * 512.0;
@@ -489,7 +486,8 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
                  {"total_bytes", hf.bytes() + hmip.bytes()},
                  {"ms_runs", {a_ms[0], a_ms[1], a_ms[2]}},
                  {"ms_median", a_med},
-                 {"mean_steps_per_ray", static_cast<double>(a_steps_total) / total_rays},
+                 {"mean_steps_per_ray",
+                  static_cast<double>(a_steps_total) / static_cast<double>(total_rays)},
                  {"hits", a_hits},
                  {"variance_pct", variance_pct(a_ms)},
              }},
@@ -504,7 +502,8 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
                       {"total_bytes", sdf_cons.bytes()},
                       {"ms_runs", {bc_ms[0], bc_ms[1], bc_ms[2]}},
                       {"ms_median", bc_med},
-                      {"mean_steps_per_ray", static_cast<double>(bc_steps_total) / total_rays},
+                      {"mean_steps_per_ray",
+                       static_cast<double>(bc_steps_total) / static_cast<double>(total_rays)},
                       {"hits", bc_hits},
                       {"surface_misses_mip", bc_mip_miss},
                       {"surface_misses_base_grid", bc_base_miss},
@@ -516,7 +515,8 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
                       {"total_bytes", sdf_naive.bytes()},
                       {"ms_runs", {bn_ms[0], bn_ms[1], bn_ms[2]}},
                       {"ms_median", bn_med},
-                      {"mean_steps_per_ray", static_cast<double>(bn_steps_total) / total_rays},
+                      {"mean_steps_per_ray",
+                       static_cast<double>(bn_steps_total) / static_cast<double>(total_rays)},
                       {"hits", bn_hits},
                       {"surface_misses_mip", bn_mip_miss},
                       {"surface_misses_base_grid", bn_base_miss},
