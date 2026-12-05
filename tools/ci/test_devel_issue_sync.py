@@ -1068,6 +1068,71 @@ class MilestoneVerificationTests(unittest.TestCase):
         self.assertEqual(self.patches(api), [{"milestone": 10}, {"state": "closed"}])
         self.assertEqual(len(self.restore_comments(api)), 3)
 
+    def clearing_race(self, api):
+        """Run a clearing write that a maintainer assignment races, then fail its scan."""
+        original = api.request
+        cleared = []
+
+        def request(method, path, data=None):
+            if cleared and method == "GET" and path == EVENTS:
+                api.calls.append((method, path, None))
+                raise sync.ApiError("partial read")
+            result = original(method, path, data)
+            if method == "PATCH" and data == {"milestone": None}:
+                cleared.append(True)
+            return result
+
+        api.request = request
+        api.hooks.append((lambda m, p, d: m == "PATCH" and d == {"milestone": None},
+                          lambda api: api.maintainer_assigns(10, "third", self.numbered)))
+        self.assert_left_open(api, *self.run_sync(api))
+        self.assertEqual(cleared, [True])
+        # The write overwrote the assignment, and its event names the maintainer's title.
+        self.assertEqual(api.issues[1]["milestone"], None)
+        sync_events = [item for item in api.served_events(EVENTS) if item["actor"]["login"] == sync.LANDING_AUTHOR]
+        self.assertEqual((sync_events[-1]["event"], sync_events[-1]["milestone"]["title"]),
+                         ("demilestoned", "third"))
+        api.request = original
+        api.hooks.clear()
+        api.calls.clear()
+
+    def test_a_racing_assignment_over_a_clearing_write_is_restored_on_retry(self):
+        for numbered in (False, True):
+            with self.subTest(numbered=numbered):
+                self.numbered = numbered
+                # The recorded maintainer removal is recovered by clearing the held milestone.
+                api = self.pending_repair_api(removed=True)
+                self.clearing_race(api)
+                self.assertEqual(self.run_sync(api)[0], 0)
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 10}))
+                self.assertEqual(self.patches(api), [{"milestone": 10}, {"state": "closed"}])
+                self.assertLessEqual(len(api.calls), sync.MAX_REPAIR_REQUESTS)
+                # Once restored, a further run only finds the issue closed.
+                api.issues[1]["state"] = "open"
+                api.calls.clear()
+                self.assertEqual(self.run_sync(api)[0], 0)
+                self.assertEqual(self.patches(api), [{"state": "closed"}])
+
+    def test_a_racing_assignment_over_the_final_clearing_put_back_is_restored_on_retry(self):
+        for numbered in (False, True):
+            with self.subTest(numbered=numbered):
+                self.numbered = numbered
+                # The maintainer assigns, then removes, then assigns again while the sync restores.
+                api = self.final_race(lambda api: api.maintainer_clears(),
+                                      hooks=[(lambda m, p, d: m == "PATCH" and d == {"milestone": None},
+                                              lambda api: api.maintainer_assigns(10, "third", numbered))])
+                result, messages = self.run_sync(api)
+                self.assert_left_open(api, result, messages)
+                self.assertEqual(self.patches(api), [
+                    {"milestone": 4}, {"milestone": 8}, {"milestone": 9}, {"milestone": None}])
+                self.assertEqual(api.issues[1]["milestone"], None)
+                api.hooks.clear()
+                api.calls.clear()
+                self.assertEqual(self.run_sync(api)[0], 0)
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 10}))
+                self.assertEqual(self.patches(api), [{"milestone": 10}, {"state": "closed"}])
+                self.assertLessEqual(len(api.calls), sync.MAX_REPAIR_REQUESTS)
+
     def test_pending_repair_retries_every_request_budget_boundary(self):
         complete = self.pending_repair_api()
         self.assertEqual(self.run_sync(complete)[0], 0)
@@ -1473,6 +1538,10 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(sync.closing_issues(body), [4])
         self.assertEqual(sync.visible_body("Closes #1\x01\0", fence_mark="\x01"),
                          "Closes #1\ufffd\ufffd")
+
+    def test_mask_fences_leaves_inline_text_for_the_caller(self):
+        body = "a `#1` <!-- `x\n```\nCloses #3\n```\nb `#2`"
+        self.assertEqual(sync.mask_fences(body, "\x01"), "a `#1` <!-- `x\n\x01\n\x01\n\x01\nb `#2`")
 
     def test_keywords_case_boundaries_multiple_and_deduplication(self):
         self.assertEqual(sync.closing_issues(
