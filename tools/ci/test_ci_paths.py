@@ -889,6 +889,7 @@ class PathGateTests(unittest.TestCase):
         for test in (
             "tools/ci/test_check_pinned_source_links.py",
             "test/rendering/test_upload_budget_wiring.py",
+            "test/rendering/test_cave_flourish_world_reset_contract.py",
             "test/rendering/test_gl_name_scan_wiring.py",
             "test/tools/test_runtime_config_contract.py", "test/tools/check_profiler_contract.py",
             "test/tools/check_audio_shutdown_contract.py", "tools/ci/test_audio_propagation_metrics.py",
