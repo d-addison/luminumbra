@@ -1733,6 +1733,49 @@ TEST_F(DiagnosticViewportGl, ClosedIdleInvalidAndReplayRequestsNeverReadBack) {
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
+TEST(DiagnosticInspector, ClosedInspectorDropsAPendingReplayRequestOnEveryClosePath) {
+    // Replay views return from begin_frame before the live-capture admission, so the closed
+    // inspector cleanup must clear a pending request itself or execute would consume it.
+    for (const int view : {Pass::Overdraw, Pass::Wireframe}) {
+        for (const bool through_widget : {true, false}) {
+            SCOPED_TRACE(view);
+            SCOPED_TRACE(through_widget);
+            Pass pass;
+            auto& control = Pass::controls();
+            control = {};
+            control.enabled = true;
+            control.view = view;
+            control.inspector_open = true;
+            control.x = 4;
+            control.y = 4;
+            Pass::request_inspection(control);
+            ASSERT_TRUE(control.inspect_requested);
+            if (through_widget) {
+                Pass::close_inspector(control);
+                EXPECT_FALSE(control.inspect_requested);
+            } else {
+                // Any caller that only clears the flag gets the same result from the pass.
+                control.inspector_open = false;
+            }
+            EXPECT_FALSE(pass.begin_frame(RenderContext{}));
+            EXPECT_FALSE(control.inspect_requested);
+            control.inspector_open = true;
+            EXPECT_FALSE(pass.begin_frame(RenderContext{}));
+            EXPECT_FALSE(control.inspect_requested) << "reopening resurrected a closed request";
+            control = {};
+        }
+    }
+    const auto begin =
+        SourceSection("src/luminumbra_client/rendering/passes/DebugViewPass.cpp",
+                      "std::shared_ptr<DebugViewPass::Frame> DebugViewPass::begin_frame(",
+                      "void DebugViewPass::end_frame(");
+    const auto closed = begin.find("if (!control.inspector_open) {");
+    ASSERT_NE(closed, std::string::npos);
+    EXPECT_LT(closed, begin.find("if (geometry_requested())"));
+    EXPECT_LT(begin.find("control.inspect_requested = false;", closed),
+              begin.find("if (geometry_requested())"));
+}
+
 TEST_F(DiagnosticViewportGl, OutputResizeAndRenderScaleInvalidatePendingSelectionAndFrozenFrame) {
     for (const int resize_case : {0, 1, 2}) {
         InspectorReadbacks readbacks;

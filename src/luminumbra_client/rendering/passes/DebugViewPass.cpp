@@ -701,8 +701,10 @@ std::shared_ptr<DebugViewPass::Frame> DebugViewPass::begin_frame(const RenderCon
     }
     if (!control.inspector_open) {
         // Single pass-owned close path: no frozen preview, borrowed handle or retained AOV
-        // storage outlives the inspector, whichever caller closed it.
+        // storage outlives the inspector, whichever caller closed it. A pending request goes
+        // too: replay views return below, so the live-capture cleanup would never reach it.
         control.frozen = false;
+        control.inspect_requested = false;
         control.image_texture = control.zoom_texture = 0;
         if (m_snapshot) {
             m_snapshot->release_images();

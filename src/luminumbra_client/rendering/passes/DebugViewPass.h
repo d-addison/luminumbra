@@ -274,8 +274,14 @@ public:
     static constexpr bool replay_mode(int view) {
         return view == Wireframe || view == Overdraw;
     }
+    // An explicitly selected Overdraw view outranks the renderer's wireframe toggle: the toggle
+    // would otherwise replace the count replay with a wireframe mask and leave the overlay
+    // without its count source. Every other view keeps the toggle's wireframe replay.
+    static bool overdraw_selected() {
+        return controls().enabled && controls().view == Overdraw;
+    }
     static int geometry_view() {
-        return controls().wireframe ? Wireframe : controls().view;
+        return overdraw_selected() ? Overdraw : controls().wireframe ? Wireframe : controls().view;
     }
     static bool geometry_requested() {
         return controls().wireframe ||
@@ -334,7 +340,7 @@ public:
     void set_mode(int mode);
     int mode() const {
         const auto& control = controls();
-        if (control.wireframe) {
+        if (control.wireframe && !overdraw_selected()) {
             return Wireframe;
         }
         if (m_mode >= DrawId && (!control.enabled || m_mode > Overdraw)) {

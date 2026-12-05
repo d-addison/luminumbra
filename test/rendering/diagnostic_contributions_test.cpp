@@ -2230,8 +2230,11 @@ void CheckOverdrawReplay(const Draw& draw,
                          const std::array<GLuint, 7>& outputs,
                          const std::array<GLuint, 2>& arrays,
                          const std::array<std::array<float, 4>, 2>& samples,
-                         const std::array<float, 9>& triangle) {
+                         const std::array<float, 9>& triangle,
+                         bool wireframe_toggle) {
     auto& control = Pass::controls();
+    // The renderer's wireframe toggle must not displace an explicitly selected Overdraw view.
+    control.wireframe = wireframe_toggle;
     // N overlapping opaque quads: left half 0, right half N, including both sides
     // of the fixed cap. Every quad lies behind production depth and must still count.
     constexpr std::array<float, 18> quad = {
@@ -2254,6 +2257,13 @@ void CheckOverdrawReplay(const Draw& draw,
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         control.result = "Previous identity result";
         control.inspector_open = false;
+        // A request left pending by a flag-only close is dropped by the frame's begin_frame
+        // before the replay overlay can consume it.
+        control.inspect_requested = true;
+        control.x = 4;
+        control.y = 0;
+        EXPECT_FALSE(pass.begin_frame(ctx));
+        EXPECT_FALSE(control.inspect_requested);
         pass.execute(ctx);
         EXPECT_TRUE(control.result.empty());
         EXPECT_FALSE(control.inspect_requested);
@@ -2521,7 +2531,25 @@ void CheckRasterReplays(const Draw& draw,
                         outputs,
                         arrays,
                         samples,
-                        triangle);
+                        triangle,
+                        false);
+    CheckOverdrawReplay(draw,
+                        normal,
+                        uv_case,
+                        pass,
+                        ctx,
+                        gbuffer,
+                        fbo,
+                        vao,
+                        vbo,
+                        composite,
+                        opaque_depth,
+                        outputs,
+                        arrays,
+                        samples,
+                        triangle,
+                        true);
+    control.wireframe = false;
     // Restore the fixture and verify every production channel survived the wire and count replays.
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     for (std::size_t attachment = 0; attachment < channels.size(); ++attachment) {
@@ -2958,6 +2986,38 @@ TEST(DiagnosticContributions, ReplayAndExistingWireframeToggleAreOptInWithoutGlW
     EXPECT_EQ(pass.mode(), Pass::Wireframe);
     EXPECT_EQ(Pass::geometry_view(), Pass::Wireframe);
     EXPECT_TRUE(Pass::geometry_requested());
+    control = {};
+}
+
+TEST(DiagnosticContributions, SelectedOverdrawTakesPrecedenceOverTheWireframeToggle) {
+    Pass pass;
+    auto& control = Pass::controls();
+    control = {};
+    control.enabled = true;
+    control.wireframe = true;
+    control.view = Pass::Overdraw;
+    // The explicit Overdraw choice wins, so the replay and the overlay agree on the view.
+    EXPECT_EQ(Pass::geometry_view(), Pass::Overdraw);
+    EXPECT_EQ(pass.mode(), Pass::Overdraw);
+    EXPECT_TRUE(Pass::geometry_requested());
+    EXPECT_TRUE(Pass::replay_mode(Pass::geometry_view()));
+    // Every other combination keeps the toggle's wireframe replay.
+    for (const int view : {Pass::None, Pass::DrawId, Pass::ShadowCascade, Pass::Wireframe}) {
+        SCOPED_TRACE(view);
+        control.view = view;
+        EXPECT_EQ(Pass::geometry_view(), Pass::Wireframe);
+        EXPECT_EQ(pass.mode(), Pass::Wireframe);
+    }
+    // A stale Overdraw selection with diagnostics disabled does not override the toggle.
+    control.view = Pass::Overdraw;
+    control.enabled = false;
+    EXPECT_EQ(Pass::geometry_view(), Pass::Wireframe);
+    EXPECT_EQ(pass.mode(), Pass::Wireframe);
+    // Without the toggle the selection is unchanged.
+    control.enabled = true;
+    control.wireframe = false;
+    EXPECT_EQ(Pass::geometry_view(), Pass::Overdraw);
+    EXPECT_EQ(pass.mode(), Pass::Overdraw);
     control = {};
 }
 
