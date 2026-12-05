@@ -47,6 +47,32 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
             self.assertIn("EXPECT_EQ(saved.bytes(), bytes);", case)
             self.assertIn("owner->same_water_state(*surface)", case)
 
+    def test_legacy_water_equality_covers_every_water_field_the_migration_copies(self):
+        service = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
+            encoding="utf-8")
+        header = (ROOT / "src/luminumbra_common/world/Chunk.h").read_text(encoding="utf-8")
+        equal = body(service, "bool EqualLegacyWater(")
+        migrate = body(service, "void MigrateLegacyWaterColumns(")
+        compared = set(re.findall(r"lhs\.(\w+)", equal))
+        self.assertEqual(compared, set(re.findall(r"rhs\.(\w+)", equal)))
+        # Equal records keep the first representative and the migration copies it over the
+        # destination, so a copied field missing from the comparison is dropped silently.
+        copied = set(re.findall(r"destination\.(\w+)\s*(?:=|\.store\()", migrate))
+        render_counters = {"water_mesh_dirty_ticks"}
+        self.assertIn("water_rest_level", copied)
+        self.assertEqual(copied - compared, render_counters)
+        # A new water simulation member must be compared, or named here as derived.
+        start = header.index("// --- Water Simulation Data ---")
+        section = re.sub(r"//[^\n]*", "", header[start:header.index("static ChunkID calculate_id")])
+        declared = set()
+        for statement in section.split(";"):
+            statement = re.sub(r"\{[^}]*\}", "", statement).strip()
+            if statement:
+                declared.add(statement.split()[-1])
+        derived = {"water_src_mm", "water_mesh_generated"} | render_counters
+        self.assertLessEqual(derived, declared)
+        self.assertEqual(declared - derived, compared)
+
     def test_retention_uses_an_explicit_volume_and_releases_the_named_creation_handle(self):
         retention = body(self.journal, "static ScopedFile duplicate_file(")
         self.assertIn("::OpenFileById(volume.get(),", retention)
