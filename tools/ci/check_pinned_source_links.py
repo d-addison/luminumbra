@@ -15,18 +15,17 @@ Commands aimed at that repository drop the caller's repository-selection variabl
 (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...), bind GIT_DIR to it explicitly and run
 from the checked clone's directory, so relative transport paths (core.sshCommand,
 credential helpers, certificate files) resolve as they do in the clone. The clone's
-effective transport settings (credentials, proxies, certificates; the selected remote's
-proxy and upload-pack renamed to origin's) are compared with what the scratch repository
-reads by itself: what it already inherits from system and global files is not copied again,
-and everything else (repository, worktree and command scope, and includes whose gitdir,
-onbranch or hasconfig condition only the clone meets) is replayed once. Config values are
-never printed.
+effective transport listing (credentials, proxies, certificates; the selected remote's
+proxy and upload-pack renamed to origin's) is replayed once at command scope. The scratch
+repository reads no system or global configuration: every scope, include and conditional
+include is resolved by Git in the clone, and the full transport listing is replayed in
+Git's own order, empty resets included, so Git sees exactly the clone's sequence. Config
+values are never printed.
 Object probes never fetch implicitly, including in partial clones.
 Every path handed to Git is a literal pathspec, never a glob or magic pattern.
 """
 
 import argparse
-from collections import Counter
 from dataclasses import dataclass
 import errno
 import os
@@ -115,9 +114,10 @@ def git(root, *arguments, network=False, alternate=None, config=(), scratch=Fals
     scratch=True is for the temporary store: every repository-selection variable
     of the caller (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY,
     GIT_COMMON_DIR, config injection, ...) is dropped and GIT_DIR is bound to
-    root, so nothing can redirect those commands into the checked clone. cwd is
-    the directory the process runs in, which decides what relative paths in the
-    configuration mean; it defaults to root.
+    root, so nothing can redirect those commands into the checked clone. System
+    and global configuration files are disabled; transport settings are replayed
+    from the clone instead. cwd is the directory the process runs in, which
+    decides how relative configuration paths resolve; it defaults to root.
     """
     environment = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
     # Link paths are names, never patterns: a directory called "*" or ":(top)x" must
@@ -131,6 +131,13 @@ def git(root, *arguments, network=False, alternate=None, config=(), scratch=Fals
         for name in [name for name in environment if name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
             del environment[name]
         environment["GIT_DIR"] = str(root)
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = os.devnull
+        environment["GIT_CONFIG_SYSTEM"] = os.devnull
+        # Keep HOME and XDG_CONFIG_HOME for SSH keys, ~ paths and credential stores.
+        # Git before 2.32 ignores GIT_CONFIG_GLOBAL: inherited global values then
+        # come first, and the full replay restores single values and empty resets.
+        # At worst, a multivalued entry is duplicated on those older versions.
     if not network:
         # Older Git ignores GIT_NO_LAZY_FETCH; block transports for probes too.
         environment["GIT_ALLOW_PROTOCOL"] = "none"
@@ -156,9 +163,9 @@ class ScratchStore:
     probes read this store as an alternate, and close() deletes it.
     """
 
-    # Transport settings of the checked clone (credentials, proxies) that a fresh
-    # repository would otherwise lack; the values travel by environment, not argv.
-    TRANSPORT = re.compile(r"^(http\.|credential\.|protocol\.|core\.sshcommand$)")
+    # Replay the clone's transport settings from every scope in order, since the
+    # scratch store reads no system/global files. Values travel by environment, not argv.
+    TRANSPORT = re.compile(r"^(http\.|credential\.|protocol\.|core\.(sshcommand|askpass|gitproxy)$|ssh\.variant$)")
     # Per-remote transport settings; they are copied to the scratch repository's origin.
     REMOTE_TRANSPORT = frozenset(("proxy", "proxyauthmethod", "uploadpack"))
 
@@ -173,6 +180,7 @@ class ScratchStore:
 
     def _git(self, *arguments, **options):
         # Run from the checked clone so relative paths in its settings keep their meaning.
+        # System/global files are disabled; fetch supplies the clone's transport listing.
         return git(self.path, *arguments, scratch=True, cwd=self.root, **options)
 
     def _open(self):
@@ -210,27 +218,14 @@ class ScratchStore:
                 yield "remote.origin." + key[len(prefix):], value
 
     def _transport_config(self):
-        """Effective transport settings of the clone that the scratch repository lacks.
+        """The clone's full ordered transport listing, for replay at command scope.
 
         The clone's effective configuration (every scope, conditional includes and
-        worktree configuration resolved by Git itself, no scope reporting needed) is
-        compared with what the scratch repository reads for itself. Whatever the
-        scratch repository already inherits, from system or global files or from
-        includes that match both repositories, is skipped, one occurrence per
-        occurrence, so multivalued settings such as http.extraHeader are never applied
-        twice. Everything else is replayed in the clone's order: repository-level
-        settings, includes whose condition (gitdir, onbranch, hasconfig) only the clone
-        satisfies, and per-remote settings of the selected remote from any scope.
+        worktree configuration resolved by Git itself, no scope reporting needed)
+        is replayed once, including empty resets. The scratch repository reads no
+        system/global files, so inherited and clone-only entries keep their order.
         """
-        wanted = self._transport(git(self.root, "config", "-z", "--list"), self.remote)
-        inherited = Counter(self._transport(self._git("config", "-z", "--list"), "origin"))
-        config = []
-        for pair in wanted:
-            if inherited[pair] > 0:
-                inherited[pair] -= 1
-            else:
-                config.append(pair)
-        return config
+        return list(self._transport(git(self.root, "config", "-z", "--list"), self.remote))
 
     def fetch(self, commit):
         """Fetch one commit and its trees; True only when Git reports success."""
