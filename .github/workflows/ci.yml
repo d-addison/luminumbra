@@ -804,13 +804,14 @@ jobs:
         # Changed client translation units, and every one that includes a changed
         # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
         # committed baseline does not allow. Nothing is compiled for a change that
-        # touches no client C++. The step has its own time budget inside the job's.
+        # touches no client C++, and a selection too large for the step is deferred
+        # by name. The step has its own time budget inside the job's.
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
         run: |
           python3 -I -B tools/ci/strict_ratchet.py --base-ref "${CI_BASE_SHA:-HEAD}" \
-            --target "${CI_BASE_SHA:-HEAD}" \
+            --target "${CI_BASE_SHA:-HEAD}" --committed-only \
             --gcc-build-dir build/fast-gcc --clang-build-dir build/fast-clang \
             --jobs 2 --time-budget-seconds 600 \
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"

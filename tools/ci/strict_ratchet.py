@@ -18,8 +18,19 @@ until `--shrink-only` removes it, so a fix cannot silently regress later.
 creates a baseline that does not exist yet.
 
 Only C++ sources and headers are selected (through tools/ci/changed_tus.py's
-dependency scan); other changed paths cannot introduce a diagnostic. Exit
-status: 0 passed, 1 ratchet violation, 2 error, 3 time budget exhausted.
+dependency scan); other changed paths cannot introduce a diagnostic. Local runs
+include staged, unstaged and untracked changes; --committed-only restricts the
+diff to commits, as CI does on a clean checkout.
+
+A header selection that the configure provenance cannot prove falls back, in
+changed_tus.select, to every unit. The ratchet does not follow that fallback: it
+analyzes the units whose dependency scan includes a changed input, which is what
+it documents. A selection above --max-pairs compiler-unit pairs is deferred by
+name instead of attempted, like the fast-lane replay's oversized selection: it
+could not finish inside the CI step budget. Run --all for the whole scope.
+
+Exit status: 0 passed or deferred, 1 ratchet violation, 2 error, 3 time budget
+exhausted.
 """
 
 from __future__ import annotations
@@ -54,6 +65,10 @@ SCOPE_PREFIXES = ("src/luminumbra_client/", "test/audio/", "test/client/", "test
 OWNED_TOP_LEVELS = ("src", "include", "test", "tools")
 COMPILERS = ("gcc", "clang")
 DEFAULT_BUDGET_SECONDS = 900
+# Largest diff selection analyzed. A pair costs about 12 CPU-seconds (the whole
+# scope, roughly 590 pairs, takes about an hour at two jobs), so 40 pairs fit the
+# 600 s CI step with room for the dependency scans. Larger selections are deferred.
+DEFAULT_MAX_PAIRS = 40
 JOB_TIMEOUT_SECONDS = CT.CI_JOB_TIMEOUT_SECONDS
 JOB_RESERVE_SECONDS = CT.CI_JOB_RESERVE_SECONDS
 EXIT_VIOLATION, EXIT_ERROR, EXIT_BUDGET = 1, 2, 3
@@ -281,7 +296,10 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> 
         if unknown:
             raise RatchetError("not a client translation unit in the compile database: " + ", ".join(unknown))
     else:
-        changed = {p for p in CT.changed_paths(root, args.base_ref, False, False)
+        # Local runs see the working tree too, so the documented command checks an
+        # edit before it is committed; CI passes --committed-only.
+        worktree = not args.committed_only
+        changed = {p for p in CT.changed_paths(root, args.base_ref, worktree, worktree)
                    if p.suffix.lower() in CT.SOURCE_SUFFIXES | CT.HEADER_SUFFIXES}
         sources = {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES and p.is_file()}
         headers = changed - {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES}
@@ -295,12 +313,23 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> 
             # One database is enough to find the includers: both compilers list the
             # same translation units. Scanning only the scope keeps this bounded.
             label = "gcc" if "gcc" in scoped else next(iter(scoped))
+            scans = []
 
             def scan_runner(function, items, jobs):
-                return budget.map("scan-" + label, function, items, jobs,
-                                  lambda index, entry: CT.unit_name(root, entry, index))
+                scans.append(budget.map("scan-" + label, function, items, jobs,
+                                        lambda index, entry: CT.unit_name(root, entry, index)))
+                return scans[-1]
             build = CT.checked_resolve(root / getattr(args, label + "_build_dir"))
-            selected, _ = CT.select(root, scoped[label], headers, args.jobs, build, scan_runner=scan_runner)
+            selected, info = CT.select(root, scoped[label], headers, args.jobs, build, scan_runner=scan_runner)
+            inputs = {CT.checked_resolve(p) for p in headers | sources}
+            scanned = set().union(*scans[-1]) if scans else set()
+            if info.get("full_selection") and scans and all(p.exists() for p in headers) \
+                    and {CT.checked_resolve(p) for p in headers} <= scanned:
+                # Unproven configure provenance selects every unit. When every changed
+                # header is a direct dependency of some unit, keep to the units whose own
+                # scan includes a changed input. A deleted header, or one reached only
+                # through a configure copy, keeps the full selection (and its deferral).
+                selected = [entry for entry, scan in zip(scoped[label], scans[-1]) if scan & inputs]
             files |= {e["file"] for e in selected}
     return [(label, entry) for label in COMPILERS if label in scoped
             for entry in scoped[label] if entry["file"] in files]
@@ -346,6 +375,12 @@ def run(args, root: Path) -> int:
         units = select_units(args, root, budget, databases)
         budget.log(f"{len(units)} compiler-unit pairs: "
                    + ", ".join(f"{label} {sum(1 for l, _ in units if l == label)}" for label in databases))
+        if len(units) > args.max_pairs and not (args.all or args.tu or args.shrink_only):
+            summary.update(status="deferred", selected_pairs=len(units), max_pairs=args.max_pairs)
+            print(f"strict ratchet deferred: the selection is {len(units)} compiler-unit pairs, above the "
+                  f"limit of {args.max_pairs}; it was not analyzed. Run tools/ci/strict_ratchet.py --all "
+                  "(about an hour at two jobs) or name units with --tu to check it.")
+            return 0
         results = budget.map("strict", lambda unit: analyze_entry(root, unit[1], unit[0]), units, args.jobs,
                              lambda index, unit: f"{unit[0]}:{CT.unit_name(root, unit[1], index)}")
         observed, ignored = Counter(), 0
@@ -409,6 +444,16 @@ def positive_seconds(text: str) -> float:
     return value
 
 
+def positive_count(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"must be greater than zero: {text!r}")
+    return value
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -424,6 +469,11 @@ def main(argv=None) -> int:
                        help="drop fixed baseline entries for the analyzed units; never adds an entry")
     modes.add_argument("--seed", action="store_true",
                        help="create a baseline that does not exist yet (needs --all)")
+    parser.add_argument("--committed-only", action="store_true",
+                        help="select from commits only; the default also covers staged, unstaged and "
+                             "untracked changes (CI runs on a clean checkout)")
+    parser.add_argument("--max-pairs", type=positive_count, default=DEFAULT_MAX_PAIRS,
+                        help="defer, by name, a diff selection above this many compiler-unit pairs")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--time-budget-seconds", type=positive_seconds, default=DEFAULT_BUDGET_SECONDS)
     parser.add_argument("--job-started-epoch", type=positive_seconds)

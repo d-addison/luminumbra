@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -21,6 +22,7 @@ SPEC = importlib.util.spec_from_file_location("strict_ratchet", ROOT / "tools/ci
 sr = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sr)
 
+REAL_SELECT = sr.CT.select  # RunTests replaces select; the selection tests restore the real one.
 TU = "src/luminumbra_client/audio/Player.cpp"
 HEADER = "src/luminumbra_client/audio/Player.h"
 OTHER = "src/luminumbra_client/rendering/Draw.cpp"
@@ -248,15 +250,17 @@ class RunTests(unittest.TestCase):
         self.compiled: list[str] = []
         self.changed: set[Path] = set()
         self.selected: list[Path] = []
-        entries = {label: [{"file": path, "directory": self.root / "build/seed",
-                            "arguments": [f"/usr/bin/{'g++' if label == 'gcc' else 'clang++'}", str(path)]}
-                           for path in (self.other, self.tu)] for label in sr.COMPILERS}
+        self.changed_calls: list[tuple[bool, bool]] = []
+        entries = self.entries = {label: [{"file": path, "directory": self.root / "build/seed",
+                                           "arguments": [f"/usr/bin/{'g++' if label == 'gcc' else 'clang++'}",
+                                                         str(path)]}
+                                          for path in (self.other, self.tu)] for label in sr.COMPILERS}
         self.patches = [
             mock.patch.object(sr.CT, "read_database",
                               side_effect=lambda root, build: entries["gcc" if build.name == "gcc" else "clang"]),
             mock.patch.object(sr.CT, "replay_arguments", side_effect=lambda entry: list(entry["arguments"])),
             mock.patch.object(sr.CT, "execute", side_effect=self.fake_execute),
-            mock.patch.object(sr.CT, "changed_paths", side_effect=lambda *args: set(self.changed)),
+            mock.patch.object(sr.CT, "changed_paths", side_effect=self.fake_changed_paths),
             mock.patch.object(sr.CT, "select", side_effect=self.fake_select),
         ]
         for patch in self.patches:
@@ -270,6 +274,10 @@ class RunTests(unittest.TestCase):
         self.compiled.append(f"{Path(command[0]).name}:{source.relative_to(self.root).as_posix()}")
         return SimpleNamespace(stdout="", stderr=self.output.get(source.relative_to(self.root).as_posix(), ""),
                                returncode=0)
+
+    def fake_changed_paths(self, root, base_ref, worktree=True, include_untracked=True):
+        self.changed_calls.append((worktree, include_untracked))
+        return set(self.changed)
 
     def fake_select(self, root, entries, changed, jobs=2, build_dir=None, scan_runner=None, scan_full=True):
         self.assertTrue(changed <= {self.header})
@@ -422,6 +430,103 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, sr.EXIT_BUDGET)
         self.assertIn("time budget", err)
 
+
+    def real_selection(self, consumers):
+        """Use the real changed_tus.select with the repository's real provenance gap.
+
+        The root CMakeLists.txt uses commands the provenance reader does not model,
+        so every header edit reports unresolved configure/copy relationships.
+        """
+        def dependencies(entry):
+            found = {entry["file"]}
+            if entry["file"] in consumers:
+                found.add(self.header)
+            return found
+        return [mock.patch.object(sr.CT, "select", REAL_SELECT),
+                mock.patch.object(sr.CT, "dependencies", side_effect=dependencies),
+                mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True))]
+
+    def run_with(self, patches, *extra):
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            return self.main(*extra, tu=None)
+
+    def test_header_with_unproven_provenance_analyzes_only_its_consumers(self):
+        self.write_baseline(Counter())
+        self.changed = {self.header}
+        code, out, _ = self.run_with(self.real_selection({self.tu}))
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.compiled), [f"clang++:{TU}", f"g++:{TU}"])
+        self.assertIn("2 compiler-unit pairs analyzed", out)
+
+    def test_a_header_no_unit_scans_directly_keeps_the_full_selection(self):
+        # A header reached only through a configure copy is in no raw scan; the
+        # consumer-only narrowing would analyze nothing, so the full selection stays.
+        self.write_baseline(Counter())
+        self.changed = {self.header}
+        code, out, _ = self.run_with(self.real_selection(set()), "--max-pairs", "1")
+        self.assertEqual((code, self.compiled), (0, []))
+        self.assertIn("deferred", out)
+        self.assertNotIn("0 compiler-unit pairs", out)
+
+    def test_consumer_selection_keeps_the_ratchet_strict(self):
+        self.write_baseline(Counter())
+        self.changed = {self.header}
+        self.violation()
+        code, _, err = self.run_with(self.real_selection({self.tu}))
+        self.assertEqual(code, sr.EXIT_VIOLATION)
+        self.assertIn(f"{TU} [gcc] {TU} -Wshadow", err)
+
+    def test_oversized_header_selection_is_deferred_by_name_not_attempted(self):
+        self.write_baseline(Counter())
+        consumers = set()
+        for label in sr.COMPILERS:
+            for index in range(sr.DEFAULT_MAX_PAIRS):
+                path = self.root / f"src/luminumbra_client/audio/Unit{index}.cpp"
+                path.write_text("// clean\n", encoding="utf-8")
+                consumers.add(path)
+                self.entries[label].append({"file": path, "directory": self.root / "build/seed",
+                                            "arguments": ["/usr/bin/x++", str(path)]})
+        self.changed = {self.header}
+        code, out, err = self.run_with(self.real_selection(consumers))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.compiled, [])
+        self.assertIn("strict ratchet deferred", out)
+        self.assertIn(f"{2 * sr.DEFAULT_MAX_PAIRS} compiler-unit pairs", out)
+        self.assertIn("--all", out)
+        self.assertNotIn("time budget exhausted", err)
+
+    def test_the_pair_limit_is_adjustable_and_deferral_never_hides_a_bounded_selection(self):
+        self.write_baseline(Counter())
+        self.changed = {self.header}
+        code, out, _ = self.run_with(self.real_selection({self.tu}), "--max-pairs", "1")
+        self.assertEqual((code, self.compiled), (0, []))
+        self.assertIn("deferred", out)
+        code, out, _ = self.run_with(self.real_selection({self.tu}), "--max-pairs", "2")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.compiled), 2)
+        self.assertNotIn("deferred", out)
+
+    def test_explicit_whole_scope_and_named_runs_are_never_deferred(self):
+        self.write_baseline(Counter())
+        self.assertEqual(self.main("--all", "--max-pairs", "1")[0], 0)
+        self.assertEqual(len(self.compiled), 4)
+        self.compiled.clear()
+        self.assertEqual(self.main("--max-pairs", "1")[0], 0)
+        self.assertEqual(len(self.compiled), 2)
+
+    def test_invalid_pair_limit_is_refused(self):
+        for value in ("0", "-3", "many"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                sr.main(["--root", str(self.root), "--max-pairs", value])
+
+    def test_local_runs_include_uncommitted_changes_and_ci_does_not(self):
+        self.write_baseline(Counter())
+        self.main(tu=None)
+        self.main("--committed-only", tu=None)
+        self.assertEqual(self.changed_calls, [(True, True), (False, False)])
+
     def test_baseline_growth_over_the_target_is_refused(self):
         self.write_baseline(Counter({(TU, "gcc", TU, "shadow"): 1}))
         run = lambda *args: subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
@@ -454,6 +559,59 @@ class RunTests(unittest.TestCase):
         entry = {"file": self.tu, "directory": self.root, "arguments": ["clang++", "-w", str(self.tu)]}
         with self.assertRaises(sr.RatchetError):
             sr.strict_command(entry, "clang")
+
+
+class WorkingTreeSelectionTests(unittest.TestCase):
+    """The documented local command must see an edit before it is committed."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.git("init", "--quiet", "-b", "main")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+        for relative in (TU, HEADER):
+            (self.root / relative).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / relative).write_text("// clean\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "base")
+        (self.root / "build").mkdir()
+        self.entry = {"file": self.root / TU, "directory": self.root / "build",
+                      "arguments": ["/usr/bin/g++", str(self.root / TU)]}
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+
+    def selected(self, committed_only, base_ref="HEAD"):
+        args = SimpleNamespace(all=False, tu=[], base_ref=base_ref, committed_only=committed_only,
+                               jobs=1, gcc_build_dir=Path("build"), clang_build_dir=None)
+        budget = sr.Budget(60, time.monotonic())
+        with mock.patch.object(sr.CT, "dependencies", side_effect=lambda e: {e["file"], self.root / HEADER}), \
+                mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            units = sr.select_units(args, self.root, budget, {"gcc": [self.entry]})
+        return [(label, entry["file"].relative_to(self.root).as_posix()) for label, entry in units]
+
+    def test_an_unstaged_header_edit_is_analyzed_locally(self):
+        (self.root / HEADER).write_text("// edited\n", encoding="utf-8")
+        self.assertEqual(self.selected(False), [("gcc", TU)])
+
+    def test_a_staged_source_edit_is_analyzed_locally(self):
+        (self.root / TU).write_text("// edited\n", encoding="utf-8")
+        self.git("add", TU)
+        self.assertEqual(self.selected(False), [("gcc", TU)])
+
+    def test_committed_only_ignores_the_working_tree(self):
+        (self.root / HEADER).write_text("// edited\n", encoding="utf-8")
+        self.assertEqual(self.selected(True), [])
+
+    def test_a_committed_edit_is_analyzed_either_way(self):
+        self.git("checkout", "--quiet", "-b", "topic")
+        (self.root / HEADER).write_text("// edited\n", encoding="utf-8")
+        self.git("commit", "--quiet", "-am", "edit")
+        for committed_only in (False, True):
+            self.assertEqual(self.selected(committed_only, "main"), [("gcc", TU)])
 
 
 class ScopeTests(unittest.TestCase):
