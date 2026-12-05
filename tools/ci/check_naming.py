@@ -478,6 +478,10 @@ def compare(observed: Counter, allowed: Counter) -> list[str]:
     for (rule, path, name), count in sorted((observed - allowed).items()):
         errors.append(f"new {rule}: {path}: {name} (x{count}); see docs/development/naming.md")
     for (rule, path, name), count in sorted((allowed - observed).items()):
+        # Transition: CI runs the base revision's checker, which does not know a
+        # new exception yet, so the entry stays until this checker is the base.
+        if rule == "file-casing" and path in CASING_EXCEPTIONS:
+            continue
         errors.append(f"stale baseline {rule}: {path}: {name} (x{count}); run "
                       "tools/ci/check_naming.py --shrink-only")
     return errors
