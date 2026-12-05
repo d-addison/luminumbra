@@ -804,8 +804,10 @@ jobs:
         # Changed client translation units, and every one that includes a changed
         # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
         # committed baseline does not allow. Nothing is compiled for a change that
-        # touches no client C++, and a selection too large for the step is deferred
-        # by name. The step has its own time budget inside the job's.
+        # touches no client C++. A selection too large for the step analyzes a
+        # bounded subset and then fails as deferred, unless a committed override
+        # accepts that exact selection. The step has its own time budget inside the
+        # job's.
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
