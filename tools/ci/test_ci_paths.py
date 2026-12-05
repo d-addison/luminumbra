@@ -1095,6 +1095,8 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 self.assertNotEqual(code, 0, out)
                 self.assertIn("SyntaxError" if name == "invalid.py" else "No such file", out)
 
+    @unittest.skipUnless(hasattr(sys.flags, "safe_path"),
+                         "sys.flags.safe_path and PYTHONSAFEPATH need Python 3.11+")
     def test_break_launcher_preserves_safe_path(self):
         command = self.script("test_safe_path.py", (
             "import json, pathlib, sys\n"
