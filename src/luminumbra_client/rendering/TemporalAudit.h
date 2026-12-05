@@ -3,11 +3,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace Luminumbra::Filesystem {
+class VerifiedFileInput;
+}
 
 namespace Luminumbra::Rendering {
 
@@ -161,7 +166,10 @@ public:
     // lowercase ASCII leaves beginning "frame-<frame_index>."; at most 12 nonempty payloads,
     // each <= 128 MiB, within the already admitted aggregate frame reservation.
     // Hashes come from the same verified open handle as the payload bytes.
-    // All captures and the manifest must share one immutable directory.
+    // All captures and the manifest must share one immutable directory. The first
+    // acknowledgement retains an open handle to that directory. Later acknowledgements
+    // and the manifest must name the same directory object (not merely the same path
+    // spelling), and payloads are read relative to the retained handle.
     // Failure is sticky; no files are created by capture acknowledgement.
     bool acknowledgeCaptureFiles(std::uint64_t actual_tick,
                                  const std::filesystem::path& directory,
@@ -212,7 +220,9 @@ private:
     std::uint32_t attempts_ = 0;
     // At most kTemporalMaxFrames entries, each containing at most 12 payloads.
     std::vector<std::vector<Payload>> payloads_;
-    std::filesystem::path payload_directory_;
+    // Open handle to the first acknowledged capture directory. Copies of a sequence
+    // share it; it is only read after being bound.
+    std::shared_ptr<const Filesystem::VerifiedFileInput> payload_directory_;
 };
 
 } // namespace Luminumbra::Rendering
