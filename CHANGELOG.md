@@ -2,6 +2,7 @@
 
 ## v0.3.2 — in preparation
 
+- Refuse scheduled-weather recording and lockstep workloads that LREC1 versions 7/8 cannot reconstruct, and reject non-default workload options during scheduled playback (issue #1152).
 - Prewarm the luminance meter program and reduction buffer during world entry so enabling metered exposure later avoids a shader compile hitch (issue #1416).
 - Stream plain-JSON terrain snapshot samples into native arrays while preserving fallback decoding and complete-load validation.
 - Make terminal Hello refusals stop input admission and simulation while allowing pending connected handshakes to retry.

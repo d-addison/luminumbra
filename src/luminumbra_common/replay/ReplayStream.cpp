@@ -45,6 +45,23 @@
 #include "world/SurfaceWorkBudget.h"
 
 namespace Luminumbra::Replay {
+std::string_view UnsupportedScheduledWorkload(const world::AuthorityBootDescriptor& workload) {
+    const world::AuthorityBootDescriptor defaults;
+    if (workload.avatar_count != defaults.avatar_count)
+        return "avatars";
+    if (workload.ecology_roster != defaults.ecology_roster)
+        return "ecology roster";
+    if (workload.planted_roster != defaults.planted_roster)
+        return "planted roster";
+    if (workload.moving_anchor != defaults.moving_anchor)
+        return "moving anchor";
+    if (workload.water_smoke != defaults.water_smoke)
+        return "water smoke";
+    if (workload.parked_bytes_limit != defaults.parked_bytes_limit)
+        return "parked bytes limit";
+    return {};
+}
+
 world::AuthorityBootDescriptor CaptureReplayBoot(const world::GameSession& session,
                                                  std::uint32_t seed,
                                                  const world::WorldCalendar& calendar,
@@ -100,6 +117,11 @@ ReplayHeader CaptureReplayHeader(const world::GameSession& session,
     header.system_config_identity = session.SystemConfigIdentity();
     header.preset_content_hash = session.PresetContentHash();
     if (const auto* schedule = session.GetWeatherSchedule()) {
+        if (const auto unsupported = UnsupportedScheduledWorkload(workload); !unsupported.empty()) {
+            throw std::invalid_argument("Scheduled weather recordings cannot record " +
+                                        std::string(unsupported) +
+                                        ": the schedule-only replay header cannot reconstruct it");
+        }
         header.version = kLrec1WeatherVersion;
         header.weather_schedule = schedule->canonical_bytes();
     } else {

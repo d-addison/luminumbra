@@ -6,6 +6,8 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "../ServerCliOptions.h"
@@ -24,6 +26,17 @@
 #include <nlohmann/json_fwd.hpp>
 
 namespace {
+std::string_view UnsupportedScheduledOption(const ServerCliOptions& options) {
+    Luminumbra::world::AuthorityBootDescriptor workload;
+    workload.avatar_count = static_cast<std::uint32_t>(options.avatars);
+    workload.ecology_roster = options.ecology_roster;
+    workload.planted_roster = options.planted_roster;
+    workload.moving_anchor = options.moving;
+    workload.water_smoke = options.water_smoke;
+    workload.parked_bytes_limit = options.parked_bytes_limit;
+    return Luminumbra::Replay::UnsupportedScheduledWorkload(workload);
+}
+
 bool ReadPresetInput(const ServerCliOptions& options,
                      const std::filesystem::path& path,
                      nlohmann::json& source) {
@@ -111,11 +124,34 @@ Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOpti
     return config;
 }
 
+std::string ScheduledWorkloadRefusal(const ServerCliOptions& options) {
+    if (options.weather_schedule) {
+        if (const auto unsupported = UnsupportedScheduledOption(options); !unsupported.empty()) {
+            return "Scheduled weather recordings cannot record " + std::string(unsupported) +
+                   ": the schedule-only replay header cannot reconstruct it.";
+        }
+    }
+    return {};
+}
+
+std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
+                                     const Luminumbra::Replay::ReplayHeader& header) {
+    if (Luminumbra::Replay::WeatherVersion(header.version)) {
+        if (const auto unsupported = UnsupportedScheduledOption(options); !unsupported.empty()) {
+            return "Cannot apply " + std::string(unsupported) +
+                   ": a scheduled recording only reconstructs the default workload.";
+        }
+    }
+    return {};
+}
+
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,
                        const Luminumbra::Replay::ReplayHeader& header) {
     namespace fs = std::filesystem;
     using Luminumbra::world::TerrainPresetUse;
+    if (!ScheduledWorkloadRefusal(options, header).empty())
+        return std::nullopt;
     // Keep the new-world 4 KiB seed bound before hashing or replacing the input.
     if (header.seed_string.size() > Luminumbra::Persistence::SavedInputLimits::kWorldSeedBytes)
         return std::nullopt;
