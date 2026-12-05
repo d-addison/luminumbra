@@ -39,6 +39,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include "luminumbra_server/HeavyComparison.h"
@@ -694,6 +695,213 @@ TEST_F(WorldOpenRefusal, NumericAndEmptyNewSeedsKeepTheirExistingBehavior) {
         }
         ASSERT_TRUE(session.LoadWorld(metadata.worldId)) << session.GetWorldOpenError();
         EXPECT_EQ(static_cast<std::uint32_t>(session.GetWorldSystem()->get_seed()), expected);
+    }
+}
+
+class TerrainMesherRevision : public WorldOpenRefusal {
+protected:
+    static void AddTriangle(Chunk& chunk, bool water) {
+        auto& vertices = water ? chunk.water_mesh_vertices : chunk.mesh_vertices;
+        auto& indices = water ? chunk.water_mesh_indices : chunk.mesh_indices;
+        for (int corner = 0; corner < 3; ++corner) {
+            vertices.push_back({.position = Vec3(static_cast<float>(corner), 1.0f, 0.0f),
+                                .normal = Vec3(0.0f, 1.0f, 0.0f),
+                                .material_id = 1});
+            indices.push_back(static_cast<std::uint32_t>(corner));
+        }
+    }
+
+    // Replaces the fixture's chunk with a Ready chunk that carries persisted render buffers.
+    void SaveReadyChunk(bool terrain_mesh) {
+        fs::remove_all(save / "chunks");
+        WorldStreamingState state;
+        auto chunk = state.get_or_create_chunk(IVec3(0, 0, 0));
+        chunk->sdf_data.assign(static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) *
+                                   (CHUNK_SIZE_Z + 1),
+                               1.0f);
+        chunk->heightmap_data.assign(
+            static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1), 8.0f);
+        chunk->mark_sdf_loaded_or_edited();
+        if (terrain_mesh) {
+            AddTriangle(*chunk, false);
+        }
+        AddTriangle(*chunk, true);
+        chunk->set_state(ChunkState::Ready);
+        ASSERT_TRUE(WorldSaveService{}.save_world(state, save));
+    }
+
+    void SetStoredRevision(const nlohmann::json& value) {
+        auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
+        if (value.is_null()) {
+            metadata.erase("terrainMesherRevision");
+        } else {
+            metadata["terrainMesherRevision"] = value;
+        }
+        Write(save / "world_info.json", metadata.dump());
+    }
+
+    std::shared_ptr<Chunk> LoadFixtureChunk(GameSession& session) {
+        session.SetRootPath(RootString());
+        session.SetJobSystem(&jobs);
+        session.SetActiveRegionsEnabled(false);
+        if (!session.LoadWorld("fixture")) {
+            return nullptr;
+        }
+        for (const auto& chunk : session.GetWorldSystem()->snapshot_streamed_chunks()) {
+            if (chunk->get_coords() == IVec3(0, 0, 0)) {
+                return chunk;
+            }
+        }
+        return nullptr;
+    }
+
+    void ExpectQueuedForRemesh(const Chunk& chunk) {
+        EXPECT_TRUE(chunk.mesh_vertices.empty());
+        EXPECT_TRUE(chunk.mesh_indices.empty());
+        EXPECT_EQ(chunk.get_state(), ChunkState::Idle);
+        EXPECT_EQ(chunk.pending_lod.load(), -1);
+        EXPECT_EQ(chunk.current_lod.load(), -1);
+        EXPECT_FALSE(chunk.has_collision.load());
+        // The authority the remesh is built from is untouched.
+        EXPECT_FALSE(chunk.sdf_data.empty());
+        EXPECT_FALSE(chunk.heightmap_data.empty());
+        // Water meshes come from a separate generator and are not versioned.
+        EXPECT_EQ(chunk.water_mesh_vertices.size(), 3u);
+        EXPECT_EQ(chunk.water_mesh_indices.size(), 3u);
+    }
+};
+
+TEST_F(TerrainMesherRevision, AbsentRevisionDropsPersistedTerrainMeshAndQueuesRemesh) {
+    SaveReadyChunk(true);
+    SetStoredRevision(nullptr);
+    GameSession session;
+    const auto chunk = LoadFixtureChunk(session);
+    ASSERT_NE(chunk, nullptr) << session.GetWorldOpenError();
+    EXPECT_EQ(session.GetMetadata().terrainMesherRevision, 0u);
+    ExpectQueuedForRemesh(*chunk);
+}
+
+TEST_F(TerrainMesherRevision, OlderRevisionDropsPersistedTerrainMeshAndQueuesRemesh) {
+    SaveReadyChunk(true);
+    SetStoredRevision(0);
+    GameSession session;
+    const auto chunk = LoadFixtureChunk(session);
+    ASSERT_NE(chunk, nullptr) << session.GetWorldOpenError();
+    ExpectQueuedForRemesh(*chunk);
+}
+
+TEST_F(TerrainMesherRevision, StaleReadyChunkWithEmptyMeshIsQueuedForRemesh) {
+    // A boundary-hole chunk was published Ready with no geometry: it must rebuild too.
+    SaveReadyChunk(false);
+    SetStoredRevision(nullptr);
+    GameSession session;
+    const auto chunk = LoadFixtureChunk(session);
+    ASSERT_NE(chunk, nullptr) << session.GetWorldOpenError();
+    ExpectQueuedForRemesh(*chunk);
+}
+
+TEST_F(TerrainMesherRevision, NewerRevisionIsHandledAsStaleWithoutRefusing) {
+    SaveReadyChunk(true);
+    SetStoredRevision(Luminumbra::World::MarchingCubes::kTerrainMesherRevision + 1);
+    GameSession session;
+    const auto chunk = LoadFixtureChunk(session);
+    ASSERT_NE(chunk, nullptr) << session.GetWorldOpenError();
+    ExpectQueuedForRemesh(*chunk);
+    // A later save never claims more than this build produced.
+    ASSERT_TRUE(session.SaveWorld());
+    const auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
+    ASSERT_TRUE(metadata.contains("terrainMesherRevision"));
+    EXPECT_EQ(metadata.at("terrainMesherRevision"),
+              static_cast<std::uint32_t>(Luminumbra::World::MarchingCubes::kTerrainMesherRevision));
+}
+
+TEST_F(TerrainMesherRevision, CurrentRevisionKeepsPersistedTerrainMesh) {
+    SaveReadyChunk(true);
+    SetStoredRevision(Luminumbra::World::MarchingCubes::kTerrainMesherRevision);
+    GameSession session;
+    const auto chunk = LoadFixtureChunk(session);
+    ASSERT_NE(chunk, nullptr) << session.GetWorldOpenError();
+    EXPECT_EQ(session.GetMetadata().terrainMesherRevision,
+              Luminumbra::World::MarchingCubes::kTerrainMesherRevision);
+    EXPECT_EQ(chunk->mesh_vertices.size(), 3u);
+    EXPECT_EQ(chunk->mesh_indices.size(), 3u);
+    EXPECT_EQ(chunk->get_state(), ChunkState::Ready);
+    EXPECT_EQ(chunk->water_mesh_vertices.size(), 3u);
+}
+
+TEST_F(TerrainMesherRevision, StaleWorldKeepsItsStampAcrossSaves) {
+    // Partial saves leave older chunk records in place, so a save must not vouch for them.
+    SaveReadyChunk(true);
+    SetStoredRevision(nullptr);
+    GameSession session;
+    ASSERT_NE(LoadFixtureChunk(session), nullptr) << session.GetWorldOpenError();
+    ASSERT_TRUE(session.SaveWorld());
+    const auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
+    EXPECT_FALSE(metadata.contains("terrainMesherRevision"));
+}
+
+TEST_F(TerrainMesherRevision, NewWorldStampsCurrentRevisionAndRoundTrips) {
+    const auto current =
+        static_cast<std::uint32_t>(Luminumbra::World::MarchingCubes::kTerrainMesherRevision);
+    ASSERT_GT(current, 0u);
+    for (const bool indexed : {false, true}) {
+        SCOPED_TRACE(indexed);
+        GameSession created;
+        created.SetRootPath(RootString());
+        created.SetJobSystem(&jobs);
+        created.SetActiveRegionsEnabled(indexed);
+        ASSERT_TRUE(created.CreateWorld("Revision", "1337", "default"));
+        EXPECT_EQ(created.GetMetadata().terrainMesherRevision, current);
+        const auto directory = created.GetWorldSaveDir();
+        const auto id = created.GetMetadata().worldId;
+        ASSERT_TRUE(created.SaveWorld());
+        auto metadata = nlohmann::json::parse(Read(directory / "world_info.json"));
+        EXPECT_EQ(metadata.at("terrainMesherRevision"), current);
+        const auto inspected = Persistence::InspectSavedWorld(root, id);
+        ASSERT_TRUE(inspected.error.empty()) << inspected.error;
+        EXPECT_EQ(inspected.metadata.terrainMesherRevision, current);
+        GameSession reopened;
+        reopened.SetRootPath(RootString());
+        reopened.SetJobSystem(&jobs);
+        reopened.SetActiveRegionsEnabled(indexed);
+        ASSERT_TRUE(reopened.LoadWorld(id)) << reopened.GetWorldOpenError();
+        EXPECT_EQ(reopened.GetMetadata().terrainMesherRevision, current);
+        ASSERT_TRUE(reopened.SaveWorld());
+        metadata = nlohmann::json::parse(Read(directory / "world_info.json"));
+        EXPECT_EQ(metadata.at("terrainMesherRevision"), current);
+        const auto exported = root / (indexed ? "export-indexed" : "export-unindexed");
+        ASSERT_TRUE(reopened.SaveWorldStateTo(exported, nullptr, true));
+        metadata = nlohmann::json::parse(Read(exported / "world_info.json"));
+        EXPECT_EQ(metadata.at("terrainMesherRevision"), current);
+    }
+}
+
+TEST_F(TerrainMesherRevision, InvalidRevisionRefusesOpenAndWriterWithoutPublishing) {
+    const std::array<nlohmann::json, 6> invalid = {-1, UINT64_C(4294967296), 1.0, true, "1", 1e38};
+    for (const auto& value : invalid) {
+        SCOPED_TRACE(value.dump());
+        auto metadata = nlohmann::json::parse(Read(save / "world_info.json"));
+        metadata["terrainMesherRevision"] = value;
+        const auto bytes = metadata.dump();
+        const auto destination = root / "refused-destination";
+        const auto before_write = DiskBytes(root);
+        std::vector<std::string> errors;
+        EXPECT_FALSE(WorldSaveService::admit_metadata_bytes(bytes, &errors));
+        EXPECT_FALSE(errors.empty());
+        EXPECT_FALSE(WorldSaveService::save_metadata(bytes, destination));
+        EXPECT_EQ(DiskBytes(root), before_write);
+        Write(save / "world_info.json", bytes);
+        const auto before_read = DiskBytes(root);
+        EXPECT_FALSE(WorldSaveService::validate_save(save));
+        EXPECT_FALSE(Persistence::InspectSavedWorld(root, "fixture").error.empty());
+        GameSession session;
+        session.SetRootPath(RootString());
+        session.SetJobSystem(&jobs);
+        session.SetActiveRegionsEnabled(false);
+        EXPECT_FALSE(session.LoadWorld("fixture"));
+        EXPECT_FALSE(session.LoadWorldStateFrom(save));
+        EXPECT_EQ(DiskBytes(root), before_read);
+        SetStoredRevision(nullptr);
     }
 }
 

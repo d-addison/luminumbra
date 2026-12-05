@@ -13,6 +13,7 @@
 #include "ActiveRegionLedger.h"
 #include "Chunk.h"
 #include "FarWorldAuthorityProducer.h"
+#include "MarchingCubes.h"
 #include "SurfaceWorkBudget.h"
 #include "TerrainCollision.h"
 #include "entt/entity/fwd.hpp"
@@ -586,6 +587,8 @@ struct GameSession::LoadedWorldState {
     std::uint64_t weather_schedule_tick = 0;
     Vec3 weather_schedule_anchor{};
     std::size_t water_sim_cursor = 0;
+    // Terrain mesher revision recorded by the loaded save; 0 when absent.
+    std::uint32_t terrain_mesher_revision = 0;
     std::optional<Vec3> ambient_anchor;
     std::optional<WorldCalendar> render_calendar;
     std::optional<ActiveRegionLedger> ledger;
@@ -3377,6 +3380,7 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
     metadata.seed = seed.empty() ? std::to_string(std::random_device{}()) : seed;
     metadata.seedConversionVersion = kSeedConversionVersion;
     metadata.resolvedSeed = StringToSeed(metadata.seed);
+    metadata.terrainMesherRevision = World::MarchingCubes::kTerrainMesherRevision;
     metadata.worldType = worldType;
     metadata.worldId = options.transient_creation ? std::string{} : GenerateWorldId();
     metadata.creationTime = std::time(nullptr);
@@ -5951,6 +5955,14 @@ bool GameSession::SavedPresetCompatible(const fs::path& save_dir) const {
 }
 
 namespace {
+// What this session may claim about the terrain meshes in its saves. A world created by
+// this build is current. A loaded world keeps the revision it was opened with: partial
+// saves leave older chunk records in place, so only a rewrite of every record could
+// raise it. A revision from a newer build is lowered to this build's own.
+std::uint32_t SavedTerrainMesherRevision(const WorldMetadata& metadata) {
+    return std::min(metadata.terrainMesherRevision, World::MarchingCubes::kTerrainMesherRevision);
+}
+
 bool PersistSavedPreset(const fs::path& save_dir,
                         const std::string& canonical,
                         Persistence::CreatedWorldArtifacts* artifacts = nullptr) {
@@ -6026,7 +6038,8 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                                         owner_metadata_missing) ||
             (!owner_metadata_missing &&
              (!owner_metadata.is_object() || !Persistence::AdmitMetadata(owner_metadata) ||
-              !ValidateWorldSeedMetadata(owner_metadata).empty()))) {
+              !ValidateWorldSeedMetadata(owner_metadata).empty() ||
+              !ValidateTerrainMesherRevisionMetadata(owner_metadata).empty()))) {
             return false;
         }
         if (!owner_metadata_missing && owner_metadata.contains("seed")) {
@@ -6094,6 +6107,13 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                     : Persistence::WorldSaveService::kContainerVersion;
         }
         metadata["waterSimCursor"] = cursor;
+        // A partial save never raises what the destination already records.
+        if (const auto revision = std::min(SavedTerrainMesherRevision(m_metadata),
+                                           ReadTerrainMesherRevision(metadata));
+            revision != 0)
+            metadata["terrainMesherRevision"] = revision;
+        else
+            metadata.erase("terrainMesherRevision");
         if (owner_bytes) {
             metadata["owner_continuation"] = *owner_bytes;
         }
@@ -6138,6 +6158,8 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
         metadata_json["seedConversionVersion"] = m_metadata.seedConversionVersion;
         metadata_json["resolvedSeed"] = m_metadata.resolvedSeed;
     }
+    if (const auto revision = SavedTerrainMesherRevision(m_metadata); revision != 0)
+        metadata_json["terrainMesherRevision"] = revision;
     if (!m_activeRegionsEnabled && m_renderCalendar)
         metadata_json["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
     if (m_activeRegionsEnabled) {
@@ -6793,6 +6815,8 @@ bool GameSession::ReadPreparedWorldState(
             error = "Saved-input admission refused: unreadable owner metadata.";
             return false;
         }
+        if (!missing)
+            state.terrain_mesher_revision = ReadTerrainMesherRevision(metadata);
         if (!missing && metadata.contains("owner_continuation")) {
             state.continuation = std::make_shared<Persistence::OwnerContinuation>();
             state.input_refused = true; // Continuation refusals never invalidate live state.
@@ -7244,6 +7268,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     }
     auto& loaded = saved.chunks;
     std::size_t adopted = 0;
+    std::size_t remeshed_for_revision = 0;
     for (const auto& chunk : loaded.snapshot_chunks()) {
         if (!chunk || (m_activeRegionsEnabled && !m_restoredOwnerContinuation &&
                        !chunk->needs_authority() && !chunk->has_pending_water_retirement())) {
@@ -7268,6 +7293,13 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         // Chunks saved mid-transition (Loading/Meshing/Unloading) settle to a
         // stable state; Ready and Idle are restored verbatim (a Ready chunk
         // with an empty mesh is a legitimate air chunk).
+        // Meshes baked by an older terrain mesher (or one this build cannot vouch for) are
+        // dropped and the chunk is queued for a fresh mesh. A Ready chunk with an empty mesh
+        // is queued too: the older mesher could have left a hole where a surface was.
+        if (saved.terrain_mesher_revision != World::MarchingCubes::kTerrainMesherRevision &&
+            chunk->discard_terrain_mesh_for_remesh()) {
+            ++remeshed_for_revision;
+        }
         const bool has_mesh = !chunk->mesh_vertices.empty() && !chunk->mesh_indices.empty();
         const ChunkState state = chunk->get_state();
         if (state != ChunkState::Ready && state != ChunkState::Idle) {
@@ -7277,6 +7309,14 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         if (m_worldSystem->adopt_streamed_chunk(chunk)) {
             ++adopted;
         }
+    }
+
+    if (remeshed_for_revision > 0) {
+        LUMINUMBRA_CORE_INFO(
+            "Terrain mesher revision {} (current {}): {} saved chunk meshes dropped for remesh",
+            saved.terrain_mesher_revision,
+            World::MarchingCubes::kTerrainMesherRevision,
+            remeshed_for_revision);
     }
 
     // Legacy boot-time water-resolution migration (regional water defers resizing
@@ -7498,6 +7538,23 @@ std::string ValidateWorldSeedMetadata(const nlohmann::json& metadata) {
         ResolveWorldSeed(metadata.at("seed").get_ref<const std::string&>(), kSeedConversionVersion))
         return "Corrupt world metadata: resolved seed disagrees with seed conversion.";
     return {};
+}
+
+std::string ValidateTerrainMesherRevisionMetadata(const nlohmann::json& metadata) {
+    if (!metadata.is_object() || !metadata.contains("terrainMesherRevision"))
+        return {};
+    const auto& revision = metadata.at("terrainMesherRevision");
+    if (!revision.is_number_integer() || revision < 0 ||
+        revision > std::numeric_limits<std::uint32_t>::max())
+        return "Corrupt world metadata: invalid terrain mesher revision.";
+    return {};
+}
+
+std::uint32_t ReadTerrainMesherRevision(const nlohmann::json& metadata) {
+    return ValidateTerrainMesherRevisionMetadata(metadata).empty() &&
+                   metadata.contains("terrainMesherRevision")
+               ? metadata.at("terrainMesherRevision").get<std::uint32_t>()
+               : 0u;
 }
 
 // scent/foraging grid <-> world helpers. The field is kScentFieldCells wide, cell
