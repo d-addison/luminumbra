@@ -386,7 +386,8 @@ expected = {"version": constants["VersionString"], "numeric": constants["Version
             "prerelease": constants["VersionPrerelease"], "git_sha": constants["GitSha"],
             "authority_rules_revision": revision}
 case = unittest.TestCase()
-for flags in (("--version-json",), ("--root", "--version-json"), ("--version-json", "--version")):
+for flags in (("--version-json",), ("--smoke", "--version-json"), ("--root", "data", "--version-json"),
+              ("--version-json", "--version")):
     result = subprocess.run([executable, *flags], capture_output=True, text=True, timeout=5)
     case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     case.assertEqual(len(result.stdout.splitlines()), 1)

@@ -70,6 +70,7 @@ PYTHON_TESTS = (
     "tools/ci/test_wallclock_waits.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
+    "tools/ci/test_engine_version_scan.py",
     "test/tools/test_region_fixture_capture_contract.py",
 
     "tools/ci/test_terrain_shader_contract.py",
