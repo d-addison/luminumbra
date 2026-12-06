@@ -1,7 +1,10 @@
 #include "luminumbra_common/world/FarVolumeTierMemory.h"
 
+#include <atomic>
+#include <cstdint>
 #include <gtest/gtest.h>
 #include <limits>
+#include <thread>
 #include <type_traits>
 
 using namespace Luminumbra::World;
@@ -15,6 +18,38 @@ FarVolumeTierMemoryStats Observe(const FarVolumeTierMemory& memory, std::size_t 
     return *stats;
 }
 } // namespace
+
+TEST(FarVolumeTierMemory, StatsPeakIsNeverBelowSampledTotalUnderConcurrentAdmission) {
+    FarTierBudgets budgets;
+    FarVolumeTierMemory memory(budgets);
+    auto* pool = memory.Pool(1);
+    ASSERT_NE(pool, nullptr);
+    const auto gpu = memory.ReserveGpu(1, 64);
+    ASSERT_TRUE(gpu.has_value());
+    std::atomic<bool> done{false};
+    std::uint64_t refused = 0;
+    std::thread worker([&] {
+        // Increasing charges expose a new peak window on each bounded iteration.
+        for (std::uint64_t bytes = 1; bytes <= 200000; ++bytes) {
+            FarVolumeMemoryLease lease(*pool);
+            if (!lease.TryCharge(bytes)) {
+                ++refused;
+            }
+        }
+        done.store(true, std::memory_order_release);
+    });
+    std::uint64_t violations = 0;
+    do {
+        const auto stats = memory.Stats(1);
+        if (!stats || stats->peak_total < stats->bytes_total ||
+            stats->bytes_cpu + stats->bytes_gpu != stats->bytes_total) {
+            ++violations;
+        }
+    } while (!done.load(std::memory_order_acquire));
+    worker.join();
+    EXPECT_EQ(refused, 0u);
+    EXPECT_EQ(violations, 0u);
+}
 
 TEST(FarVolumeTierMemory, SnapshotAndOldNewGpuShareAdmissionBeforeAllocation) {
     FarTierBudgets budgets;
