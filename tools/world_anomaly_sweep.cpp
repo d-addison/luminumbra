@@ -204,6 +204,15 @@ int RunCli(int argc, ArgumentChar** argv) {
         Tools::CheckHydroDomain(loaded.params,
                                 {0, 0},
                                 options.sweep.extent_m + Luminumbra::World::kFarOuterRadiusMeters);
+        // Same refusal as station discovery: noise octave loops and the surface-break
+        // feature search have no cap of their own, so a hostile preset would hang the sweep.
+        const auto& params = loaded.params;
+        if (params.octaves < 1 || params.octaves > 32 ||
+            (params.surface_breaks_enabled &&
+             (params.feature_cell_size <= 0 || params.max_feature_radius < 3 ||
+              params.surface_break_density < 0 || params.surface_break_density > 1))) {
+            throw std::runtime_error("unsupported terrain query parameters");
+        }
         const Systems::SHIELD_WorldSystem world(
             nullptr, nullptr, loaded.params, options.sweep.seed);
         const auto report = RunSweep(world, options.sweep, [&world](double x, double z) {

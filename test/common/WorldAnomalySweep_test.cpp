@@ -795,10 +795,10 @@ public:
         }
     }
 
-    void Refused(const nlohmann::json& hydro, const std::string& error) {
+    void Refused(const nlohmann::json& hydro, const std::string& error, int octaves = 6) {
         Prepare();
         ASSERT_FALSE(directory.empty());
-        CheckRefusal(hydro, error);
+        CheckRefusal(hydro, error, octaves);
     }
 
 private:
@@ -814,6 +814,9 @@ private:
         const auto validation = source.find("Tools::CheckHydroDomain(", load);
         ASSERT_NE(validation, std::string::npos);
         ASSERT_LT(validation, source.find("const Systems::SHIELD_WorldSystem world(", load));
+        const auto terrain = source.find("\"unsupported terrain query parameters\"", load);
+        ASSERT_NE(terrain, std::string::npos);
+        ASSERT_LT(terrain, source.find("const Systems::SHIELD_WorldSystem world(", load));
         // Exclusively create an owned directory, with at most 64 collision retries.
         for (int attempt = 0; attempt < 64; ++attempt) {
             const auto candidate = std::filesystem::temp_directory_path() /
@@ -828,7 +831,7 @@ private:
         FAIL() << "cannot create isolated preset directory";
     }
 
-    void CheckRefusal(const nlohmann::json& hydro, const std::string& error) {
+    void CheckRefusal(const nlohmann::json& hydro, const std::string& error, int octaves) {
         const auto preset = directory / "preset.json";
         const auto output = directory / "report.json";
         // The loader requires these terrain and cave fields; values follow the shipped default.
@@ -838,7 +841,7 @@ private:
              {{"terrain",
                {{"base_frequency", 0.01},
                 {"base_amplitude", 34.0},
-                {"octaves", 6},
+                {"octaves", octaves},
                 {"persistence", 0.5},
                 {"lacunarity", 2.0},
                 {"height_offset", 5.0},
@@ -852,8 +855,11 @@ private:
         }
         const auto loaded = LoadTerrainPreset(preset);
         ASSERT_TRUE(loaded.ok) << nlohmann::json(loaded.errors).dump();
-        ASSERT_TRUE(loaded.params.hydro_enabled);
-        EXPECT_THROW(Tools::CheckHydroDomain(loaded.params, {0, 0}, 64), std::runtime_error);
+        ASSERT_EQ(loaded.params.octaves, octaves);
+        if (hydro.value("enabled", false)) {
+            ASSERT_TRUE(loaded.params.hydro_enabled);
+            EXPECT_THROW(Tools::CheckHydroDomain(loaded.params, {0, 0}, 64), std::runtime_error);
+        }
         // Cover stdout, an absent output and an existing output that must survive.
         for (const int mode : {0, 1, 2}) {
             if (mode == 2) {
@@ -913,6 +919,11 @@ TEST(WorldAnomalySweep, CliRefusesInvalidRateBeforeConstruction) {
 TEST(WorldAnomalySweep, CliRefusesUnsafeHaloBeforeConstruction) {
     HydroPresetRefusal{}.Refused({{"enabled", true}, {"cell_size_m", 1e38f}},
                                  "hydro region and halo outside horizontal domain");
+}
+
+TEST(WorldAnomalySweep, CliRefusesUnboundedOctavesBeforeConstruction) {
+    HydroPresetRefusal{}.Refused(
+        {{"enabled", false}}, "unsupported terrain query parameters", 2147483647);
 }
 
 TEST(WorldAnomalySweep, CliUsageErrorsReturnTwoBeforeOpeningPreset) {
