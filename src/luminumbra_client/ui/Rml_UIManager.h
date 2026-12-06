@@ -3,7 +3,7 @@
 #include "BackdropBlurQuality.h"
 #include "GraphicsSettingsState.h"
 
-#include "Rml_Interfaces.h"         // The one true source for interface definitions
+#include "RmlInterfaces.h"          // The one true source for interface definitions
 #include "gl3/RmlUi_Renderer_GL3.h" // RmlUi 6.1 reference backend: real blur/box-shadow/layers
 #include "persistence/AsyncSavedWorldCatalog.h"
 #include "world/WorldgenOverride.h" // WorldGenParam transport (engine-owned, not UI)
