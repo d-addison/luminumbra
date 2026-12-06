@@ -1730,6 +1730,50 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertNotIn("--preset", fast)
         self.assertNotIn("-Wno", fast)
 
+    def test_fast_lane_configures_every_option_that_compiles_first_party_sources(self):
+        # The fast replay refuses a changed first-party TU without a compile database
+        # entry. A tool directory that compiles src/ units behind an option (the
+        # static preview builds StaticRenderer.cpp) therefore needs that option ON in
+        # both fast configures, or any change to those units fails the lane.
+        fast = jobs(self.workflows["ci.yml"])["fast-compile"]
+        tools = re.sub(r"#[^\n]*", "", (ROOT / "tools" / "CMakeLists.txt").read_text())
+        gated = {}
+        conditions = []
+        for command in re.finditer(r"\b(if|elseif|else|endif|add_subdirectory)\s*\(", tools):
+            depth, end = 1, command.end()
+            while depth:
+                depth += {"(": 1, ")": -1}.get(tools[end], 0)
+                end += 1
+            argument = " ".join(tools[command.end():end - 1].split())
+            word = command[1]
+            if word == "if":
+                conditions.append(argument)
+            elif word == "elseif":
+                conditions[-1] = argument
+            elif word == "else":
+                # Options under NOT(previous) are not what enables the branch.
+                conditions[-1] = ""
+            elif word == "endif":
+                conditions.pop()
+            elif re.fullmatch(r"[A-Za-z0-9_]+", argument):
+                gated[argument] = list(conditions)
+        self.assertFalse(conditions, "unbalanced if/endif in tools/CMakeLists.txt")
+        first_party = re.compile(r"src/luminumbra_[a-z_]+/\S*\.cpp")
+        checked = []
+        for directory, enclosing in sorted(gated.items()):
+            listing = ROOT / "tools" / directory / "CMakeLists.txt"
+            if not listing.is_file() or not first_party.search(listing.read_text()):
+                continue
+            for condition in enclosing:
+                options = re.findall(r"\bLUMINUMBRA_[A-Z0-9_]+\b", condition)
+                if not options:
+                    continue
+                with self.subTest(directory=directory, condition=condition):
+                    self.assertTrue(any(fast.count(f"-D{option}=ON") == 2 for option in options),
+                                    f"fast configures leave tools/{directory} disabled ({condition})")
+                checked.append(directory)
+        self.assertIn("static_preview", checked)
+
     def test_fast_lane_has_bounded_caches_and_no_required_consumers(self):
         blocks = jobs(self.workflows["ci.yml"])
         fast = blocks["fast-compile"]
