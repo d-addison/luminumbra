@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +56,41 @@ constexpr bool kNeedsFileReceipts = true;
 #else
 constexpr bool kNeedsFileReceipts = false;
 #endif
+
+// File timestamps come from a coarse kernel clock: two writes inside one tick can leave
+// identical change times. A digest recorded for a file whose stamp is not older than this
+// window (or lies in the future) cannot be bound to the file by its version, because a later
+// same-size write with a restored mtime could keep the version unchanged. Such digests are
+// never kept; commit re-reads the file instead. Wider than any supported timestamp granularity.
+constexpr std::int64_t kWrittenDigestRacyWindowNs = 2'000'000'000;
+
+std::atomic<std::int64_t>& WrittenDigestClockOffsetNs() {
+    static std::atomic<std::int64_t> offset{0};
+    return offset;
+}
+
+std::int64_t WrittenDigestNowNs() {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() +
+           WrittenDigestClockOffsetNs().load(std::memory_order_acquire);
+}
+
+// Version layout: [4] = mtime, [6] = change time. POSIX stores seconds and nanoseconds in
+// adjacent slots; Windows stores a FILETIME (100 ns ticks since 1601) in the first slot.
+std::int64_t VersionStampNs(const std::array<std::uint64_t, 8>& version, std::size_t index) {
+#if defined(_WIN32)
+    constexpr std::int64_t kUnixEpochFiletime = 116444736000000000;
+    return (static_cast<std::int64_t>(version[index]) - kUnixEpochFiletime) * 100;
+#else
+    return static_cast<std::int64_t>(version[index]) * 1'000'000'000 +
+           static_cast<std::int64_t>(version[index + 1]);
+#endif
+}
+
+bool WrittenDigestIsRacy(const std::array<std::uint64_t, 8>& version, std::int64_t recorded_at) {
+    const std::int64_t newest = std::max(VersionStampNs(version, 4), VersionStampNs(version, 6));
+    return recorded_at - newest < kWrittenDigestRacyWindowNs;
+}
 
 SaveTransaction*& ActiveTransaction() {
     static thread_local SaveTransaction* active = nullptr;
@@ -4287,14 +4323,27 @@ void SaveTransaction::defer_until_commit(std::function<void()> action) {
     m_committed_actions.push_back(std::move(action));
 }
 
+namespace detail {
+// Test seam (declared only in the test support header): shifts the clock that dates a
+// recorded digest, so racy and settled files are reproduced on any filesystem.
+void set_written_digest_clock_offset_for_testing(std::int64_t nanoseconds) {
+    WrittenDigestClockOffsetNs().store(nanoseconds, std::memory_order_release);
+}
+} // namespace detail
+
 void SaveTransaction::remember_written_digest(const fs::path& destination,
                                               const MemberDigest& digest,
                                               const std::array<std::uint64_t, 8>& version) {
     if (m_state != State::Open || m_digest_fn != &WorldSaveService::member_digest)
         return;
     std::string relative;
-    if (RelativePublicationPath(m_save_dir, destination, relative) &&
-        m_protected.contains(relative))
+    if (!RelativePublicationPath(m_save_dir, destination, relative) ||
+        !m_protected.contains(relative))
+        return;
+    // A newer write supersedes any earlier record, trusted or not.
+    if (WrittenDigestIsRacy(version, WrittenDigestNowNs()))
+        m_written_digests.erase(relative);
+    else
         m_written_digests.insert_or_assign(relative, WrittenDigest{digest, version});
 }
 

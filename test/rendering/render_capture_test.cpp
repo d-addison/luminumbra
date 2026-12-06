@@ -2377,6 +2377,38 @@ TEST(RenderGraphPruning, SsaoStagesStayLiveBecauseLightingAlwaysReadsTheBlur) {
     EXPECT_TRUE(plan.prunes("ssao_blur"));
 }
 
+TEST(RenderGraph, WeatherSnapshotFollowsTheOverlay) {
+    namespace R = Luminumbra::Rendering;
+    const auto graph = R::BuildLuminumbraFrameGraph();
+    const auto order = graph.schedule();
+    // All 64 combinations of the six frame facts, including the previous five facts.
+    for (unsigned bits = 0; bits < 64u; ++bits) {
+        SCOPED_TRACE(bits);
+        R::FrameGraphFacts facts;
+        facts.water_has_draws = (bits & 1u) != 0;
+        facts.glass_has_work = (bits & 2u) != 0;
+        facts.glass_can_resolve = (bits & 4u) != 0;
+        facts.glass_capture_active = (bits & 8u) != 0;
+        facts.snapshot_read_outside = (bits & 16u) != 0;
+        const auto previous = graph.plan_frame(order, R::BuildFrameGraphInputs(facts));
+        facts.weather_overlay_runs = (bits & 32u) != 0;
+        const auto plan = graph.plan_frame(order, R::BuildFrameGraphInputs(facts));
+        EXPECT_TRUE(plan.unknown_inputs.empty());
+        EXPECT_EQ(plan.runs("weather_opaque_snapshot"), facts.weather_overlay_runs);
+        EXPECT_EQ(plan.runs("weather_overlay"), facts.weather_overlay_runs);
+        EXPECT_EQ(std::count(plan.idle.begin(), plan.idle.end(), "weather_overlay"),
+                  facts.weather_overlay_runs ? 0 : 1);
+        for (const auto* name :
+             {"water", "glass_oit_accum", "glass_oit_resolve", "opaque_snapshot"}) {
+            EXPECT_EQ(plan.runs(name), previous.runs(name)) << name;
+            EXPECT_EQ(plan.prunes(name), previous.prunes(name)) << name;
+            EXPECT_EQ(std::count(plan.idle.begin(), plan.idle.end(), name),
+                      std::count(previous.idle.begin(), previous.idle.end(), name))
+                << name;
+        }
+    }
+}
+
 // Transient target pool: lifetimes come from the declared reads/writes and the schedule, same-shape
 // targets with disjoint lifetimes share a slot, and history targets never do.
 namespace {
@@ -2557,11 +2589,185 @@ TEST(TransientTargetPool, CanonicalGraphLetsGlassRevealReuseTheSsaoRawTexture) {
     EXPECT_FALSE(plan.describe().empty());
 }
 
+TEST(TransientTargetPool, VerifyAcceptsPlannerOutputAndRejectsOverlap) {
+    namespace R = Luminumbra::Rendering;
+    const auto chain = TransientChainGraph();
+    const std::vector<R::TransientTargetDesc> targets{TransientTarget("A"), TransientTarget("B")};
+    const auto good = R::PlanTransientTargets(chain, chain.schedule(), targets);
+    EXPECT_TRUE(R::VerifyTransientTargetPlan(chain, chain.schedule(), targets, good).empty());
+
+    R::RenderGraph touching;
+    touching.add({"make_a", {}, {"A"}, {}, false});
+    touching.add({"blur", {"A"}, {"B"}, {}, false});
+    touching.add({"use_b", {"B"}, {}, {}, false});
+    EXPECT_EQ(R::VerifyTransientTargetPlan(touching, touching.schedule(), targets, good).size(),
+              1u);
+    R::RenderGraph nested;
+    nested.add({"make_a", {}, {"A"}, {}, false});
+    nested.add({"make_b", {}, {"B"}, {}, false});
+    nested.add({"use_b", {"B"}, {}, {}, false});
+    nested.add({"use_a", {"A"}, {}, {}, false});
+    EXPECT_EQ(R::VerifyTransientTargetPlan(nested, nested.schedule(), targets, good).size(), 1u);
+
+    // The overlapping members are separated by a disjoint member in the slot list.
+    nested.add({"make_c", {}, {"C"}, {}, false});
+    auto nonadjacent = good;
+    nonadjacent.slots[0].members = {"A", "C", "B"};
+    auto three_targets = targets;
+    three_targets.push_back(TransientTarget("C"));
+    EXPECT_EQ(
+        R::VerifyTransientTargetPlan(nested, nested.schedule(), three_targets, nonadjacent).size(),
+        1u);
+
+    auto modified = targets;
+    modified[1].shape.width *= 2u;
+    EXPECT_EQ(R::VerifyTransientTargetPlan(chain, chain.schedule(), modified, good).size(), 1u);
+    modified = targets;
+    modified[1].history = true;
+    EXPECT_EQ(R::VerifyTransientTargetPlan(chain, chain.schedule(), modified, good).size(), 1u);
+    auto duplicate = good;
+    duplicate.permanent.push_back("B");
+    EXPECT_EQ(R::VerifyTransientTargetPlan(chain, chain.schedule(), targets, duplicate).size(), 1u);
+    auto missing = good;
+    missing.slots[0].members.pop_back();
+    EXPECT_EQ(R::VerifyTransientTargetPlan(chain, chain.schedule(), targets, missing).size(), 1u);
+    auto unknown = good;
+    unknown.permanent.push_back("unknown");
+    EXPECT_EQ(R::VerifyTransientTargetPlan(chain, chain.schedule(), targets, unknown).size(), 1u);
+    unknown = good;
+    unknown.slots[0].members.push_back("unknown");
+    EXPECT_EQ(R::VerifyTransientTargetPlan(chain, chain.schedule(), targets, unknown).size(), 1u);
+
+    R::RenderGraph temporal;
+    temporal.add({"read_a", {"A"}, {}, {}, false});
+    temporal.add({"make_a", {}, {"A"}, {}, false});
+    temporal.add({"make_b", {}, {"B"}, {}, false});
+    EXPECT_EQ(R::VerifyTransientTargetPlan(temporal, temporal.schedule(), targets, good).size(),
+              1u);
+    R::RenderGraph untouched;
+    untouched.add({"make_a", {}, {"A"}, {}, false});
+    EXPECT_EQ(R::VerifyTransientTargetPlan(untouched, untouched.schedule(), targets, good).size(),
+              1u);
+    const R::RenderGraph empty;
+    EXPECT_TRUE(R::VerifyTransientTargetPlan(empty, {}, {}, {}).empty());
+}
+
+TEST(TransientTargetPool, CheckedPlanRefusesInsteadOfAliasing) {
+    namespace R = Luminumbra::Rendering;
+    const auto graph = TransientChainGraph();
+    const std::vector<R::TransientTargetDesc> targets{TransientTarget("A"), TransientTarget("B")};
+    const auto checked = R::PlanTransientTargetsChecked(graph, graph.schedule(), targets);
+    EXPECT_EQ(checked.donor_of("B"), "A");
+    EXPECT_TRUE(checked.violations.empty());
+    EXPECT_FALSE(checked.stats().refused);
+    auto invalid = checked;
+    invalid.permanent.push_back("B");
+    const auto violations = R::VerifyTransientTargetPlan(graph, graph.schedule(), targets, invalid);
+    ASSERT_FALSE(violations.empty());
+    const auto refused = R::RefuseUnsafeTransientPlan(targets, violations);
+    EXPECT_TRUE(refused.slots.empty());
+    EXPECT_EQ(refused.permanent, (std::vector<std::string>{"A", "B"}));
+    EXPECT_EQ(refused.violations, violations);
+    EXPECT_TRUE(refused.donor_of("B").empty());
+    EXPECT_TRUE(R::VerifyTransientTargetPlan(graph, graph.schedule(), targets, refused).empty());
+    const auto stats = refused.stats();
+    EXPECT_TRUE(stats.refused);
+    EXPECT_EQ(stats.permanent_targets, 2u);
+    EXPECT_EQ(stats.declared_targets, 2u);
+    EXPECT_EQ(stats.physical_objects, 2u);
+    EXPECT_EQ(refused.permanent_bytes, targets[0].bytes + targets[1].bytes);
+    EXPECT_EQ(stats.physical_bytes, stats.declared_bytes);
+    EXPECT_EQ(stats.saved_bytes, 0u);
+    EXPECT_EQ(stats.pooled_bytes, 0u);
+    EXPECT_TRUE(R::PlanTransientTargetsChecked(graph, {}, {}).slots.empty());
+}
+
+TEST(TransientTargetPool, CanonicalGraphDeclaresMoreTargetsThanItAllocates) {
+    namespace R = Luminumbra::Rendering;
+    const auto graph = R::BuildLuminumbraFrameGraph();
+    auto accum = TransientTarget("oit.accum", 0x881Au, 1920);
+    accum.bytes *= 4u; // RGBA16F rather than R16F.
+    auto scatter = TransientTarget("froxel.scatter", 0x881Au, 160);
+    scatter.shape.height = 90;
+    scatter.shape.depth = 64;
+    scatter.bytes = 160u * 90u * 64u * 8u;
+    auto integrated = scatter;
+    integrated.resource = "froxel.integrated";
+    const auto raw = TransientTarget("ssao.raw", 0x822Du, 1920);
+    const std::vector<R::TransientTargetDesc> targets{raw,
+                                                      TransientTarget("ssao.blur", 0x822Du, 1920),
+                                                      accum,
+                                                      TransientTarget("oit.reveal", 0x822Du, 1920),
+                                                      scatter,
+                                                      integrated};
+    const auto plan = R::PlanTransientTargetsChecked(graph, graph.schedule(), targets);
+    const auto stats = plan.stats();
+    EXPECT_TRUE(plan.violations.empty());
+    EXPECT_EQ(stats.declared_targets, 6u);
+    EXPECT_EQ(stats.physical_objects, 5u);
+    EXPECT_EQ(stats.declared_bytes,
+              3u * raw.bytes + accum.bytes + scatter.bytes + integrated.bytes);
+    EXPECT_LT(stats.physical_bytes, stats.declared_bytes);
+    EXPECT_EQ(stats.declared_bytes - stats.physical_bytes, stats.saved_bytes);
+    EXPECT_EQ(stats.saved_bytes, raw.bytes);
+    EXPECT_EQ(stats.physical_bytes,
+              2u * raw.bytes + accum.bytes + scatter.bytes + integrated.bytes);
+}
+
+TEST(TransientTargetPool, CanonicalPlannerInvariantsAcrossShapesAndHistory) {
+    namespace R = Luminumbra::Rendering;
+    const auto graph = R::BuildLuminumbraFrameGraph();
+    const auto order = graph.schedule();
+    const std::vector<std::string> names{"ssao.raw",
+                                         "ssao.blur",
+                                         "oit.accum",
+                                         "oit.reveal",
+                                         "froxel.scatter",
+                                         "froxel.integrated",
+                                         "untouched"};
+    const auto lifetimes = R::DeriveTransientLifetimes(graph, order, names);
+    // 4^6 combinations: each declared target takes either of two format/extent shapes and
+    // independently opts into history. The seventh descriptor has no scheduled access.
+    for (unsigned combination = 0; combination < 4096u; ++combination) {
+        SCOPED_TRACE(combination);
+        unsigned choices = combination;
+        std::vector<R::TransientTargetDesc> targets;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const unsigned choice = choices % 4u;
+            choices /= 4u;
+            targets.push_back(TransientTarget(names[i].c_str(),
+                                              (choice & 1u) ? 0x881Au : 0x822Du,
+                                              (choice & 1u) ? 128u : 64u,
+                                              (choice & 2u) != 0));
+        }
+        const auto plan = R::PlanTransientTargets(graph, order, targets);
+        ASSERT_TRUE(R::VerifyTransientTargetPlan(graph, order, targets, plan).empty());
+        EXPECT_EQ(plan.slot_of("untouched"), -1);
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+            if (targets[i].history) {
+                EXPECT_EQ(plan.slot_of(names[i]), -1);
+            }
+            for (std::size_t j = i + 1; j < targets.size(); ++j) {
+                if (plan.slot_of(names[i]) >= 0 &&
+                    plan.slot_of(names[i]) == plan.slot_of(names[j])) {
+                    EXPECT_EQ(targets[i].shape, targets[j].shape);
+                    EXPECT_TRUE(lifetimes[i].last < lifetimes[j].first ||
+                                lifetimes[j].last < lifetimes[i].first);
+                }
+            }
+        }
+        const auto stats = plan.stats();
+        EXPECT_EQ(stats.declared_targets, targets.size());
+        EXPECT_EQ(stats.declared_bytes - stats.physical_bytes, stats.saved_bytes);
+    }
+}
+
 TEST(TransientTargetPool, TrackerKeepsTheHighWaterMarkAcrossReplans) {
     namespace R = Luminumbra::Rendering;
     const R::RenderGraph g = TransientChainGraph();
     R::TransientPoolTracker tracker;
     EXPECT_EQ(tracker.stats().high_water_pooled_bytes, 0u);
+    EXPECT_EQ(tracker.stats().high_water_physical_bytes, 0u);
     const R::TransientTargetPlan large = R::PlanTransientTargets(
         g, g.schedule(), {TransientTarget("A", 0x822Du, 256), TransientTarget("B", 0x822Du, 256)});
     tracker.record(large);
@@ -2572,6 +2778,13 @@ TEST(TransientTargetPool, TrackerKeepsTheHighWaterMarkAcrossReplans) {
     tracker.record(shrunk_plan);
     EXPECT_EQ(tracker.stats().pooled_bytes, 64u * 32u * 2u);
     EXPECT_EQ(tracker.stats().high_water_pooled_bytes, 256u * 32u * 2u);
+    EXPECT_EQ(tracker.stats().physical_bytes, 64u * 32u * 2u);
+    EXPECT_EQ(tracker.stats().high_water_physical_bytes, 256u * 32u * 2u);
+    tracker.record(R::RefuseUnsafeTransientPlan(
+        {TransientTarget("A", 0x822Du, 256), TransientTarget("B", 0x822Du, 256)}, {"refused"}));
+    EXPECT_EQ(tracker.stats().high_water_physical_bytes, 2u * 256u * 32u * 2u);
+    tracker.record(shrunk_plan);
+    EXPECT_EQ(tracker.stats().high_water_physical_bytes, 2u * 256u * 32u * 2u);
 }
 
 // The pipeline wiring: the plan decides the reuse, and the pass never deletes a borrowed texture.
@@ -2590,6 +2803,31 @@ TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
               std::string::npos);
     EXPECT_NE(pipeline.find("set_borrowed_reveal_target("), std::string::npos);
     EXPECT_NE(glass.find("m_reveal_tex && !m_reveal_borrowed"), std::string::npos);
+    EXPECT_NE(pipeline.find("PlanTransientTargetsChecked(kGraph, kOrder, targets)"),
+              std::string::npos);
+    EXPECT_NE(pipeline.find("m_transient_plan.violations"), std::string::npos);
+    EXPECT_NE(pipeline.find("LUMINUMBRA_CORE_ERROR(\"Transient render targets refused:"),
+              std::string::npos);
+    EXPECT_NE(pipeline.find("high_water_physical_bytes"), std::string::npos);
+    EXPECT_NE(pipeline.find("facts.weather_overlay_runs = weather_overlay_will_run();"),
+              std::string::npos);
+    EXPECT_NE(pipeline.find("bool RenderPipeline::weather_overlay_will_run() const"),
+              std::string::npos);
+    EXPECT_NE(pipeline.find("plan.runs(\"weather_opaque_snapshot\")"), std::string::npos);
+    EXPECT_NE(glass.find("glIsTexture(m_borrowed_reveal_tex)"), std::string::npos);
+    EXPECT_NE(glass.find("glGetTextureLevelParameteriv("), std::string::npos);
+    EXPECT_NE(glass.find("glGetTextureParameteriv("), std::string::npos);
+    for (const auto* parameter : {"GL_TEXTURE_WIDTH",
+                                  "GL_TEXTURE_HEIGHT",
+                                  "GL_TEXTURE_INTERNAL_FORMAT",
+                                  "GL_TEXTURE_MIN_FILTER",
+                                  "GL_TEXTURE_MAG_FILTER"}) {
+        EXPECT_NE(glass.find(parameter), std::string::npos) << parameter;
+    }
+    EXPECT_NE(glass.find("m_reveal_borrowed = false;"), std::string::npos);
+    EXPECT_NE(read("src/luminumbra_client/rendering/passes/GlassOitPass.h")
+                  .find("bool reveal_is_borrowed() const"),
+              std::string::npos);
 }
 
 TEST(TimeOfDayModel, ElapsedSolarInverseAndCalendarRelativeCelestialSeam) {

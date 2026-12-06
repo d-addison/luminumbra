@@ -790,6 +790,28 @@ class RenderContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             contract.traversal_manifest((FIXTURES / 'surface-flight.traversal').read_bytes().decode('utf-8').replace('expected_ticks 1800', 'expected_ticks 1799'))
 
+    def test_scripted_actions_require_distinct_ticks_for_every_workload_kind(self):
+        edit = (FIXTURES / 'edit.traversal').read_bytes().decode('utf-8')
+        self.assertEqual(len(contract.traversal_manifest(edit)['actions']), 2)
+        # A valid edit action list takes the edit branch; the native parser still
+        # rejects a repeated tick, so Python must refuse it independently.
+        with self.assertRaisesRegex(ValueError, 'distinct ticks'):
+            contract.traversal_manifest(edit.replace('action 300 fill', 'action 120 fill'))
+        for kind in ('save_load', 'menu_entry'):
+            lines = (FIXTURES / (kind.replace('_', '-') + '.traversal')).read_bytes().decode('utf-8').splitlines()
+            first = next(i for i, line in enumerate(lines) if line.startswith('action '))
+            second = lines[first + 1].split()
+            second[1] = lines[first].split()[1]
+            lines[first + 1] = ' '.join(second)
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'distinct ticks'):
+                contract.traversal_manifest('\n'.join(lines) + '\n')
+        # Cave preparation legitimately repeats tick zero.
+        cave = (FIXTURES / 'cave.traversal').read_bytes().decode('utf-8')
+        ticks = [int(line.split()[1]) for line in cave.splitlines() if line.startswith('action ')]
+        self.assertGreater(len(ticks), 1)
+        self.assertEqual(set(ticks), {0})
+        contract.traversal_manifest(cave)
+
     def test_traversal_capture_and_refusals(self):
         with tempfile.TemporaryDirectory() as directory:
             for newline in ('\n', '\r\n'):
@@ -1305,6 +1327,19 @@ class ScriptedWorkloadTests(unittest.TestCase):
                        lambda: contract.validate(data, QUALIFIED, traversal=script, ladder_baseline=True)):
             with self.assertRaisesRegex(ValueError, 'Ladder baseline refused'):
                 reader()
+
+    def test_far_edited_fixture_holds_its_final_pose_and_validates(self):
+        script = FIXTURES / 'far-edited.traversal'
+        manifest = contract.traversal_manifest(script.read_bytes().decode('utf-8'))
+        last_edit = manifest['actions'][-1]['tick']
+        self.assertEqual(last_edit, 1360)
+        held = {tuple(contract.camera_sample(manifest, tick)['position'] +
+                      [contract.camera_sample(manifest, tick)['yaw'],
+                       contract.camera_sample(manifest, tick)['pitch']])
+                for tick in range(last_edit, manifest['expected_ticks'] + 1)}
+        self.assertEqual(len(held), 1)
+        data = workload_artifact('edit', script)
+        contract.validate_workload(data, manifest)
 
     def test_every_workload_requires_named_graphics_preset(self):
         for kind, script in self.scripts.items():
