@@ -1,0 +1,51 @@
+#version 450 core
+// Hi-Z depth pyramid reduction (one dispatch per level).
+//
+// Depth convention: reversed-Z, GL_ZERO_TO_ONE. The near plane is 1.0 and the far
+// plane and cleared sky are 0.0, so the FARTHEST covered depth is the MINIMUM.
+// A pyramid texel stores the farthest depth of every pixel it covers; a later
+// occlusion test may then reject an object only when the object's nearest depth
+// is still farther than that texel. Reducing with max() would instead record the
+// nearest depth and hide visible geometry.
+//
+// Level 0 (u_copy = 1) copies the scene depth one to one: the pyramid has the
+// depth buffer's exact size, with no power-of-two rounding. Each further level
+// halves each axis (never below one texel). Destination texel (x, y) covers the
+// source texels [2x, 2x + 1] on each axis; the last destination column or row
+// extends to the last source column or row, so an odd extent folds its extra
+// column or row into the last texel and no source texel is dropped. The CPU
+// reference is src/luminumbra_client/rendering/HizPyramidReference.h; keep the
+// two identical.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Level 0: the scene depth texture. Later levels: the pyramid itself at
+// u_src_level, which is never the level being written.
+layout(binding = 0) uniform sampler2D u_src;
+layout(r32f, binding = 0) uniform writeonly image2D u_dst;
+
+uniform int u_src_level;
+uniform ivec2 u_src_size;
+uniform ivec2 u_dst_size;
+uniform int u_copy;
+
+void main() {
+    const ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(dst, u_dst_size))) {
+        return;
+    }
+    float farthest;
+    if (u_copy != 0) {
+        farthest = texelFetch(u_src, dst, 0).r;
+    } else {
+        const ivec2 first = dst * 2;
+        const ivec2 last = ivec2(dst.x + 1 == u_dst_size.x ? u_src_size.x - 1 : first.x + 1,
+                                 dst.y + 1 == u_dst_size.y ? u_src_size.y - 1 : first.y + 1);
+        farthest = texelFetch(u_src, first, u_src_level).r;
+        for (int y = first.y; y <= last.y; ++y) {
+            for (int x = first.x; x <= last.x; ++x) {
+                farthest = min(farthest, texelFetch(u_src, ivec2(x, y), u_src_level).r);
+            }
+        }
+    }
+    imageStore(u_dst, dst, vec4(farthest, 0.0, 0.0, 0.0));
+}

@@ -136,10 +136,11 @@ def validate_created(value: str) -> str:
     return value
 
 
-def creation_time(explicit: str | None) -> tuple[str, str]:
+def creation_time(explicit: str | None, epoch: str | None = None) -> tuple[str, str]:
     if explicit is not None:
         return validate_created(explicit), "Creation timestamp explicitly supplied with --created."
-    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch is None:
+        epoch = os.environ.get("SOURCE_DATE_EPOCH")
     if epoch is not None:
         if not re.fullmatch(r"[0-9]+", epoch):
             raise ValueError("SOURCE_DATE_EPOCH must be a nonnegative integer")
@@ -200,6 +201,10 @@ def make_document(inventory: dict[str, list[dict]], name: str, version: str,
     return document
 
 
+def canonical_text(document: dict) -> str:
+    return json.dumps(document, indent=2, sort_keys=True) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -224,7 +229,7 @@ def main() -> int:
                      else root_inventory(args.root, args.tracked, args.output))
         document = make_document(inventory, args.name, args.version, created, time_comment)
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n",
+        args.output.write_text(canonical_text(document),
                                encoding="utf-8", newline="\n")
     except (OSError, ValueError, OverflowError, subprocess.SubprocessError, tarfile.TarError) as exc:
         print(f"SBOM: FAIL - {exc}", file=sys.stderr)
