@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -26,6 +27,8 @@ REAL_SELECT = sr.CT.select  # RunTests replaces select; the selection tests rest
 TU = "src/luminumbra_client/audio/Player.cpp"
 HEADER = "src/luminumbra_client/audio/Player.h"
 OTHER = "src/luminumbra_client/rendering/Draw.cpp"
+TEMPLATE = "src/luminumbra_common/core/EngineVersion.h.in"
+GENERATED = "build/generated/luminumbra_common/core/EngineVersion.h"
 
 
 def gcc_line(path: str, line: int, option: str, column: int = 5, severity: str = "warning") -> str:
@@ -75,6 +78,35 @@ class ParseDiagnosticsTests(unittest.TestCase):
         counts, _, errors = self.parse(clang + "\n" + gcc)
         self.assertEqual(counts, Counter({(TU, "shorten-64-to-32"): 1, (TU, "conversion"): 1}))
         self.assertEqual(errors, [])
+
+    def test_promoted_clang_spelling_reduces_to_the_bare_warning_name(self):
+        for spelling in ("-Werror,-Wconversion", "-Werror,-Wsign-conversion", "-Werror=shadow", "-Wconversion"):
+            with self.subTest(spelling=spelling):
+                counts, _, errors = self.parse(f"/checkout/{TU}:4:2: error: promoted [{spelling}]")
+                (_, option), = counts
+                self.assertFalse(option.startswith("-W"), option)
+                self.assertEqual(option, spelling.replace("-Werror,", "").replace("-Werror=", "").removeprefix("-W"))
+                self.assertEqual(errors, [])
+
+    def test_a_generated_header_diagnostic_is_attributed_to_its_template(self):
+        templates = {("core", "EngineVersion.h"): TEMPLATE}
+        output = "\n".join([gcc_line("/checkout/" + GENERATED, 7, "conversion"),
+                            gcc_line("/checkout/" + GENERATED, 9, "conversion"),
+                            gcc_line("/checkout/build/generated/other/Unrelated.h", 3, "shadow"),
+                            gcc_line("/usr/include/c++/13/core/Missing.h", 3, "shadow")])
+        counts, ignored, errors = sr.parse_diagnostics(self.root, self.root / "build", output, templates)
+        self.assertEqual(counts, Counter({(TEMPLATE, "conversion"): 2}))
+        self.assertEqual((ignored, errors), (2, []))
+        # Without the template map the generated header stays ignored, as before.
+        counts, ignored, _ = sr.parse_diagnostics(self.root, self.root / "build", output)
+        self.assertEqual((counts, ignored), (Counter(), 4))
+
+    def test_a_source_header_wins_over_a_template_with_the_same_name(self):
+        templates = {("core", "EngineVersion.h"): TEMPLATE}
+        counts, _, _ = sr.parse_diagnostics(self.root, self.root / "build",
+                                            gcc_line("/checkout/src/other/core/EngineVersion.h", 1, "shadow"),
+                                            templates)
+        self.assertEqual(counts, Counter({("src/other/core/EngineVersion.h", "shadow"): 1}))
 
     def test_hard_errors_are_reported_not_counted(self):
         output = "/checkout/%s:1:1: fatal error: no such file\n/checkout/%s:2:1: error: expected ';'" % (TU, TU)
@@ -465,9 +497,10 @@ class RunTests(unittest.TestCase):
         # consumer-only narrowing would analyze nothing, so the full selection stays.
         self.write_baseline(Counter())
         self.changed = {self.header}
-        code, out, _ = self.run_with(self.real_selection(set()), "--max-pairs", "1")
-        self.assertEqual((code, self.compiled), (0, []))
-        self.assertIn("deferred", out)
+        code, out, err = self.run_with(self.real_selection(set()), "--max-pairs", "1")
+        self.assertEqual(code, sr.EXIT_DEFERRED)
+        self.assertEqual(len(self.compiled), 1)
+        self.assertIn("deferred", err)
         self.assertNotIn("0 compiler-unit pairs", out)
 
     def test_consumer_selection_keeps_the_ratchet_strict(self):
@@ -478,35 +511,173 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, sr.EXIT_VIOLATION)
         self.assertIn(f"{TU} [gcc] {TU} -Wshadow", err)
 
-    def test_oversized_header_selection_is_deferred_by_name_not_attempted(self):
-        self.write_baseline(Counter())
-        consumers = set()
+    def oversized(self):
+        """Header consumed by every unit of both databases: DEFAULT_MAX_PAIRS + 1 pairs per compiler."""
+        consumers = {self.tu}
         for label in sr.COMPILERS:
+            compiler = "/usr/bin/" + ("g++" if label == "gcc" else "clang++")
             for index in range(sr.DEFAULT_MAX_PAIRS):
                 path = self.root / f"src/luminumbra_client/audio/Unit{index}.cpp"
                 path.write_text("// clean\n", encoding="utf-8")
                 consumers.add(path)
-                self.entries[label].append({"file": path, "directory": self.root / "build/seed",
-                                            "arguments": ["/usr/bin/x++", str(path)]})
+                if not any(entry["file"] == path for entry in self.entries[label]):
+                    self.entries[label].append({"file": path, "directory": self.root / "build/seed",
+                                                "arguments": [compiler, str(path)]})
         self.changed = {self.header}
-        code, out, err = self.run_with(self.real_selection(consumers))
-        self.assertEqual(code, 0)
-        self.assertEqual(self.compiled, [])
-        self.assertIn("strict ratchet deferred", out)
-        self.assertIn(f"{2 * sr.DEFAULT_MAX_PAIRS} compiler-unit pairs", out)
-        self.assertIn("--all", out)
+        return self.real_selection(consumers)
+
+    def test_oversized_header_selection_fails_instead_of_passing_silently(self):
+        self.write_baseline(Counter())
+        code, out, err = self.run_with(self.oversized())
+        self.assertEqual(code, sr.EXIT_DEFERRED)
+        self.assertNotEqual(code, 0)
+        self.assertIn("strict ratchet deferred", err)
+        self.assertIn(f"{2 * (sr.DEFAULT_MAX_PAIRS + 1)} compiler-unit pairs", err)
+        self.assertIn("NOT analyzed", err)
+        self.assertIn("--all", err)
         self.assertNotIn("time budget exhausted", err)
+        self.assertNotIn("strict ratchet ok", out)
+
+    def test_a_deferred_selection_still_analyzes_a_deterministic_bounded_subset(self):
+        self.write_baseline(Counter())
+        runs = []
+        for jobs in ("1", "3"):
+            self.compiled.clear()
+            self.assertEqual(self.run_with(self.oversized(), "--jobs", jobs)[0], sr.EXIT_DEFERRED)
+            runs.append(sorted(self.compiled))
+        self.assertEqual(runs[0], runs[1])
+        self.assertEqual(len(runs[0]), sr.DEFAULT_MAX_PAIRS)
+        # Path order interleaves the compilers, so the subset samples both.
+        self.assertEqual({entry.split(":")[0] for entry in runs[0]}, {"g++", "clang++"})
+
+    def test_a_violation_in_the_analyzed_subset_is_a_violation_not_just_a_deferral(self):
+        self.write_baseline(Counter())
+        self.violation()
+        code, _, err = self.run_with(self.oversized())
+        self.assertEqual(code, sr.EXIT_VIOLATION)
+        self.assertIn(f"{TU} [gcc] {TU} -Wshadow", err)
+        self.assertIn("deferred past them", err)
+
+    def write_override(self, **fields):
+        path = self.root / sr.DEFERRAL_OVERRIDE
+        path.write_text(json.dumps({"schema": 1, "selection": "0" * 64, "reason": "reviewed", **fields}),
+                        encoding="utf-8")
+
+    def fingerprint(self):
+        err = self.run_with(self.oversized())[2]
+        return re.search(r'"selection": "([0-9a-f]{64})"', err)[1]
+
+    def test_a_committed_override_for_the_exact_selection_accepts_the_deferral_and_logs_it(self):
+        self.write_baseline(Counter())
+        self.write_override(selection=self.fingerprint(), reason="mechanical rename reviewed in full")
+        code, out, err = self.run_with(self.oversized())
+        self.assertEqual(code, 0)
+        self.assertIn("accepted by the committed override", err)
+        self.assertIn("mechanical rename reviewed in full", err)
+        self.assertIn("accepted deferral", out)
+
+    def test_an_override_for_another_selection_or_a_malformed_one_does_not_accept(self):
+        self.write_baseline(Counter())
+        self.write_override(selection="f" * 64)
+        self.assertEqual(self.run_with(self.oversized())[0], sr.EXIT_DEFERRED)
+        fingerprint = self.fingerprint()
+        for bad in ({"reason": " "}, {"extra": 1}, {"schema": 2}):
+            with self.subTest(bad=bad):
+                self.write_override(selection=fingerprint, **bad)
+                self.assertEqual(self.run_with(self.oversized())[0], sr.EXIT_ERROR)
+
+    def test_the_selection_fingerprint_names_the_pairs_not_their_order(self):
+        units = [("gcc", {"file": self.tu}), ("clang", {"file": self.other})]
+        self.assertEqual(sr.selection_fingerprint(self.root, units), sr.selection_fingerprint(self.root, units[::-1]))
+        self.assertNotEqual(sr.selection_fingerprint(self.root, units), sr.selection_fingerprint(self.root, units[:1]))
 
     def test_the_pair_limit_is_adjustable_and_deferral_never_hides_a_bounded_selection(self):
         self.write_baseline(Counter())
         self.changed = {self.header}
-        code, out, _ = self.run_with(self.real_selection({self.tu}), "--max-pairs", "1")
-        self.assertEqual((code, self.compiled), (0, []))
-        self.assertIn("deferred", out)
-        code, out, _ = self.run_with(self.real_selection({self.tu}), "--max-pairs", "2")
+        code, out, err = self.run_with(self.real_selection({self.tu}), "--max-pairs", "1")
+        self.assertEqual((code, len(self.compiled)), (sr.EXIT_DEFERRED, 1))
+        self.assertIn("deferred", err)
+        self.compiled.clear()
+        code, out, err = self.run_with(self.real_selection({self.tu}), "--max-pairs", "2")
         self.assertEqual(code, 0)
         self.assertEqual(len(self.compiled), 2)
-        self.assertNotIn("deferred", out)
+        self.assertNotIn("deferred", out + err)
+
+    def per_compiler_dependencies(self, consumers):
+        """Real selection where each compiler's database sees its own consumers of the header."""
+        def dependencies(entry):
+            label = "clang" if "clang" in entry["arguments"][0] else "gcc"
+            found = {entry["file"]}
+            if entry["file"] in consumers[label]:
+                found.add(self.header)
+            return found
+        return [mock.patch.object(sr.CT, "select", REAL_SELECT),
+                mock.patch.object(sr.CT, "dependencies", side_effect=dependencies),
+                mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True))]
+
+    def test_a_clang_only_consumer_of_a_changed_header_is_kept(self):
+        self.write_baseline(Counter())
+        clang_only = self.root / "src/luminumbra_client/audio/ClangOnly.cpp"
+        clang_only.write_text("// clean\n", encoding="utf-8")
+        self.entries["clang"].append({"file": clang_only, "directory": self.root / "build/seed",
+                                      "arguments": ["/usr/bin/clang++", str(clang_only)]})
+        self.changed = {self.header}
+        patches = self.per_compiler_dependencies({"gcc": {self.tu}, "clang": {self.tu, self.other, clang_only}})
+        code, out, _ = self.run_with(patches)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.compiled), sorted([
+            f"g++:{TU}", f"clang++:{TU}", f"clang++:{OTHER}", "clang++:src/luminumbra_client/audio/ClangOnly.cpp"]))
+        self.assertIn("4 compiler-unit pairs analyzed", out)
+
+    def test_a_gcc_only_consumer_is_not_compiled_by_clang(self):
+        self.write_baseline(Counter())
+        self.changed = {self.header}
+        code, _, _ = self.run_with(self.per_compiler_dependencies({"gcc": {self.tu, self.other}, "clang": {self.tu}}))
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.compiled), sorted([f"g++:{TU}", f"g++:{OTHER}", f"clang++:{TU}"]))
+
+    def with_template(self, consumers):
+        """A changed header template whose generated header only some units reach."""
+        template, generated = self.root / TEMPLATE, self.root / GENERATED
+        for path in (template, generated):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("// generated\n", encoding="utf-8")
+
+        def dependencies(entry):
+            return {entry["file"], generated} if entry["file"] in consumers else {entry["file"]}
+        self.changed = {template}
+        return [mock.patch.object(sr.CT, "select", REAL_SELECT),
+                mock.patch.object(sr.CT, "dependencies", side_effect=dependencies),
+                mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True))]
+
+    def test_a_header_template_change_selects_the_units_that_include_the_generated_header(self):
+        self.write_baseline(Counter())
+        code, out, _ = self.run_with(self.with_template({self.tu}))
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.compiled), [f"clang++:{TU}", f"g++:{TU}"])
+        self.assertIn("2 compiler-unit pairs analyzed", out)
+
+    def test_a_template_nobody_includes_selects_nothing(self):
+        self.write_baseline(Counter())
+        code, out, _ = self.run_with(self.with_template(set()))
+        self.assertEqual((code, self.compiled), (0, []))
+        self.assertIn("0 compiler-unit pairs", out)
+
+    def test_a_generated_header_diagnostic_fails_the_ratchet_against_its_template(self):
+        self.write_baseline(Counter())
+        patches = self.with_template({self.tu})
+        self.output[TU] = gcc_line(str(self.root / GENERATED), 4, "conversion")
+        code, _, err = self.run_with(patches)
+        self.assertEqual(code, sr.EXIT_VIOLATION)
+        self.assertIn(f"{TU} [gcc] {TEMPLATE} -Wconversion", err)
+        self.assertIn(f"{TU} [clang] {TEMPLATE} -Wconversion", err)
+
+    def test_a_baselined_generated_header_diagnostic_is_quiet(self):
+        self.write_baseline(Counter({(TU, "gcc", TEMPLATE, "conversion"): 1,
+                                     (TU, "clang", TEMPLATE, "conversion"): 1}))
+        patches = self.with_template({self.tu})
+        self.output[TU] = gcc_line(str(self.root / GENERATED), 4, "conversion")
+        self.assertEqual(self.run_with(patches)[0], 0)
 
     def test_explicit_whole_scope_and_named_runs_are_never_deferred(self):
         self.write_baseline(Counter())

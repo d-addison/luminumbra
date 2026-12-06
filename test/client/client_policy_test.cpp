@@ -9,12 +9,15 @@
 #include "core/BenchmarkPose.h"
 #include "core/TimelapseVista.h"
 #include "player/SaveAnchor.h"
+#include "rendering/PerfLeverSwitches.h"
 #include "rendering/TreeImpostorPolicy.h"
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 
 using namespace Luminumbra::Client::Player;
 using Luminumbra::Rendering::TreeImpostorsRequested;
@@ -260,4 +263,76 @@ TEST(TimelapseVista, PanAccumulatesPerCapturedFrameAndZeroKeepsTheFramingFixed) 
 TEST(TimelapseVista, VistaTakesPrecedenceOverScenarioFramings) {
     EXPECT_FALSE(TV::ScenarioMayFrameCamera(true));
     EXPECT_TRUE(TV::ScenarioMayFrameCamera(false));
+}
+
+TEST(PerfLeverSwitches, DefaultsAndClosedIds) {
+    using Luminumbra::Rendering::PerfLever;
+    using Luminumbra::Rendering::PerfLeverSwitches;
+    const std::array<std::string_view, 4> expected{"static_prop_spatial",
+                                                   "water_caustics_skip",
+                                                   "opaque_copy_prune",
+                                                   "sky_lut_async_readback"};
+    EXPECT_EQ(PerfLeverSwitches::Ids(), expected);
+    for (const auto& value : {std::optional<std::string>{}, std::optional<std::string>{""}}) {
+        const auto switches = PerfLeverSwitches::Parse(value);
+        EXPECT_TRUE(switches.Error().empty());
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+        }
+    }
+}
+
+TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
+    using Luminumbra::Rendering::PerfLever;
+    using Luminumbra::Rendering::PerfLeverSwitches;
+    const auto ids = PerfLeverSwitches::Ids();
+    for (std::size_t selected = 0; selected < ids.size(); ++selected) {
+        const auto switches = PerfLeverSwitches::Parse(std::string(ids[selected]));
+        EXPECT_TRUE(switches.Error().empty());
+        for (std::size_t index = 0; index < ids.size(); ++index) {
+            EXPECT_EQ(switches.Enabled(static_cast<PerfLever>(index)), index != selected);
+        }
+    }
+    const auto combined = PerfLeverSwitches::Parse("static_prop_spatial,opaque_copy_prune");
+    EXPECT_FALSE(combined.Enabled(PerfLever::StaticPropSpatial));
+    EXPECT_TRUE(combined.Enabled(PerfLever::WaterCausticsSkip));
+    EXPECT_FALSE(combined.Enabled(PerfLever::OpaqueCopyPrune));
+    EXPECT_TRUE(combined.Enabled(PerfLever::SkyLutAsyncReadback));
+    const auto all = PerfLeverSwitches::Parse(
+        "static_prop_spatial,water_caustics_skip,opaque_copy_prune,sky_lut_async_readback");
+    EXPECT_TRUE(all.Error().empty());
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        EXPECT_FALSE(all.Enabled(static_cast<PerfLever>(index)));
+    }
+}
+
+TEST(PerfLeverSwitches, InvalidInputNeverPublishesPartialSwitches) {
+    using Luminumbra::Rendering::PerfLever;
+    using Luminumbra::Rendering::PerfLeverSwitches;
+    for (const std::string token : {"unknown",
+                                    "",
+                                    "static_prop_spatial",
+                                    " water_caustics_skip",
+                                    "water_caustics_skip ",
+                                    "water\tcaustics_skip",
+                                    "STATIC_PROP_SPATIAL",
+                                    "0"}) {
+        const auto switches = PerfLeverSwitches::Parse("static_prop_spatial," + token);
+        EXPECT_NE(switches.Error().find("'" + token + "'"), std::string::npos);
+        for (std::size_t index = 0; index < PerfLeverSwitches::Ids().size(); ++index) {
+            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+        }
+    }
+    for (const std::string value : {",static_prop_spatial",
+                                    "static_prop_spatial,,opaque_copy_prune",
+                                    "static_prop_spatial,",
+                                    " ",
+                                    "\n",
+                                    ","}) {
+        const auto switches = PerfLeverSwitches::Parse(value);
+        EXPECT_FALSE(switches.Error().empty());
+        for (std::size_t index = 0; index < PerfLeverSwitches::Ids().size(); ++index) {
+            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+        }
+    }
 }
