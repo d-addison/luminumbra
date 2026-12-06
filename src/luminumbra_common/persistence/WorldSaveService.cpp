@@ -3894,6 +3894,7 @@ bool EqualLegacyWater(const Chunk& lhs, const Chunk& rhs) {
            lhs.water_level_data == rhs.water_level_data &&
            lhs.water_flow_data == rhs.water_flow_data &&
            lhs.water_sim_terrain_height == rhs.water_sim_terrain_height &&
+           lhs.water_rest_level == rhs.water_rest_level &&
            lhs.current_water_resolution.load() == rhs.current_water_resolution.load() &&
            lhs.has_water_sim.load() == rhs.has_water_sim.load() &&
            lhs.is_water_sleeping.load() == rhs.is_water_sleeping.load() &&
