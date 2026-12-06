@@ -2960,7 +2960,7 @@ class ServerArtifactWriterContract(unittest.TestCase):
         for path in modes:
             with self.subTest(mode=path.stem):
                 self.assertNotRegex(read_source(path.relative_to(ROOT)), r"<<\s*\w+\.dump\(")
-        for mode in ("AetherBench", "WindBench", "WeatherBench"):
+        for mode in ("AetherBench", "WindBench", "WeatherBench", "Heavy"):
             with self.subTest(mode=mode):
                 source = read_source(f"{MODES}{mode}.cpp")
                 self.assertIn('#include "JsonArtifact.h"', source)
