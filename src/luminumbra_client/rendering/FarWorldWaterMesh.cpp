@@ -33,6 +33,12 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
         !ValidFarWorldWaterBound(bound) || terrain.water_complete ||
         terrain.indices.size() != terrain.terrain_indices)
         return fail(FarWorldWaterError::InvalidObservation);
+    if (!FarTileOriginOnLattice(terrain.origin_meters, tier->tile_edge_meters) ||
+        (!bound.known_dry &&
+         (bound.min_y - double(terrain.origin_meters.y) < 0 ||
+          bound.max_y - double(terrain.origin_meters.y) >
+              65535.0 * (double(tier->tile_edge_meters) / kFarTileVerticalDivisor))))
+        return fail(FarWorldWaterError::SpanRefused);
     if (limits.samples < kFarWorldWaterSamples || limits.cells < kFarWorldWaterCells)
         return fail(FarWorldWaterError::WorkLimit);
     if (!bound.known_dry && (bound.min_y < double(terrain.request.span.min_y) ||
@@ -77,9 +83,9 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
         const auto index_count = terrain.indices.size() + added_indices;
         if (vertex_count > std::numeric_limits<std::uint32_t>::max() ||
             index_count > std::size_t(std::numeric_limits<std::int32_t>::max()) ||
-            vertex_count > limits.bytes / sizeof(VoxelVertex))
+            vertex_count > limits.bytes / sizeof(FarTileVertex))
             return fail(FarWorldWaterError::ByteLimit);
-        const auto vertex_bytes = std::uint64_t(vertex_count) * sizeof(VoxelVertex);
+        const auto vertex_bytes = std::uint64_t(vertex_count) * sizeof(FarTileVertex);
         if (index_count > (limits.bytes - vertex_bytes) / sizeof(std::uint32_t))
             return fail(FarWorldWaterError::ByteLimit);
         FarVolumeRenderMesh candidate;
@@ -112,11 +118,20 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                 // (0,0), (0,1), (1,0), (1,1): cross(+Z,+X) is +Y.
                 for (std::size_t corner = 0; corner < 4; ++corner) {
                     const auto sx = x + corner / 2, sz = z + corner % 2;
-                    const Vec3 position{float(sx * spacing),
-                                        float(double(samples[sz * 129 + sx].surface_height) -
-                                              double(terrain.origin_meters.y)),
-                                        float(sz * spacing)};
-                    candidate.vertices.push_back({position, Vec3{0, 1, 0}, kFarWorldWaterMaterial});
+                    const World::FarVolumeVector local{
+                        double(sx * spacing),
+                        double(samples[sz * 129 + sx].surface_height) -
+                            double(terrain.origin_meters.y),
+                        double(sz * spacing)};
+                    FarTileVertex encoded;
+                    if (!EncodeFarTileVertex(local,
+                                             {0, 1, 0},
+                                             kFarWorldWaterMaterial,
+                                             tier->tile_edge_meters,
+                                             encoded))
+                        return fail(FarWorldWaterError::SpanRefused);
+                    candidate.vertices.push_back(encoded);
+                    const auto position = DecodeFarTilePosition(encoded, tier->tile_edge_meters);
                     if (auto& bounds = candidate.bounds; bounds.has_value()) {
                         auto& value = *bounds;
                         value.min = glm::min(value.min, position);

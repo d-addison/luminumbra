@@ -1911,7 +1911,16 @@ TEST_F(FarWorldWaterGl, RetainedTerrainDrawSuppressesOverlappingFarPixelsDuringD
     FarVolumeGlDriver driver;
     FarVolumeRenderMesh far_mesh;
     far_mesh.content = FarVolumeContent::Mixed;
-    far_mesh.vertices.assign(vertices.begin(), vertices.end());
+    for (const auto& vertex : vertices) {
+        FarTileVertex encoded;
+        ASSERT_TRUE(EncodeFarTileVertex(
+            {double(vertex.position.x) + 1024, vertex.position.y, double(vertex.position.z) + 1024},
+            {vertex.normal.x, vertex.normal.y, vertex.normal.z},
+            vertex.material_id,
+            1024,
+            encoded));
+        far_mesh.vertices.push_back(encoded);
+    }
     far_mesh.indices.assign(indices.begin(), indices.end());
     // The production far uploader/draw binds both source SSBOs used for exact
     // ownership reconstruction; a raw pooled draw cannot supply that contract.
@@ -1954,7 +1963,9 @@ TEST_F(FarWorldWaterGl, RetainedTerrainDrawSuppressesOverlappingFarPixelsDuringD
         ASSERT_TRUE(ownership.Finish());
         ASSERT_TRUE(driver.BindLiveOwnership(ownership.cells()));
         FarWorldDrawCommand command;
-        command.relative_origin = {0, -256, 0};
+        command.relative_origin = {-1024, -256, -1024};
+        command.world_origin = {-1024, 0, -1024};
+        command.origin_chunk = {-64, 0, -64};
         command.horizontal_outer_clip_meters = 1040;
         command.tile_edge_meters = 1024;
         command.live_cell_count = static_cast<std::int32_t>(ownership.cells().size());
