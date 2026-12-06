@@ -343,6 +343,7 @@ jobs:
           python3 -I -B tools/ci/rmlui_source.py init --root build/package-off
           cmake -S . -B build/package-off "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF
           test ! -e build/package-off/CPackConfig.cmake
+          python3 -I -B tools/assets/acquire.py
           python3 -I -B tools/ci/rmlui_source.py init --root build/package-linux
           cmake -S . -B build/package-linux "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
@@ -804,8 +805,10 @@ jobs:
         # Changed client translation units, and every one that includes a changed
         # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
         # committed baseline does not allow. Nothing is compiled for a change that
-        # touches no client C++, and a selection too large for the step is deferred
-        # by name. The step has its own time budget inside the job's.
+        # touches no client C++. A selection too large for the step analyzes a
+        # bounded subset and then fails as deferred, unless a committed override
+        # accepts that exact selection. The step has its own time budget inside the
+        # job's.
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}

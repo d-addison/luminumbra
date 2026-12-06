@@ -1148,7 +1148,7 @@ public:
         std::size_t parked_count = 0;
         std::size_t parked_bytes = 0;
         std::int64_t oldest_parked_tick = -1; // m_current_sim_tick at parking time; -1 when empty
-        std::size_t blocked_dirty = 0; // dirty chunks kept resident by the byte or count limit
+        std::size_t blocked_dirty = 0; // unsaved chunks kept resident by the byte or count limit
         bool save_requested = false;
     };
     void set_durable_residency(bool on);

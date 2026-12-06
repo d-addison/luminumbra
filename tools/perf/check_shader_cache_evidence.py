@@ -45,8 +45,10 @@ class InputError(Exception):
     """Unreadable or invalid log; reported with exit code 2."""
 
 
-def open_input(path):
+def open_input(path, limit=None):
     """Read only one opened, verified regular descriptor, never reopen by path."""
+    if limit is None:
+        limit = MAX_FILE_BYTES
     try:
         # Nonblocking prevents a FIFO from hanging before descriptor validation.
         flags = (os.O_RDONLY | getattr(os, 'O_BINARY', 0)
@@ -59,11 +61,19 @@ def open_input(path):
             raise
         try:
             info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise InputError(f'input is not a regular file: {path}')
-            if info.st_size > MAX_FILE_BYTES:
-                raise InputError(f'input exceeds {MAX_FILE_BYTES} byte cap: {path}')
-        except (OSError, InputError):
+            # lstat supplies real file identities on Windows too (DirEntry.stat
+            # does not), and refuses links where O_NOFOLLOW is unavailable.
+            named = os.lstat(path)
+            if (not stat.S_ISREG(info.st_mode) or not stat.S_ISREG(named.st_mode)
+                    or (getattr(named, 'st_file_attributes', 0) or 0)
+                    & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or not info.st_ino or not named.st_ino
+                    or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
+                raise InputError(f'input is not a regular file or changed: {path}')
+            if info.st_size > limit:
+                raise InputError(f'input exceeds {limit} byte cap: {path}')
+        except BaseException:
+            # Any validation failure, not only OSError, must release the opened stream.
             source.close()
             raise
         return source
