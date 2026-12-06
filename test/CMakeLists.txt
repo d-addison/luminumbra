@@ -598,6 +598,7 @@ luminumbra_configure_first_party_target(frame_health_test_support)
 
 add_executable(capture_verdict_test rendering/capture_verdict_test.cpp)
 target_include_directories(capture_verdict_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(capture_verdict_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support frame_health_test_support)
 luminumbra_configure_first_party_target(capture_verdict_test)
 
@@ -1513,6 +1514,15 @@ target_include_directories(world_entry_test PRIVATE ../src)
 target_compile_definitions(world_entry_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(world_entry_test PRIVATE gtest_main luminumbra_common luminumbra_save_fixture_support)
 luminumbra_configure_first_party_target(world_entry_test)
+
+# Scan lifecycle is CPU-only: no renderer, window or real world.
+add_executable(background_world_scan_state_test
+    client/background_world_scan_state_test.cpp
+    ../src/luminumbra_client/app/BackgroundWorldScanState.cpp
+)
+target_include_directories(background_world_scan_state_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(background_world_scan_state_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(background_world_scan_state_test)
 
 # Native-call interception is isolated from engine definitions of the journal.
 add_executable(created_world_artifacts_test
@@ -2515,6 +2525,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     ui_page_load_test
     worldgen_preview_test
     world_entry_test
+    background_world_scan_state_test
     created_world_artifacts_test
     initial_world_loading_perf_test
     world_load_bounded_test
@@ -2711,6 +2722,8 @@ add_test(NAME ReplayWorkspacePython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_replay_workspace.py")
 add_test(NAME UploadBudgetWiringPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/rendering/test_upload_budget_wiring.py")
+add_test(NAME CaveFlourishWorldResetContractPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/rendering/test_cave_flourish_world_reset_contract.py")
 add_test(NAME GlNameScanWiringPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/rendering/test_gl_name_scan_wiring.py")
 set(_common_isa_compiler_args --compiler "${CMAKE_CXX_COMPILER}")
@@ -2914,6 +2927,9 @@ if(Python3_FOUND)
     add_test(NAME ReleaseSbomInventory
         COMMAND "${Python3_EXECUTABLE}" ${CMAKE_SOURCE_DIR}/tools/release/test_sbom.py)
     set_tests_properties(ReleaseSbomInventory PROPERTIES LABELS "release;tools" TIMEOUT 120)
+    add_test(NAME ReleasePackageRuntimeLayout
+        COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/release/test_validate_package.py)
+    set_tests_properties(ReleasePackageRuntimeLayout PROPERTIES LABELS "release;tools" TIMEOUT 120)
     list(APPEND _vc_candidates "${Python3_EXECUTABLE}")
     add_test(NAME RuntimeDataManifestDrift
         COMMAND "${Python3_EXECUTABLE}" ${CMAKE_SOURCE_DIR}/tools/check_runtime_data_manifest.py)
