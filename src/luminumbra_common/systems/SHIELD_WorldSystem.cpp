@@ -4567,7 +4567,12 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                         (m_parked_bytes_limit > 0 &&
                          (m_parked_bytes > m_parked_bytes_limit ||
                           bytes > m_parked_bytes_limit - m_parked_bytes))) {
-                        if (chunk->is_voxel_data_dirty() || chunk->is_water_state_dirty()) {
+                        // A refused chunk is released only after a committed save makes it
+                        // durable and the loader can return it. Dirty chunks need that save, and
+                        // so do clean authority chunks the durable inventory does not list yet.
+                        // Requesting it for both keeps the refused set draining, not waiting on
+                        // autosave.
+                        if (dirty || !m_durable_chunks.contains(id)) {
                             ++m_parking_blocked_dirty;
                             m_persistence_save_requested = true;
                         }

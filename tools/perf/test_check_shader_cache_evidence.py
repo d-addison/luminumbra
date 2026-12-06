@@ -5,11 +5,13 @@ import contextlib
 import io
 import json
 import os
+import stat
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -167,6 +169,29 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn('cannot be called warm', result['reason'])
 
+    def test_corrupt_run_must_refuse_and_store_a_rebuild(self):
+        refused = ENABLED.replace('rejects=3', 'rejects=1')
+        code, result = self.judge(complete(refused), 'corrupt')
+        self.assertEqual(code, 0)
+        self.assertEqual(result['verdict'], 'pass')
+        reused = refused.replace('rejects=1', 'rejects=0')
+        code, result = self.judge(complete(reused), 'corrupt')
+        self.assertEqual(code, 1)
+        self.assertIn('was not refused', result['reason'])
+        code, result = self.judge(complete(refused.replace('stores=4', 'stores=0')), 'corrupt')
+        self.assertEqual(code, 1)
+        self.assertIn('not rebuilt', result['reason'])
+
+    def test_corrupt_run_is_unevaluated_without_an_enabled_completed_cache(self):
+        self.assertEqual(self.judge(complete(DISABLED), 'corrupt')[0], 3)
+        self.assertEqual(self.judge(ENABLED.replace('rejects=3', 'rejects=1'), 'corrupt')[0], 3)
+
+    def test_corrupt_log_alone_satisfies_the_argument_requirement(self):
+        path = self.log(complete(ENABLED))
+        code, out, _ = self.cli('--corrupt', str(path), '--json')
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['runs'][0]['run'], 'corrupt')
+
     def test_aggregate_failure_and_invalid_input_dominate_missing_evidence(self):
         missing = self.log('ordinary client log', 'missing.log')
         failed = self.log(complete(ENABLED), 'failed.log')
@@ -267,6 +292,54 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
             with mock.patch.object(checker.os, 'fstat', side_effect=OSError('cannot stat')):
                 self.assertEqual(self.cli('--cold', str(path))[0], 2)
         self.assertTrue(source.closed)
+
+    def test_named_identity_and_links_are_refused_without_nofollow(self):
+        path = self.log(COLD)
+        info = os.lstat(path)
+        for mode, inode in ((stat.S_IFLNK | 0o777, info.st_ino),
+                            (info.st_mode, info.st_ino + 1)):
+            # os.stat_result(sequence) drops the Windows-only st_file_attributes field (it
+            # reads back as None), so build the named identity explicitly on every host.
+            named = SimpleNamespace(st_mode=mode, st_ino=inode, st_dev=info.st_dev,
+                                    st_size=info.st_size,
+                                    st_file_attributes=getattr(info, 'st_file_attributes', 0))
+            with self.subTest(mode=mode, inode=inode):
+                with mock.patch.object(checker.os, 'O_NOFOLLOW', 0, create=True):
+                    with mock.patch.object(checker.os, 'lstat', return_value=named):
+                        self.assertEqual(self.cli('--cold', str(path))[0], 2)
+
+    def test_lstat_failure_releases_the_open_stream(self):
+        path = self.log(COLD)
+        with mock.patch.object(checker.os, 'lstat', side_effect=PermissionError('denied')):
+            self.assertEqual(self.cli('--cold', str(path))[0], 2)
+
+    def test_unexpected_validation_errors_still_release_the_open_stream(self):
+        # A non-OSError raised while validating the opened descriptor must not leak it; on
+        # Windows a leaked handle also blocks removing the log (WinError 32).
+        path = self.log(COLD)
+        source = path.open('rb')
+        original_fdopen = os.fdopen
+
+        def wrap(descriptor, mode):
+            original_fdopen(descriptor, mode).close()
+            return source
+
+        with mock.patch.object(checker.os, 'fdopen', side_effect=wrap):
+            with mock.patch.object(checker.os, 'lstat', side_effect=RuntimeError('unexpected')):
+                with self.assertRaises(RuntimeError):
+                    checker.open_input(str(path))
+        self.assertTrue(source.closed)
+
+    def test_unknown_identity_and_reparse_points_are_refused(self):
+        path = self.log(COLD)
+        info = os.stat(path)
+        for inode, attributes in ((0, 0), (info.st_ino, stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            metadata = SimpleNamespace(st_mode=info.st_mode, st_ino=inode, st_dev=info.st_dev,
+                                       st_size=info.st_size, st_file_attributes=attributes)
+            with self.subTest(inode=inode, attributes=attributes):
+                with mock.patch.object(checker.os, 'lstat', return_value=metadata):
+                    with mock.patch.object(checker.os, 'fstat', return_value=metadata):
+                        self.assertEqual(self.cli('--cold', str(path))[0], 2)
 
     def test_no_arguments_is_invalid(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:

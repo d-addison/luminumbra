@@ -104,7 +104,8 @@ bool Same(const FarVolumeWantedRequest& a, const FarVolumeWantedRequest& b) {
 }
 std::uint64_t UploadBytes(const FarVolumeQueueCompletion& completion) {
     const auto& mesh = completion.mesh();
-    return mesh.vertices.size() * sizeof(VoxelVertex) + mesh.indices.size() * sizeof(std::uint32_t);
+    return mesh.vertices.size() * sizeof(FarTileVertex) +
+           mesh.indices.size() * sizeof(std::uint32_t);
 }
 World::FarVolumeMemoryLease AdmitControl(World::FarVolumeTierMemory& memory) {
     World::FarVolumeMemoryLease control(*memory.Pool(World::kFarTierCount));

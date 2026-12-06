@@ -3894,6 +3894,7 @@ bool EqualLegacyWater(const Chunk& lhs, const Chunk& rhs) {
            lhs.water_level_data == rhs.water_level_data &&
            lhs.water_flow_data == rhs.water_flow_data &&
            lhs.water_sim_terrain_height == rhs.water_sim_terrain_height &&
+           lhs.water_rest_level == rhs.water_rest_level &&
            lhs.current_water_resolution.load() == rhs.current_water_resolution.load() &&
            lhs.has_water_sim.load() == rhs.has_water_sim.load() &&
            lhs.is_water_sleeping.load() == rhs.is_water_sleeping.load() &&
@@ -9938,14 +9939,23 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
         u32 voxel;
         u32 water;
         u64 authority;
+        bool voxel_dirty;
     };
     std::vector<Revision> revisions;
-    for (const auto& chunk : chunks)
-        if (chunk && chunk->is_voxel_data_dirty())
+    for (const auto& chunk : chunks) {
+        if (!chunk)
+            continue;
+        // A water-state-dirty owner has no voxel dirt, but its record in a rewritten region
+        // carries the water state captured here. Only an owner is acknowledged for water alone:
+        // an unowned chunk's dirt stays for sync_water_authority() to claim.
+        const bool voxel_dirty = chunk->is_voxel_data_dirty();
+        if (voxel_dirty || (chunk->is_water_state_dirty() && chunk->has_water_authority()))
             revisions.push_back({chunk,
                                  chunk->voxel_revision(),
                                  chunk->water_revision(),
-                                 chunk->authority_hash_revision()});
+                                 chunk->authority_hash_revision(),
+                                 voxel_dirty});
+    }
     return [revisions = std::move(revisions)]() {
         for (const auto& revision : revisions)
             if (revision.voxel != std::numeric_limits<u32>::max() &&
@@ -9953,8 +9963,10 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
                 revision.chunk->voxel_revision() == revision.voxel &&
                 revision.chunk->water_revision() == revision.water &&
                 revision.chunk->authority_hash_revision() == revision.authority) {
-                revision.chunk->acknowledge_water_retirement();
-                revision.chunk->clear_voxel_data_dirty();
+                if (revision.voxel_dirty) {
+                    revision.chunk->acknowledge_water_retirement();
+                    revision.chunk->clear_voxel_data_dirty();
+                }
                 revision.chunk->clear_water_state_dirty();
             }
     };
@@ -10361,9 +10373,23 @@ WorldSaveDirtyReport WorldSaveService::save_dirty_chunks(WorldStreamingState& st
 
     std::vector<std::shared_ptr<Chunk>> covered;
     covered.reserve(dirty_ids.size());
+    std::set<std::pair<int, int>> dirty_regions;
     for (const auto id : dirty_ids)
-        if (auto chunk = state.find_chunk(id))
+        if (auto chunk = state.find_chunk(id)) {
+            int rx = 0, rz = 0;
+            region_coords_for_chunk(chunk->get_coords(), rx, rz);
+            dirty_regions.emplace(rx, rz);
             covered.push_back(std::move(chunk));
+        }
+    // Region selection is unchanged. Water-dirty siblings in a rewritten region are re-encoded
+    // with it, so they join the acknowledgement set.
+    for (auto& chunk : state.snapshot_chunks())
+        if (chunk && !chunk->is_voxel_data_dirty() && chunk->is_water_state_dirty()) {
+            int rx = 0, rz = 0;
+            region_coords_for_chunk(chunk->get_coords(), rx, rz);
+            if (dirty_regions.contains({rx, rz}))
+                covered.push_back(std::move(chunk));
+        }
     auto acknowledge = chunk_save_acknowledgement(covered);
     PreparedWorldWrite prepared;
     if (!prepared.prepare(state, save_dir, true, errors) ||

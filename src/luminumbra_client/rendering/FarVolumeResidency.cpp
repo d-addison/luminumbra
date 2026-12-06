@@ -76,10 +76,10 @@ bool Valid(const FarVolumeWantedRequest& request) {
 }
 std::optional<std::uint64_t> UploadBytes(const FarVolumeRenderMesh& mesh) {
     constexpr auto max = std::numeric_limits<std::uint64_t>::max();
-    if (mesh.vertices.size() > max / sizeof(VoxelVertex) ||
+    if (mesh.vertices.size() > max / sizeof(FarTileVertex) ||
         mesh.indices.size() > max / sizeof(std::uint32_t))
         return {};
-    const auto vertices = std::uint64_t(mesh.vertices.size()) * sizeof(VoxelVertex);
+    const auto vertices = std::uint64_t(mesh.vertices.size()) * sizeof(FarTileVertex);
     const auto indices = std::uint64_t(mesh.indices.size()) * sizeof(std::uint32_t);
     if (indices > max - vertices)
         return {};

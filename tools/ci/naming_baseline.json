@@ -9,18 +9,6 @@
     },
     {
       "rule": "file-casing",
-      "path": "src/luminumbra_client/ui/Rml_Interfaces.cpp",
-      "name": "Rml_Interfaces",
-      "count": 1
-    },
-    {
-      "rule": "file-casing",
-      "path": "src/luminumbra_client/ui/Rml_Interfaces.h",
-      "name": "Rml_Interfaces",
-      "count": 1
-    },
-    {
-      "rule": "file-casing",
       "path": "src/luminumbra_client/ui/Rml_UIManager.cpp",
       "name": "Rml_UIManager",
       "count": 1

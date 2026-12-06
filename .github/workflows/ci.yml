@@ -343,6 +343,7 @@ jobs:
           python3 -I -B tools/ci/rmlui_source.py init --root build/package-off
           cmake -S . -B build/package-off "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF
           test ! -e build/package-off/CPackConfig.cmake
+          python3 -I -B tools/assets/acquire.py
           python3 -I -B tools/ci/rmlui_source.py init --root build/package-linux
           cmake -S . -B build/package-linux "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
@@ -800,6 +801,23 @@ jobs:
           if command -v ccache >/dev/null 2>&1; then
             ccache --show-stats >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Ratchet strict diagnostics in the client libraries
+        # Changed client translation units, and every one that includes a changed
+        # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
+        # committed baseline does not allow. Nothing is compiled for a change that
+        # touches no client C++. A selection too large for the step analyzes a
+        # bounded subset and then fails as deferred, unless a committed override
+        # accepts that exact selection. The step has its own time budget inside the
+        # job's.
+        if: steps.route.outputs.native != 'false'
+        env:
+          CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
+        run: |
+          python3 -I -B tools/ci/strict_ratchet.py --base-ref "${CI_BASE_SHA:-HEAD}" \
+            --target "${CI_BASE_SHA:-HEAD}" --committed-only \
+            --gcc-build-dir build/fast-gcc --clang-build-dir build/fast-clang \
+            --jobs 2 --time-budget-seconds 600 \
+            --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 
   tidy-shard:
     name: Static analysis / clang-tidy shard ${{ matrix.shard }}/3

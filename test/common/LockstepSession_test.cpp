@@ -538,8 +538,9 @@ TEST(LockstepSessionTest, LateDesyncAfterSendRefusalSurvivesAnExhaustedReceiveBu
             EXPECT_LE(transport.State().polls, net::kReceiveQueueFrameLimit);
             EXPECT_EQ(session.Status().desync_tick, divergence);
             EXPECT_EQ(session.Status().dump_path, dump.string());
+            // A refused recorder setup names its step, OS error and process here.
             const auto contents = replay::ReadReplay(dump.string());
-            ASSERT_TRUE(contents.has_value());
+            ASSERT_TRUE(contents.has_value()) << session.Status().replay_error;
             if (!contents)
                 return;
             ASSERT_EQ(contents->checkpoints.size(), divergence);
@@ -3594,6 +3595,44 @@ TEST(LockstepSessionTest, ClosedTransportDuringPendingHelloIsTerminal) {
     }
 }
 
+// The fixture root is an exclusively reserved directory rather than a fixed
+// parent shared with overlapping test processes, and a session's recorder
+// leaves nothing behind in it once the session is gone.
+TEST(LockstepSessionTest, FixtureRootIsExclusivelyReservedAndOutlivesItsSessions) {
+    const auto root = LockstepTempDir();
+    ASSERT_TRUE(fs::is_directory(root));
+    EXPECT_EQ(root.parent_path(), fs::temp_directory_path());
+    EXPECT_EQ(root.filename().string().find("lockstep_"), 0u) << root;
+    std::error_code error;
+    EXPECT_FALSE(fs::create_directory(root, error));
+    EXPECT_FALSE(error) << error.message();
+    {
+        const Luminumbra::TestSupport::ScopedTempFile other("lockstep_", ".unused");
+        EXPECT_NE(other.Path().parent_path(), root);
+    }
+    const auto working_directories = [&root] {
+        std::size_t count = 0;
+        for (const auto& entry : fs::directory_iterator(root))
+            if (entry.path().filename().string().starts_with("lockstep-recording-"))
+                ++count;
+        return count;
+    };
+    const auto before = working_directories();
+    {
+        auto [local, peer] = net::MakeLoopbackPair();
+        const auto config = MakeConfig(0, 1);
+        FakeWorld world{0, "agree", 0};
+        net::LockstepSession session(config, local.get(), MakeHooks(&world));
+        session.SetDumpPath((root / "fixture-ownership.lrec1").string());
+        ASSERT_TRUE(SendPeerHello(*peer, config));
+        ASSERT_TRUE(session.Handshake());
+        EXPECT_TRUE(session.Status().replay_error.empty()) << session.Status().replay_error;
+        EXPECT_EQ(working_directories(), before + 1);
+    }
+    EXPECT_TRUE(fs::is_directory(root));
+    EXPECT_EQ(working_directories(), before);
+}
+
 // Recorder setup is diagnostics only: a refused open never blocks the handshake
 // or the ticks, and the status names the failing step with its OS error.
 TEST(LockstepSessionTest, RecorderSetupRefusalNamesTheFailingStepInReplayError) {
@@ -3620,6 +3659,9 @@ TEST(LockstepSessionTest, RecorderSetupRefusalNamesTheFailingStepInReplayError) 
     EXPECT_NE(error.find("(" + std::string(expected_error.category().name()) + " " +
                          std::to_string(expected_error.value()) + ")"),
               std::string::npos)
+        << error;
+    EXPECT_TRUE(error.ends_with(" [pid " +
+                                std::to_string(Luminumbra::TestSupport::CurrentProcessId()) + "]"))
         << error;
     EXPECT_LT(error.size(),
               std::string("recorder setup failed: ").size() +

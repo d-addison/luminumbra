@@ -17,7 +17,24 @@
 #include <string_view>
 #include <system_error>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace Luminumbra::TestSupport {
+
+/// The operating-system id of this test process, as the replay recorder's
+/// filesystem refusals report it.
+[[nodiscard]] inline unsigned long long CurrentProcessId() {
+#if defined(_WIN32)
+    return static_cast<unsigned long long>(_getpid());
+#else
+    return static_cast<unsigned long long>(::getpid());
+#endif
+}
+
 namespace detail {
 
 inline constexpr int kTempPathAttempts = 64;

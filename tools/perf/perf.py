@@ -355,11 +355,41 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
     """Validate measured-frame evidence; a Ladder label never waives missing coverage."""
     if not isinstance(document, dict):
         raise ValueError("far-world capture must be an object")
+    overrides = document.get("debug_overrides")
+    active = overrides.get("active") if isinstance(overrides, dict) else None
     block = document.get("far_world")
+    # v2 captures carry no debug_overrides, so the binding outcome, which every schema
+    # records, also marks the request: a default binding has no flag, attempt or error.
+    recorded = block.get("diagnostics_binding") if isinstance(block, dict) else None
+    diagnostics = ((isinstance(active, dict)
+                    and isinstance(active.get("cli:--far-ladder-diagnostics"), str))
+                   or (isinstance(recorded, dict)
+                       and (any(recorded.get(key) is True for key in (
+                           "enabled", "attempted", "attached", "refused"))
+                            or bool(recorded.get("error")))))
+    if block is None and diagnostics:
+        raise ValueError(
+            f"far-ladder diagnostics requested but no Ladder effective mode in "
+            f"{document.get('frames')} measured frames; effective_mode={{}}, refusal={{}}; "
+            "binding outcome not recorded (far_world absent)")
     if block is None and not ladder_baseline:
         return  # Older diagnostic captures have no far-world evidence.
     if not isinstance(block, dict):
         raise ValueError("Ladder baseline requires far-world frame evidence")
+    binding = block.get("diagnostics_binding")
+    if "diagnostics_binding" in block:
+        keys = {"enabled", "attempted", "attached", "refused", "refusal", "error", "epoch"}
+        if (not isinstance(binding, dict) or set(binding) != keys
+                or any(type(binding[key]) is not bool
+                       for key in ("enabled", "attempted", "attached", "refused"))
+                or any(not isinstance(binding[key], str) for key in ("refusal", "error"))
+                or type(binding["epoch"]) is not int or not 0 <= binding["epoch"] < 2**64
+                or (binding["attached"] and binding["refused"])
+                # Mirror the engine lifecycle: only an enabled binding is attempted, and
+                # only an attempted binding attaches or refuses.
+                or (binding["attempted"] and not binding["enabled"])
+                or ((binding["attached"] or binding["refused"]) and not binding["attempted"])):
+            raise ValueError("invalid far-world diagnostics binding outcome")
     count, warmup = document.get("frames"), document.get("warmup_frames")
     if type(count) is not int or not 1 <= count <= 18000 or type(warmup) is not int or warmup < 0:
         raise ValueError("invalid far-world measured window")
@@ -431,6 +461,13 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
             valid = type(value) is int and value == expected
         if not valid:
             raise ValueError("inconsistent far-world summary counts")
+    if diagnostics and not summary["effective_mode"].get("ladder", 0):
+        outcome = (f"binding refusal {binding['refusal']}: {binding['error']}"
+                   if binding is not None else "binding outcome not recorded")
+        raise ValueError(
+            f"far-ladder diagnostics requested but no Ladder effective mode in {count} measured "
+            f"frames; effective_mode={summary['effective_mode']}, "
+            f"refusal={summary['refusal']}; {outcome}")
 
 
 def validate_workload_evidence(
