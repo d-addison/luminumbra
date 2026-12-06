@@ -36,9 +36,9 @@ class ShaderInventoryTests(unittest.TestCase):
 
     def test_repository_inventory_and_every_runtime_permutation(self):
         sources = shaders.inventory(ROOT / "res/shaders")
-        self.assertEqual(len(sources), 64)
+        self.assertEqual(len(sources), 65)
         units = shaders.compile_units(sources)
-        self.assertEqual(len(units), 75)
+        self.assertEqual(len(units), 76)
         self.assertEqual({unit.name for unit in units}, sources.keys() - shaders.INCLUDES - shaders.EXCLUDED)
         self.assertEqual({unit.name for unit in units if unit.defines},
                          shaders.LADDER_FILES | shaders.DIAGNOSTIC_FILES)
@@ -64,7 +64,7 @@ class ShaderInventoryTests(unittest.TestCase):
             if name in shaders.DIAGNOSTIC_FILES:
                 expected |= {(*shaders.DIAGNOSTIC_DEFINES, *defines) for defines in expected}
             self.assertEqual(permutations, expected, name)
-        self.assertEqual(sum(unit.stage == "comp" for unit in units), 5)
+        self.assertEqual(sum(unit.stage == "comp" for unit in units), 6)
         self.assertEqual(sum(unit.stage == "geom" for unit in units), 1)
 
     def test_enumeration_is_sorted_and_refuses_growth_deletion_and_unknown_extensions(self):
@@ -346,7 +346,7 @@ class ShaderLinkTests(unittest.TestCase):
         self.assertEqual(sum(any(unit.defines for unit in program.units) for program in programs), 19)
         # The particle billboard program and its diagnostic variant.
         self.assertEqual(sum(any(unit.stage == "geom" for unit in program.units) for program in programs), 2)
-        self.assertEqual(sum(program.units[0].stage == "comp" for program in programs), 5)
+        self.assertEqual(sum(program.units[0].stage == "comp" for program in programs), 6)
         for program in programs:
             for unit in program.units:
                 self.assertTrue(any(unit is compiled for compiled in units))

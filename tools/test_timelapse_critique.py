@@ -370,8 +370,11 @@ class TemporalTests(unittest.TestCase):
             checks = [dict(id=identifier, status='pass') for identifier in tc.MANDATORY_CHECKS['timelapse']]
 
             def run(record):
+                # Strict reading requires the frame count and every band input (#1930), so each
+                # record starts complete and only the flag under test varies.
+                record = dict(dict.fromkeys(tc.BAND_CHECK_INPUTS), **record)
                 verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=checks,
-                                                   frame_records=[record])), encoding='utf-8')
+                                                   frames=1, frame_records=[record])), encoding='utf-8')
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     return tc.main(['analyze', str(root), '--verdict', str(verdict), '--json', str(output),
                                     '--strict'])

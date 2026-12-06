@@ -1391,6 +1391,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
         ('rendering/passes/LuminanceMeterPass.cpp', 'LuminanceMeterPass::ensure_reduce_program'):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
+        ('rendering/passes/HizPyramidPass.cpp', 'HizPyramidPass::ensure_program'):
+            ("exempt", 'Disabled by default and not yet wired into RenderPipeline; prewarm() builds the program ahead of the first frame once a later slice enables it.'),
         ('rendering/GBufferTargets.cpp', 'GBufferDiagnosticCapture::variant'):
             ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
         ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
