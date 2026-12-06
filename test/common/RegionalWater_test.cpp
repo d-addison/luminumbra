@@ -4768,6 +4768,90 @@ TEST(RegionalWaterExecution, LateOverflowPreservesPublishedSleepCompletionAndTel
     EXPECT_EQ(shield.far_lod_authority_revision(), authority);
 }
 
+TEST(RegionalWaterExecution, CombinedCompletionCapacityRefusesBeforeWaterPublication) {
+    ActiveRegionLedger probe;
+    for (std::uint32_t index = 0; index + 1 < ActiveRegionLedger::kMaxRegions; ++index) {
+        probe.mark_edited(
+            {static_cast<std::int32_t>(index % 1024u), static_cast<std::int32_t>(index / 1024u)},
+            WorldClock{});
+    }
+    ASSERT_EQ(probe.records().size(), ActiveRegionLedger::kMaxRegions - 1);
+    ASSERT_TRUE(probe.set_water_debts({{{0, 0}, 19}}));
+    probe.set_water_cursor({0, 0}, 7);
+    std::vector<world::RegionWork> calibrated;
+    // At most sixteen probes cover the extensions within one unused record slot.
+    for (std::int32_t owner = 1; owner <= 16; ++owner) {
+        calibrated.push_back({.key = {owner, 0}, .entity_updates = 7});
+        if (!probe.prepare_energy_work({}, calibrated)) {
+            calibrated.pop_back();
+            break;
+        }
+    }
+    ASSERT_EQ(calibrated.size(), 4u);
+    ASSERT_TRUE(probe.prepare_energy_work({}, calibrated));
+    auto combined = calibrated;
+    combined.push_back({.key = {0, 0}, .region_ticks = 1, .water_cells = 64});
+    ASSERT_FALSE(probe.prepare_energy_work({}, combined));
+    auto ledger = std::move(probe);
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    WaterSystem water(nullptr, &shield);
+    water.SetSimResolution(8);
+    water.SetRegionalScheduling(true);
+    water.SetHydrology(true, 2, 0);
+    const std::vector chunks{TransactionChunk(0)};
+    chunks.front()->water_mesh_generated.store(true);
+    chunks.front()->water_mesh_dirty_ticks = 14;
+    const auto water_bytes = TransactionBytes(*chunks.front());
+    const auto registers = ledger.encode();
+    ASSERT_LE(ActiveRegionLedger::kMaxFileBytes - registers.size(), 115u);
+    const auto work = water.regional_work();
+    const auto cells = water.cells_stepped_last_update();
+    const auto mesh = water.mesh_invalidations();
+    const auto telemetry = [&water] {
+        return std::make_tuple(water.dbg_last_source_mm(),
+                               water.dbg_last_sink_mm(),
+                               water.dbg_mass_ok(),
+                               water.dbg_seam_wet_pairs(),
+                               water.dbg_awake_water_chunks(),
+                               water.dbg_cells_simmed(),
+                               water.debug_sources_seen(),
+                               water.debug_source_injected_mm());
+    };
+    const auto telemetry_before = telemetry();
+    const auto completion = CompletionBytes(calibrated);
+    entt::registry registry;
+    const auto schedule = ExecutionSchedule(0, {{0, 0}});
+    EXPECT_THROW(
+        water.UpdateRegional(registry, chunks, ledger, schedule, calibrated, kPlanningCapacity),
+        std::invalid_argument);
+    EXPECT_EQ(TransactionBytes(*chunks.front()), water_bytes);
+    EXPECT_EQ(ledger.encode(), registers);
+    EXPECT_EQ(calibrated.size(), completion.size());
+    EXPECT_EQ(CompletionBytes(calibrated), completion);
+    EXPECT_EQ(water.mesh_invalidations(), mesh);
+    EXPECT_EQ(water.regional_work(), work);
+    EXPECT_EQ(water.cells_stepped_last_update(), cells);
+    EXPECT_EQ(telemetry(), telemetry_before);
+
+    // The same tick remains admissible after removing exactly one other owner.
+    calibrated.pop_back();
+    combined = calibrated;
+    combined.push_back({.key = {0, 0}, .region_ticks = 1, .water_cells = 64});
+    ASSERT_TRUE(ledger.prepare_energy_work({}, combined));
+    ASSERT_NO_THROW(
+        water.UpdateRegional(registry, chunks, ledger, schedule, calibrated, kPlanningCapacity));
+    ASSERT_EQ(calibrated.size(), 4u);
+    EXPECT_EQ(CompletionBytes(calibrated), CompletionBytes(combined));
+    EXPECT_EQ(water.regional_work().participants_visited, 1u);
+    EXPECT_EQ(water.regional_work().visits, std::vector<ChunkID>{chunks.front()->get_id()});
+    EXPECT_EQ(ledger.water_debts().at({0, 0}), 19u);
+    EXPECT_EQ(ledger.records().at({0, 0}).water_cursor, 0u);
+    EXPECT_NE(TransactionBytes(*chunks.front()), water_bytes);
+    EXPECT_EQ(Mass(*chunks.front()), 64 * 1002);
+    EXPECT_TRUE(water.mesh_invalidations().contains(chunks.front()->get_id()));
+    EXPECT_TRUE(ledger.prepare_energy_work({}, calibrated));
+}
+
 TEST(RegionalWaterExecution, PhysicalSourcesPublishOnceAndOverflowDiscardsInjection) {
     for (const bool overflow : {false, true}) {
         SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
