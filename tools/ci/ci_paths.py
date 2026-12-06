@@ -158,6 +158,7 @@ PYTHON_TESTS = (
     "tools/persistence/test_save_receipt.py",
     "tools/persistence/test_recovery_durability_evidence.py",
     "tools/rendering/acceptance/test_scene_matrix.py",
+    "tools/ci/test_vendor_hermetic.py",
 )
 PYTHON_MODULES = {
     "tools/gates/build-visual-sweep-montages.py",
