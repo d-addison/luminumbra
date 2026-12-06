@@ -2,13 +2,6 @@
   "schema": 1,
   "entries": [
     {
-      "tu": "src/luminumbra_client/WorldDressing.cpp",
-      "compiler": "gcc",
-      "file": "src/luminumbra_client/WorldDressing.cpp",
-      "option": "conversion",
-      "count": 2
-    },
-    {
       "tu": "src/luminumbra_client/audio/MiniaudioManager.cpp",
       "compiler": "clang",
       "file": "src/luminumbra_client/audio/MiniaudioManager.cpp",
