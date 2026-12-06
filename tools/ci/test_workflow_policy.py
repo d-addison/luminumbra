@@ -1947,7 +1947,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Standalone Python contracts run separately from the GCC shards.
-            "linux": "efe82135778139db6fc4eadc2f70a5afde6ad8fb55d488fc39d8c44a6672911f",
+            "linux": "a3987ccd0d2ac66a7f3e0a60d6f76fe3422300f9f0b5624c268b2b21900545b0",
             "gns-compile-probe": "526ac5338e887912d62da8f29aea39ff6869e9d313a9cf00cdc5b4c64d452d40",
             "diligent-rhi": "2701e961c96d0ed1334fd2c90062af8d636bc3f827cdfa1e95b9dc5a6fa4e13c",
             "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
@@ -1966,8 +1966,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "7d9390c04323d060602c7a6c37bf22bfb8fd7809135f536b6c26e4df1ef05245",
-            "windows-ucrt64": "0ae474df3586baed030dc5494ff59d9a91669ae94521f2d786410f80a2cba728",
+            "windows-msvc": "625571491049c6ecaf1cd96d9e6673488f23957c7935891999c44daaee40313f",
+            "windows-ucrt64": "0331d341ce4437220c318a8a6defe25609a3bc6e24ce6bab6f88cff6a91cb5d9",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -4781,7 +4781,8 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
             result = run_bash_script(fake + script, env=environment, capture_output=True, text=True)
             self.assertEqual(result.returncode, exit_status, result.stderr)
             arguments = result.stdout.splitlines()
-            self.assertEqual(arguments.count("--source-only"), int(source_only == "true"))
+            # Whatever the environment says, the verifier is never downgraded to source-only.
+            self.assertNotIn("--source-only", arguments)
             for flag, expected in (("--repo", "owner/repo"), ("--tag", "v1.2.3"),
                                    ("--expected-commit", "a" * 40),
                                    ("--python", "verification space/sbom-validator/Scripts/python.exe"),
@@ -4793,9 +4794,9 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         entries = steps(verify)
         check = next(step for step in entries if "tools/release/verify_release.py" in (value(step, "run", 8) or ""))
         self.assertIsNone(value(check, "continue-on-error", 8))
-        self.assertIn("--source-only", check)
-        self.assertIn("SOURCE_ONLY: ${{ vars.ENABLE_BINARY_RELEASES != 'true' }}", check)
-        self.assertIn('"$SOURCE_ONLY" = true', check)
+        # The verifier always runs in its strict default mode, which requires both binary packages.
+        self.assertNotIn("--source-only", check)
+        self.assertNotIn("SOURCE_ONLY", check)
         upload = next(step for step in entries if "uses: actions/upload-artifact@" in step)
         self.assertEqual(value(upload, "if", 8), "${{ always() }}")
         for pin in ("verify-report.json", "if-no-files-found: error", "retention-days: 90",
@@ -5505,7 +5506,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "f2d218b4e9f7e299f425056b4eeba8bf644b1982ce71bdf0c5ca0b660d60de6e")
+                         "ec59d87e6eff464bfaa6e6fafb90dc59b0502e4c1a043356200ce5f948692674")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -5776,6 +5777,59 @@ class WorkflowNativeRecordAttestationPolicyTests(unittest.TestCase):
                               else '--repository "${GITHUB_REPOSITORY}"', job)
 
 
+class ReleaseBinaryPackagesFailClosedTests(unittest.TestCase):
+    """Every release must ship Windows and Linux binaries; no variable may skip them."""
+
+    WORKFLOWS = ("release.yml", "release-cut.yml", "verify-release.yml")
+
+    def read(self, name):
+        return (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+
+    def test_no_workflow_consults_the_binary_release_variable(self):
+        for name in sorted(path.name for path in (ROOT / ".github/workflows").glob("*.yml")):
+            text = self.read(name)
+            with self.subTest(workflow=name):
+                self.assertNotRegex(text, r"vars\.ENABLE_BINARY_RELEASES")
+                # The CMake cache option -DENABLE_BINARY_RELEASES=ON/OFF is a different switch.
+                self.assertEqual([line for line in text.splitlines()
+                                  if "ENABLE_BINARY_RELEASES" in line and "-DENABLE_BINARY_RELEASES=" not in line],
+                                 [])
+
+    def test_binary_jobs_have_no_skip_condition_and_stay_on_hosted_runners(self):
+        release_jobs = jobs(self.read("release.yml"))
+        expected = {"binary-linux": "ubuntu-24.04", "binary-windows": "windows-2025",
+                    "publish-binaries": "ubuntu-24.04"}
+        for name, runner in expected.items():
+            with self.subTest(job=name):
+                self.assertIn(name, release_jobs)
+                job = release_jobs[name].split("\n    steps:", 1)[0]
+                self.assertIsNone(value(job, "if", 4), "a binary job must not be conditional")
+                self.assertEqual(value(job, "runs-on", 4), runner)
+        self.assertEqual(value(release_jobs["publish-binaries"], "needs", 4),
+                         "[source, binary-linux, binary-windows]")
+
+    def test_publish_requires_every_binary_job_to_succeed(self):
+        shell = jobs(self.read("release-cut.yml"))["publish"].split("        run: |\n", 1)[1]
+        loop = shell[shell.index("for job in "):shell.index("\n          done\n")]
+        for name in ("Signed source release", "Dormant binary package / Linux",
+                     "Dormant binary package / Windows", "Publish enabled binary packages"):
+            self.assertIn(f'"{name}"', loop)
+        # The only accepted conclusion is success: no skipped-job exemption remains.
+        self.assertNotIn("skipped", loop)
+        self.assertEqual(loop.count("continue"), 1)
+        self.assertIn("test \"$result\" = success; then continue; fi", loop)
+
+    def test_verify_release_never_downgrades_to_source_only(self):
+        self.assertNotIn("--source-only", self.read("verify-release.yml"))
+        self.assertNotIn("SOURCE_ONLY", self.read("verify-release.yml"))
+
+    def test_release_job_names_match_the_publish_gate(self):
+        release_jobs = jobs(self.read("release.yml"))
+        names = {value(job.split("\n    steps:", 1)[0], "name", 4) for job in release_jobs.values()}
+        self.assertTrue({"Signed source release", "Dormant binary package / Linux",
+                         "Dormant binary package / Windows", "Publish enabled binary packages"} <= names)
+
+
 class ReleaseCutRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -5867,7 +5921,7 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                    "DOWNLOAD_ERROR": str(download_error).lower(), "CALLS": calls.as_posix(),
                    "RUNNER_TEMP": root.as_posix(), "REAL_HELPER": (ROOT / "tools/release/release_cut.py").as_posix(),
                    "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_REPOSITORY": "owner/repo",
-                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40, "ENABLE_BINARY_RELEASES": "false"}
+                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40}
             cut_env = {"BUILD_ACTION": "", "RESUME_RUN_ID": "", "MISSING_DRAFT": ""}
             result = None
             if resume:
@@ -6512,6 +6566,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowReleaseBinaryIdentityPolicyTests": "0",
     "WorkflowNativeRecordAttestationPolicyTests": "0",
     "ReleaseCutRecoveryTests": "0",
+    "ReleaseBinaryPackagesFailClosedTests": "0",
     "MutableHelperIsolationTests": "0",
     "WorkflowTestingConfigurePolicyTests": "0",
     "WorkflowPartitionSelectionTests": "0",
