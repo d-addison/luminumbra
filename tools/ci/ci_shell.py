@@ -9,6 +9,10 @@ import subprocess
 import sys
 
 
+# A healthy probe takes milliseconds; the limit only ends a hung Bash. Two seconds
+# failed whole test files at import on loaded hosts (#1973), so the limit is generous.
+PROBE_TIMEOUT_SECONDS = 30
+
 _discovery_observations = ContextVar("bash_discovery_observations", default=None)
 
 
@@ -113,7 +117,7 @@ def bash_executable(override=None):
     environment = {key: value for key, value in os.environ.items()
                    if key.upper() not in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OSTYPE", "BASH_VERSION")
                    and not key.upper().startswith("BASH_FUNC_")}
-    # At most three probes of two seconds each; never scan installations.
+    # At most three probes of PROBE_TIMEOUT_SECONDS each; never scan installations.
     for index, candidate in enumerate(candidates):
         label = f"candidate[{index}]"
         # Only the existing (at most three) candidates are observed. These records
@@ -143,7 +147,7 @@ def bash_executable(override=None):
             stage = "probe"
             result = subprocess.run(
                 [str(path), "--noprofile", "--norc", "-e", "-c", script],
-                env=environment, stdin=subprocess.DEVNULL, capture_output=True, timeout=2,
+                env=environment, stdin=subprocess.DEVNULL, capture_output=True, timeout=PROBE_TIMEOUT_SECONDS,
             )
             if result.returncode == 0 and result.stdout == b"ci-bash-ready\n" and not result.stderr:
                 return str(path)
