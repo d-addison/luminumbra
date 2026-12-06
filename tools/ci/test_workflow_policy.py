@@ -4669,6 +4669,20 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
 
 
 class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
+    def test_binary_sbom_generation_binds_each_released_package(self):
+        blocks = jobs((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        for platform, package, version in (
+                ("linux", "build/package/luminumbra-*.tar.gz", '"${GITHUB_REF_NAME#v}"'),
+                ("windows", "$archive.FullName", "$env:GITHUB_REF_NAME.TrimStart('v')")):
+            with self.subTest(platform=platform):
+                block = blocks[f"binary-{platform}"]
+                line = next(line for line in block.splitlines() if "tools/release/generate_sbom.py" in line)
+                self.assertIn("--root build/stage", line)
+                self.assertIn(f"--name luminumbra-{platform}", line)
+                self.assertIn(f"--version {version}", line)
+                self.assertIn(f"--package-file {package}", line)
+                self.assertIn(f"--output build/package/luminumbra-{platform}.spdx.json", line)
+
     def test_source_sbom_validation_uses_tagged_commit_epoch(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         step = workflow.split("- name: Validate SPDX schema, semantics, and source archive bytes", 1)[1]
