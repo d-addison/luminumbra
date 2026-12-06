@@ -42,7 +42,7 @@ def sequence(elevations=(6, 2, -5, -18), values=(120, 100, 55, 40), ticks=1800):
 
 def native_verdict(**fields):
     native = dict(schema='luminumbra.verdict.v1', frames=1,
-                  frame_records=[dict.fromkeys(tc.BAND_CHECK_INPUTS)])
+                  frame_records=[blank_record()])
     native.update(fields)
     return native
 
@@ -120,6 +120,11 @@ def worst_case_native_verdict():
                 frame_records=records, checks=checks, verdict='fail')
 
 
+def blank_record():
+    """A strict-complete frame record: every band input null and both coverage flags false."""
+    return dict(dict.fromkeys(tc.BAND_CHECK_INPUTS), horizon_band_unsupported=False, horizon_band_unjudged=False)
+
+
 def band_parity_mismatches(fixture, owed_fn):
     """Names whose owed check set differs from the shared producer expectations."""
     defaults = dict(horizon_glow=None, horizon_row_step_excess=None,
@@ -142,7 +147,7 @@ class TemporalTests(unittest.TestCase):
             Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
             (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
             verdict, output = root/'native.json', root/'report.json'
-            record = dict.fromkeys(tc.BAND_CHECK_INPUTS)
+            record = blank_record()
             complete = dict(schema='luminumbra.verdict.v1', verdict='pass', frames=2,
                             frame_records=[dict(record), dict(record)], checks=[
                                 dict(id=identifier, status='pass')
@@ -372,7 +377,7 @@ class TemporalTests(unittest.TestCase):
             def run(record):
                 # Strict reading requires the frame count and every band input (#1930), so each
                 # record starts complete and only the flag under test varies.
-                record = dict(dict.fromkeys(tc.BAND_CHECK_INPUTS), **record)
+                record = dict(blank_record(), **record)
                 verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=checks,
                                                    frames=1, frame_records=[record])), encoding='utf-8')
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -391,6 +396,38 @@ class TemporalTests(unittest.TestCase):
             self.assertEqual(run({'sun_elevation_degrees': -30.0, 'horizon_band_unsupported': True}), 1)
             self.assertEqual(run({'sun_elevation_degrees': -30.0}), 0)
             self.assertEqual(tc.BAND_COVERAGE_FLAGS, ('horizon_band_unsupported', 'horizon_band_unjudged'))
+
+    def test_strict_requires_both_band_coverage_flags(self):
+        # A record without a coverage flag could owe no band checks and still pass strict, and the
+        # producer never writes both true (#1935 review).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            verdict, output = root/'native.json', root/'report.json'
+            checks = [dict(id=identifier, status='pass') for identifier in tc.MANDATORY_CHECKS['timelapse']]
+
+            def run(record, strict=True):
+                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=checks,
+                                                   frames=1, frame_records=[record])), encoding='utf-8')
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error:
+                    result = tc.main(['analyze', str(root), '--verdict', str(verdict), '--json', str(output)]
+                                     + (['--strict'] if strict else []))
+                return result, error.getvalue()
+
+            self.assertEqual(run(blank_record()), (0, ''))
+            for key in tc.BAND_COVERAGE_FLAGS:
+                with self.subTest(missing=key):
+                    record = blank_record()
+                    del record[key]
+                    result, error = run(record)
+                    self.assertEqual(result, 2)
+                    self.assertIn(f'missing field {key}', error)
+                    self.assertEqual(run(record, strict=False)[0], 0)
+            both = dict(blank_record(), horizon_band_unsupported=True, horizon_band_unjudged=True)
+            result, error = run(both)
+            self.assertEqual(result, 2)
+            self.assertIn('mutually exclusive', error)
 
     def test_strict_requires_the_band_checks_that_frame_records_owe(self):
         # A time-lapse verdict that carries a band input in its frame records must carry the
@@ -424,7 +461,7 @@ class TemporalTests(unittest.TestCase):
                     'horizon_bright_band_excess': (0.0, ('night_horizon_row_step', 'night_horizon_bright_band')),
                     'water_mesh_horizon': (water, ('water_above_horizon', 'water_near_vertical'))}
             for key, (value, checks) in owed.items():
-                base = dict.fromkeys(tc.BAND_CHECK_INPUTS)
+                base = blank_record()
                 records = [dict(base), dict(base, **{key: value})]
                 with self.subTest(key=key):
                     # Complete lists qualify; explicitly null inputs owe no band checks.
@@ -444,7 +481,7 @@ class TemporalTests(unittest.TestCase):
                         # Without --strict the flags are still reported but do not block.
                         self.assertEqual(run(dict(checks=passing(kept), frame_records=records))[0], 0)
             # Survey mode never owes band checks, but still requires complete records.
-            records = [dict.fromkeys(tc.BAND_CHECK_INPUTS)]
+            records = [blank_record()]
             records[0]['horizon_glow'] = glow
             survey = tc.MANDATORY_CHECKS['survey']
             self.assertEqual(run(dict(mode='survey', checks=passing(survey), frame_records=records),

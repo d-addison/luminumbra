@@ -503,6 +503,13 @@ def validate_native_frame_records(frames, records):
             if not valid:
                 expected = "an object" if types == (dict,) else "a finite number"
                 raise ValueError(f"{context} {key} must be null or {expected}")
+        # The producer always writes both coverage flags, never both true; a record without one
+        # could owe no band checks and still pass, so strict requires both (release gates agree).
+        for key in BAND_COVERAGE_FLAGS:
+            if key not in record:
+                raise ValueError(f"{context} missing field {key}")
+        if all(record[key] is True for key in BAND_COVERAGE_FLAGS):
+            raise ValueError(f"{context} horizon_band_unsupported and horizon_band_unjudged are mutually exclusive")
 
 
 def read_native_verdict(path, strict=False):
