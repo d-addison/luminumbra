@@ -410,7 +410,6 @@ TEST(ShieldRtTracerProfileGpu, HeightfieldMarchVsSdfSphereTraceWallClock) {
     nlohmann::json results = nlohmann::json::array();
     double total_hf_ms = 0.0;
     double total_sdf_ms = 0.0;
-    long long total_hf_hits = 0;
     int views_hf_faster = 0;
     double total_sdf_agreement = 0.0;
 
@@ -474,7 +473,8 @@ TEST(ShieldRtTracerProfileGpu, HeightfieldMarchVsSdfSphereTraceWallClock) {
             static_cast<GLsizeiptr>(flat_sdf.data.size() * sizeof(float)), flat_sdf.data.data());
 
         // Output buffers (packed uint per ray) — one per tracer.
-        const GLsizeiptr out_bytes = static_cast<GLsizeiptr>(ray_count) * sizeof(std::uint32_t);
+        const GLsizeiptr out_bytes =
+            static_cast<GLsizeiptr>(ray_count) * static_cast<GLsizeiptr>(sizeof(std::uint32_t));
         const GLuint hf_out = MakeStorageBuffer(out_bytes, nullptr);
         const GLuint sdf_out = MakeStorageBuffer(out_bytes, nullptr);
 
@@ -530,7 +530,6 @@ TEST(ShieldRtTracerProfileGpu, HeightfieldMarchVsSdfSphereTraceWallClock) {
 
         total_hf_ms += hf_run.ms_median;
         total_sdf_ms += sdf_run.ms_median;
-        total_hf_hits += hf_run.hits;
         if (hf_run.ms_median <= sdf_run.ms_median)
             ++views_hf_faster;
 
