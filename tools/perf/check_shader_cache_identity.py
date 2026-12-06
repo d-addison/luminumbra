@@ -49,7 +49,6 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -71,6 +70,13 @@ MAX_DIMENSION = 16384
 MAX_ENTRIES = 4096
 SHA256 = re.compile(r'[0-9a-f]{64}')
 ENTRY_NAME = re.compile(r'[0-9a-f]{64}\.lpb')
+ENTRY_SUFFIX = '.lpb'
+HEADER_BYTES = 84  # ProgramBinaryCache header: magic, version, key, format, length, sha256
+CHECKSUM_OFFSET = 52
+KEY_OFFSET = 8
+FORMAT_VERSION = 1  # ProgramBinaryCache kFormatVersion
+MAX_PAYLOAD_BYTES = 32 * 1024 * 1024  # ProgramBinaryCache kMaxEntryPayloadBytes
+MAX_ENTRY_BYTES = HEADER_BYTES + MAX_PAYLOAD_BYTES
 EXIT_CODES = {'pass': 0, 'fail': 1, 'unevaluated': 3}
 
 
@@ -80,24 +86,38 @@ class InputError(Exception):
 
 def read_regular(path, limit):
     """Read at most `limit` bytes from one verified regular file, never a link."""
-    # O_NONBLOCK keeps a FIFO (or similar special file) from blocking in open() before
-    # fstat can reject it.
-    flags = (os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
-             | getattr(os, 'O_NONBLOCK', 0))
     try:
-        descriptor = os.open(path, flags)
+        with evidence.open_input(path, limit) as source:
+            info = os.fstat(source.fileno())
+            data = source.read(limit + 1)
+        if len(data) > limit:
+            raise InputError(f'input exceeds {limit} byte cap: {path.name}')
+        if len(data) != info.st_size:
+            raise InputError(f'input size changed while reading: {path.name}')
+    except evidence.InputError as error:
+        raise InputError(str(error)) from error.__cause__
     except OSError as error:
         raise InputError(f'input unreadable: {path.name}: {str(error)[:200]}') from error
-    with os.fdopen(descriptor, 'rb') as source:
-        info = os.fstat(source.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise InputError(f'input is not a regular file: {path.name}')
-        if info.st_size > limit:
-            raise InputError(f'input exceeds {limit} byte cap: {path.name}')
-        data = source.read(limit + 1)
-    if len(data) > limit:
-        raise InputError(f'input exceeds {limit} byte cap: {path.name}')
     return data
+
+
+def entry_is_valid(name, data):
+    """Whether `data` decodes as the entry the cache would load for file `name`.
+
+    Mirrors ProgramBinaryCache decoding except for the driver binary format, which only
+    the driver can judge: magic, version, the key stored in the header equal to the file
+    name, a nonzero bounded payload length matching the file, and the payload checksum.
+    """
+    if len(data) <= HEADER_BYTES or data[:4] != b'LPBC':
+        return False
+    if int.from_bytes(data[4:8], 'little') != FORMAT_VERSION:
+        return False
+    if name != data[KEY_OFFSET:KEY_OFFSET + 32].hex() + ENTRY_SUFFIX:
+        return False
+    length = int.from_bytes(data[44:52], 'little')
+    if length == 0 or length > MAX_PAYLOAD_BYTES or length != len(data) - HEADER_BYTES:
+        return False
+    return hashlib.sha256(data[HEADER_BYTES:]).digest() == data[CHECKSUM_OFFSET:HEADER_BYTES]
 
 
 def parse_ppm(data, name):
@@ -223,6 +243,12 @@ def load_benchmark(root, name):
     return record
 
 
+def software_renderer(renderer):
+    """Known software GL/Vulkan adapters cannot qualify native rendering."""
+    return any(name in renderer.casefold() for name in
+               ('llvmpipe', 'softpipe', 'swiftshader', 'microsoft basic render', 'lavapipe'))
+
+
 def judge_workload(root, manifest, qualified_renderer):
     """Failures that show a run was not the pinned, tick-driven scripted workload.
 
@@ -262,10 +288,15 @@ def judge_workload(root, manifest, qualified_renderer):
                     or type(actual) is not int or actual != expected):
                 problems.append(f'script ticks incomplete or changed (expected {expected!r}, '
                                 f'ran {actual!r}, recorded {claimed["expected_ticks"]})')
+        adapter = record.get('adapter')
+        if (not isinstance(adapter, dict)
+                or any(not isinstance(adapter.get(field), str) or not adapter[field].strip()
+                       for field in ('vendor', 'renderer', 'version'))):
+            problems.append('adapter must identify nonempty vendor, renderer and version strings')
+            adapter = None
+        adapters[name] = adapter
         for problem in problems:
             failures.append(f'{name} run: {problem}')
-        adapter = record.get('adapter')
-        adapters[name] = adapter if isinstance(adapter, dict) else None
     if len({json.dumps(item, sort_keys=True) for item in adapters.values()}) != 1:
         failures.append('runs used different adapters')
     adapter = adapters['cold']
@@ -273,11 +304,13 @@ def judge_workload(root, manifest, qualified_renderer):
     if qualified_renderer is not None and renderer != qualified_renderer:
         failures.append(f'renderer {renderer!r} is not the qualified renderer '
                         f'{qualified_renderer!r}')
+    renderer_matches = qualified_renderer is not None and renderer == qualified_renderer
     return dict(failures=failures, adapter=adapter, kind=claimed['kind'],
                 expected_ticks=claimed['expected_ticks'],
                 traversal_sha256=claimed['traversal_sha256'],
                 qualified_renderer=qualified_renderer,
-                qualified=qualified_renderer is not None and renderer == qualified_renderer)
+                renderer_matches=renderer_matches,
+                qualified=renderer_matches and not failures and not software_renderer(renderer))
 
 
 def judge_pixels(root, manifest, max_channel_delta, max_differing_fraction,
@@ -337,9 +370,9 @@ def judge_cache(root, manifest):
     corruption = manifest['corruption']
     entries = corruption['entries']
     corrupt = runs['corrupt']
+    reasons = []
     if corrupt['verdict'] == 'pass':
         counters = corrupt['counters']
-        reasons = []
         if not entries:
             reasons.append('the driver damaged no cache entry')
         else:
@@ -349,24 +382,35 @@ def judge_cache(root, manifest):
                 # One rebuild store cannot stand in for several damaged entries.
                 reasons.append(f"{counters['stores']} rebuild stores for "
                                f'{len(entries)} damaged entries')
-        # Each damaged file must exist after the run, differ from the damaged bytes and
-        # be a valid entry. A file that was deleted, left as damaged, or replaced by
-        # other invalid bytes was not rebuilt, whatever the counters say.
-        removed = [entry for entry in entries if entry.get('sha256_after_run') is None]
-        reused = [entry for entry in entries
-                  if entry.get('sha256_after_run') == entry['sha256_corrupted']]
-        invalid = [entry for entry in entries
-                   if entry.get('sha256_after_run') not in (None, entry['sha256_corrupted'])
-                   and not entry['valid_after_run']]
-        if removed:
-            reasons.append(f'{len(removed)} damaged entries were removed and not rebuilt')
-        if reused:
-            reasons.append(f'{len(reused)} damaged entries were left on disk unchanged')
-        if invalid:
-            reasons.append(f'{len(invalid)} damaged entries were replaced by an invalid entry')
-        if reasons:
-            corrupt = dict(corrupt, verdict='fail', reason='; '.join(reasons))
-            runs['corrupt'] = corrupt
+    # Each damaged file must exist after the run, differ from the damaged bytes and
+    # be a valid entry. A file that was deleted, left as damaged, or replaced by
+    # other invalid bytes was not rebuilt, whatever the counters say.
+    removed = [entry for entry in entries if entry.get('sha256_after_run') is None]
+    reused = [entry for entry in entries
+              if entry.get('sha256_after_run') == entry['sha256_corrupted']]
+    invalid = [entry for entry in entries
+               if entry.get('sha256_after_run') not in (None, entry['sha256_corrupted'])
+               and not entry['valid_after_run']]
+    if removed:
+        reasons.append(f'{len(removed)} damaged entries were removed and not rebuilt')
+    if reused:
+        reasons.append(f'{len(reused)} damaged entries were left on disk unchanged')
+    if invalid:
+        reasons.append(f'{len(invalid)} damaged entries were replaced by an invalid entry')
+    for entry in entries:
+        try:
+            data = read_regular(root / 'cache' / entry['name'], MAX_ENTRY_BYTES)
+        except InputError as error:
+            reasons.append(f"cache entry {entry['name']}: {error}")
+            continue
+        if hashlib.sha256(data).hexdigest() != entry['sha256_after_run']:
+            reasons.append(f"cache entry {entry['name']}: on-disk hash differs from recorded rebuild")
+        if not entry_is_valid(entry['name'], data):
+            reasons.append(f"cache entry {entry['name']}: on-disk entry is invalid")
+    if reasons:
+        if corrupt['verdict'] != 'pass':
+            reasons.insert(0, corrupt['reason'])
+        runs['corrupt'] = dict(corrupt, verdict='fail', reason='; '.join(reasons))
     verdicts = {item['verdict'] for item in runs.values()}
     verdict = ('fail' if 'fail' in verdicts
                else 'unevaluated' if 'unevaluated' in verdicts else 'pass')

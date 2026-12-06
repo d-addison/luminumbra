@@ -2,6 +2,7 @@
 """Explicit release-only schema tests; requires requirements-sbom.txt."""
 
 import copy
+import json
 import os
 import subprocess
 import tempfile
@@ -66,7 +67,8 @@ class ValidatorCliTests(unittest.TestCase):
             made = self.run_tool(SCRIPT, "--archive", archive, "--name", "luminumbra-source",
                                  "--version", "1.2.3", "--output", sbom)
             self.assertEqual(made.returncode, 0, made.stderr)
-            passed = self.run_tool(validator_script, sbom, "--archive", archive)
+            passed = self.run_tool(validator_script, sbom, "--archive", archive,
+                                   "--source-date-epoch", "1788784496")
             self.assertEqual(passed.returncode, 0, passed.stderr)
             self.assertIn("2 archive files", passed.stdout)
             for label, drift in (("digest", [("pkg/a.txt", b"samf"), entries[1]]),
@@ -74,9 +76,38 @@ class ValidatorCliTests(unittest.TestCase):
                                  ("count", entries[:1])):
                 write_archive(archive, drift)
                 with self.subTest(drift=label):
-                    failed = self.run_tool(validator_script, sbom, "--archive", archive)
+                    failed = self.run_tool(validator_script, sbom, "--archive", archive,
+                                           "--source-date-epoch", "1788784496")
                     self.assertEqual(failed.returncode, 1)
                     self.assertIn("archive/SBOM", failed.stderr)
+
+    def test_required_epoch_and_canonical_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive, sbom = Path(temp) / "source.tar.gz", Path(temp) / "source.spdx.json"
+            write_archive(archive, [("pkg/a.txt", b"same")])
+            made = self.run_tool(SCRIPT, "--archive", archive, "--name", "luminumbra-source",
+                                 "--version", "1.2.3", "--output", sbom)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            script = SCRIPT.with_name("validate_sbom.py")
+            argv = (sbom, "--archive", archive)
+            missing = self.run_tool(script, *argv)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("--source-date-epoch", missing.stderr)
+            good = sbom.read_bytes()
+            for epoch in ("1788784497", "-1", "invalid", "9" * 100):
+                with self.subTest(epoch=epoch):
+                    failed = self.run_tool(script, *argv, f"--source-date-epoch={epoch}")
+                    self.assertEqual(failed.returncode, 1, failed.stderr)
+                    self.assertIn("SBOM validation: FAIL", failed.stderr)
+            reversed_keys = dict(reversed(list(json.loads(good).items())))
+            for raw in (json.dumps(json.loads(good)).encode(), good.rstrip(b"\n"),
+                        good.replace(b"\n", b"\r\n"),
+                        (json.dumps(reversed_keys, indent=2) + "\n").encode()):
+                sbom.write_bytes(raw)
+                with self.subTest(raw=raw[:40]):
+                    failed = self.run_tool(script, *argv, "--source-date-epoch", "1788784496")
+                    self.assertEqual(failed.returncode, 1, failed.stderr)
+                    self.assertIn("not canonical", failed.stderr)
 
 
 if __name__ == "__main__":
