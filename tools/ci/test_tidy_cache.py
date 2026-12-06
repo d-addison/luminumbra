@@ -24,6 +24,8 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+sys.path.append(str(Path(__file__).resolve().parent))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "tidy_cache.py"
@@ -159,7 +161,7 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
             def wait_until_ready(input=None, timeout=None):
                 nonlocal grandchild, handle
                 if timeout is not None:
-                    deadline = time.monotonic() + 5
+                    deadline = time.monotonic() + HANG_GUARD_SECONDS
                     while not ready.exists() or not ready.read_text():
                         case.assertLess(time.monotonic(), deadline, "grandchild did not start")
                         time.sleep(0.01)
@@ -207,7 +209,7 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
             futures_wait = concurrent.futures.wait
 
             def interrupt_result(future, *args, **kwargs):
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + HANG_GUARD_SECONDS
                 while not started.is_set():
                     # Let non-process preparation finish before interrupting
                     # the analysis pool in the public command regression.
@@ -218,7 +220,7 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
                 raise KeyboardInterrupt()
 
             def interrupt_wait(futures, *args, **kwargs):
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + HANG_GUARD_SECONDS
                 while not started.is_set():
                     if all(future.done() for future in futures):
                         return futures_wait(futures, *args, **kwargs)
@@ -235,7 +237,7 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
                     launch([sys.executable, "-I", "-B", str(script), str(ready)], directory)
             case.assertIsNotNone(grandchild)
             case.assertIsNotNone(process.returncode)
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while not gone():
                 case.assertLess(time.monotonic(), deadline, "grandchild survived the timeout")
                 time.sleep(0.01)
@@ -263,7 +265,7 @@ def assert_parallel_failure(case, module, failure, *, collect_errors=(), active_
     submitted, published, joining = (threading.Event() for _ in range(3))
     if observer is not None:
         published = observer.publication_event(published)
-    active = threading.Barrier(3, timeout=5)
+    active = threading.Barrier(3, timeout=HANG_GUARD_SECONDS)
     futures, visited, contexts, boundary, slow_cancelled, shutdowns, tool_errors, publication_joined = (
         [] for _ in range(8))
     shared = []
@@ -524,21 +526,21 @@ class ProcessRunnerContractTests(unittest.TestCase):
         for output in ((b"out", b"err"), ("out", "err"), (None, None)):
             with self.subTest(output=output):
                 self.process.communicate.return_value = output
-                result = MODULE.run_process(["tool"], timeout=7)
+                result = MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS)
                 self.assertEqual((result.stdout, result.stderr), output)
                 self.assertEqual(result.returncode, 0)
         self.process.returncode = 2
-        self.assertEqual(MODULE.run_process(["tool"], timeout=7).returncode, 2)
+        self.assertEqual(MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS).returncode, 2)
         with self.assertRaises(subprocess.CalledProcessError):
-            MODULE.run_process(["tool"], timeout=7, check=True)
+            MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS, check=True)
         self.popen.reset_mock()
         for name in ("stdout", "stderr"):
             with self.subTest(name=name), self.assertRaises(ValueError):
-                MODULE.run_process(["tool"], timeout=7, capture_output=True, **{name: subprocess.PIPE})
+                MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS, capture_output=True, **{name: subprocess.PIPE})
         self.popen.assert_not_called()
         self.popen.side_effect = OSError("cannot launch")
         with self.assertRaisesRegex(OSError, "cannot launch"):
-            MODULE.run_process(["tool"], timeout=7)
+            MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS)
 
     def test_posix_timeout_and_interruption_kill_group_before_draining(self):
         for error in (subprocess.TimeoutExpired("tool", 7, b"partial"), KeyboardInterrupt()):
@@ -547,7 +549,7 @@ class ProcessRunnerContractTests(unittest.TestCase):
                     patch.object(MODULE.os, "killpg", create=True) as killpg:
                 self.process.communicate.side_effect = [error, (b"partial", b"diagnostic")]
                 with self.assertRaises(type(error)):
-                    MODULE.run_process(["tool"], timeout=7, capture_output=True)
+                    MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS, capture_output=True)
                 self.assertTrue(self.popen.call_args.kwargs["start_new_session"])
                 killpg.assert_called_once_with(123, signal.SIGKILL)
                 self.assertEqual(self.process.communicate.call_args_list[-1].kwargs, {})
@@ -560,7 +562,7 @@ class ProcessRunnerContractTests(unittest.TestCase):
                 self.process.communicate.side_effect = [subprocess.TimeoutExpired("tool", 7), (b"", b"")]
                 expected = subprocess.TimeoutExpired if isinstance(failure, ProcessLookupError) else PermissionError
                 with self.assertRaises(expected):
-                    MODULE.run_process(["tool"], timeout=7)
+                    MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS)
                 if expected is PermissionError:
                     self.process.kill.assert_called_once()
                     self.process.wait.assert_called_once()
@@ -585,7 +587,7 @@ class ProcessRunnerContractTests(unittest.TestCase):
                         self.process.communicate.side_effect = [(b"", b"")]
                 expected = OSError if stage else subprocess.TimeoutExpired
                 with self.assertRaises(expected) as raised:
-                    MODULE.run_process(["tool"], timeout=7, capture_output=True)
+                    MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS, capture_output=True)
                 if stage == "create":
                     job.close.assert_not_called()
                     continue
@@ -609,7 +611,7 @@ class ProcessRunnerContractTests(unittest.TestCase):
                 patch.object(MODULE.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True), \
                 patch.object(MODULE, "_WindowsJob") as factory:
             self.process.communicate.return_value = (b"out", b"err")
-            result = MODULE.run_process(["tool"], timeout=7)
+            result = MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS)
             self.assertEqual((result.stdout, result.stderr), (b"out", b"err"))
             factory.return_value.start.assert_called_once_with(self.process)
             factory.return_value.close.assert_called_once()
@@ -624,7 +626,7 @@ class ProcessRunnerContractTests(unittest.TestCase):
                 patch.object(MODULE, "_WindowsJob") as factory:
             factory.return_value.start.side_effect = failure
             with self.assertRaises(OSError) as raised:
-                MODULE.run_process(["tool"], timeout=7)
+                MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS)
             self.assertIs(raised.exception, failure)
             self.process.kill.assert_not_called()
             self.process.communicate.assert_called_once_with()
@@ -652,11 +654,11 @@ class ProcessRunnerContractTests(unittest.TestCase):
                 self.process.communicate.side_effect = communicate
                 with patch.object(MODULE._PROCESS_CONTEXT, "cancelled", cancelled, create=True):
                     with self.assertRaises(concurrent.futures.CancelledError):
-                        MODULE.run_process(["tool"], timeout=7)
+                        MODULE.run_process(["tool"], timeout=HANG_GUARD_SECONDS)
                     self.process.communicate.assert_called_with()
                     self.popen.reset_mock()
                     with self.assertRaises(concurrent.futures.CancelledError):
-                        MODULE.run_process(["queued tool"], timeout=7)
+                        MODULE.run_process(["queued tool"], timeout=HANG_GUARD_SECONDS)
                     self.popen.assert_not_called()
                 if platform == "nt":
                     factory.return_value.terminate.assert_called_once()
@@ -673,7 +675,7 @@ class ProcessRunnerContractTests(unittest.TestCase):
                 patch.object(MODULE.os, "killpg", create=True), \
                 patch.object(MODULE._PROCESS_CONTEXT, "cancelled", cancelled, create=True):
             with self.assertRaises(subprocess.TimeoutExpired) as raised:
-                MODULE.run_process(["tool"], timeout=0)
+                MODULE.run_process(["tool"], timeout=0)  # short-wait: a zero deadline is the behaviour under test: the parallel run must expire at once
             self.assertEqual(raised.exception.timeout, 0)
             self.assertEqual(raised.exception.stdout, b"partial")
         self.assertEqual(MODULE.parallel_map(lambda item: self.fail("unexpected work"), [], 2), [])
@@ -812,7 +814,7 @@ class ProcessTreeTests(unittest.TestCase):
                     def run_tool(*args, **kwargs):
                         launches.append(args[0])
                         try:
-                            return original_run(command, cwd=directory, capture_output=True, timeout=1)
+                            return original_run(command, cwd=directory, capture_output=True, timeout=HANG_GUARD_SECONDS)
                         except BaseException as error:
                             failures.append(type(error))
                             raise
@@ -846,7 +848,7 @@ class ProcessTreeTests(unittest.TestCase):
             def work(index):
                 visited.append(index)
                 if index == 0:
-                    return MODULE.run_process(command, cwd=directory, capture_output=True, timeout=1)
+                    return MODULE.run_process(command, cwd=directory, capture_output=True, timeout=HANG_GUARD_SECONDS)
             MODULE.parallel_map(work, range(8), 1)
 
         assert_tree_timeout(self, launch, KeyboardInterrupt, interrupt=True)
@@ -856,7 +858,7 @@ class ProcessTreeTests(unittest.TestCase):
         for driver_exits in (False, True):
             with self.subTest(driver_exits=driver_exits):
                 assert_tree_timeout(self, lambda command, directory: MODULE.run_process(
-                    command, cwd=directory, capture_output=True, timeout=1), driver_exits=driver_exits)
+                    command, cwd=directory, capture_output=True, timeout=HANG_GUARD_SECONDS), driver_exits=driver_exits)
 
     def test_dependency_timeout_terminates_grandchild_before_cache_miss(self):
         def launch(command, directory):
@@ -1242,7 +1244,7 @@ class TidyCacheTests(unittest.TestCase):
         # in "ff" one run in 256; the bucket may already exist.
         stale.mkdir(exist_ok=True)
         (stale / ("f" * 64 + ".json")).write_text("{}", encoding="utf-8")
-        cutoff = time.time() + 5
+        cutoff = time.time() + 5  # short-wait: a timestamp offset for the prune cutoff, not a wait limit
         os.utime(record, (cutoff + 10, cutoff + 10))
         os.utime(stale / ("f" * 64 + ".json"), (cutoff - 100, cutoff - 100))
         result = subprocess.run(

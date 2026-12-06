@@ -40,6 +40,13 @@ def sequence(elevations=(6, 2, -5, -18), values=(120, 100, 55, 40), ticks=1800):
             for i, (elevation, value) in enumerate(zip(elevations, values))]
 
 
+def native_verdict(**fields):
+    native = dict(schema='luminumbra.verdict.v1', frames=1,
+                  frame_records=[dict.fromkeys(tc.BAND_CHECK_INPUTS)])
+    native.update(fields)
+    return native
+
+
 def worst_case_native_verdict():
     # Stress the encoding budget with independent extrema. Negative unit metrics
     # cannot coexist in a valid capture; the native size test covers real frames.
@@ -129,6 +136,81 @@ def horizon_band_parity_fixture():
 
 
 class TemporalTests(unittest.TestCase):
+    def test_strict_requires_complete_native_frame_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            verdict, output = root/'native.json', root/'report.json'
+            record = dict.fromkeys(tc.BAND_CHECK_INPUTS)
+            complete = dict(schema='luminumbra.verdict.v1', verdict='pass', frames=2,
+                            frame_records=[dict(record), dict(record)], checks=[
+                                dict(id=identifier, status='pass')
+                                for identifier in tc.MANDATORY_CHECKS['timelapse']])
+
+            def run(native, strict):
+                verdict.write_text(json.dumps(native), encoding='utf-8')
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error:
+                    result = tc.main(['analyze', str(root), '--verdict', str(verdict),
+                                      '--json', str(output)] + (['--strict'] if strict else []))
+                return result, error.getvalue()
+
+            self.assertEqual(run(complete, True), (0, ''))
+            for frames in (1, tc.MAX_FRAMES):
+                with self.subTest(valid_frames=frames):
+                    self.assertEqual(run(dict(complete, frames=frames,
+                                              frame_records=[dict(record) for _ in range(frames)]), True),
+                                     (0, ''))
+            for value in (0, 0.0):
+                with self.subTest(valid_step=value):
+                    measured = dict(complete, frame_records=[dict(record),
+                                    dict(record, horizon_row_step_excess=value)],
+                                    checks=complete['checks'] + [dict(id=identifier, status='pass') for identifier in
+                                                                  ('night_horizon_row_step', 'night_horizon_bright_band')])
+                    self.assertEqual(run(measured, True), (0, ''))
+            cases = []
+            missing_frames = dict(complete)
+            del missing_frames['frames']
+            cases.append(('missing frame count', missing_frames, 'frames'))
+            missing = dict(complete)
+            del missing['frame_records']
+            cases.append(('missing records', missing, 'frame_records'))
+            for records in (None, [], [dict(record)], [dict(record)] * 3):
+                cases.append(('record count', dict(complete, frame_records=records), 'frame_records'))
+            for frames in (None, True, '2', 0, -1, tc.MAX_FRAMES + 1):
+                cases.append(('frame count', dict(complete, frames=frames), 'frames'))
+            for key in tc.BAND_CHECK_INPUTS:
+                incomplete = dict(record)
+                del incomplete[key]
+                cases.append((key, dict(complete, frame_records=[dict(record), incomplete]),
+                              rf'frame_records\[1\].*{key}'))
+                for value in ('invalid', False, [], 1.0 if tc.BAND_CHECK_INPUTS[key][1] == (dict,) else {}):
+                    cases.append((key, dict(complete, frame_records=[dict(record), dict(record, **{key: value})]),
+                                  rf'frame_records\[1\].*{key}'))
+            for value in (float('nan'), float('inf'), -float('inf'), 10 ** 400):
+                cases.append(('nonfinite step', dict(complete, frame_records=[dict(record),
+                              dict(record, horizon_row_step_excess=value)]),
+                              r'frame_records\[1\].*horizon_row_step_excess'))
+            for label, native, reason in cases:
+                for mode in ('timelapse', 'survey'):
+                    with self.subTest(case=label, native=native, mode=mode):
+                        native = dict(native, mode=mode)
+                        output.write_text('previous report', encoding='utf-8')
+                        result, error = run(native, True)
+                        self.assertEqual(result, 2)
+                        self.assertRegex(error, reason)
+                        self.assertEqual(output.read_text(encoding='utf-8'), 'previous report')
+                        self.assertEqual(run(native, False), (0, ''))
+            for records, reason in (('x', 'frame_records'), ({}, 'frame_records'),
+                                    ([dict(record), None], r'frame_records\[1\]'),
+                                    ([dict(record), []], r'frame_records\[1\]'),
+                                    ([dict(record), 0], r'frame_records\[1\]')):
+                with self.subTest(records=records):
+                    result, error = run(dict(complete, frame_records=records), True)
+                    self.assertEqual(result, 2)
+                    self.assertRegex(error, reason)
+                    self.assertEqual(run(dict(complete, frame_records=records), False)[0], 2)
+
     def test_layer_cliffs_and_night_minima(self):
         for ground, sky, layer in ((34.3, 71.3, 'ground_band'), (71.3, 34.3, 'sky_band')):
             upper, lower = image(100).astype(np.float64), image(70).astype(np.float64)
@@ -152,7 +234,7 @@ class TemporalTests(unittest.TestCase):
             verdict, output = root/'native.json', root/'report.json'
             for identifier in tc.NATIVE_CHECKS:
                 check = dict(id=identifier, status='fail', failed_layers=['ground_band'])
-                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', checks=[check])), encoding='utf-8')
+                verdict.write_text(json.dumps(native_verdict(checks=[check])), encoding='utf-8')
                 with contextlib.redirect_stdout(io.StringIO()):
                     result = tc.main(['analyze', str(root), '--verdict', str(verdict), '--json', str(output), '--strict'])
                 self.assertEqual(result, 1, identifier)
@@ -163,7 +245,7 @@ class TemporalTests(unittest.TestCase):
                 if identifier == 'twilight_cliff':
                     self.assertEqual(report['native_verdict']['failed_layers'], ['ground_band'])
             complete = [dict(id=identifier, status='pass') for identifier in tc.MANDATORY_CHECKS['timelapse']]
-            verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=complete)),
+            verdict.write_text(json.dumps(native_verdict(verdict='pass', checks=complete)),
                                encoding='utf-8')
             self.assertIsNone(tc.read_native_verdict(verdict)['flags'])
             with contextlib.redirect_stdout(io.StringIO()):
@@ -179,7 +261,7 @@ class TemporalTests(unittest.TestCase):
             verdict, output = root/'native.json', root/'report.json'
 
             def run(native, *args):
-                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', **native)), encoding='utf-8')
+                verdict.write_text(json.dumps(native_verdict(**native)), encoding='utf-8')
                 with contextlib.redirect_stdout(io.StringIO()):
                     result = tc.main(['analyze', str(root), '--verdict', str(verdict),
                                       '--json', str(output), *args])
@@ -220,7 +302,7 @@ class TemporalTests(unittest.TestCase):
             verdict, output = root/'native.json', root/'report.json'
 
             def run(native, *args):
-                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', **native)),
+                verdict.write_text(json.dumps(native_verdict(verdict='pass', **native)),
                                    encoding='utf-8')
                 with contextlib.redirect_stdout(io.StringIO()):
                     result = tc.main(['analyze', str(root), '--verdict', str(verdict),
@@ -277,6 +359,36 @@ class TemporalTests(unittest.TestCase):
             result, flags = run(dict(mode='survey', checks=passing(survey[:-1])), '--strict')
             self.assertEqual((result, flags), (1, ['NATIVE_MISSING_BRIGHT_SPECKS']))
 
+    def test_non_boolean_band_coverage_flags_are_refused(self):
+        # A truthy non-boolean coverage flag must not be read as false: that would drop the owed
+        # band checks and let strict qualification pass without them.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            verdict, output = root/'native.json', root/'report.json'
+            checks = [dict(id=identifier, status='pass') for identifier in tc.MANDATORY_CHECKS['timelapse']]
+
+            def run(record):
+                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=checks,
+                                                   frame_records=[record])), encoding='utf-8')
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return tc.main(['analyze', str(root), '--verdict', str(verdict), '--json', str(output),
+                                    '--strict'])
+
+            for key in ('horizon_band_unsupported', 'horizon_band_unjudged'):
+                for value in (1, 0, 'true', 'false', None, 1.0, [], {}):
+                    with self.subTest(key=key, value=value):
+                        self.assertEqual(run({'sun_elevation_degrees': -30.0, key: value}), 2)
+                        with self.assertRaisesRegex(ValueError, 'coverage flags must be booleans'):
+                            tc.read_native_verdict(verdict)
+                with self.subTest(key=key, value=False):
+                    self.assertEqual(run({'sun_elevation_degrees': -30.0, key: False}), 0)
+            # A real true owes the band checks, which this list lacks.
+            self.assertEqual(run({'sun_elevation_degrees': -30.0, 'horizon_band_unsupported': True}), 1)
+            self.assertEqual(run({'sun_elevation_degrees': -30.0}), 0)
+            self.assertEqual(tc.BAND_COVERAGE_FLAGS, ('horizon_band_unsupported', 'horizon_band_unjudged'))
+
     def test_strict_requires_the_band_checks_that_frame_records_owe(self):
         # A time-lapse verdict that carries a band input in its frame records must carry the
         # matching band check; omitting it cannot qualify as a pass under --strict.
@@ -287,7 +399,9 @@ class TemporalTests(unittest.TestCase):
             verdict, output = root/'native.json', root/'report.json'
 
             def run(native, *args):
-                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', **native)),
+                complete = native_verdict(verdict='pass', **native)
+                complete['frames'] = len(complete['frame_records'])
+                verdict.write_text(json.dumps(complete),
                                    encoding='utf-8')
                 with contextlib.redirect_stdout(io.StringIO()):
                     result = tc.main(['analyze', str(root), '--verdict', str(verdict),
@@ -307,12 +421,13 @@ class TemporalTests(unittest.TestCase):
                     'horizon_bright_band_excess': (0.0, ('night_horizon_row_step', 'night_horizon_bright_band')),
                     'water_mesh_horizon': (water, ('water_above_horizon', 'water_near_vertical'))}
             for key, (value, checks) in owed.items():
-                records = [{'sun_elevation_degrees': -30.0}, {'sun_elevation_degrees': -30.0, key: value}]
+                base = dict.fromkeys(tc.BAND_CHECK_INPUTS)
+                records = [dict(base), dict(base, **{key: value})]
                 with self.subTest(key=key):
-                    # Complete lists qualify, and a list without the input owes nothing.
+                    # Complete lists qualify; explicitly null inputs owe no band checks.
                     self.assertEqual(run(dict(checks=passing(timelapse + checks), frame_records=records),
                                          '--strict')[0], 0)
-                    quiet = [{'sun_elevation_degrees': -30.0, key: None}]
+                    quiet = [dict(base)]
                     self.assertEqual(run(dict(checks=passing(timelapse), frame_records=quiet),
                                          '--strict')[0], 0)
                     # Dropping every owed check, or any one of them, fails strict and names it.
@@ -325,8 +440,9 @@ class TemporalTests(unittest.TestCase):
                             self.assertIn(flag, tc.HARD_FLAGS)
                         # Without --strict the flags are still reported but do not block.
                         self.assertEqual(run(dict(checks=passing(kept), frame_records=records))[0], 0)
-            # Survey mode never owes band checks, and absent frame records owe nothing.
-            records = [{'sun_elevation_degrees': -30.0, 'horizon_glow': glow}]
+            # Survey mode never owes band checks, but still requires complete records.
+            records = [dict.fromkeys(tc.BAND_CHECK_INPUTS)]
+            records[0]['horizon_glow'] = glow
             survey = tc.MANDATORY_CHECKS['survey']
             self.assertEqual(run(dict(mode='survey', checks=passing(survey), frame_records=records),
                                  '--strict')[0], 0)
@@ -346,7 +462,7 @@ class TemporalTests(unittest.TestCase):
             import validate_release_gates as gates
         finally:
             sys.path.pop(0)
-        self.assertEqual({key: set(checks) for key, checks in tc.BAND_CHECK_INPUTS.items()},
+        self.assertEqual({key: set(checks) for key, (checks, _) in tc.BAND_CHECK_INPUTS.items()},
                          {'horizon_glow': {'predawn_glow'},
                           'horizon_row_step_excess': {'night_horizon_row_step', 'night_horizon_bright_band'},
                           'horizon_bright_band_excess': {'night_horizon_row_step', 'night_horizon_bright_band'},
@@ -387,9 +503,9 @@ class TemporalTests(unittest.TestCase):
 
     def test_shared_parity_helper_detects_the_old_input_contract(self):
         old_mapping = {
-            'horizon_glow': ('predawn_glow',),
-            'horizon_row_step_excess': ('night_horizon_row_step', 'night_horizon_bright_band'),
-            'water_mesh_horizon': ('water_above_horizon', 'water_near_vertical'),
+            'horizon_glow': (('predawn_glow',), (dict,)),
+            'horizon_row_step_excess': (('night_horizon_row_step', 'night_horizon_bright_band'), (int, float)),
+            'water_mesh_horizon': (('water_above_horizon', 'water_near_vertical'), (dict,)),
         }
         # Reproduce the old reader's absence of unjudged handling as well as its old mapping.
         def old_owed(records):
@@ -416,7 +532,7 @@ class TemporalTests(unittest.TestCase):
             Image.fromarray(image(80).astype(np.uint8)).save(root / "frame_0.ppm")
             (root / "frame_0.manifest.json").write_text(json.dumps(manifest(0)), encoding="utf-8")
             verdict, output = root / "native.json", root / "report.json"
-            verdict.write_text(json.dumps(dict(schema="luminumbra.verdict.v1", checks=[
+            verdict.write_text(json.dumps(native_verdict(checks=[
                 dict(id=identifier, status="fail")])), encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 result = tc.main(["analyze", str(root), "--verdict", str(verdict),
@@ -623,7 +739,7 @@ class TemporalTests(unittest.TestCase):
             for status, expected in (('fail', 1), ('pass', 0)):
                 twilight = dict(id='twilight_cliff', status=status, measured=.5,
                                 ground_band_ratio=.2, weather_eligible=True)
-                native = dict(schema='luminumbra.verdict.v1', verdict=status, weather_pin='clear',
+                native = native_verdict(verdict=status, weather_pin='clear',
                               checks=[twilight] + [dict(id=identifier, status='pass')
                                                    for identifier in tc.MANDATORY_CHECKS['timelapse'][1:]])
                 verdict.write_text(json.dumps(native), encoding='utf-8')
@@ -646,9 +762,8 @@ class TemporalTests(unittest.TestCase):
             Image.fromarray(image(55).astype(np.uint8)).save(root/'frame_2.ppm')
             self.assertIn('NATIVE_TWILIGHT_CLIFF', tc.HARD_FLAGS)
             # Incomplete native verdicts carry no measurements, and strict mode fails closed on them.
-            for native in (dict(schema='luminumbra.verdict.v1'),
-                           dict(schema='luminumbra.verdict.v1', checks=[dict(id='twilight_cliff')]),
-                           dict(schema='luminumbra.verdict.v1', checks=[dict(id='weather_churn')])):
+            for native in (native_verdict(), native_verdict(checks=[dict(id='twilight_cliff')]),
+                           native_verdict(checks=[dict(id='weather_churn')])):
                 verdict.write_text(json.dumps(native), encoding='utf-8')
                 self.assertEqual(run(), 0)
                 self.assertEqual(run('--strict'), 1)
@@ -660,7 +775,8 @@ class TemporalTests(unittest.TestCase):
             for payload in ('{"schema":"wrong"}', '{', '[]', '['*2000 + ']'*2000,
                             '{"schema":"luminumbra.verdict.v1","checks":null}',
                             '{"schema":"luminumbra.verdict.v1","checks":[null]}',
-                            '{"schema":"luminumbra.verdict.v1","checks":[{"id":"weather_churn","status":"fail"},{"id":"weather_churn","status":"pass"}]}'):
+                            json.dumps(native_verdict(checks=[dict(id='weather_churn', status='fail'),
+                                                             dict(id='weather_churn', status='pass')]))):
                 verdict.write_text(payload, encoding='utf-8')
                 self.assertEqual(run('--strict'), 2)
                 self.assertEqual(output.read_bytes(), saved)

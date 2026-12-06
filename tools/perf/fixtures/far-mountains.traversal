@@ -1,0 +1,15 @@
+luminumbra.traversal.v1
+duration_seconds 60
+tick_rate 30
+speed_mps 8
+seed 424242
+preset mountains
+preset_revision 8
+preset_identity f723bfc0c4c63dde
+content_identity 1
+expected_ticks 1800
+cold_cache true
+points 3
+point 8 260 8 0 -20
+point 248 260 8 0 -20
+point 488 260 8 0 -20

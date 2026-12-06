@@ -95,7 +95,6 @@ FENCE_LINE = re.compile(r"^\s*(?:```|~~~)[\w+-]*\s*$")
 INLINE_CODE = re.compile(r"`([^`\n]+)`")
 # Recognised prompt forms only: `$ ` and a PowerShell `PS C:\\work> `. A leading `>` is a redirection.
 PROMPT = re.compile(r"^\s*(?:PS(?:\s[^>\n]*)?>(?:\s+|$))?(?:\$\s+)*")
-VARIABLE_ASSIGNMENT = re.compile(r"\$\{?(\w+)\}?\s*=(?!=)|(?:^|[\s;])(?:export\s+)?(\w+)=")
 PY_STRING = re.compile(r"""(?P<quote>['"])(?P<body>(?:\\.|(?!(?P=quote)).)*)(?P=quote)""")
 # PowerShell is recognised from command-position syntax only, never from text inside an argument.
 POWERSHELL_PROMPT = re.compile(r"\s*(?:PS[^>\n]*>|&(?=[\s'\"$.(]))", re.IGNORECASE)
@@ -148,6 +147,7 @@ LEADING_KEYWORDS = {"!", "{", "then", "do", "else"}
 # Programs whose arguments are text, never a command line to run.
 TEXT_PROGRAMS = {"echo", "printf", "print", "write-host", "write-output", "cat", "type"}
 ASSIGNMENT_WORD = re.compile(r"[A-Za-z_]\w*=")
+DECLARATION_PROGRAMS = {"export", "declare", "local", "readonly"}
 COMPLEX_ARGUMENT = re.compile(r"[\s;&|<>()]")
 MAX_DEPTH = 6
 MAX_SUBSTITUTION_DEPTH = 32  # Nested $( ) levels the lexer follows before it gives up on the text.
@@ -157,7 +157,6 @@ COMMAND_STRING_WRAPPERS = {"ssh", "eval"}
 LOOKUP_LETTERS = {"command": "vV", "sudo": "lvV"}
 LOOKUP_OPTIONS = {"--help", "--version"}
 WRAPPER_LOOKUP_OPTIONS = {"sudo": {"--list", "--validate"}}
-COMMENT_CONTEXT = " \t\r\n;&|()<>"  # A # after one of these starts a shell comment.
 
 
 class Finding(NamedTuple):
@@ -201,18 +200,6 @@ def _joined_lines(lines: list[str]) -> list[tuple[int, str]]:
     if pending:
         logical.append((start + 1, "".join(pending)))
     return logical
-
-
-def _client_variables(text: str) -> set[str]:
-    """Names assigned a graphical client path anywhere in the file."""
-    names: set[str] = set()
-    for line in text.splitlines():
-        if BINARY_PATTERN.search(line) is None:
-            continue
-        for match in VARIABLE_ASSIGNMENT.finditer(line):
-            if BINARY_PATTERN.search(line, match.end()) is not None:
-                names.add(match.group(1) or match.group(2))
-    return names
 
 
 def _is_cmdlet(name: str) -> bool:
@@ -514,23 +501,23 @@ def _substitution_end(text: str, index: int) -> int | None:
     operator, never after an escaped character, which belongs to the current word.
     The scan keeps its own stack, so substitutions of any depth are matched.
     """
-    # One frame per open context: a double-quoted string, or a $( ) body with its open parenthesis count.
+    # One frame per open context: a quoted string, or a body with its parenthesis count and word-open state.
     quoted = "quoted"
-    frames: list[list] = [["body", 1, index]]
-    escaped = -1  # Index of the character a backslash just escaped.
+    frames: list[list] = [["body", 1, False]]
     length = len(text)
     while index < length:
         char = text[index]
         frame = frames[-1]
         if char == "\\":
-            escaped = index + 1
+            if frame[0] != quoted and text[index + 1:index + 2] != "\n":
+                frame[2] = True
             index += 2
             continue
         if frame[0] == quoted:
             if char == '"':
                 frames.pop()
             elif char == "$" and text.startswith("(", index + 1):
-                frames.append(["body", 1, index + 2])
+                frames.append(["body", 1, False])
                 index += 1
             index += 1
             continue
@@ -539,24 +526,32 @@ def _substitution_end(text: str, index: int) -> int | None:
             if closing == -1:
                 return None
             index = closing + 1
+            frame[2] = True
             continue
         if char == '"':
+            frame[2] = True
             frames.append([quoted])
         elif char == "$" and text.startswith("(", index + 1):
-            frames.append(["body", 1, index + 2])
+            frame[2] = True  # The substitution is part of this word, even when its output is empty.
+            frames.append(["body", 1, False])
             index += 1
-        elif char == "#" and index - 1 != escaped and (index == frame[2] or text[index - 1] in COMMENT_CONTEXT):
+        elif char == "#" and not frame[2]:
             while index < length and text[index] not in "\r\n":
                 index += 1
             continue
         elif char == "(":
             frame[1] += 1
+            frame[2] = False
         elif char == ")":
             frame[1] -= 1
             if frame[1] == 0:
                 frames.pop()
                 if not frames:
                     return index + 1
+            else:
+                frame[2] = False
+        else:
+            frame[2] = not (char.isspace() or char in ";&|<>")
         index += 1
     return None
 
@@ -572,12 +567,6 @@ def _segment(text: str, shell: str) -> tuple[list[Command], bool]:
     """The commands of text under shell's rules, and whether every quote balanced."""
     commands, balanced, _ = _segment_checked(text, shell)
     return commands, balanced
-
-
-def _command_texts(scope: str, syntax: str | None = None) -> list[str]:
-    """Source text of each command in a scope (used to track variable assignments)."""
-    commands, _ = _segment(_strip_prompt(scope), _shell_for(scope, syntax))
-    return [command.masked for command in commands if command.depth == 0]
 
 
 def _strip_prompt(scope: str) -> str:
@@ -769,7 +758,7 @@ ENV_SPLIT_ESCAPES = {"f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "_":
 def _env_split_words(value: str) -> tuple[list[str], bool]:
     """Split an env -S value into arguments with env's own rules, and whether it parsed.
 
-    Whitespace separates arguments; single quotes are literal; double quotes and
+    Whitespace separates arguments; single quotes only unescape \\' and \\\\; double quotes and
     a bare backslash take the escapes env knows (\\_ is a space in double quotes,
     a space outside them); a # at the start of an argument begins a comment; \\c
     ends the string. Anything else env rejects, so the value does not parse.
@@ -787,12 +776,15 @@ def _env_split_words(value: str) -> tuple[list[str], bool]:
         elif char == "#" and not started:
             break
         elif char == "'":
-            closing = value.find("'", index + 1)
-            if closing == -1:
-                return words, False
-            current.append(value[index + 1:closing])
             started = True
-            index = closing
+            index += 1
+            while index < len(value) and value[index] != "'":
+                if value[index] == "\\" and value[index + 1:index + 2] in ("'", "\\"):
+                    index += 1
+                current.append(value[index])
+                index += 1
+            if index == len(value):
+                return words, False
         elif char == '"':
             started = True
             index += 1
@@ -851,6 +843,8 @@ def _env_split_command(rest: list[Word]) -> list[Word] | str | None:
     index = 0
     while index < len(rest):
         text = rest[index].text
+        if text in LOOKUP_OPTIONS:
+            return None
         if text == "--" or len(text) < 2 or not text.startswith("-"):
             break
         value: str | None = None
@@ -948,21 +942,26 @@ def _has_flag(words: list[Word]) -> bool:
     return any(word.text == FLAG for word in words)
 
 
-def _wrapped_command(words: list[Word], start: int) -> tuple[int | None, bool]:
+def _wrapped_command(words: list[Word], start: int) -> tuple[int | None, bool, str | list[Word] | None]:
     """The index of the command that the wrappers at start run, and whether that command only looks a name up.
 
     Wrapper options are parsed so that a switch without a value (sudo -E, env -i)
     does not hide the command after it, while an option that takes a value
     consumes it. The index is None when the wrapper is not one whose options are
     parsed here (ssh, su, eval), so callers keep their conservative reading.
+    An env split payload is returned before walking any of its trailing arguments.
     """
     index = start
     while index < len(words):
         program = _program(words[index])
         if program not in PREFIX_WRAPPERS or program in COMMAND_STRING_WRAPPERS:
-            return index, False  # ssh and eval run a command string that _payloads validates.
+            return index, False, None  # ssh and eval run a command string that _payloads validates.
         if program not in OPTION_PARSED_WRAPPERS:
-            return None, False
+            return None, False, None
+        if program == "env":
+            split = _env_split_command(words[index + 1:])
+            if split is not None:
+                return index, False, split
         values = WRAPPER_VALUE_OPTIONS.get(program, set())
         positionals = WRAPPER_POSITIONALS.get(program, 0)
         index += 1
@@ -973,14 +972,14 @@ def _wrapped_command(words: list[Word], start: int) -> tuple[int | None, bool]:
                 break
             if text.startswith("-") and len(text) > 1:
                 if text in LOOKUP_OPTIONS or text in WRAPPER_LOOKUP_OPTIONS.get(program, ()):
-                    return index, True  # sudo --list, env --version and the like never run the command.
+                    return index, True, None  # sudo --list, env --version and the like never run the command.
                 consumed = 1
                 if text.startswith("--"):
                     consumed = 2 if text in values else 1
                 else:
                     for position, letter in enumerate(text[1:], 1):
                         if letter in LOOKUP_LETTERS.get(program, ""):
-                            return index, True  # `command -pv name` and `sudo -l name` look up and never run it.
+                            return index, True, None  # `command -pv name` and `sudo -l name` never run the command.
                         if "-" + letter in values:
                             consumed = 2 if position == len(text) - 1 else 1  # A value is attached or the next word.
                             break
@@ -994,14 +993,15 @@ def _wrapped_command(words: list[Word], start: int) -> tuple[int | None, bool]:
                 index += 1
             else:
                 break
-    return None, False
+    return None, False, None
 
 
 def _is_binary_word(word: Word) -> bool:
     return any(BINARY_WORD.fullmatch(candidate) for candidate in (word.text, word.raw.strip("\"'")))
 
 
-def _command_misses_flag(command: Command, variables: set[str], *, inline: bool, balanced: bool, depth: int) -> bool:
+def _command_misses_flag(command: Command, variables: set[str], *, inline: bool, balanced: bool, depth: int,
+                         argv: bool = False) -> bool:
     """Whether one command (or a command string it wraps) launches the client without --hidden-window."""
     words = list(command.words)
     trusted = balanced
@@ -1015,7 +1015,9 @@ def _command_misses_flag(command: Command, variables: set[str], *, inline: bool,
     if start >= len(words):
         return False
     wrapped = _program(words[start]) in PREFIX_WRAPPERS
-    command_index, lookup = _wrapped_command(words, start) if wrapped else (start, False)
+    command_index, lookup, split = _wrapped_command(words, start) if wrapped else (start, False, None)
+    if split is not None:
+        return _payload_misses_flag(split, "posix", variables, inline=inline, balanced=trusted, depth=depth)
     if lookup or (command_index is not None and command_index < len(words)
                   and _program(words[command_index]) in TEXT_PROGRAMS):
         return False  # The arguments of echo, printf, cat and the like are text, never a command line to run.
@@ -1037,8 +1039,8 @@ def _command_misses_flag(command: Command, variables: set[str], *, inline: bool,
             continue
         argument = words[index + 1].text if index + 1 < len(words) else None
         at_command = index == start or wrapped
-        bare = at_command and not inline and (
-            argument is None or argument[:1] in ("*", "@", "$") or words[index + 1].grouped)
+        bare = at_command and (argv or (not inline and (
+            argument is None or argument[:1] in ("*", "@", "$") or words[index + 1].grouped)))
         option = argument is not None and OPTION_NEXT.match(argument) is not None
         if (bare or option) and lacks_flag(words[index + 1:]):
             return True
@@ -1050,25 +1052,48 @@ def _command_misses_flag(command: Command, variables: set[str], *, inline: bool,
         if argument[:1] not in ("=", "+", ".", "[") and lacks_flag(words[target + 1:]):
             return True
     for payload, shell in _payloads(words[start:]):
-        text = payload if isinstance(payload, str) else " ".join(word.text for word in payload)
-        if BINARY_PATTERN.search(text) is None and not any(name in text for name in variables):
-            continue  # A payload that names neither the binary nor a tracked client variable cannot launch it.
-        if depth >= MAX_DEPTH:
-            return True  # Nested too deeply to validate: fail closed.
-        if isinstance(payload, str):
-            if _launches(payload, set(variables), inline=inline, syntax=shell, depth=depth + 1):
-                return True
-        elif _command_misses_flag(Command(tuple(payload), text, shell), set(variables), inline=inline, balanced=True,
-                                  depth=depth + 1):
+        if _payload_misses_flag(payload, shell, variables, inline=inline, balanced=trusted, depth=depth):
             return True
     return False
 
 
-def _apply_assignments(command: str, variables: set[str]) -> None:
+def _payload_misses_flag(payload: str | list[Word], shell: str, variables: set[str], *, inline: bool,
+                        balanced: bool, depth: int) -> bool:
+    text = payload if isinstance(payload, str) else " ".join(word.text for word in payload)
+    if BINARY_PATTERN.search(text) is None and not any(name in text for name in variables):
+        return False
+    if depth >= MAX_DEPTH:
+        return True  # Nested too deeply to validate: fail closed.
+    if isinstance(payload, str):
+        return _launches(payload, set(variables), inline=inline, syntax=shell, depth=depth + 1)
+    return _command_misses_flag(Command(tuple(payload), text, shell), set(variables), inline=inline,
+                                balanced=balanced, depth=depth + 1, argv=True)
+
+
+def _apply_assignments(command: Command, variables: set[str]) -> None:
     """Track or forget the variables this command assigns."""
-    for match in VARIABLE_ASSIGNMENT.finditer(command):
-        name = match.group(1) or match.group(2)
-        if BINARY_PATTERN.search(command, match.end()) is not None:
+    assignments: list[tuple[str, str]] = []
+    if command.shell == "powershell":
+        match = re.match(r"\$\{?(\w+)\}?\s*=(?!=)", command.masked)
+        if match:
+            assignments.append((match.group(1), command.masked[match.end():]))
+    else:
+        declaration = False
+        for word in command.words:
+            if not declaration and word.raw in LEADING_KEYWORDS:
+                continue
+            match = ASSIGNMENT_WORD.match(word.text if declaration else word.raw)
+            if match:
+                source = word.text if declaration else word.raw
+                assignments.append((match.group()[:-1], source[match.end():]))
+            elif declaration:
+                continue  # Options and names without values do not assign.
+            elif word.text in DECLARATION_PROGRAMS:
+                declaration = True
+            else:
+                break  # Words after the command name are ordinary arguments.
+    for name, value in assignments:
+        if BINARY_PATTERN.search(value) is not None:
             variables.add(name)
         else:
             variables.discard(name)
@@ -1100,7 +1125,7 @@ def _launches(scope: str, variables: set[str], *, inline: bool = False, syntax: 
         saved.extend((identity, set(variables)) for identity in command.scope[shared:])
         if not exempt and not found:
             found = _command_misses_flag(command, variables, inline=inline, balanced=balanced, depth=depth)
-        _apply_assignments(command.masked, variables)
+        _apply_assignments(command, variables)
     if saved:
         variables.clear()
         variables.update(saved[0][1])
@@ -1170,7 +1195,7 @@ def _scan_python(path: str, text: str, lines: list[str]) -> list[Finding]:
 
 def scan_text(path: str, text: str) -> list[Finding]:
     """Return the client command lines in text that lack --hidden-window."""
-    if BINARY not in text and not _client_variables(text):
+    if BINARY not in text:
         return []
     suffix = Path(path).suffix.lower()
     variables: set[str] = set()
@@ -1199,21 +1224,17 @@ def scan_text(path: str, text: str) -> list[Finding]:
     for number, logical in _joined_lines(lines):
         syntax = fence_syntaxes[number] if markdown else file_syntax
         if markdown and not fence_open[number]:
-            # Prose: spans are fragments, so the line's assignments apply first.
-            variables.difference_update(match.group(1) or match.group(2)
-                                        for match in VARIABLE_ASSIGNMENT.finditer(logical))
-            variables.update(_client_variables(logical))
-            if exempt(number):
-                continue
-            for span in INLINE_CODE.finditer(logical):
-                if _launches(span.group(1), set(variables), inline=True):
-                    findings.append(Finding(path, number, span.group(1).strip()))
+            # Inline recipes use the same syntactic assignments as fenced recipes.
+            spans = [span.group(1) for span in INLINE_CODE.finditer(logical)]
+            for fragment in spans or [logical]:
+                scope = fragment + ("\n# " + EXEMPT if exempt(number) else "")
+                if _launches(scope, variables, inline=True) and spans:
+                    findings.append(Finding(path, number, fragment.strip()))
             continue
         if markdown and FENCE.match(logical):
             continue
         if exempt(number):
-            for command in _command_texts(logical, syntax):
-                _apply_assignments(command, variables)
+            _launches(logical + "\n# " + EXEMPT, variables, syntax=syntax)
             continue
         if _launches(logical, variables, syntax=syntax):
             findings.append(Finding(path, number, logical.strip()))
