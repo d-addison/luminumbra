@@ -3281,16 +3281,32 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
             AddError(errors, "corrupt snapshot journal: " + error);
             return fail();
         }
-        // Later recovery records must not land after the discarded torn batch, where a
-        // restart would find a bad line followed by a valid record and refuse it.
-        if (document.torn_batch_offset != 0 &&
-            !WorldSaveService::truncate_journal_tail(
-                txn_path, control, bytes.size(), document.torn_batch_offset, errors))
-            return fail();
-        if (document.cleanup)
+        // Validate the applicable ownership and snapshot checks before discarding evidence.
+        // Truncation preserves the control identity and must precede every recovery append.
+        const auto discard_torn_batch = [&] {
+            return document.torn_batch_offset == 0 ||
+                   WorldSaveService::truncate_journal_tail(
+                       txn_path, control, bytes.size(), document.torn_batch_offset, errors);
+        };
+        // Journals without a torn tail keep their existing checks, including legacy ones.
+        const bool torn = document.torn_batch_offset != 0;
+        if (document.cleanup) {
+            if (torn) {
+                std::map<fs::path, ArtifactIdentity> inventory;
+                if (!JournalInventory(save_dir, document, control, inventory, errors, true))
+                    return fail();
+                if (document.control_identity != control ||
+                    !MatchesIdentity(save_dir, document.root_identity, true)) {
+                    AddError(errors, "snapshot receipt carrier ownership changed");
+                    return fail();
+                }
+                if (!discard_torn_batch())
+                    return fail();
+            }
             return FinishJournal(save_dir, document, control, errors)
                        ? RecoveryOutcome::DiscardedStale
                        : fail();
+        }
         SnapshotIndex committed;
         if (!read_snapshot_index(save_dir, committed, errors)) {
             return fail();
@@ -3318,6 +3334,12 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
             committed.txn_id != document.txn_id) {
             AddError(errors, "journal does not belong to committed transaction");
             return fail();
+        }
+        if (torn) {
+            std::map<fs::path, ArtifactIdentity> checked;
+            if (!JournalInventory(save_dir, document, control, checked, errors) ||
+                !discard_torn_batch())
+                return fail();
         }
         if (committed.generation != 0 && committed.generation == document.new_generation) {
             // The commit point was reached; only the cleanup is left.

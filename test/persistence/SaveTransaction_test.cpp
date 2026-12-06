@@ -3447,6 +3447,173 @@ TEST(SaveTransaction, TornBatchTruncationLeavesOnlyTheValidPrefixBeforeAnyRecove
     EXPECT_EQ(observed, valid);
 }
 
+TEST(SaveTransaction, TornBatchValidatesDirectoriesAndInventoryBeforeChangingJournal) {
+    for (const bool committed : {false, true}) {
+        for (const std::string_view fault :
+             {"none", "journal_identity", "undo_directory_identity", "inventory"}) {
+            SCOPED_TRACE(committed);
+            SCOPED_TRACE(fault);
+            TempSave save;
+            ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+            SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+            ASSERT_TRUE(transaction.begin(nullptr));
+            auto records = JournalRecords(save.path());
+            ASSERT_EQ(records.size(), 1u);
+            if (committed) {
+                SnapshotIndex index;
+                ASSERT_TRUE(read_snapshot_index(save.path(), index, nullptr));
+                index.generation = records.front().at("new_generation").get<std::uint64_t>();
+                index.txn_id = records.front().at("txn_id").get<std::uint64_t>();
+                Put(snapshot_index_path(save.path()), encode_snapshot_index(index));
+            }
+            if (fault == "inventory") {
+                Put(journal_directory(save.path()) / "undo/foreign", "retain foreign evidence");
+            } else if (fault != "none") {
+                WorldSaveService::ArtifactIdentity foreign{};
+                bool missing = false;
+                ASSERT_TRUE(
+                    WorldSaveService::artifact_identity(save.path(), foreign, missing, true));
+                ASSERT_FALSE(missing);
+                records.front()[std::string(fault)] = foreign;
+            }
+            const auto control = journal_directory(save.path()) / "txn.json";
+            const auto prefix = EncodeJournalRecords(records);
+            const auto torn = prefix + std::string(1, '\0') + "\n";
+            Put(control, torn);
+            const auto evidence = Tree(save.path());
+            static std::string observed;
+            observed.clear();
+            const HookGuard hook(+[](const char* step, const fs::path& path) {
+                if (std::string_view(step) == "crash-record-tail-truncated")
+                    observed = Get(path);
+            });
+            std::vector<std::string> errors;
+            const auto result = recover_pending_journal(save.path(), &errors);
+            if (fault == "none") {
+                EXPECT_EQ(result,
+                          committed ? RecoveryOutcome::DiscardedStale
+                                    : RecoveryOutcome::RolledBack);
+                EXPECT_EQ(observed, prefix);
+            } else {
+                EXPECT_EQ(result, RecoveryOutcome::Failed);
+                ASSERT_FALSE(errors.empty());
+                EXPECT_NE(errors.front().find(fault == "inventory"
+                                                  ? "unknown snapshot journal artifact"
+                                                  : "directory ownership changed"),
+                          std::string::npos);
+                EXPECT_TRUE(observed.empty());
+                EXPECT_EQ(Get(control), torn);
+                EXPECT_EQ(Tree(save.path()), evidence);
+            }
+        }
+    }
+}
+
+TEST(SaveTransaction, TornBatchCleanupValidatesOwnershipBeforeChangingJournal) {
+    for (const std::string_view fault :
+         {"none", "root_identity", "control_identity", "undo_directory_identity", "inventory"}) {
+        SCOPED_TRACE(fault);
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        const auto control = journal_directory(save.path()) / "txn.json";
+        auto records = JournalRecords(save.path());
+        ASSERT_EQ(records.size(), 1u);
+        WorldSaveService::ArtifactIdentity root{}, control_identity{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_identity(save.path(), root, missing, true));
+        ASSERT_FALSE(missing);
+        ASSERT_TRUE(WorldSaveService::artifact_identity(control, control_identity, missing));
+        ASSERT_FALSE(missing);
+        if (fault == "undo_directory_identity")
+            records.front()[std::string(fault)] = root;
+        auto cleanup = records.front();
+        cleanup["record"] = "cleanup";
+        cleanup["root_identity"] = fault == "root_identity"
+                                       ? records.front().at("undo_directory_identity")
+                                       : nlohmann::json(root);
+        cleanup["control_identity"] = fault == "control_identity" ? root : control_identity;
+        records.push_back(cleanup);
+        if (fault == "inventory")
+            Put(journal_directory(save.path()) / "undo/foreign", "retain foreign evidence");
+        const auto prefix = EncodeJournalRecords(records);
+        const auto torn = prefix + std::string(1, '\0') + "\n";
+        Put(control, torn);
+        const auto evidence = Tree(save.path());
+        static std::string observed;
+        observed.clear();
+        const HookGuard hook(+[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "crash-record-tail-truncated")
+                observed = Get(path);
+        });
+        std::vector<std::string> errors;
+        const auto result = recover_pending_journal(save.path(), &errors);
+        if (fault == "none") {
+            EXPECT_EQ(result, RecoveryOutcome::DiscardedStale);
+            EXPECT_EQ(observed, prefix);
+        } else {
+            EXPECT_EQ(result, RecoveryOutcome::Failed);
+            ASSERT_FALSE(errors.empty());
+            EXPECT_EQ(errors.front().find("corrupt snapshot journal"), std::string::npos);
+            EXPECT_TRUE(observed.empty());
+            EXPECT_EQ(Get(control), torn);
+            EXPECT_EQ(Tree(save.path()), evidence);
+        }
+    }
+}
+
+TEST(SaveTransaction, TornBatchValidatesSnapshotIndexBeforeChangingJournal) {
+    for (const std::string_view fault : {"partial index",
+                                         "invalid index type",
+                                         "generation",
+                                         "base transaction",
+                                         "committed transaction",
+                                         "missing undo",
+                                         "partial undo"}) {
+        SCOPED_TRACE(fault);
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({}, nullptr));
+        SnapshotIndex index;
+        ASSERT_TRUE(read_snapshot_index(save.path(), index, nullptr));
+        const auto index_path = snapshot_index_path(save.path());
+        if (fault == "partial index") {
+            Put(index_path, "{partial");
+        } else if (fault == "invalid index type") {
+            ASSERT_TRUE(fs::remove(index_path));
+            ASSERT_TRUE(fs::create_directory(index_path));
+        } else if (fault == "missing undo" || fault == "partial undo") {
+            ASSERT_TRUE(fs::remove(index_path));
+            const auto undo = journal_directory(save.path()) / "undo/0";
+            if (fault == "missing undo")
+                ASSERT_TRUE(fs::remove(undo));
+            else
+                Put(undo, "{partial");
+        } else {
+            if (fault == "generation")
+                index.generation = 3;
+            else if (fault == "base transaction")
+                index.txn_id = 3;
+            else
+                index.generation = 2; // The transaction id still belongs to the base commit.
+            Put(index_path, encode_snapshot_index(index));
+        }
+        const auto control = journal_directory(save.path()) / "txn.json";
+        const auto torn = Get(control) + std::string(1, '\0') + "\n";
+        Put(control, torn);
+        const auto evidence = Tree(save.path());
+        std::vector<std::string> errors;
+        EXPECT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::Failed);
+        ASSERT_FALSE(errors.empty());
+        EXPECT_EQ(errors.front().find("corrupt snapshot journal"), std::string::npos);
+        EXPECT_EQ(Get(control), torn);
+        EXPECT_EQ(Tree(save.path()), evidence);
+    }
+}
+
 TEST(SaveTransaction, CorruptLineFollowedByAValidRecordIsRefusedNotTreatedAsATear) {
     const auto zeroed_line = [](const BatchFixture& fixture, std::size_t index) {
         auto line = fixture.lines[index];
