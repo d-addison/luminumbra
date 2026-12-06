@@ -351,7 +351,7 @@ class PlumbingTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             for name, report in (("a.json", lit), ("b.json", depth)):
-                (Path(tmp)/name).write_text(json.dumps(report))
+                (Path(tmp)/name).write_text(json.dumps(report), encoding="utf-8")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 self.assertEqual(fd.main(["compare", str(Path(tmp)/"a.json"), str(Path(tmp)/"b.json")]), 0)
