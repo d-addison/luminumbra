@@ -62,6 +62,7 @@ MANDATORY_CHECKS = {
 BAND_CHECK_INPUTS = {
     "horizon_glow": (("predawn_glow",), (dict,)),
     "horizon_row_step_excess": (("night_horizon_row_step", "night_horizon_bright_band"), (int, float)),
+    "horizon_bright_band_excess": (("night_horizon_row_step", "night_horizon_bright_band"), (int, float)),
     "water_mesh_horizon": (("water_above_horizon", "water_near_vertical"), (dict,)),
 }
 HARD_FLAGS.update("NATIVE_MISSING_" + identifier.upper()
@@ -123,6 +124,7 @@ VERDICT_FRAME_BYTES = _object_bytes({
     "horizon_row_step_excess": VERDICT_DOUBLE_BYTES,
     "horizon_bright_band_excess": VERDICT_DOUBLE_BYTES,
     "horizon_band_unsupported": len("false"),
+    "horizon_band_unjudged": len("false"),
     "horizon_glow": _object_bytes(dict(judged=5, excess_rgb=2+3*VERDICT_DOUBLE_BYTES+2,
         excess_luma=VERDICT_DOUBLE_BYTES, chroma_ratio=VERDICT_DOUBLE_BYTES,
         peak_column_fraction=VERDICT_DOUBLE_BYTES)),
@@ -460,9 +462,9 @@ def md(report):
     return "\n".join(lines)
 
 
-# A frame the band audit cannot take (horizon_band_unsupported) still owes the glow and row
-# step checks, which are emitted and cannot pass (recompute_band_checks does the same).
-UNSUPPORTED_BAND_INPUTS = ("horizon_glow", "horizon_row_step_excess")
+# Either coverage flag owes all three horizon checks, including when no helper judged.
+UNSUPPORTED_BAND_INPUTS = frozenset(("horizon_glow", "horizon_row_step_excess",
+                                    "horizon_bright_band_excess"))
 
 
 # Boolean frame-record flags that owe band checks; the producer always writes true or false.
@@ -471,10 +473,11 @@ BAND_COVERAGE_FLAGS = ("horizon_band_unsupported", "horizon_band_unjudged")
 
 def owed_band_checks(records):
     """Band checks that the frame records oblige a time-lapse verdict to carry."""
-    unsupported = any(record.get("horizon_band_unsupported") is True for record in records)
-    return tuple(check for key, (checks, _) in BAND_CHECK_INPUTS.items()
-                 if any(record.get(key) is not None for record in records)
-                 or (unsupported and key in UNSUPPORTED_BAND_INPUTS) for check in checks)
+    coverage_input = any(record.get("horizon_band_unsupported") is True
+                         or record.get("horizon_band_unjudged") is True for record in records)
+    return tuple(dict.fromkeys(check for key, (checks, _) in BAND_CHECK_INPUTS.items()
+                               if any(record.get(key) is not None for record in records)
+                               or (coverage_input and key in UNSUPPORTED_BAND_INPUTS) for check in checks))
 
 
 def validate_native_frame_records(frames, records):
@@ -500,6 +503,13 @@ def validate_native_frame_records(frames, records):
             if not valid:
                 expected = "an object" if types == (dict,) else "a finite number"
                 raise ValueError(f"{context} {key} must be null or {expected}")
+        # The producer always writes both coverage flags, never both true; a record without one
+        # could owe no band checks and still pass, so strict requires both (release gates agree).
+        for key in BAND_COVERAGE_FLAGS:
+            if key not in record:
+                raise ValueError(f"{context} missing field {key}")
+        if all(record[key] is True for key in BAND_COVERAGE_FLAGS):
+            raise ValueError(f"{context} horizon_band_unsupported and horizon_band_unjudged are mutually exclusive")
 
 
 def read_native_verdict(path, strict=False):
