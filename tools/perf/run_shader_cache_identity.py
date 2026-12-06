@@ -44,20 +44,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_shader_cache_identity as identity
 
-HEADER_BYTES = 84  # ProgramBinaryCache entry header: magic, version, key, format, length, sha256
-CHECKSUM_OFFSET = 52
+HEADER_BYTES = identity.HEADER_BYTES
+CHECKSUM_OFFSET = identity.CHECKSUM_OFFSET
 MODES = ('flip', 'truncate', 'garbage')
-ENTRY_SUFFIX = '.lpb'
+ENTRY_SUFFIX = identity.ENTRY_SUFFIX
 DEFAULT_TIMEOUT_SECONDS = 900
-KEY_OFFSET = 8
-FORMAT_VERSION = 1  # ProgramBinaryCache kFormatVersion
-MAX_PAYLOAD_BYTES = 32 * 1024 * 1024  # ProgramBinaryCache kMaxEntryPayloadBytes
+MAX_PAYLOAD_BYTES = identity.MAX_PAYLOAD_BYTES
 DEFAULT_TRAVERSAL = Path(__file__).resolve().parent / 'fixtures' / 'edit.traversal'
 TRAVERSAL_NAME = 'workload.traversal'
 BENCHMARK_SCHEMA_OPTION = 'v4'  # the value of --render-benchmark-schema
@@ -74,30 +73,25 @@ def sha256_file(path):
 
 def list_entries(cache_dir):
     """Cache entry files, largest first, ties by name, so the choice is deterministic."""
-    if not cache_dir.is_dir():
+    try:
+        directory = os.scandir(cache_dir)
+    except FileNotFoundError:
         return []
-    entries = [item for item in cache_dir.iterdir()
-               if item.is_file() and not item.is_symlink() and item.name.endswith(ENTRY_SUFFIX)]
-    return sorted(entries, key=lambda item: (-item.stat().st_size, item.name))
+    entries = []
+    with directory:
+        # Cap all directory items, including ignored files, before sorting or reading.
+        for index, item in enumerate(directory):
+            if index >= identity.MAX_ENTRIES:
+                raise ValueError('cache directory exceeds entry count cap')
+            if item.name.endswith(ENTRY_SUFFIX):
+                info = os.lstat(item.path)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError('cache entry is not a regular file')
+                entries.append((Path(item.path), info.st_size))
+    return [path for path, _ in sorted(entries, key=lambda item: (-item[1], item[0].name))]
 
 
-def entry_is_valid(name, data):
-    """Whether `data` decodes as the entry the cache would load for file `name`.
-
-    Mirrors ProgramBinaryCache decoding except for the driver binary format, which only
-    the driver can judge: magic, version, the key stored in the header equal to the file
-    name, a nonzero bounded payload length matching the file, and the payload checksum.
-    """
-    if len(data) <= HEADER_BYTES or data[:4] != b'LPBC':
-        return False
-    if int.from_bytes(data[4:8], 'little') != FORMAT_VERSION:
-        return False
-    if name != data[KEY_OFFSET:KEY_OFFSET + 32].hex() + ENTRY_SUFFIX:
-        return False
-    length = int.from_bytes(data[44:52], 'little')
-    if length == 0 or length > MAX_PAYLOAD_BYTES or length != len(data) - HEADER_BYTES:
-        return False
-    return hashlib.sha256(data[HEADER_BYTES:]).digest() == data[CHECKSUM_OFFSET:HEADER_BYTES]
+entry_is_valid = identity.entry_is_valid
 
 
 def corrupted_bytes(data, mode):
@@ -128,7 +122,7 @@ def corrupt_entries(cache_dir, mode, count):
         chosen = chosen[:count]
     records = []
     for path in chosen:
-        data = path.read_bytes()
+        data = identity.read_regular(path, identity.MAX_ENTRY_BYTES)
         damaged = corrupted_bytes(data, mode)
         temporary = path.with_name(path.name + '.corrupting')
         temporary.write_bytes(damaged)
@@ -141,11 +135,11 @@ def corrupt_entries(cache_dir, mode, count):
     return records
 
 
-def client_command(args, run_dir, traversal):
+def client_command(args, run_dir, traversal, script):
     """One run's command. The v4 scripted workload pins presentation time and simulation
     to fixed ticks and owns the camera, the world preset and the measured frame count,
     so none of those options may appear here (the client refuses them with v4)."""
-    command = [args.client, '--hidden-window', '--no-audio', '--no-ui', '--no-menu-backdrop',
+    command = [args.client, '--hidden-window', '--no-audio', '--no-menu-backdrop',
                '--runtime-artifact-dir', str(run_dir / 'artifacts'),
                '--crash-dir', str(run_dir / 'crashes'),
                '--save-root', str(run_dir / 'saves'),
@@ -155,6 +149,8 @@ def client_command(args, run_dir, traversal):
                '--traversal', str(traversal),
                '--render-benchmark-warmup', str(args.warmup),
                '--render-benchmark-screenshot', str(run_dir / identity.CAPTURE_NAME)]
+    if script.kind != 'menu_entry':
+        command.append('--no-ui')
     if args.runtime_root is not None:
         command += ['--runtime-root', str(args.runtime_root)]
     return command
@@ -178,14 +174,9 @@ class Script:
 
 def read_script(path):
     try:
-        if not path.is_file():
-            raise ValueError('not a regular file')
-        with path.open('rb') as source:
-            data = source.read(MAX_TRAVERSAL_BYTES + 1)
-        if len(data) > MAX_TRAVERSAL_BYTES:
-            raise ValueError('larger than 1 MiB')
+        data = identity.read_regular(path, MAX_TRAVERSAL_BYTES)
         return Script(data)
-    except (OSError, ValueError, IndexError, UnicodeError) as error:
+    except (OSError, identity.InputError, ValueError, IndexError, UnicodeError) as error:
         raise ValueError(f'unusable traversal script {path.name}: {str(error)[:200]}') from error
 
 
@@ -219,7 +210,7 @@ def launch(command, env, log_path, timeout):
                 raise
 
 
-def plan(args, out, cache_dir):
+def plan(args, out, cache_dir, script):
     steps = [dict(step='snapshot', source=str(args.traversal.resolve()),
                   destination=str(out / TRAVERSAL_NAME))]
     for name in identity.RUNS:
@@ -228,7 +219,7 @@ def plan(args, out, cache_dir):
             steps.append(dict(step='corrupt', cache_dir=str(cache_dir), mode=args.corrupt_mode,
                               entries='all' if args.corrupt_entries is None
                               else args.corrupt_entries))
-        steps.append(dict(step=name, command=client_command(args, run_dir, out / TRAVERSAL_NAME),
+        steps.append(dict(step=name, command=client_command(args, run_dir, out / TRAVERSAL_NAME, script),
                           env=dict(LUMINUMBRA_SHADER_CACHE='1',
                                    LUMINUMBRA_SHADER_CACHE_DIR=str(cache_dir)),
                           log=str(run_dir / identity.LOG_NAME)))
@@ -250,7 +241,7 @@ def run_all(args, out, script, launcher=launch):
         run_dir = out / name
         run_dir.mkdir()
         (run_dir / 'saves').mkdir()
-        command = client_command(args, run_dir, out / TRAVERSAL_NAME)
+        command = client_command(args, run_dir, out / TRAVERSAL_NAME, script)
         exit_code, timed_out = launcher(command, env, run_dir / identity.LOG_NAME,
                                       args.timeout + 30)
         runs[name] = dict(exit_code=exit_code, timed_out=timed_out,
@@ -258,10 +249,14 @@ def run_all(args, out, script, launcher=launch):
         if name == 'corrupt':
             for entry in corruption['entries']:
                 path = cache_dir / entry['name']
-                if path.is_file() and not path.is_symlink():
-                    data = path.read_bytes()
-                    entry['sha256_after_run'] = hashlib.sha256(data).hexdigest()
-                    entry['valid_after_run'] = entry_is_valid(path.name, data)
+                try:
+                    data = identity.read_regular(path, identity.MAX_ENTRY_BYTES)
+                except identity.InputError as error:
+                    if isinstance(error.__cause__, FileNotFoundError):
+                        continue
+                    raise
+                entry['sha256_after_run'] = hashlib.sha256(data).hexdigest()
+                entry['valid_after_run'] = entry_is_valid(path.name, data)
         if exit_code != 0 or timed_out:
             raise RuntimeError(f'{name} client run failed (exit {exit_code}, '
                                f'timed out {timed_out}); see {run_dir / identity.LOG_NAME}')
@@ -333,6 +328,13 @@ def parse_arguments(argv):
     return args
 
 
+def output_has_files(out, ignore=None):
+    # scandir is lazy: at most two items are examined when ignoring our claim,
+    # and one otherwise, even if an unrelated directory contains many files.
+    with os.scandir(out) as items:
+        return any(item.name != ignore for item in items)
+
+
 def main(argv=None, launcher=launch):
     args = parse_arguments(argv)
     out = args.out.resolve()
@@ -342,26 +344,40 @@ def main(argv=None, launcher=launch):
         print(f'run_shader_cache_identity: {error}', file=sys.stderr)
         return 2
     if args.dry_run:
-        for step in plan(args, out, out / 'cache'):
+        for step in plan(args, out, out / 'cache', script):
             print(json.dumps(step))
         return 0
-    if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        print(f'run_shader_cache_identity: {out} must not exist or must be empty', file=sys.stderr)
-        return 2
-    out.mkdir(parents=True, exist_ok=True)
     try:
-        runs, corruption = run_all(args, out, script, launcher)
-    except RuntimeError as error:
-        print(f'run_shader_cache_identity: {error}', file=sys.stderr)
-        return 1
-    write_manifest(out, runs, corruption, script, args)
-    if args.no_check:
-        return 0
-    check = [str(out), '--max-channel-delta', str(args.max_channel_delta),
-             '--max-differing-fraction', str(args.max_differing_fraction)]
-    if args.qualified_renderer is not None:
-        check += ['--qualified-renderer', args.qualified_renderer]
-    return identity.main(check)
+        if out.exists() and (not out.is_dir() or output_has_files(out)):
+            raise ValueError(f'{out} must not exist or must be empty')
+        out.mkdir(parents=True, exist_ok=True)
+        # Exclusive creation is portable to Windows and POSIX. Keep the handle open
+        # through checking, and retain the claim on failure: partial evidence must
+        # never be reused as a fresh capture. No stale-lock deletion races.
+        claim = (out / '.identity.lock').open('xb')
+    except (OSError, ValueError) as error:
+        print(f'run_shader_cache_identity: cannot claim output: {error}', file=sys.stderr)
+        return 2
+    with claim:
+        try:
+            if output_has_files(out, '.identity.lock'):
+                raise ValueError('output changed while claiming it')
+        except (OSError, ValueError) as error:
+            print(f'run_shader_cache_identity: {error}', file=sys.stderr)
+            return 2
+        try:
+            runs, corruption = run_all(args, out, script, launcher)
+            write_manifest(out, runs, corruption, script, args)
+        except (RuntimeError, OSError, identity.InputError, ValueError) as error:
+            print(f'run_shader_cache_identity: {error}', file=sys.stderr)
+            return 1
+        if args.no_check:
+            return 0
+        check = [str(out), '--max-channel-delta', str(args.max_channel_delta),
+                 '--max-differing-fraction', str(args.max_differing_fraction)]
+        if args.qualified_renderer is not None:
+            check += ['--qualified-renderer', args.qualified_renderer]
+        return identity.main(check)
 
 
 if __name__ == '__main__':

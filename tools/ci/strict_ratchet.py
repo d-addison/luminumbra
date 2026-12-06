@@ -17,26 +17,36 @@ until `--shrink-only` removes it, so a fix cannot silently regress later.
 `--shrink-only` never adds an entry and never raises a count; `--seed` only
 creates a baseline that does not exist yet.
 
-Only C++ sources and headers are selected (through tools/ci/changed_tus.py's
-dependency scan); other changed paths cannot introduce a diagnostic. Local runs
-include staged, unstaged and untracked changes; --committed-only restricts the
-diff to commits, as CI does on a clean checkout.
+Only C++ sources, headers and header templates (`Name.h.in`, which configure
+turns into a generated header) are selected, through tools/ci/changed_tus.py's
+dependency scan; other changed paths cannot introduce a diagnostic. Each
+compiler's own compile database is scanned, so a consumer that only one compiler
+builds is kept. A diagnostic in a generated header is attributed to its template.
+Local runs include staged, unstaged and untracked changes; --committed-only
+restricts the diff to commits, as CI does on a clean checkout.
 
 A header selection that the configure provenance cannot prove falls back, in
 changed_tus.select, to every unit. The ratchet does not follow that fallback: it
 analyzes the units whose dependency scan includes a changed input, which is what
 it documents. A selection above --max-pairs compiler-unit pairs is deferred by
-name instead of attempted, like the fast-lane replay's oversized selection: it
-could not finish inside the CI step budget. Run --all for the whole scope.
+name instead of attempted: it could not finish inside the CI step budget. A
+deferral never passes silently. The first --max-pairs pairs, in path then compiler
+order, are still analyzed, and the run then exits 4 (deferred) because the rest
+was not checked. Run --all (or name units with --tu) for the whole selection. A
+reviewed change may accept one deferral by committing DEFERRAL_OVERRIDE: it names
+the sha256 fingerprint the deferral message prints and a reason, applies to that
+exact selection only, and is logged by the run. Violations in the analyzed subset
+still fail.
 
-Exit status: 0 passed or deferred, 1 ratchet violation, 2 error, 3 time budget
-exhausted.
+Exit status: 0 passed (or a deferral accepted by the committed override), 1 ratchet
+violation, 2 error, 3 time budget exhausted, 4 selection deferred.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
 import importlib.util
 import json
 import math
@@ -63,15 +73,19 @@ SCOPE_PREFIXES = ("src/luminumbra_client/", "test/audio/", "test/client/", "test
 # Diagnostics are attributed to the file they point at, but only first-party
 # files count: third-party headers are not ours to fix.
 OWNED_TOP_LEVELS = ("src", "include", "test", "tools")
+# Header templates configure turns into generated headers (EngineVersion.h.in).
+TEMPLATE_SUFFIX = ".in"
+TEMPLATE_SKIPPED_DIRECTORIES = frozenset({".git", "node_modules", "third_party", "vendor"})
 COMPILERS = ("gcc", "clang")
 DEFAULT_BUDGET_SECONDS = 900
 # Largest diff selection analyzed. A pair costs about 12 CPU-seconds (the whole
 # scope, roughly 590 pairs, takes about an hour at two jobs), so 40 pairs fit the
 # 600 s CI step with room for the dependency scans. Larger selections are deferred.
 DEFAULT_MAX_PAIRS = 40
+DEFERRAL_OVERRIDE = "tools/ci/strict_ratchet_deferral.json"
 JOB_TIMEOUT_SECONDS = CT.CI_JOB_TIMEOUT_SECONDS
 JOB_RESERVE_SECONDS = CT.CI_JOB_RESERVE_SECONDS
-EXIT_VIOLATION, EXIT_ERROR, EXIT_BUDGET = 1, 2, 3
+EXIT_VIOLATION, EXIT_ERROR, EXIT_BUDGET, EXIT_DEFERRED = 1, 2, 3, 4
 
 COMMON_FLAGS = ("-Wall", "-Wextra", "-Wpedantic", "-Wunused", "-Wmissing-field-initializers",
                 "-Wshadow", "-Wconversion", "-Wsign-conversion")
@@ -116,17 +130,58 @@ def strict_command(entry: dict, compiler: str) -> list[str]:
     return command + strict_flags(compiler)
 
 
-def owned_path(root: Path, directory: Path, name: str) -> str | None:
-    """Return the checkout-relative path of an owned diagnostic file, else None."""
+Templates = dict[tuple[str, str], str]  # (directory name, generated header name) -> template path
+
+
+def template_output_name(name: str) -> str | None:
+    """The generated header a header template configures into, else None."""
+    stem = name[:-len(TEMPLATE_SUFFIX)]
+    if name.lower().endswith(TEMPLATE_SUFFIX) and Path(stem).suffix.lower() in CT.HEADER_SUFFIXES:
+        return stem
+    return None
+
+
+def template_key(path: Path) -> tuple[str, str] | None:
+    """Match key of the header a template generates: its directory name and file name.
+
+    The configure step places the generated header under the build tree at a
+    different prefix than the template, so only the trailing components can match.
+    """
+    output = template_output_name(path.name)
+    return (path.parent.name, output) if output else None
+
+
+def find_templates(root: Path) -> Templates:
+    """First-party header templates in the checkout, keyed by the header they generate."""
+    found: Templates = {}
+    for top in OWNED_TOP_LEVELS:
+        for directory, children, files in os.walk(root / top):
+            children[:] = sorted(c for c in children if c not in TEMPLATE_SKIPPED_DIRECTORIES)
+            for name in sorted(files):
+                key = template_key(Path(directory) / name)
+                if key:
+                    found.setdefault(key, (Path(directory) / name).relative_to(root).as_posix())
+    return found
+
+
+def owned_path(root: Path, directory: Path, name: str, templates: Templates | None = None) -> str | None:
+    """Return the checkout-relative path of an owned diagnostic file, else None.
+
+    A diagnostic in a generated header is attributed to its first-party template,
+    so a change to the template is judged by the warnings it causes.
+    """
     path = Path(os.path.normpath(os.path.join(directory, name)))
     try:
         relative = path.relative_to(root)
     except ValueError:
-        return None
-    return relative.as_posix() if relative.parts[0] in OWNED_TOP_LEVELS else None
+        relative = None
+    if relative is not None and relative.parts[0] in OWNED_TOP_LEVELS:
+        return relative.as_posix()
+    return templates.get((path.parent.name, path.name)) if templates else None
 
 
-def parse_diagnostics(root: Path, directory: Path, output: str) -> tuple[Counter, int, list[str]]:
+def parse_diagnostics(root: Path, directory: Path, output: str,
+                      templates: Templates | None = None) -> tuple[Counter, int, list[str]]:
     """Return (count per (file, option), ignored third-party count, hard errors).
 
     Positions are deduplicated, so a header diagnostic reported once per
@@ -143,9 +198,10 @@ def parse_diagnostics(root: Path, directory: Path, output: str) -> tuple[Counter
         if match["severity"] == "fatal error" or (match["severity"] == "error" and not option):
             errors.append(line)
             continue
-        # Clang spells promotion `[-Werror,-Wname]`, GCC `[-Werror=name]`.
-        option = (option or "unspecified").split(",-W")[-1].removeprefix("error=")
-        path = owned_path(root, directory, match["file"])
+        # Clang spells promotion `[-Werror,-Wname]`, GCC `[-Werror=name]`. The last
+        # listed option names the warning; drop its -W prefix to match baseline keys.
+        option = (option or "unspecified").split(",")[-1].removeprefix("-W").removeprefix("error=")
+        path = owned_path(root, directory, match["file"], templates)
         if path is None:
             ignored += 1
             continue
@@ -153,11 +209,13 @@ def parse_diagnostics(root: Path, directory: Path, output: str) -> tuple[Counter
     return Counter((path, option) for path, _, _, option in seen), ignored, errors
 
 
-def analyze_entry(root: Path, entry: dict, compiler: str) -> tuple[Counter, int]:
+def analyze_entry(root: Path, entry: dict, compiler: str,
+                  templates: Templates | None = None) -> tuple[Counter, int]:
     """Compile one translation unit and return its diagnostics keyed like the baseline."""
     relative = entry["file"].relative_to(root).as_posix()
     result = CT.execute(strict_command(entry, compiler), entry["directory"], check=False)
-    counts, ignored, errors = parse_diagnostics(root, entry["directory"], result.stdout + "\n" + result.stderr)
+    counts, ignored, errors = parse_diagnostics(root, entry["directory"], result.stdout + "\n" + result.stderr,
+                                                templates)
     if errors or result.returncode:
         detail = "\n".join(errors[:5]) or (result.stderr.strip().splitlines() or ["no output"])[-1]
         raise RatchetError(f"{compiler} could not compile {relative} (exit {result.returncode}): {detail}")
@@ -282,12 +340,51 @@ def budget_seconds(args) -> tuple[float, float | None]:
     return max(0.0, min(seconds, JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - used)), used
 
 
+def header_consumers(args, root: Path, budget, label: str, entries: list[dict], headers: set[Path],
+                     templates: set[Path]) -> set[Path]:
+    """Units of one compiler's database that consume a changed header or header template.
+
+    Each compiler is scanned on its own: a unit that only one compiler builds, or
+    that one compiler reaches through different preprocessor branches, still counts.
+    """
+    scans = []
+
+    def scan_runner(function, items, jobs):
+        scans.append(budget.map("scan-" + label, function, items, jobs,
+                                lambda index, entry: CT.unit_name(root, entry, index)))
+        return scans[-1]
+    build = CT.checked_resolve(root / getattr(args, label + "_build_dir"))
+    consumers = set()
+    if headers:
+        selected, info = CT.select(root, entries, headers, args.jobs, build, scan_runner=scan_runner)
+        inputs = {CT.checked_resolve(p) for p in headers}
+        scanned = set().union(*scans[-1]) if scans else set()
+        if info.get("full_selection") and scans and all(p.exists() for p in headers) \
+                and inputs <= scanned:
+            # Unproven configure provenance selects every unit. When every changed
+            # header is a direct dependency of some unit, keep to the units whose own
+            # scan includes a changed input. A deleted header, or one reached only
+            # through a configure copy, keeps the full selection (and its deferral).
+            selected = [entry for entry, scan in zip(entries, scans[-1]) if scan & inputs]
+        consumers |= {e["file"] for e in selected}
+    if templates:
+        # configure_file output lands in the build tree, where the provenance reader
+        # cannot follow the computed paths. A unit consumes a template when its scan
+        # reaches a header generated under the template's name.
+        keys = {template_key(p) for p in templates}
+        scan = scans[-1] if scans else scan_runner(CT.dependencies, entries, args.jobs)
+        consumers |= {entry["file"] for entry, found in zip(entries, scan)
+                      if any((d.parent.name, d.name) in keys for d in found)}
+    return consumers
+
+
 def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> list[tuple[str, dict]]:
     """Return the (compiler, entry) pairs to analyze, ordered by compiler then path."""
     scoped = {label: sorted((e for e in entries if in_scope(e["file"].relative_to(root).as_posix())),
                             key=lambda e: e["file"].as_posix())
               for label, entries in databases.items()}
     listed = {e["file"] for entries in scoped.values() for e in entries}
+    chosen = {label: set() for label in scoped}  # per compiler: header consumers
     if args.all:
         files = set(listed)
     elif args.tu:
@@ -300,7 +397,9 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> 
         # edit before it is committed; CI passes --committed-only.
         worktree = not args.committed_only
         changed = {p for p in CT.changed_paths(root, args.base_ref, worktree, worktree)
-                   if p.suffix.lower() in CT.SOURCE_SUFFIXES | CT.HEADER_SUFFIXES}
+                   if p.suffix.lower() in CT.SOURCE_SUFFIXES | CT.HEADER_SUFFIXES or template_key(p)}
+        templates = {p for p in changed if template_key(p) and CT.first_party(p.relative_to(root))}
+        changed -= templates
         sources = {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES and p.is_file()}
         headers = changed - {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES}
         orphans = sorted(p.relative_to(root).as_posix() for p in sources - listed
@@ -309,30 +408,39 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> 
             raise RatchetError("missing compile database entry (possibly disabled configuration): "
                                + ", ".join(orphans))
         files = sources & listed
-        if headers:
-            # One database is enough to find the includers: both compilers list the
-            # same translation units. Scanning only the scope keeps this bounded.
-            label = "gcc" if "gcc" in scoped else next(iter(scoped))
-            scans = []
-
-            def scan_runner(function, items, jobs):
-                scans.append(budget.map("scan-" + label, function, items, jobs,
-                                        lambda index, entry: CT.unit_name(root, entry, index)))
-                return scans[-1]
-            build = CT.checked_resolve(root / getattr(args, label + "_build_dir"))
-            selected, info = CT.select(root, scoped[label], headers, args.jobs, build, scan_runner=scan_runner)
-            inputs = {CT.checked_resolve(p) for p in headers | sources}
-            scanned = set().union(*scans[-1]) if scans else set()
-            if info.get("full_selection") and scans and all(p.exists() for p in headers) \
-                    and {CT.checked_resolve(p) for p in headers} <= scanned:
-                # Unproven configure provenance selects every unit. When every changed
-                # header is a direct dependency of some unit, keep to the units whose own
-                # scan includes a changed input. A deleted header, or one reached only
-                # through a configure copy, keeps the full selection (and its deferral).
-                selected = [entry for entry, scan in zip(scoped[label], scans[-1]) if scan & inputs]
-            files |= {e["file"] for e in selected}
+        if headers or templates:
+            for label, entries in scoped.items():
+                chosen[label] = header_consumers(args, root, budget, label, entries, headers, templates)
     return [(label, entry) for label in COMPILERS if label in scoped
-            for entry in scoped[label] if entry["file"] in files]
+            for entry in scoped[label] if entry["file"] in files or entry["file"] in chosen[label]]
+
+
+def selection_fingerprint(root: Path, units: list[tuple[str, dict]]) -> str:
+    lines = sorted(f"{label} {entry['file'].relative_to(root).as_posix()}" for label, entry in units)
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def bounded_subset(units: list[tuple[str, dict]], limit: int, root: Path) -> list[tuple[str, dict]]:
+    """The first `limit` pairs in path then compiler order, so both compilers are sampled."""
+    ordered = sorted(units, key=lambda unit: (unit[1]["file"].relative_to(root).as_posix(), unit[0]))
+    return ordered[:limit]
+
+
+def accepted_deferral(root: Path, relative: str, fingerprint: str) -> str | None:
+    """The reviewed reason a committed override gives for exactly this selection, else None."""
+    path = root / relative
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise RatchetError(f"invalid deferral override {relative}: {error}") from error
+    if (not isinstance(data, dict) or set(data) != {"schema", "selection", "reason"}
+            or type(data["schema"]) is not int or data["schema"] != SCHEMA
+            or not isinstance(data["selection"], str) or not isinstance(data["reason"], str)
+            or not data["reason"].strip()):
+        raise RatchetError(f"invalid deferral override {relative}: expected schema, selection and reason")
+    return data["reason"].strip() if data["selection"] == fingerprint else None
 
 
 def run(args, root: Path) -> int:
@@ -375,14 +483,17 @@ def run(args, root: Path) -> int:
         units = select_units(args, root, budget, databases)
         budget.log(f"{len(units)} compiler-unit pairs: "
                    + ", ".join(f"{label} {sum(1 for l, _ in units if l == label)}" for label in databases))
+        deferral = None
         if len(units) > args.max_pairs and not (args.all or args.tu or args.shrink_only):
-            summary.update(status="deferred", selected_pairs=len(units), max_pairs=args.max_pairs)
-            print(f"strict ratchet deferred: the selection is {len(units)} compiler-unit pairs, above the "
-                  f"limit of {args.max_pairs}; it was not analyzed. Run tools/ci/strict_ratchet.py --all "
-                  "(about an hour at two jobs) or name units with --tu to check it.")
-            return 0
-        results = budget.map("strict", lambda unit: analyze_entry(root, unit[1], unit[0]), units, args.jobs,
-                             lambda index, unit: f"{unit[0]}:{CT.unit_name(root, unit[1], index)}")
+            # The cap bounds the CI step, not the verdict: analyze a deterministic
+            # subset of that size and fail afterwards, so deferral cannot pass silently.
+            deferral = (len(units), selection_fingerprint(root, units))
+            units = bounded_subset(units, args.max_pairs, root)
+            budget.log(f"selection above {args.max_pairs} pairs; analyzing the first {len(units)} "
+                       "in path order and deferring the rest")
+        templates = find_templates(root)
+        results = budget.map("strict", lambda unit: analyze_entry(root, unit[1], unit[0], templates), units,
+                             args.jobs, lambda index, unit: f"{unit[0]}:{CT.unit_name(root, unit[1], index)}")
         observed, ignored = Counter(), 0
         for counts, skipped in results:
             observed.update(counts)
@@ -405,11 +516,35 @@ def run(args, root: Path) -> int:
                 return EXIT_VIOLATION
             return 0
         errors = compare(observed, allowed, analyzed, root)
+        if deferral:
+            selected, fingerprint = deferral
+            summary.update(selected_pairs=selected, max_pairs=args.max_pairs, selection=fingerprint[:16])
         if errors:
             print("\n".join(errors), file=sys.stderr)
-            print(f"strict ratchet: {len(errors)} violation(s) over {len(analyzed)} compiler-unit pairs",
+            print(f"strict ratchet: {len(errors)} violation(s) over {len(analyzed)} compiler-unit pairs"
+                  + (f" (selection of {deferral[0]} pairs deferred past them)" if deferral else ""),
                   file=sys.stderr)
             return EXIT_VIOLATION
+        if deferral:
+            selected, fingerprint = deferral
+            reason = accepted_deferral(root, args.deferral_override, fingerprint)
+            if reason is None:
+                summary["status"] = "deferred"
+                print(f"strict ratchet deferred: the selection is {selected} compiler-unit pairs, above the limit "
+                      f"of {args.max_pairs}. The first {len(analyzed)} pairs in path order passed; the remaining "
+                      f"{selected - len(analyzed)} were NOT analyzed, so the gate fails. Run "
+                      "tools/ci/strict_ratchet.py --all (about an hour at two jobs) or name units with --tu to "
+                      f"check the whole selection. To accept this exact selection, commit {args.deferral_override} "
+                      f'as {{"schema": 1, "selection": "{fingerprint}", "reason": "<why>"}} for review.',
+                      file=sys.stderr)
+                return EXIT_DEFERRED
+            summary["status"] = "deferral_overridden"
+            print(f"strict ratchet: deferral of {selected - len(analyzed)} of {selected} compiler-unit pairs "
+                  f"accepted by the committed override {args.deferral_override} (selection {fingerprint}): "
+                  f"{reason}", file=sys.stderr)
+            print(f"strict ratchet ok with accepted deferral: {len(analyzed)} compiler-unit pairs analyzed, "
+                  f"{sum(observed.values())} baselined diagnostics, {ignored} third-party ignored")
+            return 0
         print(f"strict ratchet ok: {len(analyzed)} compiler-unit pairs analyzed, "
               f"{sum(observed.values())} baselined diagnostics, {ignored} third-party ignored")
         summary["status"] = "passed"
@@ -473,7 +608,10 @@ def main(argv=None) -> int:
                         help="select from commits only; the default also covers staged, unstaged and "
                              "untracked changes (CI runs on a clean checkout)")
     parser.add_argument("--max-pairs", type=positive_count, default=DEFAULT_MAX_PAIRS,
-                        help="defer, by name, a diff selection above this many compiler-unit pairs")
+                        help="analyze only this many compiler-unit pairs of a larger diff selection, "
+                             "then fail as deferred unless the committed override accepts the selection")
+    parser.add_argument("--deferral-override", default=DEFERRAL_OVERRIDE,
+                        help="checkout-relative file that accepts one named deferred selection")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--time-budget-seconds", type=positive_seconds, default=DEFAULT_BUDGET_SECONDS)
     parser.add_argument("--job-started-epoch", type=positive_seconds)
@@ -483,9 +621,10 @@ def main(argv=None) -> int:
         parser.error("--all and --tu are exclusive")
     try:
         root = CT.checked_resolve(args.root)
-        PurePosixPath(args.baseline)
-        if Path(args.baseline).is_absolute() or ".." in Path(args.baseline).parts:
-            raise RatchetError("--baseline must be a checkout-relative path")
+        for option, value in (("--baseline", args.baseline), ("--deferral-override", args.deferral_override)):
+            PurePosixPath(value)
+            if Path(value).is_absolute() or ".." in Path(value).parts:
+                raise RatchetError(f"{option} must be a checkout-relative path")
         return run(args, root)
     except (ValueError, OSError) as error:
         print(f"strict ratchet: {error}", file=sys.stderr)

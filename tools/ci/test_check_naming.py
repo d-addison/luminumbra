@@ -411,9 +411,10 @@ class ShaderScanCostTests(unittest.TestCase):
     BOUND_SECONDS = 3.0
 
     def timed(self, scan, source):
-        started = time.perf_counter()
+        # Process CPU time, not wall-clock time: a loaded host must not fail a linear scan.
+        started = time.process_time()
         result = scan(source)
-        return result, time.perf_counter() - started
+        return result, time.process_time() - started
 
     def uniform_names(self, source):
         return self.timed(lambda text: list(MODULE.uniform_names(text)), source)
