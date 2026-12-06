@@ -195,8 +195,13 @@ class SyntaxTests(unittest.TestCase):
 
     def test_syntax_findings_are_per_construct_and_name_the_construct(self):
         findings = scan("type A = int\ntype B = str\n")
-        self.assertEqual(len(findings), 2)
-        self.assertIn("type X = ...", findings[0])
+        if sys.version_info >= (3, 12):
+            self.assertEqual(len(findings), 2)
+            self.assertIn("type X = ...", findings[0])
+        else:
+            # Older parsers reject the module outright: one finding for the whole file.
+            self.assertEqual(len(findings), 1, findings)
+            self.assertIn("does not parse", findings[0])
 
     def test_unparseable_text_is_a_finding(self):
         findings = scan("def (:\n")
