@@ -1,7 +1,7 @@
 #version 450 core
 layout (location = 0) in vec3 aPos;
 layout (location = 1) in vec3 aNormal;
-// The per-vertex material ID from the VoxelVertex struct
+// Both vertex layouts retain the same unsigned material input.
 layout (location = 2) in uint aMaterialID;
 // per-DRAW chunk world origin (instanced attribute, divisor 1). Live
 // terrain is submitted with glMultiDrawElementsIndirect from the shared
@@ -68,6 +68,7 @@ uniform int u_farUseRecords;
 uniform int u_farWorldLadder;
 uniform vec3 u_farRelativeOrigin;
 uniform vec3 u_farWorldOrigin;
+uniform float u_farTileEdge;
 
 // far-region geometry clip band (meters). Set > 0
 // only for far draws (live/static/skinned keep them 0 -> clip inert).
@@ -80,6 +81,15 @@ uniform vec3 u_farWorldOrigin;
 //     (inside the live ring / past the far plane), so nothing visible is lost.
 uniform float u_farClipNearRadius;
 uniform float u_farClipFarRadius;
+
+vec3 octDecode(vec2 encoded) {
+    vec3 decoded = vec3(encoded.x, 1.0 - abs(encoded.x) - abs(encoded.y), encoded.y);
+    if (decoded.y < 0.0) {
+        decoded.xz = (1.0 - abs(decoded.zx)) *
+                     vec2(decoded.x < 0.0 ? -1.0 : 1.0, decoded.z < 0.0 ? -1.0 : 1.0);
+    }
+    return normalize(decoded);
+}
 
 void main()
 {
@@ -98,13 +108,20 @@ void main()
         relativeOrigin = u_farRecords[aFarRecord].relative_origin;
         worldOrigin = u_farRecords[aFarRecord].world_origin;
     }
+    vec3 localPosition = aPos;
+    vec3 localNormal = aNormal;
+    if (u_farWorldLadder == 1) {
+        float edge = u_farUseRecords == 1 ? u_farRecords[aFarRecord].tier_values.x : u_farTileEdge;
+        localPosition = aPos * vec3(edge / 32768.0, edge / 8192.0, edge / 32768.0);
+        localNormal = octDecode(aNormal.xy);
+    }
     vec3 worldPos3;
     vec3 worldNormal;
     vec3 viewNormal;
     if (u_farWorldLadder == 1) {
-        worldPos3 = aPos + worldOrigin;
-        worldNormal = normalize(aNormal);
-        viewNormal = normalize(u_normalViewMatrix * aNormal);
+        worldPos3 = localPosition + worldOrigin;
+        worldNormal = localNormal;
+        viewNormal = normalize(u_normalViewMatrix * localNormal);
     } else if (u_useInstanceOrigin == 1) {
         worldPos3 = aPos + aOrigin;
         worldNormal = normalize(aNormal);
@@ -122,10 +139,10 @@ void main()
     // Calculate view-space position
     // The relative origin was subtracted in double on the CPU before narrowing.
     // Carry this directly for unrotated distance clips. Ownership and arrival
-    // instead carry aPos unchanged, avoiding every camera-relative round trip.
-    vs_out.FarTileLocalPos = u_farWorldLadder == 1 ? aPos : vec3(0.0);
-    vs_out.FarRelativeWorldPos = u_farWorldLadder == 1 ? aPos + relativeOrigin : vec3(0.0);
-    vec4 viewPos = u_farWorldLadder == 1 ? vec4(mat3(view) * (aPos + relativeOrigin), 1.0)
+    // instead carry decoded local positions, avoiding camera-relative round trips.
+    vs_out.FarTileLocalPos = u_farWorldLadder == 1 ? localPosition : vec3(0.0);
+    vs_out.FarRelativeWorldPos = u_farWorldLadder == 1 ? localPosition + relativeOrigin : vec3(0.0);
+    vec4 viewPos = u_farWorldLadder == 1 ? vec4(mat3(view) * (localPosition + relativeOrigin), 1.0)
                                          : view * worldPos;
     vs_out.FragPos = vec3(viewPos);
     vs_out.Normal = viewNormal;

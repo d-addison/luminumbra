@@ -82,7 +82,7 @@ class ReplayWorkspaceContract(unittest.TestCase):
     def test_every_open_refusal_is_bounded_and_names_its_step(self):
         source = read("src/luminumbra_common/replay/ReplayStream.cpp")
         opened = body(source, "bool BoundedReplayRecorder::Open(")
-        refusals = len(re.findall(r"return Refused\(\s*std::snprintf\(m_open_refusal\.data\(\),", opened))
+        refusals = len(re.findall(r"return Refused\(\s*std::snprintf\(\s*m_open_refusal\.data\(\),", opened))
         self.assertEqual(refusals, 7)
         self.assertEqual(opened.count("kOpenRefusalBytes,"), refusals)
         self.assertEqual(opened.count("return false;"), 0)
@@ -97,6 +97,13 @@ class ReplayWorkspaceContract(unittest.TestCase):
                            "message.c_str()", "ec.category().name()", "ec.value()"):
                 self.assertIn(helper, refusal, (stage, helper))
         self.assertEqual(opened.count("(%.16s %d)"), 2)
+        # The three filesystem refusals end with the process id; it is the last
+        # field, so a long path or OS message tail can never truncate it away.
+        for stage in ("create-parent: ", "reserve-directory: ", "exhausted: "):
+            refusal = opened.split(f'"{stage}', 1)[1].split(";", 1)[0]
+            self.assertIn("[pid %llu]", refusal, stage)
+            self.assertTrue(refusal.rstrip().endswith("CurrentProcessId()))"), stage)
+        self.assertEqual(opened.count("[pid %llu]"), 3)
         self.assertIn("static_assert(kLongestRefusalBytes < BoundedReplayRecorder::kOpenRefusalBytes",
                       source)
         self.assertIn("m_open_refusal_length = 0;", opened)
@@ -151,7 +158,8 @@ class ReplayWorkspaceContract(unittest.TestCase):
             "EXPECT_EQ(session.Status().desync_tick, divergence);",
             "EXPECT_EQ(session.Status().dump_path, dump.string());",
             "const auto contents = replay::ReadReplay(dump.string());",
-            "ASSERT_TRUE(contents.has_value());",
+            # A refused recorder setup must name itself in the failure output.
+            "ASSERT_TRUE(contents.has_value()) << session.Status().replay_error;",
             "ASSERT_EQ(contents->checkpoints.size(), divergence);",
             "EXPECT_EQ(contents->checkpoints.back().tick, divergence);",
             'EXPECT_EQ(contents->checkpoints.back().terrain, HashAt(world, divergence, "terrain"));',
@@ -165,6 +173,13 @@ class ReplayWorkspaceContract(unittest.TestCase):
         self.assertIn("common/LockstepSession_test.cpp", target.group(1))
         self.assertIn("common/ReplayStream_test.cpp", target.group(1))
         self.assertIn("common/lockstep_replay_hardening_test.cpp", target.group(1))
+        # The migrated fixtures themselves are exercised natively, not only guarded.
+        self.assertIn("TEST_F(ReplayStreamTest, "
+                      "FixtureRootIsExclusivelyReservedAndOutlivesItsRecorders)",
+                      read("test/common/ReplayStream_test.cpp"))
+        self.assertIn("TEST(LockstepSessionTest, "
+                      "FixtureRootIsExclusivelyReservedAndOutlivesItsSessions)",
+                      read("test/common/LockstepSession_test.cpp"))
         roster = re.search(r"set\(LUMINUMBRA_GTEST_TARGETS\s+(.*?)^\)", cmake, re.S | re.M)
         self.assertIsNotNone(roster)
         self.assertIn("common_tests", roster.group(1).split())
