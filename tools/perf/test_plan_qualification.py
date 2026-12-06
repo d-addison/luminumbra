@@ -1664,7 +1664,7 @@ class ProcessRunnerTests(MatrixTestBase):
                         self.assertLess(time.monotonic(), deadline, 'child never became ready')
                         time.sleep(0.01)
                     self.assertIsNone(child.poll(), 'child must still be running')
-                    return wait(timeout=0)
+                    return wait(timeout=0)  # short-wait: an immediate poll; the child must still be running, so the wait must expire
                 return wait()
 
             child.wait = wait_for_timeout

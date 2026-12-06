@@ -34,7 +34,7 @@ using Json = nlohmann::json;
 // Must equal MAX_VERDICT_BYTES in tools/timelapse_critique.py.
 constexpr std::size_t kPythonVerdictByteLimit = 70'254'592;
 // Must equal VERDICT_PRODUCER_BYTES in tools/timelapse_critique.py.
-constexpr std::size_t kPythonVerdictProducerBytes = 55'789'270;
+constexpr std::size_t kPythonVerdictProducerBytes = 56'089'270;
 
 CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     CaptureVerdictFrame frame;
@@ -272,6 +272,156 @@ TEST(CaptureVerdict, BrightBandOverTheLimitFailsAndUnderItPasses) {
         EXPECT_NE(check.at("id"), "night_horizon_bright_band");
     }
 }
+TEST(CaptureVerdict, BrightBandWithoutRowStepIsMeasuredIndependently) {
+    for (const bool with_clean : {false, true}) {
+        CaptureVerdict verdict;
+        auto frame = Frame(0, -21.3, 40);
+        const double excess = with_clean ? kHorizonBrightBandMaxExcess + 10 : 1;
+        frame.horizon_bright_band_excess = excess;
+        ASSERT_TRUE(verdict.append(frame));
+        if (with_clean) {
+            auto clean = Frame(1, -21.0, 40);
+            clean.horizon_glow = HorizonGlowFrame{true, {}, 1, .1, .2};
+            clean.horizon_row_step_excess = 0.5;
+            clean.horizon_bright_band_excess = 1;
+            ASSERT_TRUE(verdict.append(clean));
+        }
+        const auto row = FindCheck(verdict, "night_horizon_row_step");
+        EXPECT_EQ(row.at("status"), "unmeasured");
+        EXPECT_TRUE(row.at("measured").is_null());
+        EXPECT_EQ(row.at("bright_band_max_excess"), excess);
+        const auto bright = FindCheck(verdict, "night_horizon_bright_band");
+        EXPECT_EQ(bright.at("status"), with_clean ? "fail" : "pass");
+        EXPECT_EQ(bright.at("measured"), excess);
+    }
+}
+
+TEST(CaptureVerdict, HorizonBandSetterRecordsRealHelperCoverage) {
+    constexpr int width = 128;
+    constexpr int height = 128;
+    // Fixed supported RGB8 image; the sampling window at row zero lies above the image.
+    const std::vector<unsigned char> pixels(static_cast<std::size_t>(width * height * 3), 40);
+    ASSERT_TRUE(SkyBandDimensionsSupported(width, height));
+    const auto glow = MeasureHorizonGlow(pixels, width, height, 0.0);
+    const auto row_step = MeasureHorizonRowStep(pixels, width, height, 0.0);
+    ASSERT_FALSE(glow.judged);
+    ASSERT_FALSE(row_step.judged);
+    for (const double elevation : {-21.3, kSkyBandNightSunElevationDegrees, 10.0}) {
+        auto frame = Frame(0, elevation, 40);
+        frame.set_horizon_band(width, height, glow, row_step);
+        EXPECT_FALSE(frame.horizon_band_unsupported);
+        const bool night = elevation < kSkyBandNightSunElevationDegrees;
+        EXPECT_EQ(frame.horizon_band_unjudged, night);
+        EXPECT_FALSE(frame.horizon_glow.has_value());
+        EXPECT_FALSE(frame.horizon_row_step_excess.has_value());
+        EXPECT_FALSE(frame.horizon_bright_band_excess.has_value());
+        CaptureVerdict verdict;
+        ASSERT_TRUE(verdict.append(frame));
+        const auto result = verdict.evaluate();
+        const auto report = Json::parse(result.json);
+        EXPECT_EQ(report.at("schema"), "luminumbra.verdict.v1");
+        EXPECT_EQ(report.at("frame_records").at(0).at("horizon_band_unjudged"), night);
+        if (night) {
+            for (const auto* id :
+                 {"predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"}) {
+                EXPECT_EQ(FindCheck(verdict, id).at("status"), "unmeasured") << id;
+            }
+            EXPECT_EQ(result.status, CaptureVerdictStatus::Unmeasured);
+            EXPECT_NE(result.exit_code(), 0);
+        } else {
+            for (const auto& check : report.at("checks")) {
+                EXPECT_NE(check.at("id"), "predawn_glow");
+                EXPECT_NE(check.at("id"), "night_horizon_row_step");
+                EXPECT_NE(check.at("id"), "night_horizon_bright_band");
+            }
+        }
+    }
+    auto unsupported = Frame(0, -21.3, 40);
+    const auto unsupported_glow = MeasureHorizonGlow(pixels, 5120, height, 64.0);
+    const auto unsupported_step = MeasureHorizonRowStep(pixels, 5120, height, 64.0);
+    ASSERT_FALSE(unsupported_glow.judged);
+    ASSERT_FALSE(unsupported_step.judged);
+    unsupported.set_horizon_band(5120, height, unsupported_glow, unsupported_step);
+    EXPECT_TRUE(unsupported.horizon_band_unsupported);
+    EXPECT_FALSE(unsupported.horizon_band_unjudged);
+    EXPECT_FALSE(unsupported.horizon_glow.has_value());
+    EXPECT_FALSE(unsupported.horizon_row_step_excess.has_value());
+    EXPECT_FALSE(unsupported.horizon_bright_band_excess.has_value());
+    // Repeated calls replace stale flags and measurements in both directions.
+    const auto judged_glow = MeasureHorizonGlow(pixels, width, height, 64.0);
+    const auto judged_step = MeasureHorizonRowStep(pixels, width, height, 64.0);
+    ASSERT_TRUE(judged_glow.judged);
+    ASSERT_TRUE(judged_step.judged);
+    unsupported.set_horizon_band(width, height, judged_glow, judged_step);
+    EXPECT_FALSE(unsupported.horizon_band_unsupported);
+    EXPECT_FALSE(unsupported.horizon_band_unjudged);
+    ASSERT_TRUE(unsupported.horizon_glow.has_value());
+    EXPECT_TRUE(unsupported.horizon_glow->judged);
+    EXPECT_EQ(unsupported.horizon_row_step_excess, judged_step.worst_step_excess);
+    EXPECT_EQ(unsupported.horizon_bright_band_excess, judged_step.bright_band_excess);
+    unsupported.set_horizon_band(width, height, glow, row_step);
+    EXPECT_TRUE(unsupported.horizon_band_unjudged);
+    EXPECT_FALSE(unsupported.horizon_glow.has_value());
+    EXPECT_FALSE(unsupported.horizon_row_step_excess.has_value());
+    EXPECT_FALSE(unsupported.horizon_bright_band_excess.has_value());
+}
+
+TEST(CaptureVerdict, HorizonBandSetterRetainsEachJudgedHelperAndMeasuredFailures) {
+    for (const bool glow_judged : {false, true}) {
+        auto frame = Frame(0, -21.3, 40);
+        frame.set_horizon_band(128,
+                               128,
+                               HorizonGlowFrame{glow_judged, {}, 1, .1, .2},
+                               HorizonRowStepMetrics{!glow_judged, 0.5, 1});
+        EXPECT_TRUE(frame.horizon_band_unjudged);
+        EXPECT_FALSE(frame.horizon_band_unsupported);
+        EXPECT_EQ(frame.horizon_glow.has_value(), glow_judged);
+        EXPECT_EQ(frame.horizon_row_step_excess.has_value(), !glow_judged);
+        EXPECT_EQ(frame.horizon_bright_band_excess.has_value(), !glow_judged);
+        CaptureVerdict verdict;
+        ASSERT_TRUE(verdict.append(frame));
+        const auto glow_check = FindCheck(verdict, "predawn_glow");
+        EXPECT_EQ(glow_check.at("status"), glow_judged ? "pass" : "unmeasured");
+        EXPECT_EQ(glow_check.at("measured"), glow_judged ? Json(1) : Json(nullptr));
+        const auto step_check = FindCheck(verdict, "night_horizon_row_step");
+        EXPECT_EQ(step_check.at("status"), glow_judged ? "unmeasured" : "pass");
+        EXPECT_EQ(step_check.at("measured"), glow_judged ? Json(nullptr) : Json(0.5));
+        const auto bright_check = FindCheck(verdict, "night_horizon_bright_band");
+        EXPECT_EQ(bright_check.at("status"), glow_judged ? "unmeasured" : "pass");
+        EXPECT_EQ(bright_check.at("measured"), glow_judged ? Json(nullptr) : Json(1));
+    }
+    CaptureVerdict mixed;
+    auto missing = Frame(0, -21.3, 40);
+    missing.set_horizon_band(128, 128, HorizonGlowFrame{}, HorizonRowStepMetrics{});
+    ASSERT_TRUE(mixed.append(missing));
+    auto measured = Frame(1, -21.0, 40);
+    measured.set_horizon_band(
+        128,
+        128,
+        HorizonGlowFrame{true, {}, kHorizonGlowMaxExcessLuma + 1, .1, .2},
+        HorizonRowStepMetrics{true, kHorizonRowStepMaxExcess + 1, kHorizonBrightBandMaxExcess + 1});
+    ASSERT_TRUE(mixed.append(measured));
+    for (const auto* id : {"predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"}) {
+        EXPECT_EQ(FindCheck(mixed, id).at("status"), "fail") << id;
+    }
+}
+
+TEST(CaptureVerdict, CoverageFlagsAreMutuallyExclusiveAndRefusalRetainsAcceptedFrames) {
+    CaptureVerdict verdict(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(verdict.append(Frame(0, -21.3, 40)));
+    auto frame = Frame(1, -21.0, 40);
+    frame.horizon_band_unsupported = true;
+    frame.horizon_band_unjudged = true;
+    EXPECT_FALSE(verdict.append(frame));
+    const auto result = verdict.evaluate();
+    const auto report = Json::parse(result.json);
+    EXPECT_EQ(result.status, CaptureVerdictStatus::Unmeasured);
+    EXPECT_NE(result.exit_code(), 0);
+    EXPECT_EQ(report.at("frames"), 1);
+    EXPECT_EQ(report.at("frame_records").size(), 1);
+    EXPECT_EQ(report.at("frame_records").at(0).at("simulation_tick"), 0);
+}
+
 TEST(CaptureVerdict, UnsupportedBandAuditDimensionsAreUnmeasuredNotOmitted) {
     // The sky helpers cannot take this capture, so no band input exists for any frame.
     EXPECT_FALSE(SkyBandDimensionsSupported(5120, 1440));
@@ -319,8 +469,8 @@ TEST(CaptureVerdict, UnsupportedBandAuditDimensionsAreUnmeasuredNotOmitted) {
     EXPECT_EQ(FindCheck(mixed, "night_horizon_bright_band").at("status"), "fail");
 }
 
-// tools/release/test_validate_release_gates.py reads the same file and must recompute the
-// same band checks from the serialized frame records.
+// The release validator and time-lapse critique tests read the same fixture and must derive
+// the same band checks from the serialized frame records.
 TEST(CaptureVerdict, HorizonBandParityFixtureMatchesTheSerializedRecordsAndChecks) {
     const auto path = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
                       "test/rendering/fixtures/horizon_band_parity.json";
@@ -328,7 +478,7 @@ TEST(CaptureVerdict, HorizonBandParityFixtureMatchesTheSerializedRecordsAndCheck
     ASSERT_TRUE(input.is_open());
     const auto fixture = Json::parse(input);
     const auto& cases = fixture.at("cases");
-    ASSERT_GE(cases.size(), 8U);
+    ASSERT_GE(cases.size(), 16U);
     const std::array<const char*, 3> band_ids{
         "predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"};
     for (const auto& scenario : cases) {
@@ -338,6 +488,7 @@ TEST(CaptureVerdict, HorizonBandParityFixtureMatchesTheSerializedRecordsAndCheck
         for (const auto& record : scenario.at("frames")) {
             auto frame = Frame(tick++, record.at("sun_elevation_degrees").get<double>(), 40);
             frame.horizon_band_unsupported = record.at("horizon_band_unsupported").get<bool>();
+            frame.horizon_band_unjudged = record.at("horizon_band_unjudged").get<bool>();
             if (!record.at("horizon_glow").is_null()) {
                 const auto& glow = record.at("horizon_glow");
                 frame.horizon_glow =
@@ -357,11 +508,13 @@ TEST(CaptureVerdict, HorizonBandParityFixtureMatchesTheSerializedRecordsAndCheck
             ASSERT_TRUE(verdict.append(frame));
         }
         const auto report = Json::parse(verdict.evaluate().json);
-        // The flag is part of the serialized contract the release validator recomputes from.
+        // Both flags are part of the serialized contract the consumers recompute from.
         std::size_t index = 0;
         for (const auto& record : scenario.at("frames")) {
-            EXPECT_EQ(report.at("frame_records").at(index++).at("horizon_band_unsupported"),
-                      record.at("horizon_band_unsupported"));
+            const auto& serialized = report.at("frame_records").at(index++);
+            for (const auto* key : {"horizon_band_unsupported", "horizon_band_unjudged"}) {
+                EXPECT_EQ(serialized.at(key), record.at(key));
+            }
         }
         const auto& expected = scenario.at("expected_checks");
         for (const char* id : band_ids) {
@@ -989,14 +1142,15 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
     EXPECT_EQ(report.at("frames"), report.at("frame_records").size());
     // The 10,000-frame fixture keeps the compact scalar records below 4 MB, the additive
-    // edge-black and speck detector records below a separate 4 MB, and the six always-present
-    // band fields (five null and the unsupported flag here) below a third 1.75 MB, so the whole
-    // document stays below 9.75 MB.
+    // edge-black and speck detector records below a separate 4 MB, and the six band fields
+    // (five null and the unsupported flag here) below a third 1.75 MB. The unjudged flag has
+    // its own exact encoded budget below. The document stays below 9.75 MB.
     // The total also stays within the critique reader and release validator byte limit.
     EXPECT_LT(complete.json.size(), 9'750'000U);
     auto legacy = report;
     Json detectors = Json::array();
     Json bands = Json::array();
+    Json coverage = Json::array();
     for (auto& record : legacy.at("frame_records")) {
         Json detector = Json::object();
         for (const auto* key :
@@ -1011,7 +1165,10 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
         }
         // Keep the existing 4 MB budget for legacy scalar records; the band fields are
         // five required null fields and the unsupported flag per legacy frame with their own
-        // budget.
+        // budget. Account for the new unjudged flag separately without changing those bounds.
+        EXPECT_FALSE(record.at("horizon_band_unjudged").get<bool>());
+        coverage.push_back({{"horizon_band_unjudged", record.at("horizon_band_unjudged")}});
+        EXPECT_EQ(record.erase("horizon_band_unjudged"), 1);
         Json band = Json::object();
         EXPECT_FALSE(record.at("horizon_band_unsupported").get<bool>());
         band["horizon_band_unsupported"] = record.at("horizon_band_unsupported");
@@ -1031,6 +1188,9 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     EXPECT_LT(legacy.dump().size(), 4'000'000U);
     EXPECT_LT(detectors.dump().size(), 4'000'000U);
     EXPECT_LT(bands.dump().size(), 1'750'000U);
+    const Json empty_coverage{{"horizon_band_unjudged", false}};
+    EXPECT_EQ(coverage.dump().size(),
+              1 + CaptureVerdict::kMaxFrames * (empty_coverage.dump().size() + 1));
     EXPECT_LE(complete.json.size(), kPythonVerdictByteLimit);
     EXPECT_FALSE(verdict.append(Frame(0, 0, 80)));
     EXPECT_EQ(Json::parse(verdict.evaluate().json).at("frames"), 10000);
@@ -1133,6 +1293,7 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
                                  .likely_blown = index == 2,
                                  .anomalous = true,
                                  .reason = "health \"" + std::to_string(index) + "\"\n"}};
+            frames[index].horizon_band_unjudged = index == 1;
             ASSERT_TRUE(verdict.append(frames[index]));
         }
         const auto result = verdict.evaluate();
@@ -1144,8 +1305,9 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
         for (std::size_t index = 0; index < frames.size(); ++index) {
             const auto& frame = frames[index];
             const auto& record = records.at(index);
-            EXPECT_EQ(record.size(), 23); // Optional fields remain present when unmeasured.
+            EXPECT_EQ(record.size(), 24); // Optional fields remain present when unmeasured.
             EXPECT_FALSE(record.at("horizon_band_unsupported").get<bool>());
+            EXPECT_EQ(record.at("horizon_band_unjudged").get<bool>(), frame.horizon_band_unjudged);
             EXPECT_TRUE(record.at("ground_band_luma").is_null());
             EXPECT_TRUE(record.at("sky_band_luma").is_null());
             EXPECT_TRUE(record.at("horizon_glow").is_null());

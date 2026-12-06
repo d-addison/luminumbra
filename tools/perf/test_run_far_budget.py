@@ -22,6 +22,8 @@ import render_contract as contract
 from test_far_budget import synthetic_capture
 from test_plan_qualification import committed, with_pose
 from test_render_contract import artifact as synthetic_artifact
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 def client_cli_overrides(command):
@@ -111,7 +113,7 @@ class RunnerOverrideContractTests(unittest.TestCase):
                         mock.patch.object(runner, 'snapshot_script', return_value=out / 'script'):
                     with self.assertRaises(self.LaunchChecked):
                         runner.launch_cell(out, matrix, cell, world, client=Path('client'),
-                            runtime_root=budget.ROOT, build_manifest=None, timeout=1)
+                            runtime_root=budget.ROOT, build_manifest=None, timeout=HANG_GUARD_SECONDS)
                     launch.assert_called_once()
                     seen.add(cell['workload'])
         self.assertEqual(seen, {'settled', 'traversal'})
@@ -157,6 +159,29 @@ def write_evidence(root, cell, data):
 
 
 class FarBudgetRunnerTests(unittest.TestCase):
+    def test_every_ready_scripted_traversal_runs_with_the_scripted_schema(self):
+        """The client rejects traversal.v2 workloads unless benchmark schema v4 is selected."""
+        matrix = budget.load_matrix()
+        pose = dict(x=1.0, y=2.0, z=3.0, yaw=4.0, pitch=5.0)
+        scripted = 0
+        for cell in budget.cells(matrix):
+            world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
+            if cell['workload'] != 'traversal' or budget.dependencies(world, cell):
+                continue
+            text = budget.fixture_paths.decode_text(budget.read(budget.ROOT, world['script'], budget.MAX_SCRIPT_BYTES))
+            is_scripted = text.startswith('luminumbra.traversal.v2')
+            argv = runner.command(cell, dict(world, pose=pose), matrix, 'client', 'capture', 'script')
+            with self.subTest(cell=cell['id']):
+                self.assertEqual(argv[argv.index('--render-benchmark-schema') + 1], 'v4' if is_scripted else 'v3')
+            scripted += is_scripted
+        # Cave and edited traversals stay blocked until their dependencies clear.
+        for cell in budget.cells(matrix):
+            world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
+            text = budget.fixture_paths.decode_text(budget.read(budget.ROOT, world['script'], budget.MAX_SCRIPT_BYTES))
+            if cell['workload'] == 'traversal' and text.startswith('luminumbra.traversal.v2'):
+                with self.subTest(blocked=cell['id']):
+                    self.assertTrue(budget.dependencies(world, cell))
+
     def test_observation_admission_boundaries_and_overflow(self):
         frames = matrix_lib.benchmark_observation_frames
         for arguments, expected in (((18000, 8008), 36000), ((400, 18000), 28392),
@@ -209,7 +234,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
                 runner.command(cell, world, matrix, 'client', 'capture', None)
             with self.assertRaisesRegex(ValueError, '36000'):
                 runner.launch_cell(out, matrix, cell, world, client=Path('client'),
-                                   runtime_root=Path('runtime'), build_manifest=None, timeout=1)
+                                   runtime_root=Path('runtime'), build_manifest=None, timeout=HANG_GUARD_SECONDS)
             self.assertFalse(out.exists())
             with mock.patch.object(budget, 'load_matrix', return_value=matrix), \
                     mock.patch.object(budget, 'cells', return_value=expanded), \
@@ -469,7 +494,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
             matrix = budget.load_matrix()
             cell = budget.cells(matrix)[1]
             errors = runner.launch_cell(out, matrix, cell, matrix['worlds'][0], client=client,
-                runtime_root=runtime, build_manifest=None, timeout=2)
+                runtime_root=runtime, build_manifest=None, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(errors, [])
             receipt = budget.decode(runner.paths(out, cell)['receipt'].read_bytes())
             self.assertEqual(receipt['capture_status'], 'retained')
@@ -511,7 +536,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
             with mock.patch.object(runner, 'command', side_effect=without_flag), \
                     mock.patch.object(process, 'run_process') as launch:
                 errors = runner.launch_cell(out, matrix, cell, matrix['worlds'][0], client=native,
-                    runtime_root=runtime, build_manifest=None, timeout=1)
+                    runtime_root=runtime, build_manifest=None, timeout=HANG_GUARD_SECONDS)
             launch.assert_not_called()
             self.assertEqual(len(errors), 1)
             self.assertIn('--hidden-window', errors[0])
@@ -528,7 +553,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
                 (out / 'cells').mkdir(parents=True)
                 with mock.patch.object(runner.qualification, 'run_client_process', side_effect=failure):
                     errors = runner.launch_cell(out, matrix, cell, matrix['worlds'][0],
-                        client=root / 'client', runtime_root=runtime, build_manifest=None, timeout=1)
+                        client=root / 'client', runtime_root=runtime, build_manifest=None, timeout=HANG_GUARD_SECONDS)
                 self.assertTrue(errors)
                 result = runner.inspect_cell(out, matrix, cell, matrix['worlds'][0], errors)
                 self.assertEqual(result['state'], 'incomplete')
@@ -536,7 +561,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
             (out / 'cells').mkdir(parents=True)
             with mock.patch.object(runner.qualification, 'run_client_process', return_value=(subprocess.CompletedProcess([], 3), [], {})):
                 errors = runner.launch_cell(out, matrix, cell, matrix['worlds'][0],
-                    client=root / 'client', runtime_root=runtime, build_manifest=None, timeout=1)
+                    client=root / 'client', runtime_root=runtime, build_manifest=None, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(errors, ['process exit 3'])
 
 

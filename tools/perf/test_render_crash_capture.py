@@ -19,6 +19,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render_crash_capture as capture
 import render_runner_process as runner
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument('--runner', type=Path, default=Path(__file__).with_name('test_render_runner.py'))
@@ -682,7 +684,7 @@ if options.native_windows_smoke:
                 with runner.verified_binary(receipt), (directory / 'child.log').open('wb') as output:
                     result = capture.run([receipt['binary_path'], '-I', '-B', '-c', program],
                         cwd=directory, env=os.environ.copy(), stdout=output, stderr=subprocess.STDOUT,
-                        timeout=8, check=False, receipt=receipt, evidence_parent=directory,
+                        timeout=HANG_GUARD_SECONDS, check=False, receipt=receipt, evidence_parent=directory,
                         expected_exit=expected_exit)
             finally:
                 # Keep the smoke's own logs/receipts/dump for both existing

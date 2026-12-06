@@ -21,6 +21,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_render_contract as contract_fixtures
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument('--runner', type=Path, default=Path(__file__).with_name('test_render_runner.py'))
@@ -260,7 +262,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
                                             'child never became ready')
                             time.sleep(0.01)
                         self.assertIsNone(child.poll(), 'child must still be running')
-                        return wait(timeout=0)
+                        return wait(timeout=0)  # short-wait: an immediate poll; the child must still be running, so the wait must expire
                     return wait()
 
                 child.wait = wait_for_timeout
@@ -282,12 +284,12 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
         kwargs.pop('check')
         with subprocess.Popen(command, **kwargs) as process:
             try:
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + HANG_GUARD_SECONDS
                 while not ready.exists():
                     self.assertIsNone(process.poll(), 'fixture exited before becoming ready')
                     self.assertLess(time.monotonic(), deadline, 'fixture did not become ready')
                     time.sleep(0.01)
-                code = process.wait(timeout=0.05)
+                code = process.wait(timeout=0.05)  # short-wait: the wait must expire, simulating a launcher timeout on a live child
                 return subprocess.CompletedProcess(command, code)
             finally:
                 # Reap the child before reading evidence or deleting its runtime.

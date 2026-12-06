@@ -32,6 +32,7 @@ target_include_directories(luminumbra_client SYSTEM PUBLIC
 )
 
 target_link_libraries(luminumbra_client PUBLIC
+    meshoptimizer
     luminumbra_common
     # Empty in default builds; profiling builds opt in through the interface.
     luminumbra_profiler

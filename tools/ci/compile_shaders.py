@@ -41,7 +41,7 @@ STAGE_FILES = {
         ssao_gtao.frag static_asset.frag taau_resolve.frag tree_impostor.frag
         volumetric_lighting.frag water.frag waterfall.frag weather_system.frag""".split(),
     "comp": """froxel_inject.comp froxel_integrate.comp grass_compact_prefix.comp
-        grass_scatter.comp luminance_reduce.comp""".split(),
+        grass_scatter.comp hiz_pyramid.comp luminance_reduce.comp""".split(),
     "geom": ["magical_particles.geom"],
 }
 INCLUDES = frozenset({"config_constants.gen.glsl", "far_world_position.glsl"})

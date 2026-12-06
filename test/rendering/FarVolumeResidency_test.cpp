@@ -226,7 +226,7 @@ private:
 FarVolumeUploadBackend Backend(std::size_t& calls) {
     return [&calls](const auto& mesh) {
         ++calls;
-        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(FarTileVertex) +
                                      mesh.indices.size() * sizeof(std::uint32_t));
     };
 }
@@ -304,13 +304,22 @@ TEST_P(FarVolumeResidencyMotion, UploadOrderIsDeterministicAndPreservesDeferredR
             return;
         }
         ASSERT_GT(ready->ready_upload_bytes, 0u);
+        EXPECT_EQ(ready->cpu_bytes, ready->ready_upload_bytes);
         std::size_t calls = 0;
-        const auto frame = owner.AdvanceFrame(
-            center, center, {0, 1, 32ULL * 1024 * 1024, motion}, {}, Backend(calls));
+        std::uint64_t compact_bytes = 0;
+        const FarVolumeUploadBackend backend = [&](const FarVolumeRenderMesh& mesh) {
+            ++calls;
+            compact_bytes = 12u * mesh.vertices.size() + 4u * mesh.indices.size();
+            EXPECT_EQ(FarVolumeRenderRetainedBytes(mesh), compact_bytes);
+            return std::make_unique<Gpu>(compact_bytes);
+        };
+        const auto frame =
+            owner.AdvanceFrame(center, center, {0, 1, 32ULL * 1024 * 1024, motion}, {}, backend);
         CheckFrameWork(frame);
         EXPECT_EQ(frame.upload_attempts, 1u);
         EXPECT_EQ(frame.uploaded, 1u);
         EXPECT_EQ(frame.upload_bytes, ready->ready_upload_bytes);
+        EXPECT_EQ(frame.upload_bytes, compact_bytes);
         EXPECT_EQ(calls, 1u);
         const auto uploaded = owner.Observe(requests[selected].identity.key);
         const auto deferred = owner.Observe(requests[1 - selected].identity.key);
@@ -322,6 +331,8 @@ TEST_P(FarVolumeResidencyMotion, UploadOrderIsDeterministicAndPreservesDeferredR
         EXPECT_EQ(uploaded->desired, requests[selected].identity);
         EXPECT_EQ(deferred->desired, requests[1 - selected].identity);
         EXPECT_EQ(uploaded->eligibility, FarVolumeEligibility::Settled);
+        EXPECT_EQ(uploaded->gpu_bytes, compact_bytes);
+        EXPECT_EQ(uploaded->cpu_bytes, 0u);
         EXPECT_EQ(deferred->eligibility, FarVolumeEligibility::Ready);
         EXPECT_EQ(owner.Snapshot()[4].wanted, requests.size());
     }
@@ -764,7 +775,7 @@ void CheckProtectedReplacementAdmission(ReplacementFixture& state, bool refuse) 
         if (refuse) {
             return {};
         }
-        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(FarTileVertex) +
                                      mesh.indices.size() * sizeof(std::uint32_t));
     };
     const auto frame = state.owner.AdvanceFrame(
@@ -919,7 +930,7 @@ TEST(FarVolumeResidency, CoveredDetailAdmissionSettlesSameSetInBothMotionOrders)
             EXPECT_EQ(mesh.request.key,
                       state.requests[state.calls == initial_calls ? 1 : 0].intent.key);
             ++state.calls;
-            return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+            return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(FarTileVertex) +
                                          mesh.indices.size() * sizeof(std::uint32_t));
         };
         const auto frame = state.owner.AdvanceFrame(
@@ -1657,7 +1668,7 @@ private:
 FarVolumeUploadBackend LedgerBackend(LiveGpuLedger& ledger) {
     return [&ledger](const auto& mesh) {
         return std::make_unique<LedgerGpu>(ledger,
-                                           mesh.vertices.size() * sizeof(VoxelVertex) +
+                                           mesh.vertices.size() * sizeof(FarTileVertex) +
                                                mesh.indices.size() * sizeof(std::uint32_t));
     };
 }
@@ -2097,7 +2108,7 @@ TEST_P(FarVolumeResidencyMotion, AdmissionWalkPassesRetainedCompletionToSettledV
             EXPECT_EQ(state.owner.Resource(kAdmissionEast), retained_a);
         }
         ++state.calls;
-        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(FarTileVertex) +
                                      mesh.indices.size() * sizeof(std::uint32_t));
     };
     const auto frame = state.owner.AdvanceFrame(
@@ -3713,7 +3724,7 @@ TEST_F(FarSessionPublicationTest, ElevatedShorelineKeepsDryBedsThroughAdmissionA
     ASSERT_FALSE(mesh.vertices.empty());
     bool dry_corner = false, wet_corner = false;
     for (const auto& vertex : mesh.vertices) {
-        const auto height = vertex.position.y + float(mesh.origin_meters.y);
+        const auto height = DecodeFarTilePosition(vertex, 512).y + float(mesh.origin_meters.y);
         EXPECT_TRUE(height == 512 || height == 513);
         dry_corner |= height == 512;
         wet_corner |= height == 513;
@@ -4364,7 +4375,7 @@ TEST(FarVolumeHandoff, FailedUploadsDebitTheirOriginatingTier) {
             throw std::runtime_error("partial backend failure");
         if (calls == 2)
             return {};
-        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(FarTileVertex) +
                                      mesh.indices.size() * sizeof(std::uint32_t));
     };
     // Coarsest first: V5 throws, V4 returns null, V3 succeeds. V1/V2 defer.
@@ -4688,7 +4699,7 @@ TEST(FarVolumeHandoff, SuccessfulReplacementAccountsOldPlusNewGpuAtPeak) {
     const std::array b{HandoffInput(memory, {5, 0, 0}, 2, true)};
     ASSERT_TRUE(owner.StageTarget(HandoffManifest(2, b)));
     const FarVolumeUploadBackend backend = [&](const auto& mesh) {
-        const auto bytes = mesh.vertices.size() * sizeof(VoxelVertex) +
+        const auto bytes = mesh.vertices.size() * sizeof(FarTileVertex) +
                            mesh.indices.size() * sizeof(std::uint32_t);
         EXPECT_EQ(owner.Memory()[4].bytes_gpu, old_bytes + bytes);
         return std::make_unique<Gpu>(bytes);
@@ -5269,7 +5280,7 @@ TEST(FarVolumeHandoff, WorldSwapDrainsServingStagedAndHeldAuthorityExactlyOnce) 
     };
     const FarVolumeUploadBackend backend = [&](const auto& mesh) {
         ++creates;
-        return std::make_unique<Counted>(mesh.vertices.size() * sizeof(VoxelVertex) +
+        return std::make_unique<Counted>(mesh.vertices.size() * sizeof(FarTileVertex) +
                                              mesh.indices.size() * sizeof(std::uint32_t),
                                          destroys);
     };

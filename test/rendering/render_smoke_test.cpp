@@ -7715,9 +7715,10 @@ TEST(RenderSmokeTest, FarWorldOwnedUploadIndexedSubmissionAndRelativeOrigin) {
     glUniformMatrix4fv(glGetUniformLocation(program, "projection"), 1, GL_FALSE, &projection[0][0]);
     glUniform1i(glGetUniformLocation(program, "u_farWorldLadder"), 1);
     glUniform1i(glGetUniformLocation(program, "u_useInstanceOrigin"), 0);
-    glUniform3f(glGetUniformLocation(program, "u_farRelativeOrigin"), 0, 0, -200);
+    glUniform3f(glGetUniformLocation(program, "u_farRelativeOrigin"), -128, -128, -200);
+    glUniform1f(glGetUniformLocation(program, "u_farTileEdge"), 512);
     glUniform1f(glGetUniformLocation(program, "u_farOuterRadius"), 16384);
-    glUniform3f(glGetUniformLocation(program, "u_farWorldOrigin"), 8'000'000, 1024, -8192);
+    glUniform3f(glGetUniformLocation(program, "u_farWorldOrigin"), 7'999'872, 896, -8192);
     glUniform1i(glGetUniformLocation(program, "u_forceFlat"), 1);
     glUniform1i(glGetUniformLocation(program, "u_materialLUT"), 0);
     for (const char* name : {"u_terrainTextures",
@@ -7731,15 +7732,19 @@ TEST(RenderSmokeTest, FarWorldOwnedUploadIndexedSubmissionAndRelativeOrigin) {
     mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
     // Stone survives the production G-buffer's water discard, so the position
     // pixel verifies actual fragment submission as well as primitive generation.
-    mesh.vertices = {{{-100, -100, 0}, {0, 0, 1}, 1},
-                     {{100, -100, 0}, {0, 0, 1}, 1},
-                     {{0, 100, 0}, {0, 0, 1}, 1}};
+    for (const auto local_point :
+         std::array{glm::dvec3(28, 28, 0), glm::dvec3(228, 28, 0), glm::dvec3(128, 228, 0)}) {
+        FarTileVertex vertex;
+        ASSERT_TRUE(EncodeFarTileVertex(
+            {local_point.x, local_point.y, local_point.z}, {0, 0, 1}, 1, 512, vertex));
+        mesh.vertices.push_back(vertex);
+    }
     mesh.indices = {0, 1, 2};
     FarVolumeGlDriver driver;
     ASSERT_TRUE(driver.ValidContext());
     auto allocation = UploadFarVolumeGpu(mesh, driver);
     ASSERT_NE(allocation, nullptr);
-    EXPECT_EQ(allocation->bytes(), 3 * sizeof(VoxelVertex) + 3 * sizeof(std::uint32_t));
+    EXPECT_EQ(allocation->bytes(), 3 * sizeof(FarTileVertex) + 3 * sizeof(std::uint32_t));
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);
@@ -7875,6 +7880,7 @@ public:
         glUniform1i(Location("u_farWorldLadder"), 1);
         glUniform1i(Location("u_useInstanceOrigin"), 0);
         glUniform1f(Location("u_farOuterRadius"), 16384);
+        glUniform1f(Location("u_farTileEdge"), 1024);
         glUniform1i(Location("u_forceFlat"), 1);
         glUniform1i(Location("u_materialLUT"), 0);
         for (const char* name : {"u_terrainTextures",
@@ -7945,8 +7951,8 @@ public:
         glClearBufferfv(GL_COLOR, 0, clear);
         for (std::size_t i = 0; i < allocations.size(); ++i) {
             const auto shift = (static_cast<float>(i) - 1.0f) * 60.0f;
-            glUniform3f(Location("u_farRelativeOrigin"), shift, 0, -216);
-            glUniform3f(Location("u_farWorldOrigin"), shift, 0, -216);
+            glUniform3f(Location("u_farRelativeOrigin"), shift - 32, -32, -280);
+            glUniform3f(Location("u_farWorldOrigin"), shift - 32, -32, -280);
             EXPECT_TRUE(DrawFarVolumeGpu(*allocations[i], driver));
         }
         if (owned)
@@ -7992,17 +7998,24 @@ std::array<FarVolumeRenderMesh, 3> TilePoolMeshes() {
     for (std::size_t i = 0; i < meshes.size(); ++i) {
         auto& mesh = meshes[i];
         mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
-        const auto plane = static_cast<float>(i) * 16.0f;
-        mesh.vertices = {{{-18, -18, plane}, {0, 0, 1}, 1},
-                         {{18, -18, plane}, {0, 0, 1}, 1},
-                         {{0, 18, plane}, {0, 0, 1}, 1}};
+        const double plane = double(i) * 16.0 + 64;
+        const auto append = [&mesh](const Luminumbra::World::FarVolumeVector& position) {
+            FarTileVertex vertex;
+            EXPECT_TRUE(EncodeFarTileVertex(position, {0, 0, 1}, 1, 1024, vertex));
+            mesh.vertices.push_back(vertex);
+        };
+        append({14, 14, plane});
+        append({50, 14, plane});
+        append({32, 50, plane});
         mesh.indices = {0, 1, 2};
         if (i > 0) {
-            mesh.vertices.insert(mesh.vertices.begin(), {{512, 512, -64}, {0, 0, 1}, 1});
+            FarTileVertex vertex;
+            EXPECT_TRUE(EncodeFarTileVertex({544, 544, 0}, {0, 0, 1}, 1, 1024, vertex));
+            mesh.vertices.insert(mesh.vertices.begin(), vertex);
             mesh.indices = {3, 1, 2};
         }
         if (i == 2) {
-            mesh.vertices.push_back({{18, 18, plane}, {0, 0, 1}, 1});
+            append({50, 50, plane});
             mesh.indices = {3, 1, 2, 3, 2, 4};
         }
     }
@@ -8162,13 +8175,13 @@ void StageTilePoolDrawRecords(
         }
         previous = slot;
         const auto shift = (static_cast<float>(i) - 1.0f) * 60.0f;
-        const FarDrawRecordValues values{.relative_origin = {shift, 0, -216},
-                                         .world_origin = {shift, 0, -216},
+        const FarDrawRecordValues values{.relative_origin = {shift - 32, -32, -280},
+                                         .world_origin = {shift - 32, -32, -280},
                                          .origin_chunk = {},
                                          .origin_remainder = {},
                                          .child_local_y_spans = {},
                                          .arrival_eligible = 0,
-                                         .tier_values = {0, 16384, 0, 0}};
+                                         .tier_values = {1024, 16384, 0, 0}};
         std::uint32_t record_index = 1234;
         ASSERT_TRUE(driver.AppendFarDrawRecord(slot, values, tile->index_count(), record_index));
         EXPECT_EQ(record_index, i);
@@ -8597,8 +8610,8 @@ TEST(RenderSmokeTest, FarWorldTilePoolFullFallsBackToPerTileBuffers) {
         return (bytes + granule - 1) / granule * granule;
     };
     const FarVolumeGlPoolConfig config{
-        rounded(mesh.vertices.size() * sizeof(Luminumbra::VoxelVertex),
-                FarTilePoolGranule(sizeof(Luminumbra::VoxelVertex), probe.alignment())),
+        rounded(mesh.vertices.size() * sizeof(FarTileVertex),
+                FarTilePoolGranule(sizeof(FarTileVertex), probe.alignment())),
         rounded(mesh.indices.size() * sizeof(std::uint32_t),
                 FarTilePoolGranule(sizeof(std::uint32_t), probe.alignment())),
         4};
@@ -8628,7 +8641,7 @@ TEST(RenderSmokeTest, FarWorldTilePoolRefusalsPreserveBindingsAndDoNotRetryFaile
     TilePoolPixelProbe probe;
     ASSERT_TRUE(probe.Initialize());
     const auto mesh = TilePoolMeshes()[1];
-    const auto vertex_bytes = mesh.vertices.size() * sizeof(Luminumbra::VoxelVertex);
+    const auto vertex_bytes = mesh.vertices.size() * sizeof(FarTileVertex);
     const auto index_bytes = mesh.indices.size() * sizeof(std::uint32_t);
     const std::array<FarVolumeGlPoolConfig, 5> configs{
         {{0, 32768, 4},
@@ -8796,11 +8809,19 @@ using namespace Luminumbra::Rendering;
 // Sample the centre pixel of an odd-sized viewport at the exact centre ray.
 // A 1x1 viewport collapses oblique boundary triangles at rasterizer subpixel
 // precision, before the ownership/arrival fragment code can run.
+struct ShaderProbeMesh {
+    Luminumbra::World::FarVolumeContent content = Luminumbra::World::FarVolumeContent::Mixed;
+    std::vector<Luminumbra::VoxelVertex> vertices;
+    std::vector<std::uint32_t> indices;
+};
+
 class FarWorldShaderProbe {
 public:
     ~FarWorldShaderProbe() {
         allocation_.reset();
         driver_.ReleaseLiveOwnership();
+        attribute_driver_.ReleaseLiveOwnership();
+        glDeleteBuffers(1, &attribute_vbo_);
         pool_.destroy();
         glDeleteBuffers(1, &indirect_);
         glDeleteTextures(1, &lut_);
@@ -8856,23 +8877,23 @@ public:
                 glm::vec2 child_y = {-256, 256}) {
         const auto view = glm::lookAt(glm::vec3(0), centre, glm::vec3(0, 1, 0));
         const auto rotation = glm::transpose(glm::mat3(view));
-        FarVolumeRenderMesh mesh;
+        ShaderProbeMesh mesh;
         mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
         const float extent = std::max(2.0f, glm::length(centre) * .01f);
         for (const auto& corner : std::array{glm::vec3(-extent, -extent, 0),
                                              glm::vec3(extent, -extent, 0),
                                              glm::vec3(0, extent, 0)})
             mesh.vertices.push_back({rotation * corner, {0, 0, 1}, 1});
-        const glm::dvec3 origin(std::floor(static_cast<double>(centre.x) / 1024.0) * 1024.0,
-                                std::floor(static_cast<double>(centre.y) / 256.0) * 256.0,
-                                std::floor(static_cast<double>(centre.z) / 1024.0) * 1024.0);
+        // Centre the point mid-tile so its locals stay encodable. Round the origin to
+        // float so the chunk conversion accepts it; the sub-lattice residue is quantised away.
+        const glm::dvec3 origin(glm::vec3(glm::dvec3(centre) - glm::dvec3(512, 256, 512)));
         for (auto& vertex : mesh.vertices)
             vertex.position += glm::vec3(glm::dvec3(centre) - origin);
         mesh.indices = {0, 1, 2};
         return Draw(mesh, origin, view, outer, cells, submit_live, arrival, child_y);
     }
     float Straddling(float plane_depth, float outer) {
-        FarVolumeRenderMesh mesh;
+        ShaderProbeMesh mesh;
         mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
         // One vertex lies behind the camera; the centre ray intersects at -plane_depth.
         mesh.vertices = {{{-200, -200, -plane_depth - 300}, {0, 0, 1}, 1},
@@ -8904,7 +8925,7 @@ public:
         const auto centre = origin + glm::dvec3(local_centre);
         const auto relative = glm::vec3(centre - camera);
         const auto view = glm::lookAt(glm::vec3(0), relative, glm::vec3(0, 1, 0));
-        FarVolumeRenderMesh mesh;
+        ShaderProbeMesh mesh;
         mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
         // The tested coordinate is constant at all three vertices. Production
         // restores it from the indexed triangle: smooth perspective interpolation
@@ -8920,7 +8941,7 @@ public:
         if (prepend_triangle) {
             // A clipped first primitive and reordered visible indices exercise
             // the source primitive ID and indexed lookup.
-            const auto offscreen = glm::transpose(glm::mat3(view)) * glm::vec3(100000, 0, 0);
+            const auto offscreen = glm::transpose(glm::mat3(view)) * glm::vec3(512, 0, 0);
             for (std::size_t i = 0; i < 3; ++i) {
                 auto vertex = mesh.vertices[i];
                 vertex.position += offscreen;
@@ -8934,7 +8955,7 @@ public:
     float NearClippedBoundary(std::span<const FarWorldLiveCell> cells, int sample_column) {
         const glm::dvec3 origin(0, -256, -1024), camera(0, 200, 0);
         const auto view = glm::lookAt(glm::vec3(0), glm::vec3(0, -200, -200), glm::vec3(0, 1, 0));
-        FarVolumeRenderMesh mesh;
+        ShaderProbeMesh mesh;
         mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
         // World Y=0 is the exact local Y=256 boundary. All endpoints lie
         // outside the 176 m vertex guard; only the apex crosses the near plane.
@@ -8959,7 +8980,7 @@ public:
         for (const float y : {240.0f, 272.0f}) {
             for (std::size_t i = 0; i < 3; ++i) {
                 auto vertex = mesh.vertices[i];
-                vertex.position.x += 100000;
+                vertex.position.x += 512;
                 vertex.position.y = y;
                 mesh.vertices.push_back(vertex);
             }
@@ -8986,7 +9007,7 @@ private:
     void Mat4(const char* name, const glm::mat4& matrix) {
         glUniformMatrix4fv(Location(name), 1, GL_FALSE, &matrix[0][0]);
     }
-    float Draw(const FarVolumeRenderMesh& mesh,
+    float Draw(const ShaderProbeMesh& mesh,
                const glm::dvec3& centre,
                const glm::mat4& view,
                float outer,
@@ -9005,7 +9026,55 @@ private:
         Mat4("projection", projection);
         const auto normal_rotation = glm::mat3(view);
         glUniformMatrix3fv(Location("u_normalViewMatrix"), 1, GL_FALSE, &normal_rotation[0][0]);
-        const auto draw_origin = arrival && remap_arrival_origin ? glm::dvec3(0, 0, -1024) : centre;
+        auto draw_origin = arrival && remap_arrival_origin ? glm::dvec3(0, 0, -1024) : centre;
+        auto draw_mesh = mesh;
+        for (auto& vertex : draw_mesh.vertices) {
+            vertex.position += glm::vec3(centre - draw_origin);
+        }
+        glm::vec3 minimum(0);
+        for (const auto& vertex : draw_mesh.vertices) {
+            minimum = glm::min(minimum, vertex.position);
+        }
+        // Invalid lower-edge arrival probes deliberately supply negative locals.
+        // Preserve that tile's metadata and inject raw lattice coordinates through
+        // a separate attribute VBO; production unsigned vertices cannot encode them.
+        const bool raw_input = arrival && (minimum.x < 0 || minimum.y < 0 || minimum.z < 0);
+        const glm::vec3 vertex_shift = raw_input
+                                           ? glm::vec3(0)
+                                           : glm::vec3(std::floor(minimum.x / 1024.0f) * 1024.0f,
+                                                       std::floor(minimum.y / 256.0f) * 256.0f,
+                                                       std::floor(minimum.z / 1024.0f) * 1024.0f);
+        draw_origin += glm::dvec3(vertex_shift);
+        FarVolumeRenderMesh encoded_mesh;
+        encoded_mesh.content = mesh.content;
+        encoded_mesh.indices = mesh.indices;
+        // All fixtures contain at most nine vertices.
+        std::vector<std::array<float, 3>> attribute_positions;
+        for (const auto& vertex : draw_mesh.vertices) {
+            const auto position = vertex.position - vertex_shift;
+            const auto encodable = raw_input ? glm::max(position, glm::vec3(0)) : position;
+            FarTileVertex encoded;
+            if (!EncodeFarTileVertex({encodable.x, encodable.y, encodable.z},
+                                     {vertex.normal.x, vertex.normal.y, vertex.normal.z},
+                                     vertex.material_id,
+                                     1024,
+                                     encoded)) {
+                ADD_FAILURE() << "Probe vertex encoding refused";
+                return 0;
+            }
+            if (raw_input) {
+                // The SSBO must not replace an invalid negative axis with a
+                // clamped constant plane. Vary that axis so interpolation wins.
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (minimum[axis] < 0) {
+                        encoded.position[axis] =
+                            static_cast<std::uint16_t>(encoded_mesh.vertices.size());
+                    }
+                }
+                attribute_positions.push_back({position.x * 32, position.y * 8, position.z * 32});
+            }
+            encoded_mesh.vertices.push_back(encoded);
+        }
         const auto relative_origin = glm::vec3(draw_origin - camera);
         const auto world_origin = glm::vec3(draw_origin);
         glUniform3f(Location("u_farRelativeOrigin"),
@@ -9041,21 +9110,38 @@ private:
         glUniform1i(Location("u_farLiveCellCount"), static_cast<GLint>(cells.size()));
         glUniform1i(Location("u_farWorldLadder"), 1);
         glUniform1i(Location("u_useInstanceOrigin"), 0);
-        // Older arrival fixtures share a tile at (0,0,-1024). If requested,
-        // move their locals into that tile while preserving the world surface.
-        auto draw_mesh = mesh;
-        if (arrival && remap_arrival_origin)
-            for (auto& vertex : draw_mesh.vertices)
-                vertex.position += glm::vec3(centre - draw_origin);
-        allocation_ = UploadFarVolumeGpu(draw_mesh, driver_);
-        if (!allocation_ || !driver_.BindLiveOwnership(cells)) {
+        auto& selected_driver = raw_input ? attribute_driver_ : driver_;
+        allocation_ = UploadFarVolumeGpu(encoded_mesh, selected_driver);
+        if (!allocation_) {
+            ADD_FAILURE() << "Ladder upload refused";
+            return 0;
+        }
+        if (raw_input) {
+            if (!attribute_vbo_) {
+                glCreateBuffers(1, &attribute_vbo_);
+            }
+            glNamedBufferData(attribute_vbo_,
+                              static_cast<GLsizeiptr>(attribute_positions.size() * 12),
+                              attribute_positions.data(),
+                              GL_STATIC_DRAW);
+            const auto* geometry = static_cast<const FarVolumeGlAllocation*>(allocation_.get());
+            GLint saved_vao = 0, saved_buffer = 0;
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &saved_vao);
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &saved_buffer);
+            glBindVertexArray(geometry->native_vao());
+            glBindBuffer(GL_ARRAY_BUFFER, attribute_vbo_);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, nullptr);
+            glBindVertexArray(static_cast<GLuint>(saved_vao));
+            glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(saved_buffer));
+        }
+        if (!selected_driver.BindLiveOwnership(cells)) {
             ADD_FAILURE() << "Ladder upload/ownership publication refused";
             return 0;
         }
         const GLfloat clear[4] = {0, 0, 0, 0};
         glClearBufferfv(GL_COLOR, 0, clear);
-        EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, driver_));
-        driver_.UnbindLiveOwnership();
+        EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, selected_driver));
+        selected_driver.UnbindLiveOwnership();
         if (submit_live)
             SubmitLive(mesh, glm::vec3(centre), projection, view, cells);
         std::array<float, 4> pixel{};
@@ -9064,7 +9150,7 @@ private:
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         return pixel[2];
     }
-    void SubmitLive(const FarVolumeRenderMesh& mesh,
+    void SubmitLive(const ShaderProbeMesh& mesh,
                     const glm::vec3& centre,
                     const glm::mat4& projection,
                     const glm::mat4& view,
@@ -9121,6 +9207,8 @@ private:
     static constexpr int kProbeEdge = 257;
     GLuint program_ = 0, fbo_ = 0, position_ = 0, lut_ = 0, indirect_ = 0;
     FarVolumeGlDriver driver_;
+    FarVolumeGlDriver attribute_driver_{FarVolumeGlPoolConfig{0, 0, 0}};
+    GLuint attribute_vbo_ = 0;
     std::unique_ptr<FarVolumeGpuAllocation> allocation_;
     ChunkGeometryPool pool_;
 };
@@ -9607,6 +9695,7 @@ public:
     ~FarWorldDepthProbe() {
         allocation_.reset();
         driver_.ReleaseLiveOwnership();
+        glDeleteBuffers(1, &ordinary_vbo_);
         glDeleteBuffers(1, &palette_);
         glDeleteTextures(1, &lut_);
         glDeleteTextures(1, &depth_);
@@ -9712,7 +9801,7 @@ public:
                bool ladder = true,
                bool clear = true,
                glm::vec3 previous_camera_shift = {}) {
-        Configure(camera, relative, jitter, path, previous_camera_shift);
+        Configure(camera, relative, jitter, path, previous_camera_shift, ladder && path == 0);
         if (clear) {
             glClearDepth(0);
             glClearColor(0, 0, 0, 0);
@@ -9761,7 +9850,8 @@ public:
                    const glm::vec3& relative,
                    glm::vec2 jitter = {},
                    std::size_t path = 0,
-                   glm::vec3 previous_camera_shift = {}) {
+                   glm::vec3 previous_camera_shift = {},
+                   bool compact_input = true) {
         glUseProgram(programs_[path]);
         const auto view = camera.GetViewMatrix();
         auto projection = camera.GetProjectionMatrix(1, 1);
@@ -9779,15 +9869,47 @@ public:
         glUniform2f(Location(path, "u_jitter_ndc"), jitter.x, jitter.y);
         FarVolumeRenderMesh mesh;
         mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
-        const float extent = std::max(10.0f, glm::length(relative) * .1f);
+        std::array<Luminumbra::VoxelVertex, 3> ordinary{};
+        const float extent = std::min(128.0f, std::max(10.0f, glm::length(relative) * .1f));
+        geometry_origin_ = glm::dvec3(camera.Position + relative) - glm::dvec3(256);
+        std::size_t index = 0;
         for (const auto& corner : std::array{glm::vec3(-extent, -extent, 0),
                                              glm::vec3(extent, -extent, 0),
-                                             glm::vec3(0, extent, 0)})
-            mesh.vertices.push_back(
-                {camera.Position + relative + glm::transpose(rotation) * corner, {0, 0, 1}, 1});
+                                             glm::vec3(0, extent, 0)}) {
+            const auto offset = glm::transpose(rotation) * corner;
+            ordinary[index++] = {camera.Position + relative + offset, {0, 0, 1}, 1};
+            const auto local = offset + glm::vec3(256);
+            FarTileVertex encoded;
+            ASSERT_TRUE(
+                EncodeFarTileVertex({local.x, local.y, local.z}, {0, 0, 1}, 1, 512, encoded));
+            mesh.vertices.push_back(encoded);
+        }
         mesh.indices = {0, 1, 2};
+        ordinary_input_ = !compact_input || path != 0;
         allocation_ = UploadFarVolumeGpu(mesh, GeometryDriver(path));
         ASSERT_TRUE(allocation_);
+        const auto* geometry = static_cast<const FarVolumeGlAllocation*>(allocation_.get());
+        if (!compact_input || path != 0) {
+            if (!ordinary_vbo_) {
+                glCreateBuffers(1, &ordinary_vbo_);
+            }
+            glNamedBufferData(ordinary_vbo_, sizeof(ordinary), ordinary.data(), GL_STATIC_DRAW);
+            glBindVertexArray(geometry->native_vao());
+            GLint saved = 0;
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &saved);
+            glBindBuffer(GL_ARRAY_BUFFER, ordinary_vbo_);
+            glVertexAttribPointer(
+                0, 3, GL_FLOAT, GL_FALSE, sizeof(Luminumbra::VoxelVertex), nullptr);
+            glVertexAttribPointer(
+                1,
+                3,
+                GL_FLOAT,
+                GL_FALSE,
+                sizeof(Luminumbra::VoxelVertex),
+                reinterpret_cast<void*>(offsetof(Luminumbra::VoxelVertex, normal)));
+            glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(saved));
+            glBindVertexArray(0);
+        }
         if (path != 0) {
             const auto* gl_allocation =
                 static_cast<const FarVolumeGlAllocation*>(allocation_.get());
@@ -9811,7 +9933,10 @@ public:
     }
     FarWorldDrawCommand Command(const Camera& camera, float bias, float outer) const {
         FarWorldDrawCommand command;
-        command.relative_origin = {-camera.Position.x, -camera.Position.y, -camera.Position.z};
+        const auto relative_origin = glm::vec3(geometry_origin_ - glm::dvec3(camera.Position));
+        command.relative_origin = {relative_origin.x, relative_origin.y, relative_origin.z};
+        command.world_origin = {
+            float(geometry_origin_.x), float(geometry_origin_.y), float(geometry_origin_.z)};
         command.view_ray_bias_meters = bias;
         command.horizontal_outer_clip_meters = outer;
         command.tile_edge_meters = 512;
@@ -10037,7 +10162,7 @@ public:
 
 private:
     FarVolumeGlDriver& GeometryDriver(std::size_t path) {
-        return path == 0 ? driver_ : attribute_driver_;
+        return path == 0 && !ordinary_input_ ? driver_ : attribute_driver_;
     }
     GLint Location(std::size_t path, const char* name) const {
         return glGetUniformLocation(programs_[path], name);
@@ -10049,6 +10174,9 @@ private:
     std::array<FarWorldPassUniforms, 3> uniforms_{};
     GLuint fbo_ = 0, depth_ = 0, lut_ = 0, terrain_ = 0, palette_ = 0;
     FarVolumeGlDriver driver_;
+    bool ordinary_input_ = false;
+    GLuint ordinary_vbo_ = 0;
+    glm::dvec3 geometry_origin_{};
     // Alternate vertex layouts require individually mutable VAOs.
     FarVolumeGlDriver attribute_driver_{FarVolumeGlPoolConfig{0, 0, 0}};
     std::unique_ptr<FarVolumeGpuAllocation> allocation_;
@@ -12633,9 +12761,82 @@ TEST(RenderSmokeTest, GlassBorrowedRevealCompositeMatchesPrivateAfterReuseAndRes
             EXPECT_FLOAT_EQ(garbage[0], 0.125f);
             EXPECT_FLOAT_EQ(garbage[1], 0.375f);
             ASSERT_EQ(scene.accumulate(), borrowed);
+            EXPECT_TRUE(scene.glass.reveal_is_borrowed());
             EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), private_reveal_pixels);
             EXPECT_EQ(scene.composite(), private_pixels);
         }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+}
+
+TEST(RenderSmokeTest, GlassBorrowedRevealMismatchedDonorIsRefused) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    // Width, height, format, each sampler filter, and a deleted texture name.
+    for (unsigned mismatch = 0; mismatch < 6u; ++mismatch) {
+        SCOPED_TRACE(mismatch);
+        BorrowedGlassScene scene;
+        const GLuint private_reveal = scene.accumulate();
+        ASSERT_NE(private_reveal, 0u);
+        EXPECT_FALSE(scene.glass.reveal_is_borrowed());
+        const auto reference = scene.composite();
+        scene.glass.destroy_targets();
+
+        glCreateTextures(GL_TEXTURE_2D, 1, &scene.donors[0]);
+        const GLuint donor = scene.donors[0];
+        glTextureStorage2D(donor,
+                           1,
+                           mismatch == 2u ? GL_R32F : GL_R16F,
+                           mismatch == 0u ? scene.width / 2 : scene.width,
+                           mismatch == 1u ? scene.height / 2 : scene.height);
+        glTextureParameteri(donor, GL_TEXTURE_MIN_FILTER, mismatch == 3u ? GL_LINEAR : GL_NEAREST);
+        glTextureParameteri(donor, GL_TEXTURE_MAG_FILTER, mismatch == 4u ? GL_LINEAR : GL_NEAREST);
+        constexpr float poison = 0.375f;
+        glClearTexImage(donor, 0, GL_RED, GL_FLOAT, &poison);
+        const auto original = BorrowedGlassScene::reveal_pixels(donor);
+        if (mismatch == 5u) {
+            glDeleteTextures(1, &scene.donors[0]);
+            scene.donors[0] = 0;
+            ASSERT_EQ(glIsTexture(donor), GL_FALSE);
+        }
+        scene.glass.set_borrowed_reveal_target(donor);
+        const GLuint refused_reveal = scene.accumulate();
+        ASSERT_NE(refused_reveal, 0u);
+        EXPECT_NE(refused_reveal, donor);
+        EXPECT_FALSE(scene.glass.reveal_is_borrowed());
+        const auto composite_pixels = scene.composite();
+        EXPECT_EQ(composite_pixels, reference);
+        EXPECT_EQ(std::memcmp(composite_pixels.data(), reference.data(), sizeof(reference)), 0);
+        if (mismatch != 5u) {
+            EXPECT_EQ(BorrowedGlassScene::reveal_pixels(donor), original);
+        }
+        // A second frame keeps the private target and still never clears the refused donor.
+        EXPECT_EQ(scene.accumulate(), refused_reveal);
+        EXPECT_FALSE(scene.glass.reveal_is_borrowed());
+        const auto repeated_pixels = scene.composite();
+        EXPECT_EQ(repeated_pixels, reference);
+        EXPECT_EQ(std::memcmp(repeated_pixels.data(), reference.data(), sizeof(reference)), 0);
+        scene.glass.destroy_targets();
+        EXPECT_EQ(glIsTexture(refused_reveal), GL_FALSE);
+        if (mismatch != 5u) {
+            ASSERT_EQ(glIsTexture(donor), GL_TRUE);
+            EXPECT_EQ(BorrowedGlassScene::reveal_pixels(donor), original);
+            glDeleteTextures(1, &scene.donors[0]);
+            scene.donors[0] = 0;
+        }
+        const GLuint matching = scene.make_donor(false);
+        scene.poison(matching);
+        scene.glass.set_borrowed_reveal_target(matching);
+        EXPECT_EQ(scene.accumulate(), matching);
+        EXPECT_TRUE(scene.glass.reveal_is_borrowed());
+        const auto matching_pixels = scene.composite();
+        EXPECT_EQ(matching_pixels, reference);
+        EXPECT_EQ(std::memcmp(matching_pixels.data(), reference.data(), sizeof(reference)), 0);
+        scene.glass.destroy_targets();
+        EXPECT_EQ(glIsTexture(matching), GL_TRUE);
+        EXPECT_FALSE(scene.glass.reveal_is_borrowed());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
 }
