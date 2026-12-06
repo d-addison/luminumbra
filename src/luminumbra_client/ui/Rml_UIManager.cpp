@@ -1832,8 +1832,13 @@ void Rml_UIManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods)
     }
 }
 void Rml_UIManager::CharCallback(GLFWwindow*, unsigned int codepoint) {
+    // GLFW delivers a Unicode scalar value. A bare unsigned int would bind to the
+    // ProcessTextInput(char) overload and truncate everything above U+007F to its low byte.
+    const bool surrogate = codepoint >= 0xd800u && codepoint <= 0xdfffu;
+    if (codepoint > 0x10ffffu || surrogate)
+        return;
     if (s_active_manager && s_active_manager->m_context) {
-        s_active_manager->m_context->ProcessTextInput(codepoint);
+        s_active_manager->m_context->ProcessTextInput(static_cast<Rml::Character>(codepoint));
     }
 }
 void Rml_UIManager::MouseButtonCallback(GLFWwindow*, int button, int action, int mods) {

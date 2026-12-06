@@ -116,9 +116,13 @@ def traversal_manifest(text):
             if result['kind'] == 'cave':
                 if not actions or any(a['tick'] != 0 or a['name'] != 'dig' for a in actions):
                     raise ValueError('cave requires tick-zero tunnel preparation')
-            elif names != ACTION_SEQUENCES[result['kind']]:
+            elif result['kind'] == 'edit' and (not names or any(n not in ('dig', 'fill') for n in names)):
+                raise ValueError('edit requires bounded dig/fill actions')
+            elif result['kind'] != 'edit' and names != ACTION_SEQUENCES[result['kind']]:
                 raise ValueError('actions do not match workload')
-            elif any(a['tick'] >= b['tick'] for a, b in zip(actions, actions[1:])):
+            # Cave preparation shares tick zero; every other workload needs distinct
+            # ticks, whichever branch above validated its action names.
+            if result['kind'] != 'cave' and any(a['tick'] >= b['tick'] for a, b in zip(actions, actions[1:])):
                 raise ValueError('actions require distinct ticks')
             result['actions'] = actions
         if next(tokens, None) is not None:

@@ -623,5 +623,48 @@ class GitArchiveTests(SbomFixture):
             generator.files_for(self.root.resolve(), True)
 
 
+class DocumentedCommandTests(unittest.TestCase):
+    """The README release commands must pass every option the scripts require."""
+
+    @staticmethod
+    def required_options(script: Path) -> set[str]:
+        import ast
+        required = set()
+        for node in ast.walk(ast.parse(script.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "add_argument"
+                    and any(k.arg == "required" and isinstance(k.value, ast.Constant) and k.value.value is True
+                            for k in node.keywords)):
+                required.update(a.value for a in node.args
+                                if isinstance(a, ast.Constant) and str(a.value).startswith("--"))
+        return required
+
+    @staticmethod
+    def documented_commands(readme: Path, script_name: str) -> list[list[str]]:
+        import shlex
+        commands, pending = [], ""
+        for line in readme.read_text(encoding="utf-8").splitlines():
+            if line.rstrip().endswith("\\"):
+                pending += line.rstrip()[:-1] + " "
+                continue
+            command, pending = pending + line, ""
+            # Only shell invocations count; prose may name the script too.
+            if command.lstrip().startswith(("python", '"')) and script_name in command:
+                commands.append(shlex.split(command))
+        return commands
+
+    def test_readme_commands_pass_required_options(self):
+        readme = SCRIPT.with_name("README.md")
+        for script in (SCRIPT, SCRIPT.with_name("validate_sbom.py")):
+            required = self.required_options(script)
+            commands = self.documented_commands(readme, script.name)
+            with self.subTest(script=script.name):
+                self.assertTrue(commands, f"README documents no {script.name} command")
+                for argv in commands:
+                    missing = sorted(o for o in required
+                                     if not any(a == o or a.startswith(o + "=") for a in argv))
+                    self.assertEqual(missing, [], f"README {script.name} command lacks {missing}")
+
+
 if __name__ == "__main__":
     unittest.main()
