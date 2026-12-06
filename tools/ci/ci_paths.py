@@ -104,6 +104,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_tidy_suppressions.py",
     "tools/ci/test_check_pinned_source_links.py",
     "tools/ci/test_check_range_for_temporaries.py",
+    "tools/ci/test_text_input_codepoints.py",
     "tools/perf/test_capture_active_regions.py",
     "tools/perf/test_capture_regional_cadence.py",
     "tools/perf/test_check_active_regions.py",
