@@ -32,6 +32,7 @@ import resolve_release_target as resolver  # noqa: E402
 REPO = "example-owner/example-repo"
 TAG = "v9.9.9"
 VERSION = "9.9.9"
+COMMIT_EPOCH = "1788784496"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 QUALIFIED = "89abcdef" * 5
 RECORD_BLOB = "a" * 40
@@ -230,6 +231,8 @@ class FakeRunner(verifier.Runner):
     def run(self, argv: Sequence[str], cwd: Optional[Path] = None) -> Tuple[int, str, str]:
         argv = list(argv)
         self.calls.append(argv)
+        if argv == ["git", "--no-replace-objects", "show", "-s", "--format=%ct", COMMIT]:
+            return self.s.get("commit_epoch", (0, COMMIT_EPOCH + "\n", ""))
         if argv[0] == "git":
             if argv[:8] != ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"] or argv[-1] != COMMIT:
                 return 1, "", f"git archive must target the expected commit: {argv}"
@@ -479,6 +482,52 @@ class VerifyReleaseTests(unittest.TestCase):
         scenario = copy.deepcopy(self.scenario)
         scenario["validators"]["validate_sbom.py"] = (1, "", "SBOM validation: FAIL - bad")
         self.assertFailed(self.run_with(scenario), "sbom-validation")
+
+    def test_validator_receives_expected_commit_epoch_from_source_root(self) -> None:
+        runner = FakeRunner(self.scenario)
+        args = verifier.parse_args([
+            "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out),
+            "--source-root", self.tmp.name, "--python", sys.executable, "--verdicts", str(self.verdicts)])
+        with mock.patch.object(runner, "run", wraps=runner.run) as run:
+            results = {c.name: c for c in verifier.run_checks(args, runner)[0]}
+        self.assertEqual(results["sbom-validation"].status, "PASS")
+        lookup = ["git", "--no-replace-objects", "show", "-s", "--format=%ct", COMMIT]
+        run.assert_any_call(lookup, cwd=Path(self.tmp.name).resolve())
+        self.assertIn(verifier.cmd_validate_sbom(sys.executable, self.out / SPDX, self.out / ARCHIVE,
+                                                COMMIT_EPOCH), runner.calls)
+
+    def test_epoch_lookup_failure_or_invalid_output_fails_sbom_validation(self) -> None:
+        for answer in ((1, "", "lookup failed"), (0, "not an integer\n", ""),
+                       (124, "", "command timed out"), (127, "", "git unavailable"), (1, "", ""),
+                       (0, "", ""), (0, "-1\n", ""), (0, "1.5\n", ""), (0, "1\n2\n", "")):
+            scenario = copy.deepcopy(self.scenario)
+            scenario["commit_epoch"] = answer
+            with self.subTest(answer=answer):
+                checks = self.run_with(scenario)
+                self.assertFailed(checks, "sbom-validation")
+                self.assertIn("epoch", checks["sbom-validation"].detail)
+
+    def test_epoch_zero_and_crlf_are_passed_as_nonnegative_integers(self) -> None:
+        for output, expected in (("0\r\n", "0"), ("001788784496\r\n", COMMIT_EPOCH)):
+            scenario = copy.deepcopy(self.scenario)
+            scenario["commit_epoch"] = (0, output, "")
+            runner = FakeRunner(scenario)
+            args = verifier.parse_args([
+                "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out),
+                "--source-root", self.tmp.name, "--python", sys.executable, "--verdicts", str(self.verdicts)])
+            with self.subTest(output=output):
+                results = {c.name: c for c in verifier.run_checks(args, runner)[0]}
+                self.assertEqual(results["sbom-validation"].status, "PASS")
+                self.assertIn(verifier.cmd_validate_sbom(sys.executable, self.out / SPDX, self.out / ARCHIVE,
+                                                        expected), runner.calls)
+
+    def test_dry_run_contains_epoch_lookup_and_validator_argument(self) -> None:
+        args = verifier.parse_args([
+            "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out)])
+        plan = verifier.plan_commands(args)
+        self.assertIn(["git", "--no-replace-objects", "show", "-s", "--format=%ct", COMMIT], plan)
+        self.assertIn(verifier.cmd_validate_sbom(args.python or sys.executable, self.out / SPDX,
+                                                self.out / ARCHIVE, "<commit-epoch>"), plan)
 
     def test_dry_run_plan_executes_nothing(self) -> None:
         args = verifier.parse_args([

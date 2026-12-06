@@ -71,6 +71,9 @@ public:
     bool has_targets() const {
         return m_fbo != 0 && m_accum_tex != 0 && m_reveal_tex != 0;
     }
+    bool reveal_is_borrowed() const {
+        return m_reveal_borrowed;
+    }
 
     const std::unique_ptr<Shader>& accum_shader() const {
         return m_accum_shader;

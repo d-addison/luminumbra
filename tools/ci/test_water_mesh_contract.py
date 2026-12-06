@@ -34,6 +34,14 @@ class WaterSpecularContract(unittest.TestCase):
         self.assertIsNotNone(function)
         body = function[1]
         self.assertIn("vec3 half_sum = to_light + to_eye;", body)
+        # Evaluate the shipping guard threshold and exponent, not copies of them.
+        guard = re.search(r"if \(dot\(half_sum, half_sum\) < ([0-9.e+-]+)\)", body)
+        self.assertIsNotNone(guard)
+        self.guard_squared_length = float(guard[1])
+        exponent = re.search(r"pow\(max\(0\.0, dot\(surface_normal, half_vector\)\), ([0-9.]+)\)",
+                             body)
+        self.assertIsNotNone(exponent)
+        self.shininess = float(exponent[1])
         # The zero-length guard must return before normalize() sees the sum.
         self.assertIn("if (dot(half_sum, half_sum) < 1e-6) { return 0.0; }", body)
         self.assertLess(body.index("return 0.0;"), body.index("normalize(half_sum)"))
@@ -82,6 +90,53 @@ class WaterSpecularContract(unittest.TestCase):
                                                    0, places=12)
                         else:
                             self.assertLessEqual(self.dot(old, old), 1e-24)
+
+    def specular_power(self, normal, travel, view):
+        # Mirrors water_specular_power(): the shipping signs, then the shipping guard.
+        half_sum = tuple(self.light_sign * light + self.view_sign * eye
+                         for light, eye in zip(travel, view))
+        if self.dot(half_sum, half_sum) < self.guard_squared_length:
+            return 0.0
+        half = self.normalized(half_sum)
+        return max(0.0, self.dot(normal, half)) ** self.shininess
+
+    def test_degenerate_half_vector_has_no_highlight(self):
+        normal = (0, 1, 0)
+        travel = (0, -1, 0)
+        # Camera under the surface looking at the sun: surface-to-eye is exactly
+        # opposite surface-to-light, so the half vector sum vanishes.
+        opposed_view = tuple(-self.light_sign * self.view_sign * axis for axis in travel)
+        self.assertEqual(self.specular_power(normal, travel, opposed_view), 0.0)
+        # A residual inside the guard is still treated as degenerate.
+        root = math.sqrt(self.guard_squared_length)
+        inside = (0, opposed_view[1] + 0.5 * root * self.view_sign, 0)
+        self.assertEqual(self.specular_power(normal, travel, inside), 0.0)
+        # Just outside the guard the lobe is defined, finite and bounded.
+        outside = (0, opposed_view[1] + 2.0 * root * self.view_sign, 0)
+        value = self.specular_power(normal, travel, outside)
+        self.assertTrue(math.isfinite(value))
+        self.assertTrue(0.0 <= value <= 1.0)
+
+    def test_mirror_direction_peaks_and_back_facing_normal_is_dark(self):
+        travel = (-math.sqrt(.5), -math.sqrt(.5), 0)
+        # The surface-to-camera ray is the mirror of the light travel about the
+        # flat normal; the camera looks along its negation.
+        view = (-travel[0], travel[1], -travel[2])
+        self.assertAlmostEqual(self.specular_power((0, 1, 0), travel, view), 1.0, places=12)
+        self.assertEqual(self.specular_power((0, -1, 0), travel, view), 0.0)
+        # The half vector here is straight up, so a normal whose cosine to it is
+        # 0.99 reads exactly 0.99 ** 64 of the peak.
+        self.assertEqual(self.shininess, 64.0)
+        tilted_cosine = self.normalized((math.sqrt(1 - .99 ** 2), .99, 0))
+        self.assertAlmostEqual(self.specular_power(tilted_cosine, travel, view), .99 ** 64,
+                               places=12)
+        # Tilting the normal away from the half vector lowers the lobe monotonically.
+        previous = 1.0
+        for tilt in (.02, .05, .1, .2):
+            tilted = self.normalized((tilt, 1, 0))
+            current = self.specular_power(tilted, travel, view)
+            self.assertLess(current, previous)
+            previous = current
 
     def test_camera_away_from_the_sun_road_has_no_peak(self):
         travel = (-math.sqrt(.75), -.5, 0)
@@ -228,11 +283,14 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertIn("facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;", plan)
         self.assertIn("facts.snapshot_read_outside = m_terrain_coverage_enabled || "
                       "m_water_visibility_capture_enabled;", plan)
+        self.assertIn("facts.weather_overlay_runs = weather_overlay_will_run();", plan)
         self.assertIn("return kGraph.plan_frame(kOrder, Rendering::BuildFrameGraphInputs(facts));", plan)
         graph = source("src/luminumbra_client/rendering/RenderGraph.h")
         mapping = graph.split("inline RenderGraphFrameInputs BuildFrameGraphInputs(", 1)[1].split(
             "class RenderGraph", 1)[0]
         self.assertIn("if (!facts.water_has_draws) { inputs.idle_nodes.push_back(\"water\"); }", mapping)
+        self.assertIn("if (!facts.weather_overlay_runs) { "
+                      "inputs.idle_nodes.push_back(\"weather_overlay\"); }", mapping)
         self.assertIn("if (!facts.glass_has_work) { inputs.idle_nodes.push_back(\"glass_oit_accum\"); }",
                       mapping)
         self.assertIn("if (!facts.glass_has_work || !facts.glass_can_resolve) { "
@@ -257,6 +315,28 @@ class WaterPreparationContract(unittest.TestCase):
                       water)
         self.assertIn("const auto& water_input = m_frame_water_input;", water)
         self.assertNotIn("draw_items.push_back", water)
+
+    def test_weather_snapshot_uses_the_graph_and_preserves_the_activation_guard(self):
+        pipeline = source("src/luminumbra_client/rendering/RenderPipeline.cpp")
+        helper = pipeline.split("bool RenderPipeline::weather_overlay_will_run() const {", 1)[1].split(
+            "void RenderPipeline::execute_stage_weather_opaque_snapshot(", 1)[0]
+        self.assertIn("const FrameBufferObject& lighting_fbo = m_lighting_pass->lighting_fbo();", helper)
+        self.assertIn("const bool overlay_will_run = m_weather_type != WeatherType::None && "
+                      "m_weather_intensity > 0.0f && m_skybox_pass->weather_shader() && "
+                      "m_skybox_pass->weather_shader()->IsValid() && lighting_fbo.fbo_id && "
+                      "lighting_fbo.opaque_color_texture && m_screen_quad_vao; "
+                      "return overlay_will_run;", helper)
+        snapshot = pipeline.split("void RenderPipeline::execute_stage_weather_opaque_snapshot(", 1)[1].split(
+            "void RenderPipeline::execute_stage_god_rays_opaque_snapshot(", 1)[0]
+        for statement in ('PassGl::ScopedDebugGroup group("weather_opaque_snapshot");',
+                          'LUMIN_PROFILE_ZONE_N("GL weather_opaque_snapshot");',
+                          'record_frame_stage("weather_opaque_snapshot");'):
+            self.assertIn(statement, snapshot)
+        self.assertIn("const Rendering::RenderGraphPlan plan = plan_frame_passes();", snapshot)
+        self.assertIn('if (plan.unknown_inputs.empty() ? plan.runs("weather_opaque_snapshot") '
+                      ': weather_overlay_will_run()) { '
+                      'm_lighting_pass->copy_lighting_color_to_opaque_texture(weather_ctx); }', snapshot)
+        self.assertNotIn("m_weather_type", snapshot)
 
     def test_empty_and_overflow_draws_cannot_trigger_caustics(self):
         water = source("src/luminumbra_client/rendering/passes/WaterPass.cpp")
