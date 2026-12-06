@@ -364,6 +364,22 @@ the 9.5 GB cleanup budget covers repository-hosted caches,
 leaving 0.5 GB of the 10 GB limit beyond the budget for other caches and grace-window
 generations, so free least-recently-used eviction can still apply.
 
+Both Windows lanes keep their compiles cacheable: dependency precompiled headers
+are off (`CMAKE_DISABLE_PRECOMPILE_HEADERS=ON`), MSVC embeds debug information
+with `/Z7` and turns off Jolt's `/Zi` (`GENERATE_DEBUG_SYMBOLS=OFF`), and UCRT64
+builds with `-g1`. Each lane's compiler-cache report step prints `ccache -s -v`
+and then `tools/ci/ccache_report.py report`, which writes the uncacheable share
+and every reason to the step summary and, from the ccache log, names the input
+files behind unsupported options and precompiled-header failures. The target is
+an uncacheable share below 5%. `tools/ci/test_ccache_report.py` pins the flags
+and the report. To check that a cache hit reproduces a miss, build with an
+empty cache, run `ccache_report.py snapshot --root build/release --out cold.json`,
+clean the objects (`cmake --build --preset release --target clean`), rebuild with
+the now warm cache (all calls should be hits), snapshot again to `warm.json`, and
+run `ccache_report.py compare cold.json warm.json --sample jolt --sample rmlui
+--sample <first-party object>`. Use the same checkout path for both builds,
+because `/Z7` objects embed source paths.
+
 The GCC aggregate checks acceptance-matrix execution after merging and validating
 the exact selected JUnit union. It also consumes unfiltered discovery and serial NetSoak
 evidence from shard 1, or shard 0 for manual full qualification. Those inputs and

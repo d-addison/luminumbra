@@ -7687,6 +7687,16 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertLess(paired.index("ReadScenarioSkyMask("), paired.index("render_far_world_off_pair("))
         self.assertIn("&off_mask", paired)
         self.assertNotIn("off_pixels", paired)
+        # A failed paired far-OFF readback must refuse the capture before any
+        # analysis can treat the missing baseline as cancelling nothing.
+        off_read = paired.index("const auto off_mask = ReadScenarioSkyMask(")
+        off_guard = paired.index("!off_mask.valid_for(screenshot_width, screenshot_height)", off_read)
+        off_refusal = paired.index('refuseScenarioCapture("scenario_geometry_readback_unavailable")',
+                                   off_guard)
+        off_analysis = paired.index("AnalyzeFarLodHorizonSkySliver(", off_read)
+        self.assertLess(off_guard, off_refusal)
+        self.assertLess(off_refusal, off_analysis)
+        self.assertIn("return;", paired[off_refusal:off_analysis])
 
     def test_producers_identify_geometry_and_water_replay_uses_active_program(self):
         for filename in ("PlayerViewSmoke", "FarLodHorizonSmoke", "CreatureSliceSmoke"):

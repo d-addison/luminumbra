@@ -1,0 +1,33 @@
+luminumbra.traversal.v2
+workload cave
+duration_seconds 60
+tick_rate 30
+speed_mps 8
+seed 424242
+preset cave_dense
+preset_revision 8
+preset_identity a9296ce03a5d9f33
+content_identity 1
+expected_ticks 1800
+cold_cache true
+points 4
+point 0 8 260 8 0 -60
+point 600 8 -24 8 0 0
+point 1200 56 -24 8 0 0
+point 1800 56 -24 8 0 0
+actions 15
+action 0 dig 8 240 8 16
+action 0 dig 8 216 8 16
+action 0 dig 8 192 8 16
+action 0 dig 8 168 8 16
+action 0 dig 8 144 8 16
+action 0 dig 8 120 8 16
+action 0 dig 8 96 8 16
+action 0 dig 8 72 8 16
+action 0 dig 8 48 8 16
+action 0 dig 8 24 8 16
+action 0 dig 8 0 8 16
+action 0 dig 8 -24 8 16
+action 0 dig 24 -24 8 16
+action 0 dig 40 -24 8 16
+action 0 dig 56 -24 8 16
