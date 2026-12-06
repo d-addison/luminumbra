@@ -17449,6 +17449,45 @@ TEST(GameSessionHeadlessWorldTest, FoliageThawToReducedResumesWithoutAnyDueOwner
     EXPECT_EQ(session.GetFieldPages().soil().sample({8, 8}, -1), Foliage::kSoilRegenPerTick);
 }
 
+TEST(GameSessionHeadlessWorldTest, FoliageResumePublishesAndPersistsTheCompletionStamp) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+    auto ledger = ScheduledFieldLedger(30,
+                                       {{kFieldOwner, RegionState::Frozen}},
+                                       {std::numeric_limits<std::uint64_t>::max(), 1, 2});
+    auto& record =
+        const_cast<std::map<RegionKey, ActiveRegionRecord>&>(ledger.records()).at(kFieldOwner);
+    record.first_active = 0;
+    record.last_ticked = 29;
+    std::uint64_t id = 0;
+    ASSERT_TRUE(ledger.allocate_persistent_id(id));
+    FieldPageState fields;
+    ASSERT_TRUE(fields.set_soil({8, 8}, 0));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    session.SetReplicatedSimulationAnchors({});
+    const auto plant = ClockTestPlant(session.GetRegistry(), {8, 0, 8});
+    session.GetRegistry().emplace<C::PlantRegionComponent>(plant, id, 0, 0, std::uint64_t{30});
+    session.GetRegistry().get<C::PlantGrowthComponent>(plant).last_tick = 30;
+    ASSERT_FALSE(session.GetActiveRegionLedger().foliage_completion(kFieldOwner));
+    TickOnce(session);
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    // The materialization that acknowledged the resume also published its exclusive stamp.
+    const auto& resumed = session.GetActiveRegionLedger();
+    ASSERT_EQ(resumed.records().at(kFieldOwner).frozen_at, 0u);
+    ASSERT_EQ(resumed.records().at(kFieldOwner).last_ticked, 31u);
+    EXPECT_EQ(resumed.foliage_completion(kFieldOwner), 31u);
+    // It is part of the saved bytes and survives a reload through world admission.
+    const auto saved = root.path() / "stamped-resume-save";
+    ASSERT_TRUE(session.SaveWorldStateTo(saved));
+    ASSERT_TRUE(session.LoadWorldStateFrom(saved)) << session.GetWorldOpenError();
+    const auto& reloaded = session.GetActiveRegionLedger();
+    EXPECT_EQ(reloaded.foliage_completion(kFieldOwner), 31u);
+    EXPECT_EQ(reloaded.records().at(kFieldOwner).frozen_at, 0u);
+    EXPECT_EQ(reloaded.records().at(kFieldOwner).last_ticked, 31u);
+}
+
 TEST(GameSessionHeadlessWorldTest, FoliageReplayAllowanceIsIndependentOfHostFrameBatching) {
     const HeadlessRoot root;
     JobSystem jobs;
@@ -19066,6 +19105,94 @@ TEST(GameSessionHeadlessWorldTest, PendingFoliageLoadRefusesBeforeAdoption) {
     EXPECT_EQ(session.WorldRevision(), revision);
     EXPECT_EQ(SavedPresetTestDiskBytes(input), disk);
     EXPECT_TRUE(session.SaveWorld());
+}
+
+// Which evidence of a completed foliage window the saved ledger carries.
+enum class StampEvidence {
+    kNone,
+    kPersisted,
+    kLegacyMatching
+};
+
+void CheckStampedHistoryLoad(StampEvidence evidence) {
+    SCOPED_TRACE(static_cast<int>(evidence));
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    EnableSnapshotSession(session, root, jobs);
+    ASSERT_TRUE(session.CreateWorld("Stamped history admission", "1337", "default"));
+    const auto owner = LongCadenceOwner();
+    const Luminumbra::Vec3 position{
+        static_cast<float>(owner.x * 512 + 8), 0, static_cast<float>(owner.z * 512 + 8)};
+    const WorldClock clock(40);
+    const std::uint64_t prior_tick = 2;
+    auto ledger = ScheduledFieldLedger(clock.tick(),
+                                       {{owner, RegionState::Reduced}},
+                                       {std::numeric_limits<std::uint64_t>::max(), 10000, 6});
+    {
+        auto& record =
+            const_cast<std::map<RegionKey, ActiveRegionRecord>&>(ledger.records()).at(owner);
+        record.first_active = 0;
+        record.last_ticked = prior_tick;
+        if (evidence == StampEvidence::kLegacyMatching) {
+            // An envelope that predates the stamp: a pending resume token plus a nonzero
+            // edit and foliage tick that agree with each other.
+            record.frozen_at = 3;
+            record.last_edit = clock.tick();
+            record.last_ticked = clock.tick();
+        }
+    }
+    if (evidence == StampEvidence::kPersisted) {
+        ledger.prepare_foliage_completions(std::array{owner}, clock);
+        ledger.commit_foliage_completions();
+    }
+    ASSERT_EQ(ledger.foliage_completion(owner).has_value(), evidence == StampEvidence::kPersisted);
+    entt::registry plants;
+    const auto plant = ClockTestPlant(plants, position);
+    plants.get<C::PlantGrowthComponent>(plant).last_tick =
+        evidence == StampEvidence::kPersisted ? clock.tick() : prior_tick;
+    std::uint64_t id = 0;
+    ASSERT_TRUE(ledger.allocate_persistent_id(id));
+    plants.emplace<C::PlantRegionComponent>(plant, id, owner.x, owner.z, prior_tick);
+    const auto input = root.path() / "stamped-history";
+    fs::create_directories(input);
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    clock.write_metadata(metadata);
+    const auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, true);
+    {
+        P::WorldSaveService::SaveFactsScope facts(input);
+        P::SaveTransaction transaction(
+            input, clock.tick(), {}, &P::WorldSaveService::member_digest);
+        std::vector<std::string> errors;
+        ASSERT_TRUE(transaction.begin(&errors));
+        ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
+            metadata.dump(), ledger, input, &errors));
+        ASSERT_TRUE(P::WorldSaveService::save_plant_entities(snapshot, input, &errors));
+        ASSERT_TRUE(P::WorldSaveService::finalize_indexed_envelope(input, &errors));
+        ASSERT_TRUE(transaction.commit(&errors));
+    }
+    const auto prepared =
+        GameSession::PrepareWorldState(session.CaptureWorldPreparationOptions(), input);
+    if (evidence != StampEvidence::kPersisted) {
+        // Without a persisted stamp the gap is past the replay budget. Matching edit and tick
+        // stamps of a ledger without the register are ordinary edits, not completion.
+        EXPECT_EQ(GameSession::WorldPreparationError(*prepared),
+                  "Pending foliage history cannot be loaded.");
+        EXPECT_FALSE(session.AdoptPreparedWorld(prepared));
+        return;
+    }
+    ASSERT_TRUE(GameSession::WorldPreparationError(*prepared).empty());
+    ASSERT_TRUE(session.AdoptPreparedWorld(prepared));
+    const auto& admitted = session.GetActiveRegionLedger();
+    ASSERT_TRUE(admitted.foliage_completion(owner));
+    EXPECT_EQ(*admitted.foliage_completion(owner), clock.tick());
+}
+
+TEST(GameSessionHeadlessWorldTest, WorldAdmissionHonorsPersistedAndLegacyCompletionEvidence) {
+    ASSERT_NO_FATAL_FAILURE(CheckStampedHistoryLoad(StampEvidence::kNone));
+    ASSERT_NO_FATAL_FAILURE(CheckStampedHistoryLoad(StampEvidence::kPersisted));
+    ASSERT_NO_FATAL_FAILURE(CheckStampedHistoryLoad(StampEvidence::kLegacyMatching));
 }
 } // namespace
 

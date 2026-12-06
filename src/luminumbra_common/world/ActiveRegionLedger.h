@@ -133,7 +133,8 @@ public:
     static constexpr std::size_t kHeaderBytes = 56;
     // Version 2 adds a u32 extension length and ascending TLVs: type 1 allocator (14 bytes),
     // type 2 digest projection (7 bytes), type 4 energy ages, type 5 water debt and
-    // type 6 completed work (each 10 + 16 bytes per owner). The original file cap is
+    // type 6 completed work, and v3 type 7 foliage completion stamps
+    // (each 10 + 16 bytes per owner). The original file cap is
     // unchanged; encode refuses when the records and extensions together exceed it.
     static constexpr std::size_t kMaxFileBytes =
         kHeaderBytes + kMaxRegions * kRecordBytes + 4 + 7 + 8;
@@ -235,7 +236,8 @@ public:
         const auto bytes = kHeaderBytes + m_records.size() * kRecordBytes + 8u + 4u + 7u +
                            (m_nextPersistentId == 1 ? 0u : 14u) +
                            extension_bytes(energy_ages().size()) + extension_bytes(count) +
-                           extension_bytes(completed_work().size());
+                           extension_bytes(completed_work().size()) +
+                           extension_bytes(m_foliageCompletions.size());
         if (count > kMaxRegions || bytes > kMaxFileBytes) {
             return false;
         }
@@ -317,13 +319,32 @@ public:
     // Publish prepared owners only after successful register preparation, on the same
     // owner thread. Transfers preallocated nodes; existing records stay untouched.
     void commit_owner_adoption() noexcept;
-    // Wake an edited owner, retaining matching materialized-completion stamps
-    // while frozen_at still identifies an unacknowledged resume.
+    // Wake an edited owner without publishing foliage completion.
     void mark_edited(RegionKey key, const WorldClock& clock);
-    // A materialized field edit advances last_ticked as well as last_edit.
+    // Only call after foliage materialization completes. Publishes its exclusive
+    // completion stamp (including tick zero), and advances last_ticked and last_edit.
+    // Validation/capacity/allocation failure leaves all live registers unchanged.
     // Thaw immediately so this stamp remains encodable; retain frozen_at until
     // the remaining resume consumers acknowledge their historical window.
     void mark_materialized_edit(RegionKey key, const WorldClock& clock);
+    // Stage completion stamps for the foliage windows that publish at clock.tick(), without
+    // touching any live register. Owners must be known, thawed records. Throws
+    // std::invalid_argument for an unknown/frozen owner or an unrepresentable tick and
+    // std::length_error when the stamps cannot be encoded. An empty span discards any
+    // earlier preparation. Refusal leaves every live register unchanged.
+    void prepare_foliage_completions(std::span<const RegionKey> owners, const WorldClock& clock);
+    // Publish the prepared stamps by transferring preallocated nodes. Retains the stamps
+    // after the resume acknowledgement; eviction drops them with their record.
+    void commit_foliage_completions() noexcept;
+    // Exclusive foliage completion evidence: only the persisted register. Matching
+    // last_edit/last_ticked stamps are ordinary edits and never count, including in ledgers
+    // written before the register existed (no earlier writer ever materialized a window).
+    [[nodiscard]] std::optional<std::uint64_t> foliage_completion(RegionKey key) const noexcept {
+        const auto found = m_foliageCompletions.find(key);
+        if (found == m_foliageCompletions.end())
+            return std::nullopt;
+        return found->second;
+    }
     // Wakes an existing Frozen record whose authority changed; never creates or alters others.
     void wake_frozen(RegionKey key) noexcept;
     void pin(RegionKey key, bool pinned, const WorldClock& clock);
@@ -383,18 +404,20 @@ private:
     bool any_frozen_history() const;
     bool inspect_frozen_history(const ActiveRegionRecord& record) noexcept;
     // Whether the combined envelope fits kMaxFileBytes with the proposed owner counts.
-    // Omitted completed owners and the allocator flag retain their current registers.
+    // Omitted completed/foliage owners and the allocator flag retain current registers.
     bool encodable_with_counts(std::size_t energy_owners,
                                std::size_t water_debts,
                                std::optional<std::size_t> completed_owners = std::nullopt,
                                bool allocator_advanced = false,
-                               std::optional<std::size_t> record_count = std::nullopt) const;
+                               std::optional<std::size_t> record_count = std::nullopt,
+                               std::optional<std::size_t> foliage_owners = std::nullopt) const;
     struct ScheduleScratch;
     std::shared_ptr<ScheduleScratch> m_scheduleScratch;
     struct EnergyPublication;
     // Derived scratch for sparse transactional energy publication.
     std::shared_ptr<EnergyPublication> m_energyPublication;
     std::map<RegionKey, std::uint64_t> m_completedWork;
+    std::map<RegionKey, std::uint64_t> m_foliageCompletions;
     EnergyAges m_energyAges;
     WaterDebts m_waterDebts;
     RegionSchedulerConfig m_config;
