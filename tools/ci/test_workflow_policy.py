@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_shell as shell
 import base_match
 import ctest_shards as shards
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 BASH = shell.bash_executable()
@@ -188,7 +189,7 @@ class WorkflowShellTests(unittest.TestCase):
         self.assertIn('[[ -n "$BASH_VERSION" ]] || { ci_bash_observe bash-version; exit 11; };', args[0][-1])
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
         self.assertTrue(kwargs["capture_output"])
-        self.assertEqual(kwargs["timeout"], 2)
+        self.assertEqual(kwargs["timeout"], shell.PROBE_TIMEOUT_SECONDS)
         self.assertNotIn("shell", kwargs)
 
     def test_windows_rejects_wsl_collision_and_tries_git_siblings(self):
@@ -260,7 +261,7 @@ class WorkflowShellTests(unittest.TestCase):
             result = run_bash_script(script, executable=shell.bash_executable(),
                                     arguments=("C:/directory with spaces/file", 'a "quote"', ""),
                                     cwd=root, env=dict(os.environ, CONTRACT_VALUE="kept"),
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
             self.assertEqual(result.stdout, "contract passed\n")
             self.assertEqual(result.stderr, "")
@@ -284,16 +285,16 @@ class WorkflowShellTests(unittest.TestCase):
                 moved = path.with_suffix(".moved")
                 path.rename(moved)
                 moved.rename(path)
-                self.assertEqual(kwargs, dict(capture_output=True, timeout=10))
+                self.assertEqual(kwargs, dict(capture_output=True, timeout=HANG_GUARD_SECONDS))
                 if isinstance(response, Exception):
                     raise response
                 return response
             with self.subTest(response=response), patch.object(subprocess, "run", side_effect=launch):
                 if isinstance(response, Exception):
                     with self.assertRaises(type(response)):
-                        run_bash_script(script, capture_output=True, timeout=10)
+                        run_bash_script(script, capture_output=True, timeout=HANG_GUARD_SECONDS)
                 else:
-                    self.assertIs(run_bash_script(script, capture_output=True, timeout=10), response)
+                    self.assertIs(run_bash_script(script, capture_output=True, timeout=HANG_GUARD_SECONDS), response)
             self.assertEqual(len(paths), 1)
             self.assertFalse(paths[0].parent.exists())
 
@@ -402,7 +403,7 @@ class WorkflowShellDiagnosticTests(unittest.TestCase):
                 self.assertIn(f"candidate[{index}]={candidate!r}", message)
                 self.assertIn(f"candidate[{index}].probe.returncode=1", message)
                 self.assertEqual(call.args[0][0], candidate)
-                self.assertEqual(call.kwargs["timeout"], 2)
+                self.assertEqual(call.kwargs["timeout"], shell.PROBE_TIMEOUT_SECONDS)
                 self.assertIn('[[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin ]] || { ci_bash_observe ostype; exit 12; };', call.args[0][-1])
 
     def test_validation_failures_name_the_last_stage_without_extra_checks_or_fallback(self):
@@ -485,7 +486,7 @@ class WorkflowShellDiagnosticTests(unittest.TestCase):
                     self.assertIn("candidate[0].errno=5", message)
                     self.assertIn("candidate[0].winerror=193", message)
                 run.assert_called_once()
-                self.assertEqual(run.call_args.kwargs["timeout"], 2)
+                self.assertEqual(run.call_args.kwargs["timeout"], shell.PROBE_TIMEOUT_SECONDS)
 
     def test_failure_bounds_apply_before_formatting_all_context_candidates_and_output(self):
         huge = "\U0001f600\n\x1b" * 100000
@@ -611,7 +612,7 @@ class WorkflowShellDiagnosticTests(unittest.TestCase):
                     which.assert_not_called()
                     run.assert_called_once()
                     self.assertEqual(run.call_args.args[0][0], candidate)
-                    self.assertEqual(run.call_args.kwargs["timeout"], 2)
+                    self.assertEqual(run.call_args.kwargs["timeout"], shell.PROBE_TIMEOUT_SECONDS)
                     stdout.write.assert_not_called()
                     stderr.write.assert_not_called()
 
@@ -1090,14 +1091,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 with self.subTest(mode=mode):
                     result = run_bash_script(stub + script, env=dict(os.environ, MODE=mode, OBJECT=object_id,
                         HEAD_SHA="a" * 40, RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(ROOT)),
-                        capture_output=True, text=True, timeout=10)
+                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertEqual(result.stdout, "checked" if mode in ("ok", "ignored", "checker-error") else "")
             for sha in ("", "main", "a" * 39, "a" * 41, "g" * 40, "$(exit 0)", "a" * 40 + "\n"):
                 with self.subTest(sha=sha):
                     result = run_bash_script(stub + script, env=dict(os.environ, MODE="ok", OBJECT=object_id,
                         HEAD_SHA=sha, RUNNER_TEMP=directory, GITHUB_WORKSPACE=str(ROOT)),
-                        capture_output=True, text=True, timeout=10)
+                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
 
@@ -1373,7 +1374,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
 
             def git(*arguments):
                 result = subprocess.run(["git", *arguments], cwd=directory, env=env,
-                                        capture_output=True, timeout=10)
+                                        capture_output=True, timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 return result.stdout
 
@@ -1404,13 +1405,13 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             sentinel.write_bytes(b"keep\r\n")
             git("diff-files", "--quiet", "--", "worlds/atlas/presets-rev6/*.json")
             result = run_bash_script(old_refresh, cwd=directory, env=env,
-                                     capture_output=True, timeout=10)
+                                     capture_output=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 0, result.stderr)
             for name, raw in expected.items():
                 self.assertEqual((preset_dir / name).read_bytes(), raw.replace(b"\n", b"\r\n"))
             git("diff-files", "--quiet", "--", "worlds/atlas/presets-rev6/*.json")
             result = run_bash_script(refresh_script, cwd=directory, env=env,
-                                     capture_output=True, timeout=10)
+                                     capture_output=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 0, result.stderr)
             for name, raw in expected.items():
                 self.assertEqual((preset_dir / name).read_bytes(), raw, name)
@@ -1421,17 +1422,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 if failed == "xargs":
                     refusal = 'xargs() { return 7; }\n'
                 result = run_bash_script(refusal + refresh_script, cwd=directory, env=env,
-                                         capture_output=True, timeout=10)
+                                         capture_output=True, timeout=HANG_GUARD_SECONDS)
                 self.assertNotEqual(result.returncode, 0, failed)
             # Missing tracked files are restored, and an empty selection succeeds.
             result = run_bash_script(refresh_script, cwd=directory, env=env,
-                                     capture_output=True, timeout=10)
+                                     capture_output=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 0, result.stderr)
             for name, raw in expected.items():
                 self.assertEqual((preset_dir / name).read_bytes(), raw, name)
             git("rm", "-q", "-r", "-f", "--", "worlds/atlas/presets-rev6")
             result = run_bash_script(refresh_script, cwd=directory, env=env,
-                                     capture_output=True, timeout=10)
+                                     capture_output=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(sentinel.read_bytes(), b"keep\r\n")
         for job_id, job in jobs(reusable).items():
@@ -1485,13 +1486,13 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 execute = ('\nshim_path="$(tail -n 1 "$GITHUB_PATH")"\n'
                            'export PATH="$(cygpath -u "$shim_path"):$PATH"\n'
                            'python3 "argument with spaces" \'literal $value;\'\n')
-                result = run_bash_script(conversion + script + execute, env=environment, capture_output=True, timeout=10)
+                result = run_bash_script(conversion + script + execute, env=environment, capture_output=True, timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), [b"argument with spaces", b"literal $value;"])
                 for refusal in ('cygpath() { return 1; }\n', 'mktemp() { return 1; }\n'):
                     (root / "path").unlink()
                     refused = run_bash_script(conversion + refusal + script, env=environment,
-                                              capture_output=True, timeout=10)
+                                              capture_output=True, timeout=HANG_GUARD_SECONDS)
                     self.assertNotEqual(refused.returncode, 0)
                     self.assertFalse((root / "path").exists())
                     # Keep the next failure independent without deleting an open file on Windows.
@@ -1892,7 +1893,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     summary.write_text("")
                     result = run_bash_script(textwrap.dedent(stubs) + script, env=dict(
                         os.environ, GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary),
-                        TEST_BYTES=str(size), FAIL_STAGE=failure), capture_output=True, text=True, timeout=10)
+                        TEST_BYTES=str(size), FAIL_STAGE=failure), capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     if failure != "none":
                         self.assertNotEqual(result.returncode, 0)
                         self.assertEqual(output.read_text(), "")
@@ -2018,7 +2019,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Standalone Python contracts run separately from the GCC shards.
-            "linux": "efe82135778139db6fc4eadc2f70a5afde6ad8fb55d488fc39d8c44a6672911f",
+            "linux": "a3987ccd0d2ac66a7f3e0a60d6f76fe3422300f9f0b5624c268b2b21900545b0",
             "gns-compile-probe": "526ac5338e887912d62da8f29aea39ff6869e9d313a9cf00cdc5b4c64d452d40",
             "diligent-rhi": "2701e961c96d0ed1334fd2c90062af8d636bc3f827cdfa1e95b9dc5a6fa4e13c",
             "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
@@ -2037,8 +2038,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "7d9390c04323d060602c7a6c37bf22bfb8fd7809135f536b6c26e4df1ef05245",
-            "windows-ucrt64": "0ae474df3586baed030dc5494ff59d9a91669ae94521f2d786410f80a2cba728",
+            "windows-msvc": "625571491049c6ecaf1cd96d9e6673488f23957c7935891999c44daaee40313f",
+            "windows-ucrt64": "0331d341ce4437220c318a8a6defe25609a3bc6e24ce6bab6f88cff6a91cb5d9",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -2206,7 +2207,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                             env=dict(os.environ, CI_EVENT_NAME=event, CI_PR_DRAFT=draft),
                             capture_output=True,
                             text=True,
-                            timeout=10,
+                            timeout=HANG_GUARD_SECONDS,
                         )
                         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                         if expected:
@@ -2360,7 +2361,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                             script,
                             env=dict(os.environ, NEEDS_CPP=cpp, ASAN_SHARD_RESULT="skipped",
                                      CI_PATHS_RESULT="success", GITHUB_STEP_SUMMARY=(Path(directory) / "summary").as_posix()),
-                            capture_output=True, text=True, timeout=10)
+                            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                         self.assertEqual(process.returncode == 0,
                                          cpp == "false" and fast in ("success", "skipped"), process.stderr)
 
@@ -2631,7 +2632,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                GITHUB_OUTPUT=output.as_posix(), FAKE_BASE_SCRIPT=base.as_posix(),
                                FAKE_PYTHON=Path(sys.executable).as_posix())
                     result = run_bash_script(fixtures + script,
-                                            env=env, capture_output=True, text=True, timeout=10)
+                                            env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
                     self.assertEqual(actual, fallback if full else light)
@@ -2724,7 +2725,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 with self.subTest(job=job_id, path=path), tempfile.TemporaryDirectory() as directory:
                     result = run_bash_script(script, flags=("-e",),
                                             cwd=directory, env=dict(os.environ, CI_PYTHON_EXECUTABLE=path),
-                                            capture_output=True, text=True, timeout=10)
+                                            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stderr, "")
                     arguments = result.stdout.split("\0")[:-1]
@@ -2840,7 +2841,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     result = run_bash_script(
                         prepare,
                         cwd=root, env=dict(os.environ, CI_QUALIFICATION=full),
-                        capture_output=True, text=True, timeout=10)
+                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode == 0, missing is None, result.stderr)
                     if missing is None:
                         for filename in ("ctest-discovery.json", "netsoak.junit.xml"):
@@ -2859,7 +2860,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     script = re.sub(r"\$\{\{.*?\}\}", "1", script)
                     with self.subTest(workflow=filename, job=job_id, step=step.splitlines()[0]):
                         result = run_bash_script(script, flags=("-n",),
-                                                capture_output=True, text=True, timeout=10)
+                                                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_inventory_floors_only_defer_the_reviewed_two_cases_in_every_profile(self):
@@ -2878,7 +2879,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 with self.subTest(job=job, needs_heavy=needs_heavy):
                     result = run_bash_script(
                         'python3() { printf "%s\\n" "$@"; }\n' + script,
-                        env=dict(os.environ, CI_NEEDS_HEAVY=needs_heavy), capture_output=True, text=True, timeout=10)
+                        env=dict(os.environ, CI_NEEDS_HEAVY=needs_heavy), capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     arguments = result.stdout.splitlines()
                     expected = str(floor - 2 if needs_heavy == "false" else floor)
@@ -3072,7 +3073,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                         (source / "producer").write_text(str(attempt), encoding="utf-8")
                 result = run_bash_script(
                     prepare,
-                    cwd=root, capture_output=True, text=True, timeout=10)
+                    cwd=root, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 for _, (attempt, shard) in selected.items():
                     producer = root / f"build/asan-shards/shard-{shard}/producer"
@@ -3152,7 +3153,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                             if admitted and invalid:
                                 process = run_bash_script(
                                     value(refusal, "run", 8), flags=("-e",),
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                                 self.assertNotEqual(process.returncode, 0)
             # Re-evaluate admission after each actual step, including download,
             # validation and uploads. A completed early guard offers no protection.
@@ -3274,7 +3275,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                     env=dict(os.environ, NEEDS_CPP=cpp, ASAN_SHARD_RESULT=result,
                                              CI_PATHS_RESULT=classification,
                                              GITHUB_STEP_SUMMARY=(Path(directory) / "summary").as_posix()),
-                                    capture_output=True, text=True, timeout=10,
+                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
                                 )
                                 accepted = not cancelled and classification == "success" and (
                                     result == "success" or (classification == "success" and
@@ -3298,7 +3299,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertIsNone(value(gate, "continue-on-error", 8))
                 self.assertLess(aggregate.index(refusal), aggregate.index(gate))
                 result = run_bash_script(
-                    value(refusal, "run", 8), capture_output=True, text=True, timeout=10)
+                    value(refusal, "run", 8), capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Aggregate dependencies did not pass", result.stderr)
 
@@ -3419,7 +3420,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
             self.assertIsNone(value(refusal, "continue-on-error", 8))
             # This must be an unconditional failure whenever the refusal runs.
             process = run_bash_script(
-                value(refusal, "run", 8), capture_output=True, text=True, timeout=10,
+                value(refusal, "run", 8), capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
             )
             self.assertNotEqual(process.returncode, 0, process.stdout + process.stderr)
             for cancelled in (False, True):
@@ -3575,7 +3576,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
                 path = Path(directory) / f"{job_id}.sh"
                 write_bash_script(path, "\n".join(driver) + "\n")
                 process = subprocess.run([BASH, "--noprofile", "--norc", path.as_posix()],
-                                         cwd=directory, capture_output=True, text=True, timeout=10)
+                                         cwd=directory, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
                 observed = process.stdout.splitlines()
                 self.assertEqual(len(observed), sum(len(key[-1]) for key in observations))
@@ -4640,7 +4641,7 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
                     self.assertIn(action, output.getvalue())
             api_path.write_text(json.dumps({"total_count": 1, "workflow_runs": [self.base_run("main")]}), encoding="utf-8")
             process = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools/ci/base_match.py"), *argv],
-                                     capture_output=True, text=True, timeout=5)
+                                     capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
             self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
             for payload in ("{", "null", "{}", json.dumps(self.base_event(base="devel")["pull_request"])):
                 pr_path.write_text(payload, encoding="utf-8")
@@ -4852,7 +4853,8 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
             result = run_bash_script(fake + script, env=environment, capture_output=True, text=True)
             self.assertEqual(result.returncode, exit_status, result.stderr)
             arguments = result.stdout.splitlines()
-            self.assertEqual(arguments.count("--source-only"), int(source_only == "true"))
+            # Whatever the environment says, the verifier is never downgraded to source-only.
+            self.assertNotIn("--source-only", arguments)
             for flag, expected in (("--repo", "owner/repo"), ("--tag", "v1.2.3"),
                                    ("--expected-commit", "a" * 40),
                                    ("--python", "verification space/sbom-validator/Scripts/python.exe"),
@@ -4864,9 +4866,9 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         entries = steps(verify)
         check = next(step for step in entries if "tools/release/verify_release.py" in (value(step, "run", 8) or ""))
         self.assertIsNone(value(check, "continue-on-error", 8))
-        self.assertIn("--source-only", check)
-        self.assertIn("SOURCE_ONLY: ${{ vars.ENABLE_BINARY_RELEASES != 'true' }}", check)
-        self.assertIn('"$SOURCE_ONLY" = true', check)
+        # The verifier always runs in its strict default mode, which requires both binary packages.
+        self.assertNotIn("--source-only", check)
+        self.assertNotIn("SOURCE_ONLY", check)
         upload = next(step for step in entries if "uses: actions/upload-artifact@" in step)
         self.assertEqual(value(upload, "if", 8), "${{ always() }}")
         for pin in ("verify-report.json", "if-no-files-found: error", "retention-days: 90",
@@ -5282,7 +5284,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 script = value(step, "run", 8)
                 self.assertTrue(script.startswith("set -euo pipefail"))
                 result = subprocess.run([BASH, "--noprofile", "--norc", "-n"], input=script,
-                                        text=True, capture_output=True, check=False, timeout=10)
+                                        text=True, capture_output=True, check=False, timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
 
     def test_least_privilege_and_secret_boundary(self):
@@ -5446,7 +5448,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                                       'set -euo pipefail\nevidence=()\nurl=https://github.com/owner/repository/actions/runs/123\n'
                                       + script + '\nprintf "%s\\n" "${evidence[@]}"\n'],
                                      cwd=ROOT, env=environment, text=True, capture_output=True,
-                                     check=False, timeout=10)
+                                     check=False, timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual("owner-native-windows-smoke=" in run.stdout, accepted, run)
 
@@ -5576,7 +5578,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "b47f1cb873945ab6e147dd71c7f1c35ff24002d32d714b55e33ae74da6721a94")
+                         "ec59d87e6eff464bfaa6e6fafb90dc59b0502e4c1a043356200ce5f948692674")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -5847,32 +5849,82 @@ class WorkflowNativeRecordAttestationPolicyTests(unittest.TestCase):
                               else '--repository "${GITHUB_REPOSITORY}"', job)
 
 
+class ReleaseBinaryPackagesFailClosedTests(unittest.TestCase):
+    """Every release must ship Windows and Linux binaries; no variable may skip them."""
+
+    WORKFLOWS = ("release.yml", "release-cut.yml", "verify-release.yml")
+
+    def read(self, name):
+        return (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+
+    def test_no_workflow_consults_the_binary_release_variable(self):
+        for name in sorted(path.name for path in (ROOT / ".github/workflows").glob("*.yml")):
+            text = self.read(name)
+            with self.subTest(workflow=name):
+                self.assertNotRegex(text, r"vars\.ENABLE_BINARY_RELEASES")
+                # The CMake cache option -DENABLE_BINARY_RELEASES=ON/OFF is a different switch.
+                self.assertEqual([line for line in text.splitlines()
+                                  if "ENABLE_BINARY_RELEASES" in line and "-DENABLE_BINARY_RELEASES=" not in line],
+                                 [])
+
+    def test_binary_jobs_have_no_skip_condition_and_stay_on_hosted_runners(self):
+        release_jobs = jobs(self.read("release.yml"))
+        expected = {"binary-linux": "ubuntu-24.04", "binary-windows": "windows-2025",
+                    "publish-binaries": "ubuntu-24.04"}
+        for name, runner in expected.items():
+            with self.subTest(job=name):
+                self.assertIn(name, release_jobs)
+                job = release_jobs[name].split("\n    steps:", 1)[0]
+                self.assertIsNone(value(job, "if", 4), "a binary job must not be conditional")
+                self.assertEqual(value(job, "runs-on", 4), runner)
+        self.assertEqual(value(release_jobs["publish-binaries"], "needs", 4),
+                         "[source, binary-linux, binary-windows]")
+
+    def test_publish_requires_every_binary_job_to_succeed(self):
+        shell = jobs(self.read("release-cut.yml"))["publish"].split("        run: |\n", 1)[1]
+        loop = shell[shell.index("for job in "):shell.index("\n          done\n")]
+        for name in ("Signed source release", "Dormant binary package / Linux",
+                     "Dormant binary package / Windows", "Publish enabled binary packages"):
+            self.assertIn(f'"{name}"', loop)
+        # The only accepted conclusion is success: no skipped-job exemption remains.
+        self.assertNotIn("skipped", loop)
+        self.assertEqual(loop.count("continue"), 1)
+        self.assertIn("test \"$result\" = success; then continue; fi", loop)
+
+    def test_verify_release_never_downgrades_to_source_only(self):
+        self.assertNotIn("--source-only", self.read("verify-release.yml"))
+        self.assertNotIn("SOURCE_ONLY", self.read("verify-release.yml"))
+
+    def test_release_job_names_match_the_publish_gate(self):
+        release_jobs = jobs(self.read("release.yml"))
+        names = {value(job.split("\n    steps:", 1)[0], "name", 4) for job in release_jobs.values()}
+        self.assertTrue({"Signed source release", "Dormant binary package / Linux",
+                         "Dormant binary package / Windows", "Publish enabled binary packages"} <= names)
+
+
 class ReleaseCutRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
 
     def exercise(self, existing="101\tcompleted\tfailure", published=False, dispatched="303",
-                 dispatch_error=False, list_error=False, watch_error=False, resume=True, publish_id=None):
-        cut = value(steps(jobs(self.workflow)["cut"])[-1], "run", 8)
+                 dispatch_error=False, list_error=False, watch_error=False, resume=True, publish_id=None,
+                 other_releases=0, page_failure=False, decision=None, download_error=False):
+        blocks = jobs(self.workflow)
+        state = value(steps(blocks["resume-state"])[0], "run", 8)
+        download = value(steps(blocks["resume"])[0], "run", 8)
+        build = value(steps(blocks["resume"])[1], "run", 8)
+        cut = value(steps(blocks["cut"])[-1], "run", 8)
         cut = cut[cut.index("dispatch=true"):]
-        publish = value(steps(jobs(self.workflow)["publish"])[0], "run", 8)
-        stub = r'''
+        publish = value(steps(blocks["publish"])[0], "run", 8)
+        stub = r"""
             git() {
-              case "$1" in
-                fetch) return 0 ;;
-                show) cat "$REAL_HELPER" ;;
-                *) echo "Unexpected git call: $*" >&2; return 2 ;;
-              esac
+              echo "Unexpected git call: $*" >&2
+              return 2
             }
             gh() {
               case "$1 $2" in
-                "release list")
-                  if test "$PUBLISHED" = true; then
-                    printf '[{"tagName":"%s","isDraft":false}]\n' "$TAG"
-                  else
-                    printf '[{"tagName":"%s","isDraft":true}]\n' "$TAG"
-                  fi ;;
+                "release list") echo "Capped release list is not allowed." >&2; return 2 ;;
                 "release view")
                   if test "$PUBLISHED" = true; then echo false; else echo true; fi ;;
                 "run list")
@@ -5894,29 +5946,81 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                 "run watch")
                   echo "WATCH $3" >> "$CALLS"
                   test "$WATCH_ERROR" = false ;;
-                "api --paginate") echo success ;;
+                "api -H")
+                  # The helper download: the devel branch, through the contents API.
+                  test "$DOWNLOAD_ERROR" = false || return 1
+                  [[ "$4" == "repos/owner/repo/contents/tools/release/release_cut.py?ref=refs/heads/devel" ]] || return 2
+                  cat "$REAL_HELPER" ;;
+                "api --paginate")
+                  if [[ "$3" == "repos/owner/repo/releases?per_page=100" ]]; then
+                    # Emulate gh: apply --jq to every REST page in turn; a failing later
+                    # page exits non-zero after the earlier pages were already printed.
+                    [[ "$4" == --jq ]] || return 2
+                    while IFS= read -r page; do
+                      if test "$page" = FAIL; then return 1; fi
+                      printf '%s\n' "$page" | jq -c "$5" || return 1
+                    done <<< "$RELEASE_PAGES"
+                  else echo success; fi ;;
                 "release edit") echo PUBLISH >> "$CALLS" ;;
                 *) echo "Unexpected gh call: $*" >&2; return 2 ;;
               esac
             }
             sleep() { echo UNEXPECTED_SLEEP >&2; return 2; }
-        '''
+        """
         with tempfile.TemporaryDirectory(prefix="release recovery ") as directory:
             root = Path(directory)
-            output, calls = root / "output", root / "calls"
-            output.touch()
+            calls = root / "calls"
             calls.touch()
-            env = {**os.environ, "EXISTING": existing, "PUBLISHED": str(published).lower(),
+
+            def run_step(script, outputs, extra_env=None, preface=""):
+                outputs.touch()
+                return run_bash_script(textwrap.dedent(stub) + "\nPHASE=cut\n" + preface + script,
+                                       capture_output=True, text=True,
+                                       env={**env, "GITHUB_OUTPUT": outputs.as_posix(), **(extra_env or {})})
+
+            def read_outputs(path):
+                return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+
+            # REST release pages, newest first, 100 per page. The target is the oldest entry,
+            # far beyond any 200-entry cap; a failing page follows it when requested.
+            rest = [dict(tag_name=f"v0.1.{number}", draft=False) for number in range(other_releases)]
+            rest.append(dict(tag_name="v0.3.2-rc.1", draft=not published, name="the target"))
+            pages = [json.dumps(rest[start:start + 100]) for start in range(0, len(rest), 100)]
+            env = {**os.environ, "RELEASE_PAGES": "\n".join(pages + (["FAIL"] if page_failure else [])),
+                   "EXISTING": existing, "PUBLISHED": str(published).lower(),
                    "DISPATCHED": dispatched, "DISPATCH_ERROR": str(dispatch_error).lower(),
                    "LIST_ERROR": str(list_error).lower(), "WATCH_ERROR": str(watch_error).lower(),
-                   "GITHUB_OUTPUT": output.as_posix(), "CALLS": calls.as_posix(),
+                   "DOWNLOAD_ERROR": str(download_error).lower(), "CALLS": calls.as_posix(),
                    "RUNNER_TEMP": root.as_posix(), "REAL_HELPER": (ROOT / "tools/release/release_cut.py").as_posix(),
                    "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_REPOSITORY": "owner/repo",
-                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40, "ENABLE_BINARY_RELEASES": "false"}
-            result = run_bash_script(textwrap.dedent(stub) + f'\nresume={str(resume).lower()}\nPHASE=cut\n' + cut,
-                                     env=env, capture_output=True, text=True)
-            selected = next((line.split("=", 1)[1] for line in output.read_text().splitlines()
-                             if line.startswith("run_id=")), "")
+                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40}
+            cut_env = {"BUILD_ACTION": "", "RESUME_RUN_ID": "", "MISSING_DRAFT": ""}
+            result = None
+            if resume:
+                # The resume jobs, in order: state, helper download, decision. Each step gets only
+                # the environment its job declares, with the outputs of the earlier jobs.
+                result = run_step(state, root / "state-output")
+                if result.returncode == 0:
+                    state_output = read_outputs(root / "state-output")
+                    downloaded = run_step(download, root / "download-output")
+                    result = subprocess.CompletedProcess(downloaded.args, downloaded.returncode, "",
+                                                         result.stderr + downloaded.stderr)
+                if result.returncode == 0:
+                    built = run_step(build, root / "build-output", {
+                        "RELEASES": state_output["releases"], "EXISTING_RUN": state_output["existing"],
+                        "RUN_LIST_FAILED": state_output["run_list_failed"]})
+                    result = subprocess.CompletedProcess(built.args, built.returncode, "",
+                                                         result.stderr + built.stderr)
+                    outputs = read_outputs(root / "build-output")
+                    cut_env = {"BUILD_ACTION": outputs.get("build_action", ""),
+                               "RESUME_RUN_ID": outputs.get("run_id", ""),
+                               "MISSING_DRAFT": outputs.get("missing_draft", "")}
+            cut_env.update(decision or {})
+            selected = ""
+            if result is None or result.returncode == 0:
+                result = run_step(cut, root / "output", cut_env, f"\nresume={str(resume).lower()}\n")
+                selected = next((line.split("=", 1)[1] for line in (root / "output").read_text().splitlines()
+                                 if line.startswith("run_id=")), "")
             if result.returncode == 0:
                 result = run_bash_script(textwrap.dedent(stub) + '\nPHASE=publish\n' + publish,
                                          env={**env, "RELEASE_RUN_ID": selected if publish_id is None else publish_id},
@@ -5941,9 +6045,9 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                 self.assertEqual((calls, selected), (["WATCH 202", "PUBLISH"], "202"))
 
     def test_published_release_ignores_failed_runs(self):
-        result, calls, _ = self.exercise(published=True, list_error=True)
+        result, calls, selected = self.exercise(published=True, list_error=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, [])
+        self.assertEqual((calls, selected), ([], ""))
 
     def test_missing_run_dispatches_and_two_failures_then_success_recovers(self):
         for existing in ("", "101\tcompleted\tfailure", "202\tcompleted\tfailure", "303\tcompleted\tsuccess"):
@@ -5960,6 +6064,7 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
         for change in (dict(existing="101"), dict(existing="101\tunknown\tunknown"),
                        dict(existing="null\tcompleted\tsuccess"), dict(existing="101\tcompleted"),
                        dict(existing="101\tcompleted\tsuccess\textra"), dict(list_error=True),
+                       dict(existing="101\tcompleted\tsuccess\n202\tcompleted\tfailure"),
                        dict(dispatched=""), dict(dispatched="null"), dict(dispatched="303\n909"),
                        dict(dispatch_error=True), dict(watch_error=True),
                        dict(publish_id=""), dict(publish_id="null"), dict(publish_id="303\n909")):
@@ -5967,6 +6072,102 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                 result, calls, _ = self.exercise(**change)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("PUBLISH", calls)
+
+    def test_resume_sees_a_target_release_beyond_any_capped_listing(self):
+        # 250 newer releases precede the target, so a 200-entry cap would not see it.
+        for published, expected in ((False, ["WATCH 202", "PUBLISH"]), (True, [])):
+            with self.subTest(published=published):
+                result, calls, selected = self.exercise("202\tcompleted\tsuccess", published=published,
+                                                        other_releases=250)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, expected)
+                self.assertEqual(selected, "202" if not published else "")
+        # A draft older than the cap is not "absent": its successful run is reused, not rebuilt.
+        result, calls, _ = self.exercise("202\tcompleted\tsuccess", other_releases=250)
+        self.assertNotIn("DISPATCH", calls)
+
+    def test_incomplete_release_lookup_refuses_to_dispatch(self):
+        for change in (dict(page_failure=True, other_releases=250), dict(page_failure=True),
+                       dict(page_failure=True, existing=""),
+                       dict(page_failure=True, existing="202\tcompleted\tfailure")):
+            with self.subTest(change=change):
+                result, calls, selected = self.exercise(**change)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Could not read release resumption inputs; refusing to dispatch.", result.stderr)
+                self.assertNotIn("Capped release list", result.stderr)
+                self.assertEqual((calls, selected), ([], ""))
+
+    def test_release_lookup_is_complete_and_never_capped(self):
+        state = value(steps(jobs(self.workflow)["resume-state"])[0], "run", 8)
+        lookup = state[:state.index("run_list_failed=false")]
+        self.assertIn('gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100"', lookup)
+        self.assertNotIn("gh release list", self.workflow.split("  resume-state:\n", 1)[1].split("  publish:\n", 1)[0])
+        self.assertNotIn("--limit", lookup)
+        self.assertNotRegex(lookup, r"releases/tags/")
+        # The lookup is one of the refusing inputs, ahead of the run lookup and any decision.
+        self.assertLess(lookup.index("gh api --paginate"), lookup.index("refusing to dispatch"))
+        self.assertLess(lookup.index("refusing to dispatch"), state.index("gh run list"))
+
+    def test_devel_helper_runs_only_in_the_job_without_credentials(self):
+        blocks = jobs(self.workflow)
+        for name in ("resume-state", "cut", "promote", "publish"):
+            with self.subTest(job=name):
+                self.assertNotIn("python3", blocks[name])
+        # Every python3 line anywhere in the credential-bearing jobs would be in a scrubbed environment.
+        for name in ("resume", "cut", "promote", "publish"):
+            with self.subTest(job=name):
+                for line in blocks[name].splitlines():
+                    if "python3" in line and not line.lstrip().startswith("#"):
+                        self.assertIn('env -i PATH="$PATH" python3 -I -B', line)
+        resume = blocks["resume"]
+        header = resume.split("    steps:\n", 1)[0]
+        self.assertNotIn("environment:", header)
+        self.assertNotRegex(header, r": write\b")
+        self.assertIn("permissions:\n      contents: read\n", header)
+        self.assertNotIn("secrets.", resume)
+        self.assertNotIn("persist-credentials", resume)
+        download, build = steps(resume)
+        # The step that runs the helper holds no token; the token step runs nothing it downloaded.
+        self.assertNotRegex(build, r"GH_TOKEN|GITHUB_TOKEN|github\.token|RELEASE_SIGNING_KEY|RELEASE_PR_TOKEN|secrets\.")
+        self.assertNotIn("python3", download)
+        self.assertEqual(sorted(re.findall(r"^          (\w+):", build.split("        env:\n", 1)[1].split("        run:", 1)[0],
+                                           re.MULTILINE)),
+                         ["EXISTING_RUN", "RELEASES", "RUN_LIST_FAILED", "TAG"])
+        invocations = [line for line in value(build, "run", 8).splitlines()
+                       if "python3" in line and not line.lstrip().startswith("#")]
+        self.assertEqual(len(invocations), 2)
+        for line in invocations:
+            self.assertIn('env -i PATH="$PATH" python3 -I -B "$helper" resume-build', line)
+            self.assertNotRegex(line, r"RELEASE_SIGNING_KEY|GH_TOKEN|RELEASE_PR_TOKEN")
+        # The signing key and the write token live only in the cut job, which downloads and runs nothing.
+        cut = blocks["cut"]
+        self.assertIn("RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}", cut)
+        self.assertNotIn("release_cut.py", cut)
+        self.assertNotRegex(cut, r"git show refs/remotes/|/contents/|curl|wget")
+        self.assertNotIn("RELEASE_SIGNING_KEY", blocks["resume-state"] + resume)
+        self.assertEqual(self.workflow.count("tools/release/release_cut.py?ref=refs/heads/devel"), 1)
+
+    def test_cut_accepts_only_the_closed_set_of_resume_decisions(self):
+        for decision in (dict(BUILD_ACTION=""), dict(BUILD_ACTION="other"), dict(BUILD_ACTION="Published"),
+                         dict(BUILD_ACTION="reuse\ndispatch"), dict(MISSING_DRAFT=""), dict(MISSING_DRAFT="yes"),
+                         dict(BUILD_ACTION="reuse", RESUME_RUN_ID=""), dict(BUILD_ACTION="reuse", RESUME_RUN_ID="0"),
+                         dict(BUILD_ACTION="reuse", RESUME_RUN_ID="12x")):
+            with self.subTest(decision=decision):
+                result, calls, selected = self.exercise(decision=decision)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((calls, selected), ([], ""))
+        # A published answer ends the step with no run ID and no dispatch, as the publish job expects.
+        result, calls, selected = self.exercise(published=True, decision=dict(BUILD_ACTION="published"))
+        self.assertEqual((result.returncode, calls, selected), (0, [], ""))
+        # Reusing a run is accepted only with a numeric run ID, and dispatches nothing.
+        result, calls, selected = self.exercise(decision=dict(BUILD_ACTION="reuse", RESUME_RUN_ID="404"))
+        self.assertEqual((result.returncode, calls, selected), (0, ["WATCH 404", "PUBLISH"], "404"))
+
+    def test_helper_download_failure_refuses_before_any_decision(self):
+        result, calls, selected = self.exercise(download_error=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not read release resumption inputs; refusing to dispatch.", result.stderr)
+        self.assertEqual((calls, selected), ([], ""))
 
     def test_cut_output_is_wired_to_publish_without_a_latest_run_lookup(self):
         blocks = jobs(self.workflow)
@@ -6010,6 +6211,222 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                 self.assertEqual(actions, [f"action={expected}"] if expected else [])
 
 
+MUTABLE_HELPER_INTERPRETERS = re.compile(r"^(?:python[\d.]*|bash|sh|dash|node|ruby|perl|pwsh|source|\.)$")
+SECRET_REFERENCE = re.compile(r"secrets\.|github\.token")
+TOKEN_NAMES = re.compile(r"RELEASE_SIGNING_KEY|RELEASE_PR_TOKEN|GH_TOKEN|GITHUB_TOKEN")
+SIMPLE_ASSIGNMENT = re.compile(r"(\w+)=(?:\"([^\"]*)\"|'([^']*)'|(\S*))")
+FETCHED_FILE_WRITERS = (
+    # A blob of another ref (git show REF:PATH > FILE), a contents API download, a curl or wget download.
+    r"\bgit\s+(?:show|cat-file\s+(?:-p|blob))\s+[^\s>]+:[^\s>]*[^>]*?>\s*(\"[^\"]+\"|\S+)",
+    r"\bgh\s+api\b[^>|]*?/contents/[^>|]*>\s*(\"[^\"]+\"|\S+)",
+    r"\b(?:curl|wget)\b[^>|]*>\s*(\"[^\"]+\"|\S+)",
+    r"\bcurl\b[^|;]*?\s(?:-o|--output)\s+(\"[^\"]+\"|\S+)",
+    r"\bwget\b[^|;]*?\s(?:-O|--output-document)\s+(\"[^\"]+\"|\S+)",
+)
+
+
+def mutable_helper_script_lines(step):
+    script = re.sub(r"\\\n\s*", " ", value(step, "run", 8) or "")
+    return [line for line in script.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def mutable_helper_step_env(step):
+    match = re.search(r"^        env:[ \t]*\n((?:(?:          .*)?\n)*)", step + "\n", re.MULTILINE)
+    return match[1] if match else ""
+
+
+def mutable_helper_expand(line, assignments):
+    for _ in range(3):
+        line = re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda found: assignments.get(found[1] or found[2], found[0]), line)
+    return line
+
+
+def mutable_helper_executed(line):
+    """Yield every file the line runs as a script (interpreter operand or the command itself)."""
+    for command in re.split(r"\$\(|\)|`|&&|\|\||;|\|", line):
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            words = command.split()
+        while words and (words[0] in ("env", "exec", "command", "!", "time", "nohup") or words[0].startswith("-")
+                         or re.match(r"\w+=", words[0])):
+            words.pop(0)
+        if not words:
+            continue
+        if MUTABLE_HELPER_INTERPRETERS.match(words[0].rsplit("/", 1)[-1]):
+            operands = words[1:]
+            script = next((word for word in operands if not word.startswith("-")), None)
+            if script is not None and not {"-c", "-m"} & set(operands[:operands.index(script)]):
+                yield script
+        else:
+            yield words[0]
+
+
+def mutable_helper_violations(workflow):
+    """Return the ways a job runs code read from another ref where a secret or a write token is reachable.
+
+    A script fetched from a mutable branch (git show REF:PATH, a contents API download, curl) and then
+    executed runs as the job's user: it can read a signing key file, the credentials that a checkout
+    persists, and anything else the job holds. Such a helper may only run in a job with no write
+    permission, no environment and no secret, in a step whose own environment holds no token, and never
+    in or after the step that writes RELEASE_SIGNING_KEY to a file.
+    """
+    problems = []
+    for name, job in jobs(workflow).items():
+        header = "\n".join(line for line in job.split("\n    steps:\n", 1)[0].splitlines()
+                           if not line.lstrip().startswith("#"))
+        job_steps = steps(job)
+        fetched, executing, key_steps = set(), [], []
+        for index, step in enumerate(job_steps):
+            assignments, expanded = {}, []
+            lines = mutable_helper_script_lines(step)
+            for line in lines:
+                assigned = SIMPLE_ASSIGNMENT.fullmatch(line.strip())
+                if assigned:
+                    assignments[assigned[1]] = mutable_helper_expand(
+                        next(group for group in assigned.groups()[1:] if group is not None), assignments)
+                expanded.append(mutable_helper_expand(line, assignments))
+            for line in expanded:
+                fetched.update(target.strip("\"'") for pattern in FETCHED_FILE_WRITERS
+                               for target in (found[1] for found in re.finditer(pattern, line)))
+            if any(path.strip("\"'") in fetched for line in expanded for path in mutable_helper_executed(line)):
+                executing.append(index)
+            if any(re.search(r"\$\{?RELEASE_SIGNING_KEY\b[^\n]*>(?!&)", line) for line in lines):
+                key_steps.append(index)
+        if not executing:
+            continue
+        if re.search(r"^      [\w-]+: write$", header, re.MULTILINE):
+            problems.append(f"{name}: runs a fetched helper in a job with a write permission")
+        if re.search(r"^    environment:", header, re.MULTILINE):
+            problems.append(f"{name}: runs a fetched helper in a job with an environment")
+        if SECRET_REFERENCE.search(header):
+            problems.append(f"{name}: runs a fetched helper in a job whose header references a secret or token")
+        for index in executing:
+            step = job_steps[index]
+            label = f"{name}: step {index + 1}"
+            if SECRET_REFERENCE.search(mutable_helper_step_env(step)) or TOKEN_NAMES.search(
+                    " ".join(mutable_helper_script_lines(step))):
+                problems.append(f"{label} runs a fetched helper with a secret or token in reach")
+            for key in key_steps:
+                if index >= key:
+                    problems.append(f"{label} runs a fetched helper in or after the step that writes RELEASE_SIGNING_KEY")
+        # A checkout that persists its credentials leaves them in .git/config for the helper to read.
+        # That matters when the credential can write: a job whose token may write (or whose permissions
+        # are not declared at all) or a checkout with its own token. A read-only token is not a secret.
+        declared = "permissions:" in header or re.search(r"^permissions:", workflow, re.MULTILINE)
+        top = re.search(r"^permissions:(.*(?:\n  .*)*)", workflow.split("\njobs:\n", 1)[0], re.MULTILINE)
+        may_write = (not declared or re.search(r"\bwrite\b|write-all", header if "permissions:" in header
+                                              else (top[1] if top else "")) is not None)
+        for index, step in enumerate(job_steps):
+            if "uses: actions/checkout" not in step or value(step, "persist-credentials", 10) == "false":
+                continue
+            if may_write or value(step, "token", 10) is not None:
+                problems.append(f"{name}: step {index + 1} checks out with persisted credentials "
+                                "while the job runs a fetched helper")
+    return problems
+
+
+class MutableHelperIsolationTests(unittest.TestCase):
+    CHECKOUT = ("      - name: Check out\n        uses: actions/checkout@0000000000000000000000000000000000000000\n"
+                "        with:\n          persist-credentials: {persist}\n")
+    HEADER = "jobs:\n  {job}:\n    runs-on: ubuntu-24.04\n{extra}    steps:\n"
+    FETCH = '          helper="${{RUNNER_TEMP}}/helper.py"\n          {fetch} > "$helper"\n'
+    RUN = '          python3 -I -B "$helper" decide\n'
+    KEY = '          printf \'%s\\n\' "$RELEASE_SIGNING_KEY" > "$key"\n'
+
+    def workflow(self, *job_steps, job="cut", extra=""):
+        return "name: Fixture\non: push\n\n" + self.HEADER.format(job=job, extra=extra) + "".join(job_steps)
+
+    def step(self, name, script, env=""):
+        return (f"      - name: {name}\n        shell: bash\n" + (f"        env:\n{env}" if env else "")
+                + "        run: |\n          set -euo pipefail\n" + script)
+
+    def test_release_cut_runs_no_fetched_helper_beside_a_secret_or_a_write_token(self):
+        workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        self.assertEqual(mutable_helper_violations(workflow), [])
+
+    def test_release_cut_helper_is_still_fetched_and_run_so_the_isolation_check_is_not_vacuous(self):
+        workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        self.assertIn("/contents/tools/release/release_cut.py", workflow)
+        helper_job = [name for name, job in jobs(workflow).items() if '"$helper" resume-build' in job]
+        self.assertEqual(helper_job, ["resume"])
+        # Removing the isolation (the pre-fix layout: the same helper in the signing job) is reported.
+        signing = jobs(workflow)["cut"]
+        self.assertNotIn("python3", signing)
+        merged = workflow.replace(
+            "        run: |\n          set -euo pipefail\n          if test -z \"$RELEASE_SIGNING_KEY\"",
+            "        run: |\n          set -euo pipefail\n          helper=\"${RUNNER_TEMP}/h.py\"\n"
+            "          gh api \"repos/o/r/contents/h.py?ref=devel\" > \"$helper\"\n"
+            "          python3 -I -B \"$helper\"\n          if test -z \"$RELEASE_SIGNING_KEY\"", 1)
+        self.assertNotEqual(merged, workflow)
+        self.assertTrue(mutable_helper_violations(merged))
+
+    def test_no_workflow_runs_a_fetched_helper_beside_a_secret_or_a_write_token(self):
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            with self.subTest(workflow=path.name):
+                self.assertEqual(mutable_helper_violations(path.read_text(encoding="utf-8")), [])
+
+    def test_the_detector_rejects_a_helper_that_shares_the_signing_step(self):
+        # The shape release-cut.yml had: one step wrote the signing key and then ran the helper.
+        helper = self.FETCH.format(fetch="git show refs/remotes/origin/devel:tools/release/release_cut.py")
+        workflow = self.workflow(
+            self.CHECKOUT.format(persist="true"),
+            self.step("Sign", self.KEY + helper + self.RUN,
+                      env="          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}\n"
+                          "          GH_TOKEN: ${{ github.token }}\n"),
+            extra="    environment: release-cut\n    permissions:\n      contents: write\n")
+        problems = mutable_helper_violations(workflow)
+        for expected in ("runs a fetched helper in or after the step that writes RELEASE_SIGNING_KEY",
+                         "checks out with persisted credentials", "with a secret or token in reach",
+                         "job with a write permission", "job with an environment"):
+            self.assertTrue(any(expected in problem for problem in problems), (expected, problems))
+
+    def test_the_detector_rejects_a_helper_run_after_the_key_step_or_beside_persisted_credentials(self):
+        fetch = self.FETCH.format(fetch='gh api -H "Accept: raw" "repos/o/r/contents/tool.py?ref=devel"')
+        later = self.workflow(self.CHECKOUT.format(persist="false"),
+                              self.step("Key", self.KEY), self.step("Helper", fetch + self.RUN))
+        self.assertEqual(len(mutable_helper_violations(later)), 1, mutable_helper_violations(later))
+        self.assertIn("in or after the step that writes RELEASE_SIGNING_KEY", mutable_helper_violations(later)[0])
+        for checkout in (self.CHECKOUT.format(persist="true"),
+                         "      - name: Check out\n        uses: actions/checkout@0000000000000000000000000000000000000000\n"):
+            with self.subTest(checkout=checkout):
+                persisted = self.workflow(checkout, self.step("Helper", fetch + self.RUN))
+                self.assertEqual(len(mutable_helper_violations(persisted)), 1, persisted)
+                self.assertIn("persisted credentials", mutable_helper_violations(persisted)[0])
+
+    def test_the_detector_sees_every_way_of_fetching_and_running_a_helper(self):
+        for fetch in ("git show refs/remotes/origin/devel:tool.py", 'git show "origin/devel:tool.py"',
+                      'gh api "repos/o/r/contents/tool.py?ref=devel"', "curl -fsSL https://example.invalid/tool.py",
+                      "wget -qO- https://example.invalid/tool.py"):
+            for run in ('python3 "$helper"', 'env -i PATH="$PATH" python3 -I -B "$helper" decide', 'bash "$helper"',
+                        'source "$helper"', '"$helper" decide', 'x=$(python3 "$helper" decide)'):
+                with self.subTest(fetch=fetch, run=run):
+                    workflow = self.workflow(self.step(
+                        "Helper", self.FETCH.format(fetch=fetch) + f"          {run}\n",
+                        env="          GH_TOKEN: ${{ github.token }}\n"))
+                    self.assertEqual(len(mutable_helper_violations(workflow)), 1, mutable_helper_violations(workflow))
+
+    def test_the_detector_accepts_data_use_and_an_isolated_helper_job(self):
+        # Fetched files that are only read as data, and a checked-out trusted script, are not helpers.
+        data = self.workflow(
+            self.CHECKOUT.format(persist="true"),
+            self.step("Data", self.KEY + '          git show refs/remotes/origin/main:VERSION > "$RUNNER_TEMP/v.txt"\n'
+                      '          python3 -I -B tools/release/release_cut.py draft --file "$RUNNER_TEMP/v.txt"\n'
+                      '          python3 -I -B tools/release/release_cut.py candidate "$RUNNER_TEMP/v.txt"\n'))
+        self.assertEqual(mutable_helper_violations(data), [])
+        # A helper in a job of its own: read-only token for the download step, none for the helper step.
+        isolated = (self.workflow(
+            self.step("Fetch", self.FETCH.format(fetch='gh api "repos/o/r/contents/tool.py?ref=devel"'),
+                      env="          GH_TOKEN: ${{ github.token }}\n"),
+            self.step("Run", '          helper="${RUNNER_TEMP}/helper.py"\n          env -i PATH="$PATH" python3 -I -B "$helper"\n'),
+            job="resume", extra="    permissions:\n      contents: read\n")
+            + "  sign:\n    runs-on: ubuntu-24.04\n    environment: release\n    permissions:\n      contents: write\n"
+            "    steps:\n"
+            + self.CHECKOUT.format(persist="true") + self.step("Sign", self.KEY,
+                                                               env="          RELEASE_SIGNING_KEY: ${{ secrets.K }}\n"))
+        self.assertEqual(mutable_helper_violations(isolated), [])
+
+
 class PolicyRouteCase(NamedTuple):
     parameters: tuple[str, ...]
     accepted: bool
@@ -6020,7 +6437,7 @@ class PolicyRouteCase(NamedTuple):
 
 def policy_run_route_case(case):
     return subprocess.run(case.command, cwd=case.cwd, env=dict(case.environment),
-                          capture_output=True, text=True, timeout=10)
+                          capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
 
 
 def policy_route_results(cases, workers):
@@ -6120,6 +6537,79 @@ class WorkflowNativeSmokePolicyTests(unittest.TestCase):
         self.assertNotIn("secrets:", job)
 
 
+BINARY_IDENTITY_COMMANDS = {
+    "binary-linux": ('python3 -I -B tools/release/check_binary_identity.py --root build/stage',
+                     '--version "${GITHUB_REF_NAME#v}"', '--commit "$GITHUB_SHA"'),
+    "binary-windows": ('python -I -B tools/release/check_binary_identity.py --root build/stage',
+                       "--version $env:GITHUB_REF_NAME.TrimStart('v')", "--commit $env:GITHUB_SHA"),
+}
+
+
+def binary_identity_violations(workflow):
+    """Every binary package job must prove the staged client and server identity first."""
+    found = []
+    blocks = jobs(workflow)
+    for job_id, needles in BINARY_IDENTITY_COMMANDS.items():
+        job = blocks.get(job_id)
+        if job is None:
+            found.append(f"{job_id}: job is missing")
+            continue
+        parts = re.split(r"(?=^      - )", job, flags=re.MULTILINE)[1:]
+
+        def position(text):
+            return next((i for i, step in enumerate(parts) if text in step), None)
+
+        install = position("cmake --install build/package --prefix build/stage")
+        check = position("check_binary_identity.py")
+        attest = position("actions/attest-build-provenance")
+        upload = position("actions/upload-artifact")
+        if None in (install, check, attest, upload):
+            found.append(f"{job_id}: install, identity, attest and upload steps are all required")
+            continue
+        if not install < check < attest < upload:
+            found.append(f"{job_id}: identity check must follow the install and precede attestation and upload")
+        for needle in needles:
+            if needle not in parts[check]:
+                found.append(f"{job_id}: identity step lacks {needle}")
+        if "continue-on-error" in parts[check] or "|| true" in parts[check]:
+            found.append(f"{job_id}: identity step must fail closed")
+    publish = blocks.get("publish-binaries", "")
+    if "needs: [source, binary-linux, binary-windows]" not in publish:
+        found.append("publish-binaries must need the source and both binary jobs")
+    return found
+
+
+class WorkflowReleaseBinaryIdentityPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+    def test_release_workflow_checks_both_staged_binaries(self):
+        self.assertEqual(binary_identity_violations(self.workflow), [])
+
+    def test_a_missing_misordered_or_tolerated_identity_check_is_found(self):
+        step = re.search(r"^      - name: Verify staged binary identity\n(?:        .*\n|\n)+", self.workflow, re.MULTILINE)
+        self.assertIsNotNone(step)
+        without = self.workflow.replace(step[0], "", 1)
+        self.assertTrue(any(line.startswith("binary-linux") for line in binary_identity_violations(without)))
+        without_both = without.replace(re.search(
+            r"^      - name: Verify staged binary identity\n(?:        .*\n|\n)+", without, re.MULTILINE)[0], "", 1)
+        self.assertEqual(sum("are all required" in line for line in binary_identity_violations(without_both)), 2)
+        tolerated = self.workflow.replace("python3 -I -B tools/release/check_binary_identity.py",
+                                          "python3 -I -B tools/release/check_binary_identity.py || true", 1)
+        self.assertTrue(any("fail closed" in line for line in binary_identity_violations(tolerated)))
+        wrong_commit = self.workflow.replace('--commit "$GITHUB_SHA"', '--commit "$GITHUB_REF_NAME"', 1)
+        self.assertTrue(any("--commit" in line for line in binary_identity_violations(wrong_commit)))
+        detached = self.workflow.replace("needs: [source, binary-linux, binary-windows]", "needs: [source]", 1)
+        self.assertTrue(any("publish-binaries" in line for line in binary_identity_violations(detached)))
+
+    def test_binary_identity_script_is_registered_with_the_python_roster(self):
+        roster = (ROOT / "tools/ci/ci_paths.py").read_text(encoding="utf-8")
+        for path in ("tools/release/check_binary_identity.py", "tools/release/test_check_binary_identity.py"):
+            self.assertIn(f'"{path}"', roster)
+            self.assertTrue((ROOT / path).is_file())
+
+
 # Keep launch-heavy cases separate without changing any case or subtest.
 # Selection scans the finite unittest roster once; no subprocess is started here.
 POLICY_ROUTE_CASE = "WorkflowDraftPolicyTests.test_native_aggregates_preserve_route_checks"
@@ -6145,8 +6635,11 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowChecklistXrefPolicyTests": "0",
     "WorkflowAttributionPolicyTests": "0",
     "WorkflowReleaseRecordsPolicyTests": "0",
+    "WorkflowReleaseBinaryIdentityPolicyTests": "0",
     "WorkflowNativeRecordAttestationPolicyTests": "0",
     "ReleaseCutRecoveryTests": "0",
+    "ReleaseBinaryPackagesFailClosedTests": "0",
+    "MutableHelperIsolationTests": "0",
     "WorkflowTestingConfigurePolicyTests": "0",
     "WorkflowPartitionSelectionTests": "0",
     "WorkflowShellTests": "4",
@@ -6363,7 +6856,7 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
         # outcome transport, not the runtime of the workflow grid.
         def launch(case):
             return subprocess.run(case.command, cwd=case.cwd, env=dict(case.environment),
-                                  capture_output=True, text=True, timeout=.2 if case.parameters == ("2",) else 10)
+                                  capture_output=True, text=True, timeout=.2 if case.parameters == ("2",) else HANG_GUARD_SECONDS)
         for workers in (1, 2):
             with self.subTest(workers=workers), tempfile.TemporaryDirectory() as directory:
                 cases = [self.route_fixture(directory, 0, "import sys; print('refused'); sys.exit(7)"),

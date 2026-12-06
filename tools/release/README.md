@@ -43,9 +43,9 @@ untracked sidecar. Subdirectories, Git metadata directories, and bare repositori
 are refused. The root check uses Git's worktree status and relative prefix, so
 MSYS Git and native Windows Python need not share an absolute path spelling.
 This is not the source-release path: Git text normalization and export attributes
-can make checkout files differ from the archive. Existing dormant binary jobs retain
+can make checkout files differ from the archive. The binary package jobs retain
 their staged-directory inventory; exact binary archive membership is outside
-the source validation gate. Binary release activation remains a separate gate.
+the source validation gate.
 
 The validator combines the [pinned official schema](spdx/README.md) with checks
 for this tool's single-package profile: timestamps, SHA-1/SHA-256, unique IDs and
@@ -305,8 +305,8 @@ on the self-hosted Windows runner from trusted refs only: manual dispatches use
 `main` or `devel`, and automatic runs require a successful same-repository cut on
 the default branch. Trusted workflow code is checked out separately from the
 committed verdicts extracted at the expected commit. The workflow installs the
-pinned SBOM validator dependencies and passes `--source-only` exactly when
-`vars.ENABLE_BINARY_RELEASES != 'true'`.
+pinned SBOM validator dependencies and always verifies in the strict default mode:
+it never passes `--source-only`, so a release without both binary packages fails.
 
 The workflow file must also exist on `main` before `workflow_run` and manual
 dispatch can fire. Its `verify-release-<tag>` artifact retains `verify-report.json`
@@ -330,9 +330,9 @@ verifies the provenance and SBOM attestations with `gh attestation verify --sour
 `sourceRepositoryDigest` must equal the expected commit, and `buildSignerDigest` must
 equal it when present. Malformed responses are reported as FAIL checks.
 
-The default mode requires binary packages and matches the release workflow when
-`vars.ENABLE_BINARY_RELEASES == 'true'`. Project policy requires Windows and Linux
-binaries for every release, so use this strict default for normal releases. For each
+The default mode requires binary packages and matches the release workflow, whose
+binary jobs always run. Project policy requires Windows and Linux
+binaries for every release, so use this strict default for every release. For each
 of Linux and Windows the release must hold
 the package named by CPack (`luminumbra-X.Y.Z-Linux-x86_64.tar.gz`,
 `luminumbra-X.Y.Z-Windows-AMD64.zip`; the name uses the numeric `X.Y.Z` even for a
@@ -346,8 +346,32 @@ SBOM attestation, and its attested predicate must equal the downloaded SPDX side
 replaced sidecar with a rewritten checksum file fails. Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
 
-Use `--source-only` only to verify the source-only output produced when
-`ENABLE_BINARY_RELEASES` is not `'true'`. This explicit mode requires exactly the
+Before a package is attested or uploaded, each binary job in `release.yml` runs
+`check_binary_identity.py` against the staged install tree. It launches the installed
+`luminumbra_client_app` and `luminumbra_server_app` with `--version-json` and `--version`
+and fails unless both report the tag's version (exactly, or with `+<commit>` appended;
+a `-dev` build never matches) and a `git_sha` that is a prefix of the tag's commit, and
+agree with each other. Each invocation's output is read with a 64 KiB cap and the
+timeout as a deadline; a binary that prints more, or hangs, is killed and reaped at once.
+A missing binary, a failed launch or a mismatch stops that job,
+so `publish-binaries` never runs.
+
+Binary packages install `bin/`, `data/`, `res/` and `worlds/` beneath the same
+package root. This lets both the client and headless server discover resources
+from ancestors of their executable directories, including when launched from
+another working directory. The committed `data/audio/*.bank.json` metadata is
+included; `res/audio` and capture directories are excluded. For issue #1550,
+`validate_package.py` checks both TGZ and ZIP archive metadata before publication:
+every packaged client and server must have all runtime sentinels as regular files
+under one ancestor inside the archive. The validator reads the sentinel paths
+from `RuntimeRoot.cpp` and refuses disagreement between automatic and explicit
+root discovery. Version identity checks alone do not resolve resources. No
+existing cheap startup mode resolves resources and exits without a window or
+simulation, so this gate uses archive inspection; extracted native startup
+qualification remains pending.
+
+Use `--source-only` only to inspect a historical source-only release or a manual tag-push
+draft that lacks binaries; no workflow passes it. This explicit mode requires exactly the
 source archive, source SPDX file and `SHA256SUMS`, with the same source checksum,
 package and attestation checks. Any binary package, platform SPDX file, platform
 checksum file or other unexpected asset fails verification, including partial
@@ -358,7 +382,7 @@ python3 tools/release/verify_release.py --repo OWNER/NAME --tag vX.Y.Z \
   --expected-commit <40-hex commit> --out verify-out \
   --python /path/to/sbom-venv/bin/python --verdicts docs/release-gates/verdicts/vX.Y.Z
 python3 tools/release/verify_release.py ... --dry-run-plan   # print commands only
-python3 tools/release/verify_release.py ... --source-only    # binary jobs disabled
+python3 tools/release/verify_release.py ... --source-only    # historical source-only release
 python3 tools/release/test_verify_release.py                 # offline, fake runner
 ```
 
@@ -417,7 +441,10 @@ entries. Each record has exactly `simulation_tick` (uint64 integer),
 `wind_direction_degrees` ([-360, 360]), `mean_display_luma` ([0, 255]),
 `ground_band_luma` and `sky_band_luma` (null or a finite number in [0, 255]),
 `horizon_row_step_excess` and `horizon_bright_band_excess` (null or finite numbers),
-`horizon_glow`, `water_mesh_horizon`, `frame_health` (string of at most 512 characters),
+`horizon_band_unsupported` (boolean; true when the capture dimensions are outside what the
+horizon band audit can measure, and then the three band measurements above and `horizon_glow`
+must be null; a record without this key comes from an engine that predates band coverage
+reporting and is refused with a recapture instruction), `horizon_glow`, `water_mesh_horizon`, `frame_health` (string of at most 512 characters),
 `frame_health_flags`, `analysis_width`, `analysis_height`, `edge_black` and `bright_specks`.
 The flags object has exactly the boolean fields `anomalous`, `likely_black_frame`,
 `likely_unlit`, `likely_blown`, `likely_edge_black_wedge` and `likely_bright_specks`.
@@ -447,17 +474,27 @@ non-empty unique string IDs, plus these check-specific fields:
 | `clear_moon_night_underexposed` | `sky_band_min_luma`, `ground_band_min_luma` |
 | `predawn_glow` | `achromatic_frames`, `max_chroma_ratio`, `first_flagged_frame` |
 | `night_horizon_row_step` | `bright_band_max_excess` |
+| `night_horizon_bright_band` | none |
 | `water_above_horizon` | `max_above_horizon_triangles` |
 
 Every report requires `weather_pin` equal to `clear` or `none`; in timelapse mode
 it must match the twilight check's pin. Timelapse requires `twilight_cliff`,
 `clear_moon_night_underexposed`, `weather_churn`, `frame_health`, `edge_black_wedge`
-and `bright_specks`; survey requires the last three. The four band/water checks
+and `bright_specks`; survey requires the last three. The five band/water checks
 are emitted only in timelapse mode when their inputs occur in a frame record:
-`horizon_glow` requires `predawn_glow`, `horizon_row_step_excess` requires
-`night_horizon_row_step`, and `water_mesh_horizon` requires both `water_above_horizon`
+`horizon_glow` or `horizon_band_unsupported` requires `predawn_glow`,
+`horizon_row_step_excess` or `horizon_band_unsupported` requires `night_horizon_row_step`
+and `night_horizon_bright_band`, and `water_mesh_horizon` requires both `water_above_horizon`
 and `water_near_vertical`. Missing conditional checks and checks without inputs
-are refused. Survey does not emit these four checks even when records carry inputs.
+are refused. Survey does not emit these five checks even when records carry inputs.
+A night frame without a sample counts as unsampled for each horizon band check (glow:
+no judged glow; row step: no row step excess; bright band: no row step or bright band
+excess) and leaves that check `unmeasured` unless a measured excess in another frame
+fails it. A night frame with `horizon_band_unsupported` true carries no band sample, so
+it is such an unsampled frame and a verdict containing one cannot pass. An unsupported
+daylight frame is not an applicable frame: it only owes the three checks, so a capture
+whose night frames were all sampled still passes. Reports from before this field existed lack the key
+and are refused as not containing exactly the engine frame fields; they must be regenerated.
 
 Each status must be `pass` and its measured values must pass the engine's fixed
 limits: twilight ratio >= 0.40; moon luma in [0, 255] and >= 35.0; frame health
@@ -478,7 +515,7 @@ cannot pass. Every reported limit must equal the corresponding engine constant.
 The validator recomputes twilight, clear moon-night luma and weather churn from
 `frame_records` with the engine's math, including twilight passage splitting,
 crossing interpolation, weather eligibility, sky/ground diagnostics, moon band minima,
-and all four conditional band/water checks. Reported
+and all five conditional band/water checks. Reported
 measurements and twilight passage fields must match those recomputed values.
 Floating measurements use `math.isclose` with both relative and absolute tolerance
 `1e-9`, solely to allow decimal rounding of the engine's round-trip doubles.
@@ -629,12 +666,13 @@ the `RELEASE_PR_TOKEN` secret (a fine-grained personal access token for this
 repository only, with Contents and Pull requests read and write permission),
 the `RELEASE_SIGNING_KEY` secret (an SSH private signing key registered for
 GitHub signature verification), and `RELEASE_SIGNER_NAME` / `RELEASE_SIGNER_EMAIL`
-variables identifying that signer. Set `ENABLE_BINARY_RELEASES=true` to include
-binary packages in automatic publication. The cut dispatches `release.yml` at the signed
+variables identifying that signer. Binary packages are not optional: no repository
+variable switches them off. The cut dispatches `release.yml` at the signed
 tag, so the run sees the tag as its ref exactly as for a tag push. A separate `publish`
 job in the release-cut workflow waits for that run and publishes the draft only
-after the source job succeeded and the binary package upload job succeeded or was
-skipped with binary releases disabled. RCs are prereleases and finals are marked latest.
+after the source job, the Linux and Windows binary package jobs and the binary package
+upload job all succeeded; a skipped, cancelled or missing job leaves the draft
+unpublished. RCs are prereleases and finals are marked latest.
 Manual tag pushes continue to create drafts for owner publication; `release.yml` never publishes.
 
 ## Automatic release records
@@ -757,9 +795,8 @@ them. A different accepted producing workflow must update `RECORD_PRODUCERS` in
 
 ## Automated native Windows smoke (gate 6)
 
-`native_smoke.py` runs the build-tree client from the repository checkout. The
-package excludes audio directories needed by the runtime-root sentinel, so a
-packaged client is not suitable. Use `luminumbra_client_qa_app`: the shipping
+`native_smoke.py` runs the build-tree client from the repository checkout. Use
+`luminumbra_client_qa_app` for its persistence scenarios: the shipping
 `luminumbra_client_app` rejects `--scenario` with exit code 6, while the existing
 QA target links the persistence harness. The workflow builds that QA target and
 the record names and hashes it. The QA target is available with

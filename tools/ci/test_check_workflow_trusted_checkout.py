@@ -14,6 +14,8 @@ import time
 import unittest
 from unittest import mock
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parent))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -267,7 +269,7 @@ class ReaderTests(unittest.TestCase):
         )
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", program, str(HERE / "check_workflow_trusted_checkout.py"), text],
-            capture_output=True, text=True, timeout=2,
+            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -2244,7 +2246,7 @@ class CommandLineTests(unittest.TestCase):
                     path.write_text(text, encoding="utf-8")
                     result = subprocess.run(
                         [sys.executable, "-I", "-B", str(HERE / "check_workflow_trusted_checkout.py"), str(path)],
-                        capture_output=True, text=True, timeout=2,
+                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
                     )
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn(path.name, result.stderr)

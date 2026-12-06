@@ -1,30 +1,200 @@
 #!/usr/bin/env python3
-"""Reject audio, local state, and restricted paths in release archives."""
+"""Reject restricted entries and undiscoverable binary runtime layouts."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import json
+import ntpath
 import re
+import stat
 import tarfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 FORBIDDEN = re.compile(
-    r"(?:^|/)(?:\.banso|references|assets/audio|res/audio|vendor/steamworks)(?:/|$)|"
+    r"^(?:[^/]+/)?references(?:/|$)|"
+    r"(?:^|/)(?:\.banso|assets/audio|res/audio|vendor/steamworks)(?:/|$)|"
     r"\.(?:aac|flac|m4a|mp3|ogg|opus|wav|wma)$",
     re.IGNORECASE,
 )
 
 
+def is_forbidden(name: str) -> bool:
+    return FORBIDDEN.search(name.replace("\\", "/")) is not None
+
+
+@contextmanager
+def open_archive(path: Path):
+    # Keep metadata and the bounded manifest read on the same open archive handle.
+    with path.open("rb") as stream:
+        if zipfile.is_zipfile(stream):
+            with zipfile.ZipFile(stream) as archive:
+                yield archive
+        else:
+            stream.seek(0)
+            try:
+                with tarfile.open(fileobj=stream) as archive:
+                    yield archive
+            except tarfile.ReadError as error:
+                raise ValueError(f"unsupported archive: {path}") from error
+
+
+def archive_entries(archive) -> list[tuple[str, str]]:
+    if isinstance(archive, zipfile.ZipFile):
+        result = []
+        for member in archive.infolist():
+            kind = stat.S_IFMT(member.external_attr >> 16)
+            directory = member.filename.replace("\\", "/").endswith("/")
+            if directory:
+                entry_kind = "dir" if kind in (0, stat.S_IFDIR) else "other"
+            else:
+                entry_kind = "file" if kind in (0, stat.S_IFREG) else "other"
+            result.append((member.filename, entry_kind))
+        return result
+    return [(member.name, "file" if member.isfile() else
+             "dir" if member.isdir() else "other") for member in archive]
+
+
+def entries(path: Path) -> list[tuple[str, str]]:
+    with open_archive(path) as archive:
+        return archive_entries(archive)
+
+
 def names(path: Path) -> list[str]:
-    if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as archive:
-            return archive.namelist()
-    if tarfile.is_tarfile(path):
-        with tarfile.open(path) as archive:
-            return archive.getnames()
-    raise ValueError(f"unsupported archive: {path}")
+    return [name for name, _ in entries(path)]
+
+
+def runtime_sentinels() -> tuple[str, ...]:
+    """Read discovery's paths and refuse drift between automatic and explicit roots."""
+    source = (Path(__file__).resolve().parents[2] /
+              "src/luminumbra_client/app/RuntimeRoot.cpp").read_text(encoding="utf-8")
+    function = re.search(r"bool HasRuntimeAssets\([^\n]+\) \{(.*?)\n\}", source, re.DOTALL)
+    paths = tuple(re.findall(r'path / "([^"\n]*)"', function[1])) if function else ()
+    explicit = re.search(r'for \(const char\* sentinel : \{(.*?)\}\)', source, re.DOTALL)
+    overrides = tuple(re.findall(r'"([^"\n]*)"', explicit[1])) if explicit else ()
+    if (not paths or paths != overrides or
+            any(not path or relative_path(path) in (None, PurePosixPath(".")) for path in paths)):
+        raise ValueError("cannot read runtime-root sentinels from RuntimeRoot.cpp")
+    return paths
+
+
+def relative_path(name: str) -> PurePosixPath | None:
+    portable = name.replace("\\", "/")
+    if ntpath.splitdrive(portable)[0] or portable.startswith("/") or ".." in portable.split("/"):
+        return None
+    return PurePosixPath(portable)
+
+
+def manifest_paths(archive, name: str) -> list[PurePosixPath]:
+    # Only the manifest payload is read: at most 1 MiB, matching acquire.py.
+    limit = 1024 * 1024
+    if isinstance(archive, zipfile.ZipFile):
+        member = archive.getinfo(name)
+        size = member.file_size
+    else:
+        member = archive.getmember(name)
+        size = member.size
+    if not 0 < size <= limit:
+        raise ValueError("asset manifest must be nonempty and at most 1 MiB")
+    stream = archive.open(member) if isinstance(archive, zipfile.ZipFile) else archive.extractfile(member)
+    with stream:
+        payload = stream.read(limit + 1)
+    if len(payload) != size:
+        raise ValueError("asset manifest size mismatch")
+    manifest = json.loads(payload.decode("utf-8"))
+    if (not isinstance(manifest, dict) or
+            manifest.get("schema") != "luminumbra.game.asset-packs.v1" or
+            not isinstance(manifest.get("packs"), dict)):
+        raise ValueError("unsupported game asset manifest")
+
+    def asset_path(value) -> PurePosixPath:
+        path = relative_path(value) if isinstance(value, str) else None
+        if (path is None or path == PurePosixPath(".") or path.as_posix() != value or
+                ":" in value or "\x00" in value):
+            raise ValueError("invalid game asset path")
+        return path
+
+    paths = []
+    for pack_name, pack in manifest["packs"].items():
+        if not pack_name.endswith("-runtime"):
+            continue
+        if not isinstance(pack, dict) or not isinstance(pack.get("files"), list) or not pack["files"]:
+            raise ValueError("invalid runtime pack files")
+        directory = asset_path(pack.get("install_dir"))
+        for item in pack["files"]:
+            if not isinstance(item, dict):
+                raise ValueError("invalid runtime pack file")
+            paths.append(directory / asset_path(item.get("path")))
+    if not paths:
+        raise ValueError("asset manifest has no runtime pack files")
+    return paths
+
+
+def runtime_layout_errors(members: list[tuple[str, str]], archive) -> list[str]:
+    # Work is bounded by archive metadata: one index, then executable depth times
+    # sentinel count and path depth. Manifest work is bounded by its 1 MiB size;
+    # no other member payloads, extraction, execution or host filesystem lookups.
+    indexed: dict[PurePosixPath, str] = {}
+    windows_indexed: dict[PurePosixPath, str] = {}
+    executables = []
+    original_names = {}
+    windows_original_names = {}
+    for name, kind in members:
+        path = relative_path(name)
+        if path is not None:
+            original_names[path] = name
+            windows_original_names[PurePosixPath(path.as_posix().lower())] = name
+            indexed[path] = kind if path not in indexed else "other"
+            windows_path = PurePosixPath(path.as_posix().lower())
+            windows_indexed[windows_path] = kind if windows_path not in windows_indexed else "other"
+        if PurePosixPath(name.replace("\\", "/")).name.lower() in (
+                "luminumbra_client_app", "luminumbra_server_app",
+                "luminumbra_client_app.exe", "luminumbra_server_app.exe"):
+            executables.append((name, path))
+    if not executables:
+        return []  # Source archives have no packaged applications.
+    sentinels = runtime_sentinels()
+
+    def regular_file(path: PurePosixPath, windows: bool) -> bool:
+        selected = windows_indexed if windows else indexed
+        lookup = PurePosixPath(path.as_posix().lower()) if windows else path
+        return selected.get(lookup) == "file" and all(
+            selected.get(parent, "dir") == "dir" for parent in lookup.parents)
+
+    errors = []
+    checked_roots = set()
+    for name, executable in executables:
+        windows = name.lower().endswith(".exe")
+        roots = [root for root in executable.parents
+                 if all(regular_file(root / sentinel, windows) for sentinel in sentinels)] if executable else []
+        if executable is None or not regular_file(executable, windows) or not roots:
+            errors.append(f"{name}: no packaged runtime root containing " + ", ".join(sentinels))
+            continue
+        # Runtime discovery uses the nearest ancestor with the sentinels.
+        root = roots[0]
+        key = (root.as_posix().lower() if windows else root.as_posix(), windows)
+        if key in checked_roots:
+            continue
+        checked_roots.add(key)
+        required = [PurePosixPath("config/game-asset-packs.json"),
+                    PurePosixPath("tools/assets/acquire.py")]
+        manifest = root / required[0]
+        if regular_file(manifest, windows):
+            lookup = PurePosixPath(manifest.as_posix().lower()) if windows else manifest
+            try:
+                names_index = windows_original_names if windows else original_names
+                required.extend(manifest_paths(archive, names_index[lookup]))
+            except (OSError, EOFError, ValueError, KeyError, TypeError, RuntimeError, RecursionError,
+                    tarfile.TarError, zipfile.BadZipFile) as error:
+                errors.append(f"{manifest}: invalid packaged asset manifest: {error}")
+        for relative in required:
+            path = root / relative
+            if not regular_file(path, windows):
+                errors.append(f"{path}: missing or non-regular required package member")
+    return errors
 
 
 def main() -> int:
@@ -33,11 +203,17 @@ def main() -> int:
     args = parser.parse_args()
     failed = False
     for archive in args.archives:
-        offenders = [name for name in names(archive) if FORBIDDEN.search(name.replace("\\", "/"))]
+        with open_archive(archive) as opened:
+            members = archive_entries(opened)
+            layout_errors = runtime_layout_errors(members, opened)
+        offenders = [name for name, _ in members if is_forbidden(name)]
         if offenders:
             failed = True
             for name in offenders:
                 print(f"{archive}: forbidden package entry: {name}")
+        for error in layout_errors:
+            failed = True
+            print(f"{archive}: {error}")
     if not failed:
         print("release package validation: PASS")
     return 1 if failed else 0

@@ -11,31 +11,6 @@ namespace Luminumbra::Client::Measurement {
 
 inline constexpr std::size_t kGpuPassTimingFrameRing = 4;
 
-// Pair for a counter of unknown width: no wrap is assumed, so a non-advancing pair is invalid.
-inline std::optional<double> gpu_timestamp_pair_ms(std::uint64_t begin, std::uint64_t end) {
-    if (end <= begin)
-        return std::nullopt;
-    return static_cast<double>(end - begin) / 1e6;
-}
-
-// Pair for a counter that reports `counter_bits` (1..64) significant bits. Elapsed ticks are
-// taken modulo 2^counter_bits so a pair that crosses a wrap stays valid. Timestamps outside the
-// counter width, an unusable width and a zero elapsed span are unavailable. A full 64-bit
-// nanosecond counter cannot wrap in practice, so a reversed 64-bit pair stays unavailable.
-inline std::optional<double>
-gpu_timestamp_pair_ms(std::uint64_t begin, std::uint64_t end, unsigned counter_bits) {
-    if (counter_bits == 0 || counter_bits > 64)
-        return std::nullopt;
-    const std::uint64_t mask =
-        counter_bits == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << counter_bits) - 1;
-    if ((begin & ~mask) != 0 || (end & ~mask) != 0 || (counter_bits == 64 && end < begin))
-        return std::nullopt;
-    const std::uint64_t elapsed = (end - begin) & mask;
-    if (elapsed == 0)
-        return std::nullopt;
-    return static_cast<double>(elapsed) / 1e6;
-}
-
 enum class GpuPassTimingStatus : std::uint8_t {
     Ok,
     Dropped,
@@ -87,8 +62,7 @@ public:
         enabled_ = true;
         supported_ = backend_.supported();
         if (supported_) {
-            if constexpr (kBackendReportsCounterBits)
-                counter_bits_ = static_cast<unsigned>(backend_.counter_bits());
+            counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);
             for (auto& slot : slots_)
                 backend_.create(slot.queries.data(), slot.queries.size());
         }
@@ -278,15 +252,8 @@ private:
         std::array<bool, kPassCount> begun{}, ended{}, repeated{};
         bool pending = false;
     };
-    // Backends that report their timestamp counter width get wrap-aware pairs; others keep the
-    // non-wrapping rule.
-    static constexpr bool kBackendReportsCounterBits =
-        requires(Backend& backend) { backend.counter_bits(); };
     std::optional<double> pair_ms(std::uint64_t begin, std::uint64_t end) const {
-        if constexpr (kBackendReportsCounterBits)
-            return gpu_timestamp_pair_ms(begin, end, counter_bits_);
-        else
-            return gpu_timestamp_pair_ms(begin, end);
+        return gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_);
     }
     Backend backend_;
     unsigned counter_bits_ = 0;
