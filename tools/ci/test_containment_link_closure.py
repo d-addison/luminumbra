@@ -599,7 +599,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         self.assertIn('policy->refuse();', opened)
         for source in ('src/luminumbra_client/audio/MiniaudioManager.cpp',
                        'src/luminumbra_client/core/AssetManager.h',
-                       'src/luminumbra_client/ui/Rml_Interfaces.cpp',
+                       'src/luminumbra_client/ui/RmlInterfaces.cpp',
                        'src/luminumbra_common/world/WorldgenFileReader.h'):
             with self.subTest(source=source):
                 self.assertIn('MissingContent::Optional', (ROOT / source).read_text(encoding='utf-8'))
@@ -734,7 +734,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
 
     def test_capture_decoders_consume_memory(self):
         image = (ROOT / 'src/luminumbra_client/core/AssetManager.h').read_text(encoding='utf-8')
-        rml = (ROOT / 'src/luminumbra_client/ui/Rml_Interfaces.cpp').read_text(encoding='utf-8')
+        rml = (ROOT / 'src/luminumbra_client/ui/RmlInterfaces.cpp').read_text(encoding='utf-8')
         audio = (ROOT / 'src/luminumbra_client/audio/MiniaudioManager.cpp').read_text(encoding='utf-8')
         for body in (image, rml, audio):
             self.assertIn('capture_content_paths().read_file(', body)
