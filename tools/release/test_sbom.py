@@ -125,6 +125,86 @@ class DocumentTests(unittest.TestCase):
             self.assertLessEqual(parsed, after)
             self.assertIn("wall clock", comment)
 
+    def test_creation_time_explicit_epoch_and_environment_precedence(self):
+        with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "invalid"}):
+            self.assertEqual(generator.creation_time(CREATED, "also-invalid"),
+                             (CREATED, "Creation timestamp explicitly supplied with --created."))
+            created, comment = generator.creation_time(None, "0")
+            self.assertEqual(created, "1970-01-01T00:00:00Z")
+            self.assertIn("SOURCE_DATE_EPOCH", comment)
+            for bad in ("-1", "+1", "1.5", "", " 0", "0\n", "invalid", "9" * 100):
+                with self.subTest(epoch=bad), self.assertRaises((ValueError, OverflowError, OSError)):
+                    generator.creation_time(None, bad)
+        with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1"}):
+            self.assertEqual(generator.creation_time(None, None), generator.creation_time(None, "1"))
+
+    def test_reproduction_rejects_metadata_inventory_and_namespace_changes(self):
+        epoch = str(int(dt.datetime.fromisoformat(CREATED.replace("Z", "+00:00")).timestamp()))
+        original = fixture_document()
+        original["creationInfo"]["created"], original["creationInfo"]["comment"] = generator.creation_time(None, epoch)
+        original["documentNamespace"] = generator.document_namespace(original)
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "source.tar.gz"
+            write_archive(archive, [("pkg/a.txt", b"same"), ("pkg/b.txt", b"same"), ("pkg/c.bin", b"\0\xff")])
+            validator.validate_reproduction(original, archive, epoch, "luminumbra-source", "1.2.3")
+            with self.assertRaisesRegex(ValueError, "not the reproducible regeneration for the source epoch"):
+                validator.validate_reproduction(original, archive, str(int(epoch) + 1),
+                                                "luminumbra-source", "1.2.3")
+            mutations = {
+                "created": lambda d: d["creationInfo"].update(created="1970-01-01T00:00:00Z"),
+                "comment": lambda d: d["creationInfo"].update(comment="Foreign convention."),
+                "digest": lambda d: d["files"][0]["checksums"][0].update(checksumValue="0" * 40),
+                "extra": lambda d: d.update(extra="metadata"),
+                "reordered": lambda d: d["files"].reverse(),
+                "namespace": lambda d: d.update(documentNamespace="https://example.org/foreign"),
+            }
+            for label, mutate in mutations.items():
+                changed = copy.deepcopy(original)
+                mutate(changed)
+                sha1s = [c["checksumValue"] for f in changed["files"] for c in f["checksums"]
+                         if c["algorithm"] == "SHA1"]
+                changed["packages"][0]["packageVerificationCode"]["packageVerificationCodeValue"] = hashlib.sha1(
+                    "".join(sorted(sha1s)).encode("ascii"), usedforsecurity=False).hexdigest()
+                if label != "namespace":
+                    changed["documentNamespace"] = generator.document_namespace(changed)
+                with self.subTest(label=label), self.assertRaisesRegex(
+                        ValueError, "not the reproducible regeneration for the source epoch"):
+                    validator.validate_reproduction(changed, archive, epoch, "luminumbra-source", "1.2.3")
+            for packages in ([], [original["packages"][0]] * 2):
+                changed = copy.deepcopy(original)
+                changed["packages"] = packages
+                with self.subTest(packages=len(packages)), self.assertRaisesRegex(ValueError, "expected one"):
+                    validator.validate_reproduction(changed, archive, epoch, "luminumbra-source", "1.2.3")
+
+    def test_reproduction_binds_package_identity_to_supplied_values(self):
+        epoch = str(int(dt.datetime.fromisoformat(CREATED.replace("Z", "+00:00")).timestamp()))
+        created, comment = generator.creation_time(None, epoch)
+        entries = [("pkg/a.txt", b"same"), ("pkg/b.txt", b"same"), ("pkg/c.bin", b"\0\xff")]
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "source.tar.gz"
+            write_archive(archive, entries)
+            inventory = generator.archive_inventory(archive)
+            true_name, true_version = "luminumbra-source", "1.2.3"
+            honest = generator.make_document(inventory, true_name, true_version, created, comment)
+            validator.validate_reproduction(honest, archive, epoch, true_name, true_version)
+            # A coordinated rewrite regenerates name, version, document name and namespace together,
+            # so it is a valid, self-consistent document that only the supplied identity can refute.
+            for label, (name, version), field in (
+                    ("name", ("luminumbra-foreign", true_version), "package name"),
+                    ("version", (true_name, "9.9.9"), "package version"),
+                    ("both", ("luminumbra-foreign", "9.9.9"), "package name")):
+                forged = generator.make_document(inventory, name, version, created, comment)
+                validator.validate_semantics(forged)
+                validator.validate_reproduction(forged, archive, epoch, name, version)
+                self.assertNotEqual(forged["documentNamespace"], honest["documentNamespace"])
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, f"{field} mismatch"):
+                    validator.validate_reproduction(forged, archive, epoch, true_name, true_version)
+            changed = copy.deepcopy(honest)
+            changed["name"] = "foreign-document"
+            changed["documentNamespace"] = generator.document_namespace(changed)
+            with self.assertRaisesRegex(ValueError, "document name mismatch"):
+                validator.validate_reproduction(changed, archive, epoch, true_name, true_version)
+
     def test_semantics_reject_original_defects_and_corruptions(self):
         mutations = {
             "missing created": lambda d: d["creationInfo"].pop("created"),
@@ -194,6 +274,9 @@ class InputTests(SbomFixture):
         self.cli("--root", self.root)
         self.assertEqual(self.output.read_bytes(), first)
         document = json.loads(first)
+        self.assertEqual(generator.canonical_text(document).encode("utf-8"), first)
+        self.assertEqual(generator.canonical_text({"z": 1, "a": "雪"}),
+                         json.dumps({"z": 1, "a": "雪"}, indent=2, sort_keys=True) + "\n")
         self.assertEqual(document["files"][0]["checksums"][1]["checksumValue"],
                          hashlib.sha256(b"hello\r\n").hexdigest())
         validator.validate_semantics(document)
@@ -538,6 +621,49 @@ class GitArchiveTests(SbomFixture):
         self.git("update-index", "--add", "--cacheinfo", f"120000,{blob},link")
         with self.assertRaisesRegex(ValueError, "unsupported tracked entry"):
             generator.files_for(self.root.resolve(), True)
+
+
+class DocumentedCommandTests(unittest.TestCase):
+    """The README release commands must pass every option the scripts require."""
+
+    @staticmethod
+    def required_options(script: Path) -> set[str]:
+        import ast
+        required = set()
+        for node in ast.walk(ast.parse(script.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "add_argument"
+                    and any(k.arg == "required" and isinstance(k.value, ast.Constant) and k.value.value is True
+                            for k in node.keywords)):
+                required.update(a.value for a in node.args
+                                if isinstance(a, ast.Constant) and str(a.value).startswith("--"))
+        return required
+
+    @staticmethod
+    def documented_commands(readme: Path, script_name: str) -> list[list[str]]:
+        import shlex
+        commands, pending = [], ""
+        for line in readme.read_text(encoding="utf-8").splitlines():
+            if line.rstrip().endswith("\\"):
+                pending += line.rstrip()[:-1] + " "
+                continue
+            command, pending = pending + line, ""
+            # Only shell invocations count; prose may name the script too.
+            if command.lstrip().startswith(("python", '"')) and script_name in command:
+                commands.append(shlex.split(command))
+        return commands
+
+    def test_readme_commands_pass_required_options(self):
+        readme = SCRIPT.with_name("README.md")
+        for script in (SCRIPT, SCRIPT.with_name("validate_sbom.py")):
+            required = self.required_options(script)
+            commands = self.documented_commands(readme, script.name)
+            with self.subTest(script=script.name):
+                self.assertTrue(commands, f"README documents no {script.name} command")
+                for argv in commands:
+                    missing = sorted(o for o in required
+                                     if not any(a == o or a.startswith(o + "=") for a in argv))
+                    self.assertEqual(missing, [], f"README {script.name} command lacks {missing}")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@ param(
 
     [int]$Frames = 60,
     [int]$TimeoutSeconds = 90,
-    [int]$FinalWindowFrames = 10
+    [int]$FinalWindowFrames = 10,
+    [ValidateSet("none", "fill", "warm")][string]$CacheRole = "none"
 )
 
 $ErrorActionPreference = "Stop"
@@ -95,6 +96,22 @@ if ($rows.Count -ne $Frames) {
     throw "Expected $Frames CSV rows, got $($rows.Count)"
 }
 
+# -CacheRole validates cache evidence before budgets or summary artifacts are written.
+if ($CacheRole -ne "none") {
+    $python = Get-Command python3 -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $python) {
+        $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue
+    }
+    if (-not $python) {
+        throw "CacheRole validation requires python3 or python on PATH."
+    }
+    $compareTool = Join-Path $PSScriptRoot "../../tools/perf/compare_runtime_boot.py"
+    $cacheEvidence = & $python.Source -I -B $compareTool "--$CacheRole" $OutputDir 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Runtime boot cache evidence refused: $($cacheEvidence -join '; ')"
+    }
+}
+
 function Convert-Number {
     param([object]$Value)
     if ($null -eq $Value -or "$Value" -eq "") {
@@ -133,6 +150,7 @@ function Max-Column {
 $finalRows = @($rows | Select-Object -Last $FinalWindowFrames)
 
 $observed = [ordered]@{
+    shader_cache = $metrics.shader_cache
     frames_recorded = [int]$metrics.frames_recorded
     p50_ms = [double]$metrics.frame_time_ms.p50
     p95_ms = [double]$metrics.frame_time_ms.p95

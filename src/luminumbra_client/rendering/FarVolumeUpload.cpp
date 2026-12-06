@@ -94,10 +94,10 @@ bool UploadFarVolume(const FarVolumeQueueCompletion& completion,
     if (!staged.empty_) {
         const auto& mesh = completion.mesh();
         constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
-        if (mesh.vertices.size() > maximum / sizeof(VoxelVertex) ||
+        if (mesh.vertices.size() > maximum / sizeof(FarTileVertex) ||
             mesh.indices.size() > maximum / sizeof(std::uint32_t))
             return fail(FarVolumeUploadError::ByteLimit);
-        const auto vertex_bytes = std::uint64_t(mesh.vertices.size()) * sizeof(VoxelVertex);
+        const auto vertex_bytes = std::uint64_t(mesh.vertices.size()) * sizeof(FarTileVertex);
         const auto index_bytes = std::uint64_t(mesh.indices.size()) * sizeof(std::uint32_t);
         if (index_bytes > maximum - vertex_bytes || vertex_bytes + index_bytes > max_upload_bytes)
             return fail(FarVolumeUploadError::ByteLimit);

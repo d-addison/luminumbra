@@ -1391,6 +1391,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
         ('rendering/passes/LuminanceMeterPass.cpp', 'LuminanceMeterPass::ensure_reduce_program'):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
+        ('rendering/passes/HizPyramidPass.cpp', 'HizPyramidPass::ensure_program'):
+            ("exempt", 'Disabled by default and not yet wired into RenderPipeline; prewarm() builds the program ahead of the first frame once a later slice enables it.'),
         ('rendering/GBufferTargets.cpp', 'GBufferDiagnosticCapture::variant'):
             ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
         ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
@@ -1415,7 +1417,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
         ('rendering/Shader.cpp', 'CreateCachedComputeProgram'):
             ("exempt", 'Compute program cache/factory internals; callers are classified separately.'),
-        ('ui/Rml_Interfaces.cpp', 'RmlRenderer::RmlRenderer'):
+        ('ui/RmlInterfaces.cpp', 'RmlRenderer::RmlRenderer'):
             ("exempt", 'UI renderer startup, not the world frame loop.'),
         ('ui/gl3/RmlUi_Renderer_GL3.cpp', 'CreateProgram'):
             ("exempt", 'UI renderer startup through CreateShaders, not the world frame loop.'),
@@ -2194,9 +2196,9 @@ class FrameAttributionWiring(unittest.TestCase):
         for method, phase in (("Update()", "UiUpdate"), ("Render()", "UiRender"),
                               ("LoadDocument(", "DocumentLoad")):
             self.assertIn(f"Phase::{phase}", block(ui, f"void Rml_UIManager::{method}"))
-        for path, marker in (("ui/Rml_Interfaces.cpp", "RmlRenderer::LoadTexture("),
+        for path, marker in (("ui/RmlInterfaces.cpp", "RmlRenderer::LoadTexture("),
                              ("ui/gl3/RmlUi_Renderer_GL3.cpp", "RenderInterface_GL3::LoadTexture("),
-                             ("ui/Rml_Interfaces.cpp", "RmlRenderer::GenerateTexture("),
+                             ("ui/RmlInterfaces.cpp", "RmlRenderer::GenerateTexture("),
                              ("ui/gl3/RmlUi_Renderer_GL3.cpp", "RenderInterface_GL3::GenerateTexture(")):
             self.assertIn("Phase::TextureLoad", block(read(CLIENT / path), marker))
         preview = read(CLIENT / "world/WorldgenPreview.cpp")
@@ -2222,7 +2224,7 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn("CreateCachedComputeProgram(", wrapper)
             self.assertNotIn("glCreateShader(", wrapper)
             self.assertNotIn("glCompileShader(", wrapper)
-        legacy = read(CLIENT / "ui/Rml_Interfaces.cpp")
+        legacy = read(CLIENT / "ui/RmlInterfaces.cpp")
         self.assertIn("Phase::ShaderLoad", block(legacy, "RmlRenderer::RmlRenderer()"))
         self.assertIn("AttributedGl::UseProgram(glUseProgram,",
                       block(legacy, "void RmlRenderer::RenderGeometry("))
@@ -2333,7 +2335,7 @@ class FrameAttributionWiring(unittest.TestCase):
             ("rendering/SkyAtmosphereLut.h", ("m_skyview_compute_prog",
                                            "m_transmittance_compute_prog",
                                            "m_multiscatter_compute_prog")),
-            ("ui/Rml_Interfaces.h", ("m_program",)),
+            ("ui/RmlInterfaces.h", ("m_program",)),
         ):
             source = read(CLIENT / path)
             for member in members:
@@ -4852,17 +4854,22 @@ class WorldVisualSweepWiring(unittest.TestCase):
                      "static_cast<double>(capture_observation.forward[1])", "MeasureHorizonGlow(px, vw, vh, horizon_row)",
                      "MeasureHorizonRowStep(px, vw, vh, horizon_row)",
                      "health.sky_band_mean_luminance * 255.0",
-                     "metrics.horizon_band_unsupported = "
-                     "!Luminumbra::Rendering::SkyBandDimensionsSupported(vw, vh);",
-                     "if (glow.judged)", "metrics.horizon_glow = glow;",
-                     "if (row_step.judged)",
-                     "metrics.horizon_row_step_excess = row_step.worst_step_excess;",
-                     "metrics.horizon_bright_band_excess = row_step.bright_band_excess;",
+                     "metrics.set_horizon_band(vw, vh, glow, row_step);",
                      "renderPipeline.measure_water_horizon(eye)", "capture_observation.position[1]",
                      "metrics.water_mesh_horizon = water;", "if (water.unaudited_chunks != 0)",
                      'mark_unmeasured("water mesh audit incomplete")',
                      "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr)"):
             self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", main))
+        verdict_header = re.sub(r"\s+", "", read(CLIENT / "rendering/CaptureVerdict.h"))
+        self.assertIn("voidset_horizon_band(intwidth,intheight,constHorizonGlowFrame&glow,"
+                      "constHorizonRowStepMetrics&row_step);", verdict_header)
+        verdict_source = read(CLIENT / "rendering/CaptureVerdict.cpp")
+        setter = block(verdict_source, "void CaptureVerdictFrame::set_horizon_band(")
+        for text in ("!SkyBandDimensionsSupported(width, height)",
+                     "sun_elevation_degrees < kSkyBandNightSunElevationDegrees",
+                     "(!glow.judged || !row_step.judged)", "horizon_band_unjudged =",
+                     "glow.judged ?", "row_step.judged ?"):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", setter))
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         upload = block(pipeline, "void RenderPipeline::upload_water_mesh(")
         header = read(CLIENT / "rendering/RenderPipeline.h")
@@ -6148,7 +6155,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0xca0e7a67a2020815)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x959ce4853d492938)
+                         0xd23b10efca96ebdf)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
@@ -7687,6 +7694,16 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertLess(paired.index("ReadScenarioSkyMask("), paired.index("render_far_world_off_pair("))
         self.assertIn("&off_mask", paired)
         self.assertNotIn("off_pixels", paired)
+        # A failed paired far-OFF readback must refuse the capture before any
+        # analysis can treat the missing baseline as cancelling nothing.
+        off_read = paired.index("const auto off_mask = ReadScenarioSkyMask(")
+        off_guard = paired.index("!off_mask.valid_for(screenshot_width, screenshot_height)", off_read)
+        off_refusal = paired.index('refuseScenarioCapture("scenario_geometry_readback_unavailable")',
+                                   off_guard)
+        off_analysis = paired.index("AnalyzeFarLodHorizonSkySliver(", off_read)
+        self.assertLess(off_guard, off_refusal)
+        self.assertLess(off_refusal, off_analysis)
+        self.assertIn("return;", paired[off_refusal:off_analysis])
 
     def test_producers_identify_geometry_and_water_replay_uses_active_program(self):
         for filename in ("PlayerViewSmoke", "FarLodHorizonSmoke", "CreatureSliceSmoke"):

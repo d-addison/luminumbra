@@ -1,17 +1,39 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 
 namespace Luminumbra {
 
+inline constexpr std::string_view kWaterScheduleHashLabel = "|waterSchedule:v1:";
 inline constexpr std::string_view kWaterCursorHashLabel = "|waterSimCursor:v1:";
 
-// The water checkpoint is a legacy 16-character chunk checksum, optionally
-// followed by the labelled 16-character cursor checksum. Keep the components
-// separate inside the existing string slot so old readers can still compare it.
+// The existing string slot carries either the legacy grids/cursor projection or
+// the revision-selected water envelope and its labelled schedule checksum.
 inline std::string_view WaterHashDifferenceSection(std::string_view a, std::string_view b) {
+    const auto envelope_shape = [](std::string_view value) {
+        if (value.size() != 32 + kWaterScheduleHashLabel.size() ||
+            value.substr(16, kWaterScheduleHashLabel.size()) != kWaterScheduleHashLabel) {
+            return false;
+        }
+        for (const auto digits :
+             {value.substr(0, 16), value.substr(16 + kWaterScheduleHashLabel.size())}) {
+            for (const char digit : digits) {
+                if (!((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f'))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    if (envelope_shape(a) && envelope_shape(b)) {
+        return a.substr(16 + kWaterScheduleHashLabel.size()) !=
+                       b.substr(16 + kWaterScheduleHashLabel.size())
+                   ? "water/schedule"
+                   : "water";
+    }
     const auto known_shape = [](std::string_view value) {
         return value.size() == 16 ||
                (value.size() == 32 + kWaterCursorHashLabel.size() &&

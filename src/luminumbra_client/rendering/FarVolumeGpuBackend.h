@@ -83,7 +83,8 @@ static_assert(offsetof(FarDrawRecord, child_local_y_spans) == 64);
 static_assert(offsetof(FarDrawRecord, tier_values) == 96);
 
 // Only the operations used by the uploader. Attribute formats are fixed:
-// 0 position = 3 float, 1 normal = 3 float, 2 material = 1 unsigned integer.
+// 0 position = 3 unsigned shorts (unnormalised float input), 1 normal =
+// 2 normalised signed bytes, 2 material = 1 unsigned integer; stride 12.
 // Driver and exact context outlive every allocation. All methods, including
 // allocation access/destruction, belong to the context's owner thread.
 class FarVolumeGpuDriver {
@@ -227,7 +228,8 @@ struct FarVolumeGpuSizes {
 // Pure count validation, also usable without constructing giant vectors.
 bool CheckFarVolumeGpuSizes(std::uint64_t vertex_count,
                             std::uint64_t index_count,
-                            FarVolumeGpuSizes& sizes) noexcept;
+                            FarVolumeGpuSizes& sizes,
+                            std::uint64_t vertex_size = sizeof(FarTileVertex)) noexcept;
 
 // A pool slot or one VAO, VBO and EBO, owned even on partial creation.
 // bytes() reports logical buffer stores, excluding driver overhead/physical VRAM.

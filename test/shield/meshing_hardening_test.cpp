@@ -691,6 +691,74 @@ TEST(MeshingHardening, FlatSurfaceWindingAndNormalsConsistentlyUp) {
     }
 }
 
+// A planar surface exactly on the chunk boundary: density = world_y - 16 gives
+// the lower chunk (y 0..16) only negative samples plus a zero top layer, and the
+// upper chunk (y 16..32) a zero bottom layer plus positive samples. Cell
+// classification treats zero as air, so the lower chunk owns the surface and the
+// upper chunk has no solid sample. The mesher must not discard the lower lattice
+// for lacking a strictly positive sample: that leaves a hole in the terrain.
+TEST(MeshingHardening, BoundaryAlignedPlaneIsMeshedByExactlyOneChunk) {
+    SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+    constexpr float kBoundaryY = static_cast<float>(CHUNK_SIZE_Y);
+    const auto fill_plane = [&](Chunk& chunk) {
+        chunk.sdf_data.resize(static_cast<std::size_t>(kLat) * kLat * kLat);
+        const float base_y = static_cast<float>(chunk.get_coords().y * CHUNK_SIZE_Y);
+        for (int z = 0; z < kLat; ++z) {
+            for (int y = 0; y < kLat; ++y) {
+                for (int x = 0; x < kLat; ++x) {
+                    chunk.sdf_data[SdfIndex(x, y, z)] = base_y + static_cast<float>(y) - kBoundaryY;
+                }
+            }
+        }
+    };
+
+    for (const int step : {1, 2, 4}) {
+        Chunk lower(IVec3(0, 0, 0));
+        Chunk upper(IVec3(0, 1, 0));
+        fill_plane(lower);
+        fill_plane(upper);
+        World::MarchingCubes::PolygoniseTerrain(world, lower, 0.0f, step);
+        World::MarchingCubes::PolygoniseTerrain(world, upper, 0.0f, step);
+
+        // The upper chunk has no solid sample, so it can emit nothing.
+        EXPECT_TRUE(upper.mesh_vertices.empty()) << "step " << step;
+        EXPECT_TRUE(upper.mesh_indices.empty()) << "step " << step;
+
+        // The lower chunk must cover the whole footprint at the boundary plane.
+        ASSERT_FALSE(lower.mesh_vertices.empty()) << "boundary plane dropped, step " << step;
+        ASSERT_FALSE(lower.mesh_indices.empty()) << "boundary plane dropped, step " << step;
+        const std::size_t cells_per_axis = static_cast<std::size_t>(CHUNK_SIZE_X / step);
+        EXPECT_EQ(lower.mesh_indices.size(), cells_per_axis * cells_per_axis * 2u * 3u)
+            << "step " << step;
+
+        float covered_area = 0.0f;
+        for (const auto& vertex : lower.mesh_vertices) {
+            EXPECT_FLOAT_EQ(vertex.position.y, kBoundaryY) << "step " << step;
+        }
+        for (std::size_t i = 0; i < lower.mesh_indices.size(); i += 3) {
+            const Vec3 a = lower.mesh_vertices[lower.mesh_indices[i]].position;
+            const Vec3 b = lower.mesh_vertices[lower.mesh_indices[i + 1]].position;
+            const Vec3 c = lower.mesh_vertices[lower.mesh_indices[i + 2]].position;
+            const Vec3 face = glm::cross(b - a, c - a);
+            EXPECT_GT(face.y, 0.0f) << "inverted boundary triangle, step " << step;
+            covered_area += 0.5f * glm::length(face);
+        }
+        EXPECT_FLOAT_EQ(covered_area, static_cast<float>(CHUNK_SIZE_X * CHUNK_SIZE_Z))
+            << "boundary plane has a hole, step " << step;
+    }
+}
+
+// A lattice whose every sample equals the isolevel has no solid sample and no
+// crossing: it stays empty, so the air-side fix does not invent a surface.
+TEST(MeshingHardening, AllIsolevelSDFMeshesEmpty) {
+    SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+    Chunk chunk(IVec3(0, 0, 0));
+    chunk.sdf_data.assign(static_cast<std::size_t>(kLat) * kLat * kLat, 0.0f);
+    World::MarchingCubes::PolygoniseTerrain(world, chunk, 0.0f, 1);
+    EXPECT_TRUE(chunk.mesh_vertices.empty());
+    EXPECT_TRUE(chunk.mesh_indices.empty());
+}
+
 TEST(MeshingHardening, UnequalDisconnectedSurfacesKeepOutwardWindingAndLocalNormals) {
     SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
     // Opposite solid corners (case 65) and opposite cavities (case 190).

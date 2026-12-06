@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_shader_cache_identity as checker
@@ -26,7 +27,15 @@ SCRIPT_SHA256 = hashlib.sha256(SCRIPT.encode('utf-8')).hexdigest()
 ADAPTER = dict(vendor='Test Vendor', renderer='Test Renderer', version='4.6 test')
 
 
+def cache_bytes(name=ENTRY_A, payload=b'rebuilt'):
+    return (b'LPBC' + (1).to_bytes(4, 'little') + bytes.fromhex(name[:64])
+            + (7).to_bytes(4, 'little') + len(payload).to_bytes(8, 'little')
+            + hashlib.sha256(payload).digest() + payload)
+
+
 def entry(name=ENTRY_A, after=REBUILT, valid=True):
+    if after == REBUILT and valid:
+        after = hashlib.sha256(cache_bytes(name)).hexdigest()
     return dict(name=name, sha256_corrupted=CORRUPTED, sha256_after_run=after,
                 valid_after_run=valid)
 
@@ -91,6 +100,11 @@ class IdentityTest(unittest.TestCase):
         done = done or {}
         if entries is None:
             entries = [entry()]
+        cache = self.root / 'cache'
+        cache.mkdir(exist_ok=True)
+        for item in entries:
+            if item.get('sha256_after_run') is not None and len(item['name']) == 68:
+                (cache / item['name']).write_bytes(cache_bytes(item['name']))
         runs = {}
         for name, text in (('cold', cold), ('warm', warm), ('corrupt', corrupt)):
             (self.root / name).mkdir(exist_ok=True)
@@ -425,6 +439,115 @@ class IdentityTest(unittest.TestCase):
         code, report = self.cli('--qualified-renderer', 'NVIDIA GeForce RTX 5070 Ti')
         self.assertEqual(code, 1)
         self.assertIn('is not the qualified renderer', report['pixel_identity']['reason'])
+
+    def test_every_adapter_requires_nonempty_string_identity_fields(self):
+        bad_adapters = [None, [], 'unknown', {}, True]
+        for field in ADAPTER:
+            for value in (None, '', ' \t\r\n', 7, [], {}):
+                bad_adapters.append(dict(ADAPTER, **{field: value}))
+            bad_adapters.append({key: value for key, value in ADAPTER.items() if key != field})
+        for adapter in bad_adapters:
+            for selected in (checker.RUNS, ('cold',), ('warm',), ('corrupt',)):
+                with self.subTest(adapter=adapter, runs=selected):
+                    self.build(benchmarks={name: benchmark(adapter=adapter) for name in selected})
+                    code, report = self.cli('--qualified-renderer', 'Test Renderer')
+                    self.assertEqual(code, 1, report)
+                    self.assertIn('adapter', report['pixel_identity']['reason'])
+                    self.assertFalse(report['pixel_identity']['workload']['qualified'])
+        missing = benchmark()
+        del missing['adapter']
+        self.build(benchmarks={name: missing for name in checker.RUNS})
+        self.assertEqual(self.cli()[0], 1)
+
+    def test_software_exact_matches_never_qualify_as_native(self):
+        for renderer in ('Mesa LLVMPIPE', 'softpipe', 'Google SwiftShader',
+                         'Microsoft Basic Render Driver', 'Vulkan lavapipe'):
+            with self.subTest(renderer=renderer):
+                self.build(benchmarks={name: benchmark(adapter=dict(ADAPTER, renderer=renderer))
+                                       for name in checker.RUNS})
+                code, report = self.cli('--qualified-renderer', renderer)
+                self.assertEqual(code, 0, report)
+                self.assertFalse(report['pixel_identity']['workload']['qualified'])
+                self.assertTrue(report['pixel_identity']['workload']['renderer_matches'])
+                self.assertEqual(self.cli('--qualified-renderer', renderer.lower() + 'x')[0], 1)
+
+    def test_recorded_rebuild_is_verified_from_disk(self):
+        for replacement in (None, b'', b'partial', cache_bytes(payload=b'other'),
+                            cache_bytes()[:-1] + b'X'):
+            with self.subTest(replacement=replacement):
+                self.build()
+                path = self.root / 'cache' / ENTRY_A
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                code, report = self.cli()
+                self.assertEqual(code, 1, report)
+                self.assertEqual(report['cache']['runs']['corrupt']['verdict'], 'fail')
+
+    def test_self_consistent_manifest_cannot_make_invalid_disk_bytes_valid(self):
+        self.build()
+        path = self.root / 'cache' / ENTRY_A
+        path.write_bytes(b'partial')
+        manifest_path = self.root / 'identity.json'
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest['corruption']['entries'][0]['sha256_after_run'] = hashlib.sha256(b'partial').hexdigest()
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        self.assertEqual(self.cli()[0], 1)
+
+    def test_unreadable_cache_entry_fails_closed(self):
+        self.build()
+        real_open = os.open
+
+        def denied(path, *args, **kwargs):
+            if Path(path).name == ENTRY_A:
+                raise PermissionError('denied')
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(os, 'open', side_effect=denied):
+            self.assertEqual(self.cli()[0], 1)
+
+    def test_nonregular_and_oversized_disk_entries_fail_closed(self):
+        self.build()
+        path = self.root / 'cache' / ENTRY_A
+        path.unlink()
+        path.mkdir()
+        self.assertEqual(self.cli()[0], 1)
+        path.rmdir()
+        with path.open('wb') as output:
+            output.truncate(84 + 32 * 1024 * 1024 + 1)
+        self.assertEqual(self.cli()[0], 1)
+
+    def test_disk_entries_are_checked_even_when_counters_are_incomplete(self):
+        self.build(done=dict(corrupt=False))
+        (self.root / 'cache' / ENTRY_A).unlink()
+        self.assertEqual(self.cli()[0], 1)
+
+    def test_partial_reads_and_io_errors_close_the_stream_and_refuse(self):
+        self.build()
+        path = self.root / 'cache' / ENTRY_A
+        for broken in (False, True):
+            source = path.open('rb')
+
+            class PartialStream:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    source.close()
+
+                def fileno(self):
+                    return source.fileno()
+
+                def read(self, limit):
+                    if broken:
+                        raise OSError('read failed')
+                    return source.read(1)
+
+            with mock.patch.object(checker.evidence, 'open_input', return_value=PartialStream()):
+                with self.assertRaises(checker.InputError):
+                    checker.read_regular(path, 1024)
+            self.assertTrue(source.closed)
 
     def test_crlf_header_is_accepted_and_ambiguous_separators_are_not(self):
         lf = ppm()

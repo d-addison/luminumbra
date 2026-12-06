@@ -1,0 +1,395 @@
+{
+  "schema": "luminumbra.storm_reload_phase.v1",
+  "phase": "save",
+  "passed": true,
+  "failure_reason": "",
+  "timestamp_utc": "2026-01-01T00:00:00Z",
+  "session_dir_name": "storm-session",
+  "resume_ticks": 90,
+  "tolerances": {
+    "position": 0.05,
+    "velocity": 1e-06,
+    "intensity": 1e-07,
+    "wind": 1e-05,
+    "weather": 1e-06,
+    "aether": 1e-06
+  },
+  "captures": {
+    "at_save": {
+      "simulation_tick": 123,
+      "world_seed": "1337",
+      "world_type": "archipelago",
+      "ambient_anchor": {
+        "position": [
+          256,
+          5,
+          256
+        ],
+        "owner": [
+          0,
+          0
+        ]
+      },
+      "storms": [
+        {
+          "owner": [
+            0,
+            0
+          ],
+          "spawn_tick": 3,
+          "seed_salt": 3971389021,
+          "lifetime_ticks": 432000,
+          "active_age": 120,
+          "center_x": {
+            "bits": 1132462200,
+            "value": 256.003662109375
+          },
+          "center_z": {
+            "bits": 1132461960,
+            "value": 255.9981689453125
+          },
+          "velocity_x": {
+            "bits": 979006478,
+            "value": 0.0008333333535119891
+          },
+          "velocity_z": {
+            "bits": 3113329332,
+            "value": -0.00027777778450399637
+          },
+          "intensity": {
+            "bits": 985804357,
+            "value": 0.00148148147854954
+          }
+        }
+      ],
+      "strikes": [],
+      "page_count": 2,
+      "fields_digest": "0123456789abcde1",
+      "owner_digests": [
+        {
+          "owner": [
+            0,
+            0
+          ],
+          "digest": "123456789abcdef1"
+        },
+        {
+          "owner": [
+            4,
+            4
+          ],
+          "digest": "fedcba9876543210"
+        }
+      ],
+      "subhashes": {
+        "regional_wind": "23456789abcdef01",
+        "regional_weather": "23456789abcdef01",
+        "regional_aether": "23456789abcdef01",
+        "aether_state": "23456789abcdef01",
+        "weather_system": "23456789abcdef01"
+      },
+      "probes": [
+        {
+          "position": [
+            256.003662109375,
+            5,
+            255.9981689453125
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        },
+        {
+          "position": [
+            256,
+            5,
+            256
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        },
+        {
+          "position": [
+            280,
+            5,
+            256
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        },
+        {
+          "position": [
+            256,
+            5,
+            280
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        },
+        {
+          "position": [
+            232,
+            5,
+            232
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        }
+      ],
+      "world_id": "storm-save-world",
+      "world_identity": {
+        "preset_content_hash": "3456789abcdef012",
+        "system_config_identity": "456789abcdef0123",
+        "resolved_seed": 1337,
+        "seed_conversion_version": 1
+      }
+    },
+    "after_continuation": {
+      "simulation_tick": 213,
+      "world_seed": "1337",
+      "world_type": "archipelago",
+      "ambient_anchor": {
+        "position": [
+          256,
+          5,
+          256
+        ],
+        "owner": [
+          0,
+          0
+        ]
+      },
+      "storms": [
+        {
+          "owner": [
+            0,
+            0
+          ],
+          "spawn_tick": 3,
+          "seed_salt": 3971389021,
+          "lifetime_ticks": 432000,
+          "active_age": 210,
+          "center_x": {
+            "bits": 1132462290,
+            "value": 256.00640869140625
+          },
+          "center_z": {
+            "bits": 1132461870,
+            "value": 255.99679565429688
+          },
+          "velocity_x": {
+            "bits": 979006478,
+            "value": 0.0008333333535119891
+          },
+          "velocity_z": {
+            "bits": 3113329332,
+            "value": -0.00027777778450399637
+          },
+          "intensity": {
+            "bits": 992602236,
+            "value": 0.0025925925001502037
+          }
+        }
+      ],
+      "strikes": [],
+      "page_count": 2,
+      "fields_digest": "0123456789abcde2",
+      "owner_digests": [
+        {
+          "owner": [
+            0,
+            0
+          ],
+          "digest": "123456789abcdef2"
+        },
+        {
+          "owner": [
+            4,
+            4
+          ],
+          "digest": "fedcba9876543210"
+        }
+      ],
+      "subhashes": {
+        "regional_wind": "23456789abcdef02",
+        "regional_weather": "23456789abcdef02",
+        "regional_aether": "23456789abcdef02",
+        "aether_state": "23456789abcdef02",
+        "weather_system": "23456789abcdef02"
+      },
+      "probes": [
+        {
+          "position": [
+            256.00640869140625,
+            5,
+            255.99679565429688
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        },
+        {
+          "position": [
+            256,
+            5,
+            256
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        },
+        {
+          "position": [
+            280,
+            5,
+            256
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        },
+        {
+          "position": [
+            256,
+            5,
+            280
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        },
+        {
+          "position": [
+            232,
+            5,
+            232
+          ],
+          "wind": [
+            1.5,
+            -0.5
+          ],
+          "weather": {
+            "category": 2,
+            "precip_intensity": 0.1250019073486328,
+            "storm_intensity": 0,
+            "wind": [
+              1.5,
+              -0.5
+            ]
+          },
+          "aether": 0.2500038146972656
+        }
+      ],
+      "world_id": "storm-save-world",
+      "world_identity": {
+        "preset_content_hash": "3456789abcdef012",
+        "system_config_identity": "456789abcdef0123",
+        "resolved_seed": 1337,
+        "seed_conversion_version": 1
+      }
+    }
+  }
+}

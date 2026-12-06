@@ -2733,6 +2733,9 @@ TEST_F(ReplayStreamTest, OccupiedRecorderCandidateRefusesWithoutDeletingTheOther
     EXPECT_TRUE(refusal.starts_with("reserve-directory: attempt 0 candidate '" + prefix +
                                     std::to_string(next) + "' beside '"))
         << refusal;
+    EXPECT_TRUE(refusal.ends_with(
+        " [pid " + std::to_string(Luminumbra::TestSupport::CurrentProcessId()) + "]"))
+        << refusal;
     EXPECT_NE(refusal.find("(" + std::string(expected_error.category().name()) + " " +
                            std::to_string(expected_error.value()) + ")"),
               std::string::npos)
@@ -2797,7 +2800,10 @@ TEST_F(ReplayStreamTest, ExhaustedRecorderCandidatesRefuseWithTheTriedEnds) {
                                     ", last " + prefix + std::to_string(first + kCandidates - 1) +
                                     ") beside '"))
         << refusal;
-    EXPECT_TRUE(refusal.ends_with("' already exist")) << refusal;
+    EXPECT_TRUE(refusal.ends_with("' already exist [pid " +
+                                  std::to_string(Luminumbra::TestSupport::CurrentProcessId()) +
+                                  "]"))
+        << refusal;
     std::error_code cleanup;
     fs::remove_all(directory, cleanup);
     EXPECT_FALSE(cleanup);
@@ -2854,6 +2860,10 @@ TEST_F(ReplayStreamTest, OpenRefusalsNameTheFailingStepAndStayBounded) {
                            std::to_string(expected_error.value()) + ")"),
               std::string::npos)
         << refusal;
+    // The pid is the last field, so a long tail never truncates it away.
+    EXPECT_TRUE(refusal.ends_with(
+        " [pid " + std::to_string(Luminumbra::TestSupport::CurrentProcessId()) + "]"))
+        << refusal;
     // A long destination contributes only its tail; the text stays bounded.
     const auto long_destination =
         (fs::path(blocker) / std::string(600, 'd') / "dump.lrec1").string();
@@ -2862,6 +2872,9 @@ TEST_F(ReplayStreamTest, OpenRefusalsNameTheFailingStepAndStayBounded) {
     EXPECT_LT(refusal.size(), kBound);
     EXPECT_TRUE(refusal.starts_with("create-parent: '...")) << refusal;
     EXPECT_EQ(refusal.find(long_destination), std::string::npos) << refusal;
+    EXPECT_TRUE(refusal.ends_with(
+        " [pid " + std::to_string(Luminumbra::TestSupport::CurrentProcessId()) + "]"))
+        << refusal;
     // Success clears the text; a second Open on the open recorder is refused.
     ASSERT_TRUE(recorder.Open(m_path, MakeHeader())) << recorder.OpenRefusal();
     EXPECT_TRUE(recorder.OpenRefusal().empty());
@@ -2884,6 +2897,42 @@ TEST_F(ReplayStreamTest, OpenRefusalsNameTheFailingStepAndStayBounded) {
     EXPECT_EQ(queued.OpenRefusal(), "already-open: recorder is open");
     queued.Close();
     ASSERT_TRUE(fs::remove(blocker));
+}
+
+// The fixture root is an exclusively reserved directory rather than a fixed
+// parent shared with overlapping test processes, and its owner keeps it for the
+// whole process, including after a recorder has opened, refused and closed in it.
+TEST_F(ReplayStreamTest, FixtureRootIsExclusivelyReservedAndOutlivesItsRecorders) {
+    const auto root = ReplayTempDir();
+    ASSERT_TRUE(fs::is_directory(root));
+    EXPECT_EQ(root.parent_path(), fs::temp_directory_path());
+    EXPECT_EQ(root.filename().string().find("replay_"), 0u) << root;
+    EXPECT_EQ(fs::path(m_path).parent_path(), root);
+    // The name is already reserved, so exclusive creation cannot take it over.
+    std::error_code error;
+    EXPECT_FALSE(fs::create_directory(root, error));
+    EXPECT_FALSE(error) << error.message();
+    {
+        const Luminumbra::TestSupport::ScopedTempFile other("replay_", ".unused");
+        EXPECT_NE(other.Path().parent_path(), root);
+        EXPECT_TRUE(fs::is_directory(other.Path().parent_path()));
+    }
+    const auto working_directories = [&root] {
+        std::size_t count = 0;
+        for (const auto& entry : fs::directory_iterator(root))
+            if (entry.path().filename().string().starts_with("lockstep-recording-"))
+                ++count;
+        return count;
+    };
+    const auto before = working_directories();
+    {
+        replay::BoundedReplayRecorder recorder;
+        ASSERT_TRUE(recorder.Configure(18, 0));
+        ASSERT_TRUE(recorder.Open(m_path, MakeHeader())) << recorder.OpenRefusal();
+        EXPECT_EQ(working_directories(), before + 1);
+    }
+    EXPECT_TRUE(fs::is_directory(root));
+    EXPECT_EQ(working_directories(), before);
 }
 
 TEST_F(ReplayStreamTest, ClosingOneRecorderPreservesTheOtherRecordersWorkingFiles) {
@@ -3251,7 +3300,7 @@ TEST(AuthorityBootDescriptor, MaximumSizeRoundtripAndLittleEndianLayout) {
     std::string error;
     ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
     ASSERT_EQ(bytes.size(), AuthorityBoot::kMaxEncodedBytes);
-    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 12, 0, 0, 0, 0x98,
+    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 13, 0, 0, 0, 0x98,
                                            0xba, 0xdc, 0xfe, 0,   0, 0, 0,  0, 1, 0, 0};
     EXPECT_TRUE(std::equal(prefix.begin(), prefix.end(), bytes.begin()));
     const std::vector<std::uint8_t> suffix{8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 1, 1, 1, 1};
@@ -3698,7 +3747,7 @@ TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
             if (version == replay::kLrec1BootVersion) {
                 header.authority_boot =
                     replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                EXPECT_EQ(header.authority_boot->authority_rules_revision, 12u);
+                EXPECT_EQ(header.authority_boot->authority_rules_revision, 13u);
                 // Retain a valid historical descriptor: parsing is independent of admission.
                 header.authority_boot->authority_rules_revision = 8;
                 header.authority_boot->system_config_identity = previous;
@@ -3795,7 +3844,7 @@ TEST_F(ReplayStreamTest, PlantRulesRevisionAdmission) {
                 if (matching.authority_boot) {
                     matching.authority_boot =
                         replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 12u);
+                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 13u);
                 }
                 EXPECT_TRUE(replay::ConfigurationMatches(
                     matching, session.SystemConfigIdentity(), header.preset_content_hash));
