@@ -39,6 +39,8 @@ SIGNER_WORKFLOW = ".github/workflows/release.yml"
 SLSA_PREDICATE = "https://slsa.dev/provenance/v1"
 SPDX_PREDICATE = "https://spdx.dev/Document/v2.3"
 SUMS_NAME = "SHA256SUMS"
+# Package name the source release workflow passes to generate_sbom.py --name.
+SOURCE_SBOM_PACKAGE = "luminumbra-source"
 REPORT_NAME = "verify-report.json"
 SHA_LINE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -429,9 +431,11 @@ def cmd_commit_epoch(commit: str) -> List[str]:
     return ["git", "--no-replace-objects", "show", "-s", "--format=%ct", commit]
 
 
-def cmd_validate_sbom(python: str, spdx: Path, archive: Path, epoch: str) -> List[str]:
+def cmd_validate_sbom(python: str, spdx: Path, archive: Path, epoch: str, version: str) -> List[str]:
+    # The package identity comes from the tag under verification, never from the downloaded inventory.
     return [python, str(SCRIPT_DIR / "validate_sbom.py"), str(spdx), "--archive", str(archive),
-            "--source-date-epoch", epoch]
+            "--source-date-epoch", epoch, "--package-name", SOURCE_SBOM_PACKAGE,
+            "--package-version", version]
 
 
 def asset_names(version: str) -> Tuple[str, str]:
@@ -471,7 +475,7 @@ def plan_commands(args: argparse.Namespace) -> List[List[str]]:
     plan.append(cmd_gzip(Path("<tmp>/source.tar")))
     plan.append(cmd_validate_package(archive))
     plan.append(cmd_commit_epoch(commit))
-    plan.append(cmd_validate_sbom(python, spdx, archive, "<commit-epoch>"))
+    plan.append(cmd_validate_sbom(python, spdx, archive, "<commit-epoch>", version))
     plan.append(cmd_attest(args.repo, archive, SLSA_PREDICATE, True, commit))
     plan.append(cmd_attest(args.repo, spdx, SLSA_PREDICATE, True, commit))
     plan.append(cmd_attest(args.repo, out / SUMS_NAME, SLSA_PREDICATE, True, commit))
@@ -680,7 +684,7 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
                 add_check(checks, "sbom-validation", False,
                           "source commit epoch must be a nonnegative integer")
             else:
-                rc, sout, serr = runner.run(cmd_validate_sbom(python, spdx_path, archive_path, epoch))
+                rc, sout, serr = runner.run(cmd_validate_sbom(python, spdx_path, archive_path, epoch, version))
                 message = (sout.strip() or serr.strip())[:300] or f"rc={rc}"
                 add_check(checks, "sbom-validation", rc == 0,
                           f"{message} [needs the pinned schema deps from requirements-sbom.txt "

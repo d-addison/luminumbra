@@ -121,12 +121,20 @@ def no_duplicate_keys(pairs: list[tuple]) -> dict:
     return result
 
 
-def validate_reproduction(document: dict, archive: Path, epoch: str) -> None:
+def validate_reproduction(document: dict, archive: Path, epoch: str,
+                          package_name: str, package_version: str) -> None:
+    """Require the exact regeneration, using the caller's package identity, never the document's."""
     require(len(document["packages"]) == 1, "expected one inventoried package")
     package = document["packages"][0]
+    require(package["name"] == package_name,
+            f"package name mismatch: inventory has {package['name']!r}, expected {package_name!r}")
+    require(package["versionInfo"] == package_version,
+            f"package version mismatch: inventory has {package['versionInfo']!r}, expected {package_version!r}")
+    expected_name = f"{package_name}-{package_version}"
+    require(document["name"] == expected_name,
+            f"document name mismatch: inventory has {document['name']!r}, expected {expected_name!r}")
     created, comment = creation_time(None, epoch)
-    regenerated = make_document(archive_inventory(archive), package["name"], package["versionInfo"],
-                                created, comment)
+    regenerated = make_document(archive_inventory(archive), package_name, package_version, created, comment)
     require(document == regenerated,
             "inventory is not the reproducible regeneration for the source epoch "
             "(archive/SBOM or metadata mismatch)")
@@ -138,6 +146,11 @@ def main() -> int:
     parser.add_argument("--archive", type=Path, required=True, help="exact source tar/tar.gz to attest")
     parser.add_argument("--source-date-epoch", required=True,
                         help="tagged commit's committer timestamp (nonnegative integer)")
+    parser.add_argument("--package-name", required=True,
+                        help="expected package name, supplied independently of the inventory "
+                             "(luminumbra-source for the source release)")
+    parser.add_argument("--package-version", required=True,
+                        help="expected package version, derived from the release tag without its leading v")
     args = parser.parse_args()
     try:
         raw = args.sbom.read_bytes()
@@ -146,7 +159,8 @@ def main() -> int:
         validate_schema(document)
         validate_semantics(document)
         # Exact regeneration also checks all archive members and both file digests in one read.
-        validate_reproduction(document, args.archive, args.source_date_epoch)
+        validate_reproduction(document, args.archive, args.source_date_epoch,
+                              args.package_name, args.package_version)
     except (OSError, ValueError, OverflowError, KeyError, TypeError, tarfile.TarError) as exc:
         print(f"SBOM validation: FAIL - {exc}", file=sys.stderr)
         return 1
