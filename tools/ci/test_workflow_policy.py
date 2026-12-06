@@ -1947,7 +1947,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Standalone Python contracts run separately from the GCC shards.
-            "linux": "efe82135778139db6fc4eadc2f70a5afde6ad8fb55d488fc39d8c44a6672911f",
+            "linux": "a3987ccd0d2ac66a7f3e0a60d6f76fe3422300f9f0b5624c268b2b21900545b0",
             "gns-compile-probe": "526ac5338e887912d62da8f29aea39ff6869e9d313a9cf00cdc5b4c64d452d40",
             "diligent-rhi": "2701e961c96d0ed1334fd2c90062af8d636bc3f827cdfa1e95b9dc5a6fa4e13c",
             "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
@@ -1966,8 +1966,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "7d9390c04323d060602c7a6c37bf22bfb8fd7809135f536b6c26e4df1ef05245",
-            "windows-ucrt64": "0ae474df3586baed030dc5494ff59d9a91669ae94521f2d786410f80a2cba728",
+            "windows-msvc": "625571491049c6ecaf1cd96d9e6673488f23957c7935891999c44daaee40313f",
+            "windows-ucrt64": "0331d341ce4437220c318a8a6defe25609a3bc6e24ce6bab6f88cff6a91cb5d9",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -4669,6 +4669,18 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
 
 
 class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
+    def test_source_sbom_validation_uses_tagged_commit_epoch(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Validate SPDX schema, semantics, and source archive bytes", 1)[1]
+        step = step.split("- name: Attest source artifacts", 1)[0]
+        self.assertIn("tools/release/validate_sbom.py", step)
+        self.assertIn('--source-date-epoch "$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"', step)
+        # The package identity is derived from the tag, matching the generate step, never from the inventory.
+        self.assertIn("--package-name luminumbra-source", step)
+        self.assertIn('--package-version "${GITHUB_REF_NAME#v}"', step)
+        generate = workflow.split("tools/release/generate_sbom.py \\\n", 1)[1].split("--output", 1)[0]
+        self.assertIn('--name luminumbra-source --version "${GITHUB_REF_NAME#v}"', generate)
+
     def workflow(self):
         path = ROOT / ".github/workflows/verify-release.yml"
         self.assertTrue(path.is_file(), "published releases need an independent verification workflow")
@@ -4781,7 +4793,8 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
             result = run_bash_script(fake + script, env=environment, capture_output=True, text=True)
             self.assertEqual(result.returncode, exit_status, result.stderr)
             arguments = result.stdout.splitlines()
-            self.assertEqual(arguments.count("--source-only"), int(source_only == "true"))
+            # Whatever the environment says, the verifier is never downgraded to source-only.
+            self.assertNotIn("--source-only", arguments)
             for flag, expected in (("--repo", "owner/repo"), ("--tag", "v1.2.3"),
                                    ("--expected-commit", "a" * 40),
                                    ("--python", "verification space/sbom-validator/Scripts/python.exe"),
@@ -4793,9 +4806,9 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         entries = steps(verify)
         check = next(step for step in entries if "tools/release/verify_release.py" in (value(step, "run", 8) or ""))
         self.assertIsNone(value(check, "continue-on-error", 8))
-        self.assertIn("--source-only", check)
-        self.assertIn("SOURCE_ONLY: ${{ vars.ENABLE_BINARY_RELEASES != 'true' }}", check)
-        self.assertIn('"$SOURCE_ONLY" = true', check)
+        # The verifier always runs in its strict default mode, which requires both binary packages.
+        self.assertNotIn("--source-only", check)
+        self.assertNotIn("SOURCE_ONLY", check)
         upload = next(step for step in entries if "uses: actions/upload-artifact@" in step)
         self.assertEqual(value(upload, "if", 8), "${{ always() }}")
         for pin in ("verify-report.json", "if-no-files-found: error", "retention-days: 90",
@@ -5505,7 +5518,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "f2d218b4e9f7e299f425056b4eeba8bf644b1982ce71bdf0c5ca0b660d60de6e")
+                         "ec59d87e6eff464bfaa6e6fafb90dc59b0502e4c1a043356200ce5f948692674")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -5776,6 +5789,59 @@ class WorkflowNativeRecordAttestationPolicyTests(unittest.TestCase):
                               else '--repository "${GITHUB_REPOSITORY}"', job)
 
 
+class ReleaseBinaryPackagesFailClosedTests(unittest.TestCase):
+    """Every release must ship Windows and Linux binaries; no variable may skip them."""
+
+    WORKFLOWS = ("release.yml", "release-cut.yml", "verify-release.yml")
+
+    def read(self, name):
+        return (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+
+    def test_no_workflow_consults_the_binary_release_variable(self):
+        for name in sorted(path.name for path in (ROOT / ".github/workflows").glob("*.yml")):
+            text = self.read(name)
+            with self.subTest(workflow=name):
+                self.assertNotRegex(text, r"vars\.ENABLE_BINARY_RELEASES")
+                # The CMake cache option -DENABLE_BINARY_RELEASES=ON/OFF is a different switch.
+                self.assertEqual([line for line in text.splitlines()
+                                  if "ENABLE_BINARY_RELEASES" in line and "-DENABLE_BINARY_RELEASES=" not in line],
+                                 [])
+
+    def test_binary_jobs_have_no_skip_condition_and_stay_on_hosted_runners(self):
+        release_jobs = jobs(self.read("release.yml"))
+        expected = {"binary-linux": "ubuntu-24.04", "binary-windows": "windows-2025",
+                    "publish-binaries": "ubuntu-24.04"}
+        for name, runner in expected.items():
+            with self.subTest(job=name):
+                self.assertIn(name, release_jobs)
+                job = release_jobs[name].split("\n    steps:", 1)[0]
+                self.assertIsNone(value(job, "if", 4), "a binary job must not be conditional")
+                self.assertEqual(value(job, "runs-on", 4), runner)
+        self.assertEqual(value(release_jobs["publish-binaries"], "needs", 4),
+                         "[source, binary-linux, binary-windows]")
+
+    def test_publish_requires_every_binary_job_to_succeed(self):
+        shell = jobs(self.read("release-cut.yml"))["publish"].split("        run: |\n", 1)[1]
+        loop = shell[shell.index("for job in "):shell.index("\n          done\n")]
+        for name in ("Signed source release", "Dormant binary package / Linux",
+                     "Dormant binary package / Windows", "Publish enabled binary packages"):
+            self.assertIn(f'"{name}"', loop)
+        # The only accepted conclusion is success: no skipped-job exemption remains.
+        self.assertNotIn("skipped", loop)
+        self.assertEqual(loop.count("continue"), 1)
+        self.assertIn("test \"$result\" = success; then continue; fi", loop)
+
+    def test_verify_release_never_downgrades_to_source_only(self):
+        self.assertNotIn("--source-only", self.read("verify-release.yml"))
+        self.assertNotIn("SOURCE_ONLY", self.read("verify-release.yml"))
+
+    def test_release_job_names_match_the_publish_gate(self):
+        release_jobs = jobs(self.read("release.yml"))
+        names = {value(job.split("\n    steps:", 1)[0], "name", 4) for job in release_jobs.values()}
+        self.assertTrue({"Signed source release", "Dormant binary package / Linux",
+                         "Dormant binary package / Windows", "Publish enabled binary packages"} <= names)
+
+
 class ReleaseCutRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -5867,7 +5933,7 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                    "DOWNLOAD_ERROR": str(download_error).lower(), "CALLS": calls.as_posix(),
                    "RUNNER_TEMP": root.as_posix(), "REAL_HELPER": (ROOT / "tools/release/release_cut.py").as_posix(),
                    "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_REPOSITORY": "owner/repo",
-                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40, "ENABLE_BINARY_RELEASES": "false"}
+                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40}
             cut_env = {"BUILD_ACTION": "", "RESUME_RUN_ID": "", "MISSING_DRAFT": ""}
             result = None
             if resume:
@@ -6484,6 +6550,348 @@ class WorkflowReleaseBinaryIdentityPolicyTests(unittest.TestCase):
             self.assertTrue((ROOT / path).is_file())
 
 
+WINDOWS_PYTHON_BASH_SHELLS = ("bash", "msys2 {0}")
+PYTHON_PATH_OUTPUT = re.compile(r"\$\{\{\s*steps\.([\w-]+)\.outputs\.python-path\s*\}\}")
+SELECTED_PYTHON_VARIABLE = "CI_PYTHON_EXECUTABLE"
+# Bash assignment that converts the selected native path once, quoted at both levels.
+NORMALIZED_PYTHON = re.compile(r'(\w+)="\$\(cygpath -u "\$(?:\{CI_PYTHON_EXECUTABLE\}|CI_PYTHON_EXECUTABLE)"\)"')
+NORMALIZED_PYTHON_COMMAND = re.compile(r'"\$\(cygpath -u "\$(?:\{CI_PYTHON_EXECUTABLE\}|CI_PYTHON_EXECUTABLE)"\)"(?:\s|$)')
+CMAKE_CONFIGURE = re.compile(r"\bcmake\s+(?:-C\s+\S+\s+)?(?:--preset\b|-S\b)")
+CMAKE_PYTHON_BINDINGS = {
+    "bash": ('"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"', '"-DPython3_EXECUTABLE=${CI_PYTHON_EXECUTABLE}"'),
+    "pwsh": ('"-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"',),
+}
+
+
+def selected_python_logical_lines(script, *, powershell=False):
+    continuation = r"(?:`|\\)" if powershell else r"\\"
+    script = re.sub(continuation + r"[ \t]*\n\s*", " ", script)
+    return [line.strip() for line in script.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
+
+def unquoted_bash_expansions(line, name):
+    """Return offsets of $name or ${name} that Bash would word-split (outside double quotes)."""
+    found = []
+    quoted = [False]  # one double-quote state per nested command substitution
+    single = False
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if single:
+            single = char != "'"
+        elif char == "\\":
+            index += 1
+        elif char == "'" and not quoted[-1]:
+            single = True
+        elif char == '"':
+            quoted[-1] = not quoted[-1]
+        elif line.startswith("$(", index):
+            quoted.append(False)
+            index += 1
+        elif char == ")" and len(quoted) > 1:
+            quoted.pop()
+        elif char == "$" and not quoted[-1] and re.match(r"\$(?:\{%s\}|%s\b)" % (name, name), line[index:]):
+            found.append(index)
+        index += 1
+    return found
+
+
+def selected_python_command_variables(line):
+    """Yield (name, quoted) for each simple command whose first word is a variable expansion."""
+    for command in re.split(r"&&|\|\||;|\|", line):
+        match = re.match(r'\s*(?:(?:exec|command|env)\s+)?("?)\$\{?(\w+)\}?("?)(?=\s|$)', command)
+        if match:
+            yield match[2], bool(match[1]) and bool(match[3])
+
+
+def selected_python_selectors(blocks):
+    """Map each setup-python step id to the earliest step index and whether its version is an exact pin."""
+    selectors = {}
+    for index, step in enumerate(blocks):
+        step_id = value(step, "id", 8)
+        if step_id and "uses: actions/setup-python@" in step:
+            version = (value(step, "python-version", 10) or "").strip("'\"")
+            pinned = bool(re.fullmatch(r"\d+\.\d+\.\d+", version)) and value(step, "check-latest", 10) == "false"
+            selectors[step_id] = (index, pinned)
+    return selectors
+
+
+def selected_python_consumers(workflow):
+    """Yield (job, step name, shell) for every step that reads the selected interpreter path."""
+    for job_id, job in jobs(workflow).items():
+        for step in steps(job):
+            if PYTHON_PATH_OUTPUT.search(step):
+                yield job_id, value(step, "name", 6) or step.splitlines()[0].split(": ", 1)[-1], value(step, "shell", 8)
+
+
+def windows_python_boundary_violations(workflow):
+    """Return every place the selected interpreter crosses a shell boundary unsafely.
+
+    A path from actions/setup-python is native (C:\\...). CMake takes it as is, quoted. Bash
+    and MSYS2 steps must first convert it once with cygpath -u into a quoted variable that is
+    then invoked quoted, and every CMake configure beside it must keep the quoted binding.
+    """
+    found = []
+    for job_id, job in jobs(workflow).items():
+        blocks = steps(job)
+        selectors = selected_python_selectors(blocks)
+        for step_id, (_, pinned) in selectors.items():
+            if not pinned and any(f"steps.{step_id}.outputs.python-path" in step for step in blocks):
+                found.append(f"{job_id}: setup-python step {step_id} is not pinned to an exact version")
+        job_selects = any(PYTHON_PATH_OUTPUT.search(step) for step in blocks)
+        for index, step in enumerate(blocks):
+            where = f"{job_id}: {value(step, 'name', 6) or index}"
+            shell = value(step, "shell", 8)
+            run = value(step, "run", 8) or ""
+            for step_id in PYTHON_PATH_OUTPUT.findall(step):
+                if step_id not in selectors or selectors[step_id][0] >= index:
+                    found.append(f"{where}: python-path is not from an earlier setup-python step ({step_id})")
+            binding = value(step, SELECTED_PYTHON_VARIABLE, 10)
+            if SELECTED_PYTHON_VARIABLE in run:
+                match = PYTHON_PATH_OUTPUT.fullmatch((binding or "").strip())
+                if match is None or match[1] not in selectors or selectors[match[1]][0] >= index:
+                    found.append(f"{where}: {SELECTED_PYTHON_VARIABLE} is not bound to the selected interpreter")
+            powershell = shell in ("pwsh", "powershell")
+            if job_selects:
+                for line in selected_python_logical_lines(run, powershell=powershell):
+                    if not CMAKE_CONFIGURE.search(line):
+                        continue
+                    forms = ((*CMAKE_PYTHON_BINDINGS["bash"], *CMAKE_PYTHON_BINDINGS["pwsh"]) if shell is None
+                             else CMAKE_PYTHON_BINDINGS["pwsh" if powershell else "bash"])
+                    if powershell and re.search(rf"(?m)^\s*\$pythonExecutable = \$env:{SELECTED_PYTHON_VARIABLE}\s*$", run):
+                        forms += ('"-DPython3_EXECUTABLE=$pythonExecutable"',)
+                    if not any(form in line for form in forms):
+                        found.append(f"{where}: CMake configure does not keep the quoted Python3_EXECUTABLE binding")
+            if shell not in WINDOWS_PYTHON_BASH_SHELLS:
+                continue
+            if PYTHON_PATH_OUTPUT.search(run):
+                found.append(f"{where}: python-path is expanded into the Bash script, not passed through env")
+            normalized = set()
+            for line in selected_python_logical_lines(run):
+                assigned = NORMALIZED_PYTHON.fullmatch(line)
+                if assigned and assigned[1] != SELECTED_PYTHON_VARIABLE:
+                    normalized.add(assigned[1])
+                    continue
+                if re.match(rf"(?:export\s+)?{SELECTED_PYTHON_VARIABLE}=", line):
+                    found.append(f"{where}: rebinds {SELECTED_PYTHON_VARIABLE}, which CMake must keep as the native path")
+                elif re.search(r"cygpath\b", line) and re.search(r"(?i)python", line):
+                    found.append(f"{where}: interpreter conversion must be NAME=\"$(cygpath -u \"$CI_PYTHON_EXECUTABLE\")\"")
+                if unquoted_bash_expansions(line, SELECTED_PYTHON_VARIABLE):
+                    found.append(f"{where}: unquoted {SELECTED_PYTHON_VARIABLE}")
+                for name in normalized:
+                    if unquoted_bash_expansions(line, name):
+                        found.append(f"{where}: unquoted interpreter variable {name}")
+                if NORMALIZED_PYTHON_COMMAND.match(line):
+                    continue
+                for name, quoted in selected_python_command_variables(line):
+                    if not re.search(r"(?i)python", name):
+                        continue
+                    if name == SELECTED_PYTHON_VARIABLE:
+                        found.append(f"{where}: invokes the native interpreter path without normalization")
+                    elif name not in normalized:
+                        found.append(f"{where}: invokes {name}, which is not the normalized selected interpreter")
+                    elif not quoted:
+                        found.append(f"{where}: unquoted interpreter variable {name}")
+    return found
+
+
+class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflows = {path.name: path.read_text(encoding="utf-8")
+                         for path in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+        cls.windows = cls.workflows["windows-build.yml"]
+
+    def violations(self, workflow):
+        return windows_python_boundary_violations(workflow)
+
+    def test_every_workflow_keeps_the_selected_interpreter_across_shell_boundaries(self):
+        for name, workflow in self.workflows.items():
+            with self.subTest(workflow=name):
+                self.assertEqual(self.violations(workflow), [])
+
+    def test_the_sweep_is_not_vacuous(self):
+        consumers = {name: list(selected_python_consumers(workflow)) for name, workflow in self.workflows.items()}
+        bash = [(name, step) for name, items in consumers.items() for _, step, shell in items
+                if shell in WINDOWS_PYTHON_BASH_SHELLS]
+        self.assertEqual(sorted(step for _, step in bash), sorted([
+            "Run registered local-check deadlines", "Prepare fresh RmlUi build root", "Configure",
+            "Expose selected Python to Bash", "Expose selected Python to Bash"]))
+        self.assertEqual({name for name, _ in bash}, {"windows-build.yml"})
+        configures = sum(1 for workflow in self.workflows.values() for job in jobs(workflow).values()
+                         if PYTHON_PATH_OUTPUT.search(job)
+                         for step in steps(job)
+                         for line in selected_python_logical_lines(value(step, "run", 8) or "", powershell=True)
+                         if CMAKE_CONFIGURE.search(line))
+        self.assertGreaterEqual(configures, 7)
+
+    def test_a_missing_or_wrong_normalization_is_found(self):
+        normalize = '          CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"\n'
+        invoke = '"$CI_PYTHON_BASH" -I -B tools/ci/check_ctest_junit.py'
+        cases = {
+            "missing normalization": (self.windows.replace(normalize, "", 1), "not the normalized"),
+            "native path invoked": (self.windows.replace(invoke, '"$CI_PYTHON_EXECUTABLE" -I -B tools/ci/check_ctest_junit.py', 1),
+                                    "without normalization"),
+            "native path rebound": (self.windows.replace(normalize, normalize.replace("CI_PYTHON_BASH=", "CI_PYTHON_EXECUTABLE=", 1), 1),
+                                    "rebinds"),
+            "backslash form": (self.windows.replace("cygpath -u \"$CI_PYTHON_EXECUTABLE\")\"\n          \"$CI_PYTHON_BASH\"",
+                                                    "cygpath -w \"$CI_PYTHON_EXECUTABLE\")\"\n          \"$CI_PYTHON_BASH\"", 1),
+                               "interpreter conversion"),
+            "unquoted conversion input": (self.windows.replace('cygpath -u "$CI_PYTHON_EXECUTABLE")"\n          "$CI_PYTHON_BASH"',
+                                                               'cygpath -u $CI_PYTHON_EXECUTABLE)"\n          "$CI_PYTHON_BASH"', 1),
+                                          "unquoted CI_PYTHON_EXECUTABLE"),
+            "unquoted substitution": (self.windows.replace(normalize, normalize.replace('="$(', '=$(').replace(')"', ')'), 1),
+                                      "interpreter conversion"),
+            "unquoted executable": (self.windows.replace(invoke, '$CI_PYTHON_BASH -I -B tools/ci/check_ctest_junit.py', 1),
+                                    "unquoted interpreter variable CI_PYTHON_BASH"),
+            "different variable": (self.windows.replace(invoke, '"$OTHER_PYTHON" -I -B tools/ci/check_ctest_junit.py', 1),
+                                   "not the normalized"),
+            "different conversion": (self.windows.replace('cygpath -u "$CI_PYTHON_EXECUTABLE"', 'cygpath -u "$OTHER_PYTHON"', 1),
+                                     "interpreter conversion"),
+        }
+        for label, (mutated, expected) in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, self.windows)
+                self.assertTrue(any(expected in line for line in self.violations(mutated)), self.violations(mutated))
+
+    def test_a_different_or_unpinned_interpreter_is_found(self):
+        binding = "CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}"
+        cases = {
+            "different step": (self.windows.replace(binding, "CI_PYTHON_EXECUTABLE: ${{ steps.other.outputs.python-path }}", 1),
+                               "not from an earlier setup-python step"),
+            "fixed path": (self.windows.replace(binding, "CI_PYTHON_EXECUTABLE: C:\\Python\\python.exe", 1),
+                           "is not bound to the selected interpreter"),
+            "dropped binding": (self.windows.replace("          " + binding + "\n", "", 1),
+                                "is not bound to the selected interpreter"),
+            "range version": (self.windows.replace("python-version: '3.14.8'", "python-version: '3.14'", 1), "not pinned"),
+            "floating version": (self.windows.replace("check-latest: false", "check-latest: true", 1), "not pinned"),
+            "script interpolation": (self.windows.replace(
+                '"$CI_PYTHON_BASH" -I -B tools/ci/check_ctest_junit.py',
+                '"${{ steps.python.outputs.python-path }}" -I -B tools/ci/check_ctest_junit.py', 1), "expanded into the Bash script"),
+        }
+        for label, (mutated, expected) in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, self.windows)
+                self.assertTrue(any(expected in line for line in self.violations(mutated)), self.violations(mutated))
+
+    def test_a_dropped_or_unquoted_cmake_binding_is_found(self):
+        bash = '"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"'
+        native = '"-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"'
+        self.assertIn(bash, self.windows)
+        self.assertIn(native, self.windows)
+        cases = {
+            "bash binding dropped": self.windows.replace(" " + bash, "", 1),
+            "bash binding unquoted": self.windows.replace(bash, "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE", 1),
+            "bash binding to another interpreter": self.windows.replace(bash, '"-DPython3_EXECUTABLE=$OTHER_PYTHON"', 1),
+            "pwsh binding dropped": self.windows.replace(" " + native, "", 1),
+            "pwsh binding unquoted": self.windows.replace(native, "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE", 1),
+            "pwsh binding to the PATH interpreter": self.windows.replace(native, '"-DPython3_EXECUTABLE=python"', 1),
+            "native smoke binding dropped": None,
+            "ucrt64 binding dropped": self.windows.replace(' "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"\n          -DCMAKE_CXX', "\n          -DCMAKE_CXX", 1),
+        }
+        cases["native smoke binding dropped"] = self.workflows["native-smoke.yml"].replace(" " + native, "", 1)
+        for label, mutated in cases.items():
+            workflow = self.workflows["native-smoke.yml"] if label.startswith("native smoke") else self.windows
+            with self.subTest(label):
+                self.assertNotEqual(mutated, workflow)
+                self.assertTrue(any("CMake configure" in line for line in self.violations(mutated)), self.violations(mutated))
+
+    def test_the_conversion_runs_once_and_before_each_invocation(self):
+        run = value(next(step for step in steps(jobs(self.windows)["windows-msvc"])
+                         if value(step, "id", 8) == "local-contracts"), "run", 8)
+        late = run.replace('CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"\n', "", 1) + \
+            '\nCI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"'
+        mutated = self.windows.replace(textwrap.indent(run, " " * 10), textwrap.indent(late, " " * 10), 1)
+        self.assertNotEqual(mutated, self.windows)
+        self.assertTrue(any("not the normalized" in line for line in self.violations(mutated)))
+
+    def test_unquoted_expansion_scanner_understands_nested_quotes(self):
+        name = "CI_PYTHON_EXECUTABLE"
+        for line, expected in (
+                ('CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"', 0),
+                ('CI_PYTHON_BASH="$(cygpath -u "${CI_PYTHON_EXECUTABLE}")"', 0),
+                ('cmake "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"', 0),
+                ("echo '$CI_PYTHON_EXECUTABLE'", 0),
+                ('X="$(cygpath -u $CI_PYTHON_EXECUTABLE)"', 1),
+                ("-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE", 1),
+                ('echo $CI_PYTHON_EXECUTABLE_OTHER', 0),
+                ('echo "a" $CI_PYTHON_EXECUTABLE "b"', 1)):
+            with self.subTest(line=line):
+                self.assertEqual(len(unquoted_bash_expansions(line, name)), expected)
+
+    def write_selected_python(self, root):
+        # The directory names contain spaces, as under C:\Program Files or a user profile.
+        interpreter = root / "Program Files" / "Python 3.14.8 x64" / "python"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.write_bytes(b'#!/bin/sh\nprintf "%s\\n" "$0" "$@" >> "$PYTHON_LOG"\n')
+        interpreter.chmod(0o755)
+        return interpreter
+
+    def run_selected_python_step(self, script, root, interpreter, **env):
+        work = root / "work dir"
+        (work / "build/local-check-contracts").mkdir(parents=True, exist_ok=True)
+        (root / "runner temp").mkdir(exist_ok=True)
+        prelude = "cygpath() { printf '%s\\n' \"$2\"; }\ncmake() { :; }\nctest() { :; }\n"
+        values = dict(os.environ, CI_PYTHON_EXECUTABLE=interpreter.as_posix(),
+                      PYTHON_LOG=(root / "python calls.log").as_posix(),
+                      RUNNER_TEMP=(root / "runner temp").as_posix(),
+                      GITHUB_PATH=(root / "github path").as_posix(),
+                      LOCAL_CHECK_JUNIT=(work / "ctest.junit.xml").as_posix(), **env)
+        return run_bash_script(prelude + script, cwd=work, env=values, capture_output=True, text=True)
+
+    def test_normalized_interpreter_runs_from_a_path_with_spaces(self):
+        consumers = [step for step in steps(jobs(self.windows)["windows-msvc"])
+                     if value(step, "shell", 8) == "bash" and "CI_PYTHON_BASH" in (value(step, "run", 8) or "")]
+        consumers += [step for step in steps(jobs(self.windows)["windows-ucrt64"])
+                      if value(step, "shell", 8) == "msys2 {0}" and "CI_PYTHON_BASH" in (value(step, "run", 8) or "")]
+        self.assertEqual(len(consumers), 2)
+        for step in consumers:
+            with self.subTest(step=value(step, "name", 6)), tempfile.TemporaryDirectory(prefix="selected python ") as directory:
+                root = Path(directory)
+                interpreter = self.write_selected_python(root)
+                result = self.run_selected_python_step(value(step, "run", 8), root, interpreter)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (root / "python calls.log").read_text(encoding="utf-8").splitlines()
+                self.assertIn("Program Files", calls[0])
+                self.assertEqual(Path(calls[0]).name, "python")
+                self.assertEqual(calls[1:3], ["-I", "-B"])
+                self.assertTrue(calls[3].startswith("tools/ci/"))
+
+    def test_python_shim_keeps_a_path_with_spaces_as_one_word(self):
+        shims = [step for job in jobs(self.windows).values() for step in steps(job) if "python-shim-" in step]
+        self.assertEqual(len(shims), 2)
+        with tempfile.TemporaryDirectory(prefix="selected python ") as directory:
+            root = Path(directory)
+            interpreter = self.write_selected_python(root)
+            result = self.run_selected_python_step(value(shims[0], "run", 8), root, interpreter)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(value(shims[0], "run", 8), value(shims[1], "run", 8))
+            shim = Path((root / "github path").read_text(encoding="utf-8").strip()) / "python3"
+            subprocess.run([BASH, "--noprofile", "--norc", shim.as_posix(), "-I", "-B", "probe.py"],
+                           check=True, env=dict(os.environ, PYTHON_LOG=(root / "python calls.log").as_posix()))
+            calls = (root / "python calls.log").read_text(encoding="utf-8").splitlines()
+            self.assertIn("Program Files", calls[0])
+            self.assertEqual(calls[1:], ["-I", "-B", "probe.py"])
+
+    def test_an_unquoted_executable_really_splits_at_the_space(self):
+        with tempfile.TemporaryDirectory(prefix="selected python ") as directory:
+            root = Path(directory)
+            interpreter = self.write_selected_python(root)
+            quoted = self.run_selected_python_step(
+                'CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"\n"$CI_PYTHON_BASH" -I probe.py\n', root, interpreter)
+            self.assertEqual(quoted.returncode, 0, quoted.stderr)
+            unquoted = self.run_selected_python_step(
+                'CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"\n$CI_PYTHON_BASH -I probe.py\n', root, interpreter)
+            self.assertNotEqual(unquoted.returncode, 0)
+
+    def test_command_word_scanner_distinguishes_quoted_and_unquoted_variables(self):
+        self.assertEqual(list(selected_python_command_variables('"$CI_PYTHON_BASH" -I -B x.py')), [("CI_PYTHON_BASH", True)])
+        self.assertEqual(list(selected_python_command_variables("$CI_PYTHON_BASH -I -B x.py")), [("CI_PYTHON_BASH", False)])
+        self.assertEqual(list(selected_python_command_variables("cmake -S . && $OTHER_PYTHON x.py")), [("OTHER_PYTHON", False)])
+        self.assertEqual(list(selected_python_command_variables('printf "%s" "$CI_PYTHON_BASH"')), [])
+
+
 # Keep launch-heavy cases separate without changing any case or subtest.
 # Selection scans the finite unittest roster once; no subprocess is started here.
 POLICY_ROUTE_CASE = "WorkflowDraftPolicyTests.test_native_aggregates_preserve_route_checks"
@@ -6510,8 +6918,10 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowAttributionPolicyTests": "0",
     "WorkflowReleaseRecordsPolicyTests": "0",
     "WorkflowReleaseBinaryIdentityPolicyTests": "0",
+    "WorkflowWindowsPythonBoundaryPolicyTests": "0",
     "WorkflowNativeRecordAttestationPolicyTests": "0",
     "ReleaseCutRecoveryTests": "0",
+    "ReleaseBinaryPackagesFailClosedTests": "0",
     "MutableHelperIsolationTests": "0",
     "WorkflowTestingConfigurePolicyTests": "0",
     "WorkflowPartitionSelectionTests": "0",

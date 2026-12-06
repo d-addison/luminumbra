@@ -229,6 +229,9 @@ public:
                                   std::vector<std::string>* errors);
     // A writer may supply a digest of its admitted output, bound to the installed native
     // version. Commit reuses it only for the standard member validator and an unchanged file.
+    // A version whose timestamps are not safely older than the moment of recording (the coarse
+    // timestamp clock cannot tell a later same-tick write apart) is not remembered, so commit
+    // re-reads and re-hashes that file.
     void remember_written_digest(const std::filesystem::path& destination,
                                  const MemberDigest& digest,
                                  const std::array<std::uint64_t, 8>& version);

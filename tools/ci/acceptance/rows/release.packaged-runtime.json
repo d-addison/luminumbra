@@ -1,0 +1,22 @@
+{
+  "id": "release.packaged-runtime",
+  "source": "tools/release/README.md#independent-verification",
+  "statement": "Binary packages place data, res and worlds beside bin, retain committed bank metadata and omit res/audio and captures. Archive validation requires every packaged client and server to have all runtime-root sentinels under one ancestor inside the archive, reads the paths from client discovery and refuses disagreement with explicit-root discovery. Synthetic TGZ and ZIP regressions reject the old install layout, incomplete or split roots and non-regular resource entries; a compiler-free CMake install fixture checks the shipping resource rules. Extracted native startup qualification remains pending.",
+  "status": "partial",
+  "evidence": [
+    {
+      "kind": "script",
+      "ref": "tools/release/test_validate_package.py"
+    },
+    {
+      "kind": "ctest",
+      "ref": "ReleasePackageRuntimeLayout"
+    },
+    {
+      "kind": "doc",
+      "ref": "tools/release/README.md",
+      "planned": "Qualify extracted Linux and Windows startup on native hosts; owner: maintainers"
+    }
+  ],
+  "requirements": []
+}

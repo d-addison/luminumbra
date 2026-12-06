@@ -82,18 +82,12 @@ inline std::string ReadClockTestFile(const fs::path& path) {
 }
 
 inline nlohmann::json SessionWorldSubHashes(GameSession& session) {
-    Luminumbra::WorldStreamingState state;
-    for (const auto& chunk : session.GetWorldSystem()->snapshot_streamed_chunks())
-        state.insert_chunk(chunk);
     std::string aether = session.GetAetherFieldSystem()->ComputeAetherSubHash();
     const auto energy = session.ComputeAetherStateSubHash();
     if (!energy.empty())
         aether = Luminumbra::Persistence::StableChecksum(aether + "|state:" + energy);
-    return {{"chunk",
-             session.ActiveRegionsEnabled()
-                 ? session.ComputeChunkStateHash()
-                 : Luminumbra::Persistence::ComputeWorldStreamingStateHash(
-                       state, session.GetWorldSystem()->GetWaterSimWindowCursor())},
+    // The session capture selects the legacy or enveloped slot by the effective revision.
+    return {{"chunk", session.ComputeChunkStateHash()},
             {"wind", session.GetWindFieldSystem()->ComputeWindSubHash()},
             {"weather", session.GetWeatherSystem()->ComputeWeatherSubHash()},
             {"aether", aether},

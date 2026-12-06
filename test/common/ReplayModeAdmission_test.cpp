@@ -807,12 +807,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 12u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 13u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 7; ++mutation) {
+    for (unsigned mutation = 0; mutation < 8; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -836,12 +836,16 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "a281d995a5f63702";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 10;
-        } else {
+        } else if (mutation == 6) {
             // Revision 11 predates the wider regional water window and crest-column admission;
             // its recordings must not replay under the current water authority.
             changed.header.system_config_identity = "b371f110a92c82ef";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 11;
+        } else {
+            changed.header.system_config_identity = "8f3c209a22e1ba6c";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 12;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {
