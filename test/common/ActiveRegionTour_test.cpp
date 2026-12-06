@@ -40,7 +40,13 @@ void Structure(const Json& value, const std::string& path, Json& result) {
     }
 }
 
-void PacketInvariants(const Json& packet) {
+struct TourTally {
+    std::map<Key, Json> previous;
+    std::set<Key> freezes, recoveries;
+    bool reduced = false, degrade = false;
+};
+
+void ScenarioInvariants(const Json& packet) {
     const auto& regions = packet.at("scenario").at("regions");
     ASSERT_EQ(regions.size(), 6u);
     const std::array<std::string, 6> roles{
@@ -61,99 +67,108 @@ void PacketInvariants(const Json& packet) {
     EXPECT_LE(phases.at(3).at("last_tick").get<unsigned>() -
                   phases.at(3).at("first_tick").get<unsigned>() + 1,
               ActiveRegionTour::kReliefLimit);
-    std::map<Key, Json> previous;
-    std::set<Key> freezes, recoveries;
-    bool reduced = false, degrade = false;
-    for (const auto& frame : packet.at("frames")) {
-        const auto tick = frame.at("tick").get<std::uint64_t>();
-        ASSERT_TRUE(frame.at("tick").is_number_integer());
-        std::map<Key, Json> records;
-        for (const auto& record : frame.at("records")) {
-            records.emplace(RegionKey(record.at("key")), record);
-            reduced = reduced || record.at("state") == 1;
-            for (const auto& name : {"rank",
-                                     "state",
-                                     "cadence_shift",
-                                     "cadence_phase",
-                                     "last_ticked",
-                                     "last_proximity",
-                                     "last_edit",
-                                     "frozen_at",
-                                     "over_hold",
-                                     "under_hold"}) {
-                EXPECT_TRUE(record.at(name).is_number_integer());
-            }
+}
+
+std::map<Key, Json> FrameRecords(const Json& frame, const Json& regions, bool& reduced) {
+    std::map<Key, Json> records;
+    for (const auto& record : frame.at("records")) {
+        records.emplace(RegionKey(record.at("key")), record);
+        reduced = reduced || record.at("state") == 1;
+        for (const auto& name : {"rank",
+                                 "state",
+                                 "cadence_shift",
+                                 "cadence_phase",
+                                 "last_ticked",
+                                 "last_proximity",
+                                 "last_edit",
+                                 "frozen_at",
+                                 "over_hold",
+                                 "under_hold"}) {
+            EXPECT_TRUE(record.at(name).is_number_integer());
         }
-        for (const auto& region : regions) {
-            EXPECT_TRUE(records.contains(RegionKey(region.at("key"))));
-        }
-        unsigned rank = 0;
-        std::set<Key> due;
-        for (const auto& key_json : frame.at("due")) {
-            const auto key = RegionKey(key_json);
-            ASSERT_TRUE(records.contains(key));
-            const auto& record = records.at(key);
-            EXPECT_TRUE(due.insert(key).second);
-            EXPECT_GE(record.at("rank").get<unsigned>(), rank);
-            rank = record.at("rank").get<unsigned>();
-            EXPECT_NE(record.at("state"), 2);
-        }
-        for (const auto& [key, record] : records) {
-            const auto shift = record.at("cadence_shift").get<unsigned>();
-            EXPECT_EQ(due.contains(key),
-                      record.at("state") != 2 &&
-                          (tick & ((std::uint64_t{1} << shift) - 1)) ==
-                              record.at("cadence_phase").get<std::uint64_t>());
-        }
-        unsigned budget = 0;
-        for (const auto& transition : frame.at("transitions")) {
-            const auto key = RegionKey(transition.at("key"));
-            const auto& record = records.at(key);
-            const auto before = transition.at("from").get<unsigned>();
-            const auto after = transition.at("to").get<unsigned>();
-            if (after == 2) {
-                EXPECT_EQ(before, 1u);
-                EXPECT_GT(record.at("frozen_at").get<std::uint64_t>(), 0u);
-                EXPECT_LT(record.at("last_ticked").get<std::uint64_t>(), tick);
-                if (key[1] == 0 && key[0] % 8 == 0) {
-                    EXPECT_NE(record.at("frozen_digest"), "0000000000000000");
-                    freezes.insert(key);
-                }
-            }
-            if (before == 2 && after < 2 &&
-                tick >= phases.at(3).at("first_tick").get<std::uint64_t>()) {
-                recoveries.insert(key);
-            }
-            const bool arrival = key[1] == 0 && key[0] >= 0 && key[0] <= 40 && key[0] % 8 == 0 &&
-                                 tick == static_cast<unsigned>(key[0]) + 1;
-            if (record.at("last_proximity") != tick && !arrival) {
-                ++budget;
-                for (const auto& [other_key, old] : previous) {
-                    const auto& current = records.at(other_key);
-                    const auto counter = after > before ? "over_hold" : "under_hold";
-                    if (old.at(counter).get<unsigned>() >= 1 &&
-                        old.at("state") != (after > before ? 2 : 0) &&
-                        current.at("last_proximity") != tick && current.at("last_edit") != tick) {
-                        if (after > before) {
-                            EXPECT_LE(current.at("rank"), record.at("rank"));
-                        } else {
-                            EXPECT_GE(current.at("rank"), record.at("rank"));
-                        }
-                    }
-                }
-                degrade = degrade || after > before;
-            }
-        }
-        EXPECT_LE(budget, 1u);
-        previous = std::move(records);
     }
-    EXPECT_TRUE(reduced);
-    EXPECT_TRUE(degrade);
-    for (int index = 0; index < 5; ++index) {
-        EXPECT_TRUE(freezes.contains(Key{index * 8, 0}));
-    }
-    EXPECT_TRUE(recoveries.contains(Key{8, 0}));
     for (const auto& region : regions) {
+        EXPECT_TRUE(records.contains(RegionKey(region.at("key"))));
+    }
+    return records;
+}
+
+void DueInvariants(const Json& frame, std::uint64_t tick, const std::map<Key, Json>& records) {
+    unsigned rank = 0;
+    std::set<Key> due;
+    for (const auto& key_json : frame.at("due")) {
+        const auto key = RegionKey(key_json);
+        ASSERT_TRUE(records.contains(key));
+        const auto& record = records.at(key);
+        EXPECT_TRUE(due.insert(key).second);
+        EXPECT_GE(record.at("rank").get<unsigned>(), rank);
+        rank = record.at("rank").get<unsigned>();
+        EXPECT_NE(record.at("state"), 2);
+    }
+    for (const auto& [key, record] : records) {
+        const auto shift = record.at("cadence_shift").get<unsigned>();
+        EXPECT_EQ(due.contains(key),
+                  record.at("state") != 2 && (tick & ((std::uint64_t{1} << shift) - 1)) ==
+                                                 record.at("cadence_phase").get<std::uint64_t>());
+    }
+}
+
+void HoldOrderInvariants(const Json& record,
+                         std::uint64_t tick,
+                         bool degrading,
+                         const std::map<Key, Json>& previous,
+                         const std::map<Key, Json>& records) {
+    for (const auto& [other_key, old] : previous) {
+        const auto& current = records.at(other_key);
+        const auto counter = degrading ? "over_hold" : "under_hold";
+        if (old.at(counter).get<unsigned>() >= 1 && old.at("state") != (degrading ? 2 : 0) &&
+            current.at("last_proximity") != tick && current.at("last_edit") != tick) {
+            if (degrading) {
+                EXPECT_LE(current.at("rank"), record.at("rank"));
+            } else {
+                EXPECT_GE(current.at("rank"), record.at("rank"));
+            }
+        }
+    }
+}
+
+void TransitionInvariants(const Json& frame,
+                          std::uint64_t tick,
+                          const Json& phases,
+                          const std::map<Key, Json>& records,
+                          TourTally& tally) {
+    unsigned budget = 0;
+    for (const auto& transition : frame.at("transitions")) {
+        const auto key = RegionKey(transition.at("key"));
+        const auto& record = records.at(key);
+        const auto before = transition.at("from").get<unsigned>();
+        const auto after = transition.at("to").get<unsigned>();
+        if (after == 2) {
+            EXPECT_EQ(before, 1u);
+            EXPECT_GT(record.at("frozen_at").get<std::uint64_t>(), 0u);
+            EXPECT_LT(record.at("last_ticked").get<std::uint64_t>(), tick);
+            if (key[1] == 0 && key[0] % 8 == 0) {
+                EXPECT_NE(record.at("frozen_digest"), "0000000000000000");
+                tally.freezes.insert(key);
+            }
+        }
+        if (before == 2 && after < 2 &&
+            tick >= phases.at(3).at("first_tick").get<std::uint64_t>()) {
+            tally.recoveries.insert(key);
+        }
+        const bool arrival = key[1] == 0 && key[0] >= 0 && key[0] <= 40 && key[0] % 8 == 0 &&
+                             tick == static_cast<unsigned>(key[0]) + 1;
+        if (record.at("last_proximity") != tick && !arrival) {
+            ++budget;
+            HoldOrderInvariants(record, tick, after > before, tally.previous, records);
+            tally.degrade = tally.degrade || after > before;
+        }
+    }
+    EXPECT_LE(budget, 1u);
+}
+
+void PersistenceInvariants(const Json& packet) {
+    for (const auto& region : packet.at("scenario").at("regions")) {
         const auto key = RegionKey(region.at("key"));
         bool found = false;
         for (const auto& row : packet.at("ledger_dump").at("records")) {
@@ -178,6 +193,29 @@ void PacketInvariants(const Json& packet) {
     const auto golden = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
                         "tools/perf/fixtures/active-region-tour-structure.json";
     EXPECT_EQ(structure, Json::parse(ReadClockTestFile(golden)));
+}
+
+// Each helper's fatal failure ends the whole check, as the single function it was split from did.
+void PacketInvariants(const Json& packet) {
+    ASSERT_NO_FATAL_FAILURE(ScenarioInvariants(packet));
+    const auto& regions = packet.at("scenario").at("regions");
+    const auto& phases = packet.at("scenario").at("phases");
+    TourTally tally;
+    for (const auto& frame : packet.at("frames")) {
+        const auto tick = frame.at("tick").get<std::uint64_t>();
+        ASSERT_TRUE(frame.at("tick").is_number_integer());
+        auto records = FrameRecords(frame, regions, tally.reduced);
+        ASSERT_NO_FATAL_FAILURE(DueInvariants(frame, tick, records));
+        TransitionInvariants(frame, tick, phases, records, tally);
+        tally.previous = std::move(records);
+    }
+    EXPECT_TRUE(tally.reduced);
+    EXPECT_TRUE(tally.degrade);
+    for (int index = 0; index < 5; ++index) {
+        EXPECT_TRUE(tally.freezes.contains(Key{index * 8, 0}));
+    }
+    EXPECT_TRUE(tally.recoveries.contains(Key{8, 0}));
+    PersistenceInvariants(packet);
 }
 } // namespace
 
