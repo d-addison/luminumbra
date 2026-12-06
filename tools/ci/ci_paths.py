@@ -157,6 +157,9 @@ PYTHON_TESTS = (
     "tools/audio/test_bank_validate.py",
     "tools/persistence/test_save_receipt.py",
     "tools/persistence/test_recovery_durability_evidence.py",
+    "tools/persistence/test_powerloss_model.py",
+    "tools/persistence/test_recovery_cell_validator.py",
+    "tools/persistence/test_recovery_qualification_runner.py",
     "tools/rendering/acceptance/test_scene_matrix.py",
 )
 PYTHON_MODULES = {
@@ -218,6 +221,9 @@ PYTHON_MODULES = {
     "tools/assets/acquire.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
     "tools/persistence/recovery_durability_evidence.py",
+    "tools/persistence/powerloss_model.py",
+    "tools/persistence/recovery_cell_validator.py",
+    "tools/persistence/recovery_qualification_runner.py",
     "tools/rendering/acceptance/scene_matrix.py",
 }
 # blender-authoring.yml covers these explicit files on Linux and Windows.

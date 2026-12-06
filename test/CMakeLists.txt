@@ -2806,6 +2806,22 @@ add_test(NAME RecoveryDurabilityEvidenceContract
         "${CMAKE_SOURCE_DIR}/tools/persistence/test_recovery_durability_evidence.py")
 set_tests_properties(RecoveryDurabilityEvidenceContract PROPERTIES LABELS "persistence;tools" TIMEOUT 30)
 
+add_test(NAME PowerlossModelContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/persistence/test_powerloss_model.py")
+set_tests_properties(PowerlossModelContract PROPERTIES LABELS "persistence;tools" TIMEOUT 60)
+
+add_test(NAME RecoveryCellValidatorContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/persistence/test_recovery_cell_validator.py")
+set_tests_properties(RecoveryCellValidatorContract PROPERTIES LABELS "persistence;tools" TIMEOUT 60)
+
+add_test(NAME RecoveryQualificationRunnerContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/persistence/test_recovery_qualification_runner.py")
+set_tests_properties(RecoveryQualificationRunnerContract PROPERTIES LABELS "persistence;tools" TIMEOUT 60)
+
+
 # GPU tracer micro-profile. Manual/GPU — needs a real GL context and a
 # hardware GPU (skips gracefully headless; writes the artifact but skips the perf
 # assertion on a software renderer). Run it deliberately:
