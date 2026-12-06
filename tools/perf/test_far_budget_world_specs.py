@@ -65,7 +65,7 @@ class PresetIdentityPins(unittest.TestCase):
 class WorldSpecs(unittest.TestCase):
     def test_edited_camera_observes_recipe_site_throughout_orbit(self):
         world = budget.load_matrix()['worlds'][3]
-        manifest = render_contract.traversal_manifest((budget.ROOT / world['script']).read_text())
+        manifest = render_contract.traversal_manifest((budget.ROOT / world['script']).read_text(encoding='utf-8'))
         pose = world['pose']
         cameras = [[pose[k] for k in ('x', 'y', 'z', 'yaw', 'pitch')]]
         cameras += [render_contract.camera_sample(manifest, tick)['position'] +
@@ -118,7 +118,7 @@ class WorldSpecs(unittest.TestCase):
             manifest = render_contract.traversal_manifest(text)
             for key in ('seed', 'preset', 'preset_revision', 'preset_identity', 'content_identity'):
                 self.assertEqual(manifest[key], world[key])
-            preset = json.loads((budget.ROOT / ('worlds/atlas/presets/' + world['preset'] + '.json')).read_text())
+            preset = json.loads((budget.ROOT / ('worlds/atlas/presets/' + world['preset'] + '.json')).read_text(encoding='utf-8'))
             identity = 14695981039346656037
             for byte in json.dumps(preset, sort_keys=True, separators=(',', ':')).encode('utf-8'):
                 identity = ((identity ^ byte) * 1099511628211) & (2**64 - 1)
@@ -174,7 +174,7 @@ class WorldSpecs(unittest.TestCase):
 
     def test_edit_grammar_accepts_sequences_and_refuses_invalid_actions(self):
         world = budget.load_matrix()['worlds'][3]
-        text = (budget.ROOT / world['script']).read_text()
+        text = (budget.ROOT / world['script']).read_text(encoding='utf-8')
         self.assertEqual(len(render_contract.traversal_manifest(text)['actions']), len(world['recipe']['edits']))
         for candidate in (text.replace('action 40 dig', 'action 0 dig'),
                           text.replace('action 40 dig', 'action 40 save'),
