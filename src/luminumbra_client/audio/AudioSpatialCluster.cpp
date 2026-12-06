@@ -81,7 +81,7 @@ void AudioSpatialCluster::Update(const glm::vec3& listener_pos, float delta_time
     }
 }
 
-void AudioSpatialCluster::AddAudioSource(u32 event_handle,
+void AudioSpatialCluster::AddAudioSource(Luminumbra::Common::AudioEventHandle event_handle,
                                          const glm::vec3& position,
                                          float volume,
                                          float min_distance,
@@ -98,28 +98,31 @@ void AudioSpatialCluster::AddAudioSource(u32 event_handle,
     m_active_sources[event_handle] = std::move(source);
 }
 
-void AudioSpatialCluster::RemoveAudioSource(u32 event_handle) {
+void AudioSpatialCluster::RemoveAudioSource(Luminumbra::Common::AudioEventHandle event_handle) {
     auto it = m_active_sources.find(event_handle);
     if (it != m_active_sources.end()) {
         it->second->is_active = false; // Mark for removal on next update
     }
 }
 
-void AudioSpatialCluster::UpdateSourcePosition(u32 event_handle, const glm::vec3& position) {
+void AudioSpatialCluster::UpdateSourcePosition(Luminumbra::Common::AudioEventHandle event_handle,
+                                               const glm::vec3& position) {
     auto it = m_active_sources.find(event_handle);
     if (it != m_active_sources.end()) {
         it->second->position = position;
     }
 }
 
-void AudioSpatialCluster::UpdateSourceVolume(u32 event_handle, float volume) {
+void AudioSpatialCluster::UpdateSourceVolume(Luminumbra::Common::AudioEventHandle event_handle,
+                                             float volume) {
     auto it = m_active_sources.find(event_handle);
     if (it != m_active_sources.end()) {
         it->second->volume = volume;
     }
 }
 
-std::optional<float> AudioSpatialCluster::GetSourceAttenuation(u32 event_handle) const {
+std::optional<float>
+AudioSpatialCluster::GetSourceAttenuation(Luminumbra::Common::AudioEventHandle event_handle) const {
     const auto source_it = m_active_sources.find(event_handle);
     if (source_it == m_active_sources.end()) {
         return std::nullopt;

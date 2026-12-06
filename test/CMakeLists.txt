@@ -403,6 +403,7 @@ add_executable(common_tests
     common/RegionalFieldEvidence_test.cpp
     common/SimulationIdentityAllocator_test.cpp
     common/PlantCreationIdentity_test.cpp
+    common/ItemCatalogue_test.cpp
     common/GroundObjectStore_test.cpp
     common/WaterShare_test.cpp
     common/FieldPageState_test.cpp
@@ -990,6 +991,8 @@ add_executable(pass_context_test
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
     rendering/foliage_invalidation_test.cpp
+    # Hi-Z depth pyramid: CPU reference unit tests and the GPU-vs-CPU bit-exact check.
+    rendering/hiz_pyramid_test.cpp
 )
 
 target_compile_definitions(pass_context_test PRIVATE
@@ -1402,6 +1405,7 @@ add_executable(ui_smoke_test
     ui/ui_smoke_test.cpp
     ui/graphics_preset_startup_test.cpp
     ui/graphics_blur_style_test.cpp
+    ui/text_input_codepoint_test.cpp
     ui/rml_renderer_layer_failure_test.cpp
 ../src/luminumbra_client/ui/core/UIComponent.cpp
 ../src/luminumbra_client/ui/core/UIStateManager.cpp

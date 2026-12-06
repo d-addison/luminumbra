@@ -4,8 +4,11 @@
 
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace {
 namespace fs = std::filesystem;
@@ -149,4 +152,51 @@ TEST(UniqueTempPath, NonDirectoryParentRefusesWithoutRemovingTheOccupant) {
     std::string contents;
     std::getline(input, contents);
     EXPECT_EQ(contents, "keep");
+}
+
+// Concurrent reservations of one prefix, the way overlapping test processes
+// reserve their fixture roots, never share a directory. Failures are collected
+// on the worker threads and asserted on the test thread.
+TEST(UniqueTempPath, ConcurrentSamePrefixReservationsAreDisjoint) {
+    constexpr std::size_t kThreads = 8;
+    constexpr std::size_t kPerThread = 8;
+    std::vector<std::vector<fs::path>> roots(kThreads);
+    std::vector<std::string> failures(kThreads);
+    {
+        std::vector<std::thread> threads;
+        for (std::size_t index = 0; index < kThreads; ++index) {
+            threads.emplace_back([&, index] {
+                try {
+                    for (std::size_t count = 0; count < kPerThread; ++count) {
+                        roots[index].push_back(Luminumbra::TestSupport::CreateUniqueTempDirectory(
+                            "luminumbra-temp-concurrent-"));
+                    }
+                } catch (const std::exception& error) {
+                    failures[index] = error.what();
+                }
+            });
+        }
+        for (auto& thread : threads)
+            thread.join();
+    }
+    std::set<fs::path> distinct;
+    for (std::size_t index = 0; index < kThreads; ++index) {
+        EXPECT_TRUE(failures[index].empty()) << failures[index];
+        EXPECT_EQ(roots[index].size(), kPerThread);
+        for (const auto& root : roots[index]) {
+            EXPECT_TRUE(fs::is_directory(root)) << root;
+            distinct.insert(root);
+        }
+    }
+    EXPECT_EQ(distinct.size(), kThreads * kPerThread);
+    for (const auto& root : distinct) {
+        std::error_code cleanup;
+        fs::remove_all(root, cleanup);
+    }
+}
+
+TEST(UniqueTempPath, CurrentProcessIdIsStableAndNonZero) {
+    EXPECT_NE(Luminumbra::TestSupport::CurrentProcessId(), 0ULL);
+    EXPECT_EQ(Luminumbra::TestSupport::CurrentProcessId(),
+              Luminumbra::TestSupport::CurrentProcessId());
 }

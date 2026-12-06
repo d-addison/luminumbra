@@ -4741,6 +4741,13 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
 
 
 class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
+    def test_source_sbom_validation_uses_tagged_commit_epoch(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Validate SPDX schema, semantics, and source archive bytes", 1)[1]
+        step = step.split("- name: Attest source artifacts", 1)[0]
+        self.assertIn("tools/release/validate_sbom.py", step)
+        self.assertIn('--source-date-epoch "$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"', step)
+
     def workflow(self):
         path = ROOT / ".github/workflows/verify-release.yml"
         self.assertTrue(path.is_file(), "published releases need an independent verification workflow")
