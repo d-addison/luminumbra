@@ -12,6 +12,7 @@
 
 #include <array>
 #include <optional>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 
@@ -119,10 +120,51 @@ bool GlassOitPass::create_targets(const RenderContext& ctx) {
         PassGl::label_gl_object(GL_TEXTURE, t, name);
         return t;
     };
-    m_accum_tex = make_target(GL_RGBA16F, "oit.accum");
     // The reveal target may reuse a same-shape texture whose lifetime ends before this pass
     // starts (the frame graph's transient target plan); it is cleared before every use.
     m_reveal_borrowed = m_borrowed_reveal_tex != 0;
+    if (m_reveal_borrowed) {
+        const char* mismatch = nullptr;
+        if (glIsTexture(m_borrowed_reveal_tex) != GL_TRUE) {
+            mismatch = "not a texture";
+        } else {
+            // Direct queries preserve texture bindings and the matching allocation path.
+            const std::array<std::pair<GLenum, GLint>, 3> level_requirements{{
+                {GL_TEXTURE_WIDTH, static_cast<GLint>(ctx.internal_w())},
+                {GL_TEXTURE_HEIGHT, static_cast<GLint>(ctx.internal_h())},
+                {GL_TEXTURE_INTERNAL_FORMAT, GL_R16F},
+            }};
+            constexpr std::array<const char*, 3> level_names{"width", "height", "internal format"};
+            for (std::size_t i = 0; i < level_requirements.size(); ++i) {
+                GLint actual = 0;
+                glGetTextureLevelParameteriv(
+                    m_borrowed_reveal_tex, 0, level_requirements[i].first, &actual);
+                if (actual != level_requirements[i].second) {
+                    mismatch = level_names[i];
+                    break;
+                }
+            }
+            if (mismatch == nullptr) {
+                constexpr std::array<GLenum, 2> filter_parameters{GL_TEXTURE_MIN_FILTER,
+                                                                  GL_TEXTURE_MAG_FILTER};
+                for (const GLenum parameter : filter_parameters) {
+                    GLint actual = 0;
+                    glGetTextureParameteriv(m_borrowed_reveal_tex, parameter, &actual);
+                    if (actual != GL_NEAREST) {
+                        mismatch = parameter == GL_TEXTURE_MIN_FILTER ? "min filter" : "mag filter";
+                        break;
+                    }
+                }
+            }
+        }
+        if (mismatch != nullptr) {
+            LUMINUMBRA_CORE_ERROR("glass_oit: borrowed reveal texture {} refused: {} mismatch",
+                                  m_borrowed_reveal_tex,
+                                  mismatch);
+            m_reveal_borrowed = false;
+        }
+    }
+    m_accum_tex = make_target(GL_RGBA16F, "oit.accum");
     m_reveal_tex = m_reveal_borrowed ? m_borrowed_reveal_tex : make_target(GL_R16F, "oit.reveal");
     glGenFramebuffers(1, &m_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);

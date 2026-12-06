@@ -1548,6 +1548,41 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 8740,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/correct-load.json",
+      "sha256": "f02334485f307099a02b61ac9b2eda89db9519c7dc027484677490db19b547b3",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 8746,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/correct-save.json",
+      "sha256": "e57263297e8f3bc74cbb09d2600ab0f497b48f3bf6b4de737463f8436570d221",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 7508,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/missing-load.json",
+      "sha256": "1831bff00b6a7da6270b1fc8f063138c750778d0916de0bc0774c20ed684c827",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 8705,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/reseed-load.json",
+      "sha256": "7236f85fe56adb5f3bfd3def9e98020855fe49fc2a8987de668b53b02dbdf0f2",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 8670,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/reset-load.json",
+      "sha256": "8e140c45482d8496ec54820c6b776f524bfd3947af437111ed9533d7f65f72cf",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 142,
       "license": "MIT",
       "path": "test/fixtures/tidy_header_smoke.h",

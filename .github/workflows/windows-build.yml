@@ -277,7 +277,11 @@ jobs:
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.ccache-stage.outcome == 'success') }}
         continue-on-error: true
         shell: pwsh
-        run: ccache -z
+        run: |
+          # The log names the input file behind every unsupported option and
+          # precompiled-header failure; the report step reads it back.
+          "CCACHE_LOGFILE=$(Join-Path $env:RUNNER_TEMP 'ccache.log')" >> $env:GITHUB_ENV
+          ccache -z
       - name: Configure, build, and test
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         id: native
@@ -360,7 +364,9 @@ jobs:
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.ccache-stage.outcome == 'success') }}
         continue-on-error: true
         shell: pwsh
-        run: ccache -s -v
+        run: |
+          ccache -s -v
+          & "${{ steps.python.outputs.python-path }}" -I -B tools/ci/ccache_report.py report --label "Windows / MSVC shard ${{ matrix.shard }}"
       - name: Clean compiler cache on disk
         if: ${{ matrix.shard == 1 && always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
@@ -422,6 +428,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
           cmake -S . -B build/package-off -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"
           if (Test-Path build/package-off/CPackConfig.cmake) { throw 'binary packaging enabled while disabled' }
+          python -I -B tools/assets/acquire.py
+          if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }
           python -I -B tools/ci/rmlui_source.py init --root build/package-windows
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
           cmake -S . -B build/package-windows -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `
@@ -574,7 +582,11 @@ jobs:
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
         shell: msys2 {0}
-        run: ccache -z || true
+        run: |
+          # The log names the input file behind every unsupported option and
+          # precompiled-header failure; the report step reads it back.
+          echo "CCACHE_LOGFILE=$(cygpath -m "$RUNNER_TEMP")/ccache.log" >> "$GITHUB_ENV"
+          ccache -z || true
       - name: Build
         id: build
         shell: msys2 {0}
@@ -583,7 +595,9 @@ jobs:
         if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
         shell: msys2 {0}
-        run: ccache -s -v || true
+        run: |
+          ccache -s -v || true
+          python -I -B tools/ci/ccache_report.py report --label "Windows / MSYS2 UCRT64 shard ${{ matrix.shard }}" || true
       - name: Clean compiler cache on disk
         if: ${{ matrix.shard == 1 && always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
         continue-on-error: true
