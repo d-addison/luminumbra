@@ -169,6 +169,32 @@ TEST(StrictNumericParsing, RenderScaleOverrideKeepsSettingsOnFailureAndClampsVal
     }
 }
 
+TEST(StrictNumericParsing, ScenarioCaptureScalePinWinsOverEveryOtherScaleSource) {
+    const auto render_scale = [](const luminumbra::core::GraphicsOverrides& overrides) {
+        const auto found = overrides.find("render_scale");
+        return found == overrides.end() ? std::optional<double>{}
+                                        : std::optional<double>{std::get<double>(found->second)};
+    };
+    // An unpinned host keeps the benchmark profile and the environment scale.
+    EXPECT_EQ(render_scale(Luminumbra::Client::GraphicsSessionOverrides(
+                  "performance", std::nullopt, std::nullopt)),
+              0.67);
+    EXPECT_EQ(render_scale(Luminumbra::Client::GraphicsSessionOverrides("", 0.5f, std::nullopt)),
+              0.5);
+    // A scenario capture pins native scale over every sub-1.0 source.
+    for (const std::string profile : {"", "quality", "performance"}) {
+        for (const std::optional<float> environment :
+             {std::optional<float>{}, std::optional<float>{0.5f}, std::optional<float>{0.8f}}) {
+            SCOPED_TRACE(profile);
+            EXPECT_EQ(render_scale(Luminumbra::Client::GraphicsSessionOverrides(
+                          profile, environment, std::nullopt, true)),
+                      1.0);
+        }
+    }
+    // The pin carries no other override.
+    EXPECT_EQ(Luminumbra::Client::GraphicsSessionOverrides("", std::nullopt, 1, true).size(), 2u);
+}
+
 TEST(StrictNumericParsing, MoonOverridesKeepTheirFallbacksOnFailureAndAcceptFiniteValues) {
     for (const std::string text : {"0.5junk",
                                    "nan",
