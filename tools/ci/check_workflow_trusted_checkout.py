@@ -716,8 +716,8 @@ class _Taint:
         # Shell-variable expansions of git commands, resolved once per (job, step, name, depth).
         self.shell_memo: dict[tuple[str, int, str, int], tuple[tuple[Any, ...], frozenset[str]]] = {}
         # Parsed commands live only for this workflow and share its work/storage bound.
-        self.git_memo: dict[tuple[str, bool], tuple[tuple[int, str, str, str], ...]] = {}
-        self.git_bodies: dict[tuple[str, bool], str] = {}
+        self.git_memo: dict[tuple[str, str | None], tuple[tuple[int, str, str, str], ...]] = {}
+        self.git_bodies: dict[tuple[str, str | None], str] = {}
         self.git_scan_remaining = 0
 
     def charge(self, amount: int = 1) -> bool:
@@ -1778,19 +1778,16 @@ _GIT_REF_COMMANDS = frozenset({
 })
 # Shell prefixes leave the following word in command position.
 _COMMAND_PREFIX = re.compile(
-    r"(?:(?:if|elif|then|else|do|while|until|!|\.|command|exec|sudo|env|call)[ \t]+"
-    r"|(?:export[ \t]+)?(?:\$env:|\$)?[A-Za-z_]\w*[ \t]*=(?!=))"
+    r"(?:if|elif|then|else|do|while|until|!|\.|command|exec|sudo|env|call|time|builtin|function|export)[ \t]+"
 )
+_COMMAND_ASSIGNMENT = re.compile(r"(?:\$env:|\$)?[A-Za-z_]\w*[ \t]*=(?!=)")
+_SHELL_DESCRIPTOR = re.compile(r"[0-9]+(?=[<>])")
+_SHELL_REDIRECT = re.compile(r"(?:[<>]&|>>?|<)")
 _GIT_EXECUTABLE = re.compile(r"(?:.*[/\\])?(git|gh)(?:\.exe)?", re.I)
 _GIT_LITERAL = re.compile(r"(?<![\w-])(?:git|gh)(?:\.exe)?(?=[\"']?[ \t])", re.I)
-_COMMAND_NAME = re.compile(
-    r"""(?:(?:[^\s'";&|()]*[/\\])?(?:git|gh|eval|bash|sh|zsh|ksh|pwsh|powershell|cmd)(?:\.exe)?"""
-    r'|"(?:[^"\n]*[/\\])?(?:git|gh|eval|bash|sh|zsh|ksh|pwsh|powershell|cmd)(?:\.exe)?"'
-    r"""|'(?:[^'\n]*[/\\])?(?:git|gh|eval|bash|sh|zsh|ksh|pwsh|powershell|cmd)(?:\.exe)?'"""
-    r"""|["']?(?:\$\{\{[^}\n]*\}\}|\$\{[^}\n]+\}|\$(?:env:)?\w+|%\w+%)[^ \t\n;&|()]*)"""
-    r"(?=[ \t\n;&|()]|$)", re.I
+_VARIABLE_EXPRESSION = re.compile(
+    r"[ \t]*(?:[<>=]|-(?:eq|ne|lt|le|gt|ge|and|or|not|[ci]?(?:notmatch|match|notin|in|contains|notcontains))\b)", re.I
 )
-_VARIABLE_EXPRESSION = re.compile(r"[ \t]*(?:[<>]|-(?:eq|ne|lt|le|gt|ge|and|or|not|[ci]?notmatch)\b)", re.I)
 _FOREACH_BINDING = re.compile(r"foreach[ \t]*\([ \t]*\$\w+[ \t]+in[ \t]+", re.I)
 _SHELL_VARIABLE = re.compile(
     r"\$env:(?P<ps>\w+)|\$\{(?P<brace>\w+)[^}]*\}|\$(?P<plain>\w+|[@*#?!$-])|%(?P<cmd>\w+)%", re.I
@@ -1839,32 +1836,77 @@ class _Unparsable(ValueError):
     """A shell word the git option parser cannot delimit."""
 
 
-def _shell_word(text: str, pos: int) -> tuple[str, int] | None:
+def _backtick_end(text: str, pos: int, taint: _Taint | None = None) -> int:
+    """End of one opaque backtick substitution; escaped delimiters remain inside."""
+    cursor = pos + 1
+    while cursor < len(text):
+        if taint is not None:
+            if taint.git_scan_remaining == 0:
+                if not taint.charge():
+                    raise _Unparsable
+                taint.git_scan_remaining = 256
+            taint.git_scan_remaining -= 1
+        if text[cursor] == "`":
+            return cursor + 1
+        cursor += 2 if text[cursor] == "\\" else 1
+    raise _Unparsable
+
+
+def _shell_word(text: str, pos: int, *, taint: _Taint | None = None,
+                powershell: bool = False) -> tuple[str, int] | None:
     """The shell word at or after `pos` as (unquoted text, end), or None at the end of a command."""
     size = len(text)
-    while pos < size and text[pos] in " \t":
-        pos += 1
+    while pos < size:
+        if text[pos] in " \t":
+            pos += 1
+        elif text[pos:pos + 2] in ("\\\n", "`\n"):
+            pos += 2
+        else:
+            break
     if pos >= size or text[pos] in "\n;&|<>()":
         return None
     out: list[str] = []
+    charged_until = pos
+
+    def charge(end: int) -> None:
+        nonlocal charged_until
+        if taint is not None and end > charged_until:
+            needed = end - charged_until
+            if needed > taint.git_scan_remaining:
+                units = (needed - taint.git_scan_remaining + 255) // 256
+                if not taint.charge(min(units, max(1, taint.budget + 1 - taint.visits))):
+                    raise _Unparsable
+                taint.git_scan_remaining += units * 256
+            taint.git_scan_remaining -= needed
+            charged_until = end
+
     while pos < size and text[pos] not in _SHELL_WORD_END:
+        charge(pos + 1)
         char = text[pos]
-        if char == "'":
+        if char in "\\`" and text[pos + 1:pos + 2] == "\n":
+            pos += 2
+        elif char == "'":
             close = text.find("'", pos + 1)
             if close < 0:
                 raise _Unparsable
+            charge(close + 1)
             out.append(text[pos + 1:close])
             pos = close + 1
         elif char == '"':
             cursor = pos + 1
             while cursor < size and text[cursor] != '"':
+                charge(cursor + 1)
                 if text.startswith("${{", cursor):
                     close = text.find("}}", cursor)
                     if close < 0:
                         raise _Unparsable
+                    charge(close + 2)
                     cursor = close + 2
+                elif text[cursor] == "`" and not powershell:
+                    cursor = _backtick_end(text, cursor, taint)
+                    charge(cursor)
                 else:
-                    cursor += 2 if text[cursor] in "\\`" else 1
+                    cursor += 2 if text[cursor] == "\\" or (text[cursor] == "`" and powershell) else 1
             if cursor >= size:
                 raise _Unparsable
             out.append(text[pos + 1:cursor])
@@ -1873,11 +1915,18 @@ def _shell_word(text: str, pos: int) -> tuple[str, int] | None:
             close = text.find("}}", pos)
             if close < 0:
                 raise _Unparsable
+            charge(close + 2)
             out.append(text[pos:close + 2])
             pos = close + 2
-        elif text.startswith("$(", pos):
+        elif char == "`" and not powershell:
+            end = _backtick_end(text, pos, taint)
+            charge(end)
+            out.append(text[pos:end])
+            pos = end
+        elif text.startswith("$(", pos) or (char in "@+!?*" and text[pos + 1:pos + 2] == "("):
             depth, cursor = 0, pos + 1
             while cursor < size:
+                charge(cursor + 1)
                 depth += (text[cursor] == "(") - (text[cursor] == ")")
                 cursor += 1
                 if depth == 0:
@@ -1895,7 +1944,7 @@ def _shell_word(text: str, pos: int) -> tuple[str, int] | None:
     return "".join(out), pos
 
 
-def _git_invocation(text: str, pos: int) -> tuple[str | None, int]:
+def _git_invocation(text: str, pos: int, *, powershell: bool = False) -> tuple[str | None, int]:
     """Parse the global options after `git` at `pos`: (subcommand, end of the subcommand word).
 
     The subcommand is None when this is not a command (no word follows) and UNPARSED_GIT when an
@@ -1903,14 +1952,14 @@ def _git_invocation(text: str, pos: int) -> tuple[str | None, int]:
     """
     try:
         while True:
-            word = _shell_word(text, pos)
+            word = _shell_word(text, pos, powershell=powershell)
             if word is None:
                 return None, pos
             token, end = word
             if token.startswith("-") and len(token) > 1:
                 name, equals, attached = token.partition("=")
                 if token in _GIT_VALUE_OPTIONS:
-                    value = _shell_word(text, end)
+                    value = _shell_word(text, end, powershell=powershell)
                     if value is None:
                         return UNPARSED_GIT, end
                     attached, end = value
@@ -1965,42 +2014,185 @@ def _simple_command_end(text: str, pos: int, taint: _Taint) -> int | None:
             quote = char
         elif char in ";&|\n)":
             return pos
+        elif char == "}" and (pos == 0 or text[pos - 1].isspace()):
+            return pos
+        elif char == "#" and (pos == 0 or text[pos - 1].isspace()):
+            return pos
         pos += 1
     return len(text)
 
 
-def _command_positions(text: str, *, powershell: bool = False):
-    """Candidate executable words, skipping literal strings but entering substitutions.
-
-    This is one linear pass over the already charged input, including non-git commands.
-    The quote stack has at most one entry per input character.
-    """
-    pos = 0
+def _dynamic_executable(word: str, *, powershell: bool, unquoted_only: bool = False) -> bool:
+    """Shell expansion syntax in a raw command word, preserving literal quotes."""
     quote = ""
-    outer_quotes: list[tuple[str, bool]] = []
-    command_start = True
-    wrapped = False
-    in_test = False
-    while pos < len(text):
-        char = text[pos]
-        if char == "`" and quote != "'" and not powershell:
-            # Backtick substitution has shell-specific nested escape rules. Rather
-            # than guess, refuse the entire script, including an unterminated form.
-            yield -1
-            return
+    pos = 0
+    last_bracket = word.rfind("]")
+    braces = {match.start() for match in re.finditer(r"\{[^{}]*\}", word)
+              if "," in match.group(0) or ".." in match.group(0)}
+    while pos < len(word):
+        char = word[pos]
+        if word.startswith("${{", pos):
+            return True
         if (char == "\\" or (char == "`" and powershell)) and quote != "'":
             pos += 2
             continue
         if quote:
+            if char == quote:
+                quote = ""
+            elif quote == '"' and char in "$`" and not unquoted_only:
+                return True
+        elif char in "'\"":
+            quote = char
+        elif char in "$`*?~" or (char == "%" and re.match(r"%\w+%", word[pos:])):
+            return True
+        elif char in "@+!" and word[pos + 1:pos + 2] == "(":
+            return True
+        elif char == "[" and pos < last_bracket:
+            return True
+        elif pos in braces:
+            return True
+        pos += 1
+    return False
+
+
+def _literal_executable(word: str, *, powershell: bool) -> str:
+    """Remove shell quoting and literal escapes from a non-expanding command word."""
+    quote = ""
+    out: list[str] = []
+    pos = 0
+    while pos < len(word):
+        char = word[pos]
+        if char == quote:
+            if powershell and quote == "'" and word[pos + 1:pos + 2] == "'":
+                out.append("'")
+                pos += 2
+                continue
+            quote = ""
+        elif not quote and char in "'\"":
+            quote = char
+        elif (char == ("`" if powershell else "\\") and quote != "'" and pos + 1 < len(word)
+              and (powershell or not quote or word[pos + 1] in '\\$`"\n')):
+            pos += 1
+            if word[pos] != "\n":
+                out.append(word[pos])
+        else:
+            out.append(char)
+        pos += 1
+    return "".join(out)
+
+
+def _xargs_opaque(text: str, pos: int, taint: _Taint, *, powershell: bool) -> bool:
+    """Resolve xargs' command operand; stdin can supply arbitrary Git arguments."""
+    while True:
+        word = _shell_word(text, pos, taint=taint, powershell=powershell)
+        if word is None:
+            return False  # The default command is echo.
+        name, end = word
+        if _dynamic_executable(text[pos:end], powershell=powershell):
+            return True
+        if name in {"-0", "-r", "-t", "-p", "-x", "--null", "--no-run-if-empty", "--"}:
+            pos = end
+            continue
+        if name in {"-n", "-P", "-L", "-s", "-a", "--max-args", "--max-procs", "--arg-file"}:
+            value = _shell_word(text, end, taint=taint, powershell=powershell)
+            if value is None:
+                return True
+            pos = value[1]
+            continue
+        if name.startswith("-"):
+            return True
+        literal = _literal_executable(text[pos:end].strip(), powershell=powershell)
+        if re.match(r"[A-Za-z]:[/\\]|\\\\", name):
+            literal = name
+        base = literal.lower().replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+        return base in {"git", "gh", "env", "sudo", "command", "exec", "xargs", "eval",
+                        "bash", "sh", "zsh", "ksh", "pwsh", "powershell", "cmd"}
+
+
+def _heredoc_end(text: str, pos: int, heredocs: list[tuple[str, bool, bool]]) -> int | None:
+    """Skip data already charged as input; copied lines never overlap or exceed that bound."""
+    for delimiter, strip_tabs, literal in heredocs:
+        pos += 1
+        while pos < len(text):
+            end = text.find("\n", pos)
+            end = len(text) if end < 0 else end
+            line = text[pos:end]
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                pos = end
+                break
+            if not literal and re.search(r"[$`]", line):
+                return None
+            pos = end + 1
+        else:
+            return None
+    return pos + 1
+
+
+def _command_positions(text: str, taint: _Taint, *, powershell: bool = False):
+    """Candidate executable words, skipping literal strings but entering substitutions.
+
+    This is one linear pass over the already charged input, including non-git commands.
+    Substitution nesting is bounded by the shell expansion depth. Word parsing
+    revisits at most that many enclosing words and shares the workflow budget.
+    """
+    pos = 0
+    quote = ""
+    outer_quotes: list[tuple[str, bool, int, str, bool, list[bool], int]] = []
+    command_start = True
+    wrapped = ""
+    wrapper_value = False
+    resume_at = -1
+    in_test = False
+    heredocs: list[tuple[str, bool, bool]] = []
+    case_patterns: list[bool] = []
+    executable_end = -1
+    while pos < len(text):
+        if pos == resume_at:
+            command_start = True
+            resume_at = -1
+        char = text[pos]
+        if char == "`" and quote != "'" and not powershell:
+            if pos < executable_end:
+                try:
+                    pos = _backtick_end(text, pos, taint)
+                except _Unparsable:
+                    yield -1
+                    return
+                continue
+            if command_start:
+                try:
+                    word = _shell_word(text, pos, taint=taint, powershell=powershell)
+                except _Unparsable:
+                    word = None
+                if word is not None:
+                    yield pos
+                    pos = word[1]
+                    command_start = False
+                    continue
+            # Backticks outside the executable still refuse the script: their
+            # nested escape rules cannot establish Git arguments or output writes.
+            yield -1
+            return
+        if quote:
+            if (char == "\\" or (char == "`" and powershell)) and quote != "'":
+                pos += 2
+                continue
             if text.startswith("${{", pos):
                 close = text.find("}}", pos + 3)
                 pos = len(text) if close < 0 else close + 2
                 continue
             if quote == '"' and text.startswith("$(", pos):
-                outer_quotes.append((quote, in_test))
+                if len(outer_quotes) >= _MAX_SHELL_DEPTH:
+                    taint.charge(max(1, taint.budget + 1 - taint.visits))
+                    yield -1
+                    return
+                outer_quotes.append((quote, in_test, resume_at, wrapped, wrapper_value, case_patterns, executable_end))
                 quote = ""
                 command_start = True
                 in_test = False
+                resume_at, wrapped, wrapper_value = -1, "", False
+                case_patterns = []
+                executable_end = -1
                 pos += 2
                 continue
             if char == quote:
@@ -2010,7 +2202,76 @@ def _command_positions(text: str, *, powershell: bool = False):
         if char in " \t":
             pos += 1
             continue
+        if text[pos:pos + 2] == ("`\n" if powershell else "\\\n"):
+            pos += 2
+            continue
+        if char == "#" and (pos == 0 or text[pos - 1].isspace() or text[pos - 1] in ";&|("):
+            end = text.find("\n", pos)
+            pos = len(text) if end < 0 else end
+            continue
+        if char.isdigit() and (command_start or (pos > 0 and text[pos - 1].isspace())):
+            descriptor = _SHELL_DESCRIPTOR.match(text, pos)
+            if descriptor:
+                pos = descriptor.end()
+                continue
+        if not powershell and text.startswith("<<<", pos):
+            pos += 3
+            continue
+        if not powershell and text.startswith("<<", pos) and not text.startswith("<<<", pos):
+            start = pos + 2
+            strip_tabs = text.startswith("-", start)
+            start += strip_tabs
+            try:
+                word = _shell_word(text, start, taint=taint, powershell=powershell)
+            except _Unparsable:
+                yield -1
+                return
+            if word is None or not re.fullmatch(r"[\w-]+", word[0]):
+                yield -1
+                return
+            delimiter, end = word
+            heredocs.append((delimiter, strip_tabs, any(char in text[start:end] for char in "'\"\\")))
+            pos = end
+            continue
+        if char in "<>":
+            redirect = _SHELL_REDIRECT.match(text, pos)
+            assert redirect is not None
+            try:
+                word = _shell_word(text, redirect.end(), taint=taint, powershell=powershell)
+            except _Unparsable:
+                yield -1
+                return
+            if word is None:
+                yield -1
+                return
+            if command_start:
+                resume_at = word[1]
+                command_start = False
+            pos = redirect.end()
+            continue
+        if char == "\n" and heredocs:
+            end = _heredoc_end(text, pos, heredocs)
+            if end is None:
+                yield -1
+                return
+            heredocs.clear()
+            command_start = True
+            pos = end
+            continue
         if command_start:
+            keyword = re.match(r"(?:case|esac)(?=[ \t\n;]|$)", text[pos:pos + 5])
+            if keyword:
+                if keyword.group(0) == "case":
+                    case_patterns.append(True)
+                elif case_patterns:
+                    case_patterns.pop()
+                pos += keyword.end()
+                command_start = False
+                continue
+            if case_patterns and case_patterns[-1]:
+                command_start = False
+        if command_start:
+            word = None
             binding = _FOREACH_BINDING.match(text, pos)
             if binding:
                 pos = binding.end()
@@ -2022,35 +2283,109 @@ def _command_positions(text: str, *, powershell: bool = False):
                 pos += 2
                 continue
             prefix = _COMMAND_PREFIX.match(text, pos)
-            if prefix:
-                if prefix.group(0).split()[0] in ("sudo", "env", "command", "exec", "call"):
-                    wrapped = True
+            if prefix and not wrapper_value:
+                name = prefix.group(0).split()[0]
+                if name in ("sudo", "env", "command", "exec", "call", "time"):
+                    wrapped = name
                 pos = prefix.end()
                 continue
-            name = _COMMAND_NAME.match(text, pos)
-            if name:
-                yield pos
-                pos = name.end()
+            wrapper_option = False
+            env_assignment = False
+            if not wrapper_value and char not in ";&|\n(){}":
+                try:
+                    word = _shell_word(text, pos, taint=taint, powershell=powershell)
+                except _Unparsable:
+                    yield -1
+                    return
+                if word is not None:
+                    token, end = word
+                    literal = _literal_executable(text[pos:end], powershell=powershell)
+                    if re.match(r"[A-Za-z]:[/\\]|\\\\", token):
+                        literal = token
+                    base = literal.lower().replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+                    if base in {"sudo", "env", "command", "exec", "time", "call", "builtin"} and not _dynamic_executable(
+                            text[pos:end], powershell=powershell):
+                        wrapped = base
+                        pos = end
+                        continue
+                    wrapper_option = bool(wrapped and literal.startswith("-"))
+                    env_assignment = wrapped in {"env", "sudo"} and re.match(r"[A-Za-z_]\w*=", literal) is not None
+            assignment = _COMMAND_ASSIGNMENT.match(text, pos)
+            if assignment or env_assignment or wrapper_value or wrapper_option:
+                try:
+                    word = _shell_word(text, pos, taint=taint, powershell=powershell)
+                except _Unparsable:
+                    yield -1
+                    return
+                if word is None:
+                    yield -1
+                    return
+                _, resume_at = word
+                token = _literal_executable(text[pos:resume_at], powershell=powershell)
+                if (wrapped in {"env", "sudo"} and (assignment or env_assignment)
+                        and _dynamic_executable(text[pos:resume_at], powershell=powershell, unquoted_only=True)):
+                    # These are ordinary argv words to env/sudo: unlike a shell
+                    # assignment prefix, an unquoted value can split out a command.
+                    yield pos
+                if wrapper_value:
+                    wrapper_value = False
+                    if _dynamic_executable(text[pos:resume_at], powershell=powershell):
+                        yield pos
+                elif not assignment and not env_assignment:
+                    value_options = {
+                        "sudo": {"-u", "-g", "-h", "-p", "-C", "-T", "-R", "-D", "--user", "--group"},
+                        "env": {"-u", "-C", "--unset", "--chdir"},
+                        "exec": {"-a"},
+                    }
+                    flag_options = {
+                        "sudo": {"--", "-E", "-H", "-n", "-k", "-S", "--preserve-env"},
+                        "env": {"--", "-i", "-0", "--ignore-environment", "--null"},
+                        "command": {"--", "-p", "-v", "-V"},
+                        "exec": {"--", "-c", "-l"},
+                        "time": {"--", "-p"},
+                    }
+                    if token in value_options.get(wrapped, set()):
+                        wrapper_value = True
+                    elif wrapped == "command" and token in {"-v", "-V"}:
+                        resume_at, wrapped = -1, ""
+                    elif token not in flag_options.get(wrapped, set()):
+                        # In particular env -S/--split-string reinterprets its
+                        # operand as a command string, not as an ordinary argument.
+                        yield -1
+                        return
                 command_start = False
-                continue
-            command_start = False
-        # Unknown wrapper options make following executable positions ambiguous;
-        # retain dynamic words as opaque calls, including quoted executable paths.
-        elif (wrapped or char not in "'\"") and (pos == 0 or text[pos - 1] in " \t"):
-            literal = _COMMAND_NAME.match(text, pos)
-            if literal and (_GIT_EXECUTABLE.fullmatch(literal.group(0).strip("'\""))
-                            or (wrapped and re.search(r"[$%]", literal.group(0)))):
+            elif (not case_patterns or not case_patterns[-1]) and char not in ";&|\n()}" and not (
+                    char == "{" and text[pos + 1:pos + 2].isspace()):
+                # Every command word is a candidate, including concatenated
+                # quotes, escapes, and expansion output used as the executable.
+                if word is None:
+                    try:
+                        word = _shell_word(text, pos, taint=taint, powershell=powershell)
+                    except _Unparsable:
+                        yield -1
+                        return
                 yield pos
-                pos = literal.end()
-                continue
+                executable_end = word[1] if word is not None else -1
+                command_start = False
+                wrapped = ""
+        if (char == "\\" or (char == "`" and powershell)) and quote != "'":
+            pos += 2
+            continue
         if text.startswith("${{", pos):
             close = text.find("}}", pos + 3)
             pos = len(text) if close < 0 else close + 2
             continue
         if text.startswith("$(", pos):
-            outer_quotes.append(("", in_test))
+            if len(outer_quotes) >= _MAX_SHELL_DEPTH:
+                taint.charge(max(1, taint.budget + 1 - taint.visits))
+                yield -1
+                return
+            outer_quotes.append(("", in_test, resume_at, wrapped, wrapper_value, case_patterns, executable_end))
             command_start = True
             in_test = False
+            resume_at, wrapped, wrapper_value = -1, "", False
+            case_patterns = []
+            executable_end = -1
             pos += 2
             continue
         if char in "'\"":
@@ -2060,21 +2395,40 @@ def _command_positions(text: str, *, powershell: bool = False):
             pos += 2
             continue
         elif char in ";&|\n" and not in_test:
+            if wrapped or wrapper_value:
+                yield -1
+                return
+            if case_patterns and (text.startswith(";;", pos) or text.startswith(";&", pos)):
+                case_patterns[-1] = True
             command_start = True
-            wrapped = False
-        elif char == "(" and not in_test:
-            outer_quotes.append(("", in_test))
+            wrapped = ""
+        elif char == "(" and not in_test and not (case_patterns and case_patterns[-1]):
+            before = pos - 1
+            while before >= 0 and text[before] in " \t":
+                before -= 1
+            if powershell and before >= 0 and text[before] == "&":
+                yield -1
+                return
+            outer_quotes.append(("", in_test, resume_at, wrapped, wrapper_value, case_patterns, executable_end))
             command_start = True
-        elif char == "{":
+            resume_at, wrapped, wrapper_value = -1, "", False
+            case_patterns = []
+            executable_end = -1
+        elif char == "{" and not in_test and text[pos + 1:pos + 2].isspace():
+            command_start = True
+        elif char == ")" and case_patterns and case_patterns[-1]:
+            case_patterns[-1] = False
             command_start = True
         elif char == ")" and outer_quotes:
-            quote, in_test = outer_quotes.pop()
+            quote, in_test, resume_at, wrapped, wrapper_value, case_patterns, executable_end = outer_quotes.pop()
             command_start = False
         elif char == ")" and not in_test:
             # A case pattern ends here; the following word is its command.
             command_start = True
-            wrapped = False
+            wrapped = ""
         pos += 1
+    if wrapped or wrapper_value or heredocs:
+        yield -1
 
 
 def _git_commands(script: str, taint: _Taint | None = None, *,
@@ -2089,57 +2443,86 @@ def _git_commands(script: str, taint: _Taint | None = None, *,
         taint.charge(taint.budget + 1)
         return refused
     powershell = shell == "pwsh"
-    key = (script, powershell)
+    key = (script, shell)
     cached = taint.git_memo.get(key)
     if cached is not None:
         return cached
     # At most 256 input characters per budget unit, and one unit per candidate command.
-    # Charge BEFORE normalization, slicing or allocating results. Copied argument text
-    # never overlaps and is bounded by 256 * the workflow work budget characters;
-    # normalization and memo storage are also linear in that charged input bound.
+    # Charge BEFORE normalization, slicing or allocating results. Overlapping nested
+    # command scans and executable words also spend this budget, and substitution
+    # depth is bounded. Memo storage is bounded by the charged input and scans.
     if not taint.charge(max(1, (len(script) + 255) // 256)):
         return refused
-    joined = re.sub(r"(?:\\|`)[ \t]*\n" if powershell else r"\\[ \t]*\n", " ", _script_body(script))
+    joined = script.replace("\r\n", "\n")
+    # Calls to a shell alias/function are opaque too. The input cap bounds this
+    # single scan and the set; every invocation still spends the shared budget.
+    opaque_names: set[str] = set()
+    for match in re.finditer(
+        r"(?m)^[ \t]*(?:alias[ \t]+([A-Za-z_]\w*)=|(?:function[ \t]+)?([A-Za-z_]\w*)[ \t]*\(\)[ \t]*\{"
+            r"|function[ \t]+([A-Za-z_]\w*)[ \t]*\{)", joined):
+        if not taint.charge():
+            return refused
+        opaque_names.add(next(value for value in match.groups() if value))
     found: list[tuple[int, str, str, str]] = []
-    consumed = 0
-    for start in _command_positions(joined, powershell=powershell):
+    for start in _command_positions(joined, taint, powershell=powershell):
         if start < 0:
             found.append((0, "git", UNPARSED_GIT, ""))
             break
-        if start < consumed:
-            continue
         try:
-            word = _shell_word(joined, start)
+            word = _shell_word(joined, start, taint=taint, powershell=powershell)
         except _Unparsable:
-            taint.charge()
+            if not taint.exceeded:
+                taint.charge()
             found.append((start, "git", UNPARSED_GIT, ""))
             break
         if word is None:
             continue
         name, end = word
-        executable = _GIT_EXECUTABLE.fullmatch(name)
-        dynamic = re.search(r"[$`%]", name) is not None
+        before = start - 1
+        while before >= 0 and joined[before] in " \t":
+            before -= 1
+        ps_call = before >= 0 and joined[before] in "&."
+        literal = _literal_executable(joined[start:end], powershell=powershell)
+        executable = _GIT_EXECUTABLE.fullmatch(literal)
+        if executable is None and re.match(r"[A-Za-z]:[/\\]|\\\\", name):
+            # Preserve the cross-shell recognition of literal Windows paths.
+            executable = _GIT_EXECUTABLE.fullmatch(name)
+        dynamic = (_dynamic_executable(joined[start:end], powershell=powershell)
+                   or (not powershell and name[-1:] in {"@", "+", "!"} and joined[end:end + 1] == "("))
+        if dynamic:
+            executable = None
         inline_shell = False
         explicit_inline = False
         if executable is None and not dynamic:
             # Inline evaluation and command strings are opaque. External helpers
             # remain outside this check unless their arguments contain git text.
             try:
-                option = _shell_word(joined, end)
-                explicit_inline = name.lower().replace("\\", "/").rsplit("/", 1)[-1] in ("eval", "eval.exe")
-                if option is not None and option[0].lower() in {
-                        "-c", "-command", "-encodedcommand", "/c", "/k"}:
+                base = literal.lower().replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+                if base not in opaque_names and base not in {
+                        "eval", "bash", "sh", "zsh", "ksh", "pwsh", "powershell", "cmd", "xargs", "alias"}:
+                    continue
+                if base == "xargs" and not _xargs_opaque(joined, end, taint, powershell=powershell):
+                    continue
+                option = _shell_word(joined, end, taint=taint, powershell=powershell)
+                explicit_inline = base in opaque_names or base in {"eval", "xargs", "alias"}
+                if option is not None and option[0].startswith(("-", "/") if base == "cmd" else ("-",)):
                     explicit_inline = True
-                    if _shell_word(joined, option[1]) is None:
+                    if option[0].lower() in {"-c", "-command", "-encodedcommand", "/c", "/k"} and _shell_word(
+                            joined, option[1], taint=taint, powershell=powershell) is None:
                         raise _Unparsable
             except _Unparsable:
-                taint.charge()
+                if not taint.exceeded:
+                    taint.charge()
                 found.append((start, "git", UNPARSED_GIT, ""))
                 break
             dynamic = True
             inline_shell = True
         # PowerShell comparisons and redirects contain values, not executable names.
-        if executable is None and (not dynamic or _VARIABLE_EXPRESSION.match(joined, end)):
+        ps_value = powershell or (shell is None and (name.startswith("$env:") or re.match(r"\$\w+\.", name)))
+        if powershell and not ps_call and ((name.startswith("$") and joined[end:end + 1] == "(")
+                                          or (name.startswith("[") and "]::" in name)):
+            continue
+        if executable is None and (not dynamic or (ps_value and not ps_call and _VARIABLE_EXPRESSION.match(joined, end))):
             continue
         command_end = _simple_command_end(joined, end, taint)
         if command_end is None:
@@ -2147,7 +2530,8 @@ def _git_commands(script: str, taint: _Taint | None = None, *,
             break
         if inline_shell and not explicit_inline and _GIT_LITERAL.search(joined, end, command_end) is None:
             continue
-        if executable is None and not joined[end:command_end].strip():
+        if executable is None and not joined[end:command_end].strip() and not ps_call and (
+                powershell or name.startswith("$env:")):
             continue
         if not taint.charge():
             found.append((start, "git", UNPARSED_GIT, ""))
@@ -2156,7 +2540,7 @@ def _git_commands(script: str, taint: _Taint | None = None, *,
         offset = end - start
         tool = executable.group(1).lower() if executable is not None else "dynamic"
         if tool == "git":
-            sub, offset = _git_invocation(command, offset)
+            sub, offset = _git_invocation(command, offset, powershell=powershell)
         elif tool == "gh":
             gh = re.match(r"[ \t]+(pr[ \t]+checkout|repo[ \t]+clone)(?![\w-])", command[offset:])
             sub = re.sub(r"[ \t]+", " ", gh.group(1)) if gh else None
@@ -2165,13 +2549,14 @@ def _git_commands(script: str, taint: _Taint | None = None, *,
             sub = UNPARSED_GIT
         if sub is not None:
             args = command if tool == "dynamic" else command[offset:]
+            if tool != "dynamic":
+                args = args.replace("`\n" if powershell else "\\\n", "")
             if "$(" in args and tool != "dynamic":
                 sub = UNPARSED_GIT
             found.append((start, tool, sub, args))
-            consumed = command_end
     result = tuple(found)
     taint.git_memo[key] = result
-    taint.git_bodies[key] = joined.strip().removesuffix("\nexit $LASTEXITCODE")
+    taint.git_bodies[key] = _script_body(joined).strip().removesuffix("\nexit $LASTEXITCODE")
     return result
 
 
@@ -2197,9 +2582,17 @@ def _shell_variable_items(taint: _Taint, name: str, script: str, job_id: str, st
     cached = taint.shell_memo.get(key)
     if cached is not None:
         return cached
+    # Each uncached binding search scans this script, including missing bindings.
+    # Charge before searching so opaque executable words cannot hide that work.
+    units = 1 + (len(script) + 255) // 256
+    if not taint.charge(min(units, max(1, taint.budget + 1 - taint.visits))):
+        return (), frozenset({BUDGET_ATOM})
     items: dict[_RefItem, None] = {}
     hard: set[str] = set()
     simple = re.fullmatch(r"[A-Za-z_]\w*", name) is not None
+    if depth >= _MAX_SHELL_DEPTH:
+        taint.charge(max(1, taint.budget + 1 - taint.visits))
+        hard.add(BUDGET_ATOM)
     assigned = _shell_assignments(script, name) if simple and depth < _MAX_SHELL_DEPTH else None
     if not assigned:
         hard.add(f"unresolved shell variable {name}")
@@ -2236,6 +2629,9 @@ def _argument_items(taint: _Taint, text: str, script: str, job_id: str, step: di
                         and _effective_shell(step, _lookup(taint.jobs, job_id) or {}, taint.document) in ("bash", "pwsh")
                         and re.search(r"\bcmd(?:\.exe)?[ \t]+/[ck]\b", text, re.I) is None)
     for variable in _SHELL_VARIABLE.finditer(rest):
+        if taint.exceeded:
+            hard.add(BUDGET_ATOM)
+            break
         if variable.group("cmd") and percent_literals:
             continue
         name = variable.group("ps") or variable.group("brace") or variable.group("plain") or variable.group("cmd")
@@ -2261,6 +2657,12 @@ def _argument_items(taint: _Taint, text: str, script: str, job_id: str, step: di
         items.update(dict.fromkeys(nested))
         hard |= nested_hard
     return list(items), hard
+
+
+def _dynamic_source_atoms(atoms: set[str] | frozenset[str]) -> set[str]:
+    """Opacity alone is not taint for a dynamic call; budget refusal still fails closed."""
+    return {atom for atom in atoms if atom == BUDGET_ATOM or CONTEXT_REF_SOURCE.fullmatch(atom)
+            or any(pattern.fullmatch(atom) for pattern in SOURCE_PATTERNS)}
 
 
 def _setup_python_command(command: str, body: str, step: dict[str, Any],
@@ -2311,23 +2713,27 @@ def _ref_name(value: str) -> str:
     return value
 
 
-def _ref_words(text: str, taint: _Taint) -> list[str] | None:
-    """Bounded shell words; an incomplete word or non-word syntax is a refusal."""
+def _ref_words(text: str, taint: _Taint, *, partial: bool = False,
+               powershell: bool = False) -> list[str] | None:
+    """Bounded words; partial scans retain known words around opaque shell syntax."""
     if not taint.charge(1 + (len(text) + 255) // 256):
         return None
     words: list[str] = []
     pos = 0
     try:
         while pos < len(text):
-            word = _shell_word(text, pos)
+            word = _shell_word(text, pos, powershell=powershell)
             if word is None:
+                if partial:
+                    pos += 1
+                    continue
                 return words if not text[pos:].strip() else None
             value, pos = word
             if not taint.charge():
                 return None
             words.append(value)
     except _Unparsable:
-        return None
+        return words if partial else None
     return words
 
 
@@ -2392,6 +2798,52 @@ class _LocalRefs:
             result |= atoms
         return result
 
+    def dynamic_atoms(self, text: str, script: str, job: dict[str, Any], step: dict[str, Any],
+                      document: dict[str, Any], depth: int = 0) -> set[str]:
+        """Only refs named by the call taint it, including aliases and inline shell strings.
+
+        Each word/expansion spends the shared budget; inline strings use the same
+        four-level bound as shell expansion. Unresolved words alone are not taint.
+        """
+        result: set[str] = set()
+        words = _ref_words(text, self.taint, partial=True,
+                           powershell=_effective_shell(step, job, document) == "pwsh")
+        if words is None:
+            return {BUDGET_ATOM} if self.taint.exceeded else result
+        if _effective_shell(step, job, document) != "pwsh":
+            cursor = 0
+            while cursor < len(text):
+                start = text.find("`", cursor)
+                if start < 0:
+                    break
+                try:
+                    cursor = _backtick_end(text, start, self.taint)
+                except _Unparsable:
+                    return result | ({BUDGET_ATOM} if self.taint.exceeded else set())
+                if depth >= _MAX_SHELL_DEPTH:
+                    self.taint.charge(max(1, self.taint.budget + 1 - self.taint.visits))
+                    return result | {BUDGET_ATOM}
+                result |= self.dynamic_atoms(text[start + 1:cursor - 1], script, job, step, document, depth + 1)
+                if self.taint.exceeded:
+                    return result | {BUDGET_ATOM}
+        for word in words:
+            expanded = self.expand(word, script, job, step, document)
+            for value in expanded or [word]:
+                result |= _dynamic_source_atoms(self.resolve(value))
+                nested = value
+                if value.startswith("$(") and value.endswith(")"):
+                    nested = value[2:-1]
+                elif value.startswith("`") and value.endswith("`"):
+                    nested = value[1:-1]
+                if nested != text and any(char.isspace() for char in nested):
+                    if depth >= _MAX_SHELL_DEPTH:
+                        self.taint.charge(max(1, self.taint.budget + 1 - self.taint.visits))
+                        return result | {BUDGET_ATOM}
+                    result |= self.dynamic_atoms(nested, script, job, step, document, depth + 1)
+                if self.taint.exceeded:
+                    return result | {BUDGET_ATOM}
+        return result
+
     def expand(self, text: str, script: str, job: dict[str, Any], step: dict[str, Any],
                document: dict[str, Any], depth: int = 0,
                memo: dict[tuple[str, int], list[str] | None] | None = None) -> list[str] | None:
@@ -2402,8 +2854,9 @@ class _LocalRefs:
         if key in memo:
             return memo[key]
         if depth > _MAX_SHELL_DEPTH:
+            self.taint.charge(max(1, self.taint.budget + 1 - self.taint.visits))
             return None
-        words = _ref_words(text, self.taint)
+        words = _ref_words(text, self.taint, powershell=_effective_shell(step, job, document) == "pwsh")
         if words is None:
             return None
         values: list[str] = []
@@ -2648,7 +3101,7 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
     shell = _effective_shell(step, job, document)
     for _, tool, sub, args in _git_commands(script, taint, shell=shell):
         if tool == "dynamic" and _setup_python_command(
-                args, taint.git_bodies[(script, shell == "pwsh")], step, steps, index, taint):
+                args, taint.git_bodies[(script, shell)], step, steps, index, taint):
             continue
         unparsed = sub == UNPARSED_GIT
         moves = unparsed or (re.fullmatch(_GIT_WORKTREE_COMMANDS, sub) if tool == "git" else True)
@@ -2658,18 +3111,17 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
         if tool == "git" and not writes_ref and not moves:
             continue
         argument_text = args
-        if tool == "dynamic":
-            # Only arguments taint an otherwise unknown executable. A direct workflow
-            # expression selecting the executable is itself an argument to the shell.
-            word = _shell_word(args, 0)
-            if (word is not None and re.search(r"[$`%]", word[0])
-                    and not EXPRESSION.search(word[0])):
-                argument_text = args[word[1]:]
         items, hard = _argument_items(taint, argument_text, script, job_id, step)
+        if tool == "dynamic":
+            # Include the executable itself. Unknown values and substitutions
+            # still invalidate HEAD proofs, but only source taint makes a finding.
+            items = [_RefItem(item.expression, frozenset(_dynamic_source_atoms(item.atoms)), item.head_sha_text)
+                     for item in items]
+            hard = _dynamic_source_atoms(hard)
         atoms: set[str] = set(hard)
         if tool == "dynamic":
-            atoms |= local_refs.opaque_atoms()
-        if unparsed and (tool != "dynamic" or hard or fetched or any(item.atoms for item in items)):
+            atoms |= local_refs.dynamic_atoms(argument_text, script, job, step, document)
+        if unparsed and (tool != "dynamic" or atoms or any(item.atoms for item in items)):
             atoms.add("unparsable git command")
         if taint.exceeded:
             atoms.add(BUDGET_ATOM)
@@ -2726,7 +3178,8 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
             continue
         if writes_ref and not moves:
             continue
-        atoms |= fetched
+        if tool != "dynamic":
+            atoms |= fetched
         if atoms:
             results.append(Finding(path, str(job_id), _step_label(step, index), "run", command,
                                    tuple(sorted(atoms)), tuple(reasons)))

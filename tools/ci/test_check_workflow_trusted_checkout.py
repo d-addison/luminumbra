@@ -1353,8 +1353,6 @@ class UnprovenStepOutputTests(unittest.TestCase):
                        'eval "$PICK"\necho "sha=$SHA" >> "$GITHUB_OUTPUT"\n'):
             with self.subTest(script=script):
                 expected = [("unresolved steps.pick.outputs.sha",)]
-                if script.startswith("eval "):
-                    expected.insert(0, ("unparsable git command", "unresolved shell variable PICK"))
                 self.assertEqual([item.atoms for item in self.checkout_of(script, env=env)], expected)
 
     def test_unresolved_output_propagates_through_job_outputs(self):
@@ -1616,9 +1614,6 @@ class OutputScriptCommandTests(unittest.TestCase):
             with self.subTest(script=script):
                 result = self.checkout_of(script)
                 expected = [("unresolved steps.pick.outputs.sha",)]
-                if "bash -c " in script:
-                    expected.insert(0, ("unparsable git command", "unresolved shell variable 0",
-                                        "unresolved shell variable X"))
                 self.assertEqual([item.atoms for item in result], expected)
 
     def test_powershell_commands_beside_a_trusted_write_are_unresolved(self):
@@ -2337,6 +2332,318 @@ class GitCommandBoundaryTests(unittest.TestCase):
                     document["jobs"]["build"]["steps"] = producers + [dict(step, run=run, env=env)]
                     result = checker.analyze("wf.yml", document).findings
                     self.assertTrue(any("unparsable git command" in item.atoms for item in result), result)
+
+
+class ExecutableExpansionTests(unittest.TestCase):
+    """Issue #1856: expansion output in command position is an opaque executable."""
+
+    ENV = GitRunStepCheckoutTests.ENV
+    run_step = GitRunStepCheckoutTests.run_step
+
+    def test_command_position_substitution(self):
+        script = '$(printf git) checkout "$REQUESTED"\n'
+        self.assertTrue(self.run_step(script, self.ENV))
+        self.assertTrue(checker._moves_head(script))
+
+    def assert_opaque(self, script, *, shell="bash"):
+        result = self.run_step(script + '\n', self.ENV, shell=shell)
+        self.assertTrue(any("unparsable git command" in item.atoms for item in result), result)
+        self.assertTrue(checker._moves_head(script, shell=shell))
+
+    def assert_untainted_opaque(self, script, *, shell="bash", env=""):
+        self.assertEqual(self.run_step(script + '\n', env, shell=shell), [])
+        self.assertTrue(checker._moves_head(script, shell=shell))
+        between = f'    - shell: {shell}\n      run: |\n' + textwrap.indent(script + '\n', '        ')
+        for checkout, condition, on in ((HEAD_CHECKOUT, WINDOWS_PROOF_IF, PULL_REQUEST),
+                                         (InterveningActionWorkspaceAtomsTests.DEVEL, "", DISPATCH)):
+            with self.subTest(checkout=checkout):
+                producer = prepare_job(checkout=checkout, condition=condition, between=between)
+                document = checker.load_yaml(workflow(producer, on=on) + consumer_of_prepared(condition))
+                taint = checker._Taint(document)
+                source = document["jobs"]["prep"]["steps"][-1]
+                self.assertFalse(taint.exact_head_sha('${{ needs.prep.outputs.sha }}', 'build', None))
+                self.assertEqual(taint._workspace_atoms("steps.rev.outputs.sha", "prep", source),
+                                 {"unresolved steps.rev.outputs.sha"})
+                result = checker.analyze('wf.yml', document).findings
+                self.assertEqual([item.expression for item in result], ['${{ needs.prep.outputs.sha }}'])
+
+    def test_tainted_executable_words_are_findings_in_every_shell(self):
+        for shell, name in (("bash", '"$TOOL"'), ("pwsh", '& "$env:TOOL"'),
+                            ("cmd", '%TOOL%'), ("bash", '${{ inputs.tool }}'),
+                            ("bash", '$(printf "$TOOL")')):
+            for args in ('', ' checkout main'):
+                with self.subTest(shell=shell, name=name, args=args):
+                    result = self.run_step(name + args + '\n',
+                                           'env:\n  TOOL: ${{ inputs.tool }}\n', shell=shell)
+                    self.assertTrue(any("inputs.tool" in item.atoms for item in result), result)
+        for script in ('TOOL="$REQUESTED"\n"$TOOL" checkout main',
+                       '$(printf "${{ inputs.tool }}") checkout main',
+                       '"${{ github.event.pull_request.head.ref }}" checkout main'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+
+    def test_dynamic_checkout_of_a_tainted_literal_local_ref(self):
+        before = '- run: git branch review "${{ inputs.commit }}"\n'
+        for script, env in (('$(printf git) checkout review', ''),
+                            ('$(printf git) checkout refs/heads/review^0', ''),
+                            ('$(printf git) checkout "$PICK"', 'env:\n  PICK: review\n'),
+                            ('"$PICK" main', 'env:\n  PICK: review\n'),
+                            ('$(printf git) checkout review > output', ''),
+                            ('$(printf git) > output checkout review', ''),
+                            ('$(printf git) checkout "$(printf review)"', ''),
+                            ('`printf git` checkout review', ''),
+                            ('g`git checkout review; printf it` checkout main', ''),
+                            ("eval 'git checkout review'", '')):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\n', env, before=before)
+                self.assertTrue(any("inputs.commit" in item.atoms for item in result), result)
+        self.assertTrue(self.run_step('git branch review "${{ inputs.commit }}"\n'
+                                      '$(printf git) checkout review\n'))
+        self.assertTrue(self.run_step('& "$env:TOOL`_suffix" checkout review\n',
+                                      'env:\n  TOOL: /opt/tool\n', shell="pwsh", before=before))
+
+    def test_runner_path_with_untainted_arguments_is_clean(self):
+        self.assert_untainted_opaque('"${RUNNER_TEMP}/tool/bin/python" -m x')
+
+    def test_untainted_substitution_invalidates_a_later_trusted_workspace_revision(self):
+        self.assert_untainted_opaque('$(printf git) checkout main')
+
+    def test_unrelated_tainted_refs_do_not_taint_dynamic_calls(self):
+        before = '- run: git branch review "${{ inputs.commit }}"\n'
+        self.assertEqual(self.run_step('$(printf git) checkout main\n', before=before), [])
+        before = '- run: git fetch origin "${{ inputs.commit }}:refs/heads/review"\n'
+        self.assertEqual(self.run_step('$(printf git) checkout main\n', before=before), [])
+        result = self.run_step('$(printf git) checkout FETCH_HEAD\n', before=before)
+        self.assertTrue(any("inputs.commit" in item.atoms for item in result), result)
+
+    def test_literal_bindings_and_unknown_values_do_not_create_source_taint(self):
+        for script, env in (('"${{ runner.temp }}/tool" -m x', ''),
+                            ('"${{ env.TOOL }}" -m x', 'env:\n  TOOL: /opt/tool\n'),
+                            ('"$TOOL" -m x', 'env:\n  TOOL: /opt/tool\n'),
+                            ('TOOL=/opt/tool\n"$TOOL" -m x', ''),
+                            ('"${{ steps.unknown.outputs.tool }}" -m x', ''),
+                            ('$(printf git) checkout "$UNKNOWN"', '')):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script, env=env)
+
+    def test_dynamic_expansion_and_alias_scans_refuse_exhausted_bounds(self):
+        script = 'A=$B\nB=$C\nC=$D\nD=$E\nE=$F\nF="$REQUESTED"\n"$A" checkout main\n'
+        result = self.run_step(script, self.ENV)
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+        for script in ('alias pick=git\n' * 10, '$(printf git) checkout review'):
+            with self.subTest(script=script):
+                with mock.patch.object(checker, "MAX_TAINT_VISITS", 2):
+                    result = self.run_step(script)
+                self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+        nested = 'printf git'
+        for _ in range(4):
+            nested = 'printf $(' + nested + ')'
+        result = self.run_step('$(' + nested + ') checkout main\n')
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+    def test_unknown_executable_variable_scans_spend_the_shared_budget(self):
+        script = ''.join(f'$missing{i}' for i in range(200))
+        taint = checker._Taint({}, budget=10)
+        with mock.patch.object(checker, "_shell_assignments", wraps=checker._shell_assignments) as assignments:
+            _, hard = checker._argument_items(taint, script, script, "build", {})
+        self.assertTrue(taint.exceeded)
+        self.assertIn(checker.BUDGET_ATOM, hard)
+        self.assertLessEqual(assignments.call_count, taint.budget)
+
+    def test_substitution_variable_and_expansion_executables(self):
+        for name in ('`printf git`', '$GIT', '"$GIT"', '${GIT:-git}', '"${GIT:-git}"',
+                     '$(printf git)', '"$(printf git)"', 'g$(printf it)', '$(printf g)it',
+                     '"$DIR/git"', '${DIR}/git', "$'git'", '$"git"', '$((1 + 2))',
+                     'g{it,h}', '{git,gh}', 'g*', 'g?t', '[g]it', '~/bin/git', '@(git)', '+(git)', '!(gh)'):
+            with self.subTest(name=name):
+                self.assert_opaque(name + ' checkout "$REQUESTED"')
+
+    def test_opaque_executables_refuse_literal_refs_and_no_arguments(self):
+        for name in ('$(printf git)', '`printf git`', '"`printf git`"', 'g`printf it`', '$GIT', '"$GIT"', '${GIT:-git}',
+                     'g{it,h}', 'g*', "$'git'", 'g$(printf i)`printf t`',
+                     '"$(printf g)`printf it`"', '{gi,gh}`printf t`'):
+            for args in (' checkout main', ''):
+                with self.subTest(name=name, args=args):
+                    self.assert_untainted_opaque(name + args)
+        self.assertEqual(self.run_step('$(printf git) checkout "$REQUESTED"\n', self.ENV,
+                                       header="ubuntu-24.04"), [])
+
+    def test_literal_quoted_concatenated_and_escaped_executables(self):
+        for name in ('"git"', "'git'", "'g'it", 'g"i"t', r'g\it', r'\git', r'g\i\t',
+                     '"/usr/bin/"g"it"'):
+            with self.subTest(name=name):
+                result = self.run_step(name + ' checkout "$REQUESTED"\n', self.ENV)
+                self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+                self.assertEqual(self.run_step(name + ' checkout main\n'), [])
+                self.assertTrue(checker._moves_head(name + ' checkout main'))
+        self.assertEqual(self.run_step('g`it checkout "$REQUESTED"\n', self.ENV, shell="pwsh")[0].atoms,
+                         ("inputs.commit",))
+        self.assertEqual(self.run_step('git -C "C:/a`"b" checkout main\n', shell="pwsh"), [])
+
+    def test_comments_and_continuations_cannot_hide_an_executable(self):
+        for script in ('g\\\nit checkout "$REQUESTED"',
+                       '# comment\\\n$GIT checkout "$REQUESTED"',
+                       "echo '\n# '\n$GIT checkout \"$REQUESTED\"",
+                       'echo $(printf hi)#$(git checkout "$REQUESTED")'):
+            with self.subTest(script=script):
+                self.assertTrue(self.run_step(script + '\n', self.ENV))
+                self.assertTrue(checker._moves_head(script, shell="bash"))
+        for script in ('# $GIT checkout "$REQUESTED"', 'printf done # $(git checkout "$REQUESTED")',
+                       'git checkout main # $REQUESTED', '# `printf git` checkout main'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n', self.ENV), [])
+        self.assertTrue(self.run_step('g`\nit checkout "$REQUESTED"\r\n', self.ENV, shell="pwsh"))
+        for shell, escape in (("bash", "\\"), ("pwsh", "`")):
+            for script in (f'git {escape}\n checkout main', f'git checkout {escape}\n main'):
+                with self.subTest(shell=shell, script=script):
+                    self.assertEqual(self.run_step(script + '\n', shell=shell), [])
+
+    def test_expansion_executables_after_prefixes_wrappers_and_case_arms(self):
+        for template in ('{}', 'sudo {}', 'sudo -u builder {}', 'env {}', 'env -i FLAG=value {}',
+                         'env -u OMIT {}', 'command -p {}', 'command -- {}', 'exec {}', 'exec -a git {}',
+                         'time -p {}', 'FLAG=value {}', 'A=one B=two {}', '! {}', '{{ {}; }}', '({})',
+                         'if true; then {}; fi', 'while false; do {}; done',
+                         'case "$mode" in *) {};; esac', 'case "$mode" in\n  a|b) {};;\nesac',
+                         'A=$(value=x; printf value) {}', 's"ud"o {}', r'co\mmand -p {}',
+                         "'exec' {}", 'builtin command {}', '< input {}', '2>/dev/null {}',
+                         'A=value > output {}', 'command \\\n -p {}', 'command "-p" {}',
+                         'sudo "-u" builder {}', 'env "FLAG=value" {}', '/usr/bin/env {}',
+                         '/usr/bin/sudo -u builder {}'):
+            for name in ('$(printf git)', '"$GIT"'):
+                with self.subTest(template=template, name=name):
+                    self.assert_opaque(template.format(name + ' checkout "$REQUESTED"'))
+
+    def test_substitution_bodies_are_still_scanned(self):
+        for script in ('$(git checkout "$REQUESTED"; printf git) checkout main',
+                       'echo "$(git checkout "$REQUESTED")"',
+                       'A=$(git checkout "$REQUESTED") printf done',
+                       'sudo -u "$(git checkout "$REQUESTED")" printf done'):
+            with self.subTest(script=script):
+                commands = checker._git_commands(script, shell="bash")
+                self.assertTrue(any(tool == "git" and sub == "checkout" and '$REQUESTED' in args
+                                    for _, tool, sub, args in commands), commands)
+                self.assertTrue(self.run_step(script + '\n', self.ENV))
+
+    def test_opaque_calls_invalidate_workspace_taint_and_head_identity(self):
+        for script in ('$(printf git) checkout main', '$GIT checkout main', 'eval "git checkout main"'):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script)
+
+    def test_powershell_values_and_invocation_operator_are_distinct(self):
+        for script in ('$value -eq "main"', '$value', '"$value"',
+                       '$files[$_.Name] = (Get-FileHash $_.FullName)',
+                       '[System.IO.Path]::GetFileName($_.Path)', '$_.Hash.ToLower()'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n', shell="pwsh"), [])
+        for script in ('& ($GIT) checkout main', '& "$GIT" -eq "$REQUESTED"'):
+            with self.subTest(script=script):
+                self.assert_opaque(script, shell="pwsh")
+        for script in ('& "$GIT"', '& "$DIR/git" checkout main', '& "$GIT" > output'):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script, shell="pwsh")
+
+    def test_literal_non_git_arguments_and_shell_values_stay_clean(self):
+        for script in ('echo "$(printf git) checkout $REQUESTED"', 'printf "%s" "$(printf git)"',
+                       'value=$(printf git)\nprintf "%s" "$value"',
+                       'sudo printf "%s" "$(printf git)" "$REQUESTED"',
+                       "echo '$GIT checkout main'", "'g*' checkout main", r"'g\it' checkout main",
+                       'command -v "$GIT"', 'env FLAG=value printf "%s" "$REQUESTED"',
+                       'env FLAG="$(printf git)" printf done',
+                       'bash /opt/helper.sh "$REQUESTED"',
+                       'case "$mode" in\n  *) printf done;;\nesac'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n', self.ENV), [])
+                self.assertFalse(checker._moves_head(script, shell="bash"))
+
+    def test_inline_evaluation_aliases_and_function_bodies(self):
+        for script in ('eval "git checkout $REQUESTED"',
+                       r'e\val "git checkout $REQUESTED"', "'e'val \"git checkout $REQUESTED\"",
+                       'alias pick=\'git checkout "$REQUESTED"\'\npick',
+                       'alias pick=\'git checkout\'\npick "$REQUESTED"',
+                       'pick() { "$GIT" "$@"; }; pick "$REQUESTED"'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+        for script in ('eval "$CODE"', 'eval "git checkout main"', 'sh -c "$CODE"',
+                       'bash -c "$CODE"', 'bash -ec "$CODE"', 'bash --noprofile -c "$CODE"'):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script)
+                self.assert_opaque(script.replace('$CODE', '$REQUESTED').replace('checkout main', 'checkout $REQUESTED'))
+        self.assertTrue(self.run_step('eval "git checkout $REQUESTED"\n', self.ENV, before=PROOF_STEP))
+        self.assertEqual(self.run_step('pick() { printf done; }; pick\n'), [])
+        for script in ('pick() { git checkout "$@"; }; pick "$REQUESTED"',
+                       'function pick { git checkout "$@"; }; pick "$REQUESTED"'):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\n', self.ENV)
+                self.assertTrue(any("unresolved shell variable @" in item.atoms for item in result), result)
+                self.assertTrue(checker._moves_head(script, shell="bash"))
+
+    def test_xargs_command_operand_and_env_split_strings(self):
+        for script in ('xargs -0 git checkout "$REQUESTED"', 'xargs "unfinished',
+                       'env -S \'git checkout "$REQUESTED"\'', 'env --split-string="$CODE"', 'env -S'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+        for script in ('xargs git', 'xargs -n 1 git', r'xargs g\it', "xargs 'g'it", 'xargs "$GIT"',
+                       'xargs bash -c "$CODE"', 'xargs -I {} {}', 'xargs --unknown git', 'xargs -n',
+                       "env FLAG=$(printf 'value git checkout main') printf done", 'sudo FLAG=$FLAGS printf done'):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script)
+        for shell in ('bash', 'pwsh', 'cmd'):
+            with self.subTest(shell=shell):
+                self.assert_untainted_opaque(r'xargs C:\Git\bin\git.exe', shell=shell)
+        for script in ('xargs', 'xargs -0 rm -f --', 'xargs -n 1 printf "%s"', 'xargs -- printf done'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n'), [])
+
+    def test_unknown_wrapper_options_and_partial_command_words(self):
+        for script in ('sudo --unknown "$GIT"', 'env --unknown "$GIT"', 'command -z "$GIT"',
+                       'exec -z "$GIT"', 'time -z "$GIT"', 'sudo -u', 'env -u', 'exec -a',
+                       '$(printf git', '@(git', '+(git', '!(git', '"$GIT', '${{ inputs.tool', '`printf git',
+                       '$GIT -eq "$REQUESTED"'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+        self.assert_untainted_opaque('$GIT > output')
+        for script in ('<', '2>', '< "unfinished'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+        self.assertEqual(checker._git_commands(' \n', shell="bash"), ())
+
+    def test_here_documents_are_data_and_resume_command_detection(self):
+        for script in ("cat <<'EOF'\n$GIT checkout $REQUESTED\nEOF\n",
+                       'cat <<EOF\nliteral data\nEOF\n',
+                       "cat <<-'EOF'\n\t$GIT\n\tEOF\n", "cat <<'ONE' <<'TWO'\n$GIT\nONE\n$GIT\nTWO\n"):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script, self.ENV), [])
+                self.assert_opaque(script + '$(printf git) checkout "$REQUESTED"')
+        for script in ('cat <<EOF\n$(git checkout "$REQUESTED")\nEOF',
+                       "cat <<'EOF'\nunclosed", 'cat <<', 'cat <<"bad delimiter"\n',
+                       'cat <<EOF\n$REQUESTED\nEOF'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+
+    def test_substitution_depth_and_scan_work_share_the_existing_budget(self):
+        for budget in (0, 1, 2, 5, 10, 25):
+            taint = checker._Taint({}, budget=budget)
+            script = '$(printf ' * 20 + 'git' + ')' * 20 + ' checkout main'
+            with self.subTest(budget=budget):
+                commands = checker._git_commands(script, taint, shell="bash")
+                self.assertTrue(any(sub == checker.UNPARSED_GIT for _, _, sub, _ in commands))
+                self.assertTrue(taint.exceeded)
+                self.assertLessEqual(taint.visits, budget + 1)
+        for script in ('$(printf git) checkout main', 'echo "$(printf git)"'):
+            taint = checker._Taint({})
+            commands = checker._git_commands(script, taint, shell="bash")
+            visits = taint.visits
+            self.assertIs(checker._git_commands(script, taint, shell="bash"), commands)
+            self.assertEqual(taint.visits, visits)
+
+    def test_unknown_shell_and_bash_do_not_share_expression_classification(self):
+        script = '$result.status -eq main'
+        for shells in ((None, 'bash', 'pwsh'), ('pwsh', 'bash', None), ('bash', None, 'bash')):
+            taint = checker._Taint({})
+            for shell in shells:
+                with self.subTest(shells=shells, shell=shell):
+                    self.assertEqual(checker._moves_head(script, taint, shell=shell), shell == 'bash')
 
 
 class GitGlobalOptionTests(unittest.TestCase):
