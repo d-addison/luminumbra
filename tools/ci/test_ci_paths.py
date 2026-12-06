@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1179,15 +1180,45 @@ class PythonTestsRunnerTests(unittest.TestCase):
         self.assertNotIn("test_ok.py", err)
 
     def test_duration_summary_in_serial_and_parallel(self):
-        commands = [self.script("test_fast.py", "pass\n"),
-                    self.script("test_slow.py", "import time\ntime.sleep(0.4)\n")]
+        # The summary orders by measured duration. Under host load a trivial file
+        # can take longer than a sleeping one, so the measured durations are
+        # synthetic: each run advances a per-thread fake clock by a fixed amount
+        # that is far apart for the two files, and the summary must list the
+        # slowest first and show those recorded durations.
+        synthetic = {"test_fast.py": 1.0, "test_slow.py": 100.0}
+        commands = [self.script("test_fast.py", "pass\n"), self.script("test_slow.py", "pass\n")]
+        clock = threading.local()
+        real_run = subprocess.run
+
+        def fake_monotonic():
+            return getattr(clock, "now", 0.0)
+
+        real_buffered = gate._run_python_test_buffered
+
+        def run_and_advance(argv, *args, **kwargs):
+            result = real_run(argv, *args, **kwargs)
+            clock.now = fake_monotonic() + synthetic[Path(argv[-1]).name]
+            return result
+
+        def buffered_with_synthetic_duration(root, command, *args, **kwargs):
+            # The parallel lane runs each file through Popen and measures it inside this
+            # helper, so the synthetic duration replaces the measured one here.
+            code, output, _ = real_buffered(root, command, *args, **kwargs)
+            return code, output, synthetic[Path(command[-1]).name]
+
         for extra in ((), ("--jobs", "2")):
-            with self.subTest(extra=extra):
+            with self.subTest(extra=extra), \
+                    patch.object(gate, "time", SimpleNamespace(monotonic=fake_monotonic)), \
+                    patch.object(gate.subprocess, "run", side_effect=run_and_advance), \
+                    patch.object(gate, "_run_python_test_buffered",
+                                 side_effect=buffered_with_synthetic_duration):
                 code, out, err = self.run_lane(commands, *extra)
                 self.assertEqual(code, 0, out + err)
                 summary = out[out.index("Slowest python test files"):]
                 self.assertLess(summary.index("test_slow.py"), summary.index("test_fast.py"))
-                self.assertIn("Total test time", summary)
+                self.assertRegex(summary, r"100\.0s\s+test_slow\.py")
+                self.assertRegex(summary, r"1\.0s\s+test_fast\.py")
+                self.assertIn("Total test time: 101.0s", summary)
 
     def test_duration_summary_lists_at_most_ten_files(self):
         commands = [self.script(f"test_{index:02d}.py", "pass\n") for index in range(13)]
