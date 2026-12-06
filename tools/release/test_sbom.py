@@ -146,15 +146,13 @@ class DocumentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             archive = Path(temp) / "source.tar.gz"
             write_archive(archive, [("pkg/a.txt", b"same"), ("pkg/b.txt", b"same"), ("pkg/c.bin", b"\0\xff")])
-            validator.validate_reproduction(original, archive, epoch)
+            validator.validate_reproduction(original, archive, epoch, "luminumbra-source", "1.2.3")
             with self.assertRaisesRegex(ValueError, "not the reproducible regeneration for the source epoch"):
-                validator.validate_reproduction(original, archive, str(int(epoch) + 1))
+                validator.validate_reproduction(original, archive, str(int(epoch) + 1),
+                                                "luminumbra-source", "1.2.3")
             mutations = {
-                "document name": lambda d: d.update(name="foreign-document"),
                 "created": lambda d: d["creationInfo"].update(created="1970-01-01T00:00:00Z"),
                 "comment": lambda d: d["creationInfo"].update(comment="Foreign convention."),
-                "name": lambda d: d["packages"][0].update(name="foreign"),
-                "version": lambda d: d["packages"][0].update(versionInfo="9.9.9"),
                 "digest": lambda d: d["files"][0]["checksums"][0].update(checksumValue="0" * 40),
                 "extra": lambda d: d.update(extra="metadata"),
                 "reordered": lambda d: d["files"].reverse(),
@@ -171,12 +169,41 @@ class DocumentTests(unittest.TestCase):
                     changed["documentNamespace"] = generator.document_namespace(changed)
                 with self.subTest(label=label), self.assertRaisesRegex(
                         ValueError, "not the reproducible regeneration for the source epoch"):
-                    validator.validate_reproduction(changed, archive, epoch)
+                    validator.validate_reproduction(changed, archive, epoch, "luminumbra-source", "1.2.3")
             for packages in ([], [original["packages"][0]] * 2):
                 changed = copy.deepcopy(original)
                 changed["packages"] = packages
                 with self.subTest(packages=len(packages)), self.assertRaisesRegex(ValueError, "expected one"):
-                    validator.validate_reproduction(changed, archive, epoch)
+                    validator.validate_reproduction(changed, archive, epoch, "luminumbra-source", "1.2.3")
+
+    def test_reproduction_binds_package_identity_to_supplied_values(self):
+        epoch = str(int(dt.datetime.fromisoformat(CREATED.replace("Z", "+00:00")).timestamp()))
+        created, comment = generator.creation_time(None, epoch)
+        entries = [("pkg/a.txt", b"same"), ("pkg/b.txt", b"same"), ("pkg/c.bin", b"\0\xff")]
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "source.tar.gz"
+            write_archive(archive, entries)
+            inventory = generator.archive_inventory(archive)
+            true_name, true_version = "luminumbra-source", "1.2.3"
+            honest = generator.make_document(inventory, true_name, true_version, created, comment)
+            validator.validate_reproduction(honest, archive, epoch, true_name, true_version)
+            # A coordinated rewrite regenerates name, version, document name and namespace together,
+            # so it is a valid, self-consistent document that only the supplied identity can refute.
+            for label, (name, version), field in (
+                    ("name", ("luminumbra-foreign", true_version), "package name"),
+                    ("version", (true_name, "9.9.9"), "package version"),
+                    ("both", ("luminumbra-foreign", "9.9.9"), "package name")):
+                forged = generator.make_document(inventory, name, version, created, comment)
+                validator.validate_semantics(forged)
+                validator.validate_reproduction(forged, archive, epoch, name, version)
+                self.assertNotEqual(forged["documentNamespace"], honest["documentNamespace"])
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, f"{field} mismatch"):
+                    validator.validate_reproduction(forged, archive, epoch, true_name, true_version)
+            changed = copy.deepcopy(honest)
+            changed["name"] = "foreign-document"
+            changed["documentNamespace"] = generator.document_namespace(changed)
+            with self.assertRaisesRegex(ValueError, "document name mismatch"):
+                validator.validate_reproduction(changed, archive, epoch, true_name, true_version)
 
     def test_semantics_reject_original_defects_and_corruptions(self):
         mutations = {
