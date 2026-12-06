@@ -180,8 +180,8 @@ def shard_ids(profile):
     return range(1, SHARD_COUNTS[profile] + 1)
 
 
-def _partition_asan(all_tests, eligible, groups, timings):
-    timings = {} if timings is None else timings
+def _asan_weights(all_tests, timings):
+    """Seconds per test: observed timing, else the CTest COST, else one second."""
     require(isinstance(timings, dict) and all(isinstance(key, str) and
             isinstance(value, (int, float)) and not isinstance(value, bool) and
             0 < value <= sys.float_info.max for key, value in timings.items()), "invalid timings")
@@ -191,20 +191,122 @@ def _partition_asan(all_tests, eligible, groups, timings):
         require(isinstance(cost, (int, float)) and not isinstance(cost, bool) and
                 0 <= cost <= sys.float_info.max, "invalid CTest COST")
         weights[test["name"]] = timings.get(test["name"], cost or 1)
+    return weights
+
+
+def _asan_locks(all_tests):
+    """RESOURCE_LOCK names held by each test, read from the CTest inventory."""
+    locks = {}
+    for test in all_tests:
+        held = sorted({value for prop in test.get("properties", []) if prop["name"] == "RESOURCE_LOCK"
+                       for value in prop["value"]})
+        if held:
+            locks[test["name"]] = held
+    return locks
+
+
+def _wall_estimate(total, longest, peak_chain, parallel):
+    """Estimated shard wall time: CTest runs `parallel` tests at once, but tests
+    holding one RESOURCE_LOCK run one after another, and no shard can finish
+    before its longest single test."""
+    return max(total / parallel, longest, peak_chain)
+
+
+def _asan_shape(names, weights, locks):
+    """Summed seconds, longest test and per-lock serial chains for one shard."""
+    chains = {}
+    for name in names:
+        for lock in locks.get(name, ()):
+            chains[lock] = chains.get(lock, 0.0) + weights[name]
+    return (sum(weights[name] for name in names), max((weights[name] for name in names), default=0.0), chains)
+
+
+def asan_forecast(all_tests, parts, timings=None):
+    """Per-shard rows (names, summed s, longest lock chain s, lock, wall s) for ASan parts."""
+    weights = _asan_weights(all_tests, {} if timings is None else timings)
+    locks = _asan_locks(all_tests)
+    parallel = PROFILES["asan"][1]
+    rows = []
+    for part in parts:
+        total, longest, chains = _asan_shape(part, weights, locks)
+        lock, chain = max(chains.items(), key=lambda item: (item[1], item[0]), default=("", 0.0))
+        rows.append((len(part), total, chain, lock, _wall_estimate(total, longest, chain, parallel)))
+    return rows
+
+
+def asan_forecast_text(all_tests, parts, timings=None, shard=None):
+    lines = ["ASan predicted shard wall time (max of summed/parallel, longest test, longest lock chain):"]
+    for index, (count, total, chain, lock, wall) in enumerate(asan_forecast(all_tests, parts, timings), 1):
+        held = f", longest lock chain {chain:.0f} s on {lock}" if lock else ""
+        lines.append(f"  shard {index}/{len(parts)}{' (this job)' if index == shard else ''}: "
+                     f"predicted wall {wall:.0f} s ({wall / 60:.1f} min), {count} tests, summed {total:.0f} s{held}")
+    return "\n".join(lines)
+
+
+def _asan_place(items, count, parallel, cap):
+    """Place groups by lowest summed load, never letting one lock chain exceed cap.
+
+    Returns (owner per item, worst estimated wall time), or None when no shard
+    can take some group under the cap.
+    """
+    state = [[0.0, 0.0, {}] for _ in range(count)]
+    owners = []
+    for total, longest, chains, _ in items:
+        allowed = [index for index in range(count)
+                   if all(state[index][2].get(lock, 0.0) + chain <= cap for lock, chain in chains.items())]
+        if not allowed:
+            return None
+        owner = min(allowed, key=lambda index: (state[index][0], index))
+        shard = state[owner]
+        shard[0] += total
+        shard[1] = max(shard[1], longest)
+        for lock, chain in chains.items():
+            shard[2][lock] = shard[2].get(lock, 0.0) + chain
+        owners.append(owner)
+    worst = max(_wall_estimate(load, tallest, max(held.values(), default=0.0), parallel)
+                for load, tallest, held in state)
+    return owners, worst
+
+
+def _partition_asan(all_tests, eligible, groups, timings):
+    timings = {} if timings is None else timings
+    weights = _asan_weights(all_tests, timings)
+    locks = _asan_locks(all_tests)
+    parallel = PROFILES["asan"][1]
     # Canonicalize each fixture/suite component once. Work is bounded by the
     # discovery roster and supplied timing observations, with one sort of groups.
     components = {id(groups[name]): groups[name] for name in eligible}
-    unique = [tuple(sorted(group)) for group in components.values()]
-    weighted = [(sum(weights[name] for name in group), group) for group in unique]
-    require(all(math.isfinite(weight) for weight, _ in weighted), "invalid group cost")
-    weighted.sort(key=lambda item: (-item[0], item[1]))
-    loads = [0.0] * SHARD_COUNTS["asan"]
+    items = []
+    for group in components.values():
+        group = tuple(sorted(group))
+        total, longest, chains = _asan_shape(group, weights, locks)
+        items.append((total, longest, chains, group))
+    require(all(math.isfinite(item[0]) for item in items), "invalid group cost")
+    items.sort(key=lambda item: (-item[0], item[3]))
+    # Tests holding one RESOURCE_LOCK serialize, so a lock chain costs its full
+    # length, not its share of the summed time. Place by lowest summed load as
+    # before, then retry with a shrinking cap on any one lock chain and keep the
+    # placement with the lowest estimated wall time. The uncapped attempt comes
+    # first and ties keep it, so rosters without locks place exactly as by load.
+    best = _asan_place(items, SHARD_COUNTS["asan"], parallel, math.inf)
+    shape = {}
+    for _, _, chains, _ in items:
+        for lock, chain in chains.items():
+            shape[lock] = shape.get(lock, 0.0) + chain
+    if shape:
+        high = max(shape.values())
+        low = max(max(chains.values(), default=0.0) for _, _, chains, _ in items)
+        low = max(low, high / SHARD_COUNTS["asan"], 1e-9)
+        steps = 24
+        for step in range(steps + 1):
+            cap = high * (low / high) ** (step / steps) if high > low else high
+            attempt = _asan_place(items, SHARD_COUNTS["asan"], parallel, cap)
+            if attempt is not None and attempt[1] < best[1]:
+                best = attempt
     owners = {}
-    for weight, group in weighted:
-        owner = min(range(len(loads)), key=lambda index: (loads[index], index))
-        loads[owner] += weight
+    for owner, (_, _, _, group) in zip(best[0], items):
         owners.update((name, owner) for name in group)
-    assignments = [[name for name in eligible if owners[name] == owner] for owner in range(len(loads))]
+    assignments = [[name for name in eligible if owners[name] == owner] for owner in range(SHARD_COUNTS["asan"])]
     validate_union(eligible, assignments)
     return assignments
 
@@ -645,8 +747,13 @@ def main(default_profile="gcc", legacy_evidence=False):
         if args.mode == "plan":
             names = planned_roster(args.directory)
             require(all(any(suite in name for name in names) for suite in args.require_suite), "missing expected CTest suite")
-            prefab = plan(args.directory, args.shard, args.profile, read_json(args.timings) if args.timings else None,
+            timings = read_json(args.timings) if args.timings else None
+            prefab = plan(args.directory, args.shard, args.profile, timings,
                           selection_policy(args.needs_heavy, args.selection))
+            if args.profile == "asan" and args.shard != 0:
+                manifest = read_json(args.directory / "ctest.partition.json")
+                print(asan_forecast_text(inventory(read_json(args.directory / "ctest.all.json")),
+                                         manifest["partitions"], timings, args.shard))
             if os.environ.get("GITHUB_OUTPUT"):
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
                     handle.write(f"prefab={'true' if prefab else 'false'}\n")
