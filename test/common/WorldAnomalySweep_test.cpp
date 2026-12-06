@@ -831,10 +831,19 @@ private:
     void CheckRefusal(const nlohmann::json& hydro, const std::string& error) {
         const auto preset = directory / "preset.json";
         const auto output = directory / "report.json";
+        // The loader requires these terrain and cave fields; values follow the shipped default.
         const nlohmann::json fields = {
             {"schema_rev", 6},
             {"generation_params",
-             {{"terrain", {{"hydro", hydro}}}, {"features", nlohmann::json::object()}}}};
+             {{"terrain",
+               {{"base_frequency", 0.01},
+                {"base_amplitude", 34.0},
+                {"octaves", 6},
+                {"persistence", 0.5},
+                {"lacunarity", 2.0},
+                {"height_offset", 5.0},
+                {"hydro", hydro}}},
+              {"features", {{"caves_enabled", false}, {"cave_frequency", 0.02}}}}}};
         {
             std::ofstream stream(preset, std::ios::binary);
             stream << fields.dump();
@@ -842,7 +851,7 @@ private:
             ASSERT_TRUE(stream.good());
         }
         const auto loaded = LoadTerrainPreset(preset);
-        ASSERT_TRUE(loaded.ok);
+        ASSERT_TRUE(loaded.ok) << nlohmann::json(loaded.errors).dump();
         ASSERT_TRUE(loaded.params.hydro_enabled);
         EXPECT_THROW(Tools::CheckHydroDomain(loaded.params, {0, 0}, 64), std::runtime_error);
         // Cover stdout, an absent output and an existing output that must survive.
