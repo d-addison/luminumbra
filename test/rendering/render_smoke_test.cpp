@@ -12633,9 +12633,82 @@ TEST(RenderSmokeTest, GlassBorrowedRevealCompositeMatchesPrivateAfterReuseAndRes
             EXPECT_FLOAT_EQ(garbage[0], 0.125f);
             EXPECT_FLOAT_EQ(garbage[1], 0.375f);
             ASSERT_EQ(scene.accumulate(), borrowed);
+            EXPECT_TRUE(scene.glass.reveal_is_borrowed());
             EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), private_reveal_pixels);
             EXPECT_EQ(scene.composite(), private_pixels);
         }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+}
+
+TEST(RenderSmokeTest, GlassBorrowedRevealMismatchedDonorIsRefused) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    // Width, height, format, each sampler filter, and a deleted texture name.
+    for (unsigned mismatch = 0; mismatch < 6u; ++mismatch) {
+        SCOPED_TRACE(mismatch);
+        BorrowedGlassScene scene;
+        const GLuint private_reveal = scene.accumulate();
+        ASSERT_NE(private_reveal, 0u);
+        EXPECT_FALSE(scene.glass.reveal_is_borrowed());
+        const auto reference = scene.composite();
+        scene.glass.destroy_targets();
+
+        glCreateTextures(GL_TEXTURE_2D, 1, &scene.donors[0]);
+        const GLuint donor = scene.donors[0];
+        glTextureStorage2D(donor,
+                           1,
+                           mismatch == 2u ? GL_R32F : GL_R16F,
+                           mismatch == 0u ? scene.width / 2 : scene.width,
+                           mismatch == 1u ? scene.height / 2 : scene.height);
+        glTextureParameteri(donor, GL_TEXTURE_MIN_FILTER, mismatch == 3u ? GL_LINEAR : GL_NEAREST);
+        glTextureParameteri(donor, GL_TEXTURE_MAG_FILTER, mismatch == 4u ? GL_LINEAR : GL_NEAREST);
+        constexpr float poison = 0.375f;
+        glClearTexImage(donor, 0, GL_RED, GL_FLOAT, &poison);
+        const auto original = BorrowedGlassScene::reveal_pixels(donor);
+        if (mismatch == 5u) {
+            glDeleteTextures(1, &scene.donors[0]);
+            scene.donors[0] = 0;
+            ASSERT_EQ(glIsTexture(donor), GL_FALSE);
+        }
+        scene.glass.set_borrowed_reveal_target(donor);
+        const GLuint refused_reveal = scene.accumulate();
+        ASSERT_NE(refused_reveal, 0u);
+        EXPECT_NE(refused_reveal, donor);
+        EXPECT_FALSE(scene.glass.reveal_is_borrowed());
+        const auto composite_pixels = scene.composite();
+        EXPECT_EQ(composite_pixels, reference);
+        EXPECT_EQ(std::memcmp(composite_pixels.data(), reference.data(), sizeof(reference)), 0);
+        if (mismatch != 5u) {
+            EXPECT_EQ(BorrowedGlassScene::reveal_pixels(donor), original);
+        }
+        // A second frame keeps the private target and still never clears the refused donor.
+        EXPECT_EQ(scene.accumulate(), refused_reveal);
+        EXPECT_FALSE(scene.glass.reveal_is_borrowed());
+        const auto repeated_pixels = scene.composite();
+        EXPECT_EQ(repeated_pixels, reference);
+        EXPECT_EQ(std::memcmp(repeated_pixels.data(), reference.data(), sizeof(reference)), 0);
+        scene.glass.destroy_targets();
+        EXPECT_EQ(glIsTexture(refused_reveal), GL_FALSE);
+        if (mismatch != 5u) {
+            ASSERT_EQ(glIsTexture(donor), GL_TRUE);
+            EXPECT_EQ(BorrowedGlassScene::reveal_pixels(donor), original);
+            glDeleteTextures(1, &scene.donors[0]);
+            scene.donors[0] = 0;
+        }
+        const GLuint matching = scene.make_donor(false);
+        scene.poison(matching);
+        scene.glass.set_borrowed_reveal_target(matching);
+        EXPECT_EQ(scene.accumulate(), matching);
+        EXPECT_TRUE(scene.glass.reveal_is_borrowed());
+        const auto matching_pixels = scene.composite();
+        EXPECT_EQ(matching_pixels, reference);
+        EXPECT_EQ(std::memcmp(matching_pixels.data(), reference.data(), sizeof(reference)), 0);
+        scene.glass.destroy_targets();
+        EXPECT_EQ(glIsTexture(matching), GL_TRUE);
+        EXPECT_FALSE(scene.glass.reveal_is_borrowed());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
 }

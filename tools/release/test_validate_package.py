@@ -2,7 +2,12 @@
 """Release archive policy regressions for tar and ZIP packages."""
 
 import contextlib
+import copy
+import hashlib
 import io
+import json
+import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -17,6 +22,461 @@ import validate_package as validator
 
 
 class PackageTests(unittest.TestCase):
+    SENTINELS = ("res/shaders/g_buffer.vert", "data/audio/music.bank.json",
+                 "worlds/atlas/presets/default.json")
+
+    def asset_members(self, root="pkg/"):
+        manifest = (Path(__file__).resolve().parents[2] /
+                    "config/game-asset-packs.json").read_bytes()
+        members = {root + "config/game-asset-packs.json": manifest,
+                   root + "tools/assets/acquire.py": b"fixture"}
+        for name, pack in json.loads(manifest)["packs"].items():
+            if name.endswith("-runtime"):
+                members.update({root + pack["install_dir"] + "/" + item["path"]: b"fixture"
+                                for item in pack["files"]})
+        return members
+
+    def test_binary_requires_manifest_repair_and_every_runtime_pack_file(self):
+        for suffix, extension in ((".tar.gz", ""), (".zip", ".exe")):
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / ("package" + suffix)
+                assets = self.asset_members()
+                base = {"pkg/bin/luminumbra_client_app" + extension: b"fixture",
+                        **{"pkg/" + name: b"fixture" for name in self.SENTINELS}}
+                self.make_archive(path, base | assets)
+                self.assertEqual(self.run_main(path)[0], 0)
+                # Each required member must be checked, including licenses and metadata.
+                for missing in assets:
+                    with self.subTest(suffix=suffix, missing=missing):
+                        self.make_archive(path, base | {name: data for name, data in assets.items()
+                                                        if name != missing})
+                        rc, output = self.run_main(path)
+                        self.assertEqual(rc, 1, output)
+                        self.assertIn(missing, output)
+                with self.subTest(suffix=suffix, missing="all assets"):
+                    self.make_archive(path, base)
+                    rc, output = self.run_main(path)
+                    self.assertEqual(rc, 1, output)
+                    self.assertIn("pkg/config/game-asset-packs.json", output)
+                    self.assertIn("pkg/tools/assets/acquire.py", output)
+
+    def test_binary_runtime_layouts(self):
+        for suffix, extension in ((".tar.gz", ""), (".zip", ".exe")):
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / ("package" + suffix)
+                executables = ["pkg/bin/luminumbra_" + app + "_app" + extension
+                               for app in ("client", "server")]
+                cases = {
+                    "old install": (executables + ["pkg/share/luminumbra/" + name
+                                                  for name in self.SENTINELS
+                                                  if not name.startswith("data/audio/")], False),
+                    "share layout with metadata": (executables + ["pkg/share/luminumbra/" + name
+                                                                for name in self.SENTINELS], False),
+                    "root install": (executables + ["pkg/" + name for name in self.SENTINELS], True),
+                    "split roots": (executables + ["pkg/bin/" + self.SENTINELS[0]] +
+                                    ["pkg/" + name for name in self.SENTINELS[1:]], False),
+                    "server outside root": ([executables[0], "other/" + executables[1]] +
+                                            ["pkg/" + name for name in self.SENTINELS], False),
+                    "no wrapper": ([name.removeprefix("pkg/") for name in executables] +
+                                   list(self.SENTINELS), True),
+                    "client only": ([executables[0]] + ["pkg/" + name for name in self.SENTINELS], True),
+                    "server only": ([executables[1]] + ["pkg/" + name for name in self.SENTINELS], True),
+                    "mixed case": (executables + ["pkg/" + name.upper() for name in self.SENTINELS],
+                                   bool(extension)),
+                }
+                for missing in self.SENTINELS:
+                    cases["missing " + missing] = (
+                        executables + ["pkg/" + name for name in self.SENTINELS if name != missing], False)
+                for label, (entries, accepted) in cases.items():
+                    with self.subTest(suffix=suffix, case=label):
+                        assets = self.asset_members("" if label == "no wrapper" else "pkg/")
+                        self.make_archive(path, dict.fromkeys(entries, b"fixture") | assets)
+                        rc, output = self.run_main(path)
+                        self.assertEqual(rc, 0 if accepted else 1, output)
+                        if not accepted:
+                            self.assertIn("no packaged runtime root", output)
+
+    def test_runtime_sentinels_follow_source_and_refuse_drift(self):
+        self.assertEqual(validator.runtime_sentinels(), self.SENTINELS)
+        source = (Path(__file__).resolve().parents[2] /
+                  "src/luminumbra_client/app/RuntimeRoot.cpp").read_text(encoding="utf-8")
+        # Changing both C++ paths changes archive validation without a Python list edit.
+        updated = source.replace("res/shaders/g_buffer.vert", "res/shaders/weather_system.frag")
+        with patch.object(Path, "read_text", return_value=updated):
+            self.assertEqual(validator.runtime_sentinels()[0], "res/shaders/weather_system.frag")
+            members = [("pkg/bin/luminumbra_client_app", "file")] + [
+                ("pkg/" + name, "file") for name in self.SENTINELS]
+            self.assertEqual(len(validator.runtime_layout_errors(members, None)), 1)
+        for invalid in ("", source.replace("HasRuntimeAssets", "UnknownDiscovery"),
+                        source[:source.index("std::filesystem::path ResolveRuntimeRoot")],
+                        source.replace("res/shaders/g_buffer.vert", "../outside"),
+                        source.replace("res/shaders/g_buffer.vert", "."),
+                        source.replace("res/shaders/g_buffer.vert", ""),
+                        source.replace("res/shaders/g_buffer.vert", "other", 1)):
+            with self.subTest(source=invalid[:40]), patch.object(Path, "read_text", return_value=invalid):
+                with self.assertRaisesRegex(ValueError, "cannot read runtime-root sentinels"):
+                    validator.runtime_sentinels()
+        with patch.object(Path, "read_text", side_effect=PermissionError("unreadable")):
+            with self.assertRaises(PermissionError):
+                validator.runtime_sentinels()
+
+    def test_pack_manifest_is_bounded_and_validated_without_reading_assets(self):
+        good = {"schema": "luminumbra.game.asset-packs.v1", "packs": {
+            "one-runtime": {"install_dir": "game-assets/one", "files": [{"path": "one.lmesh"}]},
+            "two-runtime": {"install_dir": "game-assets/two", "files": [{"path": "two.ltex"}]},
+            "one-source": {"install_dir": "game-assets/source", "files": [{"path": "source.bin"}]}}}
+        bad = [b"", b"{", b"\xff", b" " * (1024 * 1024 + 1), b"[" * 2000,
+               [], None, {}, {"schema": "unknown", "packs": good["packs"]},
+               {"schema": good["schema"], "packs": []},
+               {"schema": good["schema"], "packs": {}},
+               {"schema": good["schema"], "packs": {"one-source": {}}}]
+        for value in (None, [], {"install_dir": "game-assets/one", "files": []},
+                      {"install_dir": "game-assets/one", "files": [None]}):
+            bad.append({"schema": good["schema"], "packs": {"one-runtime": value}})
+        for field in ("install_dir", "path"):
+            for invalid in (None, "", ".", "..", "../outside", "/outside", "C:/outside",
+                            "C:outside", "//server/share", "one/../outside", "one//two",
+                            "one/./two", "one\\two", "one\x00two"):
+                manifest = copy.deepcopy(good)
+                target = manifest["packs"]["one-runtime"]
+                (target if field == "install_dir" else target["files"][0])[field] = invalid
+                bad.append(manifest)
+        for suffix in (".tar.gz", ".zip"):
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / ("package" + suffix)
+                manifest_name = "pkg/config/game-asset-packs.json"
+                members = {"pkg/bin/luminumbra_client_app.exe": b"fixture",
+                           **{"pkg/" + name: b"fixture" for name in self.SENTINELS},
+                           "pkg/tools/assets/acquire.py": b"fixture",
+                           "pkg/game-assets/one/one.lmesh": b"not parsed or executed",
+                           "pkg/game-assets/two/two.ltex": b"not parsed or executed"}
+                self.make_archive(path, members | {manifest_name: json.dumps(good).encode()})
+                self.assertEqual(self.run_main(path)[0], 0)
+                # Every runtime pack is required; source packs are deliberately absent.
+                self.make_archive(path, {key: data for key, data in members.items()
+                                         if not key.startswith("pkg/game-assets/")} |
+                                  {manifest_name: json.dumps(good).encode()})
+                rc, output = self.run_main(path)
+                self.assertEqual(rc, 1)
+                self.assertIn("pkg/game-assets/one/one.lmesh", output)
+                self.assertIn("pkg/game-assets/two/two.ltex", output)
+                for value in bad:
+                    with self.subTest(suffix=suffix, manifest=repr(value)[:100]):
+                        payload = value if isinstance(value, bytes) else json.dumps(value).encode()
+                        self.make_archive(path, members | {manifest_name: payload})
+                        rc, output = self.run_main(path)
+                        self.assertEqual(rc, 1, output)
+                        self.assertIn("invalid packaged asset manifest", output)
+                self.make_archive(path, members | {manifest_name: json.dumps(good).encode()})
+                with patch.object(validator, "manifest_paths", side_effect=PermissionError("unreadable")):
+                    rc, output = self.run_main(path)
+                    self.assertEqual(rc, 1)
+                    self.assertIn("unreadable", output)
+
+    def test_manifest_size_is_checked_before_read_and_partial_reads_are_refused(self):
+        manifest = b'{"schema":"luminumbra.game.asset-packs.v1","packs":' \
+                   b'{"test-runtime":{"install_dir":"game-assets/test","files":[{"path":"test"}]}}}'
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.zip"
+            name = "config/game-asset-packs.json"
+            self.make_archive(path, {name: manifest + b" " * (1024 * 1024 - len(manifest))})
+            with zipfile.ZipFile(path) as archive:
+                self.assertEqual(validator.manifest_paths(archive, name)[0].as_posix(),
+                                 "game-assets/test/test")
+                member = archive.getinfo(name)
+                member.file_size += 1
+                with patch.object(archive, "open", side_effect=AssertionError("must not read")):
+                    with self.assertRaisesRegex(ValueError, "at most 1 MiB"):
+                        validator.manifest_paths(archive, name)
+                member.file_size -= 1
+                with patch.object(archive, "open", return_value=io.BytesIO(manifest)):
+                    with self.assertRaisesRegex(ValueError, "size mismatch"):
+                        validator.manifest_paths(archive, name)
+
+    def test_asset_members_must_share_the_discovered_runtime_root(self):
+        for suffix in (".tar.gz", ".zip"):
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / ("package" + suffix)
+                base = {"pkg/bin/luminumbra_client_app.exe": b"fixture",
+                        **{"pkg/" + name: b"fixture" for name in self.SENTINELS}}
+                for prefix in ("other/", "pkg/share/luminumbra/", "pkg/bin/"):
+                    with self.subTest(suffix=suffix, prefix=prefix):
+                        self.make_archive(path, base | self.asset_members(prefix))
+                        self.assertEqual(self.run_main(path)[0], 1)
+                # A complete outer root cannot hide an incomplete nearer root.
+                nearer = {"pkg/bin/" + name: b"fixture" for name in self.SENTINELS}
+                self.make_archive(path, base | self.asset_members() | nearer)
+                self.assertEqual(self.run_main(path)[0], 1)
+                # Case folding applies only to Windows package lookups.
+                self.make_archive(path, base | self.asset_members() |
+                                  {"pkg/CONFIG/game-asset-packs.json": b"invalid lookalike"})
+                self.assertEqual(self.run_main(path)[0], 1)
+                base["pkg/bin/luminumbra_client_app"] = base.pop("pkg/bin/luminumbra_client_app.exe")
+                self.make_archive(path, base | self.asset_members() |
+                                  {"pkg/CONFIG/game-asset-packs.json": b"invalid lookalike"})
+                self.assertEqual(self.run_main(path)[0], 0)
+
+    def test_runtime_paths_and_member_types(self):
+        for suffix in (".tar.gz", ".zip"):
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / ("package" + suffix)
+                valid = ["pkg/bin/luminumbra_client_app.exe", "pkg/bin/luminumbra_server_app.exe"] + [
+                    "pkg/" + name for name in self.SENTINELS] + list(self.asset_members())
+                for transform in (lambda name: name, lambda name: "./" + name,
+                                  lambda name: name.replace("/", "\\"), lambda name: name.upper()):
+                    self.make_archive(path, {transform(name): self.member_payload(name) for name in valid})
+                    self.assertEqual(self.run_main(path)[0], 0)
+                self.make_archive(path, valid + ["pkg/DATA/audio/music.bank.json"])
+                self.assertEqual(self.run_main(path)[0], 1)
+                for invalid in ("../pkg/bin/luminumbra_client_app.exe",
+                                "/pkg/bin/luminumbra_client_app.exe",
+                                "C:/pkg/bin/luminumbra_client_app.exe",
+                                "C:pkg/bin/luminumbra_client_app.exe",
+                                "//server/share/bin/luminumbra_client_app.exe"):
+                    self.make_archive(path, valid + [invalid])
+                    self.assertEqual(self.run_main(path)[0], 1, invalid)
+                # A directory, link, special entry or duplicate cannot stand in for
+                # a regular sentinel, executable or one of their parent directories.
+                asset_targets = list(self.asset_members())[:3]
+                for target in (valid[0], *valid[2:5], *asset_targets, "pkg/data", "pkg/game-assets"):
+                    for kind in ("dir", "link", "special", "duplicate", "file-directory", "link-directory"):
+                        with self.subTest(suffix=suffix, target=target, kind=kind):
+                            members = [name for name in valid if name != target or kind == "duplicate"]
+                            self.make_archive(path, members)
+                            if suffix == ".zip":
+                                with zipfile.ZipFile(path, "a") as archive:
+                                    directory = kind in ("dir", "file-directory", "link-directory")
+                                    member = zipfile.ZipInfo(target + ("/" if directory else ""))
+                                    member.create_system = 3
+                                    member.external_attr = {"dir": stat.S_IFDIR, "link": stat.S_IFLNK,
+                                                            "special": stat.S_IFIFO,
+                                                            "file-directory": stat.S_IFREG,
+                                                            "link-directory": stat.S_IFLNK,
+                                                            "duplicate": stat.S_IFREG}[kind] << 16
+                                    # Parent duplicates need two entries to be ambiguous too.
+                                    if kind == "duplicate" and target not in valid:
+                                        archive.writestr(member, b"")
+                                    if kind == "duplicate":
+                                        with self.assertWarns(UserWarning):
+                                            archive.writestr(member, b"")
+                                    else:
+                                        archive.writestr(member, b"")
+                            else:
+                                # Tar append is unavailable for gzip, so rewrite this fixture.
+                                with tarfile.open(path, "w:gz") as archive:
+                                    for name in members:
+                                        payload = self.member_payload(name)
+                                        fixture = tarfile.TarInfo(name)
+                                        fixture.size = len(payload)
+                                        archive.addfile(fixture, io.BytesIO(payload))
+                                    member = tarfile.TarInfo(target)
+                                    member.type = {"dir": tarfile.DIRTYPE, "link": tarfile.SYMTYPE,
+                                                   "special": tarfile.FIFOTYPE,
+                                                   "file-directory": tarfile.DIRTYPE,
+                                                   "link-directory": tarfile.SYMTYPE,
+                                                   "duplicate": tarfile.REGTYPE}[kind]
+                                    member.linkname = "outside"
+                                    if kind == "duplicate" and target not in valid:
+                                        archive.addfile(member)
+                                    archive.addfile(member)
+                            expected = 0 if target in ("pkg/data", "pkg/game-assets") and (kind == "dir" or
+                                            suffix == ".tar.gz" and kind == "file-directory") else 1
+                            self.assertEqual(self.run_main(path)[0], expected)
+
+    def test_cmake_runtime_install_keeps_metadata_and_omits_private_directories(self):
+        root = Path(__file__).resolve().parents[2]
+        cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+        install = re.search(r"  install\(DIRECTORY data res worlds\b.*?\)\n", cmake, re.DOTALL)
+        self.assertIsNotNone(install)
+        with tempfile.TemporaryDirectory() as temp:
+            source, build, stage = (Path(temp) / name for name in ("source", "build", "stage"))
+            kept = self.SENTINELS + ("data/audio/sfx_main.bank.json", "data/audioX/keep.json",
+                                     "res/audioX/keep.json", "res/captures.json")
+            omitted = ("res/audio/private.bank", "captures/frame.json", "data/captures/frame.json")
+            for name in kept + omitted:
+                destination = source / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text("fixture", encoding="utf-8")
+            (source / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.20)\nproject(RuntimeLayout LANGUAGES NONE)\n" +
+                install[0] + "\n", encoding="utf-8")
+            for command in (["cmake", "-S", str(source), "-B", str(build)],
+                            ["cmake", "--install", str(build), "--prefix", str(stage)]):
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for name in kept:
+                self.assertTrue((stage / name).is_file(), name)
+            for name in omitted:
+                self.assertFalse((stage / name).exists(), name)
+
+    def test_cmake_game_asset_install_matches_manifest_and_refuses_partial_packs(self):
+        root = Path(__file__).resolve().parents[2]
+        cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+        verify = re.search(r"\nif\(ENABLE_BINARY_RELEASES\)\n  # Verify.*?\nendif\(\)", cmake, re.DOTALL)
+        self.assertIsNotNone(verify)
+        self.assertLess(verify.start(), cmake.index("add_subdirectory(vendor)"))
+        installs = []
+        for source, destination in (("config/game-asset-packs.json", "config"),
+                                    ("tools/assets/acquire.py", "tools/assets")):
+            rule = re.search(r"  install\(FILES " + re.escape(source) + r" DESTINATION " +
+                             re.escape(destination) + r"\)", cmake)
+            self.assertIsNotNone(rule, source)
+            installs.append(rule[0])
+        pack_install = re.search(r"  foreach\(_binary_asset_file IN LISTS _binary_asset_files\).*?"
+                                 r"  endforeach\(\)", cmake, re.DOTALL)
+        self.assertIsNotNone(pack_install)
+        self.assertNotIn("OPTIONAL", pack_install[0])
+        with tempfile.TemporaryDirectory() as temp:
+            source, build, stage = (Path(temp) / name for name in ("source", "build", "stage"))
+            members = self.asset_members("")
+            members["tools/assets/acquire.py"] = (root / "tools/assets/acquire.py").read_bytes()
+            manifest_path = "config/game-asset-packs.json"
+            manifest = json.loads(members[manifest_path])
+            members["game-assets/additional/other.bin"] = b"fixture"
+            manifest["packs"]["additional-runtime"] = {
+                "install_dir": "game-assets/additional", "files": [{"path": "other.bin"}]}
+            runtime_paths = []
+            for name, pack in manifest["packs"].items():
+                if name.endswith("-runtime"):
+                    for item in pack["files"]:
+                        relative = pack["install_dir"] + "/" + item["path"]
+                        runtime_paths.append(relative)
+                        item["size"] = len(members[relative])
+                        item["sha256"] = hashlib.sha256(members[relative]).hexdigest()
+            members[manifest_path] = json.dumps(manifest).encode()
+            for name, payload in members.items():
+                destination = source / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(payload)
+            extra = source / Path(runtime_paths[0]).parent / "unlisted.txt"
+            extra.write_text("excluded", encoding="utf-8")
+            (source / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.20)\nproject(GameAssetInstall LANGUAGES NONE)\n"
+                "option(ENABLE_BINARY_RELEASES \"Binary packages\" ON)\n" + verify[0] + "\n" +
+                "\n".join(installs) + "\n" + pack_install[0] + "\n", encoding="utf-8")
+
+            def configure(enabled=True):
+                return subprocess.run(["cmake", "-S", str(source), "-B", str(build),
+                                       "-DENABLE_BINARY_RELEASES=" + ("ON" if enabled else "OFF")],
+                                      capture_output=True, text=True)
+
+            result = configure()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = subprocess.run(["cmake", "--install", str(build), "--prefix", str(stage)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # This pins the installed directory and every file to the real manifest.
+            for name, payload in members.items():
+                self.assertEqual((stage / name).read_bytes(), payload, name)
+            self.assertFalse((stage / extra.relative_to(source)).exists())
+            self.assertFalse((stage / manifest["packs"]["tree-small-02-source"]["install_dir"]).exists())
+            result = subprocess.run([sys.executable, "-I", "-B", "tools/assets/acquire.py",
+                                     "--offline", "--repair"], cwd=stage, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Verified tree-small-02-runtime", result.stdout)
+            for name in (runtime_paths[0], runtime_paths[-1]):
+                target = source / name
+                original = target.read_bytes()
+                for mutation in (None, b"", b"corrupt"):
+                    with self.subTest(path=name, mutation=mutation):
+                        if mutation is None:
+                            target.unlink()
+                        else:
+                            target.write_bytes(mutation)
+                        result = configure()
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("tools/assets/acquire.py", result.stderr)
+                        self.assertEqual(configure(enabled=False).returncode, 0)
+                        target.write_bytes(original)
+                target.unlink()
+                target.mkdir()
+                result = configure()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Missing game asset", result.stderr)
+                target.rmdir()
+                target.write_bytes(original)
+            # Symlink creation is optional on Windows; refusal is always checked
+            # with archive metadata above, without requiring host privileges.
+            target = source / runtime_paths[0]
+            original = target.read_bytes()
+            target.unlink()
+            try:
+                target.symlink_to(extra)
+            except OSError:
+                self.assertEqual(sys.platform, "win32")
+            else:
+                result = configure()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Redirected game asset", result.stderr)
+                target.unlink()
+            target.write_bytes(original)
+            for field in ("install_dir", "path"):
+                for mutation in ("../outside", "/outside", "C:/outside", "bad//path", "."):
+                    with self.subTest(field=field, path=mutation):
+                        changed = copy.deepcopy(manifest)
+                        pack = changed["packs"]["tree-small-02-runtime"]
+                        (pack if field == "install_dir" else pack["files"][0])[field] = mutation
+                        (source / manifest_path).write_text(json.dumps(changed), encoding="utf-8")
+                        result = configure()
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("Invalid runtime asset path", result.stderr)
+            for packs in ({}, {"test-source": {}},
+                          {"test-runtime": {"install_dir": "game-assets/test", "files": []}}):
+                changed = {"schema": manifest["schema"], "packs": packs}
+                (source / manifest_path).write_text(json.dumps(changed), encoding="utf-8")
+                result = configure()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("tools/assets/acquire.py", result.stderr)
+            changed = {"schema": "unknown", "packs": manifest["packs"]}
+            (source / manifest_path).write_text(json.dumps(changed), encoding="utf-8")
+            result = configure()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unsupported game asset manifest", result.stderr)
+
+    def test_pipeline_registers_and_runs_archive_validation_for_both_platforms(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        for platform, suffix in (("linux", ".tar.gz"), ("windows", ".zip")):
+            # Split at a sibling job, keeping the nested steps in this job.
+            job = re.search(r"\n  binary-" + platform + r":\n(.*?)(?=\n  [a-z][\w-]*:|\Z)",
+                            workflow, re.DOTALL)[1]
+            self.assertLess(job.index("--target package"), job.index("tools/release/validate_package.py"))
+            self.assertLess(job.index("tools/release/validate_package.py"), job.index("actions/attest-"))
+            self.assertIn(suffix, job)
+            acquire = "python" + ("3" if platform == "linux" else "") + " -I -B tools/assets/acquire.py"
+            self.assertLess(job.index(acquire), job.index("cmake -S ."))
+            if platform == "windows":
+                self.assertIn("if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }", job)
+        for filename, interpreter, build in (("ci.yml", "python3", "package-linux"),
+                                              ("windows-build.yml", "python", "package-windows")):
+            text = (root / ".github/workflows" / filename).read_text(encoding="utf-8")
+            step = re.search(r"      - name: Validate dormant and enabled .*?packaging\n(.*?)(?=\n      -|\Z)",
+                             text, re.DOTALL)[1]
+            acquire = interpreter + " -I -B tools/assets/acquire.py"
+            self.assertLess(step.index(acquire), step.index("cmake -S . -B build/" + build))
+            self.assertNotIn("--root", step[step.index(acquire):].splitlines()[0])
+        self.assertIn('"tools/release/test_validate_package.py",',
+                      (root / "tools/ci/ci_paths.py").read_text(encoding="utf-8"))
+        cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertRegex(cmake, r"add_test\(NAME ReleasePackageRuntimeLayout\s+"
+                         r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
+                         r"\$\{CMAKE_SOURCE_DIR\}/tools/release/test_validate_package.py\)")
+
+    def test_empty_source_and_truncated_archives(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for suffix in (".tar.gz", ".zip"):
+                path = Path(temp) / ("package" + suffix)
+                self.make_archive(path, [])
+                self.assertEqual(self.run_main(path)[0], 0)
+                self.make_archive(path, ["pkg/bin/luminumbra_client_app"] +
+                                  ["pkg/" + name for name in self.SENTINELS])
+                contents = path.read_bytes()
+                path.write_bytes(contents[:len(contents) // 2])
+                cli = subprocess.run([sys.executable, "-I", "-B", validator.__file__, str(path)],
+                                     capture_output=True, text=True)
+                self.assertNotEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+                self.assertNotIn("PASS", cli.stdout)
+
     def test_forbidden_rules_and_portable_separators(self):
         paths = ["references", "references/x", "pkg/references", "pkg/references/x"]
         for rule in (".banso", "assets/audio", "res/audio", "vendor/steamworks"):
@@ -69,17 +529,24 @@ class PackageTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue(validator.is_forbidden(name))
 
+    def member_payload(self, name):
+        if name == "pkg/config/game-asset-packs.json":
+            return (Path(__file__).resolve().parents[2] / "config/game-asset-packs.json").read_bytes()
+        return b"fixture"
+
     def make_archive(self, path, entries):
+        payloads = (entries.items() if isinstance(entries, dict) else
+                    ((name, self.member_payload(name)) for name in entries))
         if path.suffix == ".zip":
             with zipfile.ZipFile(path, "w") as archive:
-                for name in entries:
-                    archive.writestr(name, b"fixture")
+                for name, payload in payloads:
+                    archive.writestr(name, payload)
         else:
             with tarfile.open(path, "w:gz") as archive:
-                for name in entries:
+                for name, payload in payloads:
                     member = tarfile.TarInfo(name)
-                    member.size = 7
-                    archive.addfile(member, io.BytesIO(b"fixture"))
+                    member.size = len(payload)
+                    archive.addfile(member, io.BytesIO(payload))
 
     def run_main(self, *paths):
         output = io.StringIO()

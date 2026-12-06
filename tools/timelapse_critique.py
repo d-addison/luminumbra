@@ -56,15 +56,17 @@ MANDATORY_CHECKS = {
 }
 # Frame-record key whose presence (non-null) in any frame obliges the engine to emit these
 # checks, mirroring AppendBandChecks in CaptureVerdict.cpp and recompute_band_checks in
-# tools/release/validate_release_gates.py. Timelapse mode only.
+# tools/release/validate_release_gates.py. Each entry also specifies its non-null JSON
+# types, so strict record validation and check obligations use the same fields.
+# Check obligations apply in timelapse mode only; both modes require complete records.
 BAND_CHECK_INPUTS = {
-    "horizon_glow": ("predawn_glow",),
-    "horizon_row_step_excess": ("night_horizon_row_step", "night_horizon_bright_band"),
-    "water_mesh_horizon": ("water_above_horizon", "water_near_vertical"),
+    "horizon_glow": (("predawn_glow",), (dict,)),
+    "horizon_row_step_excess": (("night_horizon_row_step", "night_horizon_bright_band"), (int, float)),
+    "water_mesh_horizon": (("water_above_horizon", "water_near_vertical"), (dict,)),
 }
 HARD_FLAGS.update("NATIVE_MISSING_" + identifier.upper()
                   for identifier in MANDATORY_CHECKS["timelapse"] + tuple(
-                      check for checks in BAND_CHECK_INPUTS.values() for check in checks))
+                      check for checks, _ in BAND_CHECK_INPUTS.values() for check in checks))
 HARD_FLAGS.add("NATIVE_UNKNOWN_CHECK")
 HARD_FLAGS.update(("NATIVE_VERDICT_FAIL", "NATIVE_VERDICT_UNMEASURED", "NATIVE_VERDICT_INVALID"))
 # Offline capture bounds: at most 10k frames, 16M pixels/frame, 1MiB/manifest.
@@ -463,15 +465,44 @@ def md(report):
 UNSUPPORTED_BAND_INPUTS = ("horizon_glow", "horizon_row_step_excess")
 
 
+# Boolean frame-record flags that owe band checks; the producer always writes true or false.
+BAND_COVERAGE_FLAGS = ("horizon_band_unsupported", "horizon_band_unjudged")
+
+
 def owed_band_checks(records):
     """Band checks that the frame records oblige a time-lapse verdict to carry."""
     unsupported = any(record.get("horizon_band_unsupported") is True for record in records)
-    return tuple(check for key, checks in BAND_CHECK_INPUTS.items()
+    return tuple(check for key, (checks, _) in BAND_CHECK_INPUTS.items()
                  if any(record.get(key) is not None for record in records)
                  or (unsupported and key in UNSUPPORTED_BAND_INPUTS) for check in checks)
 
 
-def read_native_verdict(path):
+def validate_native_frame_records(frames, records):
+    """Require enough typed inputs to derive every conditional band-check obligation."""
+    if type(frames) is not int or not 1 <= frames <= MAX_FRAMES:
+        raise ValueError(f"native verdict frames must be an integer in [1, {MAX_FRAMES}]")
+    if not isinstance(records, list) or len(records) != frames:
+        raise ValueError("native verdict frame_records must be an array with length equal to frames")
+    # At most MAX_FRAMES records, with a fixed number of band inputs per record.
+    for index, record in enumerate(records):
+        context = f"native verdict frame_records[{index}]"
+        if not isinstance(record, dict):
+            raise ValueError(f"{context} must be an object")
+        for key, (_, types) in BAND_CHECK_INPUTS.items():
+            if key not in record:
+                raise ValueError(f"{context} missing field {key}")
+            value = record[key]
+            try:
+                valid = (value is None or (type(value) in types
+                         and (type(value) not in (int, float) or math.isfinite(value))))
+            except OverflowError:
+                valid = False
+            if not valid:
+                expected = "an object" if types == (dict,) else "a finite number"
+                raise ValueError(f"{context} {key} must be null or {expected}")
+
+
+def read_native_verdict(path, strict=False):
     with regular_file(path) as stream:
         data = stream.read(MAX_VERDICT_BYTES + 1)
     if len(data) > MAX_VERDICT_BYTES:
@@ -483,9 +514,16 @@ def read_native_verdict(path):
     if not isinstance(checks, list) or any(not isinstance(check, dict) for check in checks):
         raise ValueError("native verdict checks must be objects in an array")
     records = native.get("frame_records")
-    if records is not None and (not isinstance(records, list)
+    if strict:
+        validate_native_frame_records(native.get("frames"), records)
+    elif records is not None and (not isinstance(records, list)
                                 or any(not isinstance(record, dict) for record in records)):
         raise ValueError("native verdict frame_records must be objects in an array")
+    # Coverage flags gate which band checks are owed, so only real booleans are accepted: a
+    # truthy non-boolean such as 1 would otherwise be ignored and let strict omit the checks.
+    if any(key in record and not isinstance(record[key], bool)
+           for record in records or () for key in BAND_COVERAGE_FLAGS):
+        raise ValueError("native verdict horizon band coverage flags must be booleans")
     twilight = next((check for check in checks if check.get("id") == "twilight_cliff"), {})
     known = {}
     for check in checks:
@@ -532,7 +570,7 @@ def main(argv=None):
     try:
         report = analyze_frames(load_pairs(args.frames_dir))
         if args.verdict:
-            report["native_verdict"] = read_native_verdict(args.verdict)
+            report["native_verdict"] = read_native_verdict(args.verdict, strict=args.strict)
             report["flags"] = sorted(set(report["flags"]) | set(report["native_verdict"]["flags"] or []))
         payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if args.json:
