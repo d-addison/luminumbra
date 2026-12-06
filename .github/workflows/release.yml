@@ -86,13 +86,17 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "${RUNNER_TEMP}/sbom-validator"
+          # Exact tagged commit's committer time, as in the build step.
+          source_date_epoch="$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"
           "${RUNNER_TEMP}/sbom-validator/bin/python" -m pip install --disable-pip-version-check -r tools/release/requirements-sbom.txt
           "${RUNNER_TEMP}/sbom-validator/bin/python" tools/release/test_sbom.py
           "${RUNNER_TEMP}/sbom-validator/bin/python" tools/release/test_sbom_schema.py
-          "${RUNNER_TEMP}/sbom-validator/bin/python" tools/release/validate_sbom.py \
+          # Run the venv's python by name so the workflow-trust checker can prove this is not git.
+          PATH="${RUNNER_TEMP}/sbom-validator/bin:${PATH}"
+          python tools/release/validate_sbom.py \
             "dist/luminumbra-${GITHUB_REF_NAME#v}-source.spdx.json" \
             --archive "dist/luminumbra-${GITHUB_REF_NAME#v}-source.tar.gz" \
-            --source-date-epoch "$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"
+            --source-date-epoch "$source_date_epoch"
       - name: Attest source artifacts
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

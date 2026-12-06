@@ -2038,7 +2038,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "625571491049c6ecaf1cd96d9e6673488f23957c7935891999c44daaee40313f",
+            # The ccache report runs its setup-python call as its own single-command step.
+            "windows-msvc": "8e0fb1ca8cab86ee90e78ae8d6bdac929d67dc01da406cfcaa25626b0ccf04ce",
             "windows-ucrt64": "0331d341ce4437220c318a8a6defe25609a3bc6e24ce6bab6f88cff6a91cb5d9",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
@@ -4746,7 +4747,8 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         step = workflow.split("- name: Validate SPDX schema, semantics, and source archive bytes", 1)[1]
         step = step.split("- name: Attest source artifacts", 1)[0]
         self.assertIn("tools/release/validate_sbom.py", step)
-        self.assertIn('--source-date-epoch "$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"', step)
+        self.assertIn('source_date_epoch="$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"', step)
+        self.assertIn('--source-date-epoch "$source_date_epoch"', step)
 
     def workflow(self):
         path = ROOT / ".github/workflows/verify-release.yml"
