@@ -1790,23 +1790,26 @@ void PolygoniseTerrain(const Systems::SHIELD_WorldSystem& world_system,
         return;
     }
 
-    // Debug: Check if chunk has a surface
-    bool has_negative = false;
-    bool has_positive = false;
+    // A surface needs at least one solid and one air sample. Cell classification
+    // below treats val < isolevel as solid and val >= isolevel as air, so this
+    // precheck must use the same split: a lattice whose air samples all equal the
+    // isolevel (a surface lying exactly on the chunk boundary) still has a surface
+    // that only this chunk can emit.
+    bool has_solid = false;
+    bool has_air = false;
 
     for (float val : chunk.sdf_data) {
         if (val < isolevel) {
-            has_negative = true;
+            has_solid = true;
+        } else {
+            has_air = true;
         }
-        if (val > isolevel) {
-            has_positive = true;
-        }
-        if (has_negative && has_positive) {
+        if (has_solid && has_air) {
             break;
         }
     }
 
-    if (!has_negative || !has_positive) {
+    if (!has_solid || !has_air) {
         // Chunk is entirely above or below the surface
         chunk.mesh_vertices.clear();
         chunk.mesh_indices.clear();

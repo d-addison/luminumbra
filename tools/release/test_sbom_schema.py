@@ -57,6 +57,8 @@ class ValidatorCliTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(script), *map(str, args)], capture_output=True, text=True,
                               env={**os.environ, "SOURCE_DATE_EPOCH": "1788784496"})
 
+    IDENTITY = ("--package-name", "luminumbra-source", "--package-version", "1.2.3")
+
     def test_validator_cli_accepts_exact_archive_and_rejects_drift(self):
         validator_script = SCRIPT.with_name("validate_sbom.py")
         with tempfile.TemporaryDirectory() as temp:
@@ -68,7 +70,7 @@ class ValidatorCliTests(unittest.TestCase):
                                  "--version", "1.2.3", "--output", sbom)
             self.assertEqual(made.returncode, 0, made.stderr)
             passed = self.run_tool(validator_script, sbom, "--archive", archive,
-                                   "--source-date-epoch", "1788784496")
+                                   "--source-date-epoch", "1788784496", *self.IDENTITY)
             self.assertEqual(passed.returncode, 0, passed.stderr)
             self.assertIn("2 archive files", passed.stdout)
             for label, drift in (("digest", [("pkg/a.txt", b"samf"), entries[1]]),
@@ -77,7 +79,7 @@ class ValidatorCliTests(unittest.TestCase):
                 write_archive(archive, drift)
                 with self.subTest(drift=label):
                     failed = self.run_tool(validator_script, sbom, "--archive", archive,
-                                           "--source-date-epoch", "1788784496")
+                                           "--source-date-epoch", "1788784496", *self.IDENTITY)
                     self.assertEqual(failed.returncode, 1)
                     self.assertIn("archive/SBOM", failed.stderr)
 
@@ -89,7 +91,7 @@ class ValidatorCliTests(unittest.TestCase):
                                  "--version", "1.2.3", "--output", sbom)
             self.assertEqual(made.returncode, 0, made.stderr)
             script = SCRIPT.with_name("validate_sbom.py")
-            argv = (sbom, "--archive", archive)
+            argv = (sbom, "--archive", archive, *self.IDENTITY)
             missing = self.run_tool(script, *argv)
             self.assertEqual(missing.returncode, 2)
             self.assertIn("--source-date-epoch", missing.stderr)
@@ -108,6 +110,29 @@ class ValidatorCliTests(unittest.TestCase):
                     failed = self.run_tool(script, *argv, "--source-date-epoch", "1788784496")
                     self.assertEqual(failed.returncode, 1, failed.stderr)
                     self.assertIn("not canonical", failed.stderr)
+
+    def test_package_identity_arguments_are_required_and_enforced(self):
+        script = SCRIPT.with_name("validate_sbom.py")
+        with tempfile.TemporaryDirectory() as temp:
+            archive, sbom = Path(temp) / "source.tar.gz", Path(temp) / "source.spdx.json"
+            write_archive(archive, [("pkg/a.txt", b"same")])
+            made = self.run_tool(SCRIPT, "--archive", archive, "--name", "luminumbra-source",
+                                 "--version", "1.2.3", "--output", sbom)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            base = (sbom, "--archive", archive, "--source-date-epoch", "1788784496")
+            for supplied, absent in ((("--package-name", "luminumbra-source"), "--package-version"),
+                                     (("--package-version", "1.2.3"), "--package-name"), ((), "--package-name")):
+                with self.subTest(supplied=supplied):
+                    failed = self.run_tool(script, *base, *supplied)
+                    self.assertEqual(failed.returncode, 2)
+                    self.assertIn(absent, failed.stderr)
+            for args, field in ((("--package-name", "luminumbra-other", "--package-version", "1.2.3"), "package name"),
+                                (("--package-name", "luminumbra-source", "--package-version", "1.2.4"),
+                                 "package version")):
+                with self.subTest(args=args):
+                    failed = self.run_tool(script, *base, *args)
+                    self.assertEqual(failed.returncode, 1, failed.stderr)
+                    self.assertIn(f"SBOM validation: FAIL - {field} mismatch", failed.stderr)
 
 
 if __name__ == "__main__":

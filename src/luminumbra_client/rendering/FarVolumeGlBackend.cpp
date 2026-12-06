@@ -26,8 +26,8 @@ FarWorldDiagnosticDraw*& ActiveDiagnosticDraw() {
 }
 
 // g_buffer.frag reads the same VBO through a scalar std430 array.
-static_assert(sizeof(VoxelVertex) == 7 * sizeof(float));
-static_assert(offsetof(VoxelVertex, position) == 0);
+static_assert(sizeof(FarTileVertex) == 3 * sizeof(std::uint32_t));
+static_assert(offsetof(FarTileVertex, position) == 0);
 static_assert(sizeof(Vec3) == 3 * sizeof(float));
 static_assert(std::is_same_v<GLuint, std::uint32_t>);
 static_assert(std::numeric_limits<GLsizeiptr>::max() == std::numeric_limits<std::intptr_t>::max());
@@ -76,12 +76,12 @@ struct FarVolumeGlDriver::TilePool {
 
     TilePool(const FarVolumeGlPoolConfig& config, std::uint64_t alignment)
         : vertices(config.vertex_pool_bytes,
-                   FarTilePoolGranule(sizeof(VoxelVertex), alignment),
+                   FarTilePoolGranule(sizeof(FarTileVertex), alignment),
                    config.max_tiles)
         , indices(config.index_pool_bytes,
                   FarTilePoolGranule(sizeof(std::uint32_t), alignment),
                   config.max_tiles)
-        , vertex_granule(FarTilePoolGranule(sizeof(VoxelVertex), alignment))
+        , vertex_granule(FarTilePoolGranule(sizeof(FarTileVertex), alignment))
         , index_granule(FarTilePoolGranule(sizeof(std::uint32_t), alignment)) {}
 
     void DeleteRecordObjects() noexcept {
@@ -180,21 +180,21 @@ bool FarVolumeGlDriver::CreatePool() noexcept {
     if (HasError() || !created->vao)
         return refuse();
     glVertexArrayVertexBuffer(
-        created->vao, 0, created->vertex_buffer, 0, static_cast<GLsizei>(sizeof(VoxelVertex)));
+        created->vao, 0, created->vertex_buffer, 0, static_cast<GLsizei>(sizeof(FarTileVertex)));
     glVertexArrayElementBuffer(created->vao, created->index_buffer);
     glVertexArrayAttribFormat(created->vao,
                               0,
                               3,
-                              GL_FLOAT,
+                              GL_UNSIGNED_SHORT,
                               GL_FALSE,
-                              static_cast<GLuint>(offsetof(VoxelVertex, position)));
+                              static_cast<GLuint>(offsetof(FarTileVertex, position)));
     glVertexArrayAttribFormat(
-        created->vao, 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(VoxelVertex, normal)));
+        created->vao, 1, 2, GL_BYTE, GL_TRUE, static_cast<GLuint>(offsetof(FarTileVertex, normal)));
     glVertexArrayAttribIFormat(created->vao,
                                2,
                                1,
                                GL_UNSIGNED_INT,
-                               static_cast<GLuint>(offsetof(VoxelVertex, material_id)));
+                               static_cast<GLuint>(offsetof(FarTileVertex, material)));
     for (GLuint attribute = 0; attribute < 3; ++attribute) {
         glVertexArrayAttribBinding(created->vao, attribute, 0);
         glEnableVertexArrayAttrib(created->vao, attribute);
@@ -447,7 +447,7 @@ bool FarVolumeGlDriver::AcquirePooledTile(const void* vertices,
                                           std::uint64_t index_bytes,
                                           FarVolumePoolSlot& slot) noexcept {
     if (!ValidContext() || !vertices || !indices || !vertex_bytes || !index_bytes ||
-        vertex_bytes % sizeof(VoxelVertex) != 0 || index_bytes % sizeof(std::uint32_t) != 0 ||
+        vertex_bytes % sizeof(FarTileVertex) != 0 || index_bytes % sizeof(std::uint32_t) != 0 ||
         !pool_config_.vertex_pool_bytes || !pool_config_.index_pool_bytes || pool_failed_ ||
         (!pool_ && !CreatePool()))
         return false;
@@ -458,7 +458,7 @@ bool FarVolumeGlDriver::AcquirePooledTile(const void* vertices,
         pool_->vertices.Release(vertex_range);
         return false;
     }
-    const auto base_vertex = vertex_range.offset / sizeof(VoxelVertex);
+    const auto base_vertex = vertex_range.offset / sizeof(FarTileVertex);
     if (base_vertex > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
         pool_->vertices.Release(vertex_range);
         pool_->indices.Release(index_range);
@@ -504,7 +504,8 @@ bool FarVolumeGlDriver::ValidPoolSlot(const FarVolumePoolSlot& slot,
         slot.vertex_offset % pool_->vertex_granule != 0 ||
         slot.index_offset % pool_->index_granule != 0 || slot.base_vertex < 0)
         return false;
-    return static_cast<std::uint64_t>(slot.base_vertex) == slot.vertex_offset / sizeof(VoxelVertex);
+    return static_cast<std::uint64_t>(slot.base_vertex) ==
+           slot.vertex_offset / sizeof(FarTileVertex);
 }
 bool FarVolumeGlDriver::BindLiveOwnership(std::span<const FarWorldLiveCell> cells) noexcept {
     if (!ValidContext() || ownership_bound_ || cells.size() > kFarWorldLiveCellLimit ||
@@ -738,9 +739,11 @@ void FarVolumeGlDriver::SetAttribute(FarVolumeVertexAttribute attribute,
     const auto* pointer = reinterpret_cast<const void*>(offset);
     if (attribute == FarVolumeVertexAttribute::Material)
         glVertexAttribIPointer(location, 1, GL_UNSIGNED_INT, static_cast<GLsizei>(stride), pointer);
-    else
+    else if (attribute == FarVolumeVertexAttribute::Position)
         glVertexAttribPointer(
-            location, 3, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(stride), pointer);
+            location, 3, GL_UNSIGNED_SHORT, GL_FALSE, static_cast<GLsizei>(stride), pointer);
+    else
+        glVertexAttribPointer(location, 2, GL_BYTE, GL_TRUE, static_cast<GLsizei>(stride), pointer);
 }
 void FarVolumeGlDriver::EnableAttribute(FarVolumeVertexAttribute attribute) noexcept {
     glEnableVertexAttribArray(static_cast<GLuint>(attribute));

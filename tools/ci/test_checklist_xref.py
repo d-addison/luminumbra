@@ -378,7 +378,7 @@ class ReviewFollowupTests(unittest.TestCase):
                 error = HTTPError("https://example.invalid", 404, "Not Found", headers, None)
                 opener.open.side_effect = error
                 with self.assertRaises(HTTPError) as caught:
-                    meter.open("request", timeout=5)
+                    meter.open("request", timeout=5)  # short-wait: the value is only forwarded to a fake opener; nothing waits
                 self.assertIs(caught.exception, error)
                 self.assertEqual(meter.remaining, expected)
                 opener.open.assert_called_with("request", timeout=5)
@@ -904,7 +904,7 @@ class RequestBoundTests(unittest.TestCase):
 
         meter = xref.QuotaMeter(Opener({"X-RateLimit-Remaining": "742"}))
         self.assertIsNone(meter.remaining)
-        self.assertEqual(meter.open("request", timeout=5).headers, {"X-RateLimit-Remaining": "742"})
+        self.assertEqual(meter.open("request", timeout=5).headers, {"X-RateLimit-Remaining": "742"})  # short-wait: the value is only forwarded to a fake opener; nothing waits
         self.assertEqual((meter.remaining, meter.opener.requests), (742, [("request", 5)]))
         for headers in ({}, {"X-RateLimit-Remaining": "soon"}, {"X-RateLimit-Remaining": "-1"},
                         {"X-RateLimit-Remaining": "\u00b2"}):

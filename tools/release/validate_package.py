@@ -15,15 +15,28 @@ from pathlib import Path, PurePosixPath
 
 
 FORBIDDEN = re.compile(
-    r"^(?:[^/]+/)?references(?:/|$)|"
     r"(?:^|/)(?:\.banso|assets/audio|res/audio|vendor/steamworks)(?:/|$)|"
     r"\.(?:aac|flac|m4a|mp3|ogg|opus|wav|wma)$",
+    re.IGNORECASE,
+)
+REFERENCES_SEGMENT = re.compile(r"(?:^|/)references(?:/|$)", re.IGNORECASE)
+# The only tree allowed to contain a `references` segment: the shader scene
+# fixtures, directly under the archive root or under one leading package
+# directory (the `git archive --prefix` layout of source archives).
+SHADER_FIXTURE_REFERENCES = re.compile(
+    r"^(?:(?!references/)[^/]+/)?test/rendering/shader_scenes/references(?=/|$)",
     re.IGNORECASE,
 )
 
 
 def is_forbidden(name: str) -> bool:
-    return FORBIDDEN.search(name.replace("\\", "/")) is not None
+    name = name.replace("\\", "/")
+    if FORBIDDEN.search(name) is not None:
+        return True
+    fixture = SHADER_FIXTURE_REFERENCES.match(name)
+    # Inside the allowed fixture tree, a further `references` segment is still banned.
+    scanned = name[fixture.end():] if fixture else name
+    return REFERENCES_SEGMENT.search(scanned) is not None
 
 
 @contextmanager

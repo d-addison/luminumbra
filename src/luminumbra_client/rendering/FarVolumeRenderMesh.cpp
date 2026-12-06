@@ -5,21 +5,13 @@
 #include <cmath>
 #include <glm/common.hpp>
 #include <limits>
+#include <memory_resource>
+#include <meshoptimizer.h>
 #include <new>
 #include <utility>
 
 namespace Luminumbra::Rendering {
 namespace {
-bool FloatVector(const World::FarVolumeVector& input, Vec3& output) {
-    for (int axis = 0; axis < 3; ++axis) {
-        const auto component = static_cast<std::size_t>(axis);
-        if (!std::isfinite(input[component]) ||
-            std::abs(input[component]) > std::numeric_limits<float>::max())
-            return false;
-        output[axis] = static_cast<float>(input[component]);
-    }
-    return true;
-}
 bool SourceMetadata(const World::FarVolumeMesh& source) {
     World::FarTileKey key;
     if (!World::ToFarTileKey(source.request.key, key))
@@ -34,6 +26,9 @@ bool SourceMetadata(const World::FarVolumeMesh& source) {
         span.max_y >= World::kFarVolumeExactCoordinateLimitMeters || span.min_y >= span.max_y ||
         span.min_y % brick != 0 || span.max_y % brick != 0)
         return false;
+    if (!FarTileOriginOnLattice(source.origin_meters, double(edge)) ||
+        double(span.max_y - span.min_y) > 65535.0 * (double(edge) / kFarTileVerticalDivisor))
+        return false;
     return source.origin_meters ==
                World::FarVolumePosition{key.tx * edge, span.min_y, key.tz * edge} &&
            source.sampled_max_meters ==
@@ -45,7 +40,7 @@ bool SourceMetadata(const World::FarVolumeMesh& source) {
 } // namespace
 
 std::uint64_t FarVolumeRenderRetainedBytes(const FarVolumeRenderMesh& mesh) {
-    return static_cast<std::uint64_t>(mesh.vertices.capacity()) * sizeof(VoxelVertex) +
+    return static_cast<std::uint64_t>(mesh.vertices.capacity()) * sizeof(FarTileVertex) +
            static_cast<std::uint64_t>(mesh.indices.capacity()) * sizeof(std::uint32_t);
 }
 
@@ -63,29 +58,26 @@ bool AdaptFarVolumeRenderMesh(const World::FarVolumeMesh& source,
     if (!memory.pool || !scope.valid())
         return fail(FarVolumeRenderError::InvalidMemory);
     if (!SourceMetadata(source) || source.indices.size() % 3 != 0 ||
+        source.indices.size() > std::numeric_limits<std::uint32_t>::max() ||
         source.vertices.size() > std::numeric_limits<std::uint32_t>::max() ||
         (source.vertices.empty() != source.indices.empty()) ||
         (source.content != World::FarVolumeContent::Mixed && !source.vertices.empty()))
         return fail(FarVolumeRenderError::InvalidSource);
-    if (source.vertices.size() > max_buffer_bytes / sizeof(VoxelVertex))
+    if (source.vertices.size() > max_buffer_bytes / sizeof(FarTileVertex))
         return fail(FarVolumeRenderError::ByteLimit);
     const auto vertex_bytes =
-        static_cast<std::uint64_t>(source.vertices.size()) * sizeof(VoxelVertex);
+        static_cast<std::uint64_t>(source.vertices.size()) * sizeof(FarTileVertex);
     if (source.indices.size() > (max_buffer_bytes - vertex_bytes) / sizeof(std::uint32_t))
         return fail(FarVolumeRenderError::ByteLimit);
+    const auto dimensions = World::FarTierAt(source.request.key.tier);
+    if (!dimensions)
+        return fail(FarVolumeRenderError::InvalidSource);
+    const double edge = dimensions->tile_edge_meters;
     for (const auto& vertex : source.vertices) {
-        Vec3 position{0.0f}, normal{0.0f};
-        if (!FloatVector(vertex.position, position) || !FloatVector(vertex.normal, normal) ||
-            (normal.x == 0 && normal.y == 0 && normal.z == 0))
-            return fail(FarVolumeRenderError::InvalidSource);
-        const auto tier = World::FarTierAt(source.request.key.tier);
-        if (!tier)
-            return fail(FarVolumeRenderError::InvalidSource);
-        const auto edge = tier->tile_edge_meters;
-        const auto height = source.request.span.max_y - source.request.span.min_y;
-        if (vertex.position[0] < 0 || vertex.position[0] > edge || vertex.position[1] < 0 ||
-            vertex.position[1] > static_cast<double>(height) || vertex.position[2] < 0 ||
-            vertex.position[2] > edge)
+        FarTileVertex encoded;
+        if (!EncodeFarTileVertex(vertex.position, vertex.normal, vertex.material, edge, encoded) ||
+            vertex.position[1] > double(source.request.span.max_y - source.request.span.min_y) ||
+            vertex.position[0] > edge || vertex.position[2] > edge)
             return fail(FarVolumeRenderError::InvalidSource);
     }
     for (const auto index : source.indices)
@@ -111,10 +103,12 @@ bool AdaptFarVolumeRenderMesh(const World::FarVolumeMesh& source,
         FarVolumeRenderBounds bounds{Vec3{0.0f}, Vec3{0.0f}};
         bool has_bounds = false;
         for (const auto& vertex : source.vertices) {
-            Vec3 position{0.0f}, normal{0.0f};
-            if (!FloatVector(vertex.position, position) || !FloatVector(vertex.normal, normal))
+            FarTileVertex encoded;
+            if (!EncodeFarTileVertex(
+                    vertex.position, vertex.normal, vertex.material, edge, encoded))
                 return fail(FarVolumeRenderError::InvalidSource);
-            candidate.vertices.push_back({position, normal, vertex.material});
+            candidate.vertices.push_back(encoded);
+            const auto position = DecodeFarTilePosition(encoded, edge);
             if (has_bounds) {
                 bounds.min = glm::min(bounds.min, position);
                 bounds.max = glm::max(bounds.max, position);
@@ -127,6 +121,51 @@ bool AdaptFarVolumeRenderMesh(const World::FarVolumeMesh& source,
             candidate.bounds = bounds;
         candidate.indices.insert(
             candidate.indices.end(), source.indices.begin(), source.indices.end());
+        if (!candidate.indices.empty()) {
+            // v0.22 cache scratch: 12*V + 8*I + 5*(I/3) bytes, including the
+            // in-place index copy. Admit before its internal allocations; no global
+            // allocator override, so concurrent builders keep independent charges.
+            const auto count = std::uint64_t(candidate.indices.size());
+            const auto vertices = std::uint64_t(candidate.vertices.size());
+            constexpr auto maximum =
+                std::min(std::numeric_limits<std::uint64_t>::max(),
+                         std::uint64_t(std::numeric_limits<std::size_t>::max()));
+            if (vertices > maximum / 12 || count > (maximum - vertices * 12) / 10)
+                return fail(FarVolumeRenderError::AllocationFailure);
+            {
+                World::FarVolumeMemoryLease scratch(*memory.pool);
+                if (!scratch.TryCharge(vertices * 12 + count * 8 + (count / 3) * 5))
+                    return fail(FarVolumeRenderError::AllocationFailure);
+                meshopt_optimizeVertexCache(candidate.indices.data(),
+                                            candidate.indices.data(),
+                                            candidate.indices.size(),
+                                            candidate.vertices.size());
+            }
+            // No overdraw optimization: the ladder has no view-independent clustering.
+            std::pmr::vector<unsigned int> remap(scope.resource());
+            remap.resize(candidate.vertices.size());
+            auto next = meshopt_optimizeVertexFetchRemap(remap.data(),
+                                                         candidate.indices.data(),
+                                                         candidate.indices.size(),
+                                                         candidate.vertices.size());
+            // Preserve unused source vertices as a stable suffix, without deduplication.
+            for (auto& index : remap) {
+                if (index == std::numeric_limits<unsigned int>::max())
+                    index = static_cast<unsigned int>(next++);
+            }
+            std::pmr::vector<FarTileVertex> reordered(scope.resource());
+            reordered.resize(candidate.vertices.size());
+            meshopt_remapVertexBuffer(reordered.data(),
+                                      candidate.vertices.data(),
+                                      candidate.vertices.size(),
+                                      sizeof(FarTileVertex),
+                                      remap.data());
+            meshopt_remapIndexBuffer(candidate.indices.data(),
+                                     candidate.indices.data(),
+                                     candidate.indices.size(),
+                                     remap.data());
+            std::copy(reordered.begin(), reordered.end(), candidate.vertices.begin());
+        }
         output = std::move(candidate);
         scope.Commit();
         if (error)

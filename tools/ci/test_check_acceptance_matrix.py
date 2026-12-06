@@ -2172,7 +2172,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
             with self.subTest(error=error), \
                     mock.patch.object(MODULE, "_try_refresh_lock", side_effect=OSError(error, "busy")):
                 with self.assertRaisesRegex(MODULE.MatrixError, "within deadline"):
-                    with MODULE._refresh_lock(self.root, timeout=0):
+                    with MODULE._refresh_lock(self.root, timeout=0):  # short-wait: a zero deadline is the behaviour under test: the contended lock must refuse at once
                         self.fail("contended lock was acquired")
         for failure in (PermissionError("lock unreadable"), OSError(errno.EIO, "lock unavailable")):
             with self.subTest(failure=failure), mock.patch.object(MODULE, "_try_refresh_lock", side_effect=failure):

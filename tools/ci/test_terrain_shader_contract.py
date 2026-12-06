@@ -80,6 +80,40 @@ class TerrainShaderContract(unittest.TestCase):
                                  ([(name, int(value)) for name, value in cpp_offsets],
                                   int(cpp_alignment[1]), int(cpp_size[1])))
 
+    def test_compact_ladder_positions_normals_and_both_upload_layouts_match(self):
+        vertex = source("res/shaders/g_buffer.vert")
+        fragment = source("res/shaders/g_buffer.frag")
+        header = source("src/luminumbra_client/rendering/FarTileVertex.h")
+        for constant, value in (("kFarTileHorizontalDivisor", "32768.0"),
+                                ("kFarTileVerticalDivisor", "8192.0")):
+            self.assertIn(f"double {constant} = {value};", header)
+            for shader in (vertex, fragment):
+                self.assertIn(f"edge / {value}", shader)
+        self.assertIn("vec3 localPosition = aPos; vec3 localNormal = aNormal;", vertex)
+        self.assertIn("if (u_farWorldLadder == 1) { float edge = u_farUseRecords == 1 ? "
+                      "u_farRecords[aFarRecord].tier_values.x : u_farTileEdge; "
+                      "localPosition = aPos * vec3(edge / 32768.0, edge / 8192.0, edge / 32768.0); "
+                      "localNormal = octDecode(aNormal.xy); }", vertex)
+        self.assertIn("vec3 decoded = vec3(encoded.x, 1.0 - abs(encoded.x) - abs(encoded.y), encoded.y);", vertex)
+        self.assertIn("if (decoded.y < 0.0)", vertex)
+        self.assertIn("(1.0 - abs(decoded.zx))", vertex)
+        self.assertIn("decoded.x < 0.0 ? -1.0 : 1.0, decoded.z < 0.0 ? -1.0 : 1.0", vertex)
+        self.assertIn("return normalize(decoded);", vertex)
+        self.assertIn("vs_out.FarTileLocalPos = u_farWorldLadder == 1 ? localPosition", vertex)
+        self.assertIn("uint u_farVertexWords[];", fragment)
+        self.assertIn("uint word = vertexBase + index * 3u;", fragment)
+        self.assertIn("uint packedXY = u_farVertexWords[word];", fragment)
+        self.assertIn("uint packedZ = u_farVertexWords[word + 1u];", fragment)
+        self.assertIn("vec3(packedXY & 65535u, packedXY >> 16u, packedZ & 65535u)", fragment)
+        backend = source("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp")
+        self.assertIn("0, 3, GL_UNSIGNED_SHORT, GL_FALSE", backend)
+        self.assertIn("1, 2, GL_BYTE, GL_TRUE", backend)
+        self.assertIn("location, 3, GL_UNSIGNED_SHORT, GL_FALSE", backend)
+        self.assertIn("location, 2, GL_BYTE, GL_TRUE", backend)
+        self.assertIn("offsetof(FarTileVertex, material)", backend)
+        pipeline = source("src/luminumbra_client/rendering/RenderPipeline.cpp")
+        self.assertIn("payload.indices.size(), checked_sizes, sizeof(VoxelVertex)", pipeline)
+
     def test_refined_coverage_decodes_sixths_without_changing_flat_ids_or_plain_vertices(self):
         vertex = source("res/shaders/g_buffer.vert")
         self.assertIn("vs_out.MaterialID = aMaterialID;", vertex)
@@ -222,7 +256,7 @@ class TerrainShaderContract(unittest.TestCase):
                 self.assertIn("gl_Position = projection * viewPos;", text)
         terrain_vertex = source("res/shaders/g_buffer.vert")
         self.assertIn("vec4 viewPos = u_farWorldLadder == 1 ? "
-                      "vec4(mat3(view) * (aPos + relativeOrigin), 1.0) : view * worldPos;",
+                      "vec4(mat3(view) * (localPosition + relativeOrigin), 1.0) : view * worldPos;",
                       terrain_vertex)
         self.assertIn("relativeOrigin = u_farRecords[aFarRecord].relative_origin;", terrain_vertex)
         self.assertIn("u_farWorldLadder == 1 && u_farUseRecords == 1", terrain_vertex)
