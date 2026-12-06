@@ -343,6 +343,36 @@ class TemporalTests(unittest.TestCase):
             result, flags = run(dict(mode='survey', checks=passing(survey[:-1])), '--strict')
             self.assertEqual((result, flags), (1, ['NATIVE_MISSING_BRIGHT_SPECKS']))
 
+    def test_non_boolean_band_coverage_flags_are_refused(self):
+        # A truthy non-boolean coverage flag must not be read as false: that would drop the owed
+        # band checks and let strict qualification pass without them.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            verdict, output = root/'native.json', root/'report.json'
+            checks = [dict(id=identifier, status='pass') for identifier in tc.MANDATORY_CHECKS['timelapse']]
+
+            def run(record):
+                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=checks,
+                                                   frame_records=[record])), encoding='utf-8')
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return tc.main(['analyze', str(root), '--verdict', str(verdict), '--json', str(output),
+                                    '--strict'])
+
+            for key in ('horizon_band_unsupported', 'horizon_band_unjudged'):
+                for value in (1, 0, 'true', 'false', None, 1.0, [], {}):
+                    with self.subTest(key=key, value=value):
+                        self.assertEqual(run({'sun_elevation_degrees': -30.0, key: value}), 2)
+                        with self.assertRaisesRegex(ValueError, 'coverage flags must be booleans'):
+                            tc.read_native_verdict(verdict)
+                with self.subTest(key=key, value=False):
+                    self.assertEqual(run({'sun_elevation_degrees': -30.0, key: False}), 0)
+            # A real true owes the band checks, which this list lacks.
+            self.assertEqual(run({'sun_elevation_degrees': -30.0, 'horizon_band_unsupported': True}), 1)
+            self.assertEqual(run({'sun_elevation_degrees': -30.0}), 0)
+            self.assertEqual(tc.BAND_COVERAGE_FLAGS, ('horizon_band_unsupported', 'horizon_band_unjudged'))
+
     def test_strict_requires_the_band_checks_that_frame_records_owe(self):
         # A time-lapse verdict that carries a band input in its frame records must carry the
         # matching band check; omitting it cannot qualify as a pass under --strict.
