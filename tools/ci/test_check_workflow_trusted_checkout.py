@@ -1930,6 +1930,235 @@ class GitRunStepCheckoutTests(unittest.TestCase):
         self.assertEqual(len(self.run_step('git checkout "$PR_HEAD"\n', rewritten, job_if=WINDOWS_PROOF_IF, on=on)), 1)
 
 
+class GitSubstitutionAndLocalRefTests(unittest.TestCase):
+    """Issue #1856: substitutions and local refs cannot hide an untrusted revision."""
+
+    ENV = GitRunStepCheckoutTests.ENV
+    run_step = GitRunStepCheckoutTests.run_step
+
+    def test_backticks_invalidate_a_later_workspace_revision(self):
+        for script in ('ignored=`git checkout "$REQUESTED"`',
+                       'ignored="`git checkout "$REQUESTED"`"',
+                       r'ignored=`echo \`git checkout "$REQUESTED"\``',
+                       'ignored=`git checkout "$REQUESTED"',
+                       'ignored=`\ngit checkout "$REQUESTED"\n`'):
+            with self.subTest(script=script):
+                between = ('    - shell: bash\n      env:\n        REQUESTED: ${{ inputs.commit }}\n'
+                           '      run: |\n' + textwrap.indent(script + '\n', '        '))
+                producer = prepare_job(checkout=WorkspaceProducerStepTests.DEVEL, between=between)
+                result = findings(workflow(producer, on=DISPATCH) + consumer_of_prepared())
+                self.assertEqual([item.atoms for item in result], [("unresolved steps.rev.outputs.sha",)])
+
+    def test_substitutions_and_inline_shells_never_silently_pass(self):
+        for script in ('ignored=`git checkout "$REQUESTED"`',
+                       r'ignored=`echo \`git checkout "$REQUESTED"\``',
+                       'ignored=`echo trusted', 'echo "`echo trusted`"',
+                       'ignored=`&tail',
+                       'ignored=$(git checkout "$REQUESTED")',
+                       'eval \'git checkout "$REQUESTED"\'',
+                       'sh -c \'git checkout "$REQUESTED"\'',
+                       'bash -c \'git checkout "$REQUESTED"\''):
+            with self.subTest(script=script):
+                self.assertTrue(self.run_step(script + '\n', self.ENV))
+                self.assertTrue(checker._moves_head(script))
+
+    def test_literal_and_escaped_backticks_are_inert(self):
+        for script, shell in (("echo '`git checkout main`'", 'bash'),
+                              (r'echo \`git checkout main\`', 'bash'),
+                              (r'echo "\`git checkout main\`"', 'bash'),
+                              ('echo "literal`&text"', 'pwsh'),
+                              ('# `git checkout main`', 'bash')):
+            with self.subTest(script=script, shell=shell):
+                self.assertEqual(self.run_step(script + '\n', shell=shell), [])
+
+    def test_implicit_fetch_and_branch_then_literal_checkout(self):
+        before = ('- run: git fetch origin\n'
+                  '- run: git branch review "origin/${{ github.event.pull_request.head.ref }}"\n')
+        result = self.run_step('git checkout review\n', before=before)
+        self.assertTrue(result)
+        self.assertIn('github.event.pull_request.head.ref', result[-1].atoms)
+
+    def test_local_ref_writers_propagate_across_steps(self):
+        for writer in ('branch review', 'branch -f review', 'branch --force review',
+                       'update-ref refs/heads/review', 'tag review', 'tag -f review',
+                       'tag -m --list review', 'tag --trailer --list review',
+                       'switch -c review', 'switch -C review', 'checkout -b review',
+                       'checkout -B review', 'worktree add -b review ../review'):
+            for consumer in ('checkout review', 'switch review', 'worktree add ../other review'):
+                with self.subTest(writer=writer, consumer=consumer):
+                    before = '- run: git ' + writer + ' "${{ inputs.commit }}"\n'
+                    result = self.run_step('git ' + consumer + '\n', before=before)
+                    self.assertTrue(any('inputs.commit' in item.atoms and consumer in item.expression
+                                        for item in result), result)
+
+    def test_ref_aliases_remote_fetches_and_revision_suffixes(self):
+        for script in ('git fetch origin\ngit checkout origin/review',
+                       'git fetch\ngit checkout FETCH_HEAD',
+                       'git fetch --all\ngit switch review',
+                       'git fetch origin\ngit branch review origin/feature\ngit checkout review~1',
+                       'git fetch origin\nbase=origin/feature\ngit branch review "$base"\ngit checkout review',
+                       'git branch review "${{ inputs.commit }}"\ngit tag candidate review\ngit checkout candidate',
+                       'git update-ref refs/heads/review "${{ inputs.commit }}"\ngit checkout refs/heads/review',
+                       'git symbolic-ref refs/heads/review refs/remotes/origin/feature\ngit fetch origin\ngit checkout review',
+                       'git fetch origin feature:refs/heads/review\ngit checkout review',
+                       'git fetch origin\ngit branch -m origin/feature review\ngit checkout review'):
+            with self.subTest(script=script):
+                self.assertTrue(self.run_step(script + '\n'))
+
+    def test_trusted_ref_writers_and_unrelated_refs_stay_clean(self):
+        for script in ('git branch review main\ngit checkout review',
+                       'git branch -f review devel\ngit switch review',
+                       'git update-ref refs/heads/review ' + 'a' * 40 + '\ngit checkout review',
+                       'git tag candidate devel\ngit worktree add ../review candidate',
+                       'git fetch origin main:refs/heads/review\ngit checkout review',
+                       'git fetch origin\ngit checkout main',
+                       'git branch review "${{ inputs.commit }}"\ngit checkout devel',
+                       'git fetch origin main devel\ngit branch review origin/devel\ngit checkout review'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n'), [])
+
+    def test_literal_ref_aliases_and_opaque_consumers_cannot_launder_a_local_ref(self):
+        before = '- run: git branch review "${{ inputs.commit }}"\n'
+        for consumer, env in (
+            ('git checkout refs/heads/review^0', ''),
+            ('prefix=rev\ngit checkout "${prefix}iew"', ''),
+            ('name=reviewx\ngit checkout "${name%x}"', ''),
+            ('git checkout "$PICK"', 'env:\n  PICK: review\n'),
+            ('git checkout "${{ env.PICK }}"', 'env:\n  PICK: review\n'),
+            ("git checkout \"${{ 'review' }}\"", ''),
+            (r'git checkout r\eview', ''),
+            ("git checkout $'review'", ''),
+            ("eval 'git checkout review'", ''),
+            ("bash -c 'git checkout review'", ''),
+            ("sh -c 'git checkout review'", ''),
+            ('git checkout "$GITHUB_REF_NAME"', ''),
+        ):
+            with self.subTest(consumer=consumer):
+                result = self.run_step(consumer + '\n', env, before=before)
+                self.assertTrue(result)
+
+    def test_unmodeled_ref_mutations_and_partial_arguments_fail_closed(self):
+        for script in ('git update-ref --stdin', 'git branch -f', 'git tag -m',
+                       'git fetch --depth', 'git switch -c', 'git checkout -B',
+                       'git remote rename origin review', 'git remote -v rename origin review',
+                       'git notes add -m message',
+                       'git reflog expire --updateref refs/heads/review',
+                       'git fetch --tags origin main',
+                       'git fetch --multiple origin other',
+                       'git fetch --refmap=refs/heads/*:refs/heads/* origin',
+                       'git fetch https://example.invalid/repo',
+                       'git config remote.origin.fetch +refs/heads/*:refs/heads/*\ngit fetch origin',
+                       'git -c remote.origin.fetch=+refs/heads/*:refs/heads/* fetch origin'):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\ngit checkout review\n')
+                self.assertTrue(result)
+
+    def test_remote_patterns_renames_copies_and_default_head_sources(self):
+        for script in (
+            'git fetch origin +refs/heads/*:refs/heads/incoming/*\ngit checkout incoming/feature',
+            'git fetch --depth 1 origin\ngit branch review refs/remotes/origin/feature\ngit switch review',
+            'git branch original "${{ inputs.commit }}"\ngit branch -m original review\ngit checkout review',
+            'git branch original "${{ inputs.commit }}"\ngit branch -c original review\ngit checkout review',
+            'git checkout "${{ inputs.commit }}"\ngit branch review\ngit checkout review',
+            'git checkout "${{ inputs.commit }}"\ngit worktree add ../review\ngit checkout review',
+            'git fetch origin\ngit symbolic-ref refs/heads/review refs/remotes/origin/feature\ngit checkout review',
+        ):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\n')
+                self.assertTrue(result)
+                self.assertTrue(any('checkout review' in item.expression or 'switch review' in item.expression
+                                    or 'checkout incoming/feature' in item.expression for item in result), result)
+
+    def test_trusted_options_read_only_modes_and_shell_aliases(self):
+        for script in ('git branch --list\ngit tag --list\ngit remote -v\ngit notes list\ngit checkout devel',
+                       'git config user.name "$UNKNOWN"\ngit checkout main',
+                       'git switch --create=review devel\ngit checkout review',
+                       'git checkout -breview devel\ngit switch review',
+                       'git tag -m message -a candidate main\ngit checkout candidate',
+                       'prefix=rev\ngit branch review main\ngit checkout "${prefix}iew"',
+                       'git branch review main\ngit checkout "${{ env.PICK }}"'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n', 'env:\n  PICK: review\n'), [])
+
+    def test_substitution_memoization_keeps_shell_context_and_refusal(self):
+        script = 'echo "`git checkout main`"\n'
+        for shells in (('bash', 'pwsh', 'bash'), ('pwsh', 'bash', 'pwsh')):
+            taint = checker._Taint({})
+            for shell in shells:
+                with self.subTest(shells=shells, shell=shell):
+                    self.assertEqual(checker._moves_head(script, taint, shell=shell), shell == 'bash')
+        for limit in (0, 1, 4, 10, 25):
+            with self.subTest(limit=limit), mock.patch.object(checker, 'MAX_TAINT_VISITS', limit):
+                result = self.run_step('git fetch origin\ngit branch review origin/feature\ngit checkout review\n')
+                self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+    def test_backticks_invalidate_head_identity_but_literals_preserve_it(self):
+        for script, exact in (('ignored=`git checkout main`', False),
+                              ("echo '`git checkout main`'", True),
+                              (r'echo \`git checkout main\`', True)):
+            with self.subTest(script=script):
+                between = '    - shell: bash\n      run: |\n' + textwrap.indent(script + '\n', '        ')
+                producer = prepare_job(condition=WINDOWS_PROOF_IF, between=between)
+                document = checker.load_yaml(workflow(producer, on=PULL_REQUEST) + consumer_of_prepared())
+                self.assertEqual(checker._Taint(document).exact_head_sha(
+                    '${{ needs.prep.outputs.sha }}', 'build', None), exact)
+
+    def test_ref_tracking_exhaustion_is_always_a_finding(self):
+        script = ('git fetch origin +refs/heads/*:refs/heads/incoming/*\n'
+                  'git symbolic-ref refs/heads/review refs/heads/incoming/feature\n'
+                  'git checkout review\n')
+        step = '- shell: bash\n  run: |\n' + textwrap.indent(script, '    ')
+        document = checker.load_yaml(workflow(privileged_job('devel', extra_steps=step)))
+        for budget in (*range(0, 250, 5), 2000):
+            taint = checker._Taint(document, budget=budget)
+            with self.subTest(budget=budget), mock.patch.object(checker, '_Taint', return_value=taint):
+                result = checker.analyze('wf.yml', document).findings
+            self.assertTrue(result)
+            if taint.exceeded:
+                self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+    def test_ref_provenance_is_monotone_and_confined_to_one_job(self):
+        before = ('- run: git branch review "${{ inputs.commit }}"\n'
+                  '- if: inputs.replace\n  run: git branch -f review devel\n')
+        self.assertTrue(self.run_step('git checkout review\n', before=before))
+        text = workflow(privileged_job('devel', extra_steps='- run: git branch review "${{ inputs.commit }}"\n',
+                                       name='first') + privileged_job('devel', extra_steps='- run: git checkout review\n'))
+        self.assertEqual(findings(text), [])
+
+    def test_ambiguous_aliases_and_unknown_metadata_fail_closed(self):
+        for script, env in (
+            ('target=other\ntarget=review\ngit branch "$target" "${{ inputs.commit }}"\ngit checkout review', ''),
+            ('target="$target"\ngit branch "$target" main\ngit checkout review', ''),
+            ('target="$missing"\ngit branch "$target" main\ngit checkout review', ''),
+            ('git branch "$TARGET" main\ngit checkout review', 'env:\n  TARGET: null\n'),
+            ('git branch review "unterminated\ngit checkout review', ''),
+            ('git fetch origin\ngit symbolic-ref refs/heads/a refs/heads/b\n'
+             'git symbolic-ref refs/heads/b refs/heads/a\ngit checkout origin/feature', ''),
+        ):
+            with self.subTest(script=script, env=env):
+                self.assertTrue(self.run_step(script + '\n', env))
+
+    def test_pull_and_clone_share_fetch_ref_provenance(self):
+        for script in ('git pull origin', 'git pull origin feature',
+                       'git clone https://example.invalid/repo target',
+                       'git clone --branch feature https://example.invalid/repo target',
+                       'git clone --branch main https://example.invalid/repo target\ngit checkout origin/feature',
+                       'git clone --branch', 'git clone --branch main', 'git pull --depth',
+                       'git clone --reference --branch main target',
+                       'git clone --branch ' + 'a' * 40 + ' https://example.invalid/repo target',
+                       'git clone --unknown --branch main https://example.invalid/repo target',
+                       'git clone -- --branch main https://example.invalid/repo target'):
+            with self.subTest(script=script):
+                self.assertTrue(self.run_step(script + '\n'))
+        for script in ('git pull origin main', 'git pull --no-tags origin devel',
+                       'git clone --branch main https://example.invalid/repo target',
+                       'git clone -bdevel https://example.invalid/repo target',
+                       'git clone --branch=main https://example.invalid/repo target',
+                       'git clone --revision=' + 'a' * 40 + ' https://example.invalid/repo target'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n'), [])
+
+
 class GitCommandBoundaryTests(unittest.TestCase):
     """Issue #1856: bound parsing and reject hidden executables and subcommands."""
 
@@ -2030,7 +2259,8 @@ class GitCommandBoundaryTests(unittest.TestCase):
         for value in ('"main;&&||&|"', "'main;&&||&|'", r'main\;tail', r'main`&tail',
                       '${{ inputs.commit || \'main\' }}'):
             with self.subTest(value=value):
-                commands = checker._git_commands(f'git checkout {value}; GH.exe pr checkout main')
+                commands = checker._git_commands(f'git checkout {value}; GH.exe pr checkout main',
+                                                 shell="pwsh" if value == r'main`&tail' else "bash")
                 self.assertEqual([(tool, sub, args) for _, tool, sub, args in commands],
                                  [("git", "checkout", " " + value), ("gh", "pr checkout", " main")])
 

@@ -716,8 +716,8 @@ class _Taint:
         # Shell-variable expansions of git commands, resolved once per (job, step, name, depth).
         self.shell_memo: dict[tuple[str, int, str, int], tuple[tuple[Any, ...], frozenset[str]]] = {}
         # Parsed commands live only for this workflow and share its work/storage bound.
-        self.git_memo: dict[str, tuple[tuple[int, str, str, str], ...]] = {}
-        self.git_bodies: dict[str, str] = {}
+        self.git_memo: dict[tuple[str, bool], tuple[tuple[int, str, str, str], ...]] = {}
+        self.git_bodies: dict[tuple[str, bool], str] = {}
         self.git_scan_remaining = 0
 
     def charge(self, amount: int = 1) -> bool:
@@ -883,7 +883,8 @@ class _Taint:
         checked_out = False
         # The producing step itself can move HEAD before it reads the revision, so it is
         # examined like every earlier step.
-        if isinstance(source.get("run"), str) and _moves_head(source["run"], self):
+        if isinstance(source.get("run"), str) and _moves_head(
+                source["run"], self, shell=_effective_shell(source, job, self.document)):
             return unresolved
         for earlier in self._job_steps(job_id):
             if earlier is source:
@@ -891,7 +892,8 @@ class _Taint:
             if _is_checkout(earlier):
                 checked_out = True
                 atoms |= self.checkout_atoms(job_id, job, earlier)
-            elif isinstance(earlier.get("run"), str) and _moves_head(earlier["run"], self):
+            elif isinstance(earlier.get("run"), str) and _moves_head(
+                    earlier["run"], self, shell=_effective_shell(earlier, job, self.document)):
                 return unresolved
         if not checked_out:
             return unresolved
@@ -1027,10 +1029,12 @@ class _Taint:
             return False
         if _can_ignore_failure(job):
             return False
-        if isinstance(source.get("run"), str) and _moves_head(source["run"], self):
+        if isinstance(source.get("run"), str) and _moves_head(
+                source["run"], self, shell=_effective_shell(source, job, self.document)):
             return False
         before = self._steps_before(job_id, source)
-        if any(isinstance(item.get("run"), str) and _moves_head(item["run"], self) for item in before):
+        if any(isinstance(item.get("run"), str) and _moves_head(
+                item["run"], self, shell=_effective_shell(item, job, self.document)) for item in before):
             return False
         for event in pull_request_events(self.document):
             if not _may_run_on_event(job.get("if"), event):
@@ -1073,7 +1077,7 @@ class _Taint:
 _WORKSPACE_REVISION = r"git rev-parse HEAD"
 _WORKSPACE_REVISION_SUBSTITUTION = re.compile(r"\$\(\s*" + _WORKSPACE_REVISION + r"\s*\)")
 _MOVES_HEAD_COMMANDS = re.compile(
-    r"checkout|switch|reset|pull|merge|rebase|cherry-pick|am|commit|update-ref|symbolic-ref|worktree|read-tree"
+    r"checkout|switch|reset|pull|merge|rebase|cherry-pick|am|commit|update-ref|symbolic-ref|worktree|read-tree|branch|fetch"
 )
 # `uses` steps that provably cannot move the workspace HEAD. Deliberately empty: an action is
 # arbitrary code, so every intervening action invalidates a head-SHA identity proof until it is
@@ -1081,9 +1085,9 @@ _MOVES_HEAD_COMMANDS = re.compile(
 _HEAD_PRESERVING_ACTIONS: frozenset[str] = frozenset()
 
 
-def _moves_head(script: str, taint: _Taint | None = None) -> bool:
+def _moves_head(script: str, taint: _Taint | None = None, *, shell: str | None = None) -> bool:
     """True when a script may move HEAD; an invocation that cannot be parsed counts as moving it."""
-    for _, tool, sub, _args in _git_commands(script, taint):
+    for _, tool, sub, _args in _git_commands(script, taint, shell=shell):
         if sub == UNPARSED_GIT:
             return True
         if tool == "gh" and sub == "pr checkout":
@@ -1769,6 +1773,9 @@ def pull_request_events(document: dict[str, Any]) -> tuple[str, ...]:
 _GIT_WORKTREE_COMMANDS = (
     "checkout|switch|reset|merge|pull|rebase|cherry-pick|clone|worktree|am|read-tree|restore"
 )
+_GIT_REF_COMMANDS = frozenset({
+    "fetch", "branch", "tag", "update-ref", "symbolic-ref", "remote", "notes", "reflog", "config",
+})
 # Shell prefixes leave the following word in command position.
 _COMMAND_PREFIX = re.compile(
     r"(?:(?:if|elif|then|else|do|while|until|!|\.|command|exec|sudo|env|call)[ \t]+"
@@ -1913,7 +1920,7 @@ def _git_invocation(text: str, pos: int) -> tuple[str | None, int]:
                 elif not (equals and name in (_GIT_VALUE_OPTIONS - {"-C", "-c"}) | _GIT_OPTIONAL_VALUE_OPTIONS):
                     return UNPARSED_GIT, end
                 # `git -c alias.x=checkout x REF` hides the subcommand behind a user alias.
-                if name in ("-c", "--config-env") and re.match(r"\s*alias\.", attached, re.I):
+                if name in ("-c", "--config-env") and re.match(r"\s*(?:alias\.|remote\..*\.fetch\s*=)", attached, re.I):
                     return UNPARSED_GIT, end
                 pos = end
                 continue
@@ -1962,7 +1969,7 @@ def _simple_command_end(text: str, pos: int, taint: _Taint) -> int | None:
     return len(text)
 
 
-def _command_positions(text: str):
+def _command_positions(text: str, *, powershell: bool = False):
     """Candidate executable words, skipping literal strings but entering substitutions.
 
     This is one linear pass over the already charged input, including non-git commands.
@@ -1976,7 +1983,12 @@ def _command_positions(text: str):
     in_test = False
     while pos < len(text):
         char = text[pos]
-        if char in "\\`" and quote != "'":
+        if char == "`" and quote != "'" and not powershell:
+            # Backtick substitution has shell-specific nested escape rules. Rather
+            # than guess, refuse the entire script, including an unterminated form.
+            yield -1
+            return
+        if (char == "\\" or (char == "`" and powershell)) and quote != "'":
             pos += 2
             continue
         if quote:
@@ -2065,7 +2077,8 @@ def _command_positions(text: str):
         pos += 1
 
 
-def _git_commands(script: str, taint: _Taint | None = None) -> tuple[tuple[int, str, str, str], ...]:
+def _git_commands(script: str, taint: _Taint | None = None, *,
+                  shell: str | None = None) -> tuple[tuple[int, str, str, str], ...]:
     """(position, tool, subcommand, arguments), in order; opaque calls retain their executable too."""
     if taint is None:
         taint = _Taint({})
@@ -2075,7 +2088,9 @@ def _git_commands(script: str, taint: _Taint | None = None) -> tuple[tuple[int, 
     if len(script) > 256 * taint.budget:
         taint.charge(taint.budget + 1)
         return refused
-    cached = taint.git_memo.get(script)
+    powershell = shell == "pwsh"
+    key = (script, powershell)
+    cached = taint.git_memo.get(key)
     if cached is not None:
         return cached
     # At most 256 input characters per budget unit, and one unit per candidate command.
@@ -2084,10 +2099,13 @@ def _git_commands(script: str, taint: _Taint | None = None) -> tuple[tuple[int, 
     # normalization and memo storage are also linear in that charged input bound.
     if not taint.charge(max(1, (len(script) + 255) // 256)):
         return refused
-    joined = re.sub(r"(?:\\|`)[ \t]*\n", " ", _script_body(script))
+    joined = re.sub(r"(?:\\|`)[ \t]*\n" if powershell else r"\\[ \t]*\n", " ", _script_body(script))
     found: list[tuple[int, str, str, str]] = []
     consumed = 0
-    for start in _command_positions(joined):
+    for start in _command_positions(joined, powershell=powershell):
+        if start < 0:
+            found.append((0, "git", UNPARSED_GIT, ""))
+            break
         if start < consumed:
             continue
         try:
@@ -2152,8 +2170,8 @@ def _git_commands(script: str, taint: _Taint | None = None) -> tuple[tuple[int, 
             found.append((start, tool, sub, args))
             consumed = command_end
     result = tuple(found)
-    taint.git_memo[script] = result
-    taint.git_bodies[script] = joined.strip().removesuffix("\nexit $LASTEXITCODE")
+    taint.git_memo[key] = result
+    taint.git_bodies[key] = joined.strip().removesuffix("\nexit $LASTEXITCODE")
     return result
 
 
@@ -2284,10 +2302,342 @@ def _setup_python_command(command: str, body: str, step: dict[str, Any],
     return len(producers) == 1 and _action_name(producers[0]) == "actions/setup-python"
 
 
+def _ref_name(value: str) -> str:
+    """Canonical spelling for Git's short and fully qualified ref arguments."""
+    value = re.split(r"[~^:@{]", value.lstrip("+"), maxsplit=1)[0]
+    for prefix in ("refs/heads/", "refs/tags/", "refs/remotes/", "remotes/"):
+        if value.startswith(prefix):
+            return value[len(prefix):]
+    return value
+
+
+def _ref_words(text: str, taint: _Taint) -> list[str] | None:
+    """Bounded shell words; an incomplete word or non-word syntax is a refusal."""
+    if not taint.charge(1 + (len(text) + 255) // 256):
+        return None
+    words: list[str] = []
+    pos = 0
+    try:
+        while pos < len(text):
+            word = _shell_word(text, pos)
+            if word is None:
+                return words if not text[pos:].strip() else None
+            value, pos = word
+            if not taint.charge():
+                return None
+            words.append(value)
+    except _Unparsable:
+        return None
+    return words
+
+
+class _LocalRefs:
+    """Job-local, monotone ref provenance, bounded by the shared workflow budget.
+
+    Conditional commands can leave old refs in place, so overwrites never clear
+    taint. Dependencies also preserve symbolic refs when their target moves later.
+    """
+
+    def __init__(self, taint: _Taint) -> None:
+        self.taint = taint
+        self.atoms: dict[str, set[str]] = {}
+        self.sources: dict[str, set[str]] = {}
+        self.prefixes: dict[str, set[str]] = {}
+        self.unknown: set[str] = set()
+
+    def remember(self, destination: str, sources: list[str], atoms: set[str]) -> None:
+        if not self.taint.charge(1 + len(sources) + len(atoms)):
+            self.unknown.add(BUDGET_ATOM)
+            return
+        if not destination or re.search(r"[$%`*]", destination):
+            self.unknown |= atoms or {"unresolved local ref destination"}
+            return
+        name = _ref_name(destination)
+        self.atoms.setdefault(name, set()).update(atoms)
+        self.sources.setdefault(name, set()).update(_ref_name(value) for value in sources if _ref_name(value) != name)
+
+    def resolve(self, value: str) -> set[str]:
+        if not self.taint.charge(len(self.unknown)):
+            return {BUDGET_ATOM}
+        result = set(self.unknown)
+        pending = [_ref_name(value)]
+        seen: set[str] = set()
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            if not self.taint.charge(1 + len(name) + len(self.atoms.get(name, set()))):
+                return result | {BUDGET_ATOM}
+            seen.add(name)
+            result |= self.atoms.get(name, set())
+            for prefix, atoms in self.prefixes.items():
+                if not self.taint.charge(max(1, (min(len(name), len(prefix)) + 255) // 256)):
+                    return result | {BUDGET_ATOM}
+                if name.startswith(prefix):
+                    if not self.taint.charge(len(atoms)):
+                        return result | {BUDGET_ATOM}
+                    result |= atoms
+            dependencies = self.sources.get(name, set())
+            if not self.taint.charge(len(dependencies)):
+                return result | {BUDGET_ATOM}
+            pending.extend(sorted(dependencies - seen))
+        return result
+
+    def opaque_atoms(self) -> set[str]:
+        """An inline shell can consume any of the refs whose spelling it hides."""
+        result: set[str] = set()
+        for atoms in itertools.chain((self.unknown,), self.atoms.values(), self.prefixes.values()):
+            if not self.taint.charge(1 + len(atoms)):
+                return {BUDGET_ATOM}
+            result |= atoms
+        return result
+
+    def expand(self, text: str, script: str, job: dict[str, Any], step: dict[str, Any],
+               document: dict[str, Any], depth: int = 0,
+               memo: dict[tuple[str, int], list[str] | None] | None = None) -> list[str] | None:
+        """Resolve literal shell/env aliases too: a literal remote ref still has provenance."""
+        if memo is None:
+            memo = {}
+        key = (text, depth)
+        if key in memo:
+            return memo[key]
+        if depth > _MAX_SHELL_DEPTH:
+            return None
+        words = _ref_words(text, self.taint)
+        if words is None:
+            return None
+        values: list[str] = []
+        for word in words:
+            if not self.taint.charge():
+                return None
+            literal = re.fullmatch(r"\$\{\{\s*'((?:[^']|'')*)'\s*\}\}", word)
+            if literal:
+                values.append(literal.group(1).replace("''", "'"))
+                continue
+            expression = _simple_value(word)
+            if expression and expression.lower().startswith("env."):
+                word = "$" + expression[4:]
+            if "\\" in word:
+                # Escaped spellings and Windows paths are not provable ref names.
+                return None
+            percent_literals = _effective_shell(step, job, document) in {"bash", "pwsh"}
+            matches = [match for match in _SHELL_VARIABLE.finditer(word)
+                       if not (match.group("cmd") and percent_literals)
+                       and not (match.group("plain") or match.group("brace") or match.group("ps") or "").upper().startswith(("GITHUB_", "RUNNER_"))]
+            variable = matches[0] if len(matches) == 1 and matches[0].span() == (0, len(word)) else None
+            if variable is None and matches:
+                # Interpolation can construct a tainted literal ref from clean
+                # fragments. Bound every expanded byte before concatenating it.
+                expanded_words = [word]
+                for match in reversed(matches):
+                    replacements = self.expand(match.group(0), script, job, step, document, depth + 1, memo)
+                    if replacements is None or replacements == [match.group(0)]:
+                        return None
+                    combined: list[str] = []
+                    for current in expanded_words:
+                        for replacement in replacements:
+                            size = len(current) - len(match.group(0)) + len(replacement)
+                            if not self.taint.charge(1 + (size + 255) // 256):
+                                return None
+                            combined.append(current[:match.start()] + replacement + current[match.end():])
+                    expanded_words = list(dict.fromkeys(combined))
+                values.extend(expanded_words)
+                continue
+            if variable:
+                name = variable.group("ps") or variable.group("brace") or variable.group("plain") or variable.group("cmd")
+                if variable.group("brace") and word != "${" + name + "}":
+                    return None
+                bindings = None
+                for owner in (step, job, document):
+                    env = owner.get("env")
+                    if isinstance(env, dict):
+                        if not self.taint.charge(len(env)):
+                            return None
+                        if any(str(key).lower() == name.lower() for key in env):
+                            value = _lookup(env, name)
+                            if not isinstance(value, str):
+                                return None
+                            bindings = [value]
+                            break
+                if bindings is None:
+                    if not self.taint.charge(max(1, (len(script) + 255) // 256)):
+                        return None
+                    bindings = _shell_assignments(script, name)
+                if bindings:
+                    unique_bindings = tuple(dict.fromkeys(bindings))
+                    if len(unique_bindings) != 1:
+                        return None
+                    for binding in unique_bindings:
+                        expanded = self.expand(binding, script, job, step, document, depth + 1, memo)
+                        if expanded is None or len(expanded) != 1:
+                            return None
+                        if not self.taint.charge(len(expanded)):
+                            return None
+                        values.extend(expanded)
+                    continue
+                return None
+            values.append(word)
+        memo[key] = values
+        return values
+
+    def fetch(self, words: list[str], atoms: set[str]) -> None:
+        """An implicit fetch can populate any branch in a remote's configured refspec."""
+        positional: list[str] = []
+        skip = False
+        for word in words:
+            if skip:
+                skip = False
+            elif word in {"--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--filter",
+                          "--upload-pack", "--server-option", "--negotiation-tip", "--refmap", "-j", "--jobs"}:
+                skip = True
+            elif not word.startswith("-"):
+                positional.append(word)
+        if skip or not positional or any(word in {"--all", "--multiple", "--tags", "-t"} for word in words) or any(
+                word.startswith("--refmap") for word in words):
+            self.unknown |= atoms | {"unresolved implicit git fetch"}
+            return
+        remote, *refspecs = positional
+        if not refspecs and not re.fullmatch(r"[\w.-]+", remote):
+            self.unknown |= atoms | {"unresolved git fetch remote"}
+            return
+        if not refspecs:
+            fetched = atoms | {f"unresolved fetched refs from {remote}"}
+            if not self.taint.charge(1 + len(fetched)):
+                self.unknown.add(BUDGET_ATOM)
+                return
+            self.prefixes.setdefault(_ref_name(remote) + "/", set()).update(fetched)
+            self.remember("FETCH_HEAD", [], fetched)
+        for spec in refspecs:
+            if not self.taint.charge(1 + len(atoms)):
+                return
+            source, separator, destination = spec.lstrip("+").partition(":")
+            trusted = re.fullmatch(r"(?:refs/heads/)?(?:main|devel)|[0-9a-fA-F]{40}", source)
+            selected = set(atoms)
+            if not trusted and not selected:
+                selected.add(f"unresolved fetched ref {source}")
+            self.remember("FETCH_HEAD", [], selected)
+            target = destination if separator else remote + "/" + source.removeprefix("refs/heads/")
+            if "*" in target:
+                if not self.taint.charge(1 + len(selected)):
+                    self.unknown.add(BUDGET_ATOM)
+                    return
+                self.prefixes.setdefault(_ref_name(target).split("*", 1)[0], set()).update(selected)
+            else:
+                self.remember(target, [], selected)
+
+    def write(self, sub: str, words: list[str], atoms: set[str]) -> None:
+        """Record all modeled ref writers; unknown writing modes invalidate local refs."""
+        if not self.taint.charge(1 + len(words) + len(atoms)):
+            self.unknown.add(BUDGET_ATOM)
+            return
+        if sub in {"fetch", "pull"}:
+            self.fetch(words, atoms)
+            return
+        if sub == "clone":
+            # Clone populates an entire new ref namespace. Unless its selected
+            # revision is protected or immutable, no subsequent ref is proven.
+            selected = ""
+            selection = ""
+            skip = False
+            opaque = False
+            operands = 0
+            for index, word in enumerate(words):
+                if skip:
+                    skip = False
+                    continue
+                if word == "--":
+                    break
+                if word in {"-b", "--branch", "--revision"}:
+                    selection = "revision" if word == "--revision" else "branch"
+                    selected = words[index + 1] if index + 1 < len(words) else ""
+                    skip = True
+                elif word.startswith(("--branch=", "--revision=")):
+                    selection = "revision" if word.startswith("--revision=") else "branch"
+                    selected = word.partition("=")[2]
+                elif word.startswith("-b") and len(word) > 2:
+                    selection = "branch"
+                    selected = word[2:]
+                elif word in {"--template", "--reference", "--reference-if-able", "--upload-pack", "-u",
+                              "--depth", "--shallow-since", "--shallow-exclude", "--filter", "-j", "--jobs",
+                              "--separate-git-dir", "--bundle-uri"}:
+                    skip = True
+                elif word.startswith("-") and word not in {
+                        "-q", "--quiet", "-v", "--verbose", "-n", "--no-checkout", "--bare", "--mirror",
+                        "-l", "--local", "-s", "--shared", "--no-hardlinks", "--single-branch", "--no-tags",
+                        "--recurse-submodules", "--shallow-submodules", "--remote-submodules", "--sparse",
+                        "--dissociate", "--also-filter-submodules"}:
+                    opaque = True
+                elif not word.startswith("-"):
+                    operands += 1
+            protected = selection == "branch" and selected in {"main", "devel"}
+            immutable = selection == "revision" and re.fullmatch(r"[0-9a-fA-F]{40}", selected)
+            if opaque or skip or not operands or not (protected or immutable):
+                self.unknown |= atoms or {"unresolved git clone revision"}
+            self.prefixes.setdefault("origin/", set()).add("unresolved cloned remote refs")
+            return
+        if sub == "config":
+            if any(re.match(r"remote\..*\.fetch(?:=|$)", word, re.I) for word in words):
+                self.unknown |= atoms | {"unresolved git fetch configuration"}
+            return
+        remote_words = [word for word in words if word not in {"-v", "--verbose"}]
+        if ((sub == "remote" and (not remote_words or remote_words[0] in {"show", "get-url"}))
+                or (sub == "notes" and (not words or words[0] in {"list", "show"}))):
+            return
+        if sub in {"remote", "notes", "reflog"} or "--stdin" in words:
+            self.unknown |= atoms | {"unresolved git ref mutation"}
+            return
+        positional: list[str] = []
+        destination = ""
+        skip = False
+        creates = False
+        read_only = False
+        for index, word in enumerate(words):
+            if skip:
+                skip = False
+                continue
+            if sub in {"checkout", "switch", "worktree"} and word in {
+                    "-b", "-B", "-c", "-C", "--create", "--force-create", "--orphan"}:
+                creates = True
+                destination = words[index + 1] if index + 1 < len(words) else ""
+                skip = True
+            elif sub in {"checkout", "switch", "worktree"} and re.match(r"^-[bBcC].+", word):
+                creates = True
+                destination = word[2:]
+            elif sub in {"checkout", "switch", "worktree"} and word.startswith(("--create=", "--force-create=", "--orphan=")):
+                creates = True
+                destination = word.partition("=")[2]
+            elif word in {"-m", "--message", "-F", "--file", "-u", "--local-user", "--reason", "--trailer"} and sub != "branch":
+                skip = True
+            elif sub in {"branch", "tag"} and word in {
+                    "--list", "--show-current", "--contains", "--no-contains", "--merged", "--no-merged",
+                    "--points-at", "--edit-description", "-d", "-D", "--delete", "--verify"}:
+                read_only = True
+            elif not word.startswith("-"):
+                positional.append(word)
+        if read_only:
+            return
+        if sub in {"checkout", "switch", "worktree"}:
+            if not creates:
+                if sub == "worktree" and len(positional) >= 2 and positional[0] == "add" and "--detach" not in words:
+                    self.remember(positional[1].replace("\\", "/").rstrip("/").rsplit("/", 1)[-1],
+                                  positional[2:] or ["HEAD"], atoms)
+                return
+            sources = positional[2:] if sub == "worktree" else positional
+        elif sub == "branch" and any(word in {"-m", "-M", "-c", "-C", "--move", "--copy"} for word in words):
+            destination = positional[-1] if positional else ""
+            sources = positional[:-1]
+        else:
+            if not positional and not words:
+                return
+            destination = positional[0] if positional else ""
+            sources = positional[1:]
+        self.remember(destination, sources or ["HEAD"], atoms)
+
+
 def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[str, Any], index: int,
                       steps: list[dict[str, Any]], reasons: list[str], taint: _Taint,
                       guards: list[tuple[int, set[str]]], label_ok: bool, document: dict[str, Any],
-                      fetched: set[str]) -> list[Finding]:
+                      fetched: set[str], local_refs: _LocalRefs) -> list[Finding]:
     """Findings for a privileged run step that checks out an untrusted ref with Git commands."""
     script = step.get("run")
     if not isinstance(script, str):
@@ -2295,12 +2645,17 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
     default_events = tuple(event for event in taint.default_events
                            if _may_run_on_event(job.get("if"), event) and _may_run_on_event(step.get("if"), event))
     results: list[Finding] = []
-    for _, tool, sub, args in _git_commands(script, taint):
-        if tool == "dynamic" and _setup_python_command(args, taint.git_bodies[script], step, steps, index, taint):
+    shell = _effective_shell(step, job, document)
+    for _, tool, sub, args in _git_commands(script, taint, shell=shell):
+        if tool == "dynamic" and _setup_python_command(
+                args, taint.git_bodies[(script, shell == "pwsh")], step, steps, index, taint):
             continue
         unparsed = sub == UNPARSED_GIT
         moves = unparsed or (re.fullmatch(_GIT_WORKTREE_COMMANDS, sub) if tool == "git" else True)
-        if tool == "git" and sub != "fetch" and not moves:
+        writes_ref = tool == "git" and sub in _GIT_REF_COMMANDS
+        if tool == "git" and sub == "config" and re.search(r"remote\.[^\s]+\.fetch\b", args, re.I) is None:
+            continue
+        if tool == "git" and not writes_ref and not moves:
             continue
         argument_text = args
         if tool == "dynamic":
@@ -2312,10 +2667,13 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
                 argument_text = args[word[1]:]
         items, hard = _argument_items(taint, argument_text, script, job_id, step)
         atoms: set[str] = set(hard)
+        if tool == "dynamic":
+            atoms |= local_refs.opaque_atoms()
         if unparsed and (tool != "dynamic" or hard or fetched or any(item.atoms for item in items)):
             atoms.add("unparsable git command")
         if taint.exceeded:
             atoms.add(BUDGET_ATOM)
+        proven: set[str] = {"github.sha", "github.event.pull_request.base.sha"}
         for item in items:
             found = set(item.atoms)
             if not default_events:
@@ -2323,14 +2681,50 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
             if not found:
                 continue
             if item.expression is not None and _guarded_expression(item.expression, step, index, steps, guards, job, document):
+                proven.add(item.expression.lower())
                 continue
             if (label_ok and item.head_sha_text is not None and all(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in found)
                     and taint.exact_head_sha(item.head_sha_text, job_id, step)):
+                if item.expression is not None:
+                    proven.add(item.expression.lower())
                 continue
             atoms |= found
+        words: list[str] | None = []
+        if tool == "git" and not unparsed:
+            words = local_refs.expand(argument_text, script, job, step, document)
+            if words is None:
+                atoms.add(BUDGET_ATOM if taint.exceeded else "unresolved local ref arguments")
+                moves = True
+            else:
+                for word in words:
+                    atoms |= local_refs.resolve(word)
+                    if EXPRESSION.search(word) and (_simple_value(word) or "").lower() not in proven:
+                        atoms |= local_refs.opaque_atoms()
+                    if re.search(r"\$(?:env:)?(?:\{GITHUB_(?:REF|REF_NAME)\}|GITHUB_(?:REF|REF_NAME)\b)", word):
+                        atoms |= local_refs.opaque_atoms()
         command = f"{tool} {sub}{args if tool != 'dynamic' else ' ' + args}".strip()
+        if tool == "git" and (writes_ref or sub in {"checkout", "switch", "worktree", "pull", "clone"}):
+            if words is None:
+                if taint.charge(len(atoms)):
+                    local_refs.unknown |= atoms
+                else:
+                    local_refs.unknown.add(BUDGET_ATOM)
+            else:
+                local_refs.write(sub, words, atoms)
+            if sub == "pull":
+                atoms |= local_refs.resolve("FETCH_HEAD")
+            elif sub == "clone":
+                atoms |= local_refs.unknown
+        if tool == "git" and moves and sub not in {"worktree", UNPARSED_GIT}:
+            local_refs.remember("HEAD", words or [], atoms)
+        if taint.exceeded:
+            results.append(Finding(path, str(job_id), _step_label(step, index), "run", command,
+                                   tuple(sorted(atoms | {BUDGET_ATOM})), tuple(reasons)))
+            break
         if sub == "fetch" and tool == "git":
             fetched |= atoms
+            continue
+        if writes_ref and not moves:
             continue
         atoms |= fetched
         if atoms:
@@ -2385,12 +2779,13 @@ def analyze(path: str, document: Any) -> Analysis:
         steps = [step if isinstance(step, dict) else {} for step in job["steps"]]
         label_ok = label_guard_holds(job.get("if"), events)
         fetched: set[str] = set()
+        local_refs = _LocalRefs(taint)
         for index, step in enumerate(steps):
             if isinstance(step.get("run"), str):
                 guards = [(position, received) for position, earlier in enumerate(steps[:index])
                           if (received := _guard_references(earlier, job, document))]
                 findings.extend(_git_run_findings(path, str(job_id), job, step, index, steps, reasons, taint,
-                                                  guards, label_ok, document, fetched))
+                                                  guards, label_ok, document, fetched, local_refs))
             if not _is_checkout(step):
                 continue
             examined += 1
