@@ -6,7 +6,11 @@ The required tools are CMake 3.20 or newer, Ninja, Git, Python 3.10 or newer,
 and a C++20 compiler. Python is required during configuration even with
 `BUILD_TESTING=OFF` to verify and materialize the Jolt startup overlay. This
 minimum follows the existing local-check Python policy; the overlay helper uses
-`Path.is_relative_to`, available since Python 3.9. The first configure downloads
+`Path.is_relative_to`, available since Python 3.9. CI runs a newer interpreter,
+so `tools/ci/check_python_floor.py` reads this floor and refuses unguarded newer
+standard-library APIs and syntax in `tools/` and `test/` (guard with
+`sys.version_info`, `hasattr`, `try`/`except ImportError` or `unittest.skipUnless`).
+The first configure downloads
 pinned dependencies. Subsequent configuration can reuse
 the populated dependency sources without probing upstream repositories.
 
