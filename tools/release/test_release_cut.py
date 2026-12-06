@@ -1691,7 +1691,17 @@ case "$tool:$1" in
   gh:run)
     test "$2" = list || exit 2
     test "$RUN_ERROR" = false || exit 1
-    printf '%s\n' "$EXISTING" ;;
+    if test -n "$RUN_JSON"; then
+      # The real CLI output shape: gh applies the --jq expression to this JSON.
+      query=
+      while test "$#" -gt 0; do
+        if test "$1" = --jq; then query=$2; fi
+        shift
+      done
+      printf '%s\n' "$RUN_JSON" | jq -r "$query"
+    else
+      printf '%s\n' "$EXISTING"
+    fi ;;
   gh:api)
     if test "$2" = -H; then
       # The helper download: the devel branch, through the contents API, written to stdout.
@@ -1739,7 +1749,7 @@ esac
                    "RELEASE_SIGNING_KEY": "configured", "SIGNER_NAME": "Release signer",
                    "SIGNER_EMAIL": "release@example.invalid", "GH_TOKEN": "configured",
                    "REMOTE_STATUS": "0", "RELEASE_ERROR": "false", "RUN_ERROR": "false",
-                   "HELPER_FAILURE": "", "EXISTING": "101\tcompleted\tsuccess",
+                   "HELPER_FAILURE": "", "RUN_JSON": "", "EXISTING": "101\tcompleted\tsuccess",
                    "RELEASES": json.dumps([dict(tagName=ResumeBuildTests.TAG, isDraft=True)]), **changes}
             env["LISTED_RELEASES"] = env["RELEASES"]
             if job == "cut":
@@ -1889,6 +1899,40 @@ esac
                 self.assertFalse(any(call[:4] == ["gh", "api", "--method", "POST"] for call in calls), calls)
                 self.assertEqual(output, f"run_id={expected}\n" if expected else "")
 
+    @staticmethod
+    def cli_run_list(status, conclusion):
+        """The JSON gh run list prints: unfinished runs carry conclusion "" (a string), never null."""
+        return json.dumps([dict(conclusion=conclusion, databaseId=101, status=status)])
+
+    def test_resume_cut_reuses_an_active_run_with_the_cli_empty_conclusion(self):
+        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            for conclusion in ("", None):
+                with self.subTest(status=status, conclusion=conclusion):
+                    result, calls, output, _ = self.run_resume_step(
+                        "cut", RELEASES="[]", RUN_JSON=self.cli_run_list(status, conclusion))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output, "run_id=101\n")
+                    self.assertFalse(any(call[:4] == ["gh", "api", "--method", "POST"] for call in calls), calls)
+
+    def test_resume_cut_still_refuses_a_completed_run_without_a_conclusion(self):
+        for conclusion in ("", None):
+            with self.subTest(conclusion=conclusion):
+                result, calls, output, _ = self.run_resume_step(
+                    "cut", RELEASES="[]", RUN_JSON=self.cli_run_list("completed", conclusion))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, "")
+                self.assertFalse(any(call[:4] == ["gh", "api", "--method", "POST"] for call in calls), calls)
+
+    def test_resume_cut_cli_shape_keeps_completed_conclusions(self):
+        for conclusion, releases, expected in (
+                ("success", [dict(tagName=ResumeBuildTests.TAG, isDraft=True)], "101"),
+                ("success", [], "303"), ("failure", [], "303"), ("cancelled", [], "303")):
+            with self.subTest(conclusion=conclusion, releases=releases):
+                result, calls, output, _ = self.run_resume_step(
+                    "cut", RELEASES=json.dumps(releases), RUN_JSON=self.cli_run_list("completed", conclusion))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, f"run_id={expected}\n")
+
     def test_resume_cut_active_absent_and_published_states(self):
         for changes, expected in ((dict(RELEASES="[]", EXISTING="101\tin_progress\tunknown"), "101"),
                                   (dict(RELEASES="[]", EXISTING=""), "303"),
@@ -1924,7 +1968,7 @@ esac
         shell = publish.split("        run: |\n", 1)[1]
         self.assertLess(shell.index("gh run watch"), shell.index("gh release edit"))
         self.assertIn("--exit-status", shell)
-        for job in ("Signed source release", "Publish enabled binary packages"):
+        for job in self.JOBS.values():
             self.assertIn(job, shell)
         self.assertIn('test "$is_draft" = true', shell)
         # A release that a resumed cut finds already published is not republished or failed.
@@ -1932,51 +1976,50 @@ esac
         self.assertIn('gh release edit "$TAG" --draft=false --prerelease', shell)
         self.assertIn('gh release edit "$TAG" --draft=false --latest', shell)
 
-    def run_publish_job_check(self, source, binary, enabled):
+    JOBS = {"source": "Signed source release", "linux": "Dormant binary package / Linux",
+            "windows": "Dormant binary package / Windows", "upload": "Publish enabled binary packages"}
+
+    def run_publish_job_check(self, **conclusions):
         """Run the publish job's per-job conclusion loop against stubbed job conclusions."""
         shell = job_blocks(self.workflow)["publish"].split("        run: |\n", 1)[1]
-        start = shell.index('for job in "Signed source release"')
+        start = shell.index("for job in ")
         loop = shell[start:shell.index("\n          done\n", start) + len("\n          done\n")]
+        stub = "".join(f'    *"{name}"*) printf \'%s\\n\' "${key.upper()}_CONCLUSION" ;;\n'
+                       for key, name in self.JOBS.items())
         script = textwrap.dedent("""\
             set -euo pipefail
             gh() {
               case "$*" in
-                *"Signed source release"*) printf '%s\\n' "$SOURCE_CONCLUSION" ;;
-                *"Publish enabled binary packages"*) printf '%s\\n' "$BINARY_CONCLUSION" ;;
+            """) + stub + textwrap.dedent("""\
                 *) echo "unexpected gh call: $*" >&2; exit 2 ;;
               esac
             }
             GITHUB_REPOSITORY=owner/repo
             run_id=1
             """) + textwrap.dedent(loop) + "echo ALLOWED\n"
-        env = {"PATH": os.environ["PATH"], "SOURCE_CONCLUSION": source, "BINARY_CONCLUSION": binary,
-               "ENABLE_BINARY_RELEASES": enabled, "GITHUB_STEP_SUMMARY": os.devnull}
+        env = {"PATH": os.environ["PATH"], "GITHUB_STEP_SUMMARY": os.devnull}
+        env.update({f"{key.upper()}_CONCLUSION": value for key, value in conclusions.items()})
         return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
 
-    def test_publish_accepts_a_skipped_binary_job_only_when_binaries_are_disabled(self):
+    def test_publish_requires_source_both_binary_packages_and_upload_to_succeed(self):
         publish = job_blocks(self.workflow)["publish"]
-        cases = (
-            # source, binary, binaries enabled, publishes
-            ("success", "skipped", "false", True),
-            ("success", "skipped", "", True),
-            ("success", "success", "false", True),
-            ("success", "success", "true", True),
-            ("success", "skipped", "true", False),
-            ("success", "failure", "true", False),
-            ("success", "failure", "false", False),
-            ("success", "cancelled", "false", False),
-            ("success", "", "false", False),
-            ("skipped", "skipped", "false", False),
-            ("failure", "success", "true", False),
-            ("", "success", "true", False),
-        )
-        for source, binary, enabled, publishes in cases:
-            with self.subTest(source=source, binary=binary, enabled=enabled):
-                result = self.run_publish_job_check(source, binary, enabled)
-                self.assertEqual(result.returncode == 0, publishes, result.stderr)
-                self.assertEqual("ALLOWED" in result.stdout, publishes)
-
-        self.assertIn("ENABLE_BINARY_RELEASES: ${{ vars.ENABLE_BINARY_RELEASES }}", publish.split("        run: |\n", 1)[0])
+        everything = dict(source="success", linux="success", windows="success", upload="success")
+        result = self.run_publish_job_check(**everything)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ALLOWED", result.stdout)
+        # No other conclusion for any one job publishes: skipped (the old variable-off path),
+        # failure, cancelled and missing all keep the draft.
+        for job in everything:
+            for bad in ("skipped", "failure", "cancelled", "neutral", ""):
+                with self.subTest(job=job, conclusion=bad):
+                    result = self.run_publish_job_check(**{**everything, job: bad})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("ALLOWED", result.stdout)
+                    self.assertIn("the release stays a draft", result.stderr)
+        # The old source-only shape: binary jobs skipped together.
+        result = self.run_publish_job_check(source="success", linux="skipped", windows="skipped", upload="skipped")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("ENABLE_BINARY_RELEASES", publish)
 
     def test_ci_registrations(self):
         source = (ROOT / "tools/ci/ci_paths.py").read_text(encoding="utf-8")

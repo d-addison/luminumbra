@@ -185,6 +185,56 @@ private:
     std::size_t count_ = 0;
 };
 
+// Pair for a counter of unknown width: no wrap is assumed, so a non-advancing pair is invalid.
+inline std::optional<double> gpu_timestamp_pair_ms(std::uint64_t begin, std::uint64_t end) {
+    if (end <= begin)
+        return std::nullopt;
+    return static_cast<double>(end - begin) / 1e6;
+}
+
+// Pair for a counter that reports `counter_bits` (1..64) significant bits. Elapsed ticks are
+// taken modulo 2^counter_bits so a pair that crosses a wrap stays valid. Timestamps outside the
+// counter width, an unusable width and a zero elapsed span are unavailable. A full 64-bit
+// nanosecond counter cannot wrap in practice, so a reversed 64-bit pair stays unavailable.
+inline std::optional<double>
+gpu_timestamp_pair_ms(std::uint64_t begin, std::uint64_t end, unsigned counter_bits) {
+    if (counter_bits == 0 || counter_bits > 64)
+        return std::nullopt;
+    const std::uint64_t mask =
+        counter_bits == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << counter_bits) - 1;
+    if ((begin & ~mask) != 0 || (end & ~mask) != 0 || (counter_bits == 64 && end < begin))
+        return std::nullopt;
+    const std::uint64_t elapsed = (end - begin) & mask;
+    if (elapsed == 0)
+        return std::nullopt;
+    return static_cast<double>(elapsed) / 1e6;
+}
+
+// Backends that report their timestamp counter width get wrap-aware pairs; others keep the
+// non-wrapping rule.
+template<class Backend>
+inline constexpr bool kGpuBackendReportsCounterBits =
+    requires(Backend& backend) { backend.counter_bits(); };
+
+// Width to cache once at initialization: the backend's own width, or zero when it reports none.
+template<class Backend>
+inline unsigned gpu_timestamp_backend_counter_bits(Backend& backend) {
+    if constexpr (kGpuBackendReportsCounterBits<Backend>)
+        return static_cast<unsigned>(backend.counter_bits());
+    else
+        return 0;
+}
+
+// The pair rule every backend-driven timer uses, so no site subtracts raw timestamps itself.
+template<class Backend>
+inline std::optional<double>
+gpu_timestamp_backend_pair_ms(std::uint64_t begin, std::uint64_t end, unsigned counter_bits) {
+    if constexpr (kGpuBackendReportsCounterBits<Backend>)
+        return gpu_timestamp_pair_ms(begin, end, counter_bits);
+    else
+        return gpu_timestamp_pair_ms(begin, end);
+}
+
 // Separate opt-in queries leave the legacy timer ring and v2 reporting untouched.
 // A full ring drains its oldest frame before reuse; it never replaces a pending id.
 template<class Backend>
@@ -195,9 +245,12 @@ public:
         , backend_(std::move(backend)) {}
     void initialize() {
         supported_ = backend_.supported();
-        if (supported_)
+        counter_bits_ = 0;
+        if (supported_) {
+            counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);
             for (auto& slot : slots_)
                 backend_.create(slot.queries.data(), slot.queries.size());
+        }
     }
     void begin_frame(std::uint64_t frame) {
         for (auto& slot : slots_)
@@ -252,6 +305,7 @@ public:
             for (auto& slot : slots_)
                 backend_.destroy(slot.queries.data(), slot.queries.size());
         supported_ = false;
+        counter_bits_ = 0;
     }
 
 private:
@@ -294,9 +348,7 @@ private:
     std::optional<double> read_interval(const Slot& slot, std::size_t offset) {
         const auto begin = backend_.result(slot.queries[offset]);
         const auto end = backend_.result(slot.queries[offset + 1]);
-        if (end <= begin)
-            return std::nullopt;
-        return static_cast<double>(end - begin) / 1.0e6;
+        return gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_);
     }
     void accumulate_passes(Slot& slot) {
         for (std::size_t pass = 0; pass < slot.begun.size(); ++pass) {
@@ -320,6 +372,7 @@ private:
     }
     SampleRing& samples_;
     Backend backend_;
+    unsigned counter_bits_ = 0;
     std::array<Slot, 8> slots_{};
     Slot* active_ = nullptr;
     bool supported_ = false;
@@ -479,7 +532,11 @@ struct Traversal {
                  std::all_of(result.actions.begin(),
                              result.actions.end(),
                              [](const Action& a) { return a.tick == 0 && a.name == "dig"; })) ||
-                (result.kind == "edit" && names == std::vector<std::string>{"dig", "fill"}) ||
+                (result.kind == "edit" && !names.empty() &&
+                 std::all_of(
+                     names.begin(),
+                     names.end(),
+                     [](const std::string& name) { return name == "dig" || name == "fill"; })) ||
                 (result.kind == "region_crossing" && names.empty()) ||
                 (result.kind == "save_load" &&
                  names == std::vector<std::string>{"save", "reload"}) ||

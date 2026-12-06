@@ -91,7 +91,9 @@ jobs:
           "${RUNNER_TEMP}/sbom-validator/bin/python" tools/release/test_sbom_schema.py
           "${RUNNER_TEMP}/sbom-validator/bin/python" tools/release/validate_sbom.py \
             "dist/luminumbra-${GITHUB_REF_NAME#v}-source.spdx.json" \
-            --archive "dist/luminumbra-${GITHUB_REF_NAME#v}-source.tar.gz"
+            --archive "dist/luminumbra-${GITHUB_REF_NAME#v}-source.tar.gz" \
+            --source-date-epoch "$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")" \
+            --package-name luminumbra-source --package-version "${GITHUB_REF_NAME#v}"
       - name: Attest source artifacts
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -122,7 +124,6 @@ jobs:
 
   binary-linux:
     name: Dormant binary package / Linux
-    if: vars.ENABLE_BINARY_RELEASES == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     permissions:
@@ -136,6 +137,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential cmake extra-cmake-modules libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev ninja-build pkg-config wayland-protocols xorg-dev
       - name: Build and validate package
         run: |
+          python3 -I -B tools/assets/acquire.py
           python3 -I -B tools/ci/rmlui_source.py init --root build/package
           cmake -S . -B build/package "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
           cmake --build build/package --target package --parallel 4
@@ -144,6 +146,11 @@ jobs:
           python3 tools/release/generate_sbom.py --root build/stage --name luminumbra-linux --version "${GITHUB_REF_NAME#v}" --output build/package/luminumbra-linux.spdx.json
           cd build/package
           sha256sum luminumbra-*.tar.gz luminumbra-linux.spdx.json > SHA256SUMS-linux
+      - name: Verify staged binary identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B tools/release/check_binary_identity.py --root build/stage --version "${GITHUB_REF_NAME#v}" --commit "$GITHUB_SHA"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: build/package/luminumbra-*.tar.gz
@@ -163,7 +170,6 @@ jobs:
 
   binary-windows:
     name: Dormant binary package / Windows
-    if: vars.ENABLE_BINARY_RELEASES == 'true'
     runs-on: windows-2025
     timeout-minutes: 90
     permissions:
@@ -181,6 +187,8 @@ jobs:
             -property installationPath
           Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          python -I -B tools/assets/acquire.py
+          if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }
           python -I -B tools/ci/rmlui_source.py init --root build/package
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
           cmake -S . -B build/package "-DPython3_EXECUTABLE=$(& python -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
@@ -190,6 +198,13 @@ jobs:
           python tools/release/validate_package.py $archive.FullName
           python tools/release/generate_sbom.py --root build/stage --name luminumbra-windows --version $env:GITHUB_REF_NAME.TrimStart('v') --output build/package/luminumbra-windows.spdx.json
           Get-FileHash -Path $archive.FullName, build/package/luminumbra-windows.spdx.json -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" } | Set-Content build/package/SHA256SUMS-windows
+      - name: Verify staged binary identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -I -B tools/release/check_binary_identity.py --root build/stage --version $env:GITHUB_REF_NAME.TrimStart('v') --commit $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Staged binary identity check failed' }
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: build/package/luminumbra-*.zip
@@ -209,7 +224,6 @@ jobs:
 
   publish-binaries:
     name: Publish enabled binary packages
-    if: vars.ENABLE_BINARY_RELEASES == 'true'
     needs: [source, binary-linux, binary-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

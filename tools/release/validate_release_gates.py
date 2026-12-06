@@ -77,6 +77,7 @@ MOON_NIGHT_EXTRA_KEYS = frozenset({"sky_band_min_luma", "ground_band_min_luma"})
 OPTIONAL_CHECK_EXTRA_KEYS = {
     "predawn_glow": frozenset({"achromatic_frames", "max_chroma_ratio", "first_flagged_frame"}),
     "night_horizon_row_step": frozenset({"bright_band_max_excess"}),
+    "night_horizon_bright_band": frozenset(),
     "water_above_horizon": frozenset({"max_above_horizon_triangles"}),
     "water_near_vertical": frozenset(),
 }
@@ -95,6 +96,7 @@ NIGHT_SUN_ELEVATION = -18.0
 HORIZON_GLOW_LIMIT = 2.0
 HORIZON_GLOW_ACHROMATIC_MAX_CHROMA = 0.35
 HORIZON_ROW_STEP_LIMIT = 0.75
+HORIZON_BRIGHT_BAND_LIMIT = 10.0
 WATER_TRIANGLE_LIMIT = 0
 TWILIGHT_LAYER_LIMIT = 0.40
 CHURN_LIMITS = {"wind_strength": 1.0, "wind_direction_degrees": 90.0,
@@ -127,7 +129,8 @@ WATER_MESH_KEYS = frozenset({"above_horizon_triangles", "tilted_above_horizon_tr
 FRAME_KEYS = frozenset(FRAME_NUMBER_BOUNDS) | {
     "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma",
     "sky_band_luma", "horizon_row_step_excess", "horizon_bright_band_excess",
-    "horizon_glow", "water_mesh_horizon", "analysis_width", "analysis_height",
+    "horizon_band_unsupported", "horizon_band_unjudged", "horizon_glow", "water_mesh_horizon",
+    "analysis_width", "analysis_height",
     "edge_black", "bright_specks"}
 RESULT_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
@@ -527,13 +530,15 @@ def validate_water_mesh(water: object, context: str) -> None:
 
 def recompute_band_checks(records: list) -> dict[str, dict]:
     """Mirror AppendBandChecks; input presence determines which checks exist."""
-    # One scan of at most MAX_VERDICT_FRAMES records; only four scalar summaries.
+    # One scan of at most MAX_VERDICT_FRAMES records; only scalar summaries.
     glow_input = step_input = water_input = False
     water_unaudited = False
-    # A sample missing from an applicable frame (night frames for glow and row step, every
-    # frame for water) leaves the check unmeasured unless a measured excess already fails it.
-    glow_missing = step_missing = water_missing = False
-    glow_measured = step_measured = False
+    # A sample missing from an applicable frame (night frames for glow, row step and bright
+    # band, every frame for water) leaves the check unmeasured unless a measured excess already
+    # fails it. Both coverage flags owe all three horizon checks; measurements independently
+    # determine coverage. Daylight frames supply inputs but are not applicable samples.
+    glow_missing = step_missing = bright_missing = water_missing = False
+    glow_measured = step_measured = bright_measured = False
     glow_max = step_max = bright_max = -math.inf
     chroma_max = 0.0
     achromatic = 0
@@ -542,11 +547,14 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
     for index, frame in enumerate(records):
         glow = frame["horizon_glow"]
         step = frame["horizon_row_step_excess"]
-        glow_input = glow_input or glow is not None
-        step_input = step_input or step is not None
+        bright = frame["horizon_bright_band_excess"]
+        coverage_input = frame["horizon_band_unsupported"] or frame["horizon_band_unjudged"]
+        glow_input = glow_input or glow is not None or coverage_input
+        step_input = step_input or step is not None or bright is not None or coverage_input
         if frame["sun_elevation_degrees"] < NIGHT_SUN_ELEVATION:
             glow_missing = glow_missing or glow is None or not glow["judged"]
             step_missing = step_missing or step is None
+            bright_missing = bright_missing or bright is None
             if glow is not None and glow["judged"]:
                 glow_measured = True
                 glow_max = max(glow_max, float(glow["excess_luma"]))
@@ -559,8 +567,9 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
             if step is not None:
                 step_measured = True
                 step_max = max(step_max, float(step))
-                if frame["horizon_bright_band_excess"] is not None:
-                    bright_max = max(bright_max, float(frame["horizon_bright_band_excess"]))
+            if bright is not None:
+                bright_measured = True
+                bright_max = max(bright_max, float(bright))
         water = frame["water_mesh_horizon"]
         water_missing = water_missing or water is None
         if water is not None:
@@ -569,23 +578,32 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
             above = max(above, water["above_horizon_triangles"])
             tilted = max(tilted, water["tilted_above_horizon_triangles"])
             vertical = max(vertical, water["near_vertical_triangles"])
+
+    def band_status(measured: bool, missing: bool, maximum: float, limit: float) -> str:
+        if measured and maximum > limit:
+            return "fail"
+        return "unmeasured" if not measured or missing else "pass"
+
     checks = {}
     if glow_input:
-        glow_failed = glow_measured and glow_max > HORIZON_GLOW_LIMIT
-        glow_unmeasured = not glow_failed and (not glow_measured or glow_missing)
+        status = band_status(glow_measured, glow_missing, glow_max, HORIZON_GLOW_LIMIT)
         checks["predawn_glow"] = {
-            "measured": None if glow_unmeasured else glow_max, "limit": HORIZON_GLOW_LIMIT,
-            "status": "fail" if glow_failed else "unmeasured" if glow_unmeasured else "pass",
+            "measured": None if status == "unmeasured" else glow_max,
+            "limit": HORIZON_GLOW_LIMIT, "status": status,
             "achromatic_frames": achromatic,
             "max_chroma_ratio": chroma_max if glow_measured else None,
             "first_flagged_frame": first_flagged}
     if step_input:
-        step_failed = step_measured and step_max > HORIZON_ROW_STEP_LIMIT
-        step_unmeasured = not step_failed and (not step_measured or step_missing)
+        status = band_status(step_measured, step_missing, step_max, HORIZON_ROW_STEP_LIMIT)
         checks["night_horizon_row_step"] = {
-            "measured": None if step_unmeasured else step_max, "limit": HORIZON_ROW_STEP_LIMIT,
-            "status": "fail" if step_failed else "unmeasured" if step_unmeasured else "pass",
+            "measured": None if status == "unmeasured" else step_max,
+            "limit": HORIZON_ROW_STEP_LIMIT, "status": status,
             "bright_band_max_excess": bright_max if math.isfinite(bright_max) else None}
+        status = band_status(bright_measured, bright_missing, bright_max,
+                             HORIZON_BRIGHT_BAND_LIMIT)
+        checks["night_horizon_bright_band"] = {
+            "measured": None if status == "unmeasured" else bright_max,
+            "limit": HORIZON_BRIGHT_BAND_LIMIT, "status": status}
     if water_input:
         water_incomplete = water_unaudited or water_missing
         checks["water_above_horizon"] = {
@@ -607,6 +625,16 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
     previous_tick = -1
     for index, frame in enumerate(records):
         context = f"native verdict {name} frame_records[{index}]"
+        # Coverage flags cannot be inferred from the downsampled analysis image. Old v1
+        # records must be recaptured with the release build, whose version and commit bind
+        # every qualifying verdict. Other key mismatches keep the exact-field refusal.
+        coverage_flags = ("horizon_band_unsupported", "horizon_band_unjudged")
+        if type(frame) is dict:
+            missing = [flag for flag in coverage_flags if flag not in frame]
+            require(not missing or set(frame) != FRAME_KEYS - set(missing),
+                    f"{context} predates {', '.join(missing)}; this verdict comes from an engine "
+                    "without horizon band coverage reporting and cannot qualify a release; recapture "
+                    "it with the release engine")
         require(type(frame) is dict and set(frame) == FRAME_KEYS,
                 f"{context} must contain exactly the engine frame fields")
         tick = frame["simulation_tick"]
@@ -626,6 +654,14 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
         for field in ("horizon_row_step_excess", "horizon_bright_band_excess"):
             require(frame[field] is None or finite_number(frame[field]),
                     f"{context} {field} must be null or a finite number")
+        for flag in coverage_flags:
+            require(type(frame[flag]) is bool, f"{context} {flag} must be a boolean")
+        require(not (frame["horizon_band_unsupported"] and frame["horizon_band_unjudged"]),
+                f"{context} horizon_band_unsupported and horizon_band_unjudged are mutually exclusive")
+        require(not frame["horizon_band_unsupported"]
+                or (frame["horizon_glow"] is None and frame["horizon_row_step_excess"] is None
+                    and frame["horizon_bright_band_excess"] is None),
+                f"{context} horizon_band_unsupported frames cannot carry band measurements")
         validate_horizon_glow(frame["horizon_glow"], context)
         validate_water_mesh(frame["water_mesh_horizon"], context)
         health = frame["frame_health"]

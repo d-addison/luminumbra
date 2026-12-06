@@ -59,8 +59,9 @@ TEST(FarWorldWaterMesh, KnownDryCompletesEmptyAndWetCompletesPresentationMixed) 
     EXPECT_EQ(result.terrain_content, FarVolumeContent::Air);
     EXPECT_EQ(result.content, FarVolumeContent::Mixed);
     EXPECT_EQ(result.vertices.size(), 16384u * 4);
-    EXPECT_EQ(result.vertices.front().position.y + float(result.origin_meters.y), SEA_LEVEL);
-    EXPECT_EQ(result.vertices.front().material_id, 200u);
+    EXPECT_EQ(DecodeFarTilePosition(result.vertices.front(), 512).y + float(result.origin_meters.y),
+              SEA_LEVEL);
+    EXPECT_EQ(result.vertices.front().material, 200u);
     EXPECT_EQ(pool.used(), retained.bytes());
 }
 
@@ -77,20 +78,21 @@ TEST(FarWorldWaterMesh, AnyWetCornerSharedNegativeBorderVariableLevelsAndUpwardW
     ASSERT_EQ(right.water_indices, left.water_indices);
     for (std::size_t cell = 0; cell < 128; ++cell) {
         for (std::size_t border = 0; border < 2; ++border) {
-            const auto& a = left.vertices[cell * 4 + 2 + border].position;
-            const auto& b = right.vertices[cell * 4 + border].position;
+            const auto a = DecodeFarTilePosition(left.vertices[cell * 4 + 2 + border], 512);
+            const auto b = DecodeFarTilePosition(right.vertices[cell * 4 + border], 512);
             EXPECT_EQ(a.x + float(left.origin_meters.x), b.x);
             EXPECT_EQ(a.y, b.y);
             EXPECT_EQ(a.z, b.z);
         }
     }
     for (std::size_t i = 0; i < left.indices.size(); i += 3) {
-        const auto a = left.vertices[left.indices[i]].position;
-        const auto b = left.vertices[left.indices[i + 1]].position;
-        const auto c = left.vertices[left.indices[i + 2]].position;
+        const auto a = DecodeFarTilePosition(left.vertices[left.indices[i]], 512);
+        const auto b = DecodeFarTilePosition(left.vertices[left.indices[i + 1]], 512);
+        const auto c = DecodeFarTilePosition(left.vertices[left.indices[i + 2]], 512);
         EXPECT_GT(glm::cross(b - a, c - a).y, 0);
     }
-    EXPECT_NE(left.vertices.front().position.y, left.vertices.back().position.y);
+    EXPECT_NE(DecodeFarTilePosition(left.vertices.front(), 512).y,
+              DecodeFarTilePosition(left.vertices.back(), 512).y);
 }
 
 TEST(FarWorldWaterMesh, WorkByteSpanAndAllocationRefusalsPreserveOldOutput) {
@@ -200,8 +202,60 @@ TEST(FarWorldWaterMesh, CombinedGeometryChecksTotalsOffsetsAndOldNewPeakCharges)
     EXPECT_EQ(combined.water_indices, 98304u);
     EXPECT_EQ(combined.indices.size(), 98307u);
     EXPECT_EQ(combined.indices[3], 3u);
-    EXPECT_EQ(combined.vertices[0].material_id, 1u);
-    EXPECT_EQ(combined.vertices[3].material_id, 200u);
+    EXPECT_EQ(combined.vertices[0].material, 1u);
+    EXPECT_EQ(combined.vertices[3].material, 200u);
     EXPECT_EQ(pool.used(), terrain_charge.bytes() + combined_charge.bytes());
     EXPECT_GE(pool.peak(), pool.used() + kFarWorldWaterSamples * sizeof(FarWorldWaterSample));
+}
+
+TEST(FarWorldWaterMesh, CompactByteLimitAndUpwardNormalAreExact) {
+    FarVolumeMemoryPool pool(8 * 1024 * 1024);
+    FarVolumeMemoryLease retained(pool);
+    FarVolumeRenderMesh mesh;
+    FarWorldConstantWaterObservation water(42, true, 0);
+    auto limits = Limits();
+    constexpr std::uint64_t bytes = 65536u * 12u + 98304u * 4u;
+    limits.bytes = bytes - 1;
+    FarWorldWaterError error;
+    EXPECT_FALSE(BuildFarWorldWaterMesh(
+        Terrain(), water, {false, 0, 0}, limits, {&pool, &retained, nullptr}, mesh, &error));
+    EXPECT_EQ(error, FarWorldWaterError::ByteLimit);
+    EXPECT_EQ(pool.used(), 0u);
+    limits.bytes = bytes;
+    ASSERT_TRUE(BuildFarWorldWaterMesh(
+        Terrain(), water, {false, 0, 0}, limits, {&pool, &retained, nullptr}, mesh));
+    EXPECT_EQ(FarVolumeRenderRetainedBytes(mesh), bytes);
+    EXPECT_EQ(retained.bytes(), bytes);
+    for (const auto& vertex : mesh.vertices) {
+        EXPECT_EQ(DecodeFarTileNormal(vertex), Vec3(0, 1, 0));
+        EXPECT_EQ(vertex.normal[0], 0);
+        EXPECT_EQ(vertex.normal[1], 0);
+        EXPECT_EQ(vertex.material, 200u);
+    }
+    const auto previous = mesh.vertices;
+    const auto held = retained.bytes();
+    auto invalid = Terrain();
+    invalid.origin_meters.y = -8192;
+    EXPECT_FALSE(BuildFarWorldWaterMesh(
+        invalid, water, {false, 0, 0}, limits, {&pool, &retained, nullptr}, mesh, &error));
+    EXPECT_EQ(error, FarWorldWaterError::SpanRefused);
+    EXPECT_EQ(mesh.vertices, previous);
+    EXPECT_EQ(retained.bytes(), held);
+    EXPECT_EQ(pool.used(), held);
+}
+
+TEST(FarWorldWaterMesh, DryBoundsNeedNoEncodableSurface) {
+    FarVolumeMemoryPool pool(1024 * 1024);
+    FarVolumeMemoryLease retained(pool);
+    FarVolumeRenderMesh mesh;
+    FarWorldConstantWaterObservation dry(42, false, 0);
+    auto terrain = Terrain();
+    terrain.origin_meters.y = 8192;
+    terrain.request.span = {8192, 8256};
+    terrain.sampled_max_meters.y = 8256;
+    ASSERT_TRUE(BuildFarWorldWaterMesh(
+        terrain, dry, {true, 0, 0}, Limits(), {&pool, &retained, nullptr}, mesh));
+    EXPECT_TRUE(mesh.water_known_dry);
+    EXPECT_TRUE(mesh.vertices.empty());
+    EXPECT_TRUE(mesh.indices.empty());
 }

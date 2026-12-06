@@ -187,9 +187,9 @@ layout(std430, binding = 7) readonly buffer FarWorldLiveOwnership {
     ivec4 u_farLiveCells[];
 };
 // Aliases of the current ladder draw's existing VBO/EBO, not extra stores.
-// VoxelVertex is seven 32-bit words; position occupies the first three.
+// FarTileVertex is three 32-bit words; position occupies the low 48 bits.
 layout(std430, binding = 5) readonly buffer FarWorldVertices {
-    float u_farVertexWords[];
+    uint u_farVertexWords[];
 };
 layout(std430, binding = 6) readonly buffer FarWorldIndices {
     uint u_farIndices[];
@@ -271,8 +271,12 @@ bool farLiveOwns(vec3 local, uint materialId) {
 
 vec3 farVertexLocal(uint index) {
     uint vertexBase = farUsesRecords() ? u_farRecords[fs_in.FarRecord].vertex_word_base : 0u;
-    uint word = vertexBase + index * 7u;
-    return vec3(u_farVertexWords[word], u_farVertexWords[word + 1u], u_farVertexWords[word + 2u]);
+    uint word = vertexBase + index * 3u;
+    uint packedXY = u_farVertexWords[word];
+    uint packedZ = u_farVertexWords[word + 1u];
+    float edge = farTileEdge();
+    return vec3(packedXY & 65535u, packedXY >> 16u, packedZ & 65535u) *
+           vec3(edge / 32768.0, edge / 8192.0, edge / 32768.0);
 }
 vec3 farTileLocal() {
     uint indexBase = farUsesRecords() ? u_farRecords[fs_in.FarRecord].index_base : 0u;
