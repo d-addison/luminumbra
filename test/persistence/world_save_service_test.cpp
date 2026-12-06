@@ -3319,6 +3319,132 @@ TEST(ChunkDirtyTracking, DirtySaveDoesNotAcknowledgeRevisionChangedDuringPublica
     EXPECT_EQ(chunk->sdf_data.front(), -3.0f);
 }
 
+namespace {
+Luminumbra::Chunk*& ChunkWaterChangedDuringDirtyPublication() {
+    static Luminumbra::Chunk* chunk = nullptr;
+    return chunk;
+}
+void ChangeWaterAfterRegionPublication(const char* step, const std::filesystem::path& path) {
+    auto*& chunk = ChunkWaterChangedDuringDirtyPublication();
+    if (chunk && std::string_view(step) == "after-replace" && path.extension() == ".lmr") {
+        chunk->water_level_data.front() += 1.0f;
+        chunk->mark_water_state_dirty();
+        chunk = nullptr;
+    }
+}
+
+// A voxel-dirty owner A and a sibling B that shares its region file. B is made water-state
+// dirty only, with a changed water scalar so the admitted-record cache cannot skip it.
+struct WaterSiblingFixture {
+    WorldStreamingState state;
+    std::shared_ptr<Chunk> voxel_owner;
+    std::shared_ptr<Chunk> water_sibling;
+};
+
+void BuildWaterSiblingFixture(WaterSiblingFixture& fixture,
+                              const std::filesystem::path& save_dir,
+                              bool water_owner) {
+    fixture.voxel_owner = AddFixtureChunk(fixture.state, IVec3(0, 0, 0), ChunkState::Ready, 1u);
+    fixture.water_sibling = AddFixtureChunk(fixture.state, IVec3(1, 0, 0), ChunkState::Ready, 2u);
+    int ax = 0, az = 0, bx = 0, bz = 0;
+    WorldSaveService::region_coords_for_chunk(fixture.voxel_owner->get_coords(), ax, az);
+    WorldSaveService::region_coords_for_chunk(fixture.water_sibling->get_coords(), bx, bz);
+    ASSERT_EQ(std::pair(ax, az), std::pair(bx, bz));
+    fixture.voxel_owner->sdf_data[1] = 9.5f;
+    fixture.voxel_owner->mark_voxel_data_dirty();
+    fixture.water_sibling->mark_voxel_data_dirty();
+    std::vector<std::string> errors;
+    // Baseline: both chunks are durable and clean.
+    ASSERT_TRUE(WorldSaveService{}.save_dirty_chunks(fixture.state, save_dir, &errors).saved);
+    ASSERT_TRUE(errors.empty());
+    ASSERT_FALSE(fixture.voxel_owner->is_voxel_data_dirty());
+    ASSERT_FALSE(fixture.water_sibling->is_voxel_data_dirty());
+    ASSERT_FALSE(fixture.water_sibling->is_water_state_dirty());
+
+    if (water_owner)
+        fixture.water_sibling->set_water_authority();
+    fixture.water_sibling->water_level_data[0] += 0.5f;
+    fixture.water_sibling->mark_water_state_dirty();
+    ASSERT_TRUE(fixture.water_sibling->is_water_state_dirty());
+    ASSERT_FALSE(fixture.water_sibling->is_voxel_data_dirty());
+    fixture.voxel_owner->sdf_data[1] = 4.5f;
+    fixture.voxel_owner->mark_voxel_data_dirty();
+}
+} // namespace
+
+// The direct service selects regions from voxel dirt only. A water-state-dirty owner that shares a
+// region with a voxel-dirty chunk is re-encoded into the published record, so the same save
+// acknowledges its water state. Session saves reach the same state after sync_water_authority()
+// promotes water dirt to voxel dirt.
+TEST(ChunkDirtyTracking, DirectSaveAcknowledgesWaterDirtyOwnerSharingDirtyRegion) {
+    const TempSaveDir save("dirty_water_sibling_ack");
+    WaterSiblingFixture fixture;
+    ASSERT_NO_FATAL_FAILURE(BuildWaterSiblingFixture(fixture, save.path(), true));
+
+    std::vector<std::string> errors;
+    const auto report = WorldSaveService{}.save_dirty_chunks(fixture.state, save.path(), &errors);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_TRUE(report.saved);
+    EXPECT_EQ(report.chunks_dirty, 1u);
+    EXPECT_FALSE(fixture.voxel_owner->is_voxel_data_dirty());
+    EXPECT_FALSE(fixture.water_sibling->is_water_state_dirty());
+    EXPECT_FALSE(fixture.water_sibling->is_voxel_data_dirty());
+    EXPECT_TRUE(fixture.state.dirty_chunk_ids().empty());
+
+    // The published record carries the changed water scalar.
+    WorldStreamingState loaded;
+    ASSERT_TRUE(WorldSaveService{}.load_world(loaded, save.path(), errors));
+    const auto restored = loaded.find_chunk(fixture.water_sibling->get_coords());
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->water_level_data, fixture.water_sibling->water_level_data);
+}
+
+TEST(ChunkDirtyTracking, DirectSaveRetainsWaterDirtOfUnownedSibling) {
+    const TempSaveDir save("dirty_water_unowned_sibling");
+    WaterSiblingFixture fixture;
+    ASSERT_NO_FATAL_FAILURE(BuildWaterSiblingFixture(fixture, save.path(), false));
+    ASSERT_FALSE(fixture.water_sibling->has_water_authority());
+
+    std::vector<std::string> errors;
+    EXPECT_TRUE(WorldSaveService{}.save_dirty_chunks(fixture.state, save.path(), &errors).saved);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_FALSE(fixture.voxel_owner->is_voxel_data_dirty());
+    // Ownership is claimed by sync_water_authority(); the service must leave the dirt for it.
+    EXPECT_TRUE(fixture.water_sibling->is_water_state_dirty());
+}
+
+TEST(ChunkDirtyTracking, DirectSaveKeepsWaterDirtChangedDuringPublication) {
+    const TempSaveDir save("dirty_water_sibling_revision");
+    WaterSiblingFixture fixture;
+    ASSERT_NO_FATAL_FAILURE(BuildWaterSiblingFixture(fixture, save.path(), true));
+
+    ChunkWaterChangedDuringDirtyPublication() = fixture.water_sibling.get();
+    Luminumbra::Persistence::set_snapshot_step_hook_for_testing(&ChangeWaterAfterRegionPublication);
+    const auto report = WorldSaveService{}.save_dirty_chunks(fixture.state, save.path());
+    Luminumbra::Persistence::set_snapshot_step_hook_for_testing(nullptr);
+    ChunkWaterChangedDuringDirtyPublication() = nullptr;
+    EXPECT_TRUE(report.saved);
+    EXPECT_FALSE(fixture.voxel_owner->is_voxel_data_dirty());
+    EXPECT_TRUE(fixture.water_sibling->is_water_state_dirty());
+}
+
+// Without a voxel-dirty chunk the direct service selects no region, so a water-state-only dirty
+// owner is neither written nor acknowledged. Session saves promote it first.
+TEST(ChunkDirtyTracking, DirectSaveLeavesLoneWaterDirtyOwnerForPromotion) {
+    const TempSaveDir save("dirty_water_lone_owner");
+    WaterSiblingFixture fixture;
+    ASSERT_NO_FATAL_FAILURE(BuildWaterSiblingFixture(fixture, save.path(), true));
+    fixture.voxel_owner->clear_voxel_data_dirty();
+
+    const auto work = WorldSaveService::work_counts();
+    std::vector<std::string> errors;
+    const auto report = WorldSaveService{}.save_dirty_chunks(fixture.state, save.path(), &errors);
+    EXPECT_FALSE(report.saved);
+    EXPECT_EQ(report.chunks_dirty, 0u);
+    EXPECT_EQ(WorldSaveService::work_counts(), work);
+    EXPECT_TRUE(fixture.water_sibling->is_water_state_dirty());
+}
+
 // ---- Ground object persistence ----
 
 namespace {

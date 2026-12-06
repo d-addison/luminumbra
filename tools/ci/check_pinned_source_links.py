@@ -16,11 +16,12 @@ Commands aimed at that repository drop the caller's repository-selection variabl
 from the checked clone's directory, so relative transport paths (core.sshCommand,
 credential helpers, certificate files) resolve as they do in the clone. The clone's
 effective transport listing (credentials, proxies, certificates; the selected remote's
-proxy and upload-pack renamed to origin's) is replayed once at command scope. The scratch
-repository reads no system or global configuration: every scope, include and conditional
-include is resolved by Git in the clone, and the full transport listing is replayed in
-Git's own order, empty resets included, so Git sees exactly the clone's sequence. Config
-values are never printed.
+proxy and upload-pack renamed to origin's), together with fetch object-integrity policy,
+is replayed at command scope. System and global configuration are disabled where Git
+supports it. On older Git, an inherited prefix is subtracted from the replay; if
+conditional includes change the order, inherited headers and helpers are reset before
+the full replay. Every scope and include is resolved by Git in the clone, empty resets
+included, preserving effective transport behaviour. Config values are never printed.
 Object probes never fetch implicitly, including in partial clones.
 Every path handed to Git is a literal pathspec, never a glob or magic pattern.
 """
@@ -115,9 +116,9 @@ def git(root, *arguments, network=False, alternate=None, config=(), scratch=Fals
     of the caller (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY,
     GIT_COMMON_DIR, config injection, ...) is dropped and GIT_DIR is bound to
     root, so nothing can redirect those commands into the checked clone. System
-    and global configuration files are disabled; transport settings are replayed
-    from the clone instead. cwd is the directory the process runs in, which
-    decides how relative configuration paths resolve; it defaults to root.
+    and global configuration files are disabled where supported; ScratchStore
+    accounts for inherited settings on older Git. cwd is the directory the process
+    runs in, which decides how relative configuration paths resolve; it defaults to root.
     """
     environment = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
     # Link paths are names, never patterns: a directory called "*" or ":(top)x" must
@@ -135,9 +136,8 @@ def git(root, *arguments, network=False, alternate=None, config=(), scratch=Fals
         environment["GIT_CONFIG_GLOBAL"] = os.devnull
         environment["GIT_CONFIG_SYSTEM"] = os.devnull
         # Keep HOME and XDG_CONFIG_HOME for SSH keys, ~ paths and credential stores.
-        # Git before 2.32 ignores GIT_CONFIG_GLOBAL: inherited global values then
-        # come first, and the full replay restores single values and empty resets.
-        # At worst, a multivalued entry is duplicated on those older versions.
+        # Git before 2.32 ignores GIT_CONFIG_GLOBAL; ScratchStore probes the
+        # remaining configuration before deciding what the fetch must replay.
     if not network:
         # Older Git ignores GIT_NO_LAZY_FETCH; block transports for probes too.
         environment["GIT_ALLOW_PROTOCOL"] = "none"
@@ -163,9 +163,12 @@ class ScratchStore:
     probes read this store as an alternate, and close() deletes it.
     """
 
-    # Replay the clone's transport settings from every scope in order, since the
-    # scratch store reads no system/global files. Values travel by environment, not argv.
-    TRANSPORT = re.compile(r"^(http\.|credential\.|protocol\.|core\.(sshcommand|askpass|gitproxy)$|ssh\.variant$)")
+    # Replay transport and fetch integrity settings from every scope in order.
+    # Values travel by environment, not argv.
+    TRANSPORT = re.compile(
+        r"^(http\.|credential\.|protocol\.|core\.(sshcommand|askpass|gitproxy)$|ssh\.variant$"
+        r"|fetch\.fsckobjects$|transfer\.fsckobjects$|fetch\.fsck\.)")
+    RESETTABLE = re.compile(r"^(http\.(.*\.)?extraheader|credential\.(.*\.)?helper)$")
     # Per-remote transport settings; they are copied to the scratch repository's origin.
     REMOTE_TRANSPORT = frozenset(("proxy", "proxyauthmethod", "uploadpack"))
 
@@ -180,7 +183,7 @@ class ScratchStore:
 
     def _git(self, *arguments, **options):
         # Run from the checked clone so relative paths in its settings keep their meaning.
-        # System/global files are disabled; fetch supplies the clone's transport listing.
+        # Fetch accounts for any global settings older Git still inherits.
         return git(self.path, *arguments, scratch=True, cwd=self.root, **options)
 
     def _open(self):
@@ -200,8 +203,8 @@ class ScratchStore:
     @staticmethod
     def _settings(listed):
         """Key/value pairs of one `git config -z --list` result, in order."""
-        if listed.returncode != 0:
-            return
+        # Never silently discard an unreadable policy or use a partial listing.
+        listed.check_returncode()
         for entry in listed.stdout.split(b"\0"):
             if entry:
                 key, separator, value = entry.decode(errors="replace").partition("\n")
@@ -222,10 +225,24 @@ class ScratchStore:
 
         The clone's effective configuration (every scope, conditional includes and
         worktree configuration resolved by Git itself, no scope reporting needed)
-        is replayed once, including empty resets. The scratch repository reads no
-        system/global files, so inherited and clone-only entries keep their order.
+        includes empty resets. Probe the scratch listing because Git before 2.32
+        ignores GIT_CONFIG_GLOBAL. An exact inherited prefix can stay in place.
+        Otherwise reset all inherited multivalued headers/helpers before replay,
+        so conditional includes cannot reorder them or invoke helpers twice.
         """
-        return list(self._transport(git(self.root, "config", "-z", "--list"), self.remote))
+        wanted = list(self._transport(git(self.root, "config", "-z", "--list"), self.remote))
+        inherited = list(self._transport(self._git("config", "-z", "--list"), "origin"))
+        if wanted[:len(inherited)] == inherited:
+            return wanted[len(inherited):]
+        wanted_keys = {key for key, _ in wanted}
+        if any(key not in wanted_keys and not self.RESETTABLE.fullmatch(key) for key, _ in inherited):
+            # A scratch-only conditional scalar cannot be unset at command scope.
+            raise OSError("scratch fetch inherits a transport setting absent from the clone; "
+                          "cannot safely replay configuration")
+        # Only the inherited keys need clearing. Preserve first-seen order and
+        # intentional repetitions in wanted; never deduplicate entries by value.
+        resets = dict.fromkeys(key for key, _ in inherited if self.RESETTABLE.fullmatch(key))
+        return [(key, "") for key in resets] + wanted
 
     def fetch(self, commit):
         """Fetch one commit and its trees; True only when Git reports success."""

@@ -688,6 +688,12 @@ public:
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
+    // Scenario/test-only clock priming; authority changes only when explicitly called.
+    bool PrimeRegionalStormEpochForScenario(RegionKey owner, std::uint64_t epoch);
+    // Const diagnostic of the persisted ambient sampling position.
+    [[nodiscard]] const Vec3& GetAmbientFieldAnchor() const {
+        return m_ambientFieldAnchor;
+    }
     // Session-lifetime executed ecology schedule trace; excluded from identity and saves.
     [[nodiscard]] std::uint64_t GetEcologyScheduleTraceHash() const;
     // Observational foliage preparation/publication counts; excluded from identity and saves.
