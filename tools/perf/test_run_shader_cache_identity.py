@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_shader_cache_identity as checker
@@ -96,8 +97,10 @@ class FakeClient:
         script = Path(command[command.index('--traversal') + 1]).read_text(encoding='utf-8')
         record = dict(schema=self.schema, adapter=ADAPTER)
         if self.schema == checker.BENCHMARK_SCHEMA:
-            record['workload'] = dict(kind='edit', script=script, expected_ticks=1800,
-                                      actual_ticks=1800)
+            workload = driver.Script(script.encode('utf-8'))
+            record['workload'] = dict(kind=workload.kind, script=script,
+                                      expected_ticks=workload.expected_ticks,
+                                      actual_ticks=workload.expected_ticks)
         Path(command[command.index('--render-benchmark') + 1]).write_text(
             json.dumps(record), encoding='utf-8')
         return 0, False
@@ -214,6 +217,118 @@ class DriverTest(unittest.TestCase):
                 self.assertIn('--hidden-window', step['command'])
                 self.assertIn('--no-audio', step['command'])
                 self.assertIn('--runtime-root', step['command'])
+
+    def test_only_menu_entry_preserves_the_gameplay_ui(self):
+        seen = set()
+        for fixture in driver.DEFAULT_TRAVERSAL.parent.glob('*.traversal'):
+            try:
+                script = driver.read_script(fixture)
+            except ValueError:
+                continue
+            with self.subTest(kind=script.kind):
+                seen.add(script.kind)
+                _, out, _ = self.run_main(FakeClient(), '--dry-run', '--traversal', str(fixture))
+                for line in out.splitlines():
+                    command = json.loads(line).get('command')
+                    if command:
+                        self.assertEqual('--no-ui' in command, script.kind != 'menu_entry')
+        self.assertEqual(seen, set(checker.WORKLOAD_KINDS))
+
+    def test_menu_entry_capture_uses_the_same_ui_flags_as_the_plan(self):
+        client = FakeClient()
+        fixture = driver.DEFAULT_TRAVERSAL.parent / 'menu-entry.traversal'
+        self.assertEqual(self.run_main(client, '--traversal', str(fixture))[0], 0)
+        for _, command, _, _ in client.calls:
+            self.assertNotIn('--no-ui', command)
+
+    def test_overlapping_run_refuses_before_touching_the_shared_cache(self):
+        # Pause at the last boundary before cache creation: the output is still empty
+        # on the old runner, allowing another invocation to pass its emptiness check.
+        nested = []
+
+        def before_cache(*args):
+            if not nested:
+                nested.append(None)
+                nested[0] = self.run_main(FakeClient(), '--no-check')[0]
+            return {}, dict(mode='flip', entries=[])
+
+        with mock.patch.object(driver, 'run_all', side_effect=before_cache):
+            self.assertEqual(self.run_main(FakeClient(), '--no-check')[0], 0)
+        self.assertEqual(nested, [2])
+
+    def test_existing_empty_output_is_accepted(self):
+        self.out.mkdir()
+        self.assertEqual(self.run_main(FakeClient())[0], 0)
+
+    def test_output_claim_errors_are_refused_without_starting_a_client(self):
+        client = FakeClient()
+        with mock.patch.object(driver.Path, 'mkdir', side_effect=PermissionError('denied')):
+            code, _, _ = self.run_main(client)
+        self.assertEqual(code, 2)
+        self.assertEqual(client.calls, [])
+
+    def test_exclusive_claim_refuses_a_race_after_the_empty_directory_check(self):
+        self.out.mkdir()
+        original_open = Path.open
+
+        def raced(path, *args, **kwargs):
+            if path.name == '.identity.lock':
+                raise FileExistsError('claimed concurrently')
+            return original_open(path, *args, **kwargs)
+
+        client = FakeClient()
+        with mock.patch.object(Path, 'open', raced):
+            self.assertEqual(self.run_main(client)[0], 2)
+        self.assertEqual(client.calls, [])
+
+    def test_claim_is_kept_after_failure_and_no_manifest_is_written(self):
+        client = FakeClient(fail_on='cold')
+        self.assertEqual(self.run_main(client)[0], 1)
+        self.assertFalse((self.out / 'identity.json').exists())
+        self.assertEqual(self.run_main(client)[0], 2)
+        self.assertEqual(len(client.calls), 1)
+
+    def test_output_scan_errors_are_refused_before_and_after_claiming(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    self.out.mkdir(exist_ok=True)
+                client = FakeClient()
+                with mock.patch.object(driver.os, 'scandir', side_effect=PermissionError('denied')):
+                    self.assertEqual(self.run_main(client)[0], 2)
+                self.assertEqual(client.calls, [])
+                self.assertFalse((self.out / 'identity.json').exists())
+
+    def test_output_populated_during_claim_is_refused(self):
+        original_open = Path.open
+
+        def changed(path, *args, **kwargs):
+            source = original_open(path, *args, **kwargs)
+            if path.name == '.identity.lock':
+                (path.parent / 'foreign').write_bytes(b'keep')
+            return source
+
+        client = FakeClient()
+        with mock.patch.object(Path, 'open', changed):
+            self.assertEqual(self.run_main(client)[0], 2)
+        self.assertEqual(client.calls, [])
+        self.assertEqual((self.out / 'foreign').read_bytes(), b'keep')
+
+    def test_timed_out_run_does_not_publish_a_manifest(self):
+        self.assertEqual(self.run_main(lambda *args: (0, True))[0], 1)
+        self.assertFalse((self.out / 'identity.json').exists())
+
+    def test_cache_read_failure_does_not_publish_a_manifest(self):
+        real_read = checker.read_regular
+
+        def denied(path, limit):
+            if path.suffix == '.lpb':
+                raise checker.InputError('cache unreadable')
+            return real_read(path, limit)
+
+        with mock.patch.object(checker, 'read_regular', side_effect=denied):
+            self.assertEqual(self.run_main(FakeClient())[0], 1)
+        self.assertFalse((self.out / 'identity.json').exists())
 
     def test_correct_run_passes_and_records_the_corruption(self):
         client = FakeClient()
@@ -387,6 +502,21 @@ class CorruptionTest(unittest.TestCase):
 
     def test_missing_cache_directory_has_no_entries(self):
         self.assertEqual(driver.corrupt_entries(self.cache / 'absent', 'flip', 1), [])
+
+    def test_scan_and_entry_size_caps_are_enforced_before_corruption(self):
+        before = {path.name: path.read_bytes() for path in self.cache.iterdir()}
+        with mock.patch.object(checker, 'MAX_ENTRIES', 2):
+            with self.assertRaisesRegex(ValueError, 'count cap'):
+                driver.corrupt_entries(self.cache, 'flip', 1)
+        with mock.patch.object(checker, 'MAX_ENTRY_BYTES', HEADER):
+            with self.assertRaises(checker.InputError):
+                driver.corrupt_entries(self.cache, 'flip', 1)
+        self.assertEqual({path.name: path.read_bytes() for path in self.cache.iterdir()}, before)
+
+    def test_nonregular_cache_entry_is_refused(self):
+        (self.cache / entry_name(10)).mkdir()
+        with self.assertRaisesRegex(ValueError, 'not a regular file'):
+            driver.corrupt_entries(self.cache, 'flip', 1)
 
 
 if __name__ == '__main__':
