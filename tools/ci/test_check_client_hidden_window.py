@@ -841,6 +841,86 @@ class HiddenWindowLintFollowUpTests(unittest.TestCase):
             [f"env -S './{APP} --title \"a b\" --hidden-window'", f"env -S './{APP} --hidden-window #--no-audio'"],
             [f"env -S './{APP} --title \"a --hidden-window\"'", f"env -S './{APP} --title \"a b'"])
 
+    def test_assignment_tracking_only_reads_assignment_positions(self):
+        for argument in ("client=other", "'client=other'", '"client=other"', "$client=other"):
+            for program in ("echo", "printf %s", "runner"):
+                with self.subTest(program=program, argument=argument):
+                    text = f'client=./{APP}\n{program} {argument}\n"$client" --no-audio\n'
+                    self.assertEqual(self.flagged(text), [3])
+                    self.assertEqual(self.flagged(text.replace("--no-audio", "--hidden-window")), [])
+        # Declaration operands assign, including quoted operands and options; other operands do not.
+        for declaration in ("export", "declare", "local", "readonly"):
+            with self.subTest(declaration=declaration):
+                self.assertEqual(self.flagged(f'{declaration} client=./{APP}\n"$client" --no-audio\n'), [2])
+                self.assertEqual(self.flagged(
+                    f'client=./{APP}\n{declaration} -- "client=other"\n"$client" --no-audio\n'), [])
+        self.assertEqual(self.flagged(f'first=other client=./{APP}\n"$first" --no-audio\n'), [])
+        self.assertEqual(self.flagged(f'client=./{APP} second=other\n"$client" --no-audio\n'), [2])
+        self.assertEqual(self.flagged(f"echo client=./{APP}\n\"$client\" --no-audio\n"), [])
+        self.assertEqual(self.flagged(f'"client=./{APP}"\n"$client" --no-audio\n'), [])
+        self.assertEqual(self.flagged(f'client=./{APP}\n"then" client=other\n"$client" --no-audio\n'), [3])
+        self.assertEqual(self.flagged(f'"export" client=./{APP}\n"$client" --no-audio\n'), [2])
+        marker = f"# {lint.EXEMPT}\n"
+        self.assertEqual(self.flagged(f'client=./{APP}\n{marker}echo client=other\n"$client" --no-audio\n'), [4])
+        self.assertEqual(self.flagged(
+            f'$client = "./{APP}"\nWrite-Output "$client=other"\n& $client --no-audio\n', "tools/x.ps1"), [3])
+        self.assertEqual(self.flagged(
+            f'Use `client=./{APP}`.\nPrint `echo client=other`.\nRun `"$client" --no-audio`.\n', "docs/a.md"), [3])
+        self.assertEqual(self.flagged(
+            f'Print `echo client=./{APP}`.\nRun `"$client" --no-audio`.\n', "docs/a.md"), [])
+        self.assertEqual(self.flagged(
+            f'client=./{APP}\n{marker}client=other\n"$client" --no-audio\n'), [])
+        for declaration in ("export", "declare", "local", "readonly"):
+            self.assertEqual(self.flagged(
+                f'client=./{APP}\n{declaration} -p client\n"$client" --no-audio\n'), [3])
+
+    def test_env_split_payload_precedes_trailing_text_and_lookup_programs(self):
+        for option in ("-S", "--split-string", "--split-string=", "-iS"):
+            for tail in ("echo", "printf", "command -v", "sudo -l", "env --version"):
+                separator = "" if option.endswith("=") else " "
+                command = f"env {option}{separator}'./{APP} --render-benchmark' {tail}"
+                with self.subTest(command=command):
+                    self.check([command + " --hidden-window"], [command])
+        self.check(
+            [f"env -S 'echo' ./{APP} --no-audio", f"env -S 'command -v' ./{APP}",
+             f"command -v env -S './{APP}'", f"env --version -S './{APP}'",
+             f"env -S 'env -S \"echo\"' ./{APP}"],
+            [f"sudo env -S './{APP} --render-benchmark' echo",
+             f"env -S 'env -S \"./{APP} --no-audio\"' echo",
+             f"env -S 'A=b ./{APP} --no-audio' echo",
+             f"env -S './{APP}' echo", f"env -S 'nice ./{APP}' echo"])
+        self.assertEqual(self.flagged(f'client=./{APP}\nenv -S \'"$client" --no-audio\' echo\n'), [2])
+        self.check([f"env -S '' echo ./{APP}", f"env -S '# empty' echo ./{APP}"],
+                   [f'env -S \'./{APP} --hidden-window\' "unfinished'])
+
+    def test_nested_substitution_keeps_the_surrounding_word_open(self):
+        for word in ("$(printf capture)#1", "$(printf capture)$(printf suffix)#1", "''#1", '""#1'):
+            command = f'./{APP} --render-benchmark "$(printf %s {word}).json"'
+            with self.subTest(word=word):
+                self.check([command + " --hidden-window"], [command])
+        # Whitespace and operators close a word, so comments still hide their parentheses.
+        for separator in (" ", ";", "|", "&&"):
+            command = f'./{APP} --title "$(printf %s $(printf capture){separator}# )\n echo x)"'
+            with self.subTest(separator=separator):
+                self.assertFalse(lint._launches(command + " --hidden-window", set()))
+                self.assertTrue(lint._launches(command, set()))
+        self.check([], [f'./{APP} --hidden-window "$(printf %s $(printf capture)#1"'])
+
+    def test_env_single_quotes_honour_escaped_apostrophes_and_backslashes(self):
+        for quoted, expected in ((r"'it\'s.json'", "it's.json"), (r"'capture\\'", "capture\\"),
+                                 (r"'a\nb\_c\c'", r"a\nb\_c\c"), ("''", "")):
+            with self.subTest(quoted=quoted):
+                self.assertEqual(lint._env_split_words(quoted), ([expected], True))
+                # PowerShell preserves these backslashes; POSIX removes one layer inside double quotes.
+                for name, payload in (("tools/x.ps1", quoted), ("tools/x.sh", quoted.replace("\\", "\\\\"))):
+                    command = f'env -S "./{APP} --render-benchmark {payload} --hidden-window"'
+                    self.check([command], [command.replace(" --hidden-window", "")], name)
+        self.check([f'env -S "./{APP} --render-benchmark \'it\\\'s.json\' --hidden-window"'], [])
+        for invalid in ("'unfinished", "'trailing\\", r"'escaped\'", "\\"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(lint._env_split_words(invalid)[1])
+        self.check([], [f'env -S "./{APP} --render-benchmark \'unfinished --hidden-window"'])
+
     def test_ssh_clustered_options_consume_their_separate_values(self):
         self.check(
             [f"ssh -tp 22 host ./{APP} --hidden-window", f"ssh -tp22 host ./{APP} --no-audio --hidden-window",
