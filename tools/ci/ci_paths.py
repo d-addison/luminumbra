@@ -133,6 +133,7 @@ PYTHON_TESTS = (
     "tools/perf/test_render_budget.py",
     "tools/perf/test_render_contract.py",
     "tools/perf/test_far_budget.py",
+    "tools/perf/test_far_budget_world_specs.py",
     "tools/perf/test_run_far_budget.py",
     "tools/perf/test_render_runner_evidence.py",
     "tools/perf/test_render_crash_capture.py",
