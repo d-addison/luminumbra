@@ -20,6 +20,8 @@ from test_sim_budget_gate import write_capture
 from test_fixture_hash import directory_link, remove_directory_link
 # Run the device-free log contracts in this CI-registered suite too.
 from test_render_runner import RenderRunnerLogTests
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 class DeferredStackEvidenceTests(unittest.TestCase):
@@ -156,7 +158,7 @@ class DeferredStackEvidenceTests(unittest.TestCase):
                     result = subprocess.run(
                         [sys.executable, '-I', '-B', '-c',
                          'import sys; sys.stdout.buffer.write(b"x" * int(sys.argv[1]))', str(count)],
-                        stdout=output, stderr=subprocess.STDOUT, timeout=5, check=False)
+                        stdout=output, stderr=subprocess.STDOUT, timeout=HANG_GUARD_SECONDS, check=False)
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(log.read_bytes(), b'x' * min(count, 256))
                 self.assertEqual(receipt['log_truncated'], count > 256)

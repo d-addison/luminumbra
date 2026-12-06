@@ -17,6 +17,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_v03_receipt as tool
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 REQUIRED = [
     "render_qualification",
@@ -854,7 +855,7 @@ class FarBudgetReceiptContract(unittest.TestCase):
             self.assertNotEqual(code, tool.EXIT_PASS, out + err)
         result = subprocess.run([sys.executable, "-I", "-B", str(Path(tool.__file__)),
                                  str(receipt_path), "--require-version", "v0.3.2"],
-                                cwd=self.root, capture_output=True, text=True, timeout=5)
+                                cwd=self.root, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, tool.EXIT_FAIL, result.stderr)
 
     def test_invalid_or_unreadable_source_becomes_failed_verdict(self):
