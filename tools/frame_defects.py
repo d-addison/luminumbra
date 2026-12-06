@@ -498,10 +498,25 @@ def compare_wedge_reports(report_a, report_b):
     The same wedge box in the lit capture and in a depth/normal debug-view capture
     means the geometry is missing (a culling/draw hole); a wedge only in the lit
     capture is shading. Returns [{frame, a_bbox, b_bbox, iou}] for frames where either
-    report has a wedge."""
+    report has a wedge.
+
+    Raises ValueError when the reports differ in frame count or a frame has no
+    edge_black_bbox measurement (None means measured, no wedge): treating a missing
+    measurement as "no wedge" would report a clean comparison for reports that were
+    never measured."""
+    frames_a, frames_b = report_a.get("frames"), report_b.get("frames")
+    if not isinstance(frames_a, list) or not isinstance(frames_b, list):
+        raise ValueError("both reports need a frames list")
+    if len(frames_a) != len(frames_b):
+        raise ValueError(f"frame counts differ: {len(frames_a)} vs {len(frames_b)}")
+    for label, frames in (("A", frames_a), ("B", frames_b)):
+        missing = [i for i, frame in enumerate(frames)
+                   if not isinstance(frame, dict) or "edge_black_bbox" not in frame]
+        if missing:
+            raise ValueError(f"report {label} frames {missing[:5]} have no edge_black_bbox measurement")
     rows = []
-    for index, (fa, fb) in enumerate(zip(report_a["frames"], report_b["frames"])):
-        a, b = fa.get("edge_black_bbox"), fb.get("edge_black_bbox")
+    for index, (fa, fb) in enumerate(zip(frames_a, frames_b)):
+        a, b = fa["edge_black_bbox"], fb["edge_black_bbox"]
         if a or b:
             rows.append({"frame": index, "a_bbox": a, "b_bbox": b, "iou": bbox_iou(a, b)})
     return rows
@@ -516,8 +531,12 @@ def main(argv=None):
         cmp_parser.add_argument("report_a", type=Path)
         cmp_parser.add_argument("report_b", type=Path)
         opts = cmp_parser.parse_args(argv[1:])
-        rows = compare_wedge_reports(json.loads(opts.report_a.read_text(encoding="utf-8")),
-                                     json.loads(opts.report_b.read_text(encoding="utf-8")))
+        try:
+            rows = compare_wedge_reports(json.loads(opts.report_a.read_text(encoding="utf-8")),
+                                         json.loads(opts.report_b.read_text(encoding="utf-8")))
+        except (ValueError, AttributeError) as exc:
+            print(f"frame_defects compare: {exc}", file=sys.stderr)
+            return 2
         for row in rows:
             print(json.dumps(row, sort_keys=True))
         return 0

@@ -357,6 +357,26 @@ class PlumbingTests(unittest.TestCase):
                 self.assertEqual(fd.main(["compare", str(Path(tmp)/"a.json"), str(Path(tmp)/"b.json")]), 0)
             self.assertEqual([json.loads(line)["frame"] for line in out.getvalue().splitlines()], [1, 2])
 
+    def test_compare_refuses_unmeasured_or_mismatched_reports(self):
+        measured = {"frames": [{"edge_black_bbox": None}, {"edge_black_bbox": [430, 100, 479, 180]}]}
+        unmeasured = {"frames": [{"file": "a.png"}, {"file": "b.png"}]}
+        with self.assertRaises(ValueError):
+            fd.compare_wedge_reports(measured, unmeasured)
+        with self.assertRaises(ValueError):
+            fd.compare_wedge_reports(unmeasured, measured)
+        with self.assertRaises(ValueError):
+            fd.compare_wedge_reports(measured, {"frames": measured["frames"][:1]})
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, report in (("a.json", measured), ("b.json", unmeasured)):
+                (Path(tmp)/name).write_text(json.dumps(report), encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(fd.main(["compare", str(Path(tmp)/"a.json"), str(Path(tmp)/"b.json")]), 2)
+            self.assertIn("edge_black_bbox", err.getvalue())
+
     def test_rejects_bad_shapes(self):
         with self.assertRaises(ValueError):
             fd.prepare(np.zeros((10, 10)))
