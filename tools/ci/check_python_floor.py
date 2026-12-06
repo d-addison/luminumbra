@@ -359,7 +359,7 @@ class Scanner(ast.NodeVisitor):
             kind = guard[0]
             if kind == "ver" and guard[1] >= version:
                 return True
-            if kind == "try":
+            if kind == "try" and guard[1] & self.failure_handlers(base, is_import):
                 return True
             if kind == "tc" and is_import:
                 return True
@@ -438,6 +438,15 @@ class Scanner(ast.NodeVisitor):
             self.with_guards(list(pushed), [value])
             pushed.extend(guards_from_test(value, is_and))
 
+    @staticmethod
+    def failure_handlers(base: str | None, is_import: bool) -> set[str]:
+        """Handlers that catch the error a missing API raises: a missing module raises ModuleNotFoundError,
+        a missing name in an existing module ImportError, a missing attribute AttributeError and a missing
+        builtin NameError."""
+        if is_import:
+            return {"ImportError"} if base is not None else {"ImportError", "ModuleNotFoundError"}
+        return {"AttributeError"} if base is not None else {"NameError"}
+
     def handler_names(self, handler: ast.ExceptHandler) -> set[str]:
         if handler.type is None:
             return set()
@@ -445,8 +454,8 @@ class Scanner(ast.NodeVisitor):
         return {n.id for n in nodes if isinstance(n, ast.Name)}
 
     def visit_Try(self, node: ast.Try) -> None:
-        catches = any(self.handler_names(handler) & CATCHES for handler in node.handlers)
-        self.with_guards([("try",)] if catches else [], node.body, block=True)
+        catches = frozenset().union(*(self.handler_names(handler) & CATCHES for handler in node.handlers))
+        self.with_guards([("try", catches)] if catches else [], node.body, block=True)
         for handler in node.handlers:
             self.visit(handler)
         self.visit_block(node.orelse)

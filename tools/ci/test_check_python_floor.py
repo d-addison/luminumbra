@@ -271,11 +271,23 @@ class GuardFormTests(unittest.TestCase):
     def test_try_except_import_error(self):
         self.assert_pair("import tomllib\n",
                          "try:\n    import tomllib\nexcept ImportError:\n    tomllib = None\n")
-        for name in ("ModuleNotFoundError", "AttributeError", "(ValueError, ImportError)"):
+        for name in ("ModuleNotFoundError", "(ValueError, ImportError)"):
             with self.subTest(handler=name):
                 self.assertEqual(scan(f"try:\n    import tomllib\nexcept {name}:\n    tomllib = None\n"), [])
         self.assertEqual(scan("import sys\ntry:\n    x = sys.flags.safe_path\nexcept AttributeError:\n    x = False\n"), [])
         self.assertEqual(scan("try:\n    raise ExceptionGroup('x', [])\nexcept NameError:\n    pass\n"), [])
+
+    def test_try_handler_must_catch_the_failure_of_the_guarded_lookup(self):
+        # A missing attribute raises AttributeError, a missing module ModuleNotFoundError, a missing name in an
+        # existing module ImportError and a missing builtin NameError; any other listed handler is no guard.
+        self.assertEqual(len(scan("import sys\ntry:\n    x = sys.flags.safe_path\nexcept ImportError:\n"
+                                  "    x = False\n")), 1)
+        self.assertEqual(len(scan("try:\n    import tomllib\nexcept AttributeError:\n    tomllib = None\n")), 1)
+        self.assertEqual(len(scan("try:\n    from math import cbrt\nexcept ModuleNotFoundError:\n    pass\n")), 1)
+        self.assertEqual(scan("try:\n    from math import cbrt\nexcept ImportError:\n    pass\n"), [])
+        self.assertEqual(len(scan("try:\n    raise ExceptionGroup('x', [])\nexcept AttributeError:\n    pass\n")), 1)
+        self.assertEqual(scan("import sys\ntry:\n    x = sys.flags.safe_path\nexcept (ImportError, AttributeError):\n"
+                              "    x = False\n"), [])
 
     def test_try_guard_needs_a_matching_handler_and_covers_only_the_body(self):
         self.assertEqual(len(scan("try:\n    import tomllib\nexcept ValueError:\n    pass\n")), 1)
