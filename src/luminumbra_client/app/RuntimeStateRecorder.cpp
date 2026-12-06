@@ -621,6 +621,28 @@ void RuntimeScenarioFrameRecorder::record_frame(
     m_samples.push_back(sample);
 }
 
+namespace {
+
+// Flushes and closes an artifact stream, reporting a write or close failure that
+// would otherwise leave a truncated file behind while the caller reports success.
+bool FinishArtifactStream(std::ofstream& output,
+                          const std::filesystem::path& path,
+                          const char* description) {
+    output.flush();
+    if (!output) {
+        LUMINUMBRA_CORE_ERROR("Failed to write {}: {}", description, path.string());
+        return false;
+    }
+    output.close();
+    if (!output) {
+        LUMINUMBRA_CORE_ERROR("Failed to close {}: {}", description, path.string());
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 bool RuntimeScenarioFrameRecorder::write_artifacts() const {
     if (!m_enabled) {
         return true;
@@ -691,7 +713,7 @@ bool RuntimeScenarioFrameRecorder::write_json(const std::filesystem::path& path)
         return false;
     }
     output << std::setw(2) << artifact << '\n';
-    return true;
+    return FinishArtifactStream(output, path, "runtime frame JSON");
 }
 
 bool RuntimeScenarioFrameRecorder::write_csv(const std::filesystem::path& path) const {
@@ -730,7 +752,7 @@ bool RuntimeScenarioFrameRecorder::write_csv(const std::filesystem::path& path) 
                << sample.far_snapshot_bytes_copied << ',' << sample.far_integration_uploads_deferred
                << '\n';
     }
-    return true;
+    return FinishArtifactStream(output, path, "runtime frame CSV");
 }
 
 RuntimeBootMetricsRecorder::RuntimeBootMetricsRecorder(bool enabled,
@@ -983,7 +1005,7 @@ bool RuntimeBootMetricsRecorder::write_json(const std::filesystem::path& path) c
         output << "}\n";
     }
     output << "}\n";
-    return true;
+    return FinishArtifactStream(output, path, "runtime boot metrics JSON");
 }
 
 bool RuntimeBootMetricsRecorder::write_csv(const std::filesystem::path& path) const {
@@ -1013,7 +1035,7 @@ bool RuntimeBootMetricsRecorder::write_csv(const std::filesystem::path& path) co
                << frame.water_slots_created << ',' << frame.water_slots_reused << ','
                << frame.water_slots_grown << ',' << frame.water_upload_failures << '\n';
     }
-    return true;
+    return FinishArtifactStream(output, path, "runtime boot metrics CSV");
 }
 
 } // namespace Luminumbra::Client::App

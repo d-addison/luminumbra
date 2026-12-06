@@ -316,6 +316,7 @@ add_executable(common_tests
     common/FarVolumeRuntime_test.cpp
     common/FarVolumeTierMemory_test.cpp
     rendering/FarWorldWaterMesh_test.cpp
+    rendering/FarTileVertex_test.cpp
     rendering/FarVolumeRenderMesh_test.cpp
     rendering/NearTerrainRefinement_test.cpp
     rendering/FarVolumeBuildQueue_test.cpp
@@ -495,6 +496,7 @@ target_include_directories(common_tests PRIVATE
 )
 
 target_link_libraries(common_tests PRIVATE
+    meshoptimizer
     gtest_main
     luminumbra_common
     luminumbra_save_fixture_support
@@ -821,6 +823,7 @@ add_executable(render_smoke_test
     ${GPU_FRAME_ARENA_TEST_SOURCES}
     rendering/diagnostic_attribution_test.cpp
     rendering/RuntimeBootShaderCache_test.cpp
+    rendering/RuntimeRecorderArtifactWrite_test.cpp
     rendering/render_smoke_test.cpp
     rendering/FarWorldLegacyIsolation_test.cpp
     rendering/FarWorldShadow_test.cpp

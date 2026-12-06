@@ -494,7 +494,19 @@ class VerifyReleaseTests(unittest.TestCase):
         lookup = ["git", "--no-replace-objects", "show", "-s", "--format=%ct", COMMIT]
         run.assert_any_call(lookup, cwd=Path(self.tmp.name).resolve())
         self.assertIn(verifier.cmd_validate_sbom(sys.executable, self.out / SPDX, self.out / ARCHIVE,
-                                                COMMIT_EPOCH), runner.calls)
+                                                COMMIT_EPOCH, VERSION), runner.calls)
+
+    def test_validator_package_identity_comes_from_the_tag_not_the_inventory(self) -> None:
+        command = verifier.cmd_validate_sbom(sys.executable, self.out / SPDX, self.out / ARCHIVE,
+                                             COMMIT_EPOCH, VERSION)
+        self.assertEqual(command[command.index("--package-name") + 1], "luminumbra-source")
+        self.assertEqual(command[command.index("--package-version") + 1], VERSION)
+        args = verifier.parse_args(["--repo", REPO, "--tag", "v1.2.3", "--expected-commit", COMMIT,
+                                    "--out", str(self.out)])
+        plan = verifier.plan_commands(args)
+        planned = [cmd for cmd in plan if len(cmd) > 1 and Path(cmd[1]).name == "validate_sbom.py"]
+        self.assertEqual(len(planned), 1)
+        self.assertEqual(planned[0][planned[0].index("--package-version") + 1], "1.2.3")
 
     def test_epoch_lookup_failure_or_invalid_output_fails_sbom_validation(self) -> None:
         for answer in ((1, "", "lookup failed"), (0, "not an integer\n", ""),
@@ -519,7 +531,7 @@ class VerifyReleaseTests(unittest.TestCase):
                 results = {c.name: c for c in verifier.run_checks(args, runner)[0]}
                 self.assertEqual(results["sbom-validation"].status, "PASS")
                 self.assertIn(verifier.cmd_validate_sbom(sys.executable, self.out / SPDX, self.out / ARCHIVE,
-                                                        expected), runner.calls)
+                                                        expected, VERSION), runner.calls)
 
     def test_dry_run_contains_epoch_lookup_and_validator_argument(self) -> None:
         args = verifier.parse_args([
@@ -527,7 +539,7 @@ class VerifyReleaseTests(unittest.TestCase):
         plan = verifier.plan_commands(args)
         self.assertIn(["git", "--no-replace-objects", "show", "-s", "--format=%ct", COMMIT], plan)
         self.assertIn(verifier.cmd_validate_sbom(args.python or sys.executable, self.out / SPDX,
-                                                self.out / ARCHIVE, "<commit-epoch>"), plan)
+                                                self.out / ARCHIVE, "<commit-epoch>", VERSION), plan)
 
     def test_dry_run_plan_executes_nothing(self) -> None:
         args = verifier.parse_args([
