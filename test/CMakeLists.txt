@@ -520,6 +520,10 @@ add_executable(active_region_tour tools/ActiveRegionTour.cpp ../tools/active_reg
 target_include_directories(active_region_tour PRIVATE ../src)
 target_compile_definitions(active_region_tour PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(active_region_tour PRIVATE gtest luminumbra_common)
+if(MINGW)
+    # The tour defines only wmain on Windows; MinGW needs the Unicode CRT startup to link it.
+    target_link_options(active_region_tour PRIVATE -municode)
+endif()
 luminumbra_configure_first_party_target(active_region_tour)
 
 # Frozen-water rendering exercises the client bridge and mesh implementation.
