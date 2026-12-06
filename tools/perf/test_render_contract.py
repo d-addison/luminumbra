@@ -2042,5 +2042,45 @@ class ScriptedWorkloadTests(unittest.TestCase):
         self.assertEqual(render_budget.evaluate(data)['workload_kind'], 'menu_entry')
 
 
+
+class PresetContractTests(unittest.TestCase):
+    def test_optional_v3_preset_fields_accept_old_and_bind_new(self):
+        data = artifact()
+        contract.validate(data, QUALIFIED)
+        for preset in ('low', 'medium', 'high', 'ultra'):
+            data['settings'].update(graphics_preset=preset, graphics_preset_status='named')
+            data['settings']['effective_render']['graphics'] = {'base_preset': preset, 'preset_revision': 4}
+            contract.validate(data, QUALIFIED)
+        for mutation in (lambda d: d['settings'].update(graphics_preset=''),
+                         lambda d: d['settings'].update(graphics_preset=1),
+                         lambda d: d['settings'].update(graphics_preset_status='detected'),
+                         lambda d: d['settings'].pop('graphics_preset_status'),
+                         lambda d: d['settings']['effective_render']['graphics'].update(base_preset='low'),
+                         lambda d: d['settings']['effective_render'].pop('graphics')):
+            changed = copy.deepcopy(data)
+            mutation(changed)
+            with self.assertRaisesRegex(ValueError, 'graphics_preset'):
+                contract.validate(changed, QUALIFIED)
+
+    def test_shared_v3_capture_block_records_preset_before_v4_identity(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / 'src/luminumbra_client/main_client.cpp').read_text(encoding='utf-8')
+        start = source.index('if (benchmark_v3) {\n                    benchmark_queries->drain();')
+        end = source.index('if (benchmark_v4) {', start)
+        shared = source[start:end]
+        for assignment in ('j["settings"]["graphics_preset"] =',
+                           'j["settings"]["graphics_preset_status"] = "named";',
+                           'j["settings"]["effective_render"]["graphics"] ='):
+            self.assertEqual(source.count(assignment), 1)
+            self.assertIn(assignment, shared)
+        self.assertIn('GraphicsPresetName(resolved_graphics.base_preset)', shared)
+        self.assertIn('Measurement::graphics_configuration(graphics_state.Settings(),', shared)
+        self.assertIn('const bool benchmark_v3 = benchmark_schema == "v3" || benchmark_v4;', source)
+        loader = (root / 'src/luminumbra_common/core/SystemConfig.cpp').read_text(encoding='utf-8')
+        self.assertIn('ParseUserSection(data, candidate);', loader)
+        self.assertIn('if (!ParseGraphicsSection(data, candidate, legacy, error))', loader)
+        self.assertIn('.needs_first_launch_detection = false,', loader)
+
+
 if __name__ == '__main__':
     unittest.main()
