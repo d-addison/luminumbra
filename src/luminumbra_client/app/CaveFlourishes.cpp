@@ -1,5 +1,6 @@
 #include "app/CaveFlourishes.h"
 
+#include "app/BackgroundWorldScanState.h"
 #include "core/Log.h"
 #include "debug/DebugCamera.h" // deterministic feature locator (--debug-goto cave|doline)
 #include "luminumbra_common/components/CoreComponents.h"
@@ -8,7 +9,6 @@
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
 
-#include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -28,37 +28,6 @@ namespace Luminumbra::Client::App {
 // polls the handle and creates the point-light entities when the batch lands.
 // TEARDOWN CONTRACT: the jobs hold a raw SHIELD_WorldSystem* — every world
 // transition MUST wait for the scan first; discard results only after adoption.
-struct BackgroundWorldScan {
-    const void* world = nullptr; // identity guard: consume only for the world scanned
-    Luminumbra::Systems::SHIELD_WorldSystem::SurfaceBreakInfo doline;
-    float doline_surface_h = 0.0f;
-    std::optional<Luminumbra::Debug::DebugCamPose> hero;
-    std::array<std::optional<glm::vec3>, 25> anchor_caves; // one slot per anchor (disjoint writes)
-};
-struct BackgroundWorldScanState {
-    std::shared_ptr<BackgroundWorldScan> scan; // null = idle/consumed
-    Luminumbra::JobHandle handle;
-};
-
-BackgroundWorldScanState& GetBackgroundWorldScanState() {
-    static BackgroundWorldScanState state;
-    return state;
-}
-
-void WaitForBackgroundWorldScan(Luminumbra::JobSystem& jobs) {
-    auto& state = GetBackgroundWorldScanState();
-    if (state.handle.counter) {
-        jobs.wait(state.handle);
-    }
-    state.handle = {};
-}
-
-void DrainBackgroundWorldScan(Luminumbra::JobSystem& jobs) {
-    WaitForBackgroundWorldScan(jobs);
-    auto& state = GetBackgroundWorldScanState();
-    state.scan.reset();
-}
-
 // The body below is the frame loop's flourish region, moved verbatim; only
 // the former globals now come in through the context and parameters.
 void UpdateCaveFlourishes(ClientAppContext& app,
@@ -84,12 +53,10 @@ void UpdateCaveFlourishes(ClientAppContext& app,
     // cave anchors + hero call) as ONE background job batch instead of the
     // old frame-2 inline walk (6m25s main-thread in debug, est. 10-25 s
     // release). Pure deterministic SDF reads — the same sampling the meshing
-    // workers already run concurrently. Process-once, matching the old
-    // statics' behavior. Every world transition drains the handle first
+    // workers already run concurrently. Dispatched once per world;
+    // every world transition drains the handle before re-arming the claim
     // (DrainBackgroundWorldScan), so the raw fws capture can never dangle.
-    static bool s_backgroundWorldScanDispatched = false;
-    if (!s_backgroundWorldScanDispatched && fws && !headless_automation) {
-        s_backgroundWorldScanDispatched = true;
+    if (fws && !headless_automation && background_scan.TryClaimDispatch()) {
         auto scan = std::make_shared<BackgroundWorldScan>();
         scan->world = fws;
         const auto& sp = gameSession.GetMetadata().spawnPoint;
