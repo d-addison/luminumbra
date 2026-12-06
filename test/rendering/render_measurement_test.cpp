@@ -339,6 +339,31 @@ void workload_definitions() {
             Traversal::read(input);
         });
     }
+    {
+        const auto recipe = fixture("far-edited.traversal");
+        std::istringstream input(recipe);
+        const auto sequence = Traversal::read(input);
+        require(sequence.kind == "edit" && sequence.actions.size() == 34);
+        require(sequence.actions.front().name == "dig" && sequence.actions.back().name == "fill");
+        for (const auto& [before, after] :
+             std::vector<std::pair<std::string, std::string>>{{"action 40 dig", "action 0 dig"},
+                                                              {"action 40 dig", "action 40 save"},
+                                                              {"action 80 dig", "action 40 dig"},
+                                                              {"8 64 8 5", "8 64 8 17"}}) {
+            auto malformed = recipe;
+            const auto offset = malformed.find(before);
+            require(offset != std::string::npos);
+            malformed.replace(offset, before.size(), after);
+            refuses([&] {
+                std::istringstream rejected(malformed);
+                Traversal::read(rejected);
+            });
+        }
+        refuses([&] {
+            std::istringstream empty(recipe.substr(0, recipe.find("actions ")) + "actions 0\n");
+            Traversal::read(empty);
+        });
+    }
     const auto source = fixture("edit.traversal");
     const std::vector<std::pair<std::string, std::string>> replacements = {
         {"workload edit", "workload unknown"},
@@ -985,6 +1010,68 @@ std::array<std::string, 6> timing_summary_cells(const std::string& csv, std::str
         return cells;
     }
     throw std::runtime_error("missing timing summary pass");
+}
+
+// A query ring backend with a configurable timestamp width. Every stamp advances the counter by
+// one millisecond of ticks and wraps modulo 2^bits. WidthlessWrapQueries models a backend with
+// no counter_bits() hook at all.
+struct WrapQueryState {
+    std::uint32_t next_id = 0;
+    std::uint64_t clock = 0;
+    unsigned bits = 64;
+    bool raw_results = false;
+    std::map<std::uint32_t, std::uint64_t> timestamps;
+};
+struct WrapQueriesBase {
+    std::shared_ptr<WrapQueryState> state;
+    bool supported() const {
+        return true;
+    }
+    void create(std::uint32_t* ids, std::size_t count) const {
+        for (std::size_t i = 0; i < count; ++i)
+            ids[i] = ++state->next_id;
+    }
+    void destroy(const std::uint32_t*, std::size_t) const {}
+    void stamp(std::uint32_t id) const {
+        state->clock += 1000000;
+        state->timestamps[id] = state->raw_results || state->bits >= 64
+                                    ? state->clock
+                                    : state->clock & ((std::uint64_t{1} << state->bits) - 1);
+    }
+    bool available(std::uint32_t) const {
+        return true;
+    }
+    std::uint64_t result(std::uint32_t id) const {
+        return state->timestamps.at(id);
+    }
+};
+struct WrapQueries : WrapQueriesBase {
+    unsigned counter_bits() const {
+        return state->bits;
+    }
+};
+using WidthlessWrapQueries = WrapQueriesBase;
+
+// One frame with a whole-frame interval and a pass interval, then drained. The counter starts at
+// `start_clock`, so a start just below the width's wrap point makes the frame cross the wrap.
+template<class Queries>
+SampleRing
+run_query_ring_frame(unsigned bits, std::uint64_t start_clock, bool raw_results = false) {
+    auto state = std::make_shared<WrapQueryState>();
+    state->bits = bits;
+    state->clock = start_clock;
+    state->raw_results = raw_results;
+    SampleRing samples(1);
+    GpuQueryRing<Queries> queries(samples, Queries{{state}});
+    queries.initialize();
+    samples.append(7);
+    queries.begin_frame(7);
+    queries.begin_pass(1);
+    queries.end_pass(1);
+    queries.end_frame();
+    queries.drain();
+    queries.shutdown();
+    return samples;
 }
 } // namespace
 
@@ -1931,4 +2018,58 @@ TEST(GpuPassTiming, RecorderReportsOpenAndSummaryFailures) {
     std::filesystem::create_directory(logs / "gpu-pass-timing-summary.csv");
     EXPECT_FALSE(recorder.finish());
     EXPECT_FALSE(recorder.finish());
+}
+
+TEST(GpuQueryRingWidth, IntervalsAcrossNarrowCounterWrapAreProduced) {
+    constexpr std::uint64_t kWrap32 = std::uint64_t{1} << 32;
+    // Stamps land at wrap-1.5ms, wrap-0.5ms, wrap+0.5ms, wrap+1.5ms: the pass and the frame both
+    // cross the 32-bit wrap.
+    auto samples = run_query_ring_frame<WrapQueries>(32, kWrap32 - 2500000);
+    const auto& sample = samples.at(7);
+    ASSERT_TRUE(sample.gpu.has_value());
+    EXPECT_DOUBLE_EQ(sample.gpu.value_or(-1.0), 3.0);
+    ASSERT_TRUE(sample.passes[1].has_value());
+    EXPECT_DOUBLE_EQ(sample.passes[1].value_or(-1.0), 1.0);
+    ASSERT_TRUE(sample.passSum.has_value());
+    EXPECT_DOUBLE_EQ(sample.passSum.value_or(-1.0), 1.0);
+    // A 30-bit counter wraps the same way.
+    auto narrow = run_query_ring_frame<WrapQueries>(30, (std::uint64_t{1} << 30) - 2500000);
+    ASSERT_TRUE(narrow.at(7).gpu.has_value());
+    EXPECT_DOUBLE_EQ(narrow.at(7).gpu.value_or(-1.0), 3.0);
+    ASSERT_TRUE(narrow.at(7).passSum.has_value());
+}
+
+TEST(GpuQueryRingWidth, NonWrappingIntervalsAreUnchangedAtEveryWidth) {
+    for (const unsigned bits : {30u, 32u, 48u, 64u}) {
+        auto samples = run_query_ring_frame<WrapQueries>(bits, 0);
+        const auto& sample = samples.at(7);
+        ASSERT_TRUE(sample.gpu.has_value()) << bits;
+        EXPECT_DOUBLE_EQ(sample.gpu.value_or(-1.0), 3.0) << bits;
+        ASSERT_TRUE(sample.passSum.has_value()) << bits;
+        EXPECT_DOUBLE_EQ(sample.passSum.value_or(-1.0), 1.0) << bits;
+    }
+}
+
+TEST(GpuQueryRingWidth, UnknownWidthKeepsTheNonWrappingRule) {
+    constexpr std::uint64_t kWrap32 = std::uint64_t{1} << 32;
+    // A backend with no counter_bits() hook assumes no wrap: a plain pair still works...
+    auto plain = run_query_ring_frame<WidthlessWrapQueries>(64, 0);
+    ASSERT_TRUE(plain.at(7).gpu.has_value());
+    EXPECT_DOUBLE_EQ(plain.at(7).gpu.value_or(-1.0), 3.0);
+    ASSERT_TRUE(plain.at(7).passSum.has_value());
+    // ...and a reversed pair is unavailable, never a wrap.
+    auto wrapped = run_query_ring_frame<WidthlessWrapQueries>(32, kWrap32 - 2500000);
+    EXPECT_FALSE(wrapped.at(7).gpu.has_value());
+    EXPECT_FALSE(wrapped.at(7).passSum.has_value());
+    // A backend that reports width zero has no usable counter: every interval is unavailable.
+    auto zero = run_query_ring_frame<WrapQueries>(0, 0);
+    EXPECT_FALSE(zero.at(7).gpu.has_value());
+    EXPECT_FALSE(zero.at(7).passSum.has_value());
+}
+
+TEST(GpuQueryRingWidth, OutOfWidthResultsStayUnavailable) {
+    // Results wider than the advertised counter are not trusted, so no interval is produced.
+    auto wide = run_query_ring_frame<WrapQueries>(30, (std::uint64_t{1} << 30) - 2500000, true);
+    EXPECT_FALSE(wide.at(7).gpu.has_value());
+    EXPECT_FALSE(wide.at(7).passSum.has_value());
 }

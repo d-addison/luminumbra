@@ -629,6 +629,262 @@ class RepositoryTests(unittest.TestCase):
             self.assertTrue(set(local) <= set(gate.local_environment_names(refresh=True)))
         self.assertTrue(set(local) <= set(gate.local_environment_names(refresh=True)))
 
+    def scratch_view(self, clone, remote="origin", **queries):
+        """Fetch through the checker and report what Git sees in its scratch repository.
+
+        Each query is a git config argument tuple, run with the exact environment,
+        injected configuration and working directory of the scratch fetch.
+        """
+        seen = {}
+        real = gate.git
+
+        def spy(root, *arguments, **options):
+            if arguments and arguments[0] == "fetch":
+                for name, query in queries.items():
+                    reply = real(root, *query, **options)
+                    seen[name] = (reply.returncode, reply.stdout.decode().splitlines())
+            return real(root, *arguments, **options)
+
+        with mock.patch.object(gate, "git", side_effect=spy):
+            self.assertEqual(gate.check(clone, fetch_missing=True, remote=remote), [])
+        self.assertEqual(sorted(seen), sorted(queries))
+        return seen
+
+    def test_valueless_boolean_settings_are_forwarded_as_true(self):
+        clone = self.shallow_clone()
+        with (clone / ".git" / "config").open("a", encoding="utf-8") as config:
+            config.write("[http]\n\tsslVerify\n\tproxy =\n")
+        seen = self.scratch_view(clone, verify=("config", "--type=bool", "--get", "http.sslverify"),
+                                 proxy=("config", "--get", "http.proxy"))
+        self.assertEqual(seen["verify"], (0, ["true"]))
+        # An explicitly empty value is a different setting and stays empty.
+        self.assertEqual(seen["proxy"], (0, [""]))
+
+    def test_selected_remotes_transport_settings_reach_the_scratch_origin(self):
+        clone = self.shallow_clone()
+        self.git("config", "remote.origin.proxy", "http://proxy.invalid:3128", root=clone)
+        self.git("config", "remote.origin.proxyAuthMethod", "basic", root=clone)
+        self.git("config", "remote.origin.uploadpack", "git upload-pack", root=clone)
+        self.git("config", "remote.other.proxy", "http://other.invalid:3128", root=clone)
+        seen = self.scratch_view(clone, proxy=("config", "--get-all", "remote.origin.proxy"),
+                                 method=("config", "--get-all", "remote.origin.proxyauthmethod"),
+                                 upload=("config", "--get-all", "remote.origin.uploadpack"),
+                                 other=("config", "--get-all", "remote.other.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://proxy.invalid:3128"]))
+        self.assertEqual(seen["method"], (0, ["basic"]))
+        self.assertEqual(seen["upload"], (0, ["git upload-pack"]))
+        self.assertEqual(seen["other"][0], 1)  # another remote's settings stay behind
+
+    def test_each_configuration_source_is_applied_once(self):
+        clone = self.shallow_clone()
+        global_config = Path(self.workspace.name) / "global.config"
+        global_config.write_text("[http]\n\textraHeader = X-Fixture: global\n", encoding="utf-8")
+        self.git("config", "--add", "http.extraHeader", "X-Fixture: local", root=clone)
+        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(global_config)):
+            seen = self.scratch_view(clone, headers=("config", "--get-all", "http.extraheader"))
+        self.assertEqual(seen["headers"], (0, ["X-Fixture: global", "X-Fixture: local"]))
+
+    def global_config(self, text):
+        """Install text as the global configuration read by the clone."""
+        path = Path(self.workspace.name) / "global.config"
+        path.write_text(text, encoding="utf-8")
+        return mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(path))
+
+    def included(self, name, text):
+        path = Path(self.workspace.name) / name
+        path.write_text(text, encoding="utf-8")
+        return path.as_posix()
+
+    def test_gitdir_conditional_include_settings_reach_the_scratch_fetch(self):
+        clone = self.shallow_clone()
+        extra = self.included("gitdir.config", "[http]\n\tproxy = http://gitdir.invalid:3128\n")
+        condition = f"gitdir:{(clone / '.git').resolve().as_posix()}"
+        with self.global_config(f'[includeIf "{condition}"]\n\tpath = {extra}\n'):
+            self.assertEqual(self.git("config", "--get", "http.proxy", root=clone), "http://gitdir.invalid:3128")
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "http.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://gitdir.invalid:3128"]))
+
+    def test_clone_only_conditional_proxy_before_a_global_proxy_keeps_the_clones_effective_proxy(self):
+        clone = self.shallow_clone()
+        extra = self.included("proxy.config", "[http]\n\tproxy = http://clone-only.invalid:3128\n")
+        condition = f"gitdir:{(clone / '.git').resolve().as_posix()}"
+        text = (f'[includeIf "{condition}"]\n\tpath = {extra}\n'
+                '[http]\n\tproxy = http://global.invalid:3128\n')
+        with self.global_config(text):
+            effective = self.git("config", "--get", "http.proxy", root=clone)
+            self.assertEqual(effective, "http://global.invalid:3128")
+            ordered = self.git("config", "--get-all", "http.proxy", root=clone).splitlines()
+            self.assertEqual(ordered, ["http://clone-only.invalid:3128", "http://global.invalid:3128"])
+            seen = self.scratch_view(clone, proxy=("config", "--get", "http.proxy"),
+                                     proxies=("config", "--get-all", "http.proxy"))
+        self.assertEqual(seen["proxy"], (0, effective.splitlines()))
+        self.assertEqual(seen["proxies"], (0, ordered))
+
+    def test_interleaved_extra_headers_and_an_inherited_reset_replay_in_the_clones_order(self):
+        clone = self.shallow_clone()
+        extra = self.included("headers.config", "[http]\n\textraHeader = X-Fixture: conditional\n")
+        condition = f"gitdir:{(clone / '.git').resolve().as_posix()}"
+        text = (f'[includeIf "{condition}"]\n\tpath = {extra}\n'
+                '[http]\n\textraHeader =\n\textraHeader = X-Fixture: global\n')
+        self.git("config", "--add", "http.extraHeader", "X-Fixture: local", root=clone)
+        with self.global_config(text):
+            ordered = self.git("config", "--get-all", "http.extraheader", root=clone).splitlines()
+            # Git reports the reset itself; the HTTP transport discards headers before it.
+            self.assertEqual(ordered, ["X-Fixture: conditional", "", "X-Fixture: global", "X-Fixture: local"])
+            seen = self.scratch_view(clone, headers=("config", "--get-all", "http.extraheader"))
+        self.assertEqual(seen["headers"], (0, ordered))
+
+    def test_credential_helper_resets_replay_in_the_clones_order(self):
+        clone = self.shallow_clone()
+        extra = self.included("helpers.config", "[credential]\n\thelper =\n\thelper = conditional-helper\n")
+        condition = f"gitdir:{(clone / '.git').resolve().as_posix()}"
+        text = ('[credential]\n\thelper = first-helper\n'
+                f'[includeIf "{condition}"]\n\tpath = {extra}\n'
+                '[credential]\n\thelper = later-helper\n')
+        with self.global_config(text):
+            ordered = self.git("config", "--get-all", "credential.helper", root=clone).splitlines()
+            self.assertEqual(ordered, ["first-helper", "", "conditional-helper", "later-helper"])
+            seen = self.scratch_view(clone, helpers=("config", "--get-all", "credential.helper"))
+        self.assertEqual(seen["helpers"], (0, ordered))
+
+    def test_scratch_repository_reads_no_system_or_global_configuration(self):
+        clone = self.shallow_clone()
+        system = self.included("system.config", "[fixture]\n\tsystem = system-only\n"
+                               "[http]\n\textraHeader = X-Fixture: system\n")
+        with mock.patch.dict(os.environ, GIT_CONFIG_SYSTEM=system, GIT_CONFIG_NOSYSTEM="0"):
+            with self.global_config("[fixture]\n\tglobal = global-only\n"
+                                    "[http]\n\textraHeader = X-Fixture: global\n"):
+                self.assertEqual(self.git("config", "--get", "fixture.system", root=clone), "system-only")
+                self.assertEqual(self.git("config", "--get", "fixture.global", root=clone), "global-only")
+                ordered = self.git("config", "--get-all", "http.extraheader", root=clone).splitlines()
+                seen = self.scratch_view(clone, system=("config", "--get", "fixture.system"),
+                                         global_setting=("config", "--get", "fixture.global"),
+                                         headers=("config", "--get-all", "http.extraheader"))
+        self.assertEqual(seen["system"], (1, []))
+        self.assertEqual(seen["global_setting"], (1, []))
+        self.assertEqual(ordered, ["X-Fixture: system", "X-Fixture: global"])
+        self.assertEqual(seen["headers"], (0, ordered))
+
+    def test_global_ssh_and_prompt_transport_settings_are_replayed_once(self):
+        clone = self.shallow_clone()
+        with self.global_config("[core]\n\taskPass = fixture-askpass\n\tgitProxy = fixture-proxy\n"
+                                "[ssh]\n\tvariant = ssh\n"):
+            seen = self.scratch_view(clone, askpass=("config", "--get-all", "core.askpass"),
+                                     proxy=("config", "--get-all", "core.gitproxy"),
+                                     variant=("config", "--get-all", "ssh.variant"))
+        self.assertEqual(seen["askpass"], (0, ["fixture-askpass"]))
+        self.assertEqual(seen["proxy"], (0, ["fixture-proxy"]))
+        self.assertEqual(seen["variant"], (0, ["ssh"]))
+
+    def test_onbranch_conditional_include_settings_reach_the_scratch_fetch(self):
+        clone = self.shallow_clone()
+        self.git("checkout", "-q", "-b", "fixture-topic", root=clone)
+        extra = self.included("branch.config", "[http]\n\tproxy = http://branch.invalid:3128\n")
+        with self.global_config(f'[includeIf "onbranch:fixture-topic"]\n\tpath = {extra}\n'):
+            self.assertEqual(self.git("config", "--get", "http.proxy", root=clone), "http://branch.invalid:3128")
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "http.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://branch.invalid:3128"]))
+
+    def test_hasconfig_conditional_include_settings_reach_the_scratch_fetch(self):
+        version = self.git("--version").split()[2].split(".")
+        if tuple(int(part) for part in version[:2]) < (2, 36):
+            self.skipTest("includeIf hasconfig needs Git 2.36")
+        clone = self.shallow_clone()
+        self.git("remote", "add", "mirror", "https://mirror.invalid/fixture.git", root=clone)
+        extra = self.included("has.config", "[http]\n\tproxy = http://has.invalid:3128\n")
+        with self.global_config(f'[includeIf "hasconfig:remote.*.url:https://mirror.invalid/*"]\n\tpath = {extra}\n'):
+            self.assertEqual(self.git("config", "--get", "http.proxy", root=clone), "http://has.invalid:3128")
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "http.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://has.invalid:3128"]))
+
+    def test_settings_from_every_scope_are_replayed_once_in_order(self):
+        clone = self.shallow_clone()
+        direct = self.included("direct.config", "[http]\n\textraHeader = X-Fixture: included\n")
+        only_clone = self.included("clone.config", "[http]\n\textraHeader = X-Fixture: conditional\n")
+        condition = f"gitdir:{(clone / '.git').resolve().as_posix()}"
+        self.git("config", "--add", "http.extraHeader", "X-Fixture: local", root=clone)
+        text = (f"[http]\n\textraHeader = X-Fixture: global\n[include]\n\tpath = {direct}\n"
+                f'[includeIf "{condition}"]\n\tpath = {only_clone}\n[credential]\n\thelper = fixture-helper\n')
+        with self.global_config(text):
+            seen = self.scratch_view(clone, headers=("config", "--get-all", "http.extraheader"),
+                                     helpers=("config", "--get-all", "credential.helper"))
+        # Global, included, conditional and local values are all replayed once in Git's order.
+        self.assertEqual(seen["headers"], (0, ["X-Fixture: global", "X-Fixture: included",
+                                                "X-Fixture: conditional", "X-Fixture: local"]))
+        self.assertEqual(seen["helpers"], (0, ["fixture-helper"]))
+
+    def test_worktree_configuration_is_replayed_when_git_cannot_name_scopes(self):
+        clone = self.shallow_clone()
+        self.git("config", "extensions.worktreeConfig", "true", root=clone)
+        self.git("config", "--worktree", "http.proxy", "http://worktree.invalid:3128", root=clone)
+        self.git("config", "--worktree", "remote.origin.proxy", "http://remote-worktree.invalid:3128", root=clone)
+        real = gate.git
+
+        def old_git(root, *arguments, **options):
+            if any(argument.startswith(("--show-scope", "--show-origin")) for argument in arguments):
+                return subprocess.CompletedProcess(["git", *arguments], 129, b"", b"unknown option")
+            return real(root, *arguments, **options)
+
+        with mock.patch.object(gate, "git", side_effect=old_git):
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "http.proxy"),
+                                     via_remote=("config", "--get-all", "remote.origin.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://worktree.invalid:3128"]))
+        self.assertEqual(seen["via_remote"], (0, ["http://remote-worktree.invalid:3128"]))
+
+    def test_selected_remotes_inherited_transport_settings_reach_the_scratch_origin(self):
+        clone = self.shallow_clone()
+        self.git("remote", "rename", "origin", "upstream", root=clone)
+        text = ('[remote "upstream"]\n\tproxy = http://global.invalid:3128\n\tuploadpack = git upload-pack\n'
+                '[remote "elsewhere"]\n\tproxyAuthMethod = digest\n')
+        with self.global_config(text):
+            seen = self.scratch_view(clone, remote="upstream",
+                                     proxy=("config", "--get-all", "remote.origin.proxy"),
+                                     upload=("config", "--get-all", "remote.origin.uploadpack"),
+                                     method=("config", "--get-all", "remote.origin.proxyauthmethod"))
+        self.assertEqual(seen["proxy"], (0, ["http://global.invalid:3128"]))
+        self.assertEqual(seen["upload"], (0, ["git upload-pack"]))
+        self.assertEqual(seen["method"][0], 1)  # another remote's inherited settings stay behind
+
+    def test_origin_settings_inherited_from_global_scope_are_applied_once(self):
+        clone = self.shallow_clone()
+        with self.global_config('[remote "origin"]\n\tproxy = http://global.invalid:3128\n'):
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "remote.origin.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://global.invalid:3128"]))
+
+    def test_scratch_commands_run_from_the_clone_so_relative_transport_paths_resolve(self):
+        clone = self.shallow_clone()
+        with mock.patch.object(gate.subprocess, "run", wraps=subprocess.run) as calls:
+            self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        scratch_calls = [call for call in calls.call_args_list if "GIT_DIR" in call.kwargs["env"]]
+        self.assertTrue(any(call.args[0][1] == "fetch" for call in scratch_calls))
+        for call in scratch_calls:
+            self.assertEqual(Path(call.kwargs["cwd"]), clone)
+            self.assertNotEqual(Path(call.kwargs["env"]["GIT_DIR"]), clone)
+            self.assertTrue(Path(call.kwargs["env"]["GIT_DIR"]).name.startswith("pinned-links-"))
+            for name in ("HOME", "XDG_CONFIG_HOME"):
+                self.assertEqual(call.kwargs["env"].get(name), os.environ.get(name))
+
+    @unittest.skipIf(os.name == "nt", "the transport command is a POSIX shell script")
+    def test_relative_transport_command_runs_during_the_scratch_fetch(self):
+        clone = self.shallow_clone()
+        (clone / ".git" / "upload.sh").write_text('echo used >> .git/upload.log\nexec git upload-pack "$@"\n',
+                                                  encoding="utf-8")
+        self.git("config", "remote.origin.uploadpack", "sh .git/upload.sh", root=clone)
+        self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        self.assertEqual((clone / ".git" / "upload.log").read_text(encoding="utf-8"), "used\n")
+
+    def test_directory_walk_treats_path_components_as_literal_names(self):
+        clone, nested = self.nested_partial_clone()
+        root_tree = self.git("rev-parse", nested + "^{tree}")
+        directory = self.git("rev-parse", nested + ":src")
+        self.git("fetch", "-q", "--no-tags", "--filter=tree:0", "origin", root_tree, root=clone)
+        self.assertNotEqual(gate.git(clone, "cat-file", "-e", directory).returncode, 0)
+        # Read as pathspec magic ("top"), this component would name the absent src tree.
+        (clone / "docs/links.md").write_text(url(nested, "%3A%28top%29src/deep/inner/leaf.txt"),
+                                             encoding="utf-8")
+        self.assertEqual([f.condition for f in gate.check(clone)], ["BROKEN-PIN"])
+        self.assertEqual([f.condition for f in gate.check(clone, fetch_missing=True)], ["BROKEN-PIN"])
+
     def test_clean_summary_ordering_and_cached_probes(self):
         status, output = self.run_main()
         self.assertEqual(status, 0)

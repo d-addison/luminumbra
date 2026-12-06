@@ -1774,12 +1774,16 @@ void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem
         std::string error;
         std::shared_ptr<World::FarWorldAuthorityProducer> producer;
         std::shared_ptr<const Systems::SHIELD_WorldSystem> world;
-        if (configured != FarWorldRefusal::None ||
-            !state.host.attach(
-                state.host.context, controller->SourceConfig(), error, producer, world)) {
-            m_far_ladder_binding.Refuse(configured, error);
+        const auto refusal = FarLadderBindingRefusal(configured, [&] {
+            return state.host.attach(
+                state.host.context, controller->SourceConfig(), error, producer, world);
+        });
+        if (refusal != FarWorldRefusal::None) {
+            if (refusal == FarWorldRefusal::HostAttachFailed && error.empty())
+                error = "Host could not provide the authority source.";
+            m_far_ladder_binding.Refuse(refusal, error);
             LUMINUMBRA_CORE_WARN("Far ladder diagnostics binding refused: {} {}",
-                                 FarWorldRefusalName(configured),
+                                 FarWorldRefusalName(refusal),
                                  error);
             return;
         }
@@ -4236,6 +4240,7 @@ Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     // A diagnostic capture records the accumulation draws and reports an unavailable resolve.
     facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;
     facts.snapshot_read_outside = m_terrain_coverage_enabled || m_water_visibility_capture_enabled;
+    facts.weather_overlay_runs = weather_overlay_will_run();
     return kGraph.plan_frame(kOrder, Rendering::BuildFrameGraphInputs(facts));
 }
 
@@ -4371,14 +4376,21 @@ void RenderPipeline::refresh_transient_target_plan() {
     add("froxel.scatter", froxel);
     add("froxel.integrated", froxel);
 
-    m_transient_plan = Rendering::PlanTransientTargets(kGraph, kOrder, targets);
+    m_transient_plan = Rendering::PlanTransientTargetsChecked(kGraph, kOrder, targets);
+    for (const std::string& violation : m_transient_plan.violations) {
+        LUMINUMBRA_CORE_ERROR("Transient render targets refused: {}", violation);
+    }
     m_transient_pool.record(m_transient_plan);
     m_transient_plan_valid = true;
     m_transient_plan_generation = m_resize_generation;
-    LUMINUMBRA_CORE_INFO("Transient render targets: {}, pooled bytes {} (high water {})",
+    LUMINUMBRA_CORE_INFO("Transient render targets: {}, pooled bytes {} (high water {}), "
+                         "declared bytes {}, physical bytes {} (high water {})",
                          m_transient_plan.describe(),
                          m_transient_pool.stats().pooled_bytes,
-                         m_transient_pool.stats().high_water_pooled_bytes);
+                         m_transient_pool.stats().high_water_pooled_bytes,
+                         m_transient_pool.stats().declared_bytes,
+                         m_transient_pool.stats().physical_bytes,
+                         m_transient_pool.stats().high_water_physical_bytes);
 }
 
 void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
@@ -4419,19 +4431,24 @@ void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
     m_glass_oit_pass->execute_resolve(ctx, input);
 }
 
-void RenderPipeline::execute_stage_weather_opaque_snapshot(const Camera& camera) {
-    PassGl::ScopedDebugGroup group("weather_opaque_snapshot");
-    LUMIN_PROFILE_ZONE_N("GL weather_opaque_snapshot");
-    // Snapshot the resolved scene including rays and grass for the common weather grade.
-    // The snapshot and overlay use the same frame-stable activation conditions.
+bool RenderPipeline::weather_overlay_will_run() const {
     const FrameBufferObject& lighting_fbo = m_lighting_pass->lighting_fbo();
     const bool overlay_will_run =
         m_weather_type != WeatherType::None && m_weather_intensity > 0.0f &&
         m_skybox_pass->weather_shader() && m_skybox_pass->weather_shader()->IsValid() &&
         lighting_fbo.fbo_id && lighting_fbo.opaque_color_texture && m_screen_quad_vao;
+    return overlay_will_run;
+}
+
+void RenderPipeline::execute_stage_weather_opaque_snapshot(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("weather_opaque_snapshot");
+    LUMIN_PROFILE_ZONE_N("GL weather_opaque_snapshot");
+    // Snapshot the resolved scene including rays and grass for the common weather grade.
     RenderContext weather_ctx = make_skybox_context(camera);
     record_frame_stage("weather_opaque_snapshot");
-    if (overlay_will_run) {
+    const Rendering::RenderGraphPlan plan = plan_frame_passes();
+    if (plan.unknown_inputs.empty() ? plan.runs("weather_opaque_snapshot")
+                                    : weather_overlay_will_run()) {
         m_lighting_pass->copy_lighting_color_to_opaque_texture(weather_ctx);
     }
 }

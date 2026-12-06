@@ -57,7 +57,7 @@ def worst_case_native_verdict():
             moon_illumination=value, cloud_coverage=value, storm_intensity=value,
             rain_intensity=value, wind_strength=value, wind_direction_degrees=value,
             weather_intensity=value, mean_display_luma=value, ground_band_luma=value,
-            sky_band_luma=value, horizon_row_step_excess=value, horizon_bright_band_excess=value,
+            sky_band_luma=value, horizon_row_step_excess=value, horizon_bright_band_excess=value, horizon_band_unsupported=False,
             horizon_glow=dict(judged=False, excess_rgb=[value]*3, excess_luma=value,
                               chroma_ratio=value, peak_column_fraction=value),
             water_mesh_horizon=dict.fromkeys(('above_horizon_triangles', 'tilted_above_horizon_triangles',
@@ -102,9 +102,10 @@ def worst_case_native_verdict():
                     'per_megapixel=1000000.000000'),
         dict(id='run_complete', measured=None, limit=None, status='unmeasured', detail=reason)]
     checks += [dict(id=identifier, measured=value, limit=2., status='fail', detail='audit')
-               for identifier in ('predawn_glow', 'night_horizon_row_step', 'water_above_horizon', 'water_near_vertical')]
-    checks[-4].update(achromatic_frames=10000, max_chroma_ratio=value, first_flagged_frame=9999)
-    checks[-3]['bright_band_max_excess'] = value
+               for identifier in ('predawn_glow', 'night_horizon_row_step', 'night_horizon_bright_band',
+                                  'water_above_horizon', 'water_near_vertical')]
+    checks[-5].update(achromatic_frames=10000, max_chroma_ratio=value, first_flagged_frame=9999)
+    checks[-4]['bright_band_max_excess'] = value
     checks[-2]['max_above_horizon_triangles'] = 2**64-1
     return dict(schema='luminumbra.verdict.v1' , engine_version='0.3.2-dev', git_sha='0'*12,
                 rules_revision=2**32-1, mode='timelapse', weather_pin='clear', frames=10000,
@@ -145,12 +146,10 @@ class TemporalTests(unittest.TestCase):
                 self.assertIn(flag, tc.HARD_FLAGS)
                 if identifier == 'twilight_cliff':
                     self.assertEqual(report['native_verdict']['failed_layers'], ['ground_band'])
-            verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=[])),
+            complete = [dict(id=identifier, status='pass') for identifier in tc.MANDATORY_CHECKS['timelapse']]
+            verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=complete)),
                                encoding='utf-8')
             self.assertIsNone(tc.read_native_verdict(verdict)['flags'])
-            check = dict(id='bright_specks', status='pass')
-            verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=[check])),
-                               encoding='utf-8')
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(tc.main(['analyze', str(root), '--verdict', str(verdict), '--strict']), 0)
 
@@ -194,6 +193,162 @@ class TemporalTests(unittest.TestCase):
                     self.assertIn(flag, flags)
                     self.assertIn(flag, tc.HARD_FLAGS)
                     self.assertEqual(run(native)[0], 0)
+
+    def test_strict_rejects_incomplete_and_unknown_check_lists(self):
+        # A native verdict labelled pass must still carry every mandatory check, and
+        # only known check ids: an empty or partial list cannot qualify.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            verdict, output = root/'native.json', root/'report.json'
+
+            def run(native, *args):
+                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', **native)),
+                                   encoding='utf-8')
+                with contextlib.redirect_stdout(io.StringIO()):
+                    result = tc.main(['analyze', str(root), '--verdict', str(verdict),
+                                      '--json', str(output), *args])
+                return result, json.loads(output.read_text())['flags']
+
+            def passing(identifiers):
+                return [dict(id=identifier, status='pass') for identifier in identifiers]
+
+            timelapse = tc.MANDATORY_CHECKS['timelapse']
+            self.assertEqual(run(dict(checks=passing(timelapse)), '--strict')[0], 0)
+            # Optional band checks are allowed when present.
+            optional = ('predawn_glow', 'night_horizon_row_step', 'water_above_horizon', 'water_near_vertical')
+            self.assertEqual(run(dict(checks=passing(timelapse + optional)), '--strict')[0], 0)
+            # An empty list and a missing list both fail strict and name every missing check.
+            for native in (dict(checks=[]), dict()):
+                with self.subTest(native=native):
+                    result, flags = run(native, '--strict')
+                    self.assertEqual(result, 1)
+                    for identifier in timelapse:
+                        self.assertIn('NATIVE_MISSING_' + identifier.upper(), flags)
+                    self.assertEqual(run(native)[0], 0)
+            # Dropping any single mandatory check fails strict; dropping an optional one does not.
+            for missing in timelapse:
+                with self.subTest(missing=missing):
+                    result, flags = run(dict(checks=passing(i for i in timelapse if i != missing)), '--strict')
+                    self.assertEqual(result, 1)
+                    self.assertEqual(flags, ['NATIVE_MISSING_' + missing.upper()])
+                    self.assertIn(flags[0], tc.HARD_FLAGS)
+            # Only present optional checks are judged: a failing one is still hard.
+            result, flags = run(dict(checks=passing(timelapse) + [dict(id='predawn_glow', status='fail')]),
+                                '--strict')
+            self.assertEqual((result, flags), (1, ['NATIVE_PREDAWN_GLOW']))
+            # Unknown ids, including non-string ones, are rejected whatever their status.
+            for unknown in ('made_up_check', 'run_complete', '', None, 7, 1.5, True, ['frame_health'], [['x']],
+                            {}, {'id': 'frame_health'}):
+                with self.subTest(unknown=unknown):
+                    result, flags = run(dict(checks=passing(timelapse) + [dict(id=unknown, status='pass')]),
+                                        '--strict')
+                    self.assertEqual((result, flags), (1, ['NATIVE_UNKNOWN_CHECK']))
+                    self.assertIn('NATIVE_UNKNOWN_CHECK', tc.HARD_FLAGS)
+                    self.assertEqual(run(dict(checks=passing(timelapse) + [dict(id=unknown, status='pass')]))[0], 0)
+            # A check object without an id is unknown too.
+            result, flags = run(dict(checks=passing(timelapse) + [dict(status='pass')]), '--strict')
+            self.assertEqual((result, flags), (1, ['NATIVE_UNKNOWN_CHECK']))
+            # Survey verdicts need only the defect checks; any other mode keeps the full set.
+            survey = tc.MANDATORY_CHECKS['survey']
+            self.assertEqual(run(dict(mode='survey', checks=passing(survey)), '--strict')[0], 0)
+            for mode in ('timelapse', 'bogus', None):
+                with self.subTest(mode=mode):
+                    result, flags = run(dict(mode=mode, checks=passing(survey)), '--strict')
+                    self.assertEqual(result, 1)
+                    self.assertIn('NATIVE_MISSING_TWILIGHT_CLIFF', flags)
+            result, flags = run(dict(mode='survey', checks=passing(survey[:-1])), '--strict')
+            self.assertEqual((result, flags), (1, ['NATIVE_MISSING_BRIGHT_SPECKS']))
+
+    def test_strict_requires_the_band_checks_that_frame_records_owe(self):
+        # A time-lapse verdict that carries a band input in its frame records must carry the
+        # matching band check; omitting it cannot qualify as a pass under --strict.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            verdict, output = root/'native.json', root/'report.json'
+
+            def run(native, *args):
+                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', **native)),
+                                   encoding='utf-8')
+                with contextlib.redirect_stdout(io.StringIO()):
+                    result = tc.main(['analyze', str(root), '--verdict', str(verdict),
+                                      '--json', str(output), *args])
+                return result, json.loads(output.read_text())['flags']
+
+            def passing(identifiers):
+                return [dict(id=identifier, status='pass') for identifier in identifiers]
+
+            timelapse = tc.MANDATORY_CHECKS['timelapse']
+            glow = dict(judged=True, excess_rgb=[0, 0, 0], excess_luma=0.0, chroma_ratio=0.0,
+                        peak_column_fraction=0.0)
+            water = dict(above_horizon_triangles=0, tilted_above_horizon_triangles=0,
+                         near_vertical_triangles=0, triangles=4, unaudited_chunks=0)
+            owed = {'horizon_glow': (glow, ('predawn_glow',)),
+                    'horizon_row_step_excess': (0.0, ('night_horizon_row_step', 'night_horizon_bright_band')),
+                    'water_mesh_horizon': (water, ('water_above_horizon', 'water_near_vertical'))}
+            for key, (value, checks) in owed.items():
+                records = [{'sun_elevation_degrees': -30.0}, {'sun_elevation_degrees': -30.0, key: value}]
+                with self.subTest(key=key):
+                    # Complete lists qualify, and a list without the input owes nothing.
+                    self.assertEqual(run(dict(checks=passing(timelapse + checks), frame_records=records),
+                                         '--strict')[0], 0)
+                    quiet = [{'sun_elevation_degrees': -30.0, key: None}]
+                    self.assertEqual(run(dict(checks=passing(timelapse), frame_records=quiet),
+                                         '--strict')[0], 0)
+                    # Dropping every owed check, or any one of them, fails strict and names it.
+                    for dropped in [checks] + [(check,) for check in checks if len(checks) > 1]:
+                        kept = timelapse + tuple(check for check in checks if check not in dropped)
+                        result, flags = run(dict(checks=passing(kept), frame_records=records), '--strict')
+                        self.assertEqual(result, 1)
+                        self.assertEqual(flags, sorted('NATIVE_MISSING_' + check.upper() for check in dropped))
+                        for flag in flags:
+                            self.assertIn(flag, tc.HARD_FLAGS)
+                        # Without --strict the flags are still reported but do not block.
+                        self.assertEqual(run(dict(checks=passing(kept), frame_records=records))[0], 0)
+            # Survey mode never owes band checks, and absent frame records owe nothing.
+            records = [{'sun_elevation_degrees': -30.0, 'horizon_glow': glow}]
+            survey = tc.MANDATORY_CHECKS['survey']
+            self.assertEqual(run(dict(mode='survey', checks=passing(survey), frame_records=records),
+                                 '--strict')[0], 0)
+            self.assertEqual(run(dict(checks=passing(timelapse)), '--strict')[0], 0)
+            # A malformed frame_records field is refused rather than ignored.
+            for bad in ('x', {}, [1], [[]]):
+                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass',
+                                                   checks=passing(timelapse), frame_records=bad)),
+                                   encoding='utf-8')
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    tc.read_native_verdict(verdict)
+
+    def test_owed_band_checks_match_the_release_validator(self):
+        # The strict reader and the release gate must derive the same owed band checks.
+        sys.path.insert(0, str(Path(__file__).resolve().parent/'release'))
+        try:
+            import validate_release_gates as gates
+        finally:
+            sys.path.pop(0)
+        self.assertEqual({key: set(checks) for key, checks in tc.BAND_CHECK_INPUTS.items()},
+                         {'horizon_glow': {'predawn_glow'},
+                          'horizon_row_step_excess': {'night_horizon_row_step', 'night_horizon_bright_band'},
+                          'water_mesh_horizon': {'water_above_horizon', 'water_near_vertical'}})
+        glow = dict(judged=True, excess_rgb=[0, 0, 0], excess_luma=0.0, chroma_ratio=0.0,
+                    peak_column_fraction=0.0)
+        water = dict(above_horizon_triangles=0, tilted_above_horizon_triangles=0,
+                     near_vertical_triangles=0, triangles=4, unaudited_chunks=0)
+        base = {'sun_elevation_degrees': -30.0, 'horizon_glow': None, 'horizon_row_step_excess': None,
+                'horizon_bright_band_excess': None, 'water_mesh_horizon': None,
+                'horizon_band_unsupported': False}
+        for inputs in ({}, {'horizon_glow': glow}, {'horizon_row_step_excess': 0.1},
+                       {'water_mesh_horizon': water},
+                       {'horizon_glow': glow, 'horizon_row_step_excess': 0.1, 'water_mesh_horizon': water},
+                       {'horizon_band_unsupported': True},
+                       {'horizon_band_unsupported': True, 'water_mesh_horizon': water}):
+            with self.subTest(inputs=sorted(inputs)):
+                records = [dict(base), dict(base, **inputs)]
+                self.assertEqual(set(tc.owed_band_checks(records)),
+                                 set(gates.recompute_band_checks(records)))
 
     def test_edge_black_wedge_failure_blocks_strict(self):
         self.assert_native_failure_blocks_strict("edge_black_wedge")
@@ -412,15 +567,17 @@ class TemporalTests(unittest.TestCase):
                     return tc.main(['analyze', str(root), '--verdict', str(verdict),
                                     '--json', str(output), *args])
             for status, expected in (('fail', 1), ('pass', 0)):
+                twilight = dict(id='twilight_cliff', status=status, measured=.5,
+                                ground_band_ratio=.2, weather_eligible=True)
                 native = dict(schema='luminumbra.verdict.v1', verdict=status, weather_pin='clear',
-                              checks=[dict(id='twilight_cliff', status=status, measured=.5,
-                                           ground_band_ratio=.2, weather_eligible=True)])
+                              checks=[twilight] + [dict(id=identifier, status='pass')
+                                                   for identifier in tc.MANDATORY_CHECKS['timelapse'][1:]])
                 verdict.write_text(json.dumps(native), encoding='utf-8')
                 self.assertEqual(run('--strict'), expected)
                 self.assertEqual(run(), 0)
                 report = json.loads(output.read_text())
                 self.assertEqual(report['native_verdict'],
-                                 dict(checks={'twilight_cliff': native['checks'][0]},
+                                 dict(checks={check['id']: check for check in native['checks']},
                                       flags=['NATIVE_TWILIGHT_CLIFF', 'NATIVE_VERDICT_FAIL'] if status == 'fail' else None,
                                       failed_layers=None, verdict=status, weather_pin='clear', twilight_status=status,
                                       twilight_measured=.5, ground_band_ratio=.2, weather_eligible=True))

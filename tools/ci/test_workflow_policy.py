@@ -1965,8 +1965,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "7d9390c04323d060602c7a6c37bf22bfb8fd7809135f536b6c26e4df1ef05245",
-            "windows-ucrt64": "0ae474df3586baed030dc5494ff59d9a91669ae94521f2d786410f80a2cba728",
+            "windows-msvc": "3810851848af97dcc03f0b90abfe9feccb3789021d9090e14cacad601553076e",
+            "windows-ucrt64": "0331d341ce4437220c318a8a6defe25609a3bc6e24ce6bab6f88cff6a91cb5d9",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -5504,7 +5504,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "78f1540097c83ca659b68decd50cb42a22136c62b1a21aa44c8027b2241393d3")
+                         "f2d218b4e9f7e299f425056b4eeba8bf644b1982ce71bdf0c5ca0b660d60de6e")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -6410,6 +6410,79 @@ class WorkflowNativeSmokePolicyTests(unittest.TestCase):
         self.assertNotIn("secrets:", job)
 
 
+BINARY_IDENTITY_COMMANDS = {
+    "binary-linux": ('python3 -I -B tools/release/check_binary_identity.py --root build/stage',
+                     '--version "${GITHUB_REF_NAME#v}"', '--commit "$GITHUB_SHA"'),
+    "binary-windows": ('python -I -B tools/release/check_binary_identity.py --root build/stage',
+                       "--version $env:GITHUB_REF_NAME.TrimStart('v')", "--commit $env:GITHUB_SHA"),
+}
+
+
+def binary_identity_violations(workflow):
+    """Every binary package job must prove the staged client and server identity first."""
+    found = []
+    blocks = jobs(workflow)
+    for job_id, needles in BINARY_IDENTITY_COMMANDS.items():
+        job = blocks.get(job_id)
+        if job is None:
+            found.append(f"{job_id}: job is missing")
+            continue
+        parts = re.split(r"(?=^      - )", job, flags=re.MULTILINE)[1:]
+
+        def position(text):
+            return next((i for i, step in enumerate(parts) if text in step), None)
+
+        install = position("cmake --install build/package --prefix build/stage")
+        check = position("check_binary_identity.py")
+        attest = position("actions/attest-build-provenance")
+        upload = position("actions/upload-artifact")
+        if None in (install, check, attest, upload):
+            found.append(f"{job_id}: install, identity, attest and upload steps are all required")
+            continue
+        if not install < check < attest < upload:
+            found.append(f"{job_id}: identity check must follow the install and precede attestation and upload")
+        for needle in needles:
+            if needle not in parts[check]:
+                found.append(f"{job_id}: identity step lacks {needle}")
+        if "continue-on-error" in parts[check] or "|| true" in parts[check]:
+            found.append(f"{job_id}: identity step must fail closed")
+    publish = blocks.get("publish-binaries", "")
+    if "needs: [source, binary-linux, binary-windows]" not in publish:
+        found.append("publish-binaries must need the source and both binary jobs")
+    return found
+
+
+class WorkflowReleaseBinaryIdentityPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+    def test_release_workflow_checks_both_staged_binaries(self):
+        self.assertEqual(binary_identity_violations(self.workflow), [])
+
+    def test_a_missing_misordered_or_tolerated_identity_check_is_found(self):
+        step = re.search(r"^      - name: Verify staged binary identity\n(?:        .*\n|\n)+", self.workflow, re.MULTILINE)
+        self.assertIsNotNone(step)
+        without = self.workflow.replace(step[0], "", 1)
+        self.assertTrue(any(line.startswith("binary-linux") for line in binary_identity_violations(without)))
+        without_both = without.replace(re.search(
+            r"^      - name: Verify staged binary identity\n(?:        .*\n|\n)+", without, re.MULTILINE)[0], "", 1)
+        self.assertEqual(sum("are all required" in line for line in binary_identity_violations(without_both)), 2)
+        tolerated = self.workflow.replace("python3 -I -B tools/release/check_binary_identity.py",
+                                          "python3 -I -B tools/release/check_binary_identity.py || true", 1)
+        self.assertTrue(any("fail closed" in line for line in binary_identity_violations(tolerated)))
+        wrong_commit = self.workflow.replace('--commit "$GITHUB_SHA"', '--commit "$GITHUB_REF_NAME"', 1)
+        self.assertTrue(any("--commit" in line for line in binary_identity_violations(wrong_commit)))
+        detached = self.workflow.replace("needs: [source, binary-linux, binary-windows]", "needs: [source]", 1)
+        self.assertTrue(any("publish-binaries" in line for line in binary_identity_violations(detached)))
+
+    def test_binary_identity_script_is_registered_with_the_python_roster(self):
+        roster = (ROOT / "tools/ci/ci_paths.py").read_text(encoding="utf-8")
+        for path in ("tools/release/check_binary_identity.py", "tools/release/test_check_binary_identity.py"):
+            self.assertIn(f'"{path}"', roster)
+            self.assertTrue((ROOT / path).is_file())
+
+
 # Keep launch-heavy cases separate without changing any case or subtest.
 # Selection scans the finite unittest roster once; no subprocess is started here.
 POLICY_ROUTE_CASE = "WorkflowDraftPolicyTests.test_native_aggregates_preserve_route_checks"
@@ -6435,6 +6508,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowChecklistXrefPolicyTests": "0",
     "WorkflowAttributionPolicyTests": "0",
     "WorkflowReleaseRecordsPolicyTests": "0",
+    "WorkflowReleaseBinaryIdentityPolicyTests": "0",
     "WorkflowNativeRecordAttestationPolicyTests": "0",
     "ReleaseCutRecoveryTests": "0",
     "MutableHelperIsolationTests": "0",
