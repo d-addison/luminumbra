@@ -26,6 +26,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().with_name("repeat_qualification.py")
 FIXTURE_DIAGNOSTIC_ENV = "LUMINUMBRA_RQ_CONTRACT_DIAGNOSTIC_DIR"
@@ -621,7 +623,7 @@ class RepeatQualificationTest(HarnessTestCase):
         self.assertEqual(first["log_path"], str(self.run_dir() / "iter-2.log"))
 
     def test_timeout_kills_the_whole_process_tree(self) -> None:
-        result = self.run_script(count=1, mode="hang@1", timeout=5)
+        result = self.run_script(count=1, mode="hang@1", timeout=5)  # short-wait: the 5 s fixture timeout expiring is the property under test
         self.assertEqual(result.returncode, 1)
 
         receipt = self.load_receipt()
@@ -634,7 +636,7 @@ class RepeatQualificationTest(HarnessTestCase):
         grandchild_file = Path(iteration["crash_dir"]) / "grandchild.pid"
         self.assertTrue(grandchild_file.is_file())
         grandchild_pid = int(grandchild_file.read_text())
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
         while pid_alive(grandchild_pid) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse(pid_alive(grandchild_pid), "grandchild survived the timeout kill")
@@ -827,7 +829,7 @@ class WindowsFixtureJobTest(unittest.TestCase):
             command = [sys.executable, "-I", "-B", "-c", FIXTURE_BOOTSTRAP, str(script), str(marker)]
             for gate in (b"", b"?", b"!"):
                 with self.subTest(gate=gate):
-                    result = subprocess.run(command, input=gate, capture_output=True, timeout=5)
+                    result = subprocess.run(command, input=gate, capture_output=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(marker.exists(), gate == b"!")
 
@@ -1073,7 +1075,7 @@ class FixtureWatchdogTest(HarnessTestCase):
         child = subprocess.Popen([sys.executable, "-I", "-B", "-c", source, str(log), str(ready)],
                                  stdin=subprocess.PIPE)
         try:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while not ready.exists():
                 self.assertIsNone(child.poll(), "handle owner exited before readiness")
                 self.assertLess(time.monotonic(), deadline, "handle owner never became ready")
@@ -1124,7 +1126,7 @@ class FixtureWatchdogTest(HarnessTestCase):
             args = [*self.base_args(), "--count", "2", "--timeout-seconds", "600",
                     "--", "--fake=hang"]
             with self.assertRaisesRegex(AssertionError, "fixture watchdog expired"):
-                self.run_raw(args, timeout=1, ready_file=self.root / "ready",
+                self.run_raw(args, timeout=1, ready_file=self.root / "ready",  # short-wait: the 1 s outer watchdog expiring is the property under test
                              extra_env={"LUMINUMBRA_FIXTURE_READY_FILE": str(self.root / "ready")},
                              diagnostic_dir=Path(destination))
             retained = list(Path(destination).glob("fixture-watchdog-*/fixture"))
@@ -1200,7 +1202,7 @@ class InterruptCleanupTest(HarnessTestCase):
             self.assertTrue(injected)
             process = owned[0][0]
             self.assertIsNotNone(process.poll(), "direct child was not reaped")
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while pid_alive(grandchild_pid, timeout=max(0.01, deadline - time.monotonic())):
                 if time.monotonic() >= deadline:
                     self.fail("fixture grandchild survived interruption cleanup")
@@ -1215,7 +1217,7 @@ class InterruptCleanupTest(HarnessTestCase):
             for process, original_wait in owned:
                 process.wait = original_wait
                 rq.terminate_process_tree(process)
-            if grandchild_pid is not None and pid_alive(grandchild_pid, timeout=5):
+            if grandchild_pid is not None and pid_alive(grandchild_pid, timeout=HANG_GUARD_SECONDS):
                 if os.name == "nt":
                     subprocess.run(["taskkill", "/T", "/F", "/PID", str(grandchild_pid)],
                                    capture_output=True, check=False, timeout=rq.CLEANUP_TIMEOUT_SECONDS)
@@ -1689,7 +1691,7 @@ class DumpSettleTest(unittest.TestCase):
         errors = []
         with self.windows_handles({path: (0x40000000, 0)}) as (kernel, reads):
             with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-                self.settle(probe=rq.windows_dump_writer_closed, timeout=1.5, errors=errors)
+                self.settle(probe=rq.windows_dump_writer_closed, timeout=1.5, errors=errors)  # short-wait: settle runs on a patched clock; nothing really waits
         self.assertEqual(self.now, 1.5)
         self.assertEqual(reads, [])
         self.assertEqual(errors, [])
@@ -1701,7 +1703,7 @@ class DumpSettleTest(unittest.TestCase):
         before = rq.snapshot_files(self.folder, False)
         with self.windows_handles({old: (0x80000000, 1)}) as (kernel, reads):
             with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-                self.settle(before=before, probe=rq.windows_dump_writer_closed, timeout=2.0)
+                self.settle(before=before, probe=rq.windows_dump_writer_closed, timeout=2.0)  # short-wait: settle runs on a patched clock; nothing really waits
         # A baseline alone supplies no new evidence, but its reader never makes
         # a probe busy or prevents its fingerprint from being checked.
         self.assertEqual(reads, [(old, 0.0), (old, 1.0)])
@@ -1822,7 +1824,7 @@ class DumpSettleTest(unittest.TestCase):
                 copy.assert_not_called()
                 # Old dumps alone cannot satisfy the requirement for a new dump.
                 with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-                    self.settle(before=before, timeout=2.0)
+                    self.settle(before=before, timeout=2.0)  # short-wait: settle runs on a patched clock; nothing really waits
 
                 new = self.dump("a-new.dmp", size=128)
                 with self.track_reads() as reads:
@@ -1979,7 +1981,7 @@ class DumpSettleTest(unittest.TestCase):
 
         with self.track_reads(on_read=expire_during_full_read) as reads:
             with self.assertRaisesRegex(TimeoutError, "hash deadline"):
-                self.settle(timeout=2.0)
+                self.settle(timeout=2.0)  # short-wait: settle runs on a patched clock; nothing really waits
         self.assertEqual(self.now, 1.0 + rq.DUMP_COPY_MIN_SECONDS)
         self.assertEqual(len([read for read in reads if read[2] == rq.COPY_CHUNK_BYTES]), 1)
 
@@ -2763,7 +2765,7 @@ class DumpSettleTest(unittest.TestCase):
             return True
 
         with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-            self.settle(probe=probe, timeout=2.0)
+            self.settle(probe=probe, timeout=2.0)  # short-wait: settle runs on a patched clock; nothing really waits
 
     def test_open_writer_times_out_with_bounded_pause(self) -> None:
         self.dump("open.dmp")
@@ -2774,7 +2776,7 @@ class DumpSettleTest(unittest.TestCase):
             self.pause(seconds)
 
         with self.assertRaisesRegex(TimeoutError, "settle deadline"):
-            self.settle(probe=lambda path: False, pause=pause, timeout=1.5)
+            self.settle(probe=lambda path: False, pause=pause, timeout=1.5)  # short-wait: settle runs on a patched clock; nothing really waits
         self.assertEqual(pauses, [1.0, 0.5])
         self.assertEqual(self.now, 1.5)
 
@@ -3625,7 +3627,7 @@ class WindowsDumpLockTest(unittest.TestCase):
                     raise PermissionError(errno.EACCES, "transient initialization denial")
                 if pause:
                     test.initializing.set()
-                    if not test.finish_initialization.wait(5):
+                    if not test.finish_initialization.wait(HANG_GUARD_SECONDS):
                         raise RuntimeError("initialization hook was not released")
                 with test.guard:
                     if test.owner is not None and test.owner != fd:
@@ -3659,30 +3661,30 @@ class WindowsDumpLockTest(unittest.TestCase):
             with rq.shared_dump_directory_locks(self.folder):
                 if first:
                     first_in_body.set()
-                    if not release_first.wait(5):
+                    if not release_first.wait(HANG_GUARD_SECONDS):
                         raise RuntimeError("first lock owner was not released")
                 else:
                     second_in_body.set()
-                    if not release_second.wait(5):
+                    if not release_second.wait(HANG_GUARD_SECONDS):
                         raise RuntimeError("second lock owner was not released")
 
         with self.patches(), ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(contender, True)
             try:
-                self.assertTrue(self.initializing.wait(5), "first initializer never reached its hook")
+                self.assertTrue(self.initializing.wait(HANG_GUARD_SECONDS), "first initializer never reached its hook")
                 second = workers.submit(contender, False)
-                self.assertTrue(self.second_lock_attempted.wait(5), "second contender never tried byte zero")
+                self.assertTrue(self.second_lock_attempted.wait(HANG_GUARD_SECONDS), "second contender never tried byte zero")
                 self.assertEqual((self.folder / rq.DUMP_LOCK_NAME).read_bytes(), b"")
                 self.assertFalse(second_in_body.is_set())
                 self.finish_initialization.set()
-                self.assertTrue(first_in_body.wait(5))
+                self.assertTrue(first_in_body.wait(HANG_GUARD_SECONDS))
                 self.assertFalse(second_in_body.is_set())
             finally:
                 self.finish_initialization.set()
                 release_first.set()
                 release_second.set()
-            first.result(timeout=5)
-            second.result(timeout=5)
+            first.result(timeout=HANG_GUARD_SECONDS)
+            second.result(timeout=HANG_GUARD_SECONDS)
         self.assertTrue(second_in_body.is_set())
         self.assertEqual(self.initialization_writes, 1)
         self.assertEqual(self.verified_reads, 2)
@@ -4142,7 +4144,7 @@ class QualificationSafetyTest(HarnessTestCase):
                 self.assertTrue(first_in_child.wait(10), "first invocation never launched")
                 second = workers.submit(qualify, "second")
                 self.assertTrue(second_at_lock.wait(10), "second invocation never attempted its lock")
-                self.assertFalse(second_in_child.wait(0.2), "shared dump writers overlapped")
+                self.assertFalse(second_in_child.wait(0.2), "shared dump writers overlapped")  # short-wait: negative check; the writers must not overlap within the window
             finally:
                 release_first.set()
             self.assertEqual(first.result(timeout=10), 0)

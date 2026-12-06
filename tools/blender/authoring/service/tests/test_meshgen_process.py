@@ -14,6 +14,8 @@ from unittest.mock import Mock, patch
 from luminumbra_author import process as owner
 from luminumbra_author.meshgen_jobs import process_start
 from luminumbra_author.contracts import Refusal
+sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 def stat_bytes(pid, parent, start, comm=b'worker', state=b'S'):
@@ -98,7 +100,7 @@ class WorkerCompletion(unittest.TestCase):
             stack.enter_context(patch.object(owner, 'ProcessTree', return_value=tree))
             stack.enter_context(patch.object(owner.threading, 'Thread', Thread))
             try:
-                yield lambda: owner.run_owned(['unused'], b'{}\n', timeout=2, clock=lambda: 10,
+                yield lambda: owner.run_owned(['unused'], b'{}\n', timeout=2, clock=lambda: 10,  # short-wait: fake clock; thread-join pins derive from this value
                     require_ready=require_ready, ready_callback=ready_callback, cancel=cancel)
             finally:
                 self.assertTrue(all(stream.closed for stream in (process.stdin, process.stdout, process.stderr)))
@@ -160,7 +162,7 @@ class WorkerCompletion(unittest.TestCase):
                             data = super().read(size)
                             if not data and self.inherited:
                                 self.waiting.set()
-                                if not released.wait(2): raise OSError('Descendant still holds pipe')
+                                if not released.wait(HANG_GUARD_SECONDS): raise OSError('Descendant still holds pipe')
                             return data
 
                     process = Mock(returncode=0)
@@ -168,7 +170,7 @@ class WorkerCompletion(unittest.TestCase):
                     process.stdout = Pipe(b'READY\r\nresponse\x00\xff', held in ('stdout', 'both'))
                     process.stderr = Pipe(b'diagnostic\r\n', held in ('stderr', 'both'))
                     def poll():
-                        for event in waiting: self.assertTrue(event.wait(1), 'Reader did not reach inherited pipe')
+                        for event in waiting: self.assertTrue(event.wait(HANG_GUARD_SECONDS), 'Reader did not reach inherited pipe')
                         return 0
                     process.poll.side_effect = poll
                     tree = Mock()
@@ -179,7 +181,7 @@ class WorkerCompletion(unittest.TestCase):
                     stack.enter_context(patch.object(owner, '_owned_command', return_value=(['unused'], None, None)))
                     stack.enter_context(patch.object(owner.subprocess, 'Popen', return_value=process))
                     stack.enter_context(patch.object(owner, 'ProcessTree', return_value=tree))
-                    result = owner.run_owned(['unused'], b'{}\n', timeout=2)
+                    result = owner.run_owned(['unused'], b'{}\n', timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result['stdout'], b'response\x00\xff')
                     self.assertEqual(result['log'], b'diagnostic\r\n')
                     self.assertEqual(result['log_bytes'], len(b'diagnostic\r\n'))
@@ -346,7 +348,7 @@ class LinuxSupervisorStartup(unittest.TestCase):
                     os.write(write_fd, b'S'); os.close(write_fd)
                     try:
                         with self.assertRaises(OSError) as caught:
-                            owner._linux_supervisor(command, read_fd, time.monotonic()+5)
+                            owner._linux_supervisor(command, read_fd, time.monotonic()+HANG_GUARD_SECONDS)
                         self.assertIs(caught.exception, failure)
                         self.assertEqual(len(workers), 1)
                         self.assertIn(workers[0].returncode, (-signal.SIGKILL, 1))
@@ -355,7 +357,7 @@ class LinuxSupervisorStartup(unittest.TestCase):
                     finally:
                         for worker in workers:
                             if worker.poll() is None: worker.kill()
-                            worker.wait(timeout=5)
+                            worker.wait(timeout=HANG_GUARD_SECONDS)
 
 
 class LinuxProcessOwnership(unittest.TestCase):
@@ -611,7 +613,7 @@ class OwnershipAvailability(unittest.TestCase):
                     patch.object(target, name, None, create=True), \
                     patch.object(owner.subprocess, 'Popen') as spawn:
                 with self.assertRaises(Refusal) as caught:
-                    owner.run_owned(['unused'], b'', timeout=1)
+                    owner.run_owned(['unused'], b'', timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(caught.exception.finding['rule_id'], 'worker.unavailable')
                 self.assertIn('pidfd', str(caught.exception))
                 spawn.assert_not_called()
@@ -622,7 +624,7 @@ class OwnershipAvailability(unittest.TestCase):
                 opened.return_value = 12345
                 (opened if phase == 'open' else send).side_effect = OSError('unsupported')
                 with self.assertRaises(Refusal) as caught:
-                    owner.run_owned(['unused'], b'', timeout=1)
+                    owner.run_owned(['unused'], b'', timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(caught.exception.finding['rule_id'], 'worker.unavailable')
                 spawn.assert_not_called()
                 self.assertEqual(close.call_count, phase == 'signal')
@@ -630,6 +632,6 @@ class OwnershipAvailability(unittest.TestCase):
     def test_other_posix_platforms_keep_the_documented_refusal(self):
         with patch.object(owner.os, 'name', 'posix'), patch.object(owner.sys, 'platform', 'darwin'), patch.object(owner.subprocess, 'Popen') as spawn:
             with self.assertRaises(Refusal) as caught:
-                owner.run_owned(['unused'], b'', timeout=1)
+                owner.run_owned(['unused'], b'', timeout=HANG_GUARD_SECONDS)
             self.assertEqual(caught.exception.finding['rule_id'], 'worker.unavailable')
             spawn.assert_not_called()
