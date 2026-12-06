@@ -5,7 +5,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -64,6 +68,11 @@ struct ReadbackDriver {
     PFNGLCOPYBUFFERSUBDATAPROC copy = nullptr;
     unsigned int copies = 0;
     GLsizeiptr bytes = 0;
+    PFNGLDISPATCHCOMPUTEPROC dispatch = nullptr;
+    std::vector<float> fixture{};
+    unsigned int ambient_dispatches = 0;
+    PFNGLGENBUFFERSPROC gen_buffers = nullptr;
+    unsigned int allocations_before_failure = 0;
 };
 
 ReadbackDriver& Driver() {
@@ -93,6 +102,28 @@ void APIENTRY CopyReadback(GLenum source,
     copy_buffer(source, destination, source_offset, destination_offset, bytes);
 }
 
+void APIENTRY DispatchFixture(GLuint groups_x, GLuint groups_y, GLuint groups_z) {
+    const auto& driver = Driver();
+    if (groups_x == 24u && groups_y == 14u && groups_z == 1u && !driver.fixture.empty()) {
+        // Replace only the sky march's output, through its public GL binding.
+        // The production ambient shader and both publication paths run unchanged.
+        GLint buffer = 0;
+        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 0, &buffer);
+        ASSERT_NE(buffer, 0);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(buffer));
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                        0,
+                        static_cast<GLsizeiptr>(driver.fixture.size() * sizeof(float)),
+                        driver.fixture.data());
+        return;
+    }
+    if (groups_x == 1u && groups_y == 1u && groups_z == 1u) {
+        ++Driver().ambient_dispatches;
+    }
+    ASSERT_NE(driver.dispatch, nullptr);
+    driver.dispatch(groups_x, groups_y, groups_z);
+}
+
 GLsync APIENTRY RejectFence(GLenum, GLbitfield) {
     return nullptr;
 }
@@ -103,6 +134,16 @@ void* APIENTRY RejectMapping(GLenum, GLintptr, GLsizeiptr, GLbitfield) {
 
 void APIENTRY RejectBuffer(GLsizei count, GLuint* buffers) {
     std::fill_n(buffers, count, 0u);
+}
+
+void APIENTRY RejectAmbientBuffer(GLsizei count, GLuint* buffers) {
+    if (Driver().allocations_before_failure == 0u) {
+        RejectBuffer(count, buffers);
+        return;
+    }
+    --Driver().allocations_before_failure;
+    ASSERT_NE(Driver().gen_buffers, nullptr);
+    Driver().gen_buffers(count, buffers);
 }
 
 void APIENTRY RejectShader(GLuint, GLenum, GLint* status) {
@@ -258,6 +299,69 @@ protected:
         MatchesCpu(lut, reference);
     }
 
+    void AmbientParity(int fixture_kind) {
+        const glm::vec3 noon(0.0f, 1.0f, 0.0f);
+        const glm::vec3 dusk = glm::normalize(glm::vec3(-1.0f, 0.01f, -0.2f));
+        SkyAtmosphereLut reference;
+        SkyAtmosphereLut lut;
+        ASSERT_TRUE(reference.initialize(noon));
+        ASSERT_TRUE(lut.initialize(noon));
+        // Bounded to the pinned 192 * 108 RGB32F sky-view SSBO.
+        auto& fixture = Driver().fixture;
+        fixture.assign(static_cast<std::size_t>(SkyAtmosphereLut::kSkyViewWidth) *
+                           SkyAtmosphereLut::kSkyViewHeight * 3u,
+                       0.0f);
+        for (std::size_t index = 0; index < fixture.size(); ++index) {
+            if (fixture_kind == 1) {
+                // Sparse values include subnormals, normal-boundary values,
+                // and widely separated magnitudes in consecutive row positions.
+                constexpr std::array<float, 6> values{std::numeric_limits<float>::denorm_min(),
+                                                      std::numeric_limits<float>::min(),
+                                                      0.000001f,
+                                                      0.5f,
+                                                      1.0f,
+                                                      65504.0f};
+                if (index % 31u == 0u) {
+                    fixture[index] = values[(index / 31u) % values.size()];
+                }
+            } else if (fixture_kind == 2) {
+                fixture[index] = std::ldexp(static_cast<float>(1u + (index * 17u) % 1023u),
+                                            static_cast<int>(index % 25u) - 20);
+            } else if (fixture_kind == 3) {
+                fixture[index] = 65504.0f; // Maximum finite RGB16F radiance.
+            } else if (fixture_kind == 4) {
+                fixture[index] = std::bit_cast<float>(
+                    static_cast<std::uint32_t>(1u + (index * 17u) % 0x800000u));
+            }
+        }
+        Driver().dispatch = glad_glDispatchCompute;
+        const ScopedGlEntry<PFNGLDISPATCHCOMPUTEPROC> dispatch(glad_glDispatchCompute,
+                                                               DispatchFixture);
+        const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> complete(glad_glClientWaitSync,
+                                                              CompleteReadback);
+        // The deferred path still invokes the ORIGINAL production CPU reducer
+        // over the same unquantized radiance, rather than a copied test formula.
+        reference.set_gpu_skyview_enabled(true);
+        constexpr auto deferred = SkyAtmosphereLut::Publication::Deferred;
+        ASSERT_FALSE(reference.refresh_sky_view(dusk, nullptr, deferred));
+        ASSERT_TRUE(reference.refresh_sky_view(dusk, nullptr, deferred));
+        lut.set_gpu_skyview_enabled(true);
+        Driver().copy = glad_glCopyBufferSubData;
+        const ScopedGlEntry<PFNGLCOPYBUFFERSUBDATAPROC> copy(glad_glCopyBufferSubData,
+                                                             CopyReadback);
+        ASSERT_TRUE(lut.refresh_sky_view(dusk));
+        EXPECT_EQ(Driver().ambient_dispatches, 1u);
+        EXPECT_EQ(Driver().copies, 1u);
+        EXPECT_EQ(Driver().bytes, 16);
+        for (int channel = 0; channel < 3; ++channel) {
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(lut.sky_ambient()[channel]),
+                      std::bit_cast<std::uint32_t>(reference.sky_ambient()[channel]))
+                << "channel " << channel;
+        }
+        EXPECT_EQ(Pixels(lut), Pixels(reference));
+        fixture.clear();
+    }
+
 private:
     GLFWwindow* m_window = nullptr;
     bool m_initialized = false;
@@ -266,6 +370,65 @@ private:
 
 TEST_F(SkyAtmosphereLutGl, GpuInitializationThenReadbackDeadlineMatchesCpu) {
     GpuSuccessThenFallback(true);
+}
+
+TEST_F(SkyAtmosphereLutGl, SameFrameAmbientZeroBitwiseParityAndSixteenByteReadback) {
+    AmbientParity(0);
+}
+
+TEST_F(SkyAtmosphereLutGl, SameFrameAmbientSparseBitwiseParityAndSixteenByteReadback) {
+    AmbientParity(1);
+}
+
+TEST_F(SkyAtmosphereLutGl, SameFrameAmbientDenseBitwiseParityAndSixteenByteReadback) {
+    AmbientParity(2);
+}
+
+TEST_F(SkyAtmosphereLutGl, SameFrameAmbientMaxRadianceBitwiseParityAndSixteenByteReadback) {
+    AmbientParity(3);
+}
+
+TEST_F(SkyAtmosphereLutGl, SameFrameAmbientSubnormalBitwiseParityAndSixteenByteReadback) {
+    AmbientParity(4);
+}
+
+TEST_F(SkyAtmosphereLutGl, AmbientResourceFailuresMatchCpuAndCanRetry) {
+    const glm::vec3 noon(0.0f, 1.0f, 0.0f);
+    const glm::vec3 dusk = glm::normalize(glm::vec3(-1.0f, 0.01f, -0.2f));
+    SkyAtmosphereLut reference;
+    ASSERT_TRUE(reference.initialize(dusk));
+    constexpr auto deferred = SkyAtmosphereLut::Publication::Deferred;
+    for (unsigned int failure = 0; failure < 3u; ++failure) {
+        SkyAtmosphereLut lut;
+        ASSERT_TRUE(lut.initialize(noon));
+        lut.set_gpu_skyview_enabled(true);
+        // Prepare just the shared sky resources through the unaffected path.
+        ASSERT_FALSE(lut.refresh_sky_view(dusk, nullptr, deferred));
+        lut.discard_pending_readback();
+        if (failure == 0u) {
+            const ScopedGlEntry<PFNGLGETSHADERIVPROC> reject(glad_glGetShaderiv, RejectShader);
+            ASSERT_TRUE(lut.refresh_sky_view(dusk));
+        } else {
+            Driver().gen_buffers = glad_glGenBuffers;
+            Driver().allocations_before_failure = failure - 1u;
+            const ScopedGlEntry<PFNGLGENBUFFERSPROC> reject(glad_glGenBuffers, RejectAmbientBuffer);
+            ASSERT_TRUE(lut.refresh_sky_view(dusk));
+        }
+        GLint current_program = -1;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &current_program);
+        EXPECT_EQ(current_program, 0);
+        MatchesCpu(lut, reference);
+        const ScopedGlEntry<PFNGLCLIENTWAITSYNCPROC> complete(glad_glClientWaitSync,
+                                                              CompleteReadback);
+        Driver().copy = glad_glCopyBufferSubData;
+        Driver().copies = 0;
+        const ScopedGlEntry<PFNGLCOPYBUFFERSUBDATAPROC> copy(glad_glCopyBufferSubData,
+                                                             CopyReadback);
+        ASSERT_TRUE(lut.refresh_sky_view(noon));
+        EXPECT_EQ(Driver().copies, 1u);
+        EXPECT_EQ(Driver().bytes, 16);
+        EXPECT_EQ(lut.sky_view_sun_dir(), noon);
+    }
 }
 
 TEST_F(SkyAtmosphereLutGl, GpuInitializationThenCpuModeMatchesCpu) {

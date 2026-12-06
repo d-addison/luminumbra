@@ -3466,7 +3466,7 @@ class SkyLutContinuity(unittest.TestCase):
         gpu = body(self.source, "bool SkyAtmosphereLut::build_sky_view_gpu(")
         failure = body(gpu, "if (!readback_ok)")
         self.assertIn("return false;", failure)
-        self.assertIn("mapped_bytes >= skyview_bytes", gpu)
+        self.assertIn("mapped_bytes >= kAmbientBytes", gpu)
         self.assertIn("std::chrono::steady_clock::now() >= readback_deadline", gpu)
         # A timed-out request leaves its slot in flight: only this request's tagged result counts.
         self.assertIn("m_skyview_readback.submit(request_tag);", gpu)
@@ -3487,6 +3487,33 @@ class SkyLutContinuity(unittest.TestCase):
                 self.assertEqual(entry.count("m_sky_lut"), 1)
                 entry = entry.replace("m_sky_lut.discard_pending_readback();", "")
             self.assertNotIn("m_sky_lut", entry)
+
+    def test_same_frame_ambient_reads_one_vec4_without_bulk_cpu_storage(self):
+        gpu = body(self.source, "bool SkyAtmosphereLut::build_sky_view_gpu(")
+        self.assertIn("constexpr std::size_t kAmbientBytes = 4u * sizeof(float);", self.source)
+        self.assertIn("m_skyview_readback.ensure(kAmbientBytes)", gpu)
+        self.assertIn("m_skyview_readback.copy_region(m_ambient_ssbo, 0, 0, kAmbientBytes);", gpu)
+        self.assertIn("std::memcpy(ambient.data(), mapped, kAmbientBytes);", gpu)
+        self.assertNotIn("m_skyview_cpu", gpu)
+        self.assertNotIn("reduce_sky_view_ambient(", gpu)
+        self.assertLess(gpu.index("dispatch_sky_view_gpu("), gpu.index("dispatch_sky_ambient_gpu("))
+        self.assertLess(gpu.index("dispatch_sky_ambient_gpu("), gpu.index("copy_region("))
+        dispatch = body(self.source, "bool SkyAtmosphereLut::dispatch_sky_ambient_gpu(")
+        self.assertIn("AttributedGl::Submit(glDispatchCompute, 1u, 1u, 1u);", dispatch)
+        self.assertIn("glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);", dispatch)
+
+    def test_ambient_parity_and_resource_failure_cases_use_existing_registered_gl_target(self):
+        native = read(ROOT / "test/rendering/SkyAtmosphereLutGl_test.cpp")
+        registration = read(ROOT / "test/CMakeLists.txt")
+        target = registration.split("add_executable(render_smoke_test", 1)[1].split(")", 1)[0]
+        self.assertIn("rendering/SkyAtmosphereLutGl_test.cpp", target)
+        for fixture in ("Zero", "Sparse", "Dense", "MaxRadiance", "Subnormal"):
+            self.assertIn("TEST_F(SkyAtmosphereLutGl, SameFrameAmbient" + fixture +
+                          "BitwiseParityAndSixteenByteReadback)", native)
+        self.assertIn("TEST_F(SkyAtmosphereLutGl, AmbientResourceFailuresMatchCpuAndCanRetry)", native)
+        self.assertIn("std::bit_cast<std::uint32_t>(lut.sky_ambient()[channel])", native)
+        self.assertIn("std::bit_cast<std::uint32_t>(reference.sky_ambient()[channel])", native)
+        self.assertIn("EXPECT_EQ(Driver().bytes, 16);", native)
 
     def test_gpu_success_then_fallback_regressions_are_registered_without_skips(self):
         registration = read(ROOT / "test/CMakeLists.txt")

@@ -215,6 +215,9 @@ private:
     AttributedGl::Program m_transmittance_compute_prog{}; // Initializes LUTs once on the GPU.
     AttributedGl::Program m_multiscatter_compute_prog{};
     GLuint m_skyview_ssbo = 0;
+    AttributedGl::Program m_ambient_compute_prog{};
+    GLuint m_ambient_ssbo = 0;
+    GLuint m_ambient_weights_ssbo = 0;
     // Same-frame publication retains the bounded synchronous ring consumer.
     Luminumbra::Rendering::AsyncReadbackRing m_skyview_readback;
     // Identity of the newest same-frame submission; a result with another tag is stale.
@@ -243,6 +246,8 @@ private:
     void release_deferred_readback();
     void reduce_sky_view_ambient(const glm::vec3& sun_dir_world);
     bool ensure_skyview_compute_resources();
+    bool ensure_ambient_compute_resources();
+    bool dispatch_sky_ambient_gpu();
     // build ALL three LUTs (transmittance + multiscatter + sky-view) on the GPU
     // at startup so the one-shot precompute drops under the 8 ms budget. Returns false on any GPU
     // resource failure (caller falls back to the full CPU build).

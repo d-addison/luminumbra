@@ -8,6 +8,7 @@
 #include <glm/gtc/constants.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -61,6 +62,133 @@ constexpr std::size_t kSkyViewBytes = kSkyViewTexels * 3u * sizeof(float);
 static_assert(kSkyViewTexels <= std::numeric_limits<std::size_t>::max() / (3u * sizeof(float)));
 static_assert(kSkyViewBytes <= static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()));
 static_assert(sizeof(glm::vec3) == 3u * sizeof(float));
+constexpr std::size_t kAmbientBytes = 4u * sizeof(float);
+
+// One invocation retains the CPU row/column order. Float bits travel as uints:
+// this also preserves subnormals on devices that flush binary32 arithmetic.
+// Binary64 represents a binary32 product exactly. For addition, discarded
+// binary64 bits cannot affect binary32 rounding. Division of binary32 operands
+// is separated from a binary32 midpoint by more than binary64 division error
+// (unless exactly at the midpoint, which is exactly representable).
+// Explicit round-to-nearest-even after EACH operation prevents contraction,
+// reassociation and reciprocal/multiply substitution at binary32 precision.
+constexpr char kSkyAmbientComputeSrc[] = R"GLSL(
+#version 450 core
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) readonly buffer Sky { uint radiance[]; };
+layout(std430, binding = 1) readonly buffer Weights { uint weights[]; };
+layout(std430, binding = 2) writeonly buffer Ambient { uint ambient[4]; };
+
+double decode(uint bits) {
+    uint exponent = (bits >> 23u) & 255u;
+    uint mantissa = bits & 0x7fffffu;
+    uint sign = bits & 0x80000000u;
+    if (exponent == 255u) {
+        return packDouble2x32(uvec2(mantissa << 29u,
+            sign | 0x7ff00000u | (mantissa >> 3u)));
+    }
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            return packDouble2x32(uvec2(0u, sign));
+        }
+        uint leading = uint(findMSB(mantissa));
+        mantissa = (mantissa << (23u - leading)) & 0x7fffffu;
+        exponent = leading + 874u;
+    } else {
+        exponent += 896u;
+    }
+    return packDouble2x32(uvec2(mantissa << 29u,
+        sign | (exponent << 20u) | (mantissa >> 3u)));
+}
+
+// Shift a 53-bit significand by 29..53 bits, retaining guard/sticky bits.
+uint roundedShift(uvec2 significand, uint shift) {
+    uint quotient;
+    uint remainder;
+    uint halfway;
+    bool sticky = false;
+    if (shift < 32u) {
+        quotient = (significand.y << (32u - shift)) | (significand.x >> shift);
+        remainder = significand.x & ((1u << shift) - 1u);
+        halfway = 1u << (shift - 1u);
+    } else if (shift == 32u) {
+        quotient = significand.y;
+        remainder = significand.x;
+        halfway = 0x80000000u;
+    } else {
+        uint upperShift = shift - 32u;
+        quotient = significand.y >> upperShift;
+        remainder = significand.y & ((1u << upperShift) - 1u);
+        halfway = 1u << (upperShift - 1u);
+        sticky = significand.x != 0u;
+    }
+    bool increment = remainder > halfway ||
+        (remainder == halfway && (sticky || (quotient & 1u) != 0u));
+    return quotient + (increment ? 1u : 0u);
+}
+
+uint encode(double value) {
+    uvec2 bits = unpackDouble2x32(value);
+    uint sign = bits.y & 0x80000000u;
+    uint exponent = (bits.y >> 20u) & 2047u;
+    if (exponent == 2047u) {
+        uint payload = ((bits.y & 0xfffffu) << 3u) | (bits.x >> 29u);
+        return sign | 0x7f800000u | payload;
+    }
+    if (exponent == 0u) {
+        return sign;
+    }
+    int targetExponent = int(exponent) - 1023 + 127;
+    if (targetExponent < -23) {
+        return sign;
+    }
+    uvec2 significand = uvec2(bits.x, (bits.y & 0xfffffu) | 0x100000u);
+    if (targetExponent <= 0) {
+        return sign | roundedShift(significand, uint(30 - targetExponent));
+    }
+    uint mantissa = roundedShift(significand, 29u);
+    if (mantissa == 0x1000000u) {
+        mantissa >>= 1u;
+        ++targetExponent;
+    }
+    if (targetExponent >= 255) {
+        return sign | 0x7f800000u;
+    }
+    return sign | (uint(targetExponent) << 23u) | (mantissa & 0x7fffffu);
+}
+
+uint multiply(uint left, uint right) {
+    precise double product = decode(left) * decode(right);
+    return encode(product);
+}
+uint add(uint left, uint right) {
+    precise double sum = decode(left) + decode(right);
+    return encode(sum);
+}
+void main() {
+    uvec3 sum = uvec3(0u);
+    // Fixed bound: 108 rows * 192 columns; only upper-hemisphere rows contribute.
+    for (uint row = 0u; row < 108u; ++row) {
+        uint cosine = weights[row * 2u];
+        if (cosine == 0u) {
+            continue;
+        }
+        uint sine = weights[row * 2u + 1u];
+        for (uint column = 0u; column < 192u; ++column) {
+            uint index = (row * 192u + column) * 3u;
+            for (uint channel = 0u; channel < 3u; ++channel) {
+                uint weighted = multiply(multiply(radiance[index + channel], cosine), sine);
+                sum[channel] = add(sum[channel], weighted);
+            }
+        }
+    }
+    for (uint channel = 0u; channel < 3u; ++channel) {
+        precise double quotient = decode(sum[channel]) / decode(weights[216]);
+        ambient[channel] = multiply(encode(quotient), weights[217]);
+    }
+    ambient[3] = 0u;
+}
+)GLSL";
 
 // Populated 256x64 or 32x32 nonperiodic LUTs use texel-centred bilinear sampling.
 // Nearest sampling jumps at mu=0 during dusk integration, leaving a meridian
@@ -624,6 +752,9 @@ bool SkyAtmosphereLut::ensure_skyview_compute_resources() {
     }
     if (m_skyview_ssbo == 0) {
         glGenBuffers(1, &m_skyview_ssbo);
+        if (m_skyview_ssbo == 0) {
+            return false;
+        }
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_skyview_ssbo);
         PassGl::label_gl_object(GL_BUFFER, m_skyview_ssbo, "sky.lut.compute_ssbo");
         // Sized to the LARGEST LUT (sky-view 192x108 > transmittance 256x64 > multiscatter 32x32),
@@ -635,6 +766,75 @@ bool SkyAtmosphereLut::ensure_skyview_compute_resources() {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     }
     return m_skyview_ssbo != 0;
+}
+
+bool SkyAtmosphereLut::ensure_ambient_compute_resources() {
+    if (m_ambient_compute_prog == 0) {
+        m_ambient_compute_prog = compile_compute(kSkyAmbientComputeSrc);
+        if (m_ambient_compute_prog == 0) {
+            return false;
+        }
+    }
+    if (m_ambient_weights_ssbo == 0) {
+        // Fixed 108 cosine/sine pairs followed by the serial denominator and pi.
+        std::array<float, 2u * kSkyViewHeight + 2u> weights{};
+        float ambient_weight = 0.0f;
+        for (int y = 0; y < kSkyViewHeight; ++y) {
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kSkyViewHeight);
+            const float view_zenith = v * glm::pi<float>();
+            const float cos_view = std::cos(view_zenith);
+            if (cos_view <= 0.0f) {
+                continue;
+            }
+            const float sin_view = std::sin(view_zenith);
+            weights[static_cast<std::size_t>(y) * 2u] = cos_view;
+            weights[static_cast<std::size_t>(y) * 2u + 1u] = sin_view;
+            for (int x = 0; x < kSkyViewWidth; ++x) {
+                ambient_weight += cos_view * sin_view;
+            }
+        }
+        weights[2u * kSkyViewHeight] = ambient_weight;
+        weights[2u * kSkyViewHeight + 1u] = glm::pi<float>();
+        glGenBuffers(1, &m_ambient_weights_ssbo);
+        if (m_ambient_weights_ssbo == 0) {
+            return false;
+        }
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_ambient_weights_ssbo);
+        glBufferData(GL_SHADER_STORAGE_BUFFER,
+                     static_cast<GLsizeiptr>(sizeof(weights)),
+                     weights.data(),
+                     GL_STATIC_DRAW);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    }
+    if (m_ambient_ssbo == 0) {
+        // Exactly one vec4 (16 bytes), independent of preset and viewport size.
+        glGenBuffers(1, &m_ambient_ssbo);
+        if (m_ambient_ssbo == 0) {
+            return false;
+        }
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_ambient_ssbo);
+        glBufferData(GL_SHADER_STORAGE_BUFFER,
+                     static_cast<GLsizeiptr>(kAmbientBytes),
+                     nullptr,
+                     GL_DYNAMIC_COPY);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    }
+    return true;
+}
+
+bool SkyAtmosphereLut::dispatch_sky_ambient_gpu() {
+    if (!ensure_ambient_compute_resources()) {
+        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
+        return false;
+    }
+    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_ambient_compute_prog);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_skyview_ssbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_ambient_weights_ssbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_ambient_ssbo);
+    Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute, 1u, 1u, 1u);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
+    return true;
 }
 
 namespace {
@@ -658,6 +858,7 @@ void SkyAtmosphereLut::prewarm_gpu_compute() {
     if (!m_use_gpu_skyview)
         return;
     ensure_skyview_compute_resources(); // compiles sky-view prog + allocates the shared SSBO
+    ensure_ambient_compute_resources();
     if (m_transmittance_compute_prog == 0)
         m_transmittance_compute_prog = compile_compute(kTransmittanceComputeSrc);
     if (m_multiscatter_compute_prog == 0)
@@ -753,6 +954,9 @@ bool SkyAtmosphereLut::dispatch_sky_view_gpu(const glm::vec3& sun_dir_world) {
 bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
     if (!dispatch_sky_view_gpu(sun_dir_world))
         return false;
+    if (!dispatch_sky_ambient_gpu()) {
+        return false;
+    }
 
     // RGB16F is not image-store-able, so upload the SSBO into the sky-view texture through a
     // PIXEL_UNPACK_BUFFER: 3 tightly-packed floats per texel match GL_RGB/GL_FLOAT exactly.
@@ -766,12 +970,10 @@ bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
 
     // Same-frame publication is contractual for the existing preset, replay
     // and capture consumers. Retain their bounded wait and CPU timeout fallback.
-    const std::size_t skyview_bytes =
-        sizeof(float) * 3u * static_cast<std::size_t>(kSkyViewWidth) * kSkyViewHeight;
-    m_skyview_cpu.assign(static_cast<std::size_t>(kSkyViewWidth) * kSkyViewHeight, glm::vec3(0.0f));
+    std::array<float, 4> ambient{};
     bool readback_ok = false;
-    if (m_skyview_readback.ensure(skyview_bytes) && m_skyview_readback.begin()) {
-        m_skyview_readback.copy_region(m_skyview_ssbo, 0, 0, skyview_bytes);
+    if (m_skyview_readback.ensure(kAmbientBytes) && m_skyview_readback.begin()) {
+        m_skyview_readback.copy_region(m_ambient_ssbo, 0, 0, kAmbientBytes);
         // A request that timed out earlier leaves its slot in flight; the ring can deliver that
         // older payload later. Tag this submission and accept only a result carrying the tag.
         const std::uint64_t request_tag = ++m_skyview_request_tag;
@@ -796,8 +998,8 @@ bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
             }
             std::this_thread::yield();
         }
-        if (readback_ok && mapped_bytes >= skyview_bytes) {
-            std::memcpy(m_skyview_cpu.data(), mapped, skyview_bytes);
+        if (readback_ok && mapped_bytes >= kAmbientBytes) {
+            std::memcpy(ambient.data(), mapped, kAmbientBytes);
         } else {
             readback_ok = false;
         }
@@ -807,7 +1009,8 @@ bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
         return false; // caller falls back to the CPU sky-view path
     }
 
-    reduce_sky_view_ambient(sun_dir_world);
+    m_skyview_sun_dir = sun_dir_world;
+    m_sky_ambient = glm::vec3(ambient[0], ambient[1], ambient[2]);
     return true;
 }
 
@@ -1047,6 +1250,18 @@ void SkyAtmosphereLut::destroy() {
         m_skyview_tex = 0;
     }
     //  GPU sky-view resources.
+    if (m_ambient_compute_prog) {
+        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_ambient_compute_prog);
+        m_ambient_compute_prog = {};
+    }
+    if (m_ambient_ssbo != 0) {
+        glDeleteBuffers(1, &m_ambient_ssbo);
+        m_ambient_ssbo = 0;
+    }
+    if (m_ambient_weights_ssbo != 0) {
+        glDeleteBuffers(1, &m_ambient_weights_ssbo);
+        m_ambient_weights_ssbo = 0;
+    }
     if (m_skyview_compute_prog) {
         Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_skyview_compute_prog);
         m_skyview_compute_prog = {};
