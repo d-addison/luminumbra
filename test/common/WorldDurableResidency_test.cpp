@@ -20,6 +20,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -36,6 +37,7 @@
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/StreamingBounds.h"
 
 namespace fs = std::filesystem;
 
@@ -379,6 +381,123 @@ TEST(WorldDurableResidency, ByteLimitKeepsDirtyChunkResidentAndRequestsSave) {
     fx.Settle(fx.FarAnchor(), kSettleIterations);
     EXPECT_FALSE(fx.world->find_streamed_chunk(coords));
     EXPECT_FALSE(Contains(fx.world->snapshot_parked_chunks(), edited.get()));
+}
+
+using CoordKey = std::tuple<int, int, int>;
+
+std::set<CoordKey> ResidentCoords(const SHIELD_WorldSystem& world) {
+    std::set<CoordKey> keys;
+    for (const auto& chunk : world.snapshot_streamed_chunks()) {
+        if (chunk) {
+            const IVec3 coords = chunk->get_coords();
+            keys.emplace(coords.x, coords.y, coords.z);
+        }
+    }
+    return keys;
+}
+
+// Resident chunks that cannot be regenerated: the ones the parking path must retain.
+std::set<CoordKey> ResidentAuthorityCoords(const SHIELD_WorldSystem& world) {
+    std::set<CoordKey> keys;
+    for (const auto& chunk : world.snapshot_streamed_chunks()) {
+        if (chunk && chunk->needs_authority()) {
+            const IVec3 coords = chunk->get_coords();
+            keys.emplace(coords.x, coords.y, coords.z);
+        }
+    }
+    return keys;
+}
+
+struct UnsavedRefusalTrace {
+    std::set<CoordKey> refused;
+    std::set<CoordKey> resident_after_refusal;
+    std::set<CoordKey> resident_after_exploration;
+    std::set<CoordKey> resident_after_service;
+    std::size_t blocked_after_refusal = 0;
+    std::size_t parked_after_service = 0;
+
+    bool operator==(const UnsavedRefusalTrace&) const = default;
+};
+
+// A clean chunk that holds authority but is absent from the durable inventory cannot be
+// regenerated, so the parked limit refuses it. The host must still be asked for the save that
+// makes it durable. Exploring on keeps the refused chunk and stays inside the residency bounds.
+void RunUnsavedRefusal(UnsavedRefusalTrace& trace) {
+    DurableFixture fx(/*durable=*/true, /*active_regions=*/true);
+    ASSERT_TRUE(fx.created) << fx.error;
+    fx.world->set_parked_bytes_limit(1);
+    fx.Settle(fx.SpawnAnchor(), kSettleIterations);
+
+    const auto edited = fx.EditAtSpawnAndFindEdited();
+    ASSERT_TRUE(edited);
+    const IVec3 coords = edited->get_coords();
+    ASSERT_TRUE(fx.session->SaveWorldState());
+    ASSERT_FALSE(edited->is_voxel_data_dirty());
+    ASSERT_TRUE(edited->needs_authority());
+    fx.world->forget_durable_chunks({coords});
+    fx.world->clear_persistence_save_request();
+    ASSERT_FALSE(fx.world->persistence_save_requested());
+
+    fx.Settle(fx.FarAnchor(), kSettleIterations);
+    ASSERT_EQ(fx.world->find_streamed_chunk(coords), edited);
+    // Settling at the distant anchor also admits authority that is still dirty and requests its own
+    // save. Commit everything, then leave only the clean chunk outside the durable inventory so
+    // that nothing but its refusal can ask for the next save.
+    ASSERT_TRUE(fx.session->SaveWorldState());
+    fx.world->forget_durable_chunks({coords});
+    fx.world->clear_persistence_save_request();
+    ASSERT_FALSE(fx.world->persistence_save_requested());
+    fx.Settle(fx.FarAnchor(), kSettleIterations);
+    ASSERT_EQ(fx.world->find_streamed_chunk(coords), edited);
+    ASSERT_FALSE(edited->is_voxel_data_dirty());
+    trace.refused = ResidentAuthorityCoords(*fx.world);
+    trace.resident_after_refusal = ResidentCoords(*fx.world);
+    const auto refused = fx.world->parking_status();
+    trace.blocked_after_refusal = refused.blocked_dirty;
+    EXPECT_EQ(refused.parked_count, 0u);
+    EXPECT_GE(refused.blocked_dirty, 1u);
+    EXPECT_TRUE(refused.save_requested);
+    EXPECT_TRUE(fx.world->persistence_save_requested());
+
+    // Explore without servicing the request: refused chunks stay and the bounds hold.
+    const float step = static_cast<float>(Luminumbra::CHUNK_SIZE_X);
+    for (const float chunks : {2.0f * kFarChunks, 3.0f * kFarChunks}) {
+        fx.Settle(fx.AnchorAt(fx.spawn.x + chunks * step, fx.spawn.z + chunks * step),
+                  kSettleIterations);
+        EXPECT_EQ(fx.world->find_streamed_chunk(coords), edited);
+        EXPECT_LE(fx.world->snapshot_streamed_chunks().size(),
+                  Luminumbra::World::kStreamingMaxActiveChunks);
+        EXPECT_LE(fx.world->parking_status().parked_count, Luminumbra::World::kMaxParkedChunks);
+        EXPECT_TRUE(fx.world->persistence_save_requested());
+    }
+    trace.resident_after_exploration = ResidentCoords(*fx.world);
+
+    // The host services the request exactly as the server runner does, then the chunk drains.
+    ASSERT_TRUE(fx.session->PersistenceSaveRequested());
+    ASSERT_TRUE(fx.session->SaveWorldState());
+    fx.Settle(fx.FarAnchor(), kSettleIterations);
+    EXPECT_FALSE(fx.world->find_streamed_chunk(coords));
+    EXPECT_FALSE(Contains(fx.world->snapshot_parked_chunks(), edited.get()));
+    const auto inventory = fx.world->durable_chunk_inventory();
+    EXPECT_NE(std::find(inventory.begin(), inventory.end(), coords), inventory.end());
+    trace.resident_after_service = ResidentCoords(*fx.world);
+    trace.parked_after_service = fx.world->parking_status().parked_count;
+}
+
+TEST(WorldDurableResidency, RefusedUnsavedAuthorityRequestsSaveAndDrains) {
+    UnsavedRefusalTrace trace;
+    RunUnsavedRefusal(trace);
+    EXPECT_FALSE(trace.refused.empty());
+    EXPECT_EQ(trace.parked_after_service, 0u);
+}
+
+TEST(WorldDurableResidency, RefusedUnsavedAuthorityDrainIsDeterministic) {
+    UnsavedRefusalTrace first;
+    UnsavedRefusalTrace second;
+    RunUnsavedRefusal(first);
+    RunUnsavedRefusal(second);
+    EXPECT_EQ(first, second);
+    EXPECT_FALSE(first.refused.empty());
 }
 
 TEST(WorldDurableResidency, ClientRefusalGatesDueAndPressureSaves) {
