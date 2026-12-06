@@ -197,14 +197,14 @@ TEST(AuthorityContributor, AggregateSizeLimitIncludesEveryRecord) {
     ASSERT_TRUE(registry.Register(second));
     first.bytes.assign(P::AuthorityContributorRegistry::kMaxCanonicalBytes / 2, 'x');
     second.bytes.assign(P::AuthorityContributorRegistry::kMaxCanonicalBytes / 2, 'y');
-    EXPECT_THROW(registry.SerializeCanonicalState(), std::length_error);
+    EXPECT_THROW(static_cast<void>(registry.SerializeCanonicalState()), std::length_error);
     second.bytes.clear();
     EXPECT_FALSE(registry.SerializeCanonicalState().empty());
     first.bytes.assign(P::AuthorityContributorRegistry::kMaxCanonicalBytes - 51, 'x');
     EXPECT_EQ(registry.SerializeCanonicalState().size(),
               P::AuthorityContributorRegistry::kMaxCanonicalBytes);
     second.bytes = "y";
-    EXPECT_THROW(registry.SerializeCanonicalState(), std::length_error);
+    EXPECT_THROW(static_cast<void>(registry.SerializeCanonicalState()), std::length_error);
 }
 
 using Luminumbra::ModuleRegistry;
