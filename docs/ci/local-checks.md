@@ -628,13 +628,33 @@ the budget exits 3 and fails.
 
 A header edit is analyzed through the units whose dependency scan includes it,
 even when `changed_tus.py` falls back to every unit because the configure
-provenance is incomplete. A selection above `--max-pairs` (default 40
-compiler-unit pairs) cannot finish inside the CI step, so the ratchet reports
-`strict ratchet deferred` with the pair count and exits 0 without analyzing it,
-like the selected replay's oversized-selection deferral. Run `--all` or name units
-with `--tu` to check such a change. Local runs also cover staged, unstaged and
-untracked changes, so the command checks an edit before it is committed; CI passes
-`--committed-only`. Run it locally with the same build directories:
+provenance is incomplete. Each compiler's own database is scanned and the
+consumers are kept per compiler, so a unit that only clang (or only gcc) builds
+is not lost. A changed header template such as
+`src/luminumbra_common/core/EngineVersion.h.in` selects the units that include the
+header generated from it (matched by directory and file name), and a diagnostic
+reported in that generated header is attributed to the template path.
+
+A selection above `--max-pairs` (default 40 compiler-unit pairs) cannot finish
+inside the CI step. The ratchet analyzes the first 40 pairs in path order, which
+samples both compilers, and then exits 4 with `strict ratchet deferred`: the
+remaining pairs were not analyzed, so the gate fails instead of passing. A
+violation in the analyzed subset still exits 1. Run `--all` or name units with
+`--tu` to check the whole change. A reviewed change may accept one deferral by
+committing `tools/ci/strict_ratchet_deferral.json` with the selection fingerprint
+the failure message prints and a reason:
+
+```json
+{"schema": 1, "selection": "<sha256 from the deferred message>", "reason": "<why>"}
+```
+
+The override applies to that exact set of pairs only, so any later change to the
+selection invalidates it, and the run logs the reason when it applies. Remove the
+file once the change has landed.
+
+Local runs also cover staged, unstaged and untracked changes, so the command
+checks an edit before it is committed; CI passes `--committed-only`. Run it
+locally with the same build directories:
 
 ```bash
 python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \

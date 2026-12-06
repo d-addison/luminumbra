@@ -28,6 +28,7 @@
 
 #include "audio/AudioSpatialCluster.h"
 #include "luminumbra/core/Types.h"
+#include "luminumbra_common/components/audio/AudioTypes.h"
 #include "systems/PhysicsSystem.h"
 #include "world/Chunk.h"
 
@@ -308,4 +309,36 @@ TEST(AudioOcclusion, PhysicsTakesPrecedenceOverCallback) {
         << "physics raycast (clear LOS -> 0) must override the callback, got " << occ;
 
     physics.shutdown();
+}
+
+// MiniaudioManager hands out 64-bit AudioEventHandle values and mirrors every 3D
+// voice into the spatial cluster. The cluster used to key sources by a 32-bit
+// value, so handles that differ only in the high word collapsed onto one slot:
+// the second AddAudioSource replaced the first voice, and removing either handle
+// retired the survivor. Handles above 2^32 must stay distinct.
+static_assert(sizeof(decltype(Luminumbra::Client::AudioSource::event_handle)) ==
+                  sizeof(Luminumbra::Common::AudioEventHandle),
+              "the spatial cluster must keep the full 64-bit audio event handle");
+
+TEST(AudioSpatialClusterHandles, HandlesDifferingOnlyInHighWordStayDistinct) {
+    constexpr Luminumbra::Common::AudioEventHandle kLow = 17;
+    constexpr Luminumbra::Common::AudioEventHandle kHigh = kLow + (1ull << 32);
+    constexpr Luminumbra::Common::AudioEventHandle kGeneration = kLow | (0xABCDull << 48);
+
+    AudioSpatialCluster cluster;
+    cluster.SetClusteringEnabled(false);
+    cluster.SetPhysicsRaycastCallback(
+        [](const glm::vec3&, const glm::vec3&, float&) { return false; });
+    cluster.AddAudioSource(kLow, glm::vec3(1.0f, 0.0f, 0.0f), 1.0f, 1.0f, 100.0f);
+    cluster.AddAudioSource(kHigh, glm::vec3(2.0f, 0.0f, 0.0f), 1.0f, 1.0f, 100.0f);
+    cluster.AddAudioSource(kGeneration, glm::vec3(3.0f, 0.0f, 0.0f), 1.0f, 1.0f, 100.0f);
+    EXPECT_EQ(cluster.GetActiveSourceCount(), 3u);
+
+    // Retiring one handle must not retire the voices whose low words match.
+    cluster.RemoveAudioSource(kHigh);
+    cluster.Update(glm::vec3(0.0f), 1.0f);
+    EXPECT_EQ(cluster.GetActiveSourceCount(), 2u);
+    EXPECT_TRUE(cluster.GetSourceAttenuation(kLow).has_value());
+    EXPECT_FALSE(cluster.GetSourceAttenuation(kHigh).has_value());
+    EXPECT_TRUE(cluster.GetSourceAttenuation(kGeneration).has_value());
 }
