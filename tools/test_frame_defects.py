@@ -401,6 +401,76 @@ class PlumbingTests(unittest.TestCase):
             self.assertEqual(first["flags"], ["EDGE_BLACK_WEDGE"])
 
 
+class SceneCommandTests(unittest.TestCase):
+    """visual_critique.py scene: one --scene-config capture (native batch rows B9/B10)."""
+
+    def write(self, tmp, array, weather, intensity, time_of_day):
+        from PIL import Image
+        image = Path(tmp)/"scene.ppm"
+        Image.fromarray(np.clip(array, 0, 255).astype(np.uint8)).save(image)
+        config = Path(tmp)/"scene.json"
+        config.write_text(json.dumps({"time_of_day": time_of_day, "screenshot": str(image),
+                                      "weather": {"type": weather, "intensity": intensity}}),
+                          encoding="utf-8")
+        return image, config
+
+    def run_scene(self, *args):
+        import contextlib
+        import io
+        import visual_critique as vc
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as raised:
+                vc._scene_main(list(args[0]), args[1])
+        return raised.exception.code, out.getvalue(), err.getvalue()
+
+    def test_b9_snow_scene_with_rain_streaks_is_red(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_streaks(clean_scene()), "snow", 0.8, 0.05)
+            code, out, err = self.run_scene([str(image), "--config", str(config)], True)
+            self.assertEqual(code, 1)
+            self.assertIn("SNOW_RAIN_STREAKS", out)
+            self.assertIn("GATE FAIL", err)
+
+    def test_b9_snow_scene_with_flakes_only_is_quiet(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_snowflakes(clean_scene()), "snow", 0.8, 0.05)
+            code, out, err = self.run_scene([str(image), "--config", str(config)], True)
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("no defect flags", out)
+
+    def test_b10_dry_scene_floating_dots_red_clean_quiet(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_specks(clean_scene()), "none", 0.0, 0.05)
+            code, out, _ = self.run_scene([str(image), "--config", str(config)], True)
+            self.assertEqual(code, 1)
+            self.assertIn("BRIGHT_SPECKS", out)
+            image, config = self.write(tmp, clean_scene(), "none", 0.0, 0.05)
+            self.assertEqual(self.run_scene([str(image), "--config", str(config)], True)[0], 0)
+
+    def test_snow_scene_does_not_evaluate_floating_dots(self):
+        import tempfile
+        import visual_critique as vc
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_specks(clean_scene()), "snow", 0.8, 0.05)
+            report = vc.analyze_scene(str(image), str(config))
+            self.assertNotIn("BRIGHT_SPECKS", report["flags"])
+            self.assertEqual(report["weather"], "snow")
+            self.assertAlmostEqual(report["sun_elevation"], fd.sun_elevation_from_time_of_day(0.05))
+            json.dumps(report)
+
+    def test_overrides_non_strict_and_bad_input(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_edge_wedge(clean_scene()), "none", 0.0, 0.05)
+            self.assertEqual(self.run_scene([str(image), "--config", str(config)], False)[0], 0)  # report only
+            self.assertEqual(self.run_scene([str(image), "--weather", "snow"], True)[0], 1)
+            self.assertEqual(self.run_scene([str(Path(tmp)/"missing.ppm")], True)[0], 2)
+
+
 class SunElevationTests(unittest.TestCase):
     def test_sun_elevation_matches_time_of_day_model(self):
         # TimeOfDayModel.h: tod 0 = noon, 0.25 = dusk (sun on the horizon), 0.5 = midnight

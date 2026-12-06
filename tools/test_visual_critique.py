@@ -9,7 +9,7 @@ asserts analyze_array() raises it. Run directly; exits non-zero on any failure.
 
   python tools/test_visual_critique.py
 """
-import os, sys
+import json, os, sys
 from unittest.mock import patch
 import numpy as np
 
@@ -403,12 +403,37 @@ for key, value, flag, extra in (
         check('clear_excluded', a, dict(native, tod=tod, storm=False, cloud_coverage=.2),
               expect_absent=[flag])
 
+# --- issue #1873 single-frame detectors are wired into every sweep cell ---
+# (the detectors themselves are pinned in tools/test_frame_defects.py; these fixtures
+# prove analyze_array routes cell labels into them and that clean cells stay clean)
+import test_frame_defects as tfd  # noqa: E402
+dusk_cell = {"tod": "dusk", "weather": "clear", "angle": "yaw000", "season": "summer"}
+noon_cell = {"tod": "noon", "weather": "clear", "angle": "yaw000", "season": "summer"}
+check("sweep_edge_wedge", tfd.with_edge_wedge(tfd.clean_scene()), noon_cell,
+      expect_present=["EDGE_BLACK_WEDGE"])
+check("sweep_floating_dots", tfd.with_specks(tfd.clean_scene()), noon_cell,
+      expect_present=["BRIGHT_SPECKS"])
+check("sweep_floating_dots_storm", tfd.with_specks(tfd.clean_scene()),
+      dict(noon_cell, weather="storm", storm=True), expect_absent=["BRIGHT_SPECKS"])
+check("sweep_dusk_fog_wedge", tfd.with_fog_wedge(tfd.fog_scene()), dusk_cell,
+      expect_present=["DUSK_FOG_WEDGE"])
+check("sweep_noon_fog_wedge_is_out_of_scope", tfd.with_fog_wedge(tfd.fog_scene()), noon_cell,
+      expect_absent=["DUSK_FOG_WEDGE"])
+check("sweep_canopy_shadow", tfd.shaded_scene((72, 44, 20)), noon_cell,
+      expect_present=["CANOPY_SHADOW_ORANGE"])
+check("sweep_canopy_shadow_dusk_is_out_of_scope", tfd.shaded_scene((72, 44, 20)), dusk_cell,
+      expect_absent=["CANOPY_SHADOW_ORANGE"])
+for name, cell in (("noon", noon_cell), ("dusk", dusk_cell)):
+    check("sweep_clean_" + name, tfd.clean_scene(), cell,
+          expect_absent=sorted(tfd.fd.FLAGS))
+json.dumps(vc.analyze_array(tfd.with_fog_wedge(tfd.fog_scene()), dusk_cell)["metrics"])  # JSON-serialisable
+
 # --- the blocking-flag registry must cover every flag these fixtures raise ---
 raised = {"DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
           "CLOUDS_FLAT_NO_STRUCTURE", "AURORA_AT_DUSK", "FOLIAGE_SPARSE",
           "NIGHT_STORM_TOO_BLACK", "SKY_VERTICAL_SEAM", "DUSK_DOME_NO_BLUE",
           "SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_ROW_STEP",
-          "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS"}
+          "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS"} | set(tfd.fd.FLAGS)
 assert raised == vc.HARD_FLAGS
 missing = raised - vc.HARD_FLAGS
 if missing:
