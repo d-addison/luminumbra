@@ -1,5 +1,6 @@
 // CPU-only diagnostic entry; stdout contains only the canonical JSON document.
 #include "../src/startup/CommonLibraryIsa.h"
+#include "HydroDomain.h"
 #include "StationDiscoveryArguments.h"
 
 #include <charconv>
@@ -28,6 +29,7 @@
 #include "../src/luminumbra_client/WorldDressing.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include "world/BiomeTable.h"
+#include "world/FarTierTable.h"
 #include "world/TerrainPresetLoader.h"
 #include "world/WorldAnomalySweep.h"
 
@@ -197,6 +199,11 @@ int RunCli(int argc, ArgumentChar** argv) {
         if (!loaded.ok) {
             throw std::runtime_error("cannot load terrain preset");
         }
+        // Cameras lie within +/-extent; every seam, handover, prop and gradient probe stays within
+        // the far outer radius of its camera, so that bound covers all sampled positions.
+        Tools::CheckHydroDomain(loaded.params,
+                                {0, 0},
+                                options.sweep.extent_m + Luminumbra::World::kFarOuterRadiusMeters);
         const Systems::SHIELD_WorldSystem world(
             nullptr, nullptr, loaded.params, options.sweep.seed);
         const auto report = RunSweep(world, options.sweep, [&world](double x, double z) {

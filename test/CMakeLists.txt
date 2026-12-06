@@ -743,6 +743,7 @@ target_link_libraries(world_dressing_test PRIVATE
 add_executable(world_anomaly_sweep_test
     common/WorldAnomalySweep_test.cpp
     ../tools/world_anomaly_sweep.cpp
+    ../tools/HydroDomain.cpp
 )
 target_include_directories(world_anomaly_sweep_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(world_anomaly_sweep_test PRIVATE

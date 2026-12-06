@@ -55,7 +55,7 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 target_link_libraries(asset_processor PRIVATE meshoptimizer stb_headers)
 
 # CPU-only station discovery uses the common query surface without a server lifecycle.
-add_executable(luminumbra_station_discovery station_discovery.cpp)
+add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)
 target_link_libraries(luminumbra_station_discovery PRIVATE luminumbra_common)
 luminumbra_configure_first_party_target(luminumbra_station_discovery)
 luminumbra_pin_fp_determinism(luminumbra_station_discovery)
@@ -68,6 +68,7 @@ luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/station_discovery.cpp")
 # CPU-only geometric diagnostics; placement computation has no graphics dependencies.
 add_executable(luminumbra_world_anomaly_sweep
     world_anomaly_sweep.cpp
+    HydroDomain.cpp
     ../src/luminumbra_client/WorldDressing.cpp
 )
 target_include_directories(luminumbra_world_anomaly_sweep PRIVATE
@@ -113,6 +114,7 @@ if(BUILD_TESTING)
     luminumbra_configure_first_party_target(station_discovery_numeric_entry)
     luminumbra_pin_fp_determinism(station_discovery_numeric_entry)
     add_executable(station_discovery_numeric_environment
+        HydroDomain.cpp
         "${CMAKE_SOURCE_DIR}/test/common/StationDiscoveryNumericEnvironment.cpp"
         $<TARGET_OBJECTS:station_discovery_numeric_entry>)
     target_link_libraries(station_discovery_numeric_environment PRIVATE luminumbra_common)

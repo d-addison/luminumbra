@@ -6,11 +6,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -21,10 +24,12 @@
 #include <spdlog/sinks/null_sink.h>
 #include <spdlog/spdlog.h>
 
+#include "../../tools/HydroDomain.h"
 #include "../../tools/StationDiscoveryArguments.h"
 #include "../fixtures/TerrainFixtureParams.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include "world/FarLodStore.h"
+#include "world/TerrainPresetLoader.h"
 #include "world/WorldAnomalySweep.h"
 
 #ifndef LUMINUMBRA_SOURCE_ROOT
@@ -668,17 +673,237 @@ TEST(WorldAnomalySweep, FindingOrderAndPropCoverageAreExplicit) {
         }));
 }
 
-int Cli(const std::vector<std::string>& words) {
+int Cli(const std::vector<std::string>& words,
+        const std::filesystem::path& preset = {},
+        const std::filesystem::path& output = {}) {
     using Char = StationDiscoveryCli::ArgumentChar;
     std::vector<std::basic_string<Char>> native;
     for (const auto& word : words) {
         native.emplace_back(word.begin(), word.end());
+    }
+    if (!preset.empty()) {
+        native.push_back(std::filesystem::path("--preset").native());
+        native.push_back(preset.native());
+    }
+    if (!output.empty()) {
+        native.push_back(std::filesystem::path("--out").native());
+        native.push_back(output.native());
     }
     std::vector<Char*> arguments;
     for (auto& word : native) {
         arguments.push_back(word.data());
     }
     return WorldAnomalySweepTool::RunCli(static_cast<int>(arguments.size()), arguments.data());
+}
+
+TEST(WorldAnomalySweep, HydroValidationPrecedesWorldConstruction) {
+    std::ifstream input(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                        "tools/world_anomaly_sweep.cpp");
+    ASSERT_TRUE(input.good());
+    const std::string source{std::istreambuf_iterator<char>(input), {}};
+    const auto load = source.find("const auto loaded = LoadTerrainPreset(");
+    ASSERT_NE(load, std::string::npos);
+    const auto validation = source.find("Tools::CheckHydroDomain(", load);
+    ASSERT_NE(validation, std::string::npos);
+    EXPECT_LT(validation, source.find("const Systems::SHIELD_WorldSystem world(", load));
+}
+
+TEST(WorldAnomalySweep, SharedHydroParameterBounds) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.hydro_enabled = true;
+    for (const int iterations : {0, 512}) {
+        params.hydro_iterations = iterations;
+        EXPECT_NO_THROW(Tools::CheckHydroDomain(params, {0, 0}, 64));
+    }
+    for (const int iterations : {-1, 513, 10000, std::numeric_limits<int>::max()}) {
+        params.hydro_iterations = iterations;
+        EXPECT_THROW(Tools::CheckHydroDomain(params, {0, 0}, 64), std::runtime_error);
+    }
+    params.hydro_iterations = 0;
+    for (const float cell_size : {0x1p-39f, 8.0f}) {
+        params.hydro_cell_size_m = cell_size;
+        EXPECT_NO_THROW(Tools::CheckHydroDomain(params, {0, 0}, 65536));
+    }
+    for (const float cell_size : {-1.0f,
+                                  0.0f,
+                                  0x1p-40f,
+                                  std::numeric_limits<float>::infinity(),
+                                  std::numeric_limits<float>::quiet_NaN()}) {
+        params.hydro_cell_size_m = cell_size;
+        EXPECT_THROW(Tools::CheckHydroDomain(params, {0, 0}, 64), std::runtime_error);
+    }
+    params.hydro_cell_size_m = 8;
+    for (auto member : {&Systems::TerrainGenParams::hydro_talus_height,
+                        &Systems::TerrainGenParams::hydro_rain_per_sweep,
+                        &Systems::TerrainGenParams::hydro_solubility,
+                        &Systems::TerrainGenParams::hydro_sediment_capacity,
+                        &Systems::TerrainGenParams::hydro_max_offset,
+                        &Systems::TerrainGenParams::hydro_thermal_rate,
+                        &Systems::TerrainGenParams::hydro_deposition,
+                        &Systems::TerrainGenParams::hydro_evaporation}) {
+        const float saved = params.*member;
+        for (const float value : {-1.0f,
+                                  std::numeric_limits<float>::infinity(),
+                                  std::numeric_limits<float>::quiet_NaN()}) {
+            params.*member = value;
+            EXPECT_THROW(Tools::CheckHydroDomain(params, {0, 0}, 64), std::runtime_error);
+        }
+        params.*member = 0;
+        EXPECT_NO_THROW(Tools::CheckHydroDomain(params, {0, 0}, 64));
+        params.*member = saved;
+    }
+    for (auto member : {&Systems::TerrainGenParams::hydro_thermal_rate,
+                        &Systems::TerrainGenParams::hydro_deposition,
+                        &Systems::TerrainGenParams::hydro_evaporation}) {
+        const float saved = params.*member;
+        params.*member = 1;
+        EXPECT_NO_THROW(Tools::CheckHydroDomain(params, {0, 0}, 64));
+        params.*member = 1.01f;
+        EXPECT_THROW(Tools::CheckHydroDomain(params, {0, 0}, 64), std::runtime_error);
+        params.*member = saved;
+    }
+    params.hydro_enabled = false;
+    params.hydro_iterations = 10000;
+    params.hydro_cell_size_m = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_NO_THROW(Tools::CheckHydroDomain(params, {0, 0}, 64));
+}
+
+TEST(WorldAnomalySweep, SharedHydroQueryAndHaloBounds) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.hydro_enabled = true;
+    params.hydro_iterations = 0;
+    params.hydro_cell_size_m = 8;
+    EXPECT_NO_THROW(Tools::CheckHydroDomain(params, {1, -1}, 1.5));
+    for (const double edge : {-8388607.0, 8388607.0}) {
+        EXPECT_THROW(Tools::CheckHydroDomain(params, {edge, 0}, 0.5), std::runtime_error);
+        EXPECT_THROW(Tools::CheckHydroDomain(params, {0, edge}, 0.5), std::runtime_error);
+    }
+    params.hydro_cell_size_m = 1e38f;
+    EXPECT_THROW(Tools::CheckHydroDomain(params, {0, 0}, 64), std::runtime_error);
+    params.hydro_cell_size_m = 0x1p-39f;
+    for (const double edge : {-16777216.0, 16777216.0}) {
+        EXPECT_THROW(Tools::CheckHydroDomain(params, {edge, 0}, 1), std::runtime_error);
+        EXPECT_THROW(Tools::CheckHydroDomain(params, {0, edge}, 1), std::runtime_error);
+    }
+}
+
+class HydroPresetRefusal {
+public:
+    ~HydroPresetRefusal() {
+        if (!directory.empty()) {
+            std::filesystem::remove_all(directory);
+        }
+    }
+
+    void Refused(const nlohmann::json& hydro, const std::string& error) {
+        Prepare();
+        ASSERT_FALSE(directory.empty());
+        CheckRefusal(hydro, error);
+    }
+
+private:
+    void Prepare() {
+        // Refuse to exercise a hazardous preset if validation moves after construction.
+        // This also makes the unfixed entry fail without allocating an erosion grid.
+        std::ifstream input(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                            "tools/world_anomaly_sweep.cpp");
+        ASSERT_TRUE(input.good());
+        const std::string source{std::istreambuf_iterator<char>(input), {}};
+        const auto load = source.find("const auto loaded = LoadTerrainPreset(");
+        ASSERT_NE(load, std::string::npos);
+        const auto validation = source.find("Tools::CheckHydroDomain(", load);
+        ASSERT_NE(validation, std::string::npos);
+        ASSERT_LT(validation, source.find("const Systems::SHIELD_WorldSystem world(", load));
+        // Exclusively create an owned directory, with at most 64 collision retries.
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const auto candidate = std::filesystem::temp_directory_path() /
+                                   (std::string("sweep-hydro-") +
+                                    testing::UnitTest::GetInstance()->current_test_info()->name() +
+                                    "-" + std::to_string(attempt));
+            if (std::filesystem::create_directory(candidate)) {
+                directory = candidate;
+                return;
+            }
+        }
+        FAIL() << "cannot create isolated preset directory";
+    }
+
+    void CheckRefusal(const nlohmann::json& hydro, const std::string& error) {
+        const auto preset = directory / "preset.json";
+        const auto output = directory / "report.json";
+        const nlohmann::json fields = {
+            {"schema_rev", 6},
+            {"generation_params",
+             {{"terrain", {{"hydro", hydro}}}, {"features", nlohmann::json::object()}}}};
+        {
+            std::ofstream stream(preset, std::ios::binary);
+            stream << fields.dump();
+            stream.close();
+            ASSERT_TRUE(stream.good());
+        }
+        const auto loaded = LoadTerrainPreset(preset);
+        ASSERT_TRUE(loaded.ok);
+        ASSERT_TRUE(loaded.params.hydro_enabled);
+        EXPECT_THROW(Tools::CheckHydroDomain(loaded.params, {0, 0}, 64), std::runtime_error);
+        // Cover stdout, an absent output and an existing output that must survive.
+        for (const int mode : {0, 1, 2}) {
+            if (mode == 2) {
+                std::ofstream stream(output, std::ios::binary);
+                stream << "existing report";
+                stream.close();
+                ASSERT_TRUE(stream.good());
+            }
+            struct Capture {
+                std::ostringstream out, err;
+                std::streambuf* saved_out = std::cout.rdbuf(out.rdbuf());
+                std::streambuf* saved_err = std::cerr.rdbuf(err.rdbuf());
+                ~Capture() {
+                    std::cout.rdbuf(saved_out);
+                    std::cerr.rdbuf(saved_err);
+                }
+            } capture;
+            EXPECT_EQ(Cli({"sweep", "--seed", "0", "--samples-per-class", "1", "--extent-m", "64"},
+                          preset,
+                          mode == 0 ? std::filesystem::path{} : output),
+                      1);
+            EXPECT_TRUE(capture.out.str().empty());
+            EXPECT_EQ(capture.err.str(), "world anomaly sweep failed: " + error + "\n");
+            if (mode == 2) {
+                std::ifstream stream(output, std::ios::binary);
+                EXPECT_EQ((std::string{std::istreambuf_iterator<char>(stream), {}}),
+                          "existing report");
+            } else {
+                EXPECT_FALSE(std::filesystem::exists(output));
+            }
+        }
+    }
+
+    std::filesystem::path directory;
+};
+
+TEST(WorldAnomalySweep, CliRefusesExcessiveIterationsBeforeConstruction) {
+    HydroPresetRefusal{}.Refused({{"enabled", true}, {"iterations", 10000}},
+                                 "hydro cell size or iterations outside supported domain");
+}
+
+TEST(WorldAnomalySweep, CliRefusesTooSmallCellSizeBeforeConstruction) {
+    HydroPresetRefusal{}.Refused({{"enabled", true}, {"cell_size_m", 0x1p-40f}},
+                                 "hydro cell size or iterations outside supported domain");
+}
+
+TEST(WorldAnomalySweep, CliRefusesNegativeParameterBeforeConstruction) {
+    HydroPresetRefusal{}.Refused({{"enabled", true}, {"talus_height", -1}},
+                                 "hydro parameter must be finite and nonnegative");
+}
+
+TEST(WorldAnomalySweep, CliRefusesInvalidRateBeforeConstruction) {
+    HydroPresetRefusal{}.Refused({{"enabled", true}, {"deposition", 1.1}},
+                                 "hydro rate outside finite unit interval");
+}
+
+TEST(WorldAnomalySweep, CliRefusesUnsafeHaloBeforeConstruction) {
+    HydroPresetRefusal{}.Refused({{"enabled", true}, {"cell_size_m", 1e38f}},
+                                 "hydro region and halo outside horizontal domain");
 }
 
 TEST(WorldAnomalySweep, CliUsageErrorsReturnTwoBeforeOpeningPreset) {
