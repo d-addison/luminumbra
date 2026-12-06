@@ -3359,6 +3359,8 @@ TEST(SaveTransaction, TornBatchWithZeroedMiddleAndIntactDelimiterRollsBackToTheL
     }
 }
 
+// KilledOrFinished and DeathState() are POSIX-only (defined under the same guard above).
+#if !defined(_WIN32)
 TEST(SaveTransactionDeathTest, TornBatchSurvivesKillAtEveryRecoveryStep) {
     ::testing::GTEST_FLAG(death_test_style) = "fast";
     static int kill_at = 0;
@@ -3423,6 +3425,7 @@ TEST(SaveTransactionDeathTest, TornBatchSurvivesKillAtEveryRecoveryStep) {
     }
     EXPECT_TRUE(completed);
 }
+#endif
 
 TEST(SaveTransaction, TornBatchTruncationLeavesOnlyTheValidPrefixBeforeAnyRecoveryRecord) {
     TempSave save;
