@@ -2718,7 +2718,9 @@ void ScenarioRunnerImpl::onShutdown() {
                                        last_readiness_report);
     }
     if (lod_ground_frame_recorder.enabled()) {
-        lod_ground_frame_recorder.write_artifacts();
+        if (!lod_ground_frame_recorder.write_artifacts()) {
+            LUMINUMBRA_CORE_ERROR("Failed to write the LOD ground frame artifacts");
+        }
         if (!lod_ground_screenshot_files.empty()) {
             WriteLodGroundScreenshotIndex(scenario_config.artifact_dir,
                                           lod_ground_screenshot_files);
