@@ -1,5 +1,9 @@
+#include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
+
+#include <array>
 
 namespace fs = std::filesystem;
 
@@ -36,12 +40,18 @@ std::vector<std::uint8_t> LockstepCollectInput(std::uint64_t /*tick*/, void* /*u
     return {};
 }
 
+const std::string* LockstepRegionScheduleDigest(void* user) {
+    const auto* ctx = static_cast<LockstepPeerContext*>(user);
+    const auto* session = ctx->runner->Session();
+    return session->ActiveRegionsEnabled() ? &session->GetRegionSchedule().digest : nullptr;
+}
+
 bool LockstepApplyStep(std::uint64_t /*tick*/,
                        const std::vector<std::uint8_t>& /*merged*/,
                        void* user) {
     auto* ctx = static_cast<LockstepPeerContext*>(user);
     const auto step = ctx->runner->RunFixedTicks(1);
-    return step.ticks_executed == 1;
+    return step.ticks_executed == 1 && !step.region_fault;
 }
 
 void LockstepCaptureHashes(std::uint64_t tick, Luminumbra::Net::HashMsg& out, void* user) {
@@ -62,7 +72,7 @@ void LockstepCaptureHashes(std::uint64_t tick, Luminumbra::Net::HashMsg& out, vo
 
 } // namespace
 
-int RunLockstepLoopback(const ServerCliOptions& options) {
+int RunLockstepLoopback(const ServerCliOptions& options) try {
     LUMINUMBRA_CORE_INFO("Headless server LOCKSTEP loopback: preset={} seed={} ticks={} "
                          "delay_input={} corrupt_tick={}",
                          options.preset,
@@ -71,6 +81,13 @@ int RunLockstepLoopback(const ServerCliOptions& options) {
                          options.lockstep_delay_input,
                          options.lockstep_corrupt_tick);
 
+    if (options.avatars < 0 ||
+        options.avatars >
+            static_cast<int>(Luminumbra::world::AuthorityBootDescriptor::kMaxAvatars)) {
+        LUMINUMBRA_CORE_ERROR("lockstep: avatar roster exceeds replay boot bound");
+        return 1;
+    }
+
     // Two runners: host (client 0) + the one remote (client 1). Same seed/preset => the
     // two worlds tick identically and their hashes agree at every cadence.
     auto make_runner = [&](const char* name) {
@@ -78,16 +95,27 @@ int RunLockstepLoopback(const ServerCliOptions& options) {
         cfg.world_id.clear();
         cfg.world_name = name;
         cfg.autosave_interval_ticks = 0;
-        return std::make_unique<Luminumbra::Server::ServerWorldRunner>(std::move(cfg));
+        return std::make_unique<Luminumbra::Server::ServerWorldRunner>(
+            std::move(cfg),
+            Luminumbra::world::OwnerContinuationOptions{.owner_continuation =
+                                                            !options.weather_schedule});
     };
+    Luminumbra::Server::ThrowawaySaveDirGuard host_cleanup;
+    Luminumbra::Server::ThrowawaySaveDirGuard peer_cleanup;
     auto host_runner = make_runner("Lockstep Host");
     auto peer_runner = make_runner("Lockstep Peer");
-    if (!host_runner->Boot() || !peer_runner->Boot()) {
+    if (!host_runner->Boot()) {
         LUMINUMBRA_CORE_ERROR("lockstep: a peer session failed to boot");
         return 1;
     }
+    host_cleanup.Arm(host_runner->Session()->GetWorldSaveDir());
+    if (!peer_runner->Boot()) {
+        LUMINUMBRA_CORE_ERROR("lockstep: a peer session failed to boot");
+        return 1;
+    }
+    peer_cleanup.Arm(peer_runner->Session()->GetWorldSaveDir());
 
-    const std::uint64_t seed_num = std::strtoull(options.seed.c_str(), nullptr, 10);
+    const std::uint64_t seed_num = host_runner->Session()->GetMetadata().resolvedSeed;
 
     LockstepPeerContext host_ctx{host_runner.get(), 0, 0};
     LockstepPeerContext peer_ctx{peer_runner.get(), 1, options.lockstep_corrupt_tick};
@@ -96,6 +124,7 @@ int RunLockstepLoopback(const ServerCliOptions& options) {
     hooks_template.collect_local_input = &LockstepCollectInput;
     hooks_template.apply_and_step = &LockstepApplyStep;
     hooks_template.capture_hashes = &LockstepCaptureHashes;
+    hooks_template.region_schedule_digest = &LockstepRegionScheduleDigest;
 
     auto [host_transport, peer_transport] = Luminumbra::Net::MakeLoopbackPair();
 
@@ -115,6 +144,10 @@ int RunLockstepLoopback(const ServerCliOptions& options) {
     peer_cfg.peer_client_id = 0;
     peer_cfg.system_config_identity = peer_runner->Session()->SystemConfigIdentity();
     peer_cfg.preset_content_hash = peer_runner->Session()->PresetContentHash();
+    host_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
+        host_runner->CaptureReplayHeader());
+    peer_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
+        peer_runner->CaptureReplayHeader());
 
     Luminumbra::Net::LockstepHooks host_hooks = hooks_template;
     host_hooks.user = &host_ctx;
@@ -130,6 +163,8 @@ int RunLockstepLoopback(const ServerCliOptions& options) {
             : options.lockstep_dump_path;
     host.SetDumpPath(dump_path);
     peer.SetDumpPath(dump_path + ".peer");
+    // Both sessions automatically stream bounded diagnostic recordings beside
+    // these destinations and finalize the existing status.dump_path on desync.
 
     // Handshake: send each Hello, then complete both (single-process driver order).
     // peer's Hello must be queued before host.Handshake looks for it -- peer.Handshake
@@ -137,24 +172,12 @@ int RunLockstepLoopback(const ServerCliOptions& options) {
     // Hello (sent by host.Handshake) is then consumed by a second peer drain inside its
     // own PumpTick drain. To keep it simple+robust we send both Hellos first.
     {
-        Luminumbra::Net::HelloMsg ph;
-        ph.seed = seed_num;
-        ph.preset = options.preset;
-        ph.tick_rate_hz = 30;
-        ph.client_id = 1;
-        ph.system_config_identity = peer_cfg.system_config_identity;
-        ph.preset_content_hash = peer_cfg.preset_content_hash;
+        const auto ph = Luminumbra::Net::MakeLockstepHello(peer_cfg);
         if (!peer_transport->SendFrame(Luminumbra::Net::EncodeHello(ph))) {
             LUMINUMBRA_CORE_ERROR("lockstep: handshake send failed");
             return 1;
         }
-        Luminumbra::Net::HelloMsg hh;
-        hh.seed = seed_num;
-        hh.preset = options.preset;
-        hh.tick_rate_hz = 30;
-        hh.client_id = 0;
-        hh.system_config_identity = host_cfg.system_config_identity;
-        hh.preset_content_hash = host_cfg.preset_content_hash;
+        const auto hh = Luminumbra::Net::MakeLockstepHello(host_cfg);
         if (!host_transport->SendFrame(Luminumbra::Net::EncodeHello(hh))) {
             LUMINUMBRA_CORE_ERROR("lockstep: handshake send failed");
             return 1;
@@ -182,6 +205,51 @@ int RunLockstepLoopback(const ServerCliOptions& options) {
     int pumps = 0;
     bool diverged = false;
     for (; pumps < max_pumps; ++pumps) {
+        // Prepare both peers before either PumpTick schedules or consumes input.
+        // A retry leaves both input sets and agreed ticks available for replay.
+        bool retry = false;
+        bool terminal = false;
+        for (auto* runner : {host_runner.get(), peer_runner.get()}) {
+            auto* session = runner->Session();
+            if (session->GetRegionSchedulerFault()) {
+                terminal = true;
+                break;
+            }
+            if (session->GetSimulationTickCount() >= budget) {
+                continue;
+            }
+            if (session->SimulationHostIntegrationEnabled() && !runner->Avatars().empty()) {
+                // Boot bounds the roster to the collision owner budget. Match the
+                // runner's next-tick publication before caching either peer's horizon.
+                std::array<Luminumbra::Vec3,
+                           Luminumbra::Systems::PhysicsSystem::kSimulationOwnerBudget>
+                    anchors{};
+                std::size_t count = 0;
+                for (const auto& avatar : runner->Avatars()) {
+                    anchors[count++] = avatar.position;
+                }
+                if (!session->SetHostSimulationAnchors({anchors.data(), count})) {
+                    terminal = true;
+                    break;
+                }
+            }
+            if (!session->PrepareSimulationCollisions(session->GetSimulationTickCount() + 1)) {
+                terminal = session->GetRegionSchedulerFault().has_value();
+                if (!terminal) {
+                    retry = true;
+                    continue; // Still inspect the other peer for terminal faults.
+                }
+                break;
+            }
+        }
+        if (terminal) {
+            LUMINUMBRA_CORE_ERROR("lockstep: terminal region preparation fault");
+            return 1;
+        }
+        if (retry) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(33));
+            continue;
+        }
         hr = host.PumpTick(budget);
         if (delay_remaining > 0) {
             // Peer is stalled this round (delayed input). Decrement once the host has
@@ -281,13 +349,10 @@ int RunLockstepLoopback(const ServerCliOptions& options) {
             fs::create_directories(artifact_path.parent_path(), ec);
         }
         std::ofstream out(artifact_path);
-        if (out.is_open()) {
-            out << artifact.dump(2) << "\n";
-            LUMINUMBRA_CORE_INFO("lockstep artifact written: {}", options.artifact_path);
-        } else {
-            LUMINUMBRA_CORE_ERROR("lockstep: failed to write artifact '{}'", options.artifact_path);
+        if (!Luminumbra::Server::WriteJsonArtifact(out, artifact, options.artifact_path)) {
             return 1;
         }
+        LUMINUMBRA_CORE_INFO("lockstep artifact written: {}", options.artifact_path);
     }
 
     if (!passed) {
@@ -321,4 +386,8 @@ int RunLockstepLoopback(const ServerCliOptions& options) {
     }
     (void)diverged;
     return 0;
+} catch (const Luminumbra::Persistence::AuthorityCaptureRefused& error) {
+    LUMINUMBRA_CORE_ERROR("lockstep: authority hash capture refused (status={}); aborted",
+                          static_cast<int>(error.status()));
+    return 1;
 }

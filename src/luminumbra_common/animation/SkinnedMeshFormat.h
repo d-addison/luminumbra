@@ -12,6 +12,7 @@
 //   - at most 256 joints per skeleton (joint indices fit in a u8),
 //   -.lanim tracks are keyed by the FNV-1a 32-bit hash of the joint name.
 
+#include "../core/CaptureContentPaths.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -176,7 +177,7 @@ inline bool ValidateAnimTrack(const AnimTrack& track, float duration) {
 }
 
 inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    Luminumbra::Filesystem::ContentInput in(path, std::ios::binary | std::ios::ate);
     if (!in)
         return false;
     const auto size = in.tellg();
@@ -261,7 +262,7 @@ inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out)
 }
 
 inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    Luminumbra::Filesystem::ContentInput in(path, std::ios::binary | std::ios::ate);
     if (!in)
         return false;
     const auto size = in.tellg();
@@ -276,8 +277,8 @@ inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
          candidate.header.version != kLanimLegacyVersion) ||
         !std::isfinite(candidate.header.duration) || candidate.header.duration < 0)
         return false;
-    const bool modern = candidate.header.version == kLanimVersion;
-    const size_t headerSize = modern ? sizeof(LanimTrackHeaderV2) : sizeof(LanimTrackHeader);
+    const bool current = candidate.header.version == kLanimVersion;
+    const size_t headerSize = current ? sizeof(LanimTrackHeaderV2) : sizeof(LanimTrackHeader);
     if (candidate.header.trackCount > remaining / headerSize)
         return false;
     candidate.tracks.reserve(candidate.header.trackCount);
@@ -288,7 +289,7 @@ inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
         remaining -= headerSize;
         AnimTrack track;
         in.read(reinterpret_cast<char*>(&track.header), sizeof(track.header));
-        if (modern) {
+        if (current) {
             uint32_t mode = 0;
             in.read(reinterpret_cast<char*>(&mode), sizeof(mode));
             if (mode < static_cast<uint32_t>(AnimInterpolation::Step) ||

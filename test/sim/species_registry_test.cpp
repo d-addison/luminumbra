@@ -3,10 +3,12 @@
 // genome sampling from a species' per-gene ranges.
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
 
+#include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/CropLifecycleComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
 #include "luminumbra_common/core/DeterministicRng.h"
@@ -22,6 +24,22 @@ const char* const kWheat = R"({
   "id": "wheat", "render_archetype": "grass_crop", "perennial": false, "lifespan_ticks": 900,
   "genes": { "GrowthRate": [0.6, 0.9], "MaxScale": [0.15, 0.35], "Yield": [0.55, 0.90] }
 })";
+
+TEST(SpeciesRegistry, SpeciesIdPreservesByteHash) {
+    const auto expect_id = [](const char* name, std::uint16_t expected) {
+        EXPECT_EQ(F::SpeciesId16(name), expected);
+        EXPECT_EQ(C::CreatureSpeciesId16(name), expected);
+    };
+    EXPECT_EQ(C::CreatureSpeciesId16(nullptr), 3123u);
+    expect_id("", 3123u);
+    expect_id("wheat", 7403u);
+    expect_id("oak", 56013u);
+    expect_id("\x80", 46541u);
+    expect_id("\xff", 53088u);
+    expect_id("w\x80\xff"
+              "heat",
+              51681u);
+}
 
 TEST(SpeciesRegistry, ParsesFieldsAndGeneRanges) {
     F::SpeciesRegistry reg;
@@ -56,8 +74,8 @@ TEST(SpeciesRegistry, SampleGenomeStaysInRangeAndIsDeterministic) {
     ASSERT_NE(w, nullptr);
 
     auto sample = [&] {
-        DeterministicRng rng =
-            DeterministicRng::seeded(F::SpeciesGeneIndex("GrowthRate") + 1, 7, 3);
+        DeterministicRng rng = DeterministicRng::seeded(
+            static_cast<std::uint64_t>(F::SpeciesGeneIndex("GrowthRate") + 1), 7, 3);
         return F::SpeciesRegistry::SampleGenome(*w, rng);
     };
     const auto a = sample();

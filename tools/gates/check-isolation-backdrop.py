@@ -26,7 +26,7 @@ import sys
 
 import numpy as np
 
-# Flat backdrop colours SkyboxPass writes (see enhanced_skybox.frag): void is
+# Flat backdrop colours SkyboxPass writes (see skybox.frag): void is
 # 0.02 linear -> ~5/255; greenscreen is pure (0,1,0). Checker alternates so it
 # is fill-checked by "not sky-dome blue", handled separately below.
 BACKDROPS = {

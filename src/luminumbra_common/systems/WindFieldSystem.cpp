@@ -1,5 +1,7 @@
 #include "WindFieldSystem.h"
 
+#include "../world/GameSession.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -127,6 +129,18 @@ void WindFieldSystem::LocalCell(const Vec3& world_pos,
 
 void WindFieldSystem::Update(std::uint64_t tick, const Vec3& region_anchor) {
     m_last_tick = tick;
+    m_fieldAnchor = region_anchor;
+    m_appliedStormCount = m_storm_perturbations.size();
+    if (m_appliedStormCount <= m_appliedStorms.size()) {
+        std::copy(
+            m_storm_perturbations.begin(), m_storm_perturbations.end(), m_appliedStorms.begin());
+    }
+    if (HasRegionalBackend()) {
+        const auto wind = SampleRegional(region_anchor, WindLayer::Ground);
+        const float length = std::sqrt(wind.x * wind.x + wind.y * wind.y);
+        m_base_direction = length > 0 ? wind / length : Vec2(0.0f);
+        return;
+    }
 
     // 1) Anchor the grid origin on the streamed region. The grid is centred on
     // the anchor's cell so it follows the player/stream centre. Pure integer.
@@ -245,25 +259,35 @@ void WindFieldSystem::Update(std::uint64_t tick, const Vec3& region_anchor) {
     }
 }
 
+void WindFieldSystem::RestoreContinuation(const AmbientContinuation& state) {
+    if (HasRegionalBackend() || !ValidAmbientContinuation(state)) {
+        throw std::invalid_argument("invalid wind continuation");
+    }
+    m_storm_perturbations = state.wind;
+    Update(state.tick, state.anchor);
+}
+
+bool AmbientWindPerturbationLess(const AmbientWindPerturbation& left,
+                                 const AmbientWindPerturbation& right) {
+    return std::tie(left.center_world.x,
+                    left.center_world.y,
+                    left.radius_m,
+                    left.velocity.x,
+                    left.velocity.y,
+                    left.intensity) < std::tie(right.center_world.x,
+                                               right.center_world.y,
+                                               right.radius_m,
+                                               right.velocity.x,
+                                               right.velocity.y,
+                                               right.intensity);
+}
+
 void WindFieldSystem::InjectStormPerturbation(const StormPerturbation& perturbation) {
     if (perturbation.radius_m <= 0.0f || perturbation.intensity <= 0.0f)
         return;
     m_storm_perturbations.push_back(perturbation);
-    std::sort(m_storm_perturbations.begin(),
-              m_storm_perturbations.end(),
-              [](const StormPerturbation& a, const StormPerturbation& b) {
-                  return std::tie(a.center_world.x,
-                                  a.center_world.y,
-                                  a.radius_m,
-                                  a.velocity.x,
-                                  a.velocity.y,
-                                  a.intensity) < std::tie(b.center_world.x,
-                                                          b.center_world.y,
-                                                          b.radius_m,
-                                                          b.velocity.x,
-                                                          b.velocity.y,
-                                                          b.intensity);
-              });
+    std::sort(
+        m_storm_perturbations.begin(), m_storm_perturbations.end(), AmbientWindPerturbationLess);
 }
 
 void WindFieldSystem::ClearStormPerturbations() {
@@ -271,6 +295,8 @@ void WindFieldSystem::ClearStormPerturbations() {
 }
 
 Vec2 WindFieldSystem::SampleWind(const Vec3& world_pos, WindLayer layer) const {
+    if (HasRegionalBackend())
+        return SampleRegional(world_pos, layer);
     int lx = 0;
     int lz = 0;
     bool in_region = false;
@@ -291,6 +317,11 @@ Vec2 WindFieldSystem::SampleWind(const Vec3& world_pos) const {
 }
 
 std::string WindFieldSystem::ComputeWindSubHash() const {
+    if (m_sessionBinding.session) {
+        return m_sessionBinding.session->ComputeRegionalWindSubHash();
+    }
+    if (m_regional_hash)
+        return m_regional_hash();
     // fnv1a-64 over: seed, tick, grid geometry, origin, then every cell's per-
     // layer vector bits in the FieldGrid canonical order. Bit-exact float
     // hashing (raw IEEE bits) so a one-ULP drift fails the gate loudly.
@@ -316,6 +347,41 @@ std::string WindFieldSystem::ComputeWindSubHash() const {
     std::ostringstream stream;
     stream << std::hex << std::setw(16) << std::setfill('0') << hash;
     return stream.str();
+}
+
+WindFieldSystem& WindFieldSystem::operator=(WindFieldSystem&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    m_sessionBinding = other.m_sessionBinding;
+    m_regional_sample = std::move(other.m_regional_sample);
+    m_regional_hash = std::move(other.m_regional_hash);
+    m_grid = std::move(other.m_grid);
+    m_direction_noise = std::move(other.m_direction_noise);
+    m_scratch_px = std::move(other.m_scratch_px);
+    m_scratch_pz = std::move(other.m_scratch_pz);
+    m_scratch_cell_noise = std::move(other.m_scratch_cell_noise);
+    m_storm_perturbations = std::move(other.m_storm_perturbations);
+    m_wind_seed = other.m_wind_seed;
+    m_base_direction = other.m_base_direction;
+    m_last_tick = other.m_last_tick;
+    m_appliedStorms = other.m_appliedStorms;
+    m_appliedStormCount = other.m_appliedStormCount;
+    m_fieldAnchor = other.m_fieldAnchor;
+    return *this;
+}
+
+void WindFieldSystem::BindRegionalSession(const world::GameSession& session) {
+    m_regional_sample = {};
+    m_regional_hash = {};
+    m_sessionBinding.session = &session;
+}
+
+Vec2 WindFieldSystem::SampleRegional(const Vec3& position, WindLayer layer) const {
+    if (m_sessionBinding.session) {
+        return m_sessionBinding.session->SampleRegionalWind(position, layer);
+    }
+    return m_regional_sample(position, layer);
 }
 
 } // namespace Luminumbra::Systems

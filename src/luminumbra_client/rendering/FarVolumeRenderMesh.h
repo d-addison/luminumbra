@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FarTileVertex.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/FarVolumeMesher.h"
 
@@ -10,7 +11,7 @@ struct FarVolumeRenderBounds {
 };
 
 // Positions remain relative to origin_meters; the draw adds origin relative to
-// the camera. Shared indices, winding, canonical gradient normals and materials
+// the camera. Shared indices, winding, quantised gradient normals and materials
 // survive conversion. Empty geometry retains its sampled span/content metadata.
 struct FarVolumeRenderMesh {
     World::FarVolumeRequest request;
@@ -19,7 +20,7 @@ struct FarVolumeRenderMesh {
     World::FarVolumeContent terrain_content = World::FarVolumeContent::Air;
     std::uint64_t terrain_indices = 0, water_indices = 0;
     bool water_complete = false, water_known_dry = false;
-    std::vector<VoxelVertex> vertices;
+    std::vector<FarTileVertex> vertices;
     std::vector<std::uint32_t> indices;
     std::optional<FarVolumeRenderBounds> bounds;
 };

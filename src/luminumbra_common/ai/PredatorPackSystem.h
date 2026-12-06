@@ -46,6 +46,7 @@
 #include "../components/CreatureComponents.h"
 #include "../components/PackHunterComponents.h"
 #include "../core/DeterministicMath.h"
+#include "CreatureTickAdmission.h"
 
 namespace luminumbra::ai {
 
@@ -73,7 +74,14 @@ struct PredatorPackStats {
 
 // RunPredatorPackOnTick: maintain the pack-hunting coordination field. id-ordered, two-phase
 // snapshot. Returns per-tick stats (telemetry / test hooks).
-inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg, std::uint64_t tick) {
+// Elapsed opt-in: coordination is an assignment from the due-time snapshot, not a
+// timer. Only positive-window hunters, allies and prey enter it; zero/frozen hunters
+// retain their steering. No work is multiplied by the elapsed window length.
+inline PredatorPackStats
+RunPredatorPackOnTick(entt::registry& reg,
+                      std::uint64_t tick,
+                      const CreatureTickAdmission* admission = nullptr,
+                      const ::Luminumbra::world::RegionConsumerGate* elapsed_gate = nullptr) {
     (void)tick; // no rng / time dependence; kept for signature parity with sibling systems.
     PredatorPackStats stats;
 
@@ -99,6 +107,9 @@ inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg, std::uint64_
     std::vector<PredSnap> ps;
     ps.reserve(preds.size());
     for (auto e : preds) {
+        if (!AllowsElapsedParticipant(reg, e, admission, elapsed_gate)) {
+            continue;
+        }
         const auto& cr = predView.get<Comp::CreatureComponent>(e);
         const auto& tf = predView.get<Comp::TransformComponent>(e);
         ps.push_back({e, tf.position.x, tf.position.z, cr.is_predator, cr.eaten});
@@ -114,6 +125,9 @@ inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg, std::uint64_
     {
         auto preyView = reg.view<Comp::CreatureComponent, Comp::TransformComponent>();
         for (auto e : preyView) {
+            if (!AllowsElapsedParticipant(reg, e, admission, elapsed_gate)) {
+                continue;
+            }
             const auto& cr = preyView.get<Comp::CreatureComponent>(e);
             if (cr.is_predator || cr.eaten)
                 continue;
@@ -204,7 +218,9 @@ inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg, std::uint64_
             const float dx = q.x - cx;
             const float dz = q.z - cz;
             const float d2 = dx * dx + dz * dz;
-            if (first || d2 < bestD2) {
+            if (first || d2 < bestD2 ||
+                ((admission || elapsed_gate) && d2 == bestD2 &&
+                 (q.x < preyX || (q.x == preyX && q.z < preyZ)))) {
                 bestD2 = d2;
                 preyX = q.x;
                 preyZ = q.z;

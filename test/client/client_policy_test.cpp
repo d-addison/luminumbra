@@ -5,12 +5,19 @@
 //      empty or '0'-prefixed values disable impostors without refusing world entry.
 #include <gtest/gtest.h>
 
+#include "app/HudDocumentSignatures.h"
 #include "core/BenchmarkPose.h"
+#include "core/TimelapseVista.h"
 #include "player/SaveAnchor.h"
+#include "rendering/PerfLeverSwitches.h"
 #include "rendering/TreeImpostorPolicy.h"
 
+#include <array>
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 
 using namespace Luminumbra::Client::Player;
 using Luminumbra::Rendering::TreeImpostorsRequested;
@@ -19,6 +26,74 @@ namespace {
 constexpr float kStanding = 1.8f;
 constexpr float kCrouch = 0.9f;
 } // namespace
+
+TEST(HudDocumentSignatures, UnchangedInitialGenerationPreservesSignatures) {
+    std::uint64_t seen_generation = 0;
+    std::string objective = "objective";
+    std::string farming = "farming";
+    std::string codex = "codex";
+
+    EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+        seen_generation, 0, objective, farming, codex));
+    EXPECT_EQ(seen_generation, 0u);
+    EXPECT_EQ(objective, "objective");
+    EXPECT_EQ(farming, "farming");
+    EXPECT_EQ(codex, "codex");
+}
+
+TEST(HudDocumentSignatures, ReplacementClearsOnceAndPreservesRewrittenSignatures) {
+    std::uint64_t seen_generation = 0;
+    std::string objective = "objective";
+    std::string farming = "farming";
+    std::string codex = "codex";
+
+    EXPECT_TRUE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+        seen_generation, 1, objective, farming, codex));
+    EXPECT_EQ(seen_generation, 1u);
+    EXPECT_TRUE(objective.empty());
+    EXPECT_TRUE(farming.empty());
+    EXPECT_TRUE(codex.empty());
+
+    objective = "rewritten objective";
+    farming = "rewritten farming";
+    codex = "rewritten codex";
+    EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+        seen_generation, 1, objective, farming, codex));
+    EXPECT_EQ(seen_generation, 1u);
+    EXPECT_EQ(objective, "rewritten objective");
+    EXPECT_EQ(farming, "rewritten farming");
+    EXPECT_EQ(codex, "rewritten codex");
+}
+
+TEST(HudDocumentSignatures, HotReloadAndReentryEachClearOnce) {
+    std::uint64_t seen_generation = 0;
+    std::string objective;
+    std::string farming;
+    std::string codex;
+
+    for (std::uint64_t generation = 1; generation <= 3; ++generation) {
+        SCOPED_TRACE(generation);
+        objective = "objective";
+        farming = "farming";
+        codex = "codex";
+        EXPECT_TRUE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+            seen_generation, generation, objective, farming, codex));
+        EXPECT_EQ(seen_generation, generation);
+        EXPECT_TRUE(objective.empty());
+        EXPECT_TRUE(farming.empty());
+        EXPECT_TRUE(codex.empty());
+
+        objective = "rewritten objective";
+        farming = "rewritten farming";
+        codex = "rewritten codex";
+        EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+            seen_generation, generation, objective, farming, codex));
+        EXPECT_EQ(seen_generation, generation);
+        EXPECT_EQ(objective, "rewritten objective");
+        EXPECT_EQ(farming, "rewritten farming");
+        EXPECT_EQ(codex, "rewritten codex");
+    }
+}
 
 TEST(SaveAnchor, StandingSaveRoundTripsFeet) {
     const glm::vec3 feet(12.0f, 17.152279f, 8.0f);
@@ -124,4 +199,140 @@ TEST(BenchmarkPose, ConstantsMatchRenderBenchmarkDefaults) {
     EXPECT_FLOAT_EQ(BP::kYaw, 35.0f);
     EXPECT_FLOAT_EQ(BP::kPitch, -6.0f);
     EXPECT_FLOAT_EQ(BP::kTimeOfDay, 0.04f);
+}
+
+namespace {
+namespace TV = Luminumbra::TimelapseVista;
+constexpr int kDefaultSettle = 45; // kTimelapseSettleFrames in ClientAppContext.h
+} // namespace
+
+TEST(TimelapseVista, SettleFramesStayWithinDefaultAndOneMinute) {
+    EXPECT_EQ(TV::ClampSettleFrames(kDefaultSettle, kDefaultSettle), kDefaultSettle);
+    EXPECT_EQ(TV::ClampSettleFrames(0, kDefaultSettle), kDefaultSettle);
+    EXPECT_EQ(TV::ClampSettleFrames(-5, kDefaultSettle), kDefaultSettle);
+    EXPECT_EQ(TV::ClampSettleFrames(600, kDefaultSettle), 600);
+    EXPECT_EQ(TV::ClampSettleFrames(TV::kMaxSettleFrames, kDefaultSettle), TV::kMaxSettleFrames);
+    EXPECT_EQ(TV::ClampSettleFrames(TV::kMaxSettleFrames + 1, kDefaultSettle),
+              TV::kMaxSettleFrames);
+    EXPECT_EQ(TV::ClampSettleFrames(std::numeric_limits<int>::max(), kDefaultSettle),
+              TV::kMaxSettleFrames);
+}
+
+TEST(TimelapseVista, PanParsesFiniteValuesAndClampsToTwoDegrees) {
+    EXPECT_EQ(TV::ParsePanDegrees("0.5"), std::optional<float>(0.5f));
+    EXPECT_EQ(TV::ParsePanDegrees("-1.25"), std::optional<float>(-1.25f));
+    EXPECT_EQ(TV::ParsePanDegrees("0"), std::optional<float>(0.0f));
+    EXPECT_EQ(TV::ParsePanDegrees("2"), std::optional<float>(TV::kMaxPanDegreesPerFrame));
+    EXPECT_EQ(TV::ParsePanDegrees("45"), std::optional<float>(TV::kMaxPanDegreesPerFrame));
+    EXPECT_EQ(TV::ParsePanDegrees("-45"), std::optional<float>(-TV::kMaxPanDegreesPerFrame));
+    EXPECT_EQ(TV::ParsePanDegrees("1e30"), std::optional<float>(TV::kMaxPanDegreesPerFrame));
+}
+
+TEST(TimelapseVista, PanRefusesEmptyGarbageAndNonFiniteInput) {
+    for (const char* text : {"", "abc", "nan", "NaN", "-nan", "inf", "-inf", "infinity", "1e999"}) {
+        SCOPED_TRACE(text);
+        EXPECT_EQ(TV::ParsePanDegrees(text), std::nullopt);
+    }
+}
+
+TEST(TimelapseVista, FramingLooksTowardTheSunsetSideJustBelowTheHorizon) {
+    const glm::vec3 spawn(100.0f, 40.0f, -20.0f);
+    const auto framing = TV::VistaFraming(spawn);
+    // Low camera: well under the 16-30 m overlooks of the rain/drain framings.
+    EXPECT_FLOAT_EQ(framing.position.y - spawn.y, 10.0f);
+    const glm::vec3 d = glm::normalize(framing.target - framing.position);
+    EXPECT_LT(d.x, -0.9f); // the sun sets toward -x
+    const float pitch = glm::degrees(std::asin(d.y));
+    EXPECT_LT(pitch, 0.0f);
+    EXPECT_GT(pitch, -10.0f);
+    // The framing follows the spawn point, not world coordinates.
+    const auto moved = TV::VistaFraming(spawn + glm::vec3(5.0f, -3.0f, 7.0f));
+    EXPECT_FLOAT_EQ(moved.position.x - framing.position.x, 5.0f);
+    EXPECT_FLOAT_EQ(moved.target.y - framing.target.y, -3.0f);
+    EXPECT_FLOAT_EQ(moved.target.z - framing.target.z, 7.0f);
+}
+
+TEST(TimelapseVista, PanAccumulatesPerCapturedFrameAndZeroKeepsTheFramingFixed) {
+    EXPECT_FLOAT_EQ(TV::PanYawOffset(0.0f, 0), 0.0f);
+    EXPECT_FLOAT_EQ(TV::PanYawOffset(0.0f, 900), 0.0f);
+    EXPECT_FLOAT_EQ(TV::PanYawOffset(0.5f, 0), 0.0f);
+    EXPECT_FLOAT_EQ(TV::PanYawOffset(0.5f, 10), 5.0f);
+    EXPECT_FLOAT_EQ(TV::PanYawOffset(-2.0f, 90), -180.0f);
+}
+
+TEST(TimelapseVista, VistaTakesPrecedenceOverScenarioFramings) {
+    EXPECT_FALSE(TV::ScenarioMayFrameCamera(true));
+    EXPECT_TRUE(TV::ScenarioMayFrameCamera(false));
+}
+
+TEST(PerfLeverSwitches, DefaultsAndClosedIds) {
+    using Luminumbra::Rendering::PerfLever;
+    using Luminumbra::Rendering::PerfLeverSwitches;
+    const std::array<std::string_view, 4> expected{"static_prop_spatial",
+                                                   "water_caustics_skip",
+                                                   "opaque_copy_prune",
+                                                   "sky_lut_async_readback"};
+    EXPECT_EQ(PerfLeverSwitches::Ids(), expected);
+    for (const auto& value : {std::optional<std::string>{}, std::optional<std::string>{""}}) {
+        const auto switches = PerfLeverSwitches::Parse(value);
+        EXPECT_TRUE(switches.Error().empty());
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+        }
+    }
+}
+
+TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
+    using Luminumbra::Rendering::PerfLever;
+    using Luminumbra::Rendering::PerfLeverSwitches;
+    const auto ids = PerfLeverSwitches::Ids();
+    for (std::size_t selected = 0; selected < ids.size(); ++selected) {
+        const auto switches = PerfLeverSwitches::Parse(std::string(ids[selected]));
+        EXPECT_TRUE(switches.Error().empty());
+        for (std::size_t index = 0; index < ids.size(); ++index) {
+            EXPECT_EQ(switches.Enabled(static_cast<PerfLever>(index)), index != selected);
+        }
+    }
+    const auto combined = PerfLeverSwitches::Parse("static_prop_spatial,opaque_copy_prune");
+    EXPECT_FALSE(combined.Enabled(PerfLever::StaticPropSpatial));
+    EXPECT_TRUE(combined.Enabled(PerfLever::WaterCausticsSkip));
+    EXPECT_FALSE(combined.Enabled(PerfLever::OpaqueCopyPrune));
+    EXPECT_TRUE(combined.Enabled(PerfLever::SkyLutAsyncReadback));
+    const auto all = PerfLeverSwitches::Parse(
+        "static_prop_spatial,water_caustics_skip,opaque_copy_prune,sky_lut_async_readback");
+    EXPECT_TRUE(all.Error().empty());
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        EXPECT_FALSE(all.Enabled(static_cast<PerfLever>(index)));
+    }
+}
+
+TEST(PerfLeverSwitches, InvalidInputNeverPublishesPartialSwitches) {
+    using Luminumbra::Rendering::PerfLever;
+    using Luminumbra::Rendering::PerfLeverSwitches;
+    for (const std::string token : {"unknown",
+                                    "",
+                                    "static_prop_spatial",
+                                    " water_caustics_skip",
+                                    "water_caustics_skip ",
+                                    "water\tcaustics_skip",
+                                    "STATIC_PROP_SPATIAL",
+                                    "0"}) {
+        const auto switches = PerfLeverSwitches::Parse("static_prop_spatial," + token);
+        EXPECT_NE(switches.Error().find("'" + token + "'"), std::string::npos);
+        for (std::size_t index = 0; index < PerfLeverSwitches::Ids().size(); ++index) {
+            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+        }
+    }
+    for (const std::string value : {",static_prop_spatial",
+                                    "static_prop_spatial,,opaque_copy_prune",
+                                    "static_prop_spatial,",
+                                    " ",
+                                    "\n",
+                                    ","}) {
+        const auto switches = PerfLeverSwitches::Parse(value);
+        EXPECT_FALSE(switches.Error().empty());
+        for (std::size_t index = 0; index < PerfLeverSwitches::Ids().size(); ++index) {
+            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+        }
+    }
 }

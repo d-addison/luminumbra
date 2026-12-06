@@ -6,57 +6,218 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path, PurePosixPath
+import signal
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 # Only reviewed, test-backed files may skip native builds. New files require
 # an explicit coverage decision; directory membership never grants an exemption.
 PYTHON_TESTS = (
+    "tools/test_visual_critique.py",
+    "tools/test_timelapse_critique.py",
+    "tools/test_visual_critique_gate.py",
+    "tools/gates/test_temporal_montages.py",
+    "tools/gates/test_temporal_capture.py",
+    "tools/blender/authoring/extension_tests/test_recipes.py",
+    "tools/blender/authoring/extension_tests/test_recipe_operator.py",
+    "test/sdk/test_installed_sdk.py",
+    "tools/gates/test_temporal_assembly.py",
+    "tools/gates/test_shader_scenes.py",
+    "tools/test_frozen_terrain_presets.py",
+    "test/tools/test_regenerate_region_fixtures.py",
+    "tools/gates/test_diagnostic_rois.py",
+    "tools/gates/test_diagnostic_checks.py",
+    "tools/gates/test_diagnostic_capture.py",
+
+    "tools/ci/test_compile_shaders.py",
+    "tools/ci/test_ui_layout_contract.py",
+    "tools/ci/test_rmlui_source.py",
+    "tools/ci/test_local_rmlui_recipe.py",
+    "tools/gates/test_station_discovery.py",
+    "tools/gates/test_common_library_isa.py",
+    "tools/gates/test_visual_lint.py",
+    "test/tools/test_runtime_config_contract.py",
+    "test/tools/test_inline_texture_qualification.py",
+    "test/tools/test_graphics_ui_contract.py",
+    "test/tools/test_frame_pacing_contract.py",
+    "test/tools/test_win32_macro_identifiers.py",
+    "test/tools/check_audio_shutdown_contract.py",
+    "test/tools/test_frame_audio_state_contract.py",
+    "tools/ci/test_audio_propagation_metrics.py",
+    "test/tools/check_profiler_contract.py",
+    "test/persistence/test_world_entry_filesystem_wiring.py",
+    "test/rendering/test_frame_attribution_wiring.py",
+    "tools/ci/test_replay_workspace.py",
+    "test/rendering/test_upload_budget_wiring.py",
+    "test/rendering/test_cave_flourish_world_reset_contract.py",
+    "test/rendering/test_gl_name_scan_wiring.py",
     "tools/ci/test_ci_paths.py",
+    "tools/ci/test_ratchet.py",
+    "tools/ci/test_check_naming.py",
+    "tools/ci/test_strict_ratchet.py",
+    "tools/ci/test_check_shader_refs.py",
+    "tools/ci/test_asan_shards.py",
+    "tools/ci/test_ctest_shards.py",
+    "tools/ci/test_workflow_policy.py",
+    "tools/ci/test_devel_issue_sync.py",
+    "tools/ci/test_checklist_xref.py",
+    "tools/ci/test_self_hosted_admission.py",
+    "tools/ci/test_subprocess_env_inherit.py",
+    "tools/ci/test_wallclock_waits.py",
+    "tools/ci/test_replay_source_contract.py",
+    "tools/ci/test_engine_game_boundary.py",
+    "test/tools/test_region_fixture_capture_contract.py",
+
+    "tools/ci/test_terrain_shader_contract.py",
+    "tools/ci/test_terrain_winding_contract.py",
+    "tools/ci/test_water_mesh_contract.py",
+    "tools/ci/test_shader_hash_contract.py",
     "tools/ci/test_cache_retention.py",
+    "tools/ci/test_ccache_report.py",
+    "tools/ci/test_check_acceptance_matrix.py",
+    "tools/ci/test_check_v03_receipt.py",
     "tools/ci/test_check_docs.py",
+    "tools/ci/test_check_client_hidden_window.py",
+    "tools/ci/test_check_workflow_trusted_checkout.py",
+    "tools/ci/test_changed_tus.py",
+    "tools/ci/test_offline_deps.py",
+    "tools/ci/test_jolt_startup.py",
+    "tools/ci/test_local_check_contracts.py",
     "tools/ci/test_check_ctest_junit.py",
+    "tools/ci/test_containment_link_closure.py",
+    "tools/ci/test_shared_test_sources.py",
+    "tools/ci/test_first_party_exceptions.py",
     "tools/ci/test_qualification_capture.py",
+    "tools/ci/test_compare_ambient_receipts.py",
+    "tools/ci/test_qualify_prefab_runtime.py",
+    "tools/static_preview/test_run_software_gl.py",
+    "tools/static_preview/test_refusal_filesystem_calls.py",
     "tools/ci/test_slowest_tests.py",
     "tools/ci/test_validate_performance_measurement.py",
     "tools/ci/test_validate_public_tree.py",
     "tools/ci/test_validate_visual_catalog.py",
+    "tools/ci/test_tidy_cache.py",
+    "tools/ci/test_check_tidy_suppressions.py",
+    "tools/ci/test_check_pinned_source_links.py",
+    "tools/ci/test_check_range_for_temporaries.py",
+    "tools/ci/test_text_input_codepoints.py",
+    "tools/perf/test_capture_active_regions.py",
+    "tools/perf/test_capture_regional_cadence.py",
+    "tools/perf/test_check_active_regions.py",
+    "tools/perf/test_check_active_region_records.py",
     "tools/perf/test_capture_sim_budget.py",
+    "tools/perf/test_active_region_scale.py",
+    "tools/perf/test_field_page_evidence.py",
+    "tools/perf/test_storm_reload_evidence.py",
+    "tools/perf/test_capture_deferred_stack.py",
+    "tools/perf/test_check_gl_debug_log.py",
+    "tools/perf/test_check_gpu_pass_timing.py",
+    "tools/perf/test_check_shader_cache_evidence.py",
+    "tools/perf/test_check_shader_cache_identity.py",
+    "tools/perf/test_compare_runtime_boot.py",
+    "tools/perf/test_run_shader_cache_identity.py",
     "tools/perf/test_check_residency.py",
+    "tools/perf/test_check_soak_drift.py",
     "tools/perf/test_fixture_hash.py",
     "tools/perf/test_foliage_evidence.py",
+    "tools/perf/test_far_world_report.py",
+    "tools/gates/test_far_ladder_oracle.py",
     "tools/perf/test_perf.py",
+    "tools/perf/test_plan_qualification.py",
+    "tools/perf/test_prepare_server_comparison.py",
+    "tools/perf/test_regional_admission_report.py",
     "tools/perf/test_render_budget.py",
     "tools/perf/test_render_contract.py",
+    "tools/perf/test_far_budget.py",
+    "tools/perf/test_run_far_budget.py",
     "tools/perf/test_render_runner_evidence.py",
+    "tools/perf/test_render_crash_capture.py",
+    "tools/perf/test_run_qualification.py",
     "tools/perf/test_sim_budget_gate.py",
+    "tools/perf/test_report_sim_budget.py",
+    "tools/perf/test_summarize_process_receipts.py",
+    "tools/perf/test_terrain_aov_paths.py",
     "tools/perf/test_terrain_aovs.py",
     "tools/release/test_sbom.py",
     "tools/release/test_sbom_schema.py",
+    "tools/release/test_source_release_rehearsal.py",
+    "tools/release/test_sbom_requirements.py",
+    "tools/release/test_validate_package.py",
     "tools/release/test_verify_release.py",
+    "tools/release/test_release_cut.py",
+    "tools/release/test_release_records.py",
+    "tools/release/test_native_smoke.py",
+    "tools/release/test_check_binary_identity.py",
     "tools/release/test_validate_release_gates.py",
     "tools/assets/test_acquire.py",
     "tools/audio/test_bank_validate.py",
     "tools/persistence/test_save_receipt.py",
+    "tools/persistence/test_recovery_durability_evidence.py",
     "tools/rendering/acceptance/test_scene_matrix.py",
 )
-# This suite executes POSIX shebang fixtures and was not registered with CTest.
-POSIX_PYTHON_TESTS = ("tools/ci/test_tidy_cache.py",)
 PYTHON_MODULES = {
-    "tools/ci/ci_paths.py", "tools/ci/check_docs.py",
+    "tools/gates/build-visual-sweep-montages.py",
+    "tools/gates/shader-scenes.py",
+    "tools/gates/visual_lint.py",
+    "tools/regenerate_region_fixtures.py",
+    "tools/gates/check-temporal-capture.py",
+    "tools/gates/check-diagnostic-capture.py",
+
+    "tools/ci/compile_shaders.py",
+    "tools/ci/rmlui_source.py",
+    "tools/ci/check_acceptance_matrix.py",
+    "tools/ci/check_v03_receipt.py",
+    "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/hang_guard.py", "tools/ci/check_docs.py",
+    "tools/ci/check_client_hidden_window.py",
+    "tools/ci/check_workflow_trusted_checkout.py",
+    "tools/ci/self_hosted_admission.py",
+    "tools/ci/devel_issue_sync.py",
+    "tools/ci/checklist_xref.py",
+    "tools/ci/ratchet.py", "tools/ci/check_naming.py", "tools/ci/check_shader_refs.py",
+    "tools/ci/strict_ratchet.py",
+    "tools/ci/check_pinned_source_links.py",
+    "tools/ci/check_range_for_temporaries.py",
+    "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
     "tools/ci/check_ctest_junit.py", "tools/ci/slowest_tests.py",
+    "tools/ci/ccache_report.py",
     "tools/ci/validate_performance_measurement.py",
     "tools/ci/validate_public_tree.py", "tools/ci/validate_visual_catalog.py",
+    "tools/perf/capture_active_regions.py", "tools/perf/check_active_regions.py",
+    "tools/perf/capture_regional_cadence.py",
     "tools/perf/check_residency.py", "tools/perf/check_sim_budgets.py",
+    "tools/perf/check_gpu_pass_timing.py",
+    "tools/perf/check_soak_drift.py",
+    "tools/perf/check_shader_cache_evidence.py",
+    "tools/perf/check_shader_cache_identity.py",
+    "tools/perf/compare_runtime_boot.py",
+    "tools/perf/run_shader_cache_identity.py",
+    "tools/perf/capture_deferred_stack.py",
     "tools/perf/propose_sim_budgets.py", "tools/perf/sim_budget_compare.py",
+    "tools/perf/report_sim_budget.py",
     "tools/perf/sim_budget_io.py", "tools/perf/render_budget.py",
+    "tools/perf/active_region_scale.py",
+    "tools/perf/field_page_evidence.py",
+    "tools/perf/storm_reload_evidence.py",
+    "tools/perf/far_budget.py", "tools/perf/run_far_budget.py",
+    "tools/perf/fixture_paths.py",
+    "tools/perf/regional_admission_report.py",
+    "tools/perf/far_world_report.py",
+    "tools/gates/far_ladder_oracle.py",
     "tools/perf/inspect_terrain_aovs.py", "tools/perf/validate_foliage_evidence.py",
     "tools/perf/validate_render_capture.py",
     "tools/release/generate_sbom.py", "tools/release/validate_sbom.py",
     "tools/release/verify_release.py", "tools/release/validate_release_gates.py",
+    "tools/release/release_cut.py", "tools/release/release_records.py",
+    "tools/release/native_smoke.py",
+    "tools/release/check_binary_identity.py",
+    "tools/release/resolve_release_target.py",
     "tools/assets/acquire.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
+    "tools/persistence/recovery_durability_evidence.py",
     "tools/rendering/acceptance/scene_matrix.py",
 }
 # blender-authoring.yml covers these explicit files on Linux and Windows.
@@ -73,6 +234,8 @@ AUTHORING_PYTHON_FILES = {
     "tools/blender/authoring/extension_tests/test_viewport_adapter_state.py",
     "tools/blender/authoring/extension_tests/test_viewport_generation.py",
     "tools/blender/authoring/extension_tests/test_evaluated_asset.py",
+    "tools/blender/authoring/extension_tests/test_profile.py",
+    "tools/blender/authoring/extension_tests/test_session_cleanup.py",
     "tools/blender/authoring/service/tests/test_meshgen_contracts.py",
     "tools/blender/authoring/service/tests/test_meshgen_config.py",
     "tools/blender/authoring/service/tests/test_meshgen_toolchain.py",
@@ -85,8 +248,11 @@ AUTHORING_PYTHON_FILES = {
     "test/viewport/probe_windows_client.py",
 }
 PYTHON_SELF_CHECKS = {
-    "tools/visual_critique.py": ("tools/test_visual_critique.py",),
+    "tools/visual_critique.py": ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py"),
     "tools/test_visual_critique.py": ("tools/test_visual_critique.py",),
+    "tools/test_visual_critique_gate.py": ("tools/test_visual_critique_gate.py",),
+    "tools/timelapse_critique.py": ("tools/test_timelapse_critique.py",),
+    "tools/test_timelapse_critique.py": ("tools/test_timelapse_critique.py",),
     "tools/timelapse.py": ("tools/timelapse.py", "--selftest"),
     "tools/check_sdf_contract_doc.py": ("tools/check_sdf_contract_doc.py",),
     "tools/check_runtime_data_manifest.py": ("tools/check_runtime_data_manifest.py",),
@@ -97,6 +263,19 @@ PYTHON_SELF_CHECKS = {
     "tools/blender/validate_glb.py": ("tools/blender/test_validate_glb.py",),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
 }
+
+
+def python_self_check_commands() -> set[tuple[str, ...]]:
+    """Split script-only registrations; preserve commands with option arguments."""
+    commands = set()
+    for command in PYTHON_SELF_CHECKS.values():
+        if all(argument.endswith(".py") for argument in command):
+            commands.update((path,) for path in command)
+        else:
+            commands.add(command)
+    return commands
+
+
 BUILD_PREFIXES = (
     "src/", "include/", "test/", "cmake/", "res/", "data/", "config/",
     "worlds/", "vendor/", "third_party/", "vcpkg/", "deps/", ".github/workflows/",
@@ -106,7 +285,7 @@ DOC_SUFFIXES = {".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".png", ".jpg",
 
 
 COVERED_PYTHON_FILES = (
-    set(PYTHON_TESTS) | set(POSIX_PYTHON_TESTS) | PYTHON_MODULES
+    set(PYTHON_TESTS) | PYTHON_MODULES
     | AUTHORING_PYTHON_FILES | PYTHON_SELF_CHECKS.keys()
 )
 
@@ -114,20 +293,63 @@ COVERED_PYTHON_FILES = (
 # themselves from native qualification. Keep this ahead of the Python allowlist.
 CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/")
 CI_ENTRYPOINTS = (
-    set(PYTHON_TESTS) | set(POSIX_PYTHON_TESTS)
-    | {command[0] for command in PYTHON_SELF_CHECKS.values()}
+    set(PYTHON_TESTS)
+    | {command[0] for command in python_self_check_commands()}
     | {
+        "tools/gates/check-temporal-capture.py",
+        "tools/gates/check-diagnostic-capture.py",
         "tools/assets/acquire.py", "tools/blender/authoring/probes/run.py",
+        "tools/gates/shader-scenes.py",
         "tools/check_runtime_data_manifest.py", "tools/check_sdf_contract_doc.py",
         "tools/config_codegen.py", "tools/perf/capture_sim_budget.py",
+        "tools/perf/capture_active_regions.py", "tools/perf/check_active_regions.py",
+        "tools/perf/capture_regional_cadence.py",
+        "tools/perf/capture_deferred_stack.py",
         "tools/perf/check_sim_budgets.py", "tools/perf/fixture_hash.py",
         "tools/perf/perf.py", "tools/perf/propose_sim_budgets.py",
+        "tools/perf/report_sim_budget.py",
         "tools/release/generate_sbom.py", "tools/release/validate_package.py",
         "tools/release/validate_sbom.py", "tools/release/validate_release_gates.py",
+        "tools/release/verify_release.py",
+        "tools/release/release_cut.py", "tools/release/release_records.py",
+        "tools/release/native_smoke.py",
+        "tools/release/check_binary_identity.py",
+        "tools/release/resolve_release_target.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
        if "/tests/" in path or "/extension_tests/" in path or "/test_" in path}
 )
+
+
+# Exact membership only: UI primitives do not open worlds or drive simulation.
+# New documentation, tooling and client files require a separate review.
+HEAVY_EXEMPT_FILES = {
+    "README.md", "LICENSE", "docs/index.md", "docs/development.md",
+    "src/luminumbra_client/ui/components/common/Button.cpp",
+    "src/luminumbra_client/ui/components/common/Button.h",
+    "src/luminumbra_client/ui/components/common/Panel.cpp",
+    "src/luminumbra_client/ui/components/common/Panel.h",
+}
+
+
+def needs_heavy(path: str) -> bool:
+    return path not in HEAVY_EXEMPT_FILES
+
+
+def needs_server_perf(path: str) -> bool:
+    # Server measurements share the common runtime, fixtures and build inputs.
+    # Client world code stays sensitive; other client implementation is unlinked.
+    item = PurePosixPath(path)
+    if (path.startswith("src/luminumbra_client/world/")
+            or item.suffix.lower() == ".cmake"
+            or item.name in {"CMakeLists.txt", "CMakePresets.json"}):
+        return True
+    if path.startswith(("docs/", "src/luminumbra_client/")):
+        return False
+    if path in {"README.md", "CONTRIBUTING.md", "LICENSE", ".editorconfig"}:
+        return False
+    # Unknown inputs stay on the measurement path, including new tooling.
+    return True
 
 
 def covered_python(path: str) -> bool:
@@ -153,10 +375,37 @@ def needs_cpp(path: str) -> bool:
     return True
 
 
+RMLUI_CALLER_INPUTS = frozenset({
+    "CMakePresets.json", "tools/gates/run-coverage.ps1", "tools/gates/validate-engine-frontier.ps1",
+    "README.md", "CONTRIBUTING.md", "docs/development.md", "docs/static-morph-assets.md",
+    "docs/performance.md", "docs/index.md", "docs/known-limitations.md", "docs/static-preview.md",
+    "docs/dependency-source.md", "docs/ci/local-checks.md", "tools/prefab_runtime/README.md",
+})
+
+
 def needs_python(path: str) -> bool:
     # Standalone Python suites validate workflow and CI configuration files,
     # so CI infrastructure changes run the Python plan as well as native lanes.
-    return path.endswith(".py") or path.startswith(CI_PREFIXES)
+    # Source contracts scan engine sources, public headers and target manifests.
+    # Keep additions and deletions on the Python lane, including unknown owners.
+    source_ratchet = (path.startswith(("src/", "include/"))
+                      and (PurePosixPath(path).suffix in {".c", ".cc", ".cpp", ".cxx",
+                                                         ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cmake"}
+                           or PurePosixPath(path).name == "CMakeLists.txt"))
+    return (source_ratchet or path.endswith(".py") or path.startswith(CI_PREFIXES) or path in RMLUI_CALLER_INPUTS
+            or path in {"res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
+                        "res/shaders/water.frag",
+                        "src/luminumbra_common/world/MarchingCubes.cpp",
+                        "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"}
+            or path.startswith("src/luminumbra_common/world/MarchingCubes")
+            or path == "src/luminumbra_common/world/FarVolumeMesher.cpp"
+            or path in {"src/luminumbra_client/rendering/RenderPipeline.cpp",
+                        "src/luminumbra_client/rendering/passes/WaterPass.cpp",
+                        "src/luminumbra_client/rendering/passes/WaterPass.h"}
+            or path == "tools/gates/baselines/diagnostic-rois.json"
+            or path == "tools/perf/fixtures/regional-admission-workloads.json"
+            or path == "vendor/rmlui/rmlui-6.1-source.json"
+            or path == "cmake/rmlui_source.cmake" or path.startswith("cmake/patches/rmlui-"))
 
 
 def changed_paths(root: Path, base: str, head: str) -> list[str]:
@@ -172,9 +421,11 @@ def changed_paths(root: Path, base: str, head: str) -> list[str]:
 
 
 def classify(root: Path, event: str, base: str, head: str,
-             repository: str, head_repository: str) -> tuple[bool, bool]:
+             repository: str, head_repository: str, base_ref: str = "") -> tuple[bool, bool, bool, str]:
     if event != "pull_request":
-        return True, True
+        return True, True, True, "non_pr_event"
+    if base_ref != "devel":
+        return True, True, True, "main_or_unknown_base"
     try:
         if not repository or not head_repository or repository != head_repository:
             raise ValueError("fork PR or missing repository identity")
@@ -190,38 +441,606 @@ def classify(root: Path, event: str, base: str, head: str,
             raise ValueError("empty PR diff")
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         print(f"Cannot classify PR diff; running all lanes: {error}", file=sys.stderr)
-        return True, True
-    return any(needs_cpp(path) for path in paths), any(needs_python(path) for path in paths)
+        return True, True, True, "classification_uncertain"
+    heavy = any(needs_heavy(path) for path in paths)
+    # Persistence and other heavy-sensitive tooling must reach native tests even
+    # if it used to qualify for a standalone Python route.
+    return (heavy or any(needs_cpp(path) for path in paths),
+            any(needs_python(path) for path in paths), heavy,
+            "heavy_sensitive_paths" if heavy else "reviewed_presentation_or_docs")
+
+
+def classify_performance(root: Path, event: str, base: str, head: str,
+                         repository: str, head_repository: str, base_ref: str) -> bool:
+    if event != "pull_request" or base_ref != "devel":
+        return True
+    try:
+        if not repository or repository != head_repository or not base or not head:
+            raise ValueError("missing or untrusted PR identity")
+        shallow = subprocess.check_output(
+            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True,
+        ).strip()
+        if shallow != "false":
+            raise ValueError("shallow repository or unknown history depth")
+        paths = changed_paths(root, base, head)
+        if not paths:
+            raise ValueError("empty PR diff")
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        print(f"Cannot classify PR diff; running server performance: {error}", file=sys.stderr)
+        return True
+    return any(needs_server_perf(path) for path in paths)
+
+
+def needs_shader_scenes(path: str) -> bool:
+    return path.startswith(("res/shaders/", "src/luminumbra_client/rendering/",
+                            "test/rendering/", "tools/static_preview/", "tools/gates/shader-scenes",
+                            "tools/gates/test_shader_scenes", "tools/ci/compile_shaders",
+                            "tools/ci/test_compile_shaders", "tools/ci/shader_variants",
+                            "tools/ci/ci_paths", "tools/ci/test_ci_paths", ".github/workflows/")) or path in {
+                                ".gitattributes", "CMakeLists.txt", "test/CMakeLists.txt", "src/luminumbra_client/sources.cmake"}
+
+
+def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool:
+    if event != "pull_request":
+        return True
+    # Unlike native routing, unknown classification is an error in this lane.
+    if not base or not head:
+        raise ValueError("missing shader-scene comparison revisions")
+    paths = changed_paths(root, base, head)
+    if not paths:
+        raise ValueError("empty shader-scene comparison diff")
+    return any(needs_shader_scenes(path) for path in paths)
 
 
 def python_test_commands(root: Path) -> list[tuple[str, ...]]:
     commands = [(test,) for test in PYTHON_TESTS]
-    if os.name != "nt":
-        commands.extend((test,) for test in POSIX_PYTHON_TESTS)
-    commands.extend(sorted(set(PYTHON_SELF_CHECKS.values())))
+    commands.extend(sorted(python_self_check_commands() - set(commands)))
     return commands
+
+
+# Test commands that must not overlap other test files when python-tests runs
+# with --jobs above 1. They run one at a time after the parallel batch. Keep
+# entries here only with a reason; fix the isolation problem when possible.
+PYTHON_TESTS_SERIAL_ONLY: tuple[tuple[str, ...], ...] = ()
+
+DURATION_SUMMARY_LIMIT = 10
+
+
+# Exit status of a lane stopped by Ctrl+C (128 + SIGINT), as shells report it.
+INTERRUPTED_EXIT_CODE = 130
+# How long the test processes get, all together, to exit on their own after the interrupt
+# (SIGINT, or SIGBREAK with a Python handler on Windows). One shared deadline.
+INTERRUPT_GRACE_SECONDS = 5.0
+# How long the survivors then get, all together, after their process groups get SIGTERM.
+TERMINATE_GRACE_SECONDS = 2.0
+# How long a SIGKILLed process may take to be reaped before the lane stops waiting for it.
+REAP_SECONDS = 5.0
+# How long output can stay open after a test exits before the rest of its process group is killed.
+PIPE_DRAIN_SECONDS = 5.0
+# The same once the lane is being interrupted (its process groups were already killed).
+INTERRUPT_DRAIN_SECONDS = 1.0
+# How long to wait for the output after the group kill, before abandoning the pipe.
+PIPE_ABANDON_SECONDS = 2.0
+# At most 64 MiB of raw output is retained per test, even while writers keep running.
+MAX_BUFFERED_OUTPUT_BYTES = 64 * 1024 * 1024
+
+
+class LaneInterrupted(Exception):
+    """Raised in a worker that tries to start a test after the lane was interrupted."""
+
+
+def _python_test_argv(command: tuple[str, ...]) -> list[str]:
+    """Launch script commands with the same KeyboardInterrupt cleanup on Windows.
+
+    Every registered command is a script path followed by its arguments. Ctrl+Break
+    delivers SIGBREAK, whose default action would terminate Python without cleanup.
+    POSIX keeps its original argv and default SIGINT handler. The child retains -B,
+    its script's import directory, and the caller's remaining arguments; run_path
+    supplies __main__ and lets SystemExit propagate unchanged.
+    """
+    if not hasattr(signal, "SIGBREAK"):
+        return [sys.executable, "-B", *command]
+    bootstrap = (
+        "import os, runpy, signal, sys\n"
+        "if hasattr(signal, 'SIGBREAK'):\n"
+        "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
+        "del sys.argv[0]\n"
+        "if not getattr(sys.flags, 'safe_path', False):\n"
+        "    sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    return [sys.executable, "-B", "-c", bootstrap, *command]
+
+
+def _new_group_kwargs() -> dict:
+    """Popen arguments that put a test in its own process group, so its whole tree can be stopped.
+
+    On POSIX the test also gets its own session, so a terminal Ctrl+C no longer reaches it
+    directly: the lane delivers the interrupt itself (see ActiveProcesses.stop).
+    """
+    if os.name == "posix":
+        return {"start_new_session": True}
+    return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+
+
+def _load_windows_job_api():
+    """Load pointer-sized Win32 bindings lazily; importing this module needs no Windows types."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in
+                    ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                     "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    native = ctypes.WinDLL("ntdll", use_last_error=True)
+
+    class Api:
+        CreateJobObjectW = kernel.CreateJobObjectW
+        SetInformationJobObject = kernel.SetInformationJobObject
+        AssignProcessToJobObject = kernel.AssignProcessToJobObject
+        TerminateJobObject = kernel.TerminateJobObject
+        CloseHandle = kernel.CloseHandle
+        NtResumeProcess = native.NtResumeProcess
+
+        def configure_job(self, handle):
+            limits = ExtendedLimits()
+            limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not self.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+    bindings = (
+        (Api.CreateJobObjectW, [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE),
+        (Api.SetInformationJobObject, [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
+        (Api.AssignProcessToJobObject, [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
+        (Api.TerminateJobObject, [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
+        (Api.CloseHandle, [wintypes.HANDLE], wintypes.BOOL),
+        (Api.NtResumeProcess, [wintypes.HANDLE], wintypes.LONG),
+    )
+    for function, arguments, result in bindings:
+        function.argtypes = arguments
+        function.restype = result
+    return Api()
+
+
+class _WindowsJob:
+    """Own a test tree independently of its leader; serialize termination and handle release."""
+
+    def __init__(self, api):
+        self.api = api
+        self._lock = threading.Lock()
+        self.handle = api.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError("CreateJobObjectW failed")
+        try:
+            api.configure_job(self.handle)
+        except BaseException:
+            self.close()
+            raise
+
+    def terminate(self):
+        with self._lock:
+            if self.handle is not None:
+                try:
+                    if self.api.TerminateJobObject(self.handle, 1):
+                        return
+                except OSError:
+                    pass
+                try:
+                    print("python-tests: TerminateJobObject failed; closing job to stop tree", file=sys.stderr)
+                finally:
+                    # Closing the last handle also kills the owned tree.
+                    self._close_locked()
+
+    def _close_locked(self):
+        if self.handle is not None:
+            self.api.CloseHandle(self.handle)
+            self.handle = None
+
+    def close(self):
+        with self._lock:
+            self._close_locked()
+
+
+def _job_fallback(error) -> None:
+    print(f"python-tests: job object unavailable ({error}); falling back to taskkill", file=sys.stderr)
+
+
+def _resume_python_test(process: subprocess.Popen, job: _WindowsJob) -> None:
+    resumed = False
+    try:
+        handle = int(getattr(process, "_handle", None))
+        if job.api.NtResumeProcess(handle) < 0:
+            raise OSError("NtResumeProcess failed")
+        resumed = True
+    except (OSError, AttributeError, TypeError, ValueError) as error:
+        process._ci_start_error = f"python-tests: could not resume test ({error}); killed suspended process\n"
+        print(process._ci_start_error, end="", file=sys.stderr)
+    finally:
+        if not resumed:
+            process.kill()
+
+
+def _start_python_test(root: Path, command: tuple[str, ...]) -> subprocess.Popen:
+    """Assign a suspended Windows leader before it can launch descendants, then always resume it."""
+    job = None
+    if os.name == "nt":
+        try:
+            api = _load_windows_job_api()
+            if api is None:
+                raise OSError("Windows job API unavailable")
+            job = _WindowsJob(api)
+        except (OSError, AttributeError) as error:
+            _job_fallback(error)
+    kwargs = _new_group_kwargs()
+    if job is not None:
+        kwargs["creationflags"] |= 0x4  # CREATE_SUSPENDED, only with an owned job handle.
+    process = None
+    try:
+        try:
+            process = subprocess.Popen(_python_test_argv(command), cwd=root, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+            process._ci_job = None
+            if job is not None:
+                try:
+                    handle = int(getattr(process, "_handle", None))
+                    if not job.api.AssignProcessToJobObject(job.handle, handle):
+                        raise OSError("AssignProcessToJobObject failed")
+                    process._ci_job = job
+                except (OSError, AttributeError, TypeError, ValueError) as error:
+                    _job_fallback(error)
+        finally:
+            if job is not None and process is not None:
+                _resume_python_test(process, job)
+        if job is not None:
+            if process._ci_job is None:
+                job.close()
+        return process
+    except BaseException:
+        # Startup never transfers a suspended or unregistered process to lane shutdown.
+        try:
+            if process is not None:
+                _stop_tree(process, force=True)
+                process.kill()
+                try:
+                    process.wait(timeout=REAP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+                if process.stdout is not None:
+                    process.stdout.close()
+        finally:
+            if job is not None:
+                job.close()
+        raise
+
+
+def _interrupt(process: subprocess.Popen) -> None:
+    """Deliver the graceful interrupt to the test process only, so its own cleanup can run."""
+    try:
+        if os.name == "posix":
+            process.send_signal(signal.SIGINT)
+        else:
+            process.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
+    except (OSError, ValueError):
+        pass
+
+
+def _stop_tree(process: subprocess.Popen, force: bool) -> None:
+    """Terminate (or kill, when force) the test's process group, ignoring one that is already gone.
+
+    Covers the test and every descendant that stayed in the group the test was started in.
+    A descendant that created its own session or group (setsid, a detached start) is outside
+    it and is not reached; such a descendant has to be stopped by the test's own interrupt
+    cleanup. Windows jobs retain descendants even after the leader exits; taskkill /T
+    is a best-effort fallback when job setup failed, and handles non-force termination.
+    """
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        elif force and getattr(process, "_ci_job", None) is not None:
+            process._ci_job.terminate()
+        else:
+            command = ["taskkill", "/PID", str(process.pid), "/T"]
+            subprocess.run(command + (["/F"] if force else []), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except (OSError, ValueError):
+        pass
+
+
+def _wait_all(processes: list[subprocess.Popen], timeout: float) -> list[subprocess.Popen]:
+    """Wait for all processes under ONE deadline and return the ones still running."""
+    deadline = time.monotonic() + timeout
+    for process in processes:
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    return [process for process in processes if process.poll() is None]
+
+
+class ActiveProcesses:
+    """The test processes of a parallel lane, so an interrupt can stop all of them."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: set[subprocess.Popen] = set()
+        self._stopping = False
+
+    @property
+    def stopping(self) -> bool:
+        return self._stopping
+
+    def register(self, process: subprocess.Popen) -> None:
+        """Track a started process; after stop() it is killed and refused instead."""
+        with self._lock:
+            self._active.add(process)
+            if not self._stopping:
+                return
+        self._shutdown([process], 0.0, 0.0)
+        raise LaneInterrupted
+
+    def release(self, process: subprocess.Popen) -> None:
+        with self._lock:
+            if process.poll() is not None:
+                job = getattr(process, "_ci_job", None)
+                if job is not None:
+                    job.close()
+                self._active.discard(process)
+
+    def stop(self, grace: float = INTERRUPT_GRACE_SECONDS) -> None:
+        """Refuse new processes and stop the active ones, with their process trees, and reap them.
+
+        The total wait is bounded by grace plus TERMINATE_GRACE_SECONDS however many
+        processes are active. A second stop() (a repeated Ctrl+C) skips the graceful phases.
+        """
+        with self._lock:
+            repeated = self._stopping
+            self._stopping = True
+            active = list(self._active)
+        if repeated:
+            grace = 0.0
+        self._shutdown(active, grace, min(grace, TERMINATE_GRACE_SECONDS))
+
+    def _shutdown(self, processes: list[subprocess.Popen], grace: float, terminate_grace: float) -> None:
+        """Graceful interrupt, one shared deadline, then SIGTERM, then SIGKILL of every group."""
+        try:
+            for process in processes:
+                _interrupt(process)
+            survivors = _wait_all(processes, grace)
+            for process in survivors:
+                _stop_tree(process, force=False)
+            _wait_all(survivors, terminate_grace)
+        finally:
+            # Even a second interrupt must kill every group before waiting for any leader.
+            # Include descendants of tests that exited during the graceful phases.
+            for process in processes:
+                _stop_tree(process, force=True)
+            for process in processes:
+                try:
+                    process.wait(timeout=REAP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+                finally:
+                    # A timed-out reap retains ownership for the next stop().
+                    self.release(process)
+
+
+def _drain(stream, chunks: list[bytes], abandoned: threading.Event, lock,
+           limit: int, limited: threading.Event) -> None:
+    """Retain at most limit bytes; keep draining discarded output until every writer closes."""
+    retained = 0
+    try:
+        while True:
+            chunk = stream.read1(65536)
+            if not chunk:
+                return
+            with lock:
+                if abandoned.is_set():
+                    continue
+                remaining = max(0, limit - retained)
+                if len(chunk) > remaining:
+                    limited.set()
+                if remaining:
+                    piece = chunk[:remaining]
+                    chunks.append(piece)
+                    retained += len(piece)
+    except (OSError, ValueError):
+        return
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _run_python_test_buffered(root: Path, command: tuple[str, ...],
+                              processes: ActiveProcesses) -> tuple[int, str, float]:
+    """Run one test with its output buffered; its process group is stopped when it ends the lane.
+
+    The output is read on a helper thread, so a descendant that keeps the pipe open after
+    the test exited cannot hang the lane: once the test is gone the lane waits a bounded
+    time for the output, kills what is left of the test's process group, and, if a
+    descendant outside that group still holds the pipe, reports the output read so far.
+    """
+    started = time.monotonic()
+    chunks: list[bytes] = []
+    reader = None
+    abandoned, limited = threading.Event(), threading.Event()
+    output_lock = threading.Lock()
+    tree_stopped = False
+    note = ""
+    process = _start_python_test(root, command)
+    try:
+        processes.register(process)
+        reader = threading.Thread(target=_drain, args=(process.stdout, chunks, abandoned, output_lock,
+                                                      MAX_BUFFERED_OUTPUT_BYTES, limited), daemon=True)
+        reader.start()
+        process.wait()
+        reader.join(INTERRUPT_DRAIN_SECONDS if processes.stopping else PIPE_DRAIN_SECONDS)
+        # The group id is the leader pid, and this kill follows its reap immediately:
+        # remaining members still own that id; an empty group is harmless to signal.
+        # Do this even at EOF: descendants may have redirected their output elsewhere.
+        _stop_tree(process, force=True)
+        tree_stopped = True
+        if reader.is_alive():
+            reader.join(PIPE_ABANDON_SECONDS)
+        if reader.is_alive():
+            with output_lock:
+                abandoned.set()
+            note = "\n[output truncated: a descendant outside the test's process group kept the pipe open]\n"
+    finally:
+        if reader is not None and reader.is_alive():
+            with output_lock:
+                abandoned.set()
+        # A process that is still running here ends the lane through ActiveProcesses.stop(),
+        # which interrupts it gracefully first; it stays registered until then.
+        if process.poll() is not None:
+            if not tree_stopped:
+                _stop_tree(process, force=True)
+            processes.release(process)
+            if (reader is None or not reader.is_alive()) and process.stdout is not None:
+                process.stdout.close()
+    with output_lock:
+        output = b"".join(chunks).decode("utf-8", errors="replace")
+        if limited.is_set():
+            output += "\n[output truncated: buffer limit reached]\n"
+    output += note + getattr(process, "_ci_start_error", "")
+    return process.returncode, output, time.monotonic() - started
+
+
+def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall: float) -> None:
+    print(f"Slowest python test files (top {DURATION_SUMMARY_LIMIT} of {len(durations)}):")
+    for command, seconds in sorted(durations, key=lambda item: -item[1])[:DURATION_SUMMARY_LIMIT]:
+        print(f"  {seconds:8.1f}s  {' '.join(command)}")
+    print(f"Total test time: {sum(seconds for _, seconds in durations):.1f}s "
+          f"(wall {wall:.1f}s, {len(durations)} files)", flush=True)
+
+
+def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
+                     serial_only: tuple[tuple[str, ...], ...] = PYTHON_TESTS_SERIAL_ONLY) -> int:
+    """Run test commands, serially by default or concurrently with jobs > 1.
+
+    Serial mode streams each file's output live and stops at the first failure.
+    Parallel mode buffers each file's output, prints it as one block when the
+    file finishes, runs serial_only commands afterwards, and reports every
+    failing file. Both modes end with a duration summary.
+    """
+    durations: list[tuple[tuple[str, ...], float]] = []
+    failed: list[tuple[str, ...]] = []
+    started = time.monotonic()
+
+    if jobs <= 1:
+        for command in commands:
+            print("Running:", " ".join(command), flush=True)
+            begin = time.monotonic()
+            code = subprocess.run(_python_test_argv(command), cwd=root).returncode
+            durations.append((command, time.monotonic() - begin))
+            if code != 0:
+                failed.append(command)
+                break
+    else:
+        serial_set = set(serial_only)
+        batch = [command for command in commands if command not in serial_set]
+        tail = [command for command in commands if command in serial_set]
+
+        def report(command: tuple[str, ...], code: int, output: str, seconds: float) -> None:
+            durations.append((command, seconds))
+            if code != 0:
+                failed.append(command)
+            status = "ok" if code == 0 else f"FAILED (exit {code})"
+            block = f"Running: {' '.join(command)}\n{output}"
+            if output and not output.endswith("\n"):
+                block += "\n"
+            block += f"Finished: {' '.join(command)}: {status} in {seconds:.1f}s\n"
+            sys.stdout.write(block)
+            sys.stdout.flush()
+
+        processes = ActiveProcesses()
+        pool = ThreadPoolExecutor(max_workers=jobs)
+        try:
+            futures = {pool.submit(_run_python_test_buffered, root, command, processes): command
+                       for command in batch}
+            for future in as_completed(futures):
+                report(futures[future], *future.result())
+            pool.shutdown()
+            for command in tail:
+                report(command, *_run_python_test_buffered(root, command, processes))
+        except KeyboardInterrupt:
+            # Queued tests must not start, and active ones must not outlive the lane.
+            pool.shutdown(wait=False, cancel_futures=True)
+            processes.stop()
+            pool.shutdown(wait=True)
+            print("python-tests interrupted; queued test files were cancelled.", file=sys.stderr)
+            return INTERRUPTED_EXIT_CODE
+        finally:
+            # Nothing is active after a clean run; after an unexpected error this stops the
+            # test processes before the pool joins their workers.
+            processes.stop()
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    _print_duration_summary(durations, time.monotonic() - started)
+    if failed:
+        print(f"{len(failed)} python test file(s) failed:", file=sys.stderr)
+        for command in failed:
+            print("  " + " ".join(command), file=sys.stderr)
+        return 1
+    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("classify", "python-tests"))
+    parser.add_argument("mode", choices=("classify", "classify-performance", "classify-shader-scenes", "python-tests"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--event", default=os.environ.get("CI_EVENT", ""))
     parser.add_argument("--base", default=os.environ.get("CI_BASE_SHA", ""))
+    parser.add_argument("--base-ref", default=os.environ.get("CI_BASE_REF", os.environ.get("GITHUB_BASE_REF", "")))
     parser.add_argument("--head", default=os.environ.get("CI_HEAD_SHA", ""))
     parser.add_argument("--repository", default=os.environ.get("CI_REPOSITORY", ""))
     parser.add_argument("--head-repository", default=os.environ.get("CI_HEAD_REPOSITORY", ""))
     parser.add_argument("--output", type=Path, default=os.environ.get("GITHUB_OUTPUT"))
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="python-tests: number of test files to run concurrently (default 1, serial)")
     args = parser.parse_args()
     root = args.root.resolve()
     if args.mode == "python-tests":
-        for command in python_test_commands(root):
-            print("Running:", " ".join(command), flush=True)
-            subprocess.run([sys.executable, "-B", *command], cwd=root, check=True)
-        return 0
-    cpp, python = classify(root, args.event, args.base, args.head,
-                           args.repository, args.head_repository)
-    output = f"needs_cpp={str(cpp).lower()}\nneeds_python={str(python).lower()}\n"
+        if args.jobs < 1:
+            parser.error("--jobs must be at least 1")
+        return run_python_tests(root, python_test_commands(root), args.jobs)
+    if args.mode == "classify-shader-scenes":
+        try:
+            scenes = classify_shader_scenes(root, args.event, args.base, args.head)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            print(f"Cannot classify shader scenes: {error}", file=sys.stderr)
+            return 1
+        output = f"needs_shader_scenes={str(scenes).lower()}\n"
+    elif args.mode == "classify-performance":
+        performance = classify_performance(root, args.event, args.base, args.head,
+                                          args.repository, args.head_repository, args.base_ref)
+        output = f"needs_server_perf={str(performance).lower()}\n"
+    else:
+        cpp, python, heavy, reason = classify(root, args.event, args.base, args.head,
+                               args.repository, args.head_repository, args.base_ref)
+        output = (f"needs_cpp={str(cpp).lower()}\nneeds_python={str(python).lower()}\n"
+                  f"needs_heavy={str(heavy).lower()}\nheavy_reason={reason}\n")
     print(output, end="")
     if args.output:
         with args.output.open("a", encoding="utf-8") as stream:

@@ -1,6 +1,9 @@
 #include "debug/WorldGenViewer.h"
 #include "core/Log.h"
+#include "core/StrictNumeric.h"
 #include "luminumbra_common/world/LayerGraph.h"
+#include "rendering/RenderPipeline.h"
+#include <cstddef>
 #include <glm/glm.hpp>
 #include <imgui.h>
 #include <nlohmann/json.hpp>
@@ -17,8 +20,9 @@ WorldGenViewer::WorldGenViewer() {
     m_params = Systems::TerrainGenParams();
     snprintf(m_seed_buf, sizeof(m_seed_buf), "%d", m_seed);
 
-    // Prepare pixel buffer and OpenGL texture for the preview
-    m_pixelBuffer.resize(m_textureSize * m_textureSize * 3);
+    // The fixed 512x512 RGB preview contains at most 786432 bytes.
+    m_pixelBuffer.resize(static_cast<std::size_t>(m_textureSize) *
+                         static_cast<std::size_t>(m_textureSize) * 3u);
     glGenTextures(1, &m_textureID);
     glBindTexture(GL_TEXTURE_2D, m_textureID);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -49,22 +53,13 @@ void WorldGenViewer::RecreateWorldSystem() {
         std::make_unique<Systems::SHIELD_WorldSystem>(nullptr, nullptr, m_params, m_seed);
 }
 
-void WorldGenViewer::UpdateAndRender(bool& is_open,
-                                     Systems::SHIELD_WorldSystem* main_world_system) {
-    if (!is_open)
-        return;
-
+void WorldGenViewer::DrawContents(Systems::SHIELD_WorldSystem* main_world_system,
+                                  Rendering::RenderPipeline& pipeline) {
     // Re-create the world system if parameters have changed, then regenerate the texture.
     if (m_paramsChanged) {
         RecreateWorldSystem();
         RegenerateTexture();
         m_paramsChanged = false;
-    }
-
-    ImGui::SetNextWindowSize(ImVec2(550, 750), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("SHIELD Generator Inspector", &is_open)) {
-        ImGui::End();
-        return;
     }
 
     // --- Preview Section ---
@@ -83,19 +78,27 @@ void WorldGenViewer::UpdateAndRender(bool& is_open,
     // --- Parameter Section ---
     if (ImGui::CollapsingHeader("Generator Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (ImGui::InputText(
-                "Seed", m_seed_buf, sizeof(m_seed_buf), ImGuiInputTextFlags_CharsDecimal)) {
-            m_seed = std::atoi(m_seed_buf);
+                "Seed", m_seed_buf, sizeof(m_seed_buf), ImGuiInputTextFlags_CharsDecimal) &&
+            Core::ParseNumber(m_seed_buf, m_seed)) {
             m_paramsChanged = true;
         }
 
-        if (ImGui::Button("Apply to World & Regenerate")) {
+        ImGui::BeginDisabled(!main_world_system);
+        if (ImGui::Button("Apply & Regenerate")) {
             if (main_world_system) {
                 LUMINUMBRA_CORE_INFO("Applying new generator settings to the world.");
+                pipeline.prepare_world_swap();
                 main_world_system->set_params(m_params);
                 main_world_system->set_seed(m_seed);
                 main_world_system->regenerate_all_chunks(nullptr); // Pass physics system if needed
+                // The swap retires old far terrain even when settings are unchanged;
+                // restore the live world's waterfall geometry and spray afterward.
+                pipeline.prepare_waterfalls(*main_world_system);
             }
         }
+        ImGui::EndDisabled();
+        if (!main_world_system)
+            ImGui::TextDisabled("Live application requires an ordinary local world");
     }
 
     if (ImGui::CollapsingHeader("Artifact Layers", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -154,8 +157,6 @@ void WorldGenViewer::UpdateAndRender(bool& is_open,
     if (m_graphEnabled) {
         RenderLayerGraphPanel();
     }
-
-    ImGui::End();
 }
 
 void WorldGenViewer::RenderLayerGraphPanel() {
@@ -261,7 +262,7 @@ void WorldGenViewer::RegenerateTexture() {
             }
 
             // Write to the pixel buffer
-            int index = (y * m_textureSize + x) * 3;
+            const auto index = static_cast<std::size_t>((y * m_textureSize + x) * 3);
             m_pixelBuffer[index] = r;
             m_pixelBuffer[index + 1] = g;
             m_pixelBuffer[index + 2] = b;

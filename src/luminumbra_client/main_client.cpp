@@ -17,14 +17,22 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/CaveFlourishes.h"
 #include "app/ClientAppContext.h"
 #include "app/CrashHandler.h"
+#include "app/CreatureBodyAttachment.h"
 #include "app/DebugOverlays.h"
+#include "app/FarmSpeciesCache.h"
+#include "app/FrameAttribution.h"
 #include "app/FrameAudio.h"
 #include "app/GameAssets.h"
+#include "app/GraphicsSessionOverrides.h"
+#include "app/GraphicsStartup.h"
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
+#include "app/RegisterDeveloperWidgets.h"
 #include "app/RenderBenchmarkReport.h"
+#include "app/RenderConfiguration.h"
+#include "app/RenderWorkload.h"
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
 #include "app/SessionExit.h"
@@ -36,14 +44,26 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "audio/NullAudioManager.h"
 #include "core/BenchmarkPose.h"
 #include "core/Debug.h"
+#include "core/EngineVersion.h"
+#include "core/FrameLimiter.h"
 #include "core/GameState.h"
+#include "core/HardwareInfo.h"
 #include "core/IsolationConfig.h" // ScenarioHarness::ParseIsolationConfig (render-only layer isolation)
 #include "core/Log.h"
 #include "core/NvmlSampler.h" //  optional GPU power/clock sampling
+#include "core/PresentationClock.h"
+#include "core/Profiler.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "core/ScenarioRunner.h"
+#include "core/StrictNumeric.h"
+#include "core/TimelapseVista.h"
 #include "debug/DebugCamera.h" // deterministic feature locator (--debug-goto cave|doline)
+#include "debug/DeveloperConsole.h"
+#include "debug/DeveloperLogAttachment.h"
 #include "debug/WorldGenViewer.h"
+#include "debug/widgets/DeveloperWidgetUi.h"
+#include "debug/widgets/PassiveDeveloperWidgets.h"
+#include "debug/widgets/RenderControlWidgets.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" // species id -> display name for the codex/discovery HUD
 #include "luminumbra_common/ai/EcologyTuningConfig.h" //  resolve sim.ecology brain tuning
 #include "luminumbra_common/ai/SimTuningConfig.h" // full-control: resolve per-system creature tuning
@@ -64,14 +84,20 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/components/TerritoryComponents.h" // home-range homing
 #include "luminumbra_common/components/ThirstComponents.h" // ambient-wildlife thirst + water holes
 #include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h" // user.* video/audio/controls settings
+#include "luminumbra_common/core/WaterAttribution.h"
 #include "luminumbra_common/game/CodexView.h" // pure presentation model for the codex browse screen
 #include "luminumbra_common/game/Objectives.h" // progression goals surfaced on the HUD
 #include "luminumbra_common/game/PhotoMode.h" // photo-capture feature: photo-mode capture loop (read-only observer)
 #include "luminumbra_common/network/NetworkLoopbackAuthority.h"
+#include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
+#include "luminumbra_common/persistence/SavedJsonAdmission.h"
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h" // Aether-field sampling.
 #include "luminumbra_common/systems/CreatureProcgen.h" // genome -> body-proportion build (procedural silhouette)
 #include "luminumbra_common/systems/FarmingSystem.h" //  MakePlantFromSpecies + SpeciesRegistry
@@ -89,28 +115,41 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "nlohmann/json.hpp"
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
+#include "rendering/CaptureManifestLive.h"
+#include "rendering/CaptureVerdict.h"
 #include "rendering/ExposureModel.h" //  rendering: lens EV -> render exposure multiplier
 #include "rendering/FarLodSystem.h"
+#include "rendering/FarWorldDiagnostics.h"
+#include "rendering/FarWorldSelection.h"
 #include "rendering/FoliageSurface.h" // Rendering::FoliageScatterContext / FoliageSurfaceQuery
 #include "rendering/FrameHealth.h" // auto frame-health anomaly verdict (black/unlit/blown), render-only
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
-#include "rendering/GlDebugOutput.h" // KHR_debug callback + debug groups/labels (env-gated LUMIN_GL_DEBUG)
+#include "rendering/GlDebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "rendering/ImpostorBake.h"  //  far-field tree impostor atlas bake (render-only)
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
-#include "rendering/PixelIo.h"       // Rendering::WritePixelBufferPpm (capture artifact writer)
+#include "rendering/LiveStrikeComposer.h"
+#include "rendering/LiveStrikeVisibility.h"
+#include "rendering/PixelIo.h" // Rendering::WritePixelBufferPpm (capture artifact writer)
+#include "rendering/ProgramBinaryCache.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/SceneSurvey.h" // survey: autonomous tour+screenshot of world POIs (render-only)
 #include "rendering/ScentFieldRenderMirror.h" // one-way scent snapshot for the ground decal
 #include "rendering/Shader.h"
 #include "rendering/SnowCoverModel.h" // Render-only snow cover.
 #include "rendering/TreeImpostorPolicy.h"
+#include "rendering/UploadBudget.h"
 #include "rendering/WeatherRenderBridge.h" // Live weather bridge.
 #include "rendering/WorldLoadingVisualizer.h"
+#include "rendering/passes/DebugViewPass.h"
 #include "rendering/passes/ParticlePass.h"     //  EmitterDescriptor + accessor type
 #include "rendering/passes/PlantProcgenPass.h" //  render-only procedural plant bake (flag-gated)
 #include "rendering/passes/WaterPass.h"
+#include "ui/GraphicsSettingsState.h"
 #include "ui/Rml_UIManager.h"
+#include "ui/core/UIDataStream.h"
 #include "ui/core/UIHotReload.h"
+#include "world/WorldEntry.h"
+#include "world/WorldPresentation.h"
 #include "world/WorldgenOverride.h"
 #include "world/WorldgenPreview.h"
 #include <algorithm>
@@ -122,6 +161,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -132,7 +172,10 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
+#include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -223,7 +266,7 @@ static std::string KeyDisplayLabel(int key) {
 // the cheap half). Capture/scenario runs compute synchronously so frame-1
 // content is unchanged. TEARDOWN CONTRACT: the job's callbacks hold a raw
 // SHIELD_WorldSystem* — every world transition (CreateWorld / session reset)
-// MUST DrainWorldDressing first, exactly like DrainBackgroundWorldScan above.
+// MUST wait for the dressing job first; discard its results only after adoption.
 struct WorldDressingPending {
     const void* world = nullptr; // identity guard: consume only for the world computed
     Luminumbra::Client::WorldDressingResult result;
@@ -247,35 +290,12 @@ static void DrainWorldDressing(Luminumbra::JobSystem& jobs,
     worldDressing.reset();
 }
 
-//  give any creature that still lacks a Jolt body (e.g. an offspring just born in the
-// sim) a deterministic avatar character so the GameSession physics bridge drives it and it
-// COLLIDES with the terrain instead of walking through mountains. Amortized (a few per frame)
-// so a birth  spikes the frame. Render/demo-only.
-void AttachMissingCreatureBodies(Luminumbra::Systems::PhysicsSystem* phys,
-                                 entt::registry& reg,
-                                 int maxPerFrame = 4) {
-    if (!phys)
-        return;
-    int made = 0;
-    auto view = reg.view<const Luminumbra::Components::CreatureComponent,
-                         const Luminumbra::Components::TransformComponent>();
-    for (auto e : view) {
-        if (made >= maxPerFrame)
-            break;
-        if (reg.all_of<Luminumbra::Components::CreaturePhysicsComponent>(e))
-            continue;
-        const auto& tf = view.get<const Luminumbra::Components::TransformComponent>(e);
-        const std::size_t idx = phys->create_avatar_character(
-            glm::vec3(tf.position.x, tf.position.y + 1.0f, tf.position.z));
-        reg.emplace<Luminumbra::Components::CreaturePhysicsComponent>(e, idx);
-        ++made;
-    }
-}
-
 struct ClientRuntimeState {
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     std::unique_ptr<Luminumbra::Client::PlayerController> playerController;
+    std::unique_ptr<Luminumbra::Rendering::CaptureVerdict> capture_verdict;
     ClientAppContext app;
+    Luminumbra::Client::CreatureBodyAttachmentCursor creatureBodyAttachmentCursor;
     luminumbra::core::SystemConfig systemConfig;
     std::shared_ptr<WorldDressingPending> worldDressing;
     Luminumbra::JobHandle worldDressingHandle;
@@ -291,14 +311,6 @@ struct ClientRuntimeState {
 constexpr double kResizeDebounceSeconds = 0.12;
 
 using Luminumbra::Client::ScenarioHarness::WindowMode;
-
-// Exit code for a `--scenario` request against a binary compiled WITHOUT the
-// QA harness (the shipping luminumbra_client_app). Distinct from the scenario
-// exit codes the harness itself uses (2 = scenario failed, 3 = memory
-// watermark exceeded, 4 = readiness timeout, 5 = window closed before the
-// timed run completed) so a gate script pointed at the wrong binary fails
-// loudly and unambiguously. Scenario runs belong to luminumbra_client_qa_app.
-constexpr int kExitScenarioUnavailable = 6;
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 static void ConsumeWorldDressing(ClientAppContext& g_app,
@@ -511,7 +523,9 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 if (phys) {
                     const std::size_t idx = phys->create_avatar_character(
                         glm::vec3(c.position.x, c.position.y, c.position.z));
-                    reg.emplace<Luminumbra::Components::CreaturePhysicsComponent>(e, idx);
+                    if (idx != Luminumbra::Systems::PhysicsSystem::kInvalidAvatar) {
+                        reg.emplace<Luminumbra::Components::CreaturePhysicsComponent>(e, idx);
+                    }
                 }
                 ++pend.creatures_spawned;
             }
@@ -746,7 +760,9 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     if (phys) {
                         const std::size_t idx =
                             phys->create_avatar_character(glm::vec3(cx, cy, cz));
-                        reg.emplace<Luminumbra::Components::CreaturePhysicsComponent>(e, idx);
+                        if (idx != Luminumbra::Systems::PhysicsSystem::kInvalidAvatar) {
+                            reg.emplace<Luminumbra::Components::CreaturePhysicsComponent>(e, idx);
+                        }
                     }
                 };
                 if (g_app.capture.timelapse_calm) {
@@ -787,7 +803,8 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 const float x0 = anchor.x - N * sp * 0.5f, z0 = anchor.z - N * sp * 0.5f;
                 for (int iz = 0; iz < N; ++iz)
                     for (int ix = 0; ix < N; ++ix) {
-                        const float cx = x0 + ix * sp, cz = z0 + iz * sp;
+                        const float cx = x0 + static_cast<float>(ix) * sp,
+                                    cz = z0 + static_cast<float>(iz) * sp;
                         const auto e = reg.create();
                         auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
                         tf.position = Luminumbra::Vec3(cx, terr(cx, cz), cz);
@@ -811,32 +828,108 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-static void CaptureTimelapseFrame(ClientAppContext& g_app,
+static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                   GLFWwindow* window,
                                   GameState currentState,
+                                  bool presentation_ready,
                                   Luminumbra::world::GameSession* gameSession,
                                   Luminumbra::Rendering::RenderPipeline& renderPipeline,
+                                  const luminumbra::core::ResolvedGraphics& graphics,
                                   ProcgenPlantState& g_procgen) {
+    auto* const capture_verdict = g_app.capture.verdict;
     // --timelapse: dump the rendered frame, then fast-forward sim-time (+ the day clock)
     // for the next one. Pair with --no-ui so no overlay is baked into the frame.
     if (g_app.capture.timelapse_frames > 0 && currentState == GameState::IN_GAME && gameSession) {
-        if (g_app.capture.timelapse_settle < kTimelapseSettleFrames) {
+        // --timelapse-settle frames still render after the gate reports ready.
+        if (presentation_ready &&
+            g_app.capture.timelapse_settle < g_app.capture.timelapse_settle_frames) {
+            ++g_app.capture.timelapse_settle;
+            presentation_ready = false;
+        }
+        if (!presentation_ready) {
             renderPipeline.set_time_of_day(
                 g_app.capture.timelapse_tod); // settle at the start time-of-day
-            ++g_app.capture.timelapse_settle; // let the world stream/settle before frame 0
+            // The shared gate owns settling; keep the capture clock at frame zero.
         } else {
             int vw = 0, vh = 0;
             glfwGetFramebufferSize(window, &vw, &vh);
-            if (vw > 0 && vh > 0) {
-                std::vector<unsigned char> px(static_cast<std::size_t>(vw) *
-                                              static_cast<std::size_t>(vh) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+            std::size_t pixel_bytes = 0;
+            if (Luminumbra::Rendering::CapturePixelBytes(vw, vh, 3, pixel_bytes)) {
                 char nm[32];
                 std::snprintf(nm, sizeof(nm), "frame_%04d.ppm", g_app.capture.timelapse_captured);
-                if (WritePixelBufferPpm(g_app.capture.timelapse_dir / nm, vw, vh, px))
-                    ++g_app.capture.timelapse_captured;
+                const auto capture_observation =
+                    Luminumbra::Rendering::ObserveCaptureManifest(*gameSession,
+                                                                  renderPipeline,
+                                                                  vw,
+                                                                  vh,
+                                                                  graphics,
+                                                                  g_app.overlay.wireframe_mode,
+                                                                  g_app.overlay.imgui_enabled);
+                const bool captured = Luminumbra::Rendering::WithCaptureManifest(
+                    g_app.capture.timelapse_dir / nm, capture_observation, [&] {
+                        std::vector<unsigned char> px(pixel_bytes);
+                        glReadBuffer(GL_BACK);
+                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                        glReadPixels(0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+                        if (glGetError() != GL_NO_ERROR ||
+                            !WritePixelBufferPpm(g_app.capture.timelapse_dir / nm, vw, vh, px))
+                            return false;
+                        if (capture_verdict) {
+                            const auto health =
+                                Luminumbra::Rendering::AnalyzeFrameHealth(vw, vh, px);
+                            if (!health.ok) {
+                                capture_verdict->mark_unmeasured("frame health readback invalid");
+                                return false;
+                            }
+                            const auto& clouds = renderPipeline.get_cloud_state();
+                            Luminumbra::Rendering::CaptureVerdictFrame metrics{
+                                .simulation_tick = gameSession->GetSimulationTickCount(),
+                                .sun_elevation_degrees =
+                                    glm::degrees(renderPipeline.get_sun_elevation_rad()),
+                                .moon_illumination = renderPipeline.get_moon_illumination(),
+                                .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
+                                .mean_display_luma = health.mean_luminance * 255.0,
+                                .ground_band_luma = health.ground_band_mean_luminance * 255.0,
+                                .frame_health = health.verdict,
+                                .defects = health.defects};
+                            metrics.sky_band_luma = health.sky_band_mean_luminance * 255.0;
+                            const double pitch = std::asin(std::clamp(
+                                static_cast<double>(capture_observation.forward[1]), -1.0, 1.0));
+                            const double horizon_row = Luminumbra::Rendering::HorizonRowFromTop(
+                                vh,
+                                glm::radians(
+                                    static_cast<double>(capture_observation.vertical_fov_degrees)),
+                                pitch);
+                            const auto glow =
+                                Luminumbra::Rendering::MeasureHorizonGlow(px, vw, vh, horizon_row);
+                            const auto row_step = Luminumbra::Rendering::MeasureHorizonRowStep(
+                                px, vw, vh, horizon_row);
+                            metrics.set_horizon_band(vw, vh, glow, row_step);
+                            const glm::vec3 eye(capture_observation.position[0],
+                                                capture_observation.position[1],
+                                                capture_observation.position[2]);
+                            const auto water = renderPipeline.measure_water_horizon(eye);
+                            metrics.water_mesh_horizon = water;
+                            metrics.set_rendered_weather(
+                                renderPipeline.get_weather_state(),
+                                renderPipeline.get_weather_type(),
+                                renderPipeline.get_weather_intensity(),
+                                renderPipeline.live_precipitation_particle_count());
+                            if (!capture_verdict->append(metrics)) {
+                                return false;
+                            }
+                            if (water.unaudited_chunks != 0) {
+                                capture_verdict->mark_unmeasured("water mesh audit incomplete");
+                                return false;
+                            }
+                        }
+                        return true;
+                    });
+                if (!captured)
+                    return false;
+                ++g_app.capture.timelapse_captured;
+            } else {
+                return false;
             }
             if (g_app.capture.timelapse_captured >= g_app.capture.timelapse_frames) {
                 LUMINUMBRA_CORE_INFO("Timelapse: captured {} frames -> {}",
@@ -987,6 +1080,19 @@ static void CaptureTimelapseFrame(ClientAppContext& g_app,
             }
         }
     }
+    return true;
+}
+
+// Fixed capture windows must not depend on worker scheduling. Complete
+// preparation also bypasses the synchronous fallback's four-column cap.
+static bool CompleteFoliagePreparation(const ClientAppContext& app,
+                                       const RuntimeScenarioConfig& scenario_config,
+                                       bool photo_mode_active) {
+    const auto& capture = app.capture;
+    return (scenario_config.active() && !capture.play_paths) || capture.scene_active ||
+           !capture.render_benchmark_path.empty() || capture.frame_scan_active ||
+           capture.render_parity_active || capture.timelapse_frames > 0 || capture.survey_active ||
+           photo_mode_active;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -996,6 +1102,7 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                                  Luminumbra::Rendering::Camera* g_camera,
                                  Luminumbra::world::GameSession* gameSession,
                                  Luminumbra::Rendering::RenderPipeline& renderPipeline,
+                                 bool photo_mode_active,
                                  double& rb_scatter_ms,
                                  double& rb_foliage_ms) {
     // FOLIAGE in normal play: the GPU grass scatter was previously only
@@ -1007,15 +1114,9 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
         auto* fol_ws = gameSession->GetWorldSystem();
         if (fol_ws != nullptr && g_camera) {
             if (!g_app.foliage.loaded) {
+                const bool grass_enabled = foliage->enabled();
                 foliage->load_scatter_set(root_dir / "data/common/foliage/scatter_set.json");
-                // Grass overhaul: concentrate the instance budget into a DENSE NEAR
-                // carpet (detail-near, texture-far — the AAA approach) instead of a
-                // thin scatter spread to 210 m. The global instance cap
-                // redistributes nearest-first, so a tighter fade makes the near
-                // field a believable carpet instead of sparse lit slivers over bare
-                // ground..
-                foliage->set_fade_distances(48.0f, 92.0f);
-                foliage->set_density_scale(1.6f);
+                foliage->set_enabled(grass_enabled);
                 g_app.foliage.loaded = true;
             }
             // skip the foliage CPU readback (a ~5 ms sync
@@ -1025,6 +1126,9 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
             // (every gate, incl. FoliageInstancing's foliage_visual_smoke)
             // KEEPS the readback so instance_hash/coverage stay exact.
             foliage->set_readback_enabled(scenario_config.active() && !g_app.capture.play_paths);
+            // Only the foliage qualification scenario consumes uploaded-input evidence.
+            foliage->set_evidence_enabled(scenario_config.foliage_visual_smoke() &&
+                                          !g_app.capture.play_paths);
             glm::vec2 wind_xz(0.0f, 0.0f);
             if (auto* wind = gameSession->GetWindFieldSystem()) {
                 const Luminumbra::Vec2 w = wind->SampleWind(Luminumbra::Vec3(
@@ -1043,7 +1147,7 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
             // foliage stays camera-responsive. Gated OFF while any scenario is
             // active so every gate rebuilds byte-exact (mirrors the readback gating
             // above) — zero gate/determinism impact.
-            const auto& fol_renderable = fol_ws->get_renderable_chunks();
+            const auto& fol_renderable = fol_ws->renderable_chunks_view();
             std::uint64_t scatter_sig = fol_renderable.size();
             for (const Luminumbra::Chunk* chunk : fol_renderable) {
                 if (chunk == nullptr) {
@@ -1128,15 +1232,59 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                                 std::chrono::steady_clock::now() - _rb_scatter_t0)
                                 .count();                             //
             const auto _rb_fol_t0 = std::chrono::steady_clock::now(); //
-            foliage->rebuild_instances(chunk_scatter,
-                                       &Luminumbra::Rendering::FoliageSurfaceQuery,
-                                       &fol_ctx,
-                                       g_camera->Position);
+            const bool complete =
+                CompleteFoliagePreparation(g_app, scenario_config, photo_mode_active);
+            foliage->rebuild_instances(
+                chunk_scatter,
+                &Luminumbra::Rendering::FoliageSurfaceQuery,
+                &fol_ctx,
+                g_camera->Position,
+                complete ? Luminumbra::Rendering::FoliagePass::Preparation::Complete
+                         : Luminumbra::Rendering::FoliagePass::Preparation::Deferred);
             rb_foliage_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - _rb_fol_t0)
                                 .count(); //
         }
     }
+}
+
+// Entry/capture only: the local query visits at most (2 * 12 + 1)^2 columns.
+// No world-store traversal or allocation is added to the simulation tick path.
+static Luminumbra::Client::WorldPresentationReadiness
+ObserveWorldPresentation(const Luminumbra::Systems::SHIELD_WorldSystem& world,
+                         const Luminumbra::Rendering::RenderPipeline& pipeline,
+                         const Luminumbra::Vec3& position,
+                         int radius,
+                         bool water_prepared) {
+    const auto coverage = world.get_camera_local_coverage_stats(position, radius);
+    const auto& streaming = world.get_streaming_telemetry_stats();
+    const auto& uploads = pipeline.get_last_mesh_upload_stats();
+    // Not `far`: <windows.h> defines `far` (and `near`) as empty macros.
+    const auto far_world = pipeline.far_world_reporting_state();
+    bool horizon = far_world.coverage_settled;
+    if (far_world.selection.effective == Luminumbra::Rendering::FarWorldMode::Legacy) {
+        if (!far_world.selection.advance) {
+            horizon = true; // Explicitly disabled optional far terrain.
+        } else if (const auto* legacy = pipeline.legacy_far_compatibility()) {
+            const auto& diagnostic = legacy->coverage_diagnostics();
+            horizon = diagnostic.enabled && diagnostic.wanted > 0 && diagnostic.missing == 0 &&
+                      diagnostic.stale == 0 && diagnostic.pending == 0 &&
+                      diagnostic.resident == diagnostic.wanted;
+        }
+    }
+    const auto* foliage = pipeline.foliage();
+    return {.terrain = Luminumbra::Client::NearTerrainPrepared(coverage.expected_surface_chunks,
+                                                               coverage.ready_surface_chunks,
+                                                               coverage.pending_lod_chunks,
+                                                               coverage.lod_unknown_chunks) &&
+                       uploads.terrain_uploads_deferred == 0,
+            .horizon = horizon,
+            .water = Luminumbra::Client::InitialWaterPrepared(water_prepared,
+                                                              uploads.water_uploads_deferred),
+            .foliage = !foliage || !foliage->enabled() ||
+                       (foliage->archetype_count() > 0 && !foliage->build_pending()),
+            .uploads = pipeline.render_uploads_settled(),
+            .streaming = streaming.quiescent()};
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -1150,7 +1298,11 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                               Luminumbra::Client::IAudioManager* audioManager,
                               Luminumbra::world::GameSession* gameSession,
                               Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                              ProcgenPlantState& g_procgen) {
+                              ProcgenPlantState& g_procgen,
+                              const UiInputRouter& inputRouter,
+                              double frame_seconds) {
+    if (!inputRouter.GameplayAllowed())
+        return;
     // ---  : player FARMING verbs (F/G/H/J) ---
     // Plant / water / fertilize / harvest the plant nearest the player's aim point,
     // via the deterministic FarmingSystem verbs (FarmingController). Edge-triggered
@@ -1159,27 +1311,38 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     // keys).
     if (g_playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
         !g_app.hud.paused && gameSession && g_camera) {
-        if (!g_app.hud.farmSpeciesLoaded) {
-            std::vector<std::string> ferr;
-            g_app.hud.farmSpecies.LoadFromDirectory(root_dir / "data/common/foliage/species", ferr);
-            g_app.hud.farmSpeciesLoaded = true;
+        if (g_app.hud.farmSpecies.NeedsUpdate(frame_seconds)) {
+            const auto species_update = g_app.hud.farmSpecies.Update(
+                frame_seconds, root_dir / "data/common/foliage/species");
+            using SpeciesUpdate = Luminumbra::Client::App::FarmSpeciesCache::UpdateResult;
+            if (species_update != SpeciesUpdate::Unchanged) {
+                for (const auto& error : g_app.hud.farmSpecies.diagnostics())
+                    LUMINUMBRA_CORE_WARN("Farm species: {}", error);
+                if (species_update == SpeciesUpdate::Recovered)
+                    LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
+            }
         }
         // V cycles the selected species to plant (data-driven; oak/wheat/...).
         {
-            const bool fv_now = glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS;
+            const bool fv_now = inputRouter.GameplayKeyAllowed(GLFW_KEY_V) &&
+                                glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS;
             const std::size_t n = g_app.hud.farmSpecies.all().size();
             if (fv_now && !g_app.interactions.farmCycleSpecies && n > 0) {
                 g_app.hud.farmSelectedSpecies =
                     (g_app.hud.farmSelectedSpecies + 1) % static_cast<int>(n);
                 if (audioManager)
                     audioManager->PlayOneShot2D("ui_button_click");
-                LUMINUMBRA_CORE_INFO("Farm: selected species '{}'",
-                                     g_app.hud.farmSpecies.all()[g_app.hud.farmSelectedSpecies].id);
+                LUMINUMBRA_CORE_INFO(
+                    "Farm: selected species '{}'",
+                    g_app.hud.farmSpecies
+                        .all()[static_cast<std::size_t>(g_app.hud.farmSelectedSpecies)]
+                        .id);
             }
             g_app.interactions.farmCycleSpecies = fv_now;
         }
         auto farmEdge = [&](Luminumbra::Client::InputAction a, bool& prev) {
-            const bool now = glfwGetKey(window, g_playerController->key(a)) == GLFW_PRESS;
+            const bool now = inputRouter.GameplayKeyAllowed(g_playerController->key(a)) &&
+                             glfwGetKey(window, g_playerController->key(a)) == GLFW_PRESS;
             const bool fired = now && !prev;
             prev = now;
             return fired;
@@ -1266,8 +1429,10 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     // unaffected (gates never press R/T).
     if (g_playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
         !g_app.hud.paused && gameSession && g_camera && gameSession->GetWorldSystem()) {
-        const bool dig_now = glfwGetKey(window, GLFW_KEY_R) == GLFW_PRESS;
-        const bool fill_now = glfwGetKey(window, GLFW_KEY_T) == GLFW_PRESS;
+        const bool dig_now = inputRouter.GameplayKeyAllowed(GLFW_KEY_R) &&
+                             glfwGetKey(window, GLFW_KEY_R) == GLFW_PRESS;
+        const bool fill_now = inputRouter.GameplayKeyAllowed(GLFW_KEY_T) &&
+                              glfwGetKey(window, GLFW_KEY_T) == GLFW_PRESS;
         const bool dig_fired = dig_now && !g_app.interactions.terraformDig;
         g_app.interactions.terraformDig = dig_now;
         const bool fill_fired = fill_now && !g_app.interactions.terraformFill;
@@ -1337,6 +1502,36 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
 // Grandfathered monolith: main() currently scores 1281 against the gate's 250 threshold.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 int main(int argc, char* argv[]) {
+    if (luminumbra::core::PrintEngineVersionIfRequested(
+            argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
+        return 0;
+    }
+    // After --version (which runs nothing), a --verdict-out run replaces any stale verdict
+    // before ANY admission or option check,
+    // so every later refusal (temporal, path, benchmark, camera, scene or capture options)
+    // leaves a complete, unmeasured verdict rather than a previous run's pass. Only a
+    // missing path refuses first. The logger is not initialized yet, so report on stderr.
+    const std::string verdict_out_arg = GetCommandLineOption(argc, argv, "--verdict-out", "");
+    const std::filesystem::path verdict_out = Luminumbra::Filesystem::PathFromUtf8(verdict_out_arg);
+    const bool verdict_requested = HasCommandLineOption(argc, argv, "--verdict-out");
+    const auto verdict_mode = GetCommandLineOption(argc, argv, "--survey", "").empty()
+                                  ? Luminumbra::Rendering::CaptureVerdictMode::Timelapse
+                                  : Luminumbra::Rendering::CaptureVerdictMode::Survey;
+    if (verdict_requested) {
+        if (verdict_out.empty() || verdict_out_arg.starts_with("--")) {
+            std::fprintf(stderr, "--verdict-out requires a path\n");
+            return 2;
+        }
+        if (!Luminumbra::Rendering::CaptureVerdict::WriteJson(
+                verdict_out,
+                Luminumbra::Rendering::CaptureVerdict::IncompleteRunJson(verdict_mode))) {
+            std::fprintf(stderr,
+                         "Cannot initialize capture verdict at %s\n",
+                         Luminumbra::Filesystem::GenericUtf8PathString(verdict_out).c_str());
+            return 2;
+        }
+    }
+    const auto benchmark_process_start = std::chrono::steady_clock::now();
     ClientRuntimeState runtime;
     auto& g_camera = runtime.camera;
     auto& g_playerController = runtime.playerController;
@@ -1349,16 +1544,56 @@ int main(int argc, char* argv[]) {
     auto& g_loading_visualizer = runtime.loadingVisualizer;
     auto& g_windowState = runtime.windowState;
 
+    // Temporal refusal precedes even logger/output initialization. The same
+    // side-effect-free admission is also used by both public startup parsers.
+    try {
+        (void)ParseTemporalAuditRuntimeOptions(argc, argv);
+    } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr, "Temporal admission refused: %s\n", error.what());
+        return 2;
+    }
     Log::Init();
-    std::filesystem::path root_dir = ResolveRuntimeRoot(argc > 0 ? argv[0] : nullptr);
+    Luminumbra::Client::Debug::DeveloperConsole developerConsole;
+    Luminumbra::Client::Debug::DeveloperLogAttachment developerLogAttachment(
+        developerConsole.Log());
+    UiInputRouter uiInputRouter;
+    RuntimePathOptions path_options;
+    std::filesystem::path root_dir;
+    try {
+        path_options = ParseRuntimePathOptions(argc, argv);
+        root_dir = ResolveRuntimeRoot(argc > 0 ? argv[0] : nullptr, path_options.runtime_root);
+    } catch (const std::exception& error) {
+        LUMINUMBRA_CORE_ERROR("{}", error.what());
+        return 2;
+    }
     std::string root_path_str = RuntimeRootString(root_dir);
     LUMINUMBRA_CORE_INFO("Runtime root: {}", root_path_str);
 
-    RuntimeScenarioConfig scenario_config = ParseRuntimeScenarioConfig(argc, argv, root_dir);
+    const bool benchmark_v4 =
+        GetCommandLineOption(argc, argv, "--render-benchmark-schema", "v2") == "v4";
+    if (benchmark_v4) {
+        try {
+            if (HasCommandLineOption(argc, argv, "--scene-config"))
+                throw std::invalid_argument("schema v4 refuses --scene-config; the workload owns "
+                                            "scene configuration");
+            Luminumbra::Filesystem::capture_content_paths().enable(root_dir);
+        } catch (const std::exception& error) {
+            LUMINUMBRA_CORE_ERROR("Render benchmark content refused: {}", error.what());
+            return 2;
+        }
+    }
+    RuntimeScenarioConfig scenario_config;
+    try {
+        scenario_config = ParseRuntimeScenarioConfig(argc, argv, root_dir);
+    } catch (const std::invalid_argument& error) {
+        LUMINUMBRA_CORE_ERROR("{}", error.what());
+        return 2;
+    }
+    if (scenario_config.temporal_audit) {
+        Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
+    }
     std::string override_error;
-    if (!scenario_config.systems_config_path.empty() ||
-        HasCommandLineFlag(argc, argv, "--systems-config") ||
-        HasCommandLineFlag(argc, argv, "--systems-config=")) {
+    if (HasCommandLineOption(argc, argv, "--systems-config")) {
         luminumbra::core::SystemConfig config;
         if (!luminumbra::core::SystemConfig::TryLoadFromFile(
                 scenario_config.systems_config_path, config, override_error)) {
@@ -1367,9 +1602,7 @@ int main(int argc, char* argv[]) {
         }
         scenario_config.systems_config_override = std::move(config);
     }
-    if (!scenario_config.preset_json_path.empty() ||
-        HasCommandLineFlag(argc, argv, "--preset-json") ||
-        HasCommandLineFlag(argc, argv, "--preset-json=")) {
+    if (HasCommandLineOption(argc, argv, "--preset-json")) {
         std::string json_text;
         if (!Luminumbra::world::LoadTerrainPresetOverride(
                 scenario_config.preset_json_path, root_dir / "data", json_text, override_error)) {
@@ -1378,11 +1611,16 @@ int main(int argc, char* argv[]) {
         }
         scenario_config.preset_json_override = std::move(json_text);
     }
-#if !defined(LUMINUMBRA_QA_RUNNER)
-    // The shipping client does not compile the QA scenario harness (no
-    // CreateScenarioRunner is linked). Refuse `--scenario` up front, before any
-    // window/GL work, with the dedicated availability exit code.
-    if (scenario_config.active()) {
+    const ScenarioRunnerFactory scenario_runner_factory = GetScenarioRunnerFactory();
+    // Refuse unavailable scenarios before any window/GL work.
+    if (scenario_config.active() && !scenario_runner_factory) {
+        // Exit code for a `--scenario` request against a binary compiled WITHOUT the
+        // QA harness (the shipping luminumbra_client_app). Distinct from the scenario
+        // exit codes the harness itself uses (2 = scenario failed, 3 = memory
+        // watermark exceeded, 4 = readiness timeout, 5 = window closed before the
+        // timed run completed) so a gate script pointed at the wrong binary fails
+        // loudly and unambiguously. Scenario runs belong to luminumbra_client_qa_app.
+        constexpr int kExitScenarioUnavailable = 6;
         LUMINUMBRA_CORE_ERROR("--scenario '{}' requested but this binary was built without the QA "
                               "scenario harness. Use luminumbra_client_qa_app for scenario runs.",
                               scenario_config.scenario);
@@ -1392,7 +1630,6 @@ int main(int argc, char* argv[]) {
                      kExitScenarioUnavailable);
         return kExitScenarioUnavailable;
     }
-#endif
     RuntimeStateRecorder runtime_state_recorder(scenario_config, g_camera);
     InstallRuntimeCrashHandler(runtime_state_recorder);
     std::unique_ptr<HangWatchdog> hang_watchdog;
@@ -1415,7 +1652,11 @@ int main(int argc, char* argv[]) {
             scenario_config.hang_watchdog_seconds,
             scenario_config.crash_dir.string());
     }
-    g_app.overlay.imgui_enabled = !scenario_config.no_ui;
+    g_app.overlay.imgui_enabled = g_app.capture.feature_policy.Apply({}, scenario_config.no_ui).ui;
+    g_app.scenario_active = scenario_config.active();
+    if (scenario_config.temporal_audit) {
+        scenario_config.capture_heartbeat = &MainLoopHeartbeat();
+    }
     runtime_state_recorder.capture("startup_requested", nullptr, nullptr, nullptr, 0, {});
 
     if (scenario_config.forced_crash()) {
@@ -1431,8 +1672,6 @@ int main(int argc, char* argv[]) {
         root_dir / "build/debug/test-artifacts/performance";
     const std::filesystem::path runtime_boot_output = GetCommandLineOption(
         argc, argv, "--runtime-boot-output", default_runtime_boot_output.string());
-    RuntimeBootMetricsRecorder runtime_boot_recorder(
-        runtime_boot_metrics_enabled, runtime_boot_frames, runtime_boot_output);
 
     // --render-benchmark <path>: average per-pass GPU timers over N settled in-world
     // frames -> JSON (render-optimization budget-gate capture). Pair with
@@ -1450,13 +1689,20 @@ int main(int argc, char* argv[]) {
             g_app.overlay.debug_view_mode = 4;
         else if (dv == "position")
             g_app.overlay.debug_view_mode = 5;
+        else if (const int identity_mode = Luminumbra::Rendering::DebugViewPass::identity_mode(dv);
+                 identity_mode != Luminumbra::Rendering::DebugViewPass::None) {
+            auto& diagnostics = Luminumbra::Rendering::DebugViewPass::controls();
+            diagnostics.enabled = true;
+            diagnostics.view = identity_mode;
+            diagnostics.refresh = true;
+        }
     }
     g_app.capture.render_benchmark_path =
         GetCommandLineOption(argc, argv, "--render-benchmark", "");
     namespace Measurement = Luminumbra::Client::Measurement;
     const std::string benchmark_schema =
         GetCommandLineOption(argc, argv, "--render-benchmark-schema", "v2");
-    const bool benchmark_v3 = benchmark_schema == "v3";
+    const bool benchmark_v3 = benchmark_schema == "v3" || benchmark_v4;
     const std::string capture_size = GetCommandLineOption(argc, argv, "--capture-size", "");
     const std::string perf_profile = GetCommandLineOption(argc, argv, "--perf-profile", "");
     const std::string traversal_path = GetCommandLineOption(argc, argv, "--traversal", "");
@@ -1464,19 +1710,40 @@ int main(int argc, char* argv[]) {
     std::string traversal_text;
     int capture_width = 0, capture_height = 0;
     nlohmann::json declared_overrides = nlohmann::json::object();
+    nlohmann::json benchmark_content;
+    const auto capture_content = [&]() {
+        auto content = Measurement::workload_content(root_dir);
+        if (!scenario_config.systems_config_path.empty())
+            content["inputs/systems_config.json"] =
+                Measurement::content_digest(scenario_config.systems_config_path);
+        if (!scenario_config.preset_json_path.empty())
+            content["inputs/preset.json"] =
+                Measurement::content_digest(scenario_config.preset_json_path);
+        const auto user_settings_path = luminumbra::core::SystemConfig::DefaultUserOverlayPath();
+        if (!user_settings_path.empty() && std::filesystem::exists(user_settings_path))
+            content["inputs/user_settings.json"] = Measurement::content_digest(user_settings_path);
+        return content;
+    };
     try {
         for (int index = 1; index < argc; ++index) {
-            const std::string option = argv[index];
+            const std::string argument = argv[index];
+            const auto assignment = argument.find('=');
+            const std::string option = argument.substr(0, assignment);
             if (option == "--render-benchmark-schema" || option == "--capture-size" ||
                 option == "--perf-profile" || option == "--traversal" ||
                 option == "--declare-render-overrides") {
-                if (index + 1 >= argc || std::string(argv[index + 1]).empty() ||
-                    std::string(argv[index + 1]).rfind("--", 0) == 0)
+                if (assignment != std::string::npos
+                        ? assignment + 1 == argument.size()
+                        : index + 1 >= argc || std::string(argv[index + 1]).empty() ||
+                              std::string(argv[index + 1]).rfind("--", 0) == 0)
                     throw std::invalid_argument("missing value for " + option);
             }
         }
         if (benchmark_schema != "v2" && !benchmark_v3)
             throw std::invalid_argument("unsupported render benchmark schema");
+        if (HasCommandLineOption(argc, argv, "--load-world"))
+            Measurement::require_workload_world_load(
+                benchmark_v4, GetCommandLineOption(argc, argv, "--load-world", ""), {});
         if (benchmark_v3 && scenario_config.active())
             throw std::invalid_argument(
                 "schema v3 cannot share a scenario-owned measurement window");
@@ -1514,28 +1781,46 @@ int main(int argc, char* argv[]) {
         }
         if (!traversal_path.empty()) {
             if (!benchmark_v3 || scenario_config.active() ||
-                HasCommandLineFlag(argc, argv, "--cam-pos") ||
-                HasCommandLineFlag(argc, argv, "--scene-config") ||
-                HasCommandLineFlag(argc, argv, "--debug-goto") ||
-                HasCommandLineFlag(argc, argv, "--profile-fly") ||
+                HasCommandLineOption(argc, argv, "--cam-pos") ||
+                HasCommandLineOption(argc, argv, "--cam-yaw") ||
+                HasCommandLineOption(argc, argv, "--cam-pitch") ||
+                HasCommandLineOption(argc, argv, "--scene-config") ||
+                HasCommandLineOption(argc, argv, "--debug-goto") ||
+                HasCommandLineOption(argc, argv, "--profile-fly") ||
+                HasCommandLineOption(argc, argv, "--timelapse-frames") ||
                 HasCommandLineFlag(argc, argv, "--timelapse"))
                 throw std::invalid_argument(
                     "traversal requires v3 and exclusive camera/world ownership");
-            if (std::filesystem::file_size(traversal_path) > 1024u * 1024u)
+            const auto script_size = std::filesystem::file_size(traversal_path);
+            // Read exactly the checked size (at most 1 MiB); a changing file refuses.
+            if (script_size > 1024u * 1024u)
                 throw std::invalid_argument("traversal manifest exceeds 1 MiB");
             std::ifstream input(traversal_path, std::ios::binary);
             if (!input)
                 throw std::invalid_argument("cannot read traversal manifest");
-            traversal_text.assign(std::istreambuf_iterator<char>(input),
-                                  std::istreambuf_iterator<char>());
+            traversal_text.resize(static_cast<std::size_t>(script_size));
+            input.read(traversal_text.data(), static_cast<std::streamsize>(script_size));
+            if (input.gcount() != static_cast<std::streamsize>(script_size) || input.bad() ||
+                input.peek() != std::char_traits<char>::eof())
+                throw std::invalid_argument("traversal manifest changed while reading");
             std::istringstream manifest(traversal_text);
             traversal = Measurement::Traversal::read(manifest);
+            if ((traversal->kind != "traversal") != benchmark_v4)
+                throw std::invalid_argument(
+                    "scripted workloads require schema v4; v1 traversal requires v3");
             if (!scenario_config.world_preset.empty() &&
                 scenario_config.world_preset != traversal->preset)
                 throw std::invalid_argument("traversal preset disagrees with --world-preset");
             scenario_config.world_preset = traversal->preset;
             scenario_config.auto_create_world = true;
             scenario_config.auto_enter_world = true;
+        }
+        if (benchmark_v4 && !traversal)
+            throw std::invalid_argument("schema v4 requires a workload traversal");
+        if (benchmark_v4) {
+            benchmark_content = capture_content();
+            Luminumbra::Client::presentation_clock().set_capture_tick(
+                0, static_cast<std::uint32_t>(traversal->tickRate));
         }
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_ERROR("Render benchmark: {}", error.what());
@@ -1554,25 +1839,40 @@ int main(int argc, char* argv[]) {
     // exposure curve remains the shipped gameplay default.
     g_app.overlay.auto_exposure_metered = HasCommandLineFlag(argc, argv, "--auto-exposure-metered");
     //  rendering (,  ): opt-in froxel volumetrics tier.
-    g_app.overlay.volumetric_quality = std::stoi(
-        GetCommandLineOption(argc,
-                             argv,
-                             "--volumetric-quality",
-                             std::to_string(Luminumbra::Rendering::kDefaultVolumetricQuality)));
+    const auto volumetric_option = GetCommandLineOption(argc, argv, "--volumetric-quality", "");
+    std::optional<int> volumetric_override;
     g_app.capture.profile_fly_seconds = static_cast<double>(GetCommandLineIntOption(
         argc, argv, "--profile-fly", 0)); // runtime telemetry: constant-speed eye-level moving
                                           // profiler (normal-play, self-exits)
-    g_app.capture.render_benchmark_frames =
-        GetCommandLineIntOption(argc, argv, "--render-benchmark-frames", 120);
+    try {
+        if (!volumetric_option.empty()) {
+            int quality = 0;
+            if (!Luminumbra::Core::ParseNumber(volumetric_option, quality))
+                throw std::invalid_argument("Invalid integer value for --volumetric-quality: " +
+                                            volumetric_option);
+            volumetric_override = quality;
+        }
+        g_app.capture.render_benchmark_frames = Measurement::benchmark_frame_count(argc, argv);
+    } catch (const std::invalid_argument& error) {
+        LUMINUMBRA_CORE_ERROR("{}", error.what());
+        return 2;
+    }
     g_app.capture.render_benchmark_warmup =
         GetCommandLineIntOption(argc, argv, "--render-benchmark-warmup", 60);
     if (traversal) {
-        if (HasCommandLineFlag(argc, argv, "--render-benchmark-frames")) {
+        if (HasCommandLineOption(argc, argv, "--render-benchmark-frames")) {
             LUMINUMBRA_CORE_ERROR(
                 "Traversal owns the measured duration; omit --render-benchmark-frames");
             return 2;
         }
-        g_app.capture.render_benchmark_frames = static_cast<int>(Measurement::kMaxFrames);
+        g_app.capture.render_benchmark_frames =
+            benchmark_v4 ? traversal->expectedTicks : static_cast<int>(Measurement::kMaxFrames);
+    }
+    if (!g_app.capture.render_benchmark_path.empty() &&
+        (g_app.capture.render_benchmark_frames < 1 ||
+         g_app.capture.render_benchmark_frames > static_cast<int>(Measurement::kMaxFrames))) {
+        LUMINUMBRA_CORE_ERROR("Render benchmark requires 1..18000 measured frames");
+        return 2;
     }
     if (benchmark_v3 &&
         (g_app.capture.render_benchmark_frames < 1 ||
@@ -1583,6 +1883,29 @@ int main(int argc, char* argv[]) {
             "Schema v3 requires 1..18000 measured frames and 1..18000 warmup frames");
         return 2;
     }
+    if (!g_app.capture.render_benchmark_path.empty()) {
+        try {
+            const auto reloads = traversal ? std::count_if(traversal->actions.begin(),
+                                                           traversal->actions.end(),
+                                                           [](const auto& action) {
+                                                               return action.name == "reload" ||
+                                                                      action.name == "enter_world";
+                                                           })
+                                           : 0;
+            Measurement::benchmark_observation_frames(
+                static_cast<std::size_t>(std::max(0, g_app.capture.render_benchmark_warmup)),
+                static_cast<std::size_t>(g_app.capture.render_benchmark_frames),
+                runtime_boot_metrics_enabled
+                    ? static_cast<std::size_t>(std::max(1, runtime_boot_frames))
+                    : 0,
+                static_cast<std::size_t>(reloads));
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Render benchmark admission refused: {}", error.what());
+            return 2;
+        }
+    }
+    RuntimeBootMetricsRecorder runtime_boot_recorder(
+        runtime_boot_metrics_enabled, runtime_boot_frames, runtime_boot_output);
     const std::string terrain_coverage_dir =
         GetCommandLineOption(argc, argv, "--render-benchmark-aovs", "");
     const bool terrain_coverage_bypass_camera_region_guard =
@@ -1614,15 +1937,17 @@ int main(int argc, char* argv[]) {
         }
         const std::string cy = GetCommandLineOption(argc, argv, "--cam-yaw", "");
         if (!cy.empty()) {
-            try {
-                g_app.capture.fixed_cam_yaw = std::stof(cy);
-            } catch (...) {}
+            if (!Luminumbra::Core::ParseNumber(cy, g_app.capture.fixed_cam_yaw)) {
+                LUMINUMBRA_CORE_ERROR("Invalid --cam-yaw value; refusing capture");
+                return 2;
+            }
         }
         const std::string cpi = GetCommandLineOption(argc, argv, "--cam-pitch", "");
         if (!cpi.empty()) {
-            try {
-                g_app.capture.fixed_cam_pitch = std::stof(cpi);
-            } catch (...) {}
+            if (!Luminumbra::Core::ParseNumber(cpi, g_app.capture.fixed_cam_pitch)) {
+                LUMINUMBRA_CORE_ERROR("Invalid --cam-pitch value; refusing capture");
+                return 2;
+            }
         }
     }
     // --scene-config <json>: compose a full scene to match a reference, then capture.
@@ -1750,7 +2075,8 @@ int main(int argc, char* argv[]) {
     // DIAGNOSTIC-only settle override (see g_app.capture.frame_scan_settle_target): let a
     // fully-loaded capture wait past the gate's 90-frame default. Gates never set this env.
     if (const auto settle_env = Luminumbra::Core::ReadEnvironment("LUMIN_FRAME_SCAN_SETTLE")) {
-        const int v = std::atoi(settle_env->c_str());
+        int v = 0;
+        Luminumbra::Core::ParseNumber(*settle_env, v);
         if (v > 0)
             g_app.capture.frame_scan_settle_target = v;
     }
@@ -1860,22 +2186,60 @@ int main(int argc, char* argv[]) {
         g_app.capture.timelapse_creatures = true; // calm mode is a creature scenario
     g_app.capture.timelapse_fire = HasCommandLineFlag(argc, argv, "--timelapse-fire");
     g_app.capture.timelapse_dig = HasCommandLineFlag(argc, argv, "--timelapse-dig");
+    g_app.capture.timelapse_vista = HasCommandLineFlag(argc, argv, "--timelapse-vista");
+    const int default_settle = g_app.capture.timelapse_settle_frames;
+    g_app.capture.timelapse_settle_frames = Luminumbra::TimelapseVista::ClampSettleFrames(
+        GetCommandLineIntOption(argc, argv, "--timelapse-settle", default_settle), default_settle);
+    if (const auto pan = Luminumbra::TimelapseVista::ParsePanDegrees(
+            GetCommandLineOption(argc, argv, "--timelapse-pan", ""))) {
+        g_app.capture.timelapse_pan = *pan;
+    }
     g_app.capture.timelapse_drain = HasCommandLineFlag(argc, argv, "--timelapse-drain");
     g_app.capture.timelapse_rain = HasCommandLineFlag(argc, argv, "--timelapse-rain");
     g_app.capture.timelapse_rain_mm =
         GetCommandLineIntOption(argc, argv, "--timelapse-rain-mm", 18);
+    const std::string timelapse_weather =
+        GetCommandLineOption(argc, argv, "--timelapse-weather", "");
+    const bool pin_clear_weather = timelapse_weather == "clear";
+    auto& capture_verdict = runtime.capture_verdict;
+    if (verdict_requested) {
+        // The placeholder was written at the top of main(); the in-process verdict uses the
+        // same mode (--survey) and overwrites it only once the run is evaluated.
+        capture_verdict = std::make_unique<Luminumbra::Rendering::CaptureVerdict>(verdict_mode);
+        g_app.capture.verdict = capture_verdict.get();
+    }
+    const auto refuse_verdict_run = [&](std::string_view reason) {
+        LUMINUMBRA_CORE_ERROR("Capture refused: {}", reason);
+        if (!capture_verdict) {
+            return 2;
+        }
+        capture_verdict->mark_unmeasured(reason);
+        const auto result = capture_verdict->evaluate();
+        LUMINUMBRA_CORE_INFO("Capture verdict: {}", result.json);
+        return Luminumbra::Rendering::CaptureVerdict::WriteJson(verdict_out, result.json)
+                   ? result.exit_code()
+                   : 2;
+    };
     {
         const std::string ds = GetCommandLineOption(argc, argv, "--timelapse-daystep", "");
         if (!ds.empty()) {
-            try {
-                g_app.capture.timelapse_daystep = std::stof(ds);
-            } catch (...) {}
+            if (!Luminumbra::Core::ParseNumber(ds, g_app.capture.timelapse_daystep)) {
+                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-daystep value; refusing capture");
+                if (capture_verdict) {
+                    return refuse_verdict_run("invalid --timelapse-daystep value");
+                }
+                return 2;
+            }
         }
         const std::string t0 = GetCommandLineOption(argc, argv, "--timelapse-tod", "");
         if (!t0.empty()) {
-            try {
-                g_app.capture.timelapse_tod = std::stof(t0);
-            } catch (...) {}
+            if (!Luminumbra::Core::ParseNumber(t0, g_app.capture.timelapse_tod)) {
+                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture");
+                if (capture_verdict) {
+                    return refuse_verdict_run("invalid --timelapse-tod value");
+                }
+                return 2;
+            }
         }
         const std::string td = GetCommandLineOption(argc, argv, "--timelapse-dir", "");
         g_app.capture.timelapse_dir = !td.empty()
@@ -1883,6 +2247,24 @@ int main(int argc, char* argv[]) {
                                           : (!scenario_config.artifact_dir.empty()
                                                  ? scenario_config.artifact_dir / "timelapse"
                                                  : std::filesystem::path("timelapse"));
+    }
+    if (capture_verdict && ((g_app.capture.timelapse_frames <= 0 && !g_app.capture.survey_active) ||
+                            (g_app.capture.timelapse_frames > 0 && g_app.capture.survey_active))) {
+        return refuse_verdict_run("--verdict-out requires exactly one of timelapse or survey");
+    }
+    if (HasCommandLineOption(argc, argv, "--timelapse-weather") &&
+        (!pin_clear_weather || g_app.capture.timelapse_frames <= 0)) {
+        return refuse_verdict_run("--timelapse-weather accepts only clear in a timelapse run");
+    }
+    // The verdict records at most kMaxFrames; plain time-lapses keep their old limit.
+    if (capture_verdict &&
+        g_app.capture.timelapse_frames >
+            static_cast<int>(Luminumbra::Rendering::CaptureVerdict::kMaxFrames)) {
+        return refuse_verdict_run("frame limit exceeded (10000)");
+    }
+    // Record the pin label only once the run is accepted.
+    if (capture_verdict && pin_clear_weather) {
+        capture_verdict->set_weather_pin(true);
     }
     if (g_app.capture.timelapse_frames > 0) {
         std::error_code _tl_ec;
@@ -1906,6 +2288,82 @@ int main(int argc, char* argv[]) {
         LUMINUMBRA_CORE_ERROR("FATAL: Failed to initialize GLFW!");
         return -1;
     }
+
+    // Owners stay empty until their normal initialization points. All refusals after
+    // GLFW initialization share the successful shutdown's context lifetime.
+    bool glfw_initialized = true;
+    GLFWwindow* window = nullptr;
+    bool imgui_started = false;
+    std::unique_ptr<Luminumbra::Client::IAudioManager> audioManager;
+    std::unique_ptr<Luminumbra::Rendering::RenderPipeline> render_pipeline_owner;
+    std::unique_ptr<Luminumbra::Client::WorldGenViewer> worldGenViewer;
+    std::unique_ptr<Luminumbra::Client::WorldgenPreview> worldgenPreview;
+    // Preview orbit/drag bookkeeping consumed by app/MenuScreens.cpp.
+    MenuSceneState menuPreviewState;
+    const auto ignore_shutdown = [](const std::string&) {
+    };
+    const auto teardown_client = [&](const auto& record_shutdown, const auto& finish_shutdown) {
+        if (!glfw_initialized) {
+            return;
+        }
+        if (window) {
+            glfwMakeContextCurrent(window);
+        }
+        if (g_uiManager) {
+            g_uiManager->Shutdown();
+            g_uiManager.reset();
+            record_shutdown("ui_shutdown");
+        } else {
+            record_shutdown("ui_not_started");
+        }
+        if (g_loading_visualizer) {
+            g_loading_visualizer->Shutdown();
+            g_loading_visualizer.reset();
+            record_shutdown("loading_visualizer_shutdown");
+        }
+        if (audioManager) {
+            audioManager->Shutdown();
+            record_shutdown("audio_shutdown");
+        }
+        menuPreviewState.scene_image.release_scene_image();
+        // The preview destructor drains through the pipeline and deletes its GL targets.
+        worldgenPreview.reset();
+        if (render_pipeline_owner) {
+            render_pipeline_owner->shutdown();
+            render_pipeline_owner.reset();
+            record_shutdown("renderer_shutdown");
+        }
+        Luminumbra::Rendering::LogShaderCacheSummary();
+        developerLogAttachment.Detach();
+        developerConsole.Shutdown();
+        worldGenViewer.reset();
+        if (window) {
+            glfwSetWindowCloseCallback(window, nullptr);
+            glfwSetKeyCallback(window, nullptr);
+            glfwSetCharCallback(window, nullptr);
+            glfwSetMouseButtonCallback(window, nullptr);
+            glfwSetCursorPosCallback(window, nullptr);
+            glfwSetScrollCallback(window, nullptr);
+            glfwSetWindowFocusCallback(window, nullptr);
+            glfwSetCursorEnterCallback(window, nullptr);
+        }
+        if (imgui_started) {
+            ImGui_ImplOpenGL3_Shutdown();
+            ImGui_ImplGlfw_Shutdown();
+            ImGui::DestroyContext();
+            imgui_started = false;
+            record_shutdown("imgui_shutdown");
+        } else {
+            record_shutdown("imgui_not_started");
+        }
+        finish_shutdown();
+        if (window) {
+            glfwDestroyWindow(window);
+            window = nullptr;
+        }
+        glfwTerminate();
+        glfw_initialized = false;
+    };
 
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
@@ -1934,6 +2392,7 @@ int main(int argc, char* argv[]) {
     if (!capture_size.empty()) {
         if (scenario_config.active()) {
             LUMINUMBRA_CORE_ERROR("--capture-size cannot change a scenario's pinned framebuffer");
+            teardown_client(ignore_shutdown, [] {});
             return 2;
         }
         create_width = capture_width;
@@ -1974,44 +2433,80 @@ int main(int argc, char* argv[]) {
 
     // Load player settings (defaults + per-user overlay) before window setup so VSync etc.
     // can be applied immediately. Never hashed; missing overlay -> struct defaults.
-    g_systemConfig = luminumbra::core::SystemConfig::LoadLayered(
-        "data/common/systems.json", luminumbra::core::SystemConfig::DefaultUserOverlayPath());
+    g_systemConfig = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(
+        root_dir, luminumbra::core::SystemConfig::DefaultUserOverlayPath());
+    runtime_state_recorder.bind_audio_acceptance(audioManager,
+                                                 g_systemConfig,
+                                                 g_uiManager,
+                                                 HasCommandLineFlag(argc, argv, "--enable-audio"));
     if (scenario_config.systems_config_override) {
-        // Retain the player settings overlay; it cannot alter simulation or render flags.
-        const auto user_settings = g_systemConfig.user();
-        g_systemConfig = *scenario_config.systems_config_override;
-        g_systemConfig.user() = user_settings;
+        // Retain player settings and their load report, including Recovery save protection.
+        g_systemConfig.ReplaceSystemsFrom(*scenario_config.systems_config_override);
     }
 
     if (!capture_size.empty())
         glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
-    GLFWwindow* window =
-        glfwCreateWindow(create_width, create_height, "Luminumbra", nullptr, nullptr);
-    LUMINUMBRA_ASSERT(window, "Failed to create GLFW window!");
+    window = glfwCreateWindow(create_width, create_height, "Luminumbra", nullptr, nullptr);
+    if (!window) {
+        LUMINUMBRA_CORE_ERROR("FATAL: Failed to create GLFW window!");
+        teardown_client(ignore_shutdown, [] {});
+        return -1;
+    }
     glfwMakeContextCurrent(window);
 
-    // VSync from user settings (user.video.vsync). This is the ONLY glfwSwapInterval call;
-    // before this the swap interval was never set (driver default = uncapped). Default OFF
-    // preserves the uncapped 300fps target; the settings menu flips it.
-    // the --render-benchmark capture ALWAYS runs uncapped (swap interval 0) regardless
-    // of the persisted user vsync setting — a vsync-capped present leaves the GPU idle between
-    // frames, which downclocks it and inflates every per-pass GPU timer, making the budget gate
-    // unreproducible. The fixed-scenario budget must measure the saturated/boosted GPU state.
-    glfwSwapInterval(
-        (!g_app.capture.render_benchmark_path.empty() || g_systemConfig.user().vsync == false) ? 0
-                                                                                               : 1);
+    // Extend the benchmark's presentation override to scenario/perf captures.
+    // Keep saved player choices intact, including when either settings UI is used.
+    const bool frame_csv_enabled = HasCommandLineFlag(argc, argv, "--frame-attribution-csv");
+    const luminumbra::core::FramePacingOverrides pacing_overrides{
+        .benchmark_active = !g_app.capture.render_benchmark_path.empty(),
+        .scenario_active = scenario_config.active(),
+        .profiling_active = g_app.capture.profile_fly_seconds > 0.0 || frame_csv_enabled};
+    int applied_swap_interval =
+        luminumbra::core::ResolveFramePacing(
+            g_systemConfig.user().vsync, g_systemConfig.user().frame_cap, pacing_overrides)
+                .vsync
+            ? 1
+            : 0;
+    glfwSwapInterval(applied_swap_interval);
 
-    // [[maybe_unused]]: LUMINUMBRA_ASSERT compiles out in release builds, which
-    // compile with warnings as errors.
-    [[maybe_unused]] const int status = gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
-    LUMINUMBRA_ASSERT(status, "Failed to initialize GLAD!");
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+        LUMINUMBRA_CORE_ERROR("FATAL: Failed to initialize GLAD!");
+        teardown_client(ignore_shutdown, [] {});
+        return -1;
+    }
+
+    g_app.hardwareInfo = Luminumbra::Client::DetectHardwareInfo(window);
+    const bool graphics_first_launch =
+        g_systemConfig.settings_load_report().needs_first_launch_detection;
+    const bool graphics_detect_requested =
+        HasCommandLineFlag(argc, argv, "--detect-and-apply-graphics");
+    if (graphics_first_launch || graphics_detect_requested) {
+        std::string error;
+        if (Luminumbra::Client::SelectStartupGraphicsPreset(
+                g_systemConfig, graphics_detect_requested, g_app.hardwareInfo->inputs, error)) {
+            if (graphics_detect_requested) {
+                LUMINUMBRA_CORE_INFO(
+                    "{} | Recommended and selected: {}",
+                    Luminumbra::Client::GraphicsHardwareSummary(g_app.hardwareInfo->inputs),
+                    luminumbra::core::GraphicsPresetDisplayName(
+                        g_app.hardwareInfo->recommendation.preset));
+            }
+        }
+    }
+    if (const auto diagnostics = Luminumbra::Client::FormatHardwareDiagnostics(
+            *g_app.hardwareInfo, HasCommandLineFlag(argc, argv, "--hardware-diagnostics"));
+        !diagnostics.empty()) {
+        LUMINUMBRA_CORE_INFO("{}", diagnostics);
+    }
 
     if (g_app.overlay.imgui_enabled) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
+        ImGui::GetIO().IniFilename = nullptr; // Layouts persist only through user.developer.
         ImGui::StyleColorsDark();
-        ImGui_ImplGlfw_InitForOpenGL(window, true);
+        ImGui_ImplGlfw_InitForOpenGL(window, false);
         ImGui_ImplOpenGL3_Init("#version 450");
+        imgui_started = true;
     }
 
     // KHR_debug driver-error/warning callback -> engine log, for finding GL issues. Env-gated
@@ -2028,8 +2523,7 @@ int main(int argc, char* argv[]) {
                               capture_height,
                               framebufferWidth,
                               framebufferHeight);
-        glfwDestroyWindow(window);
-        glfwTerminate();
+        teardown_client(ignore_shutdown, [] {});
         return 2;
     }
 
@@ -2038,9 +2532,24 @@ int main(int argc, char* argv[]) {
     jobSystem.startup();
 
     auto gameSession = std::make_unique<Luminumbra::world::GameSession>();
+    g_app.audio.Reset();
     gameSession->SetJobSystem(&jobSystem);
     gameSession->SetRootPath(root_path_str);
+    gameSession->SetSaveRootPath(path_options.save_root);
     gameSession->ApplySystemConfig(g_systemConfig);
+    bool temporal_weather_ready = true;
+    if (scenario_config.temporal_audit &&
+        scenario_config.temporal_audit->plan.request.span ==
+            Luminumbra::Rendering::TemporalAuditSpan::WeatherCycle) {
+        const auto schedule = BuildTemporalAuditWeatherSchedule(*scenario_config.temporal_audit);
+        temporal_weather_ready = gameSession->SetWeatherSchedule(schedule);
+        if (!temporal_weather_ready) {
+            LUMINUMBRA_CORE_ERROR("Temporal weather schedule refused before world creation");
+        }
+    }
+    if (traversal && traversal->kind == "region_crossing")
+        gameSession->SetRegionSchedulerConfig(
+            {.work_limit = 0, .hold_ticks = 30, .reduced_shift = 1});
 
     // Load creature species metadata (display names + rarity) for the codex/discovery
     // HUD. Missing/partial data degrades gracefully: DisplayName falls back to
@@ -2066,7 +2575,6 @@ int main(int argc, char* argv[]) {
         std::filesystem::path("data") / "fonts" / "Lora" / "static" / "Lora-Regular.ttf",
     });
 
-    std::unique_ptr<Luminumbra::Client::IAudioManager> audioManager;
     if (!scenario_config.audio_playback_enabled()) {
         audioManager = std::make_unique<Luminumbra::Client::NullAudioManager>(
             scenario_config.audio_telemetry_path,
@@ -2117,8 +2625,8 @@ int main(int argc, char* argv[]) {
         // opt-in UI hot reload: watch data/ui and reload the active document on edits.
         if (HasCommandLineFlag(argc, argv, "--ui-hot-reload")) {
             uiHotReload.SetEnabled(true);
-            uiHotReload.WatchDirectory("data/ui", "rml");
-            uiHotReload.WatchDirectory("data/ui", "rcss");
+            uiHotReload.WatchDirectory(root_dir / "data/ui", "rml");
+            uiHotReload.WatchDirectory(root_dir / "data/ui", "rcss");
             uiHotReload.SetReloadCallback([&g_uiManager](const std::string&) {
                 if (g_uiManager)
                     g_uiManager->ReloadActiveDocument();
@@ -2127,7 +2635,46 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    Luminumbra::Rendering::RenderPipeline renderPipeline;
+    render_pipeline_owner = std::make_unique<Luminumbra::Rendering::RenderPipeline>();
+    auto& renderPipeline = *render_pipeline_owner;
+    renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);
+    // Arm before any world render can advance the far renderer, including loading.
+    std::unique_ptr<Measurement::FarBudgetMeasurement> budget_measurement;
+    if (!g_app.capture.render_benchmark_path.empty())
+        budget_measurement = std::make_unique<Measurement::FarBudgetMeasurement>(
+            Measurement::FarBudgetMeasurement::kMaxObservations);
+    std::optional<std::chrono::steady_clock::time_point> budget_origin;
+    std::optional<std::uint64_t> budget_timing_frame;
+    bool budget_storage_complete = true;
+    const auto begin_budget_frame = [&] {
+        if (!budget_measurement)
+            return std::chrono::steady_clock::time_point{};
+        const auto begin = std::chrono::steady_clock::now();
+        if (!budget_origin)
+            budget_origin = begin;
+        return begin;
+    };
+    const auto finish_budget_frame = [&](std::chrono::steady_clock::time_point begin) {
+        if (!budget_measurement || !budget_origin)
+            return;
+        const auto end = std::chrono::steady_clock::now();
+        auto observed =
+            Measurement::ProjectFarBudget(renderPipeline.far_world_diagnostic(),
+                                          !Luminumbra::Rendering::FarWorldReportSuppressed(
+                                              renderPipeline.far_world_reporting_state()));
+        if (observed.render_frame != renderPipeline.far_world_render_frame()) {
+            observed = {};
+            observed.render_frame = renderPipeline.far_world_render_frame();
+        }
+        if (!budget_measurement->record(
+                observed,
+                std::chrono::duration<double, std::milli>(end - *budget_origin).count(),
+                std::chrono::duration<double, std::milli>(end - begin).count(),
+                budget_timing_frame))
+            budget_storage_complete = false;
+    };
+    renderPipeline.set_capture_diagnostics(path_options.diagnostics);
+    renderPipeline.set_diagnostic_capture_armed(g_app.capture.render_benchmark_path.empty());
     //  isolation/layer mode: parse CLI strings -> IsolationConfig (default
     // {All, Scene} when both empty = no-op). Drives the SkyboxPass backdrop override
     // + (next slice) scenario spawn-suppression.
@@ -2135,34 +2682,170 @@ int main(int argc, char* argv[]) {
         scenario_config.isolation_layers, scenario_config.isolation_backdrop));
     // far-LOD tile builds ride the JobSystem Normal lane.
     renderPipeline.attach_farlod_job_system(&jobSystem);
-    const auto farWorldCavePolicy =
-        renderPipeline.set_far_world_cave_policy(Luminumbra::Rendering::ResolveFarWorldCaveField(
-            g_systemConfig.param(luminumbra::core::SysParam::FarWorldCaveField,
-                                 Luminumbra::Rendering::kDefaultFarWorldCaveFieldCode)));
+    renderPipeline.set_far_world_cave_policy(Luminumbra::Rendering::ResolveFarWorldCaveField(
+        g_systemConfig.param(luminumbra::core::SysParam::FarWorldCaveField,
+                             Luminumbra::Rendering::kDefaultFarWorldCaveFieldCode)));
     // systems.json defaults to Ladder; enabled:false explicitly requests Legacy.
     renderPipeline.set_far_world_mode(Luminumbra::Rendering::RequestedFarWorldMode(
         g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)));
-    if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)) {
-        if (!farWorldCavePolicy.requested)
-            LUMINUMBRA_CORE_WARN(
-                "Far-world Ladder refused: cave_field requires exact 0 (BandLimited) "
-                "or 1 (BoxFiltered). Legacy remains effective.");
-        else
-            LUMINUMBRA_CORE_WARN(
-                "Far-world Ladder requested; normal world activation refuses without "
-                "immutable committed authority and dirty parking. Legacy remains effective.");
+    // Diagnostics-only measurement opt-in; reuses the existing command-line
+    // flag parser and never adds a persisted setting or changes the default.
+    if (HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics") &&
+        g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)) {
+        const Luminumbra::Rendering::RenderPipeline::FarSessionHost far_session_host{
+            .context = gameSession.get(),
+            .ready =
+                [](void* context, const Luminumbra::Systems::SHIELD_WorldSystem& world) {
+                    auto* session = static_cast<Luminumbra::world::GameSession*>(context);
+                    return session->GetWorldSystem() == &world &&
+                           session->IsSimulationTickBoundary();
+                },
+            .attach =
+                [](void* context,
+                   const Luminumbra::World::FarWorldAuthorityConfig& config,
+                   std::string& error,
+                   std::shared_ptr<Luminumbra::World::FarWorldAuthorityProducer>& producer,
+                   std::shared_ptr<const Luminumbra::Systems::SHIELD_WorldSystem>& world) {
+                    auto& session = *static_cast<Luminumbra::world::GameSession*>(context);
+                    if (!session.EnableFarWorldAuthorityProducer(config, error))
+                        return false;
+                    const auto binding = session.AcquireFarWorldCaptureBinding();
+                    producer = binding.producer;
+                    world = binding.world;
+                    return binding.current();
+                },
+            .prepare =
+                [](void* context) {
+                    return static_cast<Luminumbra::world::GameSession*>(context)
+                        ->PumpFarWorldAuthorityCapture(
+                            /*prepare_only=*/true);
+                },
+            .fence =
+                [](void* context, bool paused) {
+                    static_cast<Luminumbra::world::GameSession*>(context)
+                        ->FenceFarWorldAuthorityReads(paused);
+                }};
+        renderPipeline.enable_far_ladder_diagnostics(jobSystem, far_session_host);
     }
+    const bool far_ladder_diagnostics_suppressed =
+        HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics") &&
+        !g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder);
+    std::optional<Luminumbra::Rendering::FarWorldReportingState> previous_far_report;
+    const auto report_far_transition = [&] {
+        using namespace Luminumbra::Rendering;
+        const auto state = renderPipeline.far_world_reporting_state();
+        if (FarWorldReportChanged(previous_far_report, state)) {
+            LUMINUMBRA_CORE_INFO("Far world: requested={} effective={} refusal={} suppressed={} "
+                                 "submission_refusal={}",
+                                 FarWorldModeName(state.selection.requested),
+                                 FarWorldModeName(state.selection.effective),
+                                 FarWorldRefusalName(state.selection.refusal),
+                                 FarWorldReportSuppressed(state),
+                                 FarWorldSubmissionRefusalName(state.submission_refusal));
+            previous_far_report = state;
+        }
+    };
+    report_far_transition();
     // set the sky-LUT GPU flag BEFORE startup so the one-shot precompute
     // (init_sky_lut, inside startup) takes the GPU compute path. render.sky_lut_gpu, default OFF.
     renderPipeline.set_sky_lut_gpu_enabled(
         g_systemConfig.enabled(luminumbra::core::SysKey::RenderSkyLutGpu));
-    // seed the internal render scale from the persisted user setting BEFORE
-    // startup so the scaled G-buffer/lighting/SSAO intermediates are sized on the first frame.
-    // The LUMIN_RENDER_SCALE env knob still WINS (startup applies it after this), preserving
-    // the A/B capture path. Default 1.0 = byte-identical (internal==output).
-    renderPipeline.set_render_scale(perf_profile.empty()        ? g_systemConfig.user().render_scale
-                                    : perf_profile == "quality" ? 1.0f
-                                                                : 0.67f);
+    std::optional<float> environment_render_scale;
+    if (const auto value = Luminumbra::Core::ReadEnvironment("LUMIN_RENDER_SCALE")) {
+        float scale = 0.0f; // Zero keeps malformed input from overriding the graphics settings.
+        Luminumbra::Core::ParseNumber(*value, scale);
+        environment_render_scale = scale;
+    }
+    const auto graphics_session_overrides = Luminumbra::Client::GraphicsSessionOverrides(
+        perf_profile, environment_render_scale, volumetric_override);
+    Luminumbra::Client::GraphicsSettingsState graphics_state(
+        g_systemConfig.user().graphics,
+        graphics_session_overrides,
+        g_systemConfig.settings_load_report().recovery_reason);
+    luminumbra::core::ResolvedGraphics resolved_graphics;
+    std::string graphics_error;
+    bool graphics_ready = luminumbra::core::ResolveGraphics(
+        graphics_state.Settings(),
+        graphics_session_overrides,
+        resolved_graphics,
+        graphics_error,
+        {.vsync = g_systemConfig.user().vsync, .frame_cap = g_systemConfig.user().frame_cap});
+    if (graphics_ready) {
+        graphics_ready = renderPipeline.apply_graphics(resolved_graphics);
+        g_app.overlay.volumetric_quality = resolved_graphics.values.volumetric_quality;
+        if (g_uiManager)
+            g_uiManager->SetBackdropBlurQuality(resolved_graphics.values.ui_blur);
+    } else {
+        LUMINUMBRA_CORE_ERROR("Invalid graphics configuration: {}", graphics_error);
+    }
+    if (scenario_config.capture_feature_profile != RuntimeScenarioConfig::FeatureProfile::None) {
+        // Unimplemented adapters stay unsupported. A CLI selection alone must
+        // never remove legacy pins or imply complete feature support.
+        Luminumbra::Rendering::CaptureFeatureContext feature_context;
+        using FeatureMode = Luminumbra::Rendering::CaptureFeatureMode;
+        feature_context.mode = scenario_config.world_visual_sweep() ? FeatureMode::WorldVisualSweep
+                               : scenario_config.timeofday_sweep_smoke()
+                                   ? FeatureMode::TimeOfDaySweep
+                               : scenario_config.weather_visual_smoke() ? FeatureMode::WeatherVisual
+                               : scenario_config.active()               ? FeatureMode::Scenario
+                               : g_app.capture.scene_active             ? FeatureMode::HeadlessScene
+                               : g_app.capture.frame_scan_active
+                                   ? (scenario_config.hidden_window ? FeatureMode::HeadlessScan
+                                                                    : FeatureMode::FrameScan)
+                                   : FeatureMode::Timelapse;
+        try {
+            const auto profile = Luminumbra::Rendering::CaptureFeatureProfile::Resolve(
+                scenario_config, g_systemConfig, resolved_graphics.values, feature_context);
+            g_app.capture.feature_policy = CaptureFeaturePolicy::Resolve(
+                &profile, scenario_config.particle_emitter_determinism_smoke());
+            LUMINUMBRA_CORE_WARN(
+                "Capture feature adapters are unavailable; retaining legacy feature policy");
+        } catch (const std::invalid_argument& error) {
+            // A snapshot refusal cannot change an unadmitted run's features.
+            LUMINUMBRA_CORE_WARN("Capture feature policy unavailable: {}", error.what());
+        }
+    }
+    if (graphics_ready && (graphics_first_launch || graphics_detect_requested))
+        graphics_state.ScheduleSave(glfwGetTime());
+    const auto save_graphics = [&] {
+        const bool saved = g_systemConfig.SaveUserOverlay(
+            luminumbra::core::SystemConfig::DefaultUserOverlayPath());
+        graphics_state.Saved(saved);
+        if (!saved)
+            LUMINUMBRA_CORE_ERROR("Could not save graphics settings; current values remain active");
+        if (g_uiManager) {
+            g_uiManager->RefreshGraphicsSettings();
+            if (!saved)
+                g_uiManager->ShowMessage(graphics_state.Display().status);
+        }
+        return saved;
+    };
+    const auto apply_pending_graphics = [&] {
+        if (!graphics_state.Pending())
+            return true;
+        luminumbra::core::ResolvedGraphics candidate;
+        const bool applied =
+            luminumbra::core::ResolveGraphics(*graphics_state.Pending(),
+                                              graphics_session_overrides,
+                                              candidate,
+                                              graphics_error,
+                                              {.vsync = g_systemConfig.user().vsync,
+                                               .frame_cap = g_systemConfig.user().frame_cap}) &&
+            renderPipeline.apply_graphics(candidate);
+        graphics_state.Applied(applied, glfwGetTime());
+        if (applied) {
+            g_systemConfig.user().graphics = graphics_state.Settings();
+            resolved_graphics = std::move(candidate);
+            g_app.overlay.volumetric_quality = resolved_graphics.values.volumetric_quality;
+            if (g_uiManager)
+                g_uiManager->SetBackdropBlurQuality(resolved_graphics.values.ui_blur);
+        } else {
+            LUMINUMBRA_CORE_ERROR("Graphics apply failed: {}", graphics_error);
+        }
+        if (g_uiManager)
+            g_uiManager->RefreshGraphicsSettings();
+        return applied;
+    };
     // Render-only sky-dome quality: unset -> 2 (quarter per axis), 1 = half,
     // 0 = full. LUMIN_CLOUD_QUALITY overrides the client default.
     // Applied after startup below once the GL targets exist. Render-only.
@@ -2172,19 +2855,25 @@ int main(int argc, char* argv[]) {
     // the unchanged 0.05 ceiling while restoring release RenderBudget margin.
     // GTAO remains the ground-truth AO. Set LUMIN_CLOUD_QUALITY=0 /
     // LUMIN_SSAO_QUALITY=0 to fall back to the legacy full-res paths for A/B.
-    int cloud_quality = 2; // 0 full, 1 half, 2 quarter (shipped default)
+    int cloud_quality = resolved_graphics.values.cloud_quality;
     if (const auto cq = Luminumbra::Core::ReadEnvironment("LUMIN_CLOUD_QUALITY")) {
-        cloud_quality = std::atoi(cq->c_str());
+        cloud_quality = 0; // Keep the existing malformed-value fallback.
+        Luminumbra::Core::ParseNumber(*cq, cloud_quality);
     }
-    int ssao_quality = 3; // 0 legacy, 1 GTAO Low, 2 GTAO High, 3 GTAO half-res (default)
+    int ssao_quality = resolved_graphics.values.ao_quality;
     if (const auto sq = Luminumbra::Core::ReadEnvironment("LUMIN_SSAO_QUALITY")) {
-        ssao_quality = std::atoi(sq->c_str());
+        ssao_quality = 0; // Keep the existing malformed-value fallback.
+        Luminumbra::Core::ParseNumber(*sq, ssao_quality);
     }
     const std::string game_asset_startup_error = VerifyGameAssets(root_dir);
     if (!game_asset_startup_error.empty())
         LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
     renderPipeline.enable_static_model_content(game_asset_startup_error.empty());
-    if (!renderPipeline.startup(framebufferWidth, framebufferHeight, root_dir)) {
+    // Share the existing startup refusal/teardown path; no world exists yet.
+    graphics_ready = graphics_ready && temporal_weather_ready;
+    if (!graphics_ready || !renderPipeline.startup(static_cast<Luminumbra::u32>(framebufferWidth),
+                                                   static_cast<Luminumbra::u32>(framebufferHeight),
+                                                   root_dir)) {
         LUMINUMBRA_CORE_ERROR("FATAL: Render pipeline startup failed.");
         runtime_state_recorder.capture("render_pipeline_startup_failed",
                                        &jobSystem,
@@ -2192,20 +2881,15 @@ int main(int argc, char* argv[]) {
                                        &renderPipeline,
                                        0,
                                        {});
-        if (g_uiManager) {
-            g_uiManager->Shutdown();
-        }
-        audioManager->Shutdown();
-        jobSystem.shutdown();
-        if (g_app.overlay.imgui_enabled) {
-            ImGui_ImplOpenGL3_Shutdown();
-            ImGui_ImplGlfw_Shutdown();
-            ImGui::DestroyContext();
-        }
-        glfwDestroyWindow(window);
-        glfwTerminate();
-        return -1;
+        teardown_client(ignore_shutdown, [&] {
+            gameSession.reset();
+            jobSystem.shutdown();
+        });
+        return !temporal_weather_ready || Luminumbra::Filesystem::capture_content_paths().refused()
+                   ? 2
+                   : -1;
     }
+    renderPipeline.set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"));
     // Render-optimization (cloud-raymarch-optimization): apply the reduced-res
     // sky-dome quality once the GL targets exist. No-op at 0 (full).
     renderPipeline.set_cloud_quality(cloud_quality); // default 1 (half); env can set 0
@@ -2235,6 +2919,8 @@ int main(int argc, char* argv[]) {
     // stayed file-scope globals. Set once here, at window setup.
     InputCallbackBindings inputCallbackBindings;
     inputCallbackBindings.app = &g_app;
+    inputCallbackBindings.router = &uiInputRouter;
+    inputCallbackBindings.developerConsole = &developerConsole;
     inputCallbackBindings.systemConfig = &g_systemConfig;
     inputCallbackBindings.windowState = &g_windowState;
     inputCallbackBindings.camera = &g_camera;
@@ -2268,7 +2954,19 @@ int main(int argc, char* argv[]) {
         g_loading_visualizer->Startup(root_dir, framebufferWidth, framebufferHeight);
     }
 
+    bool entry_save_allowed = true;
+    bool entry_previous_save_allowed = true;
     bool scenario_failed = false;
+    int exit_code = 0;
+    // All persistence entry points share this decision. In particular, digest
+    // refusal leaves the previous session loaded but must not rewrite its save.
+    const auto session_persistence_allowed = [&]() {
+        return entry_save_allowed && Luminumbra::Client::SessionPersistenceAllowed(
+                                         benchmark_v4,
+                                         exit_code,
+                                         scenario_failed,
+                                         Luminumbra::Filesystem::capture_content_paths().refused());
+    };
     std::string scenario_failure_reason;
     bool scenario_ready = false;
     uint64_t scenario_frame_count = 0;
@@ -2281,16 +2979,46 @@ int main(int argc, char* argv[]) {
         DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
     };
 
+    auto wait_for_world_entry_readers = [&]() {
+        renderPipeline.wait_for_world_readers();
+        WaitForBackgroundWorldScan(jobSystem);
+        jobSystem.wait(s_worldDressingHandle);
+    };
+
+    // Player ownership marks a live gameplay presentation. Retiring it is the
+    // common boundary for menu exits, world replacements and failed-entry drains.
+    auto release_player_controller = [&]() {
+        g_app.audio.Reset(audioManager.get());
+        if (g_playerController) {
+            ReleasePhotoModeAndHud(g_app, renderPipeline);
+            g_playerController.reset();
+        }
+    };
+
+    auto entry_world_revision = gameSession->WorldRevision();
+    auto finish_world_replacement = [&]() {
+        renderPipeline.resume_far_world_readers();
+        // An open can refuse before adoption. Preserve the still-live world's visuals/results.
+        if (gameSession->WorldRevision() != entry_world_revision) {
+            release_player_controller();
+            prepare_world_entry();
+        }
+    };
+    std::string world_entry_error;
     auto refuse_world_entry = [&](const std::string& fallback, bool use_world_error = true) {
+        renderPipeline.resume_far_world_readers();
         const auto& detail = gameSession->GetWorldOpenError();
         const std::string error = !use_world_error || detail.empty() ? fallback : detail;
+        world_entry_error = error;
         LUMINUMBRA_CORE_ERROR("World open refused: {}", error);
         if (g_uiManager)
             g_uiManager->ShowMessage(error);
-        g_app.menu.menu_backdrop_active = false;
-        g_playerController.reset();
+        if (gameSession->WorldRevision() != entry_world_revision) {
+            g_app.menu.menu_backdrop_active = false;
+            release_player_controller();
+        }
         scenario_failed = benchmark_v3 || scenario_config.active() ||
-                          HasCommandLineFlag(argc, argv, "--load-world") ||
+                          HasCommandLineOption(argc, argv, "--load-world") ||
                           HasCommandLineFlag(argc, argv, "--auto-create-world");
         scenario_failure_reason = error;
         runtime_state_recorder.capture("world_open_refused",
@@ -2301,11 +3029,13 @@ int main(int argc, char* argv[]) {
                                        {});
     };
 
-    auto game_content_error = [&]() -> std::string {
+    auto game_content_error = [&](bool assets_verified = false) -> std::string {
         if (!game_asset_startup_error.empty())
             return game_asset_startup_error;
-        if (const auto error = VerifyGameAssets(root_dir); !error.empty())
-            return error;
+        if (!assets_verified) {
+            if (const auto error = VerifyGameAssets(root_dir); !error.empty())
+                return error;
+        }
         for (const std::string part : {"trunk", "branches", "leaves"}) {
             if (!renderPipeline.static_model_tex(std::string(kTreeMeshPrefix) + part + ".lmesh"))
                 return "Required tree materials could not be loaded by the renderer. Check the "
@@ -2313,18 +3043,40 @@ int main(int argc, char* argv[]) {
         }
         if (Luminumbra::Rendering::TreeImpostorsRequested(
                 Luminumbra::Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS")) &&
-            !renderPipeline.tree_impostor_enabled())
+            !renderPipeline.tree_impostor_enabled() &&
+            !renderPipeline.tree_impostor_coverage().refused())
             return "Required tree impostor baking failed. Check the client log for the renderer "
                    "error.";
         return {};
     };
 
-    auto finish_world_entry = [&]() {
-        g_playerController.reset();
+    Luminumbra::Client::WorldPresentationGate entry_presentation_gate;
+    Luminumbra::Client::WorldPresentationGate timelapse_presentation_gate;
+    std::chrono::steady_clock::time_point entry_presentation_started_at{};
+    std::chrono::steady_clock::time_point timelapse_presentation_started_at{};
+    bool entry_presentation_started = false;
+    bool entry_horizon_prepared = false;
+    bool entry_water_prepared = false;
+    bool timelapse_mode_prepared = false;
+    bool timelapse_presentation_ready = false;
+    auto finish_world_entry = [&](bool staged_entry = false) {
+        entry_presentation_gate = {};
+        timelapse_presentation_gate = {};
+        entry_presentation_started = false;
+        entry_horizon_prepared = false;
+        entry_water_prepared = false;
+        timelapse_mode_prepared = false;
+        timelapse_presentation_ready = false;
+        timelapse_presentation_started_at = {};
+        scenario_ready = false;
+        release_player_controller();
         g_procgen = {};
         g_app.worldDressing = {};
         g_app.foragers = {};
         g_app.weather = {};
+        // Thunder and the flash from the previous world must not carry over.
+        g_app.audio.Reset(audioManager.get());
+        renderPipeline.set_lightning_state({});
         g_app.interactions = {};
         g_app.foliage.cachedScatter.clear();
         g_app.foliage.scatterByChunk.clear();
@@ -2333,70 +3085,40 @@ int main(int argc, char* argv[]) {
         // rendering with the (now game-owned) camera/world.
         g_app.menu.menu_backdrop_active = false;
         if (auto* world_system = gameSession->GetWorldSystem()) {
-            // bake the live waterfall dressing once for this
-            // world. Detection is a pure function of the generated world
-            // (river course x steep height drop), so it is valid here even
-            // before chunks stream in; the sheets +  spray are render-only
-            // (never hashed). Covers both the runtime-scenario bypass path and
-            // the interactive loading path below.
-            renderPipeline.prepare_waterfalls(*world_system);
-            LUMINUMBRA_CORE_INFO("Waterfall dressing prepared: {} site(s).",
-                                 renderPipeline.waterfall_sites(*world_system).size());
+            // Apply to both creation and reload before any entry/streaming work.
+            // Explicit capture overrides bind this diagnostic to render identity.
+            if (benchmark_v4)
+                world_system->debug_set_streaming_radius_cap(
+                    scenario_config.benchmark_stream_radius);
+            if (!staged_entry) {
+                // bake the live waterfall dressing once for this
+                // world. Detection is a pure function of the generated world
+                // (river course x steep height drop), so it is valid here even
+                // before chunks stream in; the sheets +  spray are render-only
+                // (never hashed). Covers both the runtime-scenario bypass path and
+                // the interactive loading path below.
+                renderPipeline.prepare_waterfalls(*world_system);
+                LUMINUMBRA_CORE_INFO("Waterfall dressing prepared: {} site(s).",
+                                     renderPipeline.waterfall_sites(*world_system).size());
+            }
         }
 
         const bool bypass_loading_ui =
-            runtime_boot_recorder.enabled() ||
-            (scenario_config.active() && scenario_config.auto_enter_world);
+            !staged_entry && (benchmark_v4 || runtime_boot_recorder.enabled() ||
+                              (scenario_config.active() && scenario_config.auto_enter_world));
         if (bypass_loading_ui) {
-            LUMINUMBRA_CORE_INFO("Runtime scenario mode: entered world without loading UI.");
+            LUMINUMBRA_CORE_INFO(
+                "Runtime scenario mode: preparing world presentation before entry.");
             bool horizon_ready = true;
             if (gameSession->GetWorldSystem() && gameSession->GetPhysicsSystem()) {
-                horizon_ready = gameSession->GetWorldSystem()->EnsureSurfaceReadyNear(
-                    gameSession->GetMetadata().spawnPoint,
-                    gameSession->GetPhysicsSystem(),
-                    scenario_config.horizon_radius,
-                    scenario_config.collision_radius);
+                horizon_ready = gameSession->PrepareInitialSimulation(
+                    scenario_config.horizon_radius, scenario_config.collision_radius);
             }
-            g_camera = std::make_unique<Luminumbra::Rendering::Camera>(
-                gameSession->GetMetadata().spawnPoint);
-            g_camera->MouseSensitivity =
-                g_systemConfig.user().mouse_sensitivity; // user.video.mouse_sensitivity
-            g_camera->Zoom = g_systemConfig.user().fov;  // user.video.fov
-            g_playerController = std::make_unique<Luminumbra::Client::PlayerController>(
-                window,
-                g_camera.get(),
-                gameSession->GetPhysicsSystem(),
-                gameSession->ActiveRegionsEnabled() &&
-                        gameSession->GetActiveRegionLedger().tick() > 0
-                    ? gameSession->GetActiveRegionLedger().local_anchor()
-                    : std::nullopt);
-            g_playerController->ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
-            if (g_app.loading.world_render_data_initialized) {
-                renderPipeline.clear_all_chunk_data();
+            if (!horizon_ready) {
+                refuse_world_entry("Surface preparation exceeds the supported work budget.", false);
+                return;
             }
-            g_app.loading.world_render_data_initialized = true;
-            SetGameState(window, gameStateManager, GameState::IN_GAME);
-            last_readiness_report = EvaluateReadiness(scenario_config, gameSession.get());
-            if (!horizon_ready || !last_readiness_report.ready) {
-                scenario_failed = true;
-                scenario_failure_reason = "world_readiness_failed";
-                runtime_state_recorder.capture("world_readiness_failed",
-                                               &jobSystem,
-                                               gameSession.get(),
-                                               &renderPipeline,
-                                               scenario_frame_count,
-                                               last_readiness_report);
-            } else {
-                scenario_ready = true;
-                scenario_play_started_at = std::chrono::steady_clock::now();
-                runtime_state_recorder.capture("world_entered",
-                                               &jobSystem,
-                                               gameSession.get(),
-                                               &renderPipeline,
-                                               scenario_frame_count,
-                                               last_readiness_report);
-            }
-            return;
+            entry_horizon_prepared = true;
         }
 
         // Hide the main menu UI
@@ -2411,44 +3133,49 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 2. Switch to the loading state
-        SetGameState(window, gameStateManager, GameState::WORLD_LOADING);
+        // Staged entry already owns the loading state and its input routing.
+        if (!staged_entry)
+            SetGameState(window, gameStateManager, GameState::WORLD_LOADING);
 
         // 3. Get the list of chunks to generate and start the visualizer
-        auto* world_system = gameSession->GetWorldSystem();
-        // Use the actual spawn position for initial chunk loading
-        Luminumbra::Vec3 spawn_pos = gameSession->GetMetadata().spawnPoint;
-        if (runtime_boot_recorder.enabled()) {
+        if (bypass_loading_ui || runtime_boot_recorder.enabled()) {
             g_app.loading.initial_chunks_to_load.clear();
         } else {
-            g_app.loading.initial_chunks_to_load = world_system->GetInitialChunkLoadList(spawn_pos);
+            g_app.loading.initial_chunks_to_load = gameSession->TakeInitialChunkLoadList();
         }
 
         g_app.loading.generation_dispatch_index = 0;
-        if (g_loading_visualizer) {
+        if (g_loading_visualizer && !staged_entry) {
             g_loading_visualizer->BeginVisualization(g_app.loading.initial_chunks_to_load);
         }
     };
 
-    auto start_world_creation = [&](const std::string& name,
-                                    const std::string& seed,
-                                    const std::string& worldType,
-                                    const std::vector<Luminumbra::Client::WorldGenParam>& params) {
+    std::string benchmark_created_world_id;
+    std::string benchmark_saved_world_digest;
+    // Region freezes keep reading durable authority after the load callback returns.
+    std::unique_ptr<Measurement::VerifiedSaveSnapshot> benchmark_loaded_snapshot;
+    auto build_world_preset = [&](const std::string& name,
+                                  const std::string& worldType,
+                                  const std::vector<Luminumbra::Client::WorldGenParam>& params) {
         // If the customize form changed any param from the base preset, build a resolved preset
         // (base + only the real deltas) and hand it to CreateWorld, which embeds it in THIS world's
         // own save dir. No global custom files, no collisions, no dangling references. If nothing
         // changed, customPtr stays null and the curated base preset is used unchanged.
         std::string customPresetJson;
-        const std::string* customPtr = nullptr;
         if (!params.empty()) {
             try {
                 const std::filesystem::path base_path = std::filesystem::path(root_path_str) /
                                                         "worlds" / "atlas" / "presets" /
                                                         (worldType + ".json");
-                std::ifstream in(base_path);
-                if (in) {
-                    nlohmann::json base;
-                    in >> base;
+                nlohmann::json base;
+                bool missing = false;
+                if (Luminumbra::Persistence::ReadSavedJson(
+                        base_path,
+                        Luminumbra::Persistence::SavedInputLimits::kPresetBytes,
+                        base,
+                        missing,
+                        false) &&
+                    !missing) {
                     //  the form carries semantic-knob entries
                     // ("knob.<id>"/type "knob") alongside any advanced raw
                     // overrides. If knobs are present, resolve through the engine
@@ -2467,7 +3194,6 @@ int main(int argc, char* argv[]) {
                         if (kr.changed) {
                             kr.json["name"] = name;
                             customPresetJson = kr.json.dump(2);
-                            customPtr = &customPresetJson;
                             LUMINUMBRA_CORE_INFO("World knob layer: {} knob(s), {} override(s)",
                                                  kr.knob_count,
                                                  kr.override_count);
@@ -2478,7 +3204,6 @@ int main(int argc, char* argv[]) {
                         if (merged.changed) {
                             merged.json["name"] = name;
                             customPresetJson = merged.json.dump(2);
-                            customPtr = &customPresetJson;
                             LUMINUMBRA_CORE_INFO(
                                 "World customized: {} override(s) applied, {} skipped",
                                 merged.applied,
@@ -2494,15 +3219,30 @@ int main(int argc, char* argv[]) {
 
         if (scenario_config.preset_json_override) {
             customPresetJson = *scenario_config.preset_json_override;
-            customPtr = &customPresetJson;
         }
+        return customPresetJson;
+    };
+
+    auto start_world_creation = [&](const std::string& name,
+                                    const std::string& seed,
+                                    const std::string& worldType,
+                                    const std::vector<Luminumbra::Client::WorldGenParam>& params) {
+        const Luminumbra::Client::Attribution::PhaseScope callback_phase(
+            Luminumbra::Client::Attribution::Phase::WorldCreateCallback);
+        entry_world_revision = gameSession->WorldRevision();
+        const auto customPresetJson = build_world_preset(name, worldType, params);
+        const auto* customPtr = customPresetJson.empty() && !scenario_config.preset_json_override
+                                    ? nullptr
+                                    : &customPresetJson;
         const auto asset_error = game_content_error();
         if (!asset_error.empty()) {
             refuse_world_entry(asset_error, false);
             return;
         }
-        prepare_world_entry();
-        if (!gameSession->CreateWorld(name, seed, worldType, customPtr)) {
+        wait_for_world_entry_readers();
+        const bool created = gameSession->CreateWorld(name, seed, worldType, customPtr);
+        finish_world_replacement();
+        if (!created) {
             refuse_world_entry("Could not create this world. Check the save location and preset.");
             return;
         }
@@ -2516,26 +3256,86 @@ int main(int argc, char* argv[]) {
             refuse_world_entry("Could not restore saved world state.");
             return;
         }
+        if (benchmark_v4)
+            benchmark_created_world_id = gameSession->GetMetadata().worldId;
         finish_world_entry();
     };
 
     auto start_world_load = [&](const std::string& id) {
+        const Luminumbra::Client::Attribution::PhaseScope callback_phase(
+            Luminumbra::Client::Attribution::Phase::WorldLoadCallback);
+        try {
+            Measurement::require_workload_world_load(benchmark_v4, id, benchmark_created_world_id);
+        } catch (const std::exception& error) {
+            refuse_world_entry(error.what(), false);
+            return;
+        }
+        entry_world_revision = gameSession->WorldRevision();
         const auto asset_error = game_content_error();
         if (!asset_error.empty()) {
             refuse_world_entry(asset_error, false);
             return;
         }
-        // The UI's inspection is advisory: revalidate all artifacts at the moment of opening.
-        prepare_world_entry();
-        if (!gameSession->LoadWorld(id)) {
+        std::unique_ptr<Measurement::VerifiedSaveSnapshot> snapshot;
+        if (benchmark_v4) {
+            try {
+                snapshot = std::make_unique<Measurement::VerifiedSaveSnapshot>(
+                    gameSession->GetWorldSaveDir(), benchmark_saved_world_digest, id);
+            } catch (const std::exception& error) {
+                refuse_world_entry(error.what(), false);
+                return;
+            }
+        }
+        // Verify the snapshot before waiting for readers or changing the current world.
+        wait_for_world_entry_readers();
+        const bool loaded = snapshot ? gameSession->LoadWorldFrom(id, snapshot->root())
+                                     : gameSession->LoadWorld(id);
+        finish_world_replacement();
+        if (!loaded) {
             refuse_world_entry("Could not load this world.");
             return;
         }
+        // Keep the verified directory alive for later region freezes. Replace it only after
+        // the new session has loaded successfully; refusal retains the previous authority.
+        benchmark_loaded_snapshot = std::move(snapshot);
         // LoadWorld restores saved authority before this shared entry path starts generation.
         finish_world_entry();
     };
 
+    struct EntryRequest {
+        bool create = false;
+        std::string name;
+        std::string seed;
+        std::string world_type;
+        std::vector<Luminumbra::Client::WorldGenParam> params;
+        std::string id;
+    };
+    Luminumbra::Client::WorldEntry<EntryRequest> world_entry;
+    Luminumbra::Persistence::CreatedWorldArtifacts entry_artifacts;
+    // GLFW callbacks cannot capture main's locals. These point to the entry
+    // owner and last painted button bounds for this window's lifetime.
+    static auto* entry_input = &world_entry;
+    static ImVec4 entry_cancel_bounds{};
+    static bool entry_cancel_visible = false;
+    static double entry_cursor_x = 0.0;
+    static double entry_cursor_y = 0.0;
+    std::string entry_preset;
+    std::unique_ptr<Measurement::VerifiedSaveSnapshot> entry_load_snapshot;
+    std::shared_ptr<Luminumbra::world::GameSession::WorldPreparation> entry_prepared_world;
+    std::stop_source entry_stop;
+    Luminumbra::JobHandle entry_cpu_job;
+    std::optional<Luminumbra::Rendering::WaterfallPass::PreparedGeometry> entry_geometry;
+    std::string entry_worker_error;
+    bool entry_validation_started = false;
+    bool entry_validation_complete = false;
+    bool entry_restore_started = false;
+    bool entry_worker_started = false;
+    bool entry_adoption_started = false;
+    std::chrono::steady_clock::time_point entry_stage_started{};
+    double entry_stage_main_ms = 0.0;
+
     if (g_uiManager) {
+        g_uiManager->SetNavigationAwayCallback([&] { world_entry.cancel_input(true); });
         //  startup invariant — every semantic-knob spline endpoint
         // must lie within its mapped param's declared range (and splines be
         // monotone with neutral==default). A violation is a programming error in
@@ -2549,10 +3349,29 @@ int main(int argc, char* argv[]) {
                 throw std::runtime_error("KnobLayer endpoint validation failed (see log)");
             }
         }
-        g_uiManager->SetWorldCreationCallback(start_world_creation);
-        g_uiManager->SetLoadWorldCallback(start_world_load);
-        g_uiManager->SetSavedWorldList([root_path_str](const std::stop_token& stop) {
-            return Luminumbra::Persistence::EnumerateSavedWorlds(root_path_str, stop);
+        g_uiManager->SetWorldCreationCallback(
+            [&](const std::string& name,
+                const std::string& seed,
+                const std::string& type,
+                const std::vector<Luminumbra::Client::WorldGenParam>& params) {
+                const Luminumbra::Client::Attribution::PhaseScope callback_phase(
+                    Luminumbra::Client::Attribution::Phase::WorldCreateCallback);
+                world_entry.request(EntryRequest{.create = true,
+                                                 .name = name,
+                                                 .seed = seed,
+                                                 .world_type = type,
+                                                 .params = params,
+                                                 .id = {}});
+            });
+        g_uiManager->SetLoadWorldCallback([&](const std::string& id) {
+            const Luminumbra::Client::Attribution::PhaseScope callback_phase(
+                Luminumbra::Client::Attribution::Phase::WorldLoadCallback);
+            world_entry.request(EntryRequest{
+                .create = false, .name = {}, .seed = {}, .world_type = {}, .params = {}, .id = id});
+        });
+        g_uiManager->SetSavedWorldList([save_root = gameSession->GetSaveRootPath(),
+                                        root_path_str](const std::stop_token& stop) {
+            return Luminumbra::Persistence::EnumerateSavedWorlds(save_root, root_path_str, stop);
         });
         // Seed the create-world customize form from a preset: read generation_params.<path>.
         g_uiManager->SetWorldParamGetter([root_path_str](const std::string& worldType,
@@ -2560,11 +3379,16 @@ int main(int argc, char* argv[]) {
             try {
                 const std::filesystem::path pf = std::filesystem::path(root_path_str) / "worlds" /
                                                  "atlas" / "presets" / (worldType + ".json");
-                std::ifstream in(pf);
-                if (!in)
-                    return "";
                 nlohmann::json j;
-                in >> j;
+                bool missing = false;
+                if (!Luminumbra::Persistence::ReadSavedJson(
+                        pf,
+                        Luminumbra::Persistence::SavedInputLimits::kPresetBytes,
+                        j,
+                        missing,
+                        false) ||
+                    missing)
+                    return "";
                 j = Luminumbra::world::ResolveTerrainPresetDefaults(j);
                 //  seed a semantic knob from the preset's persisted
                 // knob layer (path "knob.<id>"). Curated presets carry none -> "" ->
@@ -2615,18 +3439,26 @@ int main(int argc, char* argv[]) {
         // (worlds/atlas/presets/user_<slug>.json). Worlds created from it still embed their own
         // resolved params, so the saved file is a starting template, not a load-bearing dependency.
         g_uiManager->SetWorldPresetSaver(
-            [root_path_str](
-                const std::string& displayName,
-                const std::string& baseType,
-                const std::vector<Luminumbra::Client::WorldGenParam>& params) -> std::string {
+            [root_dir](const std::string& displayName,
+                       const std::string& baseType,
+                       const std::vector<Luminumbra::Client::WorldGenParam>& params,
+                       bool overwrite_confirmed) -> std::string {
+                if (displayName.size() > Luminumbra::Persistence::SavedInputLimits::kPresetBytes)
+                    return "";
                 try {
                     const std::filesystem::path presets_dir =
-                        std::filesystem::path(root_path_str) / "worlds" / "atlas" / "presets";
-                    std::ifstream in(presets_dir / (baseType + ".json"));
-                    if (!in)
-                        return "";
+                        root_dir / "worlds" / "atlas" / "presets";
                     nlohmann::json base;
-                    in >> base;
+                    bool missing = false;
+                    // ReadSavedJson releases the base handle before replacement on Windows.
+                    if (!Luminumbra::Persistence::ReadSavedJson(
+                            presets_dir / (baseType + ".json"),
+                            Luminumbra::Persistence::SavedInputLimits::kPresetBytes,
+                            base,
+                            missing,
+                            false) ||
+                        missing)
+                        return "";
                     //  persist BOTH the knob layer (knob vector +
                     // baseline + override diff) AND the resolved params, so reloading
                     // the saved user preset restores the exact knob positions. Falls
@@ -2645,10 +3477,21 @@ int main(int argc, char* argv[]) {
                     }
                     const std::string worldType = "user_" + UserPresetSlug(displayName);
                     saved["name"] = displayName.empty() ? std::string("Custom") : displayName;
-                    std::ofstream out(presets_dir / (worldType + ".json"), std::ios::binary);
-                    if (!out)
+                    const auto destination = presets_dir / (worldType + ".json");
+                    std::string bytes;
+                    if (!Luminumbra::Persistence::BoundedJsonDump(
+                            saved,
+                            Luminumbra::Persistence::SavedInputLimits::kPresetBytes,
+                            bytes,
+                            2,
+                            false))
                         return "";
-                    out << saved.dump(2);
+                    using Writer = Luminumbra::Persistence::WorldSaveService;
+                    const bool published = overwrite_confirmed
+                                               ? Writer::write_file_durably(destination, bytes)
+                                               : Writer::create_file_durably(destination, bytes);
+                    if (!published)
+                        return "";
                     LUMINUMBRA_CORE_INFO("Saved user world preset: {}", worldType);
                     return worldType;
                 } catch (const std::exception& e) {
@@ -2657,38 +3500,58 @@ int main(int argc, char* argv[]) {
                 }
             });
         // Enumerate saved user presets (user_*.json) so create-world can offer them as chips.
-        g_uiManager->SetWorldPresetList(
-            [root_path_str]() -> std::vector<std::pair<std::string, std::string>> {
-                std::vector<std::pair<std::string, std::string>> out;
-                try {
-                    const std::filesystem::path presets_dir =
-                        std::filesystem::path(root_path_str) / "worlds" / "atlas" / "presets";
-                    if (!std::filesystem::exists(presets_dir))
-                        return out;
-                    for (const auto& entry : std::filesystem::directory_iterator(presets_dir)) {
-                        if (entry.path().extension() != ".json")
-                            continue;
-                        const std::string stem = entry.path().stem().string();
-                        if (stem.rfind("user_", 0) != 0)
-                            continue;
-                        std::string name = stem;
-                        try {
-                            std::ifstream f(entry.path());
-                            nlohmann::json j;
-                            f >> j;
-                            name = j.value("name", stem);
-                        } catch (...) {}
-                        out.emplace_back(name, stem);
-                    }
-                } catch (...) {}
-                return out;
-            });
-        // Collision check: does saving under this display name target an existing user preset?
-        // (The saver silently overwrites; the UI uses this to gate it behind a confirm.)
-        g_uiManager->SetWorldPresetExists([root_path_str](const std::string& displayName) -> bool {
+        g_uiManager->SetWorldPresetList([root_dir]()
+                                            -> std::vector<std::pair<std::string, std::string>> {
+            std::vector<std::pair<std::string, std::string>> out;
+            const auto report_name_failure = [] {
+                // At most one diagnostic across all presets and UI refreshes.
+                static std::atomic_flag reported{};
+                if (!reported.test_and_set(std::memory_order_relaxed))
+                    LUMINUMBRA_CORE_WARN("Cannot read user preset name; using filename");
+            };
             try {
-                const std::filesystem::path pf = std::filesystem::path(root_path_str) / "worlds" /
-                                                 "atlas" / "presets" /
+                const std::filesystem::path presets_dir = root_dir / "worlds" / "atlas" / "presets";
+                if (!std::filesystem::exists(presets_dir))
+                    return out;
+                for (const auto& entry : std::filesystem::directory_iterator(presets_dir)) {
+                    if (entry.path().extension() != ".json")
+                        continue;
+                    const std::string stem = entry.path().stem().string();
+                    if (stem.rfind("user_", 0) != 0)
+                        continue;
+                    std::string name = stem;
+                    try {
+                        nlohmann::json j;
+                        bool missing = false;
+                        if (Luminumbra::Persistence::ReadSavedJson(
+                                entry.path(),
+                                Luminumbra::Persistence::SavedInputLimits::kPresetBytes,
+                                j,
+                                missing,
+                                false) &&
+                            !missing) {
+                            name = j.value("name", stem);
+                        } else {
+                            report_name_failure();
+                        }
+                    } catch (...) {
+                        report_name_failure();
+                    }
+                    out.emplace_back(name, stem);
+                }
+            } catch (...) {
+                // At most one diagnostic even if the menu repeatedly refreshes the list.
+                static std::atomic_flag reported{};
+                if (!reported.test_and_set(std::memory_order_relaxed))
+                    LUMINUMBRA_CORE_WARN("Cannot enumerate user presets; list may be incomplete");
+            }
+            return out;
+        });
+        // Collision check: does saving under this display name target an existing user preset?
+        // The saver also enforces no replacement unless the UI supplies explicit consent.
+        g_uiManager->SetWorldPresetExists([root_dir](const std::string& displayName) -> bool {
+            try {
+                const std::filesystem::path pf = root_dir / "worlds" / "atlas" / "presets" /
                                                  ("user_" + UserPresetSlug(displayName) + ".json");
                 return std::filesystem::exists(pf);
             } catch (...) {
@@ -2697,17 +3560,21 @@ int main(int argc, char* argv[]) {
         });
         // Delete a saved user preset by its world-type id (user_<slug>). Guards against deleting
         // anything that isn't a user preset.
-        g_uiManager->SetWorldPresetDeleter([root_path_str](const std::string& worldType) -> bool {
+        g_uiManager->SetWorldPresetDeleter([root_dir](const std::string& worldType) -> bool {
             try {
                 if (worldType.rfind("user_", 0) != 0)
                     return false;
-                const std::filesystem::path pf = std::filesystem::path(root_path_str) / "worlds" /
-                                                 "atlas" / "presets" / (worldType + ".json");
+                const std::filesystem::path pf =
+                    root_dir / "worlds" / "atlas" / "presets" / (worldType + ".json");
                 std::error_code ec;
-                const bool removed = std::filesystem::remove(pf, ec);
+                const bool existed = std::filesystem::exists(pf, ec);
+                if (ec)
+                    return false;
+                const bool removed =
+                    Luminumbra::Persistence::WorldSaveService::remove_file_and_staging(pf);
                 if (removed)
                     LUMINUMBRA_CORE_INFO("Deleted user world preset: {}", worldType);
-                return removed && !ec;
+                return existed && removed;
             } catch (...) {
                 return false;
             }
@@ -2716,35 +3583,18 @@ int main(int argc, char* argv[]) {
         // id (user_<newslug>.json), removing the old file. Returns the new world-type id, "" on
         // fail.
         g_uiManager->SetWorldPresetRenamer(
-            [root_path_str](const std::string& worldType,
-                            const std::string& newDisplayName) -> std::string {
+            [root_dir](const std::string& worldType,
+                       const std::string& newDisplayName) -> std::string {
                 try {
                     if (worldType.rfind("user_", 0) != 0)
                         return "";
-                    const std::filesystem::path dir =
-                        std::filesystem::path(root_path_str) / "worlds" / "atlas" / "presets";
+                    const std::filesystem::path dir = root_dir / "worlds" / "atlas" / "presets";
                     const std::filesystem::path src = dir / (worldType + ".json");
-                    if (!std::filesystem::exists(src))
-                        return "";
-                    nlohmann::json j;
-                    {
-                        std::ifstream in(src);
-                        if (!in)
-                            return "";
-                        in >> j;
-                    }
-                    j["name"] = newDisplayName.empty() ? std::string("Custom") : newDisplayName;
                     const std::string newType = "user_" + UserPresetSlug(newDisplayName);
                     const std::filesystem::path dst = dir / (newType + ".json");
-                    {
-                        std::ofstream out(dst, std::ios::binary);
-                        if (!out)
-                            return "";
-                        out << j.dump(2);
-                    }
-                    if (newType != worldType) {
-                        std::error_code ec;
-                        std::filesystem::remove(src, ec);
+                    if (!Luminumbra::Client::RenameUserPreset(src, dst, newDisplayName)) {
+                        LUMINUMBRA_CORE_ERROR("Could not rename user preset {}", worldType);
+                        return "";
                     }
                     LUMINUMBRA_CORE_INFO("Renamed user preset {} -> {}", worldType, newType);
                     return newType;
@@ -2756,6 +3606,33 @@ int main(int argc, char* argv[]) {
         // Wire the RML Settings screen (settings.rml) to the SystemConfig user settings.
         // Live-apply mirrors the  ImGui panel; Save persists the per-user overlay.
         Luminumbra::Client::SettingsBridge sb;
+        sb.GetGraphics = [&] {
+            auto display = graphics_state.Display();
+            display.effective.frame_pacing = {.vsync = g_systemConfig.user().vsync,
+                                              .frame_cap = g_systemConfig.user().frame_cap};
+            const auto& recovery = g_systemConfig.settings_load_report().recovery_reason;
+            if (!recovery.empty())
+                display.status += " | Settings recovery: " + recovery + "; original file preserved";
+            if (g_app.hardwareInfo) {
+                display.hardware =
+                    Luminumbra::Client::GraphicsHardwareSummary(g_app.hardwareInfo->inputs) +
+                    " | Recommended: " +
+                    std::string(luminumbra::core::GraphicsPresetDisplayName(
+                        g_app.hardwareInfo->recommendation.preset));
+            }
+            return display;
+        };
+        sb.EditGraphics = [&](const Luminumbra::Client::GraphicsEdit& edit) {
+            if (edit.kind == Luminumbra::Client::GraphicsEditKind::DetectApply) {
+                g_app.hardwareInfo = Luminumbra::Client::DetectHardwareInfo(window);
+                graphics_state.Stage(edit, g_app.hardwareInfo->inputs);
+            } else {
+                graphics_state.Stage(edit);
+            }
+        };
+        sb.SaveGraphics = [&] {
+            graphics_state.ScheduleSave(glfwGetTime());
+        };
         sb.GetResolution = [&] {
             return g_systemConfig.user().resolution;
         };
@@ -2768,12 +3645,33 @@ int main(int argc, char* argv[]) {
         sb.SetWindowMode = [&](const std::string& v) {
             g_systemConfig.user().window_mode = v;
         };
+        sb.GetPerfHud = [&] {
+            return developerConsole.Widgets().Visible("perf.hud");
+        };
+        sb.SetPerfHud = [&](bool value) {
+            developerConsole.Widgets().SetVisible("perf.hud", value);
+        };
+        sb.OpenDeveloperConsole = [&] {
+            if (DeveloperUiAllowed(g_app)) {
+                developerConsole.SetOpen(true);
+                RefreshInputOwnership(window);
+            }
+        };
+        sb.GetDeveloperHelp = [&] {
+            return developerConsole.HelpText();
+        };
         sb.GetVSync = [&] {
             return g_systemConfig.user().vsync;
         };
         sb.SetVSync = [&](bool v) {
             g_systemConfig.user().vsync = v;
-            glfwSwapInterval(v ? 1 : 0);
+        };
+        sb.GetFrameCap = [&] {
+            return g_systemConfig.user().frame_cap;
+        };
+        sb.SetFrameCap = [&](int cap) {
+            if (luminumbra::core::IsValidFrameCap(cap))
+                g_systemConfig.user().frame_cap = cap;
         };
         sb.GetFov = [&] {
             return g_systemConfig.user().fov;
@@ -2847,8 +3745,7 @@ int main(int argc, char* argv[]) {
             }
         };
         sb.Save = [&] {
-            return g_systemConfig.SaveUserOverlay(
-                luminumbra::core::SystemConfig::DefaultUserOverlayPath());
+            return developerConsole.SavePreferences();
         };
         g_uiManager->SetSettingsBridge(std::move(sb));
         // Apply the PERSISTED UI/HUD scale to the freshly-created RmlUi context so the HUD
@@ -2866,19 +3763,22 @@ int main(int argc, char* argv[]) {
             if (act == "resume") {
                 SetGamePaused(window, false);
             } else if (act == "quit") {
+                if (!session_persistence_allowed())
+                    return;
                 if (g_camera)
                     gameSession->SetSpawnPoint(g_playerController
                                                    ? g_playerController->SavedSpawnAnchor()
                                                    : g_camera->Position);
-                // Synchronous main-thread save; shutdown cannot overlap this callback.
-                if (!gameSession->SaveWorldState() || !gameSession->SaveWorld()) {
+                // Complete accepted cache writes without dismantling the live world.
+                renderPipeline.wait_for_accepted_far_tile_writes();
+                if (!gameSession->SaveWorld()) {
                     if (g_uiManager)
                         g_uiManager->ShowMessage("Could not save this world. Check available disk "
                                                  "space and permissions before leaving.");
                     return;
                 }
                 prepare_world_entry();
-                g_playerController.reset();
+                release_player_controller();
                 SetGamePaused(window, false);
                 SetGameState(window, gameStateManager, GameState::MAIN_MENU);
                 if (g_uiManager)
@@ -2887,9 +3787,319 @@ int main(int argc, char* argv[]) {
         });
     }
 
-    glfwSetKeyCallback(window, key_callback);
+    const bool worldgenGraphAtBoot = HasCommandLineFlag(argc, argv, "--worldgen-graph");
+    double observedFrameSeconds = 0.0;
+    // Explicit registrations and current-service callbacks; no player/world pointers retained.
+    namespace Developer = Luminumbra::Client::Debug;
+    luminumbra::core::InspectorRegistry inspectors;
+    const auto perfHudInspector = Developer::RegisterPerfHudInspector(inspectors);
+    std::uint64_t inspectorFrame = 0;
+    std::vector<std::string> developerShaderReloads;
+    Developer::DeveloperHost developerHost;
+    developerHost.renderer_available = [&] {
+        const bool available = gameStateManager.GetCurrentState() == GameState::IN_GAME &&
+                               g_app.capture.timelapse_frames == 0;
+        return Developer::Availability{available,
+                                       available ? "" : "Renderer tools require ordinary play"};
+    };
+    developerHost.shader_names = [&] {
+        std::vector<std::string> names{"all"};
+        renderPipeline.enumerate_shaders(
+            [&](const char* name, Luminumbra::Rendering::Shader* shader) {
+                if (shader)
+                    names.emplace_back(name);
+            });
+        return names;
+    };
+    developerHost.execute = [&](const std::string& name, const Developer::CommandArguments& args) {
+        if (name == "shader reload") {
+            if (developerShaderReloads.size() >= 128)
+                return Developer::CommandResult{false, "Shader request queue full"};
+            developerShaderReloads.push_back(args.empty() ? "all" : std::get<std::string>(args[0]));
+        } else if (name == "shader watch")
+            g_app.overlay.shader_auto_reload = std::get<bool>(args[0]);
+        else if (name == "render debug") {
+            const std::vector<std::string> modes{
+                "off", "albedo", "normal", "depth", "material", "position"};
+            g_app.overlay.debug_view_mode = static_cast<int>(
+                std::find(modes.begin(), modes.end(), std::get<std::string>(args[0])) -
+                modes.begin());
+            Luminumbra::Rendering::DebugViewPass::controls().view =
+                Luminumbra::Rendering::DebugViewPass::None;
+        } else if (name == "render debug-cycle")
+            Luminumbra::Rendering::DebugViewPass::cycle_mode(g_app.overlay.debug_view_mode);
+        else if (name == "render wireframe")
+            g_app.overlay.wireframe_mode = std::get<bool>(args[0]);
+        else if (name == "render wireframe-toggle")
+            g_app.overlay.wireframe_mode = !g_app.overlay.wireframe_mode;
+        else if (name == "time scale")
+            g_app.capture.timeScale = std::get<float>(args[0]);
+        else if (name == "time slower")
+            g_app.capture.timeScale =
+                g_app.capture.timeScale <= 0.125f ? 0.0f : g_app.capture.timeScale * 0.5f;
+        else if (name == "time faster")
+            g_app.capture.timeScale = g_app.capture.timeScale < 0.125f
+                                          ? 0.125f
+                                          : std::min(g_app.capture.timeScale * 2.0f, 16.0f);
+        else if (name == "time reset")
+            g_app.capture.timeScale = 1.0f;
+        else
+            return Developer::CommandResult{false, "Client operation unavailable"};
+        return Developer::CommandResult{};
+    };
+    developerHost.save = [&] {
+        // Explicit saves flush graphics before capturing developer preferences and writing once.
+        if (!apply_pending_graphics())
+            return false;
+        auto& preferences = g_systemConfig.user().developer;
+        for (const auto& def : developerConsole.Widgets().List()) {
+            if (def.presentation == Developer::Presentation::ActionOnly)
+                continue;
+            preferences.widgets[def.persistence_key] = developerConsole.Widgets().Visible(def.id);
+            if (const auto layout = developerConsole.Widgets().Layout(def.id))
+                preferences.layouts[def.persistence_key] = *layout;
+        }
+        if (const auto layout = developerConsole.Layout())
+            preferences.layouts["console.toggle"] = *layout;
+        for (const auto& def : developerConsole.Bindings().List()) {
+            const auto chord = developerConsole.Bindings().Get(def.id);
+            preferences.bindings[def.id] = {chord ? chord->key : -1, chord ? chord->mods : 0};
+        }
+        if (g_uiManager)
+            g_uiManager->RefreshDeveloperSettings();
+        return save_graphics();
+    };
+    developerHost.gameplay_help = [&] {
+        std::string help = "Gameplay and lifecycle presentation bindings:\n";
+        for (const auto& def : Luminumbra::Client::kInputActionDefs)
+            help += std::string(def.name) + " = " +
+                    Developer::FormatKeyChord(
+                        Developer::KeyChord{g_systemConfig.keybind(def.name, def.default_key), 0}) +
+                    "\n";
+        return help + "Loading presentation follows world loading; Escape pauses; F11 fullscreen; "
+                      "Alt+Enter window mode.\n";
+    };
+    DeveloperWidgetServices widgetServices;
+    const auto worldAvailable = [&] {
+        const bool available =
+            gameStateManager.GetCurrentState() == GameState::IN_GAME && gameSession;
+        return Developer::Availability{available, available ? "" : "Requires a loaded world"};
+    };
+    const auto playerAvailable = [&] {
+        const bool available =
+            gameStateManager.GetCurrentState() == GameState::IN_GAME && g_playerController;
+        return Developer::Availability{available, available ? "" : "Requires a current player"};
+    };
+    widgetServices["perf.hud"] = {
+        {}, [&](Developer::DeveloperFrameAdapter&) {
+            Developer::PerfHudSample sample;
+            sample.frame_seconds = observedFrameSeconds;
+            sample.observed_frame = inspectorFrame;
+            if (g_uiManager)
+                sample.ui_submit_ms = g_uiManager->GetLastUiFrameMs();
+            if (gameStateManager.GetCurrentState() == GameState::IN_GAME)
+                sample.terrain_draws = renderPipeline.get_last_render_pass_stats().terrain_draws;
+            if (perfHudInspector &&
+                Developer::PublishPerfHudInspector(inspectors, *perfHudInspector, sample)) {
+                Developer::DrawPerfHudContents(inspectors.Read(*perfHudInspector, inspectorFrame));
+            } else {
+                Developer::DrawPerfHudContents(std::nullopt);
+            }
+        }};
+    widgetServices["perf.gpu"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
+                                      DrawGpuProfilerContents(renderPipeline, g_uiManager.get());
+                                  }};
+    widgetServices["render.shaders"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
+                                            DrawShaderContents(
+                                                g_app, renderPipeline, developerConsole);
+                                        }};
+    widgetServices["render.debug_views"] = {
+        worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
+            Developer::DrawDebugViewContents(developerConsole, g_app.overlay.debug_view_mode);
+        }};
+    widgetServices["render.wireframe"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
+                                              Developer::DrawWireframeContents(
+                                                  developerConsole, g_app.overlay.wireframe_mode);
+                                          }};
+    widgetServices["world.generation"] = {
+        {}, [&](Developer::DeveloperFrameAdapter&) {
+            if (!worldGenViewer) {
+                worldGenViewer = std::make_unique<Luminumbra::Client::WorldGenViewer>();
+                worldGenViewer->SetGraphEnabled(worldgenGraphAtBoot);
+            }
+            // Menu backdrop and automated/networked scenarios must never be live application
+            // targets.
+            auto* liveWorld =
+                worldAvailable().available && !scenario_config.active() && DeveloperUiAllowed(g_app)
+                    ? gameSession->GetWorldSystem()
+                    : nullptr;
+            worldGenViewer->DrawContents(liveWorld, renderPipeline);
+        }};
+    widgetServices["client.settings"] = {playerAvailable,
+                                         [&](Developer::DeveloperFrameAdapter&) {
+                                             DrawSettingsContents(g_app,
+                                                                  window,
+                                                                  g_camera.get(),
+                                                                  audioManager.get(),
+                                                                  g_systemConfig,
+                                                                  g_windowState,
+                                                                  developerConsole);
+                                         },
+                                         [&](bool visible) {
+                                             if (!visible)
+                                                 g_app.hud.rebindCaptureAction = -1;
+                                         }};
+    widgetServices["runtime.time"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
+                                          Developer::DrawTimeControlContents(
+                                              developerConsole, g_app.capture.timeScale);
+                                      }};
+    widgetServices["runtime.time_indicator"] = {
+        [&] {
+            return Developer::Availability{g_app.capture.timeScale != 1.0f,
+                                           "Time scale is real-time"};
+        },
+        [&](Developer::DeveloperFrameAdapter&) {
+            Developer::DrawTimeIndicatorContents(
+                g_app.capture.timeScale,
+                Developer::FormatKeyChord(developerConsole.Bindings().Get("time.reset")));
+        }};
+    widgetServices["player.state"] = {playerAvailable, [&](Developer::DeveloperFrameAdapter&) {
+                                          g_playerController->DrawDebugContents();
+                                      }};
+    widgetServices["farm.debug"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
+                                        DrawFarmDiagnosticsContents(g_app);
+                                    }};
+    widgetServices["world.creature_labels"] = {
+        worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
+            DrawCreatureNameplates(g_app, window, g_camera.get(), gameSession.get());
+        }};
+    widgetServices["ui.data_stream"] = {
+        {}, [](Developer::DeveloperFrameAdapter&) {
+            Luminumbra::Client::UI::UIDataStreamManager::GetInstance().DrawDebugContents();
+        }};
+    widgetServices["ui.debugger"] = {
+        [&] {
+            const bool available = g_uiManager && g_uiManager->GetContext();
+            return Developer::Availability{available, available ? "" : "RmlUi context unavailable"};
+        },
+        [&](Developer::DeveloperFrameAdapter&) { g_uiManager->DrawDeveloperDebuggerContents(); },
+        [&](bool visible) {
+            if (g_uiManager)
+                g_uiManager->SetDeveloperDebuggerVisible(visible && DeveloperUiAllowed(g_app));
+        }};
+    developerConsole.Initialize(std::move(developerHost), RegisterDeveloperWidgets(widgetServices));
+    // Overlapping scope reservations include currently resolved gameplay controls.
+    auto& developerBindings = developerConsole.Bindings();
+    for (const int key : {GLFW_KEY_ESCAPE,
+                          GLFW_KEY_TAB,
+                          GLFW_KEY_ENTER,
+                          GLFW_KEY_BACKSPACE,
+                          GLFW_KEY_DELETE,
+                          GLFW_KEY_RIGHT,
+                          GLFW_KEY_LEFT,
+                          GLFW_KEY_DOWN,
+                          GLFW_KEY_UP,
+                          GLFW_KEY_HOME,
+                          GLFW_KEY_END,
+                          GLFW_KEY_PAGE_UP,
+                          GLFW_KEY_PAGE_DOWN,
+                          GLFW_KEY_F11})
+        developerBindings.Reserve({key, 0},
+                                  Developer::Global | Developer::Gameplay | Developer::Photo,
+                                  "window/navigation");
+    developerBindings.Reserve({GLFW_KEY_ENTER, GLFW_MOD_ALT},
+                              Developer::Global | Developer::Gameplay | Developer::Photo,
+                              "window mode");
+    developerBindings.external_conflict = [&](Developer::KeyChord chord, unsigned scopes) {
+        const std::vector<int> navigation{GLFW_KEY_ESCAPE,
+                                          GLFW_KEY_TAB,
+                                          GLFW_KEY_ENTER,
+                                          GLFW_KEY_BACKSPACE,
+                                          GLFW_KEY_DELETE,
+                                          GLFW_KEY_RIGHT,
+                                          GLFW_KEY_LEFT,
+                                          GLFW_KEY_DOWN,
+                                          GLFW_KEY_UP,
+                                          GLFW_KEY_HOME,
+                                          GLFW_KEY_END,
+                                          GLFW_KEY_PAGE_UP,
+                                          GLFW_KEY_PAGE_DOWN,
+                                          GLFW_KEY_F11};
+        if (std::find(navigation.begin(), navigation.end(), chord.key) != navigation.end())
+            return std::string("Reserved window/navigation key");
+        for (const auto& def : Luminumbra::Client::kInputActionDefs) {
+            const bool photo_only =
+                def.action >= Luminumbra::Client::InputAction::Shutter &&
+                def.action <= Luminumbra::Client::InputAction::PhotoWeatherCycle;
+            const unsigned active =
+                photo_only ? Developer::Photo : Developer::Gameplay | Developer::Photo;
+            if ((active & scopes) && chord.key == g_systemConfig.keybind(def.name, def.default_key))
+                return std::string("Conflicts with gameplay: ") + def.name;
+        }
+        if ((scopes & (Developer::Gameplay | Developer::Photo)) &&
+            (chord.key == GLFW_KEY_R || chord.key == GLFW_KEY_T || chord.key == GLFW_KEY_V))
+            return std::string("Conflicts with world interaction");
+        return std::string{};
+    };
+    developerBindings.conflict_reported = [](const std::string& message) {
+        // The attached dispatcher delivers this warning to the console as well.
+        LUMINUMBRA_CORE_WARN("{}", message);
+    };
+    // Resolve saved recognized records independently, leaving bounded unknown records in
+    // SystemConfig.
+    auto visibilityChanged = std::move(developerConsole.Widgets().changed);
+    auto bindingChanged = std::move(developerBindings.changed);
+    developerConsole.Widgets().changed = {};
+    developerBindings.changed = {};
+    const auto& preferences = g_systemConfig.user().developer;
+    for (const auto& def : developerConsole.Widgets().List()) {
+        if (def.presentation == Developer::Presentation::ActionOnly)
+            continue;
+        const auto layout = preferences.layouts.find(def.persistence_key);
+        const bool has_layout = layout != preferences.layouts.end() &&
+                                def.presentation == Developer::Presentation::ConsolePanel;
+        developerConsole.Widgets().SetVisible(
+            def.id,
+            has_layout ? layout->second.open
+                       : preferences.WidgetVisible(def.persistence_key, def.default_visible));
+        if (has_layout)
+            developerConsole.Widgets().SetLayout(def.id, layout->second);
+    }
+    if (const auto layout = preferences.layouts.find("console.toggle");
+        layout != preferences.layouts.end())
+        developerConsole.RestoreLayout(layout->second);
+    developerBindings.ApplySaved(preferences.bindings);
+    developerConsole.Widgets().changed = std::move(visibilityChanged);
+    developerBindings.changed = std::move(bindingChanged);
+    InstallInputCallbacks(window);
+    glfwSetKeyCallback(
+        window, [](GLFWwindow* callback_window, int key, int scancode, int action, int mods) {
+            if (key == GLFW_KEY_ESCAPE)
+                entry_input->cancel_input(action == GLFW_PRESS);
+            key_callback(callback_window, key, scancode, action, mods);
+        });
+    glfwSetWindowCloseCallback(window, [](GLFWwindow*) { entry_input->cancel_input(true); });
+    glfwSetCursorPosCallback(window, [](GLFWwindow* callback_window, double xpos, double ypos) {
+        entry_cursor_x = xpos;
+        entry_cursor_y = ypos;
+        mouse_callback(callback_window, xpos, ypos);
+    });
+    glfwSetMouseButtonCallback(
+        window, [](GLFWwindow* callback_window, int button, int action, int mods) {
+            if (entry_input->active() && entry_cancel_visible && button == GLFW_MOUSE_BUTTON_LEFT) {
+                const bool inside = entry_cursor_x >= entry_cancel_bounds.x &&
+                                    entry_cursor_y >= entry_cancel_bounds.y &&
+                                    entry_cursor_x < entry_cancel_bounds.z &&
+                                    entry_cursor_y < entry_cancel_bounds.w;
+                entry_input->cancel_input(inside && action == GLFW_PRESS);
+            }
+            mouse_button_callback(callback_window, button, action, mods);
+        });
+
     SetGameState(window, gameStateManager, GameState::MAIN_MENU);
     audioManager->PlayMusic("music_main_menu");
+    // Ordinary menu startup also needs a backend observation, without a scenario/world.
+    runtime_state_recorder.capture("audio_startup", &jobSystem, gameSession.get(), nullptr, 0, {});
     if (g_uiManager) {
         // --ui-screenshot: open the requested screen directly in menu state instead of the menu.
         const std::string boot_doc = g_app.capture.ui_screenshot_screen.empty()
@@ -2938,19 +4148,8 @@ int main(int argc, char* argv[]) {
                              {});
     }
 
-    std::unique_ptr<Luminumbra::Client::WorldGenViewer> worldGenViewer;
-    if (g_app.overlay.imgui_enabled) {
-        worldGenViewer = std::make_unique<Luminumbra::Client::WorldGenViewer>();
-        //  --worldgen-graph turns on the constrained layer-graph
-        // authoring panel inside the inspector (a flagged INTERNAL dev tool, NOT
-        // the shipping RmlUi create surface) and opens the inspector at boot.
-        if (HasCommandLineFlag(argc, argv, "--worldgen-graph")) {
-            worldGenViewer->SetGraphEnabled(true);
-            g_app.overlay.show_worldgen_viewer = true;
-            LUMINUMBRA_CORE_INFO("--worldgen-graph: constrained layer-graph authoring panel "
-                                 "enabled ( toggles the inspector)");
-        }
-    }
+    if (DeveloperUiAllowed(g_app) && worldgenGraphAtBoot)
+        developerConsole.Widgets().SetVisible("world.generation", true);
 
     //  the create-world LIVE WORLD-PREVIEW DIORAMA controller.
     // Owns a bounded candidate world + an offscreen FBO + an orbit camera; the
@@ -2958,18 +4157,24 @@ int main(int argc, char* argv[]) {
     // renders it to the FBO via the real pipeline, and blits it into the
     // #preview_pane screen rect under the transparent create panel. Built lazily
     // on first create-world activation so a headless/automated run pays nothing.
-    auto worldgenPreview = std::make_unique<Luminumbra::Client::WorldgenPreview>();
-    // Preview orbit/drag bookkeeping consumed by the menu-branch renderer
-    // (app/MenuScreens.cpp).
-    MenuPreviewState menuPreviewState;
+    worldgenPreview = std::make_unique<Luminumbra::Client::WorldgenPreview>();
 
     if (runtime_boot_recorder.enabled() &&
         gameStateManager.GetCurrentState() == GameState::IN_GAME) {
         LUMINUMBRA_CORE_INFO(
             "Runtime boot metrics mode: capturing fixed frames through streaming scheduler.");
+        const auto release_capture_session = [&] {
+            gameSession.reset();
+            jobSystem.shutdown();
+        };
         if (gameSession->GetWorldSystem() && gameSession->GetPhysicsSystem()) {
-            gameSession->GetWorldSystem()->EnsureSurfaceReadyNear(
-                gameSession->GetMetadata().spawnPoint, gameSession->GetPhysicsSystem(), 4, 2);
+            if (!gameSession->GetWorldSystem()->EnsureSurfaceReadyNear(
+                    gameSession->GetMetadata().spawnPoint, gameSession->GetPhysicsSystem(), 4, 2)) {
+                LUMINUMBRA_CORE_ERROR("Runtime capture refused: surface preparation failed");
+                prepare_world_entry();
+                teardown_client(ignore_shutdown, release_capture_session);
+                return 2;
+            }
         }
 
         constexpr float capture_delta_time = 1.0f / 60.0f;
@@ -2977,25 +4182,31 @@ int main(int argc, char* argv[]) {
         const int max_capture_attempts = runtime_boot_frames * 6;
         for (int attempt = 0; attempt < max_capture_attempts && !runtime_boot_recorder.complete();
              ++attempt) {
+            LUMIN_PROFILE_FRAME_N("Client capture");
+            LUMIN_PROFILE_ZONE_N("Client capture frame");
             if (gameSession->GetWorldSystem()) {
                 gameSession->GetWorldSystem()->update(
                     gameSession->GetRegistry(), capture_position, nullptr);
             }
             if (gameSession->GetWorldSystem() && g_camera) {
-                if (gameSession->GetWorldSystem()->get_renderable_chunks().empty()) {
+                if (gameSession->GetWorldSystem()->renderable_chunks_view().empty()) {
                     continue;
                 }
                 if (runtime_boot_recorder.complete()) {
                     break;
                 }
                 glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                const auto runtime_budget_begin = begin_budget_frame();
+                renderPipeline.begin_gpu_pass_timing_presentation();
                 renderPipeline.render_frame(gameSession->GetRegistry(),
                                             *gameSession->GetWorldSystem(),
                                             *g_camera,
                                             capture_delta_time,
                                             g_app.overlay.wireframe_mode);
+                finish_budget_frame(runtime_budget_begin);
                 runtime_boot_recorder.record_frame(capture_delta_time, renderPipeline);
-                glfwSwapBuffers(window);
+                renderPipeline.end_gpu_pass_timing_presentation();
+                LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
             }
         }
 
@@ -3004,6 +4215,8 @@ int main(int argc, char* argv[]) {
                              wrote_metrics ? "written" : "failed",
                              runtime_boot_frames,
                              runtime_boot_output.string());
+        prepare_world_entry();
+        g_app.audio.Reset(audioManager.get());
         if (auto* world_system = gameSession->GetWorldSystem()) {
             world_system->clear_world(nullptr);
         }
@@ -3023,24 +4236,21 @@ int main(int argc, char* argv[]) {
                                    !HasCommandLineFlag(argc, argv, "--no-menu-backdrop") &&
                                    gameStateManager.GetCurrentState() == GameState::MAIN_MENU;
         if (want_backdrop) {
-            renderPipeline.prepare_world_swap();
             // Use a deterministic golden-hour mountain vista behind the menu:
             // fixed seed, camera, dusk time-of-day, and cloud cover.
-            // drain any in-flight  scan before replacing the world.
-            DrainBackgroundWorldScan(jobSystem);
-            // same contract for the world-dressing placement job.
-            DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
-            if (gameSession->CreateTransientWorld("Menu Vista", "424242", "mountains") &&
-                gameSession->LoadWorldState()) {
-                if (auto* ws = gameSession->GetWorldSystem()) {
-                    // Surface-ready around the FIXED vantage (8,*,8), not the spawn point, so the
-                    // framed valley is streamed in before the first menu frame.
-                    if (gameSession->GetPhysicsSystem()) {
-                        ws->EnsureSurfaceReadyNear(Luminumbra::Vec3(8.0f, 58.0f, 8.0f),
-                                                   gameSession->GetPhysicsSystem(),
-                                                   6,
-                                                   2);
-                    }
+            entry_world_revision = gameSession->WorldRevision();
+            wait_for_world_entry_readers();
+            const bool created =
+                gameSession->CreateTransientWorld("Menu Vista", "424242", "mountains");
+            finish_world_replacement();
+            if (created && gameSession->LoadWorldState()) {
+                // Prepare the fixed vantage before publishing the backdrop as ready.
+                if (auto* ws = gameSession->GetWorldSystem();
+                    ws && gameSession->GetPhysicsSystem() &&
+                    ws->EnsureSurfaceReadyNear(Luminumbra::Vec3(8.0f, 58.0f, 8.0f),
+                                               gameSession->GetPhysicsSystem(),
+                                               6,
+                                               2)) {
                     g_camera = std::make_unique<Luminumbra::Rendering::Camera>(
                         glm::vec3(8.0f, 58.0f, 8.0f),
                         glm::vec3(0.0f, 1.0f, 0.0f),
@@ -3056,13 +4266,16 @@ int main(int argc, char* argv[]) {
                     g_app.loading.world_render_data_initialized = true;
                     g_app.menu.menu_backdrop_active = true;
                     LUMINUMBRA_CORE_INFO("Menu backdrop world ready (golden-hour mountain vista).");
+                } else {
+                    refuse_world_entry("Menu surface preparation failed.", false);
                 }
             }
         }
     }
 
-    int exit_code = 0;
+    entry_world_revision = gameSession->WorldRevision();
     float lastFrame = 0.0f;
+    double previousObservedFrame = glfwGetTime();
     // Scenario driving/capture seam (core/ScenarioRunner.h): the runner is
     // created ONLY for `--scenario` runs (scenario_config.active()); a null
     // runner leaves the frame loop on exactly the non-scenario branches it
@@ -3087,16 +4300,10 @@ int main(int argc, char* argv[]) {
                                                 scenario_play_started_at,
                                                 last_readiness_report,
                                                 exit_code};
-#if defined(LUMINUMBRA_QA_RUNNER)
     const std::unique_ptr<ScenarioRunner> scenario_runner =
-        scenario_config.active() ? CreateScenarioRunner(scenario_frame_context) : nullptr;
-#else
-    // Shipping build: no harness linked; the guard at the top of main() already
-    // rejected any --scenario request, so the runner is permanently null and
-    // the frame loop takes only its non-scenario branches.
-    const std::unique_ptr<ScenarioRunner> scenario_runner;
-    (void)scenario_frame_context;
-#endif
+        scenario_runner_factory && scenario_config.active()
+            ? scenario_runner_factory(scenario_frame_context)
+            : nullptr;
     //  honest CPU-vs-GPU attribution for --render-benchmark.
     // wall = max(CPU_submit, GPU_work) + present. NVML is loaded lazily on the
     // first measured frame (optional / guarded).
@@ -3110,6 +4317,8 @@ int main(int argc, char* argv[]) {
     const glm::vec3 kRenderBenchmarkCameraPosition(Luminumbra::BenchmarkPose::kPosX,
                                                    Luminumbra::BenchmarkPose::kPosY,
                                                    Luminumbra::BenchmarkPose::kPosZ);
+    // Ten appended GPU intervals; the final two are included in Skybox.
+    std::array<double, Measurement::kPassCount - Measurement::kLegacyPassCount> gpu_stage_totals{};
     std::unique_ptr<Measurement::SampleRing> measured_samples;
     std::unique_ptr<Luminumbra::Rendering::BenchmarkGpuQueries> benchmark_queries;
     std::uint64_t traversal_ticks = 0;
@@ -3118,42 +4327,807 @@ int main(int argc, char* argv[]) {
     nlohmann::json benchmark_world_identity;
     std::chrono::steady_clock::time_point traversal_start{};
     double traversal_measured_duration = 0.0;
-    nlohmann::json traversal_camera_samples = nlohmann::json::array();
+    // Each buffer is allocated before warmup: at most 18000 frames/camera poses,
+    // 64 actions and 65536 transitions across the entire capture.
+    const auto observation_capacity =
+        benchmark_v3 ? static_cast<std::size_t>(g_app.capture.render_benchmark_frames) : 0;
+    Measurement::ObservationRecords<Measurement::CameraObservation, Measurement::kMaxFrames>
+        traversal_camera_records(observation_capacity);
+    std::size_t workload_action_index = 0;
+    Measurement::ObservationRecords<Measurement::ActionObservation, 64> workload_action_records(
+        benchmark_v4 ? 64 : 0);
+    Measurement::ObservationRecords<Measurement::WorkloadObservation, Measurement::kMaxFrames>
+        workload_frame_records(benchmark_v4 ? observation_capacity : 0);
+    Measurement::TransitionRecords workload_transition_records(
+        benchmark_v4 ? Measurement::kMaxCaptureTransitions : 0);
+    nlohmann::json workload_windows = nlohmann::json::object();
+    Measurement::ReloadInterval reload_interval;
+    std::uint64_t reload_settling_passes = 0;
+    bool reload_settling_pending = false;
+    // Warmup and measurement are each bounded by kMaxFrames.
+    std::vector<double> workload_warmup_wall;
+    if (benchmark_v4)
+        workload_warmup_wall.reserve(
+            static_cast<std::size_t>(g_app.capture.render_benchmark_warmup));
+    const auto observe_workload_window = [&]() {
+        const auto* foliage = renderPipeline.foliage();
+        const auto counts = foliage ? foliage->observe_counts()
+                                    : Luminumbra::Rendering::FoliagePass::CountObservation{};
+        return nlohmann::json{{"instances", counts.instances},
+                              {"candidates", counts.candidates},
+                              {"candidate_slots", counts.candidate_slots},
+                              {"backend", counts.gpu ? "gpu" : "cpu"},
+                              {"observation", "window_end"}};
+    };
     auto active_overrides =
         benchmark_v3 ? Measurement::render_overrides(argc, argv) : nlohmann::json::object();
-    if (benchmark_v3) {
+    bool observed_wireframe = false;
+    std::optional<int> observed_debug_view;
+    std::optional<float> observed_time_scale;
+    if (!g_app.capture.render_benchmark_path.empty()) {
         measured_samples =
             std::make_unique<Measurement::SampleRing>(g_app.capture.render_benchmark_frames);
+    }
+    if (benchmark_v3) {
         benchmark_queries =
             std::make_unique<Luminumbra::Rendering::BenchmarkGpuQueries>(*measured_samples);
         benchmark_queries->initialize();
         renderPipeline.set_benchmark_gpu_queries(benchmark_queries.get());
     }
+    using Luminumbra::Client::WorldEntryResult;
+    using Luminumbra::Client::WorldEntryStage;
+    using Luminumbra::Client::WorldEntryState;
+    const auto presentation_radius = [&]() {
+        const bool capture_horizon = benchmark_v4 || runtime_boot_recorder.enabled() ||
+                                     (scenario_config.active() && scenario_config.auto_enter_world);
+        const int horizon_radius = capture_horizon ? scenario_config.horizon_radius : 12;
+        return benchmark_v4 && scenario_config.benchmark_stream_radius > 0
+                   ? std::min(horizon_radius, scenario_config.benchmark_stream_radius)
+                   : horizon_radius;
+    };
+    const auto log_presentation_timeout = [](const auto& gate) {
+        LUMINUMBRA_CORE_WARN("World presentation timeout: missing={}", gate.missing_parts());
+    };
+    auto restore_worldgen_preview = [&]() {
+        const auto currentState = gameStateManager.GetCurrentState();
+        // The create-world view shares the foliage pass. Restore the resolved
+        // gameplay configuration on every exit, including cancellation to the
+        // menu, even when the saved settings have not changed.
+        if (worldgenPreview->active() && (currentState != GameState::MAIN_MENU || !g_uiManager ||
+                                          !g_uiManager->GetWorldCreationPreviewState().active)) {
+            if (renderPipeline.apply_graphics(resolved_graphics))
+                worldgenPreview->set_active(false);
+            else
+                LUMINUMBRA_CORE_ERROR("Could not restore graphics after world preview");
+        }
+    };
+    namespace Attribution = Luminumbra::Client::Attribution;
+    struct EntryPresentationWork {
+        double total = 0;
+        double water = 0;
+        double scatter = 0;
+        double foliage = 0;
+        double render = 0;
+        double observe = 0;
+        double phases = 0;
+        double nested_foliage = 0;
+    } entry_presentation_work;
+    auto wait_for_world_presentation = [&]() {
+        std::size_t entry_horizon_wanted = 0, entry_horizon_missing = 0;
+        std::size_t entry_horizon_stale = 0, entry_horizon_pending = 0;
+        std::size_t entry_horizon_failures = 0;
+        Attribution::StageTimer total_timer(entry_presentation_work.total, true);
+        const double phases_before = Attribution::phase_total_ms();
+        const double foliage_before = Attribution::foliage_total_ms();
+        restore_worldgen_preview();
+        if (!entry_presentation_started) {
+            entry_presentation_started = true;
+            entry_presentation_started_at = std::chrono::steady_clock::now();
+            g_camera = std::make_unique<Luminumbra::Rendering::Camera>(
+                gameSession->GetMetadata().spawnPoint);
+            g_camera->MouseSensitivity =
+                g_systemConfig.user().mouse_sensitivity; // user.video.mouse_sensitivity
+            g_camera->Zoom = g_systemConfig.user().fov;  // user.video.fov
+            if (g_app.loading.world_render_data_initialized) {
+                renderPipeline.clear_all_chunk_data();
+            }
+            g_app.loading.world_render_data_initialized = true;
+        }
+        auto* world = gameSession->GetWorldSystem();
+        Luminumbra::Client::WorldPresentationReadiness readiness;
+        if (world && g_camera) {
+            if (!entry_water_prepared) {
+                Attribution::StageTimer water_timer(entry_presentation_work.water, true);
+                // Anchor on the spawn point, like the surface admission that loaded the
+                // band. This call never streams, so a camera elsewhere would miss chunks.
+                entry_water_prepared = world->PrepareInitialWaterPresentationNear(
+                    gameSession->GetMetadata().spawnPoint, presentation_radius());
+            }
+            double scatter_ms = 0.0, foliage_ms = 0.0;
+            UpdateFoliageScatter(g_app,
+                                 root_dir,
+                                 scenario_config,
+                                 g_camera.get(),
+                                 gameSession.get(),
+                                 renderPipeline,
+                                 false,
+                                 scatter_ms,
+                                 foliage_ms);
+            entry_presentation_work.scatter += scatter_ms;
+            entry_presentation_work.foliage += foliage_ms;
+            auto* legacy = renderPipeline.legacy_far_compatibility();
+            const bool diagnostics_enabled = legacy && legacy->coverage_diagnostics().enabled;
+            if (legacy) {
+                legacy->set_coverage_diagnostics_enabled(true);
+            }
+            {
+                Attribution::StageTimer render_timer(entry_presentation_work.render, true);
+                const auto entry_budget_begin = begin_budget_frame();
+                renderPipeline.render_frame(gameSession->GetRegistry(),
+                                            *world,
+                                            *g_camera,
+                                            0.0f,
+                                            g_app.overlay.wireframe_mode,
+                                            Luminumbra::Rendering::UploadPresentation::Loading);
+                finish_budget_frame(entry_budget_begin);
+            }
+            Attribution::StageTimer observe_timer(entry_presentation_work.observe, true);
+            readiness = ObserveWorldPresentation(*world,
+                                                 renderPipeline,
+                                                 g_camera->Position,
+                                                 presentation_radius(),
+                                                 entry_water_prepared);
+            if (legacy) {
+                const auto& coverage = legacy->coverage_diagnostics();
+                const auto& far_stats = legacy->stats();
+                entry_horizon_wanted = coverage.wanted;
+                entry_horizon_missing = coverage.missing;
+                entry_horizon_stale = coverage.stale;
+                entry_horizon_pending = coverage.pending;
+                entry_horizon_failures = far_stats.builds_failed_total;
+                legacy->set_coverage_diagnostics_enabled(diagnostics_enabled);
+            }
+        }
+        const bool was_waiting = entry_presentation_gate.waiting();
+        entry_presentation_gate.observe(
+            readiness, std::chrono::steady_clock::now() - entry_presentation_started_at);
+        if (was_waiting && entry_presentation_gate.timed_out()) {
+            log_presentation_timeout(entry_presentation_gate);
+            if (world) {
+                const auto& streaming = world->get_streaming_telemetry_stats();
+                LUMINUMBRA_CORE_WARN(
+                    "Entry readiness: stream_observations={} queue={} generation_batches={} "
+                    "meshing_batches={} pending_lod={} promotion={} | "
+                    "legacy_wanted={} missing={} stale={} pending={} failures={}",
+                    streaming.frames_observed,
+                    streaming.last_queue_depth,
+                    streaming.generation_batches,
+                    streaming.meshing_batches,
+                    streaming.pending_lod_chunks,
+                    streaming.promotion_pending,
+                    entry_horizon_wanted,
+                    entry_horizon_missing,
+                    entry_horizon_stale,
+                    entry_horizon_pending,
+                    entry_horizon_failures);
+            }
+        }
+        total_timer.stop();
+        entry_presentation_work.phases += Attribution::phase_total_ms() - phases_before;
+        entry_presentation_work.nested_foliage += Attribution::foliage_total_ms() - foliage_before;
+        return entry_presentation_gate.waiting();
+    };
+    auto activate_loaded_world = [&]() {
+        LUMINUMBRA_CORE_INFO("World generation phase complete. Entering world.");
+
+        audioManager->StopMusic();
+        audioManager->PlayOneShot2D("ui_world_loaded",
+                                    Luminumbra::Client::BusId::Ui); // Play a sound on completion
+        // Start the constant ambient soundscape (zen atmosphere): a gentle
+        // forest-rustle bed + soft birdsong, centred at spawn with a huge radius so it
+        // stays audible as the player roams (the listener follows the player each
+        // frame). Volumes in the bank.
+        {
+            const auto& sp = gameSession->GetMetadata().spawnPoint;
+            const glm::vec3 ambPos(sp.x, sp.y, sp.z);
+            audioManager->PlayAmbientLoop("ambient_forest", ambPos, 1.0e6f);
+            // the birdsong bed is now OWNED by EnvironmentalAudioSystem
+            // (day-gated + crossfaded with the night bed) — no 24/7 birds.
+            audioManager->PlayAmbientLoop("ambient_wind", ambPos, 1.0e6f);
+        }
+        // Under the ambient bed, a soft in-game music bed picked by the time of day
+        // (day = exploration, night = dusk). The dawn/dusk detector swaps it at the
+        // horizon crossings. PlayMusic is a no-op if that track is already playing.
+        audioManager->PlayMusic(-renderPipeline.sun_direction().y > 0.0f ? "music_exploration"
+                                                                         : "music_dusk");
+        // first-feed SNAP — a midnight load starts on the night bed
+        // instead of crossfading from the day default.
+        envAudio->SetSunElevation(-renderPipeline.sun_direction().y);
+        if (g_loading_visualizer) {
+            g_loading_visualizer->EndVisualization();
+        }
+        g_playerController = std::make_unique<Luminumbra::Client::PlayerController>(
+            window,
+            g_camera.get(),
+            gameSession->GetPhysicsSystem(),
+            gameSession->ActiveRegionsEnabled() && gameSession->GetActiveRegionLedger().tick() > 0
+                ? gameSession->GetActiveRegionLedger().local_anchor()
+                : std::nullopt);
+        g_playerController->ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
+        // (camera created + chunk data cleared + upload backlog drained above, before
+        // entry)
+        SetGameState(window, gameStateManager, GameState::IN_GAME);
+        // show the diegetic HUD during normal play. Skipped in headless
+        // scenario capture so the visual gates stay overlay-free.
+        if ((!scenario_config.active() || benchmark_v4) && g_uiManager) {
+            g_uiManager->RequestLoadDocument("hud.rml");
+        }
+        if (scenario_config.active() || benchmark_v4 || runtime_boot_recorder.enabled()) {
+            last_readiness_report = EvaluateReadiness(scenario_config, gameSession.get());
+            if (!entry_presentation_gate.permits_entry(true, last_readiness_report.ready)) {
+                scenario_ready = false;
+                scenario_failed = true;
+                scenario_failure_reason = "world_readiness_failed";
+                runtime_state_recorder.capture("world_readiness_failed",
+                                               &jobSystem,
+                                               gameSession.get(),
+                                               &renderPipeline,
+                                               scenario_frame_count,
+                                               last_readiness_report);
+            } else {
+                scenario_ready = true;
+                scenario_play_started_at = std::chrono::steady_clock::now();
+                runtime_state_recorder.capture("world_entered",
+                                               &jobSystem,
+                                               gameSession.get(),
+                                               &renderPipeline,
+                                               scenario_frame_count,
+                                               last_readiness_report);
+            }
+        }
+        lastFrame = static_cast<float>(glfwGetTime());
+    };
+    auto dispatch_entry_chunks = [&]() {
+        // Bound each loading-frame batch to 512 chunk requests.
+        const int JOBS_PER_FRAME = 512;
+        if (runtime_boot_recorder.enabled()) {
+            g_app.loading.generation_dispatch_index =
+                static_cast<int>(g_app.loading.initial_chunks_to_load.size());
+        }
+
+        if (static_cast<size_t>(g_app.loading.generation_dispatch_index) <
+            g_app.loading.initial_chunks_to_load.size()) {
+            std::vector<Luminumbra::IVec3> batch_to_generate;
+            const int batch_start_index = g_app.loading.generation_dispatch_index;
+            while (static_cast<size_t>(batch_start_index +
+                                       static_cast<int>(batch_to_generate.size())) <
+                       g_app.loading.initial_chunks_to_load.size() &&
+                   static_cast<int>(batch_to_generate.size()) < JOBS_PER_FRAME) {
+                batch_to_generate.push_back(
+                    g_app.loading.initial_chunks_to_load[static_cast<std::size_t>(
+                        batch_start_index + static_cast<int>(batch_to_generate.size()))]);
+            }
+            if (!batch_to_generate.empty()) {
+                gameSession->GetWorldSystem()->dispatch_generation_jobs(batch_to_generate);
+                if (g_loading_visualizer && !world_entry.active()) {
+                    for (const auto& coords : batch_to_generate) {
+                        g_loading_visualizer->UpdateChunkState(
+                            coords, Luminumbra::Client::ChunkLoadVisualState::DISPATCHED);
+                    }
+                }
+                // An empty handle means every requested chunk already carries saved
+                // authority. The batch is complete and must still advance the loader.
+                g_app.loading.generation_dispatch_index +=
+                    static_cast<int>(batch_to_generate.size());
+            }
+        }
+
+        return static_cast<std::size_t>(g_app.loading.generation_dispatch_index) >=
+                       g_app.loading.initial_chunks_to_load.size()
+                   ? WorldEntryResult::Complete
+                   : WorldEntryResult::Pending;
+    };
+    auto prepare_entry_horizon = [&]() {
+        if (entry_horizon_prepared) {
+            return true;
+        }
+        const bool capture_horizon = benchmark_v4 || runtime_boot_recorder.enabled() ||
+                                     (scenario_config.active() && scenario_config.auto_enter_world);
+        if (gameSession->GetWorldSystem() && gameSession->GetPhysicsSystem()) {
+            entry_horizon_prepared = gameSession->PrepareInitialSimulation(
+                capture_horizon ? scenario_config.horizon_radius : 12,
+                capture_horizon ? scenario_config.collision_radius : 4,
+                entry_stop.get_token());
+            return entry_horizon_prepared;
+        }
+        entry_horizon_prepared = true;
+        return true;
+    };
+    auto drain_entry = [&]() {
+        const auto drain_started = std::chrono::steady_clock::now();
+        entry_save_allowed = false;
+        // The worker owns references into the pass and world until completion.
+        // Keep the existing reader drains before clearing/replacing either owner.
+        entry_stop.request_stop();
+        jobSystem.wait(entry_cpu_job);
+        entry_cpu_job = {};
+        entry_prepared_world.reset();
+        if (gameSession->WorldRevision() != entry_world_revision) {
+            prepare_world_entry();
+            renderPipeline.cancel_waterfall_adoption();
+            if (auto* world = gameSession->GetWorldSystem())
+                world->clear_world(gameSession->GetPhysicsSystem());
+            g_app.menu.menu_backdrop_active = false;
+            release_player_controller();
+        }
+        const auto rollback_error = entry_artifacts.rollback();
+        if (!rollback_error.empty()) {
+            LUMINUMBRA_CORE_ERROR("{}", rollback_error);
+            if (!world_entry_error.empty())
+                world_entry_error += "\n";
+            world_entry_error += rollback_error;
+        }
+        // Preflight refusal and cancellation before adoption preserve the old
+        // session's save eligibility. Fatal reader refusals also change revision.
+        entry_save_allowed =
+            entry_previous_save_allowed && gameSession->WorldRevision() == entry_world_revision;
+        entry_geometry.reset();
+        entry_load_snapshot.reset();
+        entry_worker_started = false;
+        entry_adoption_started = false;
+        entry_worker_error.clear();
+        entry_preset.clear();
+        if (g_loading_visualizer)
+            g_loading_visualizer->EndVisualization();
+        const auto drained = std::chrono::steady_clock::now();
+        if (entry_stage_started != std::chrono::steady_clock::time_point{}) {
+            LUMINUMBRA_CORE_INFO(
+                "World entry stage: {} ms={:.3f} interrupted=true",
+                Luminumbra::Client::WorldEntryStageName(world_entry.stage()),
+                std::chrono::duration<double, std::milli>(drained - entry_stage_started).count());
+            entry_stage_started = {};
+        }
+        LUMINUMBRA_CORE_INFO(
+            "World entry stage: Entry cleanup ms={:.3f}",
+            std::chrono::duration<double, std::milli>(drained - drain_started).count());
+        return WorldEntryResult::Complete;
+    };
+    auto return_entry_to_menu = [&]() {
+        release_player_controller();
+        SetGameState(window, gameStateManager, GameState::MAIN_MENU);
+        if (g_uiManager)
+            g_uiManager->RequestLoadDocument("main_menu.rml");
+    };
+    auto run_entry_stage = [&](WorldEntryStage stage, const EntryRequest& request) {
+        switch (stage) {
+            case WorldEntryStage::Validate: {
+                if (!entry_validation_started) {
+                    if (!request.create) {
+                        try {
+                            Measurement::require_workload_world_load(
+                                benchmark_v4, request.id, benchmark_created_world_id);
+                        } catch (const std::exception& error) {
+                            refuse_world_entry(error.what(), false);
+                            return WorldEntryResult::Failed;
+                        }
+                    }
+                    entry_validation_started = true;
+                    // The state machine retains this owned request through the
+                    // worker and cancellation drain; no form or DOM references.
+                    // Snapshot inputs are copied before dispatch; the worker never
+                    // reads session authority or a mutable saved-digest string.
+                    entry_cpu_job = jobSystem.dispatch_batch(
+                        {[&,
+                          entry_request = &request,
+                          save_directory = gameSession->GetWorldSaveDir(),
+                          saved_digest = benchmark_saved_world_digest,
+                          options = gameSession->CaptureWorldPreparationOptions(),
+                          stop = entry_stop.get_token()]() mutable {
+                            const auto started = std::chrono::steady_clock::now();
+                            try {
+                                entry_preset = entry_request->create
+                                                   ? build_world_preset(entry_request->name,
+                                                                        entry_request->world_type,
+                                                                        entry_request->params)
+                                                   : std::string{};
+                                entry_worker_error = game_asset_startup_error.empty()
+                                                         ? VerifyGameAssets(root_dir)
+                                                         : game_asset_startup_error;
+                                if (entry_worker_error.empty() && benchmark_v4 &&
+                                    !entry_request->create)
+                                    entry_load_snapshot =
+                                        std::make_unique<Measurement::VerifiedSaveSnapshot>(
+                                            save_directory, saved_digest, entry_request->id, stop);
+                                if (entry_worker_error.empty() && !stop.stop_requested()) {
+                                    if (entry_request->create) {
+                                        entry_prepared_world =
+                                            Luminumbra::world::GameSession::PrepareWorldCreation(
+                                                options,
+                                                entry_request->name,
+                                                entry_request->seed,
+                                                entry_request->world_type,
+                                                entry_preset.empty() &&
+                                                        !scenario_config.preset_json_override
+                                                    ? nullptr
+                                                    : &entry_preset,
+                                                Luminumbra::world::TerrainPresetUse::NewWorld,
+                                                {},
+                                                stop);
+                                    } else {
+                                        if (entry_load_snapshot)
+                                            options.save_root = entry_load_snapshot->root();
+                                        entry_prepared_world =
+                                            Luminumbra::world::GameSession::PrepareWorldLoad(
+                                                options, entry_request->id, stop);
+                                    }
+                                    entry_worker_error =
+                                        Luminumbra::world::GameSession::WorldPreparationError(
+                                            *entry_prepared_world);
+                                }
+                            } catch (const std::exception& error) {
+                                entry_worker_error = error.what();
+                            } catch (...) {
+                                entry_worker_error = "Could not validate world content.";
+                            }
+                            entry_validation_complete = true;
+                            LUMINUMBRA_CORE_INFO(
+                                "World entry stage: Validate content worker_ms={:.3f}",
+                                std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - started)
+                                    .count());
+                        }});
+                    return WorldEntryResult::Pending;
+                }
+                if (entry_cpu_job.counter &&
+                    entry_cpu_job.counter->load(std::memory_order_acquire) != 0)
+                    return WorldEntryResult::Pending;
+                jobSystem.wait(entry_cpu_job);
+                entry_cpu_job = {};
+                const auto error = !entry_validation_complete
+                                       ? std::string("Could not schedule world validation.")
+                                       : (entry_worker_error.empty() ? game_content_error(true)
+                                                                     : entry_worker_error);
+                if (!error.empty()) {
+                    refuse_world_entry(error, false);
+                    return WorldEntryResult::Failed;
+                }
+                break;
+            }
+            case WorldEntryStage::DrainReaders:
+                wait_for_world_entry_readers();
+                break;
+            case WorldEntryStage::OpenWorld: {
+                const bool opened = gameSession->AdoptPreparedWorld(
+                    entry_prepared_world, request.create ? &entry_artifacts : nullptr);
+                entry_prepared_world.reset();
+                finish_world_replacement();
+                if (!opened) {
+                    refuse_world_entry(
+                        request.create
+                            ? "Could not create this world. Check the save location and preset."
+                            : "Could not load this world.");
+                    return WorldEntryResult::Failed;
+                }
+                if (!request.create)
+                    benchmark_loaded_snapshot = std::move(entry_load_snapshot);
+                break;
+            }
+            case WorldEntryStage::RestoreState: {
+                if (!request.create)
+                    break; // Loaded worlds already adopted their prepared state.
+                if (!entry_restore_started) {
+                    entry_restore_started = true;
+                    const auto save_directory =
+                        scenario_config.persistence_roundtrip_smoke() &&
+                                scenario_config.persistence_phase == "load" &&
+                                !scenario_config.persistence_session_dir.empty()
+                            ? scenario_config.persistence_session_dir
+                            : gameSession->GetWorldSaveDir();
+                    entry_cpu_job = jobSystem.dispatch_batch(
+                        {[&,
+                          options = gameSession->CaptureWorldPreparationOptions(),
+                          save_directory,
+                          stop = entry_stop.get_token()] {
+                            const auto started = std::chrono::steady_clock::now();
+                            try {
+                                entry_prepared_world =
+                                    Luminumbra::world::GameSession::PrepareWorldState(
+                                        options, save_directory, stop);
+                            } catch (const std::exception& error) {
+                                entry_worker_error = error.what();
+                            } catch (...) {
+                                entry_worker_error = "Could not restore saved world state.";
+                            }
+                            LUMINUMBRA_CORE_INFO(
+                                "World entry stage: Restore state worker_ms={:.3f}",
+                                std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - started)
+                                    .count());
+                        }});
+                    return WorldEntryResult::Pending;
+                }
+                if (entry_cpu_job.counter &&
+                    entry_cpu_job.counter->load(std::memory_order_acquire) != 0)
+                    return WorldEntryResult::Pending;
+                jobSystem.wait(entry_cpu_job);
+                entry_cpu_job = {};
+                if (!entry_worker_error.empty()) {
+                    refuse_world_entry(entry_worker_error, false);
+                    return WorldEntryResult::Failed;
+                }
+                const bool restored = gameSession->AdoptPreparedWorld(entry_prepared_world);
+                entry_prepared_world.reset();
+                if (!restored) {
+                    refuse_world_entry("Could not restore saved world state.");
+                    return WorldEntryResult::Failed;
+                }
+                break;
+            }
+            case WorldEntryStage::PrepareWaterfalls:
+                if (!entry_worker_started) {
+                    entry_worker_started = true;
+                    entry_cpu_job = jobSystem.dispatch_batch({[&] {
+                        const auto started = std::chrono::steady_clock::now();
+                        try {
+                            entry_geometry = renderPipeline.build_waterfall_geometry(
+                                *gameSession->GetWorldSystem());
+                        } catch (const std::exception& error) {
+                            entry_worker_error = error.what();
+                        } catch (...) {
+                            entry_worker_error = "Could not prepare waterfall geometry.";
+                        }
+                        LUMINUMBRA_CORE_INFO(
+                            "World entry stage: Prepare waterfall geometry worker_ms={:.3f}",
+                            std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - started)
+                                .count());
+                    }});
+                    return WorldEntryResult::Pending;
+                }
+                if (entry_cpu_job.counter &&
+                    entry_cpu_job.counter->load(std::memory_order_acquire) != 0)
+                    return WorldEntryResult::Pending;
+                jobSystem.wait(entry_cpu_job);
+                entry_cpu_job = {};
+                if (!entry_worker_error.empty() || !entry_geometry) {
+                    refuse_world_entry(entry_worker_error.empty()
+                                           ? "Could not prepare waterfall geometry."
+                                           : entry_worker_error,
+                                       false);
+                    return WorldEntryResult::Failed;
+                }
+                break;
+            case WorldEntryStage::AdoptWaterfalls:
+                if (!entry_adoption_started) {
+                    if (!entry_geometry.has_value()) {
+                        refuse_world_entry("Prepared waterfall geometry is unavailable.", false);
+                        return WorldEntryResult::Failed;
+                    }
+                    renderPipeline.begin_waterfall_adoption(std::move(entry_geometry.value()));
+                    entry_geometry.reset();
+                    entry_adoption_started = true;
+                }
+                if (!renderPipeline.adopt_waterfalls())
+                    return WorldEntryResult::Pending;
+                break;
+            case WorldEntryStage::PrepareChunks:
+                finish_world_entry(true);
+                break;
+            case WorldEntryStage::GenerateChunks:
+                return dispatch_entry_chunks();
+            case WorldEntryStage::PrepareHorizon:
+                if (!prepare_entry_horizon()) {
+                    refuse_world_entry("Surface preparation exceeds the supported work budget.",
+                                       false);
+                    return WorldEntryResult::Failed;
+                }
+                // Stages run on the owner thread with the GL context current, like
+                // AdoptWaterfalls above. Build lazily created programs now instead of
+                // mid-frame on the first frame in the world.
+                renderPipeline.prewarm_lazy_programs();
+                break;
+            case WorldEntryStage::Activate:
+                if (wait_for_world_presentation()) {
+                    return WorldEntryResult::Pending;
+                }
+                activate_loaded_world();
+                if (benchmark_v4 && request.create)
+                    benchmark_created_world_id = gameSession->GetMetadata().worldId;
+                entry_artifacts.release();
+                entry_preset.clear();
+                entry_save_allowed = true;
+                break;
+            case WorldEntryStage::Count:
+                break;
+        }
+        return WorldEntryResult::Complete;
+    };
+    const bool frame_attribution_enabled =
+        frame_csv_enabled || HasCommandLineFlag(argc, argv, "--frame-attribution");
+    renderPipeline.set_gpu_stage_attribution(frame_attribution_enabled ||
+                                             !g_app.capture.render_benchmark_path.empty());
+    Attribution::FrameRecorder frame_recorder(frame_csv_enabled, "logs");
+    if (frame_csv_enabled && !frame_recorder.active())
+        LUMINUMBRA_CORE_ERROR("Cannot open logs/frame-attribution.csv");
+    std::uint64_t attribution_frame = 0;
+    LUMIN_PROFILE_THREAD("Client main");
+    std::uint64_t upload_warmup_wait_frames = 0;
+    std::uint64_t upload_capture_wait_frames = 0;
+    using Luminumbra::Rendering::UploadSettlingWait;
+    UploadSettlingWait scene_upload_wait, survey_upload_wait, scan_upload_wait;
+    UploadSettlingWait warmup_upload_wait, capture_upload_wait;
+    Measurement::BenchmarkUploadWaitBudget warmup_upload_budget, capture_upload_budget;
+    bool upload_warmup_complete = false;
+    bool frame_scan_complete = false;
+    bool survey_complete = false;
+    bool scene_capture_complete = false;
+    const auto write_capture_failure_report = [&](const std::filesystem::path& report,
+                                                  const auto& write_report,
+                                                  bool destination_reserved = false) {
+        if (!renderPipeline.capture_diagnostics_enabled() || destination_reserved) {
+            return write_report();
+        }
+        std::filesystem::path diagnostic_failure_image;
+        if (g_app.capture.frame_scan_active &&
+            report == std::filesystem::path(g_app.capture.frame_scan_path)) {
+            diagnostic_failure_image = report;
+            diagnostic_failure_image.replace_extension(".ppm");
+        } else if (!g_app.capture.render_benchmark_screenshot.empty() &&
+                   report ==
+                       std::filesystem::path(g_app.capture.render_benchmark_screenshot + ".json")) {
+            diagnostic_failure_image =
+                std::filesystem::path(g_app.capture.render_benchmark_screenshot);
+        } else {
+            return write_report();
+        }
+        const Luminumbra::Rendering::RenderPipeline::CaptureDestinationReservation reservation(
+            renderPipeline, diagnostic_failure_image);
+        return reservation.acquired() && write_report();
+    };
+    const auto capture_failure = [&](const std::filesystem::path& report,
+                                     const char* reason,
+                                     bool destination_reserved = false) {
+        exit_code = 2;
+        const nlohmann::json failure{
+            {"status", "failed"}, {"capture_complete", false}, {"reason", reason}};
+        if (!write_capture_failure_report(
+                report,
+                [&] {
+                    if (!Luminumbra::Rendering::WriteCaptureText(report, failure.dump(2) + "\n")) {
+                        return false;
+                    }
+                    return true;
+                },
+                destination_reserved))
+            LUMINUMBRA_CORE_ERROR(
+                "Capture failed ({}); cannot retain report: {}", reason, report.string());
+        glfwSetWindowShouldClose(window, GLFW_TRUE);
+    };
+    const auto wait_for_uploads = [&](UploadSettlingWait& wait,
+                                      const char* phase,
+                                      const std::filesystem::path& report,
+                                      Measurement::BenchmarkUploadWaitBudget* frame_budget =
+                                          nullptr) {
+        const auto& work = renderPipeline.get_last_mesh_upload_stats();
+        const auto pending = work.terrain_uploads_deferred + work.water_uploads_deferred +
+                             work.asset_uploads_deferred;
+        const bool waiting = wait.waiting(pending,
+                                          work.terrain_budget.adopted + work.water_budget.adopted +
+                                              work.asset_budget.adopted);
+        if (frame_budget && (!frame_budget->observe(!waiting) || wait.failed())) {
+            LUMINUMBRA_CORE_ERROR("Benchmark upload wait refused during {}", phase);
+            exit_code = 2;
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+            return false;
+        }
+        if (wait.failed()) {
+            const nlohmann::json failure{{"status", "failed"},
+                                         {"capture_complete", false},
+                                         {"reason", "render_uploads_did_not_settle"},
+                                         {"phase", phase},
+                                         {"settling_frames", wait.frames()},
+                                         {"uploads_pending", pending}};
+            if (!report.empty()) {
+                if (!write_capture_failure_report(report, [&] {
+                        return Luminumbra::Rendering::WriteCaptureText(report,
+                                                                       failure.dump(2) + "\n");
+                    }))
+                    LUMINUMBRA_CORE_ERROR("Cannot retain upload failure report: {}",
+                                          report.string());
+            }
+            LUMINUMBRA_CORE_ERROR("Capture failed during {}: render uploads did not settle", phase);
+            exit_code = 2;
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+            return false;
+        }
+        return !waiting;
+    };
+    Luminumbra::Client::FrameLimiter frame_limiter;
+    Luminumbra::Client::SteadyFrameTiming frame_timing;
+    if (benchmark_v4 && graphics_state.SavePending()) {
+        try {
+            if (!save_graphics())
+                throw std::runtime_error("cannot persist benchmark graphics settings");
+            benchmark_content =
+                Measurement::content_after_settings_save(benchmark_content, capture_content());
+        } catch (const std::exception& error) {
+            LUMINUMBRA_CORE_ERROR("Benchmark settings refused: {}", error.what());
+            exit_code = 2;
+            glfwSetWindowShouldClose(window, true);
+        }
+    }
     while (!glfwWindowShouldClose(window)) {
+        // Cover event polling, scenario driving and nested sweep renders. Scope
+        // exit restores live input on completion, early exit and exceptions.
+        const UiInputRouter::GameplayInputHold sweep_input_hold(
+            uiInputRouter, scenario_config.world_visual_sweep() || scenario_config.temporal_audit);
+        LUMIN_PROFILE_FRAME_N("Client");
+        // Release weather before any frame writer, including menu previews.
+        g_app.hud.photoWeather.Restore(renderPipeline);
+        if (benchmark_v4 && Luminumbra::Filesystem::capture_content_paths().refused()) {
+            LUMINUMBRA_CORE_ERROR("Benchmark content reference escapes inventoried trees");
+            exit_code = 2;
+            break;
+        }
+        if (benchmark_v4 && scenario_failed) {
+            exit_code = 2;
+            break;
+        }
         MainLoopHeartbeat().fetch_add(1, std::memory_order_relaxed);
-        float currentFrame = (float)glfwGetTime();
+        apply_pending_graphics();
+        if (graphics_state.SavePending() && graphics_state.SaveDue(glfwGetTime()))
+            save_graphics();
+        const auto pacing = luminumbra::core::ResolveFramePacing(
+            g_systemConfig.user().vsync, g_systemConfig.user().frame_cap, pacing_overrides);
+        // Excluded from work buckets: wait before all frame/CPU/telemetry timers.
+        // Delta time below still includes pacing so simulation follows real time.
+        frame_limiter.pace(pacing.frame_cap, frame_timing);
+        LUMIN_PROFILE_ZONE_N("Client frame");
+        const auto _frameStart = std::chrono::steady_clock::now();
+        renderPipeline.begin_gpu_pass_timing_presentation();
+        entry_presentation_work = {};
+        const Attribution::FoliageFrameScope foliage_scope(frame_attribution_enabled);
+        const Luminumbra::WaterAttribution::FrameScope water_scope(frame_attribution_enabled);
+        Attribution::PhaseFrameScope phase_scope(frame_attribution_enabled);
+        if (inspectorFrame != std::numeric_limits<std::uint64_t>::max()) {
+            ++inspectorFrame;
+        }
+        const double observedFrame = glfwGetTime();
+        observedFrameSeconds = observedFrame - previousObservedFrame;
+        previousObservedFrame = observedFrame;
+        float currentFrame = (float)observedFrame;
         float deltaTime = currentFrame - lastFrame;
         lastFrame = currentFrame;
-        deltaTime = std::min(deltaTime, 1.0f / 20.0f);
+        deltaTime = benchmark_v4 ? 1.0f / 30.0f : std::min(deltaTime, 1.0f / 20.0f);
         //  CPU-submit clock starts at frame top when benchmarking.
         const bool g_rb_active = !g_app.capture.render_benchmark_path.empty();
         if (g_rb_active)
             g_rb_frame_start = std::chrono::steady_clock::now();
         const bool measuring_v3 =
-            benchmark_v3 && gameStateManager.GetCurrentState() == GameState::IN_GAME &&
-            gameSession && g_app.benchmark.warmupFrames >= g_app.capture.render_benchmark_warmup &&
+            benchmark_v3 &&
+            (gameStateManager.GetCurrentState() == GameState::IN_GAME ||
+             (benchmark_v4 && benchmark_world_checked)) &&
+            gameSession && upload_warmup_complete &&
+            g_app.benchmark.warmupFrames >= g_app.capture.render_benchmark_warmup &&
             g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames;
         const auto measured_frame_id = static_cast<std::uint64_t>(
             g_app.capture.render_benchmark_warmup + g_app.benchmark.measuredFrames);
+        budget_timing_frame.reset();
+        if (!benchmark_v3 && g_rb_active && upload_warmup_complete &&
+            g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames)
+            budget_timing_frame = measured_frame_id;
         if (benchmark_v3 && !benchmark_world_checked && gameSession &&
             gameStateManager.GetCurrentState() == GameState::IN_GAME) {
             try {
                 const auto saved = Luminumbra::Persistence::InspectSavedWorld(
-                    root_dir, gameSession->GetMetadata().worldId);
+                    gameSession->GetSaveRootPath(),
+                    root_path_str,
+                    gameSession->GetMetadata().worldId,
+                    {},
+                    Luminumbra::Persistence::SavedWorldValidation::Catalog);
                 if (!saved.error.empty())
                     throw std::runtime_error(saved.error);
-                std::ifstream input(saved.preset_path, std::ios::binary);
-                const auto preset = nlohmann::json::parse(input);
+                const auto preset = nlohmann::json::parse(saved.preset_json);
                 const auto* world = gameSession->GetWorldSystem();
                 benchmark_world_identity = {
                     {"seed", static_cast<std::uint32_t>(world->get_seed())},
@@ -3172,17 +5146,36 @@ int main(int argc, char* argv[]) {
                     throw std::runtime_error(
                         "traversal world seed, preset or content identity mismatch");
                 benchmark_world_checked = true;
+                if (benchmark_v4) {
+                    if (traversal->kind == "region_crossing" &&
+                        !gameSession->ActiveRegionsEnabled())
+                        throw std::runtime_error("region crossing requires active regions");
+                    if (traversal->kind == "menu_entry" && !g_uiManager)
+                        throw std::runtime_error("menu entry requires the gameplay UI");
+                }
             } catch (const std::exception& error) {
                 LUMINUMBRA_CORE_ERROR("Benchmark world refused: {}", error.what());
                 exit_code = 2;
                 break;
             }
         }
+        const auto frame_presentation = Luminumbra::Client::select_frame_presentation(
+            benchmark_v4,
+            benchmark_world_checked,
+            static_cast<std::uint32_t>(g_app.benchmark.warmupFrames),
+            static_cast<std::uint32_t>(g_app.benchmark.measuredFrames),
+            static_cast<std::uint32_t>(g_app.capture.render_benchmark_warmup),
+            traversal ? static_cast<std::uint32_t>(traversal->expectedTicks) : 0u,
+            traversal ? static_cast<std::uint32_t>(traversal->tickRate) : 30u);
+        if (frame_presentation.tick)
+            Luminumbra::Client::presentation_clock().set_capture_tick(
+                *frame_presentation.tick, static_cast<std::uint32_t>(traversal->tickRate));
         if (measuring_v3) {
+            budget_timing_frame = measured_frame_id;
             measured_samples->append(measured_frame_id);
             benchmark_queries->begin_frame(measured_frame_id);
         }
-        if (traversal && gameSession) {
+        if (traversal && gameSession && (!benchmark_v4 || benchmark_world_checked)) {
             if (measuring_v3) {
                 const auto now = std::chrono::steady_clock::now();
                 if (traversal_start.time_since_epoch().count() == 0)
@@ -3190,25 +5183,153 @@ int main(int argc, char* argv[]) {
                 // One fixed simulation tick per measured frame. Wall time is observation only.
                 traversal_target_tick = static_cast<int>(traversal_ticks) + 1;
             }
+            if (benchmark_v4) {
+                const bool succeeded = Measurement::dispatch_actions(
+                    traversal->actions,
+                    workload_action_index,
+                    traversal_target_tick,
+                    [&](const Measurement::Traversal::Action& action, bool fill) {
+                        const Luminumbra::Vec3 position(static_cast<float>(action.position[0]),
+                                                        static_cast<float>(action.position[1]),
+                                                        static_cast<float>(action.position[2]));
+                        auto* world = gameSession->GetWorldSystem();
+                        try {
+                            if (!world->PrepareTerrainVoxelEdit(position,
+                                                                static_cast<float>(action.radius)))
+                                return Measurement::ActionResult{false, 0};
+                            const int modified =
+                                world->EditTerrainVoxel(position,
+                                                        static_cast<float>(action.radius),
+                                                        fill,
+                                                        gameSession->GetPhysicsSystem());
+                            if (modified > 0)
+                                gameSession->NotifyGroundObjectEdit(position);
+                            // Tick-zero tunnel preparation may encounter already-carved air.
+                            return Measurement::ActionResult{modified > 0 || action.tick == 0,
+                                                             modified};
+                        } catch (const std::exception& error) {
+                            LUMINUMBRA_CORE_ERROR("Benchmark terrain refused: {}", error.what());
+                            return Measurement::ActionResult{false, 0};
+                        }
+                    },
+                    [&](bool main_menu) {
+                        if (!session_persistence_allowed())
+                            return Measurement::ActionResult{false, 0};
+                        renderPipeline.wait_for_accepted_far_tile_writes();
+                        const bool saved = gameSession->SaveWorld();
+                        if (saved) {
+                            benchmark_loaded_snapshot.reset();
+                            try {
+                                benchmark_saved_world_digest =
+                                    Measurement::saved_world_digest(gameSession->GetWorldSaveDir());
+                            } catch (const std::exception& error) {
+                                LUMINUMBRA_CORE_ERROR("Benchmark save refused: {}", error.what());
+                                return Measurement::ActionResult{false, 0};
+                            }
+                        }
+                        if (saved && main_menu) {
+                            prepare_world_entry();
+                            release_player_controller();
+                            SetGamePaused(window, false);
+                            SetGameState(window, gameStateManager, GameState::MAIN_MENU);
+                            g_uiManager->RequestLoadDocument("main_menu.rml");
+                        }
+                        return Measurement::ActionResult{saved, 0};
+                    },
+                    [&](bool reload) {
+                        if (reload)
+                            reload_interval.request(measured_frame_id,
+                                                    std::chrono::steady_clock::now());
+                        const std::string id = gameSession->GetMetadata().worldId;
+                        start_world_load(id);
+                        // Workload actions complete inside their measured frame. Loading now
+                        // includes presentation, so finish that gate before the reload-residency
+                        // loop (which requires IN_GAME) or the next simulation tick can run.
+                        for (unsigned pass = 0;
+                             pass < Luminumbra::Client::kWorldPresentationFrameDeadline &&
+                             gameStateManager.GetCurrentState() == GameState::WORLD_LOADING &&
+                             !glfwWindowShouldClose(window);
+                             ++pass) {
+                            const bool waiting = wait_for_world_presentation();
+                            benchmark_queries->checkpoint_passes();
+                            glfwPollEvents();
+                            MainLoopHeartbeat().fetch_add(1, std::memory_order_relaxed);
+                            if (glfwWindowShouldClose(window)) {
+                                break;
+                            }
+                            if (!waiting) {
+                                activate_loaded_world();
+                                break;
+                            }
+                        }
+                        if (gameStateManager.GetCurrentState() != GameState::IN_GAME ||
+                            !scenario_ready) {
+                            scenario_failed = true;
+                            scenario_failure_reason = "world_readiness_failed";
+                        }
+                        if (g_uiManager)
+                            g_uiManager->RequestLoadDocument("hud.rml");
+                        reload_settling_pending = reload && !scenario_failed;
+                        return Measurement::ActionResult{!scenario_failed, 0};
+                    },
+                    [&](bool open) {
+                        SetGamePaused(window, open);
+                        return Measurement::ActionResult{};
+                    },
+                    [&](bool open) {
+                        g_uiManager->RequestLoadDocument(open ? "settings.rml" : "pause.rml");
+                        return Measurement::ActionResult{};
+                    },
+                    [&](const Measurement::Traversal::Action& action,
+                        const Measurement::ActionResult& result) {
+                        workload_action_records.append(
+                            {action.tick, action.name, result.succeeded, result.modified_chunks});
+                        if (!result.succeeded)
+                            LUMINUMBRA_CORE_ERROR("Benchmark action failed: {}", action.name);
+                    });
+                if (!succeeded) {
+                    exit_code = 2;
+                    glfwSetWindowShouldClose(window, true);
+                    break;
+                }
+            }
             const auto pose = traversal->sample(traversal_target_tick);
+            if (benchmark_v4 && g_camera) {
+                g_camera->Position =
+                    glm::vec3(pose.position[0], pose.position[1], pose.position[2]);
+                g_camera->Yaw = static_cast<float>(pose.yaw);
+                g_camera->Pitch = static_cast<float>(pose.pitch);
+                g_camera->updateCameraVectors();
+            }
             g_app.capture.fixed_cam = true;
             g_app.capture.fixed_cam_pos =
                 glm::vec3(pose.position[0], pose.position[1], pose.position[2]);
             g_app.capture.fixed_cam_yaw = static_cast<float>(pose.yaw);
             g_app.capture.fixed_cam_pitch = static_cast<float>(pose.pitch);
+            if (benchmark_v4 && workload_windows.empty()) {
+                workload_windows["startup"] = {
+                    {"elapsed_ms",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                               benchmark_process_start)
+                         .count()},
+                    {"foliage", observe_workload_window()}};
+                g_rb_frame_start = std::chrono::steady_clock::now();
+                g_app.benchmark.previousFrameEnd = g_rb_frame_start;
+            }
         }
         // runtime telemetry ( implementation note): always-on frame wall to localize
         // slideshow-on-move frames.
-        const auto _frameStart = std::chrono::steady_clock::now();
+        double rb_menu_ms = 0.0;
         double rb_sim_ms = 0.0;     // this frame's sim-tick CPU cost
         double rb_stream_ms = 0.0;  // this frame's streaming CPU cost
         double rb_foliage_ms = 0.0; // this frame's foliage rebuild_instances cost
         double rb_ui_ms = 0.0;      // this frame's UI (RmlUi + ImGui) render cost
         double rb_render_call_ms =
             0.0; // Full render_frame wall time, including unmeasured pass CPU submission.
-        double rb_poll_ms = 0.0;    // glfwPollEvents wall time for input and window messages.
-        double rb_scatter_ms = 0.0; // Per-frame foliage chunk-scatter build (terrain/biome
-                                    //  sample per renderable chunk)
+        double rb_render_bucket_ms = 0.0; // Excludes any nested foliage rebuilds.
+        double rb_poll_ms = 0.0;          // glfwPollEvents wall time for input and window messages.
+        double rb_scatter_ms = 0.0;       // Per-frame foliage chunk-scatter build (terrain/biome
+                                          //  sample per renderable chunk)
         double rb_rebake_ms =
             0.0; // runtime telemetry: per-frame RebakeAllPlants (procgen plant composite re-bake)
         // Declared at loop scope (not inside the case) so the case labels below
@@ -3249,10 +5370,16 @@ int main(int argc, char* argv[]) {
         }
 
         const auto _rb_poll_t0 = std::chrono::steady_clock::now(); // always-on (runtime telemetry)
+        const double poll_phases_before = Attribution::phase_total_ms();
+        const double poll_foliage_before = foliage_scope.snapshot().rebuild_ms;
+        RefreshInputOwnership(window);
         glfwPollEvents();
+        RefreshInputOwnership(window);
         rb_poll_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                _rb_poll_t0)
                          .count();
+        rb_poll_ms -= Attribution::phase_total_ms() - poll_phases_before +
+                      foliage_scope.snapshot().rebuild_ms - poll_foliage_before;
 
         // --bake-tree-impostor: GL is ready at the loop top and the bake needs no world, so run the
         // octahedral atlas bake ONCE here (independent of game state), write the atlas + coverage
@@ -3300,18 +5427,106 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        bool entry_activated_this_frame = false;
+        if (world_entry.state() == WorldEntryState::Requested) {
+            entry_previous_save_allowed = entry_save_allowed;
+            entry_save_allowed = false;
+            entry_world_revision = gameSession->WorldRevision();
+            // A prior rollback failure was reported and its leftovers retained
+            // on disk. They must never become artifacts of a subsequent load.
+            entry_artifacts.release();
+            entry_cancel_visible = false;
+            world_entry_error.clear();
+            entry_worker_error.clear();
+            entry_stop = std::stop_source{};
+            entry_prepared_world.reset();
+            entry_validation_started = false;
+            entry_validation_complete = false;
+            entry_restore_started = false;
+            entry_worker_started = false;
+            entry_adoption_started = false;
+            entry_stage_started = {};
+            entry_stage_main_ms = 0.0;
+            SetGameState(window, gameStateManager, GameState::WORLD_LOADING);
+            if (g_uiManager && g_uiManager->GetContext()) {
+                auto* context = g_uiManager->GetContext();
+                for (int i = 0; i < context->GetNumDocuments(); ++i)
+                    if (auto* document = context->GetDocument(i))
+                        document->Hide();
+                if (auto* focused = context->GetFocusElement())
+                    focused->Blur();
+            }
+        }
+        restore_worldgen_preview();
+
+        if (world_entry.active()) {
+            world_entry.advance(
+                [&](WorldEntryStage stage, const EntryRequest& request) {
+                    const auto started = std::chrono::steady_clock::now();
+                    if (entry_stage_started == std::chrono::steady_clock::time_point{})
+                        entry_stage_started = started;
+                    WorldEntryResult result = WorldEntryResult::Failed;
+                    try {
+                        result = run_entry_stage(stage, request);
+                    } catch (const std::exception& error) {
+                        refuse_world_entry(error.what(), false);
+                    }
+                    const auto ended = std::chrono::steady_clock::now();
+                    entry_stage_main_ms +=
+                        std::chrono::duration<double, std::milli>(ended - started).count();
+                    if (result != WorldEntryResult::Pending) {
+                        LUMINUMBRA_CORE_INFO(
+                            "World entry stage: {} ms={:.3f} main_ms={:.3f}",
+                            Luminumbra::Client::WorldEntryStageName(stage),
+                            std::chrono::duration<double, std::milli>(ended - entry_stage_started)
+                                .count(),
+                            entry_stage_main_ms);
+                        entry_stage_started = {};
+                        entry_stage_main_ms = 0.0;
+                    }
+                    return result;
+                },
+                drain_entry);
+            entry_activated_this_frame = world_entry.state() == WorldEntryState::Ready;
+            if (world_entry.state() == WorldEntryState::Failed) {
+                drain_entry();
+                return_entry_to_menu();
+            } else if (world_entry.state() == WorldEntryState::Cancelled) {
+                LUMINUMBRA_CORE_INFO("World entry cancelled.");
+                return_entry_to_menu();
+            }
+        }
+
         audioManager->Update();
 
         if (g_uiManager) {
             g_uiManager->Update();
+            if (runtime_state_recorder.audio_controls_changed()) {
+                runtime_state_recorder.capture("audio_controls_observed",
+                                               &jobSystem,
+                                               gameSession.get(),
+                                               nullptr,
+                                               scenario_frame_count,
+                                               last_readiness_report);
+            }
+            if ((world_entry.state() == WorldEntryState::Failed ||
+                 world_entry.state() == WorldEntryState::Cancelled) &&
+                !world_entry_error.empty()) {
+                g_uiManager->ShowMessage(world_entry_error);
+                world_entry_error.clear();
+            }
         }
         uiHotReload.Update(); // No-op unless --ui-hot-reload enabled it; throttled to 1 second.
 
-        GameState currentState = gameStateManager.GetCurrentState();
+        // Match the original loading case: activation resets lastFrame and
+        // simulation starts on the following frame, never with a loading delta.
+        GameState currentState = entry_activated_this_frame ? GameState::WORLD_LOADING
+                                                            : gameStateManager.GetCurrentState();
 
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
         UpdateFrameAudio(g_app,
+                         g_app.audio,
                          currentState,
                          deltaTime,
                          audioManager.get(),
@@ -3404,7 +5619,10 @@ int main(int argc, char* argv[]) {
                     float maxScent = 0.0f;
                     for (int z = 0; z < n; ++z) {
                         for (int x = 0; x < n; ++x) {
-                            const std::size_t i = (static_cast<std::size_t>(z) * n + x) * 2;
+                            const std::size_t i =
+                                (static_cast<std::size_t>(z) * static_cast<std::size_t>(n) +
+                                 static_cast<std::size_t>(x)) *
+                                2;
                             const float food = static_cast<float>(sf->Sample(2, x, z));
                             const float home = static_cast<float>(sf->Sample(3, x, z));
                             g_app.foragers.scentMirror.rg[i + 0] = food;
@@ -3436,167 +5654,132 @@ int main(int argc, char* argv[]) {
         if (g_app.overlay.imgui_enabled) {
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
+            if (frame_presentation.imgui_delta)
+                ImGui::GetIO().DeltaTime = *frame_presentation.imgui_delta;
             ImGui::NewFrame();
+            RefreshInputOwnership(window);
         }
 
+        const bool timelapse_waiting =
+            g_app.capture.timelapse_frames > 0 && !timelapse_presentation_ready;
+        const bool simulate_frame = !timelapse_waiting && !scenario_config.temporal_audit &&
+                                    Measurement::frame_simulation_enabled(benchmark_v4,
+                                                                          traversal.has_value(),
+                                                                          measuring_v3,
+                                                                          g_app.hud.paused,
+                                                                          g_app.capture.timeScale);
+        // Preserve the historical frame-driven behavior outside benchmark capture.
+        const bool advance_frame_simulation = !timelapse_waiting &&
+                                              !scenario_config.temporal_audit &&
+                                              (!g_rb_active || simulate_frame);
         switch (currentState) {
             case GameState::WORLD_LOADING: {
-                const int JOBS_PER_FRAME = 512;
-                if (runtime_boot_recorder.enabled()) {
-                    g_app.loading.generation_dispatch_index =
-                        static_cast<int>(g_app.loading.initial_chunks_to_load.size());
-                }
-
-                if (static_cast<size_t>(g_app.loading.generation_dispatch_index) <
-                    g_app.loading.initial_chunks_to_load.size()) {
-                    std::vector<Luminumbra::IVec3> batch_to_generate;
-                    const int batch_start_index = g_app.loading.generation_dispatch_index;
-                    while (static_cast<size_t>(batch_start_index +
-                                               static_cast<int>(batch_to_generate.size())) <
-                               g_app.loading.initial_chunks_to_load.size() &&
-                           static_cast<int>(batch_to_generate.size()) < JOBS_PER_FRAME) {
-                        batch_to_generate.push_back(
-                            g_app.loading.initial_chunks_to_load
-                                [batch_start_index + static_cast<int>(batch_to_generate.size())]);
-                    }
-                    if (!batch_to_generate.empty()) {
-                        gameSession->GetWorldSystem()->dispatch_generation_jobs(batch_to_generate);
-                        if (g_loading_visualizer) {
-                            for (const auto& coords : batch_to_generate) {
-                                g_loading_visualizer->UpdateChunkState(
-                                    coords, Luminumbra::Client::ChunkLoadVisualState::DISPATCHED);
-                            }
-                        }
-                        // An empty handle means every requested chunk already carries saved
-                        // authority. The batch is complete and must still advance the loader.
-                        g_app.loading.generation_dispatch_index +=
-                            static_cast<int>(batch_to_generate.size());
-                    }
-                }
-
-                float progress = g_app.loading.initial_chunks_to_load.empty()
-                                     ? 1.0f
-                                     : static_cast<float>(g_app.loading.generation_dispatch_index) /
-                                           g_app.loading.initial_chunks_to_load.size();
-
-                glClearColor(0.01f, 0.02f, 0.05f, 1.0f); // Dark blue background
+                glClearColor(0.01f, 0.02f, 0.05f, 1.0f);
                 glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-                if (g_loading_visualizer) {
-                    g_loading_visualizer->UpdateAndRender(
-                        deltaTime,
-                        "CONSTRUCTING WORLD GEOMETRY...",
-                        progress,
-                        g_app.loading.generation_dispatch_index,
-                        g_app.loading.initial_chunks_to_load.size());
-                }
-
-                if (static_cast<size_t>(g_app.loading.generation_dispatch_index) >=
-                    g_app.loading.initial_chunks_to_load.size()) {
-                    if (gameSession->GetWorldSystem() && gameSession->GetPhysicsSystem()) {
-                        gameSession->GetWorldSystem()->EnsureSurfaceReadyNear(
-                            gameSession->GetMetadata().spawnPoint,
-                            gameSession->GetPhysicsSystem(),
-                            12,
-                            4);
+                if (entry_activated_this_frame)
+                    break;
+                if (world_entry.active()) {
+                    Luminumbra::Client::DrawLoadingOverlay(
+                        Luminumbra::Client::WorldEntryStageName(world_entry.stage()),
+                        world_entry.progress(),
+                        static_cast<int>(world_entry.stage()),
+                        static_cast<std::size_t>(Luminumbra::Client::WorldEntryStage::Count),
+                        "Stages complete");
+                    if (g_app.overlay.imgui_enabled) {
+                        ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f));
+                        ImGui::Begin("World entry controls",
+                                     nullptr,
+                                     ImGuiWindowFlags_AlwaysAutoResize |
+                                         ImGuiWindowFlags_NoSavedSettings);
+                        if (ImGui::Button("Return to menu (Esc)"))
+                            world_entry.cancel_input(true);
+                        const auto button_min = ImGui::GetItemRectMin();
+                        const auto button_max = ImGui::GetItemRectMax();
+                        entry_cancel_bounds =
+                            ImVec4(button_min.x, button_min.y, button_max.x, button_max.y);
+                        entry_cancel_visible = ImGui::IsItemVisible();
+                        ImGui::End();
                     }
-                    LUMINUMBRA_CORE_INFO("World generation phase complete. Entering world.");
-                    g_camera = std::make_unique<Luminumbra::Rendering::Camera>(
-                        gameSession->GetMetadata().spawnPoint);
-                    g_camera->MouseSensitivity =
-                        g_systemConfig.user().mouse_sensitivity; // user.video.mouse_sensitivity
-                    g_camera->Zoom = g_systemConfig.user().fov;  // user.video.fov
-                    if (g_app.loading.world_render_data_initialized) {
-                        renderPipeline.clear_all_chunk_data();
-                    }
-                    g_app.loading.world_render_data_initialized = true;
-
-                    audioManager->StopMusic();
-                    audioManager->PlayOneShot2D(
-                        "ui_world_loaded",
-                        Luminumbra::Client::BusId::Ui); // Play a sound on completion
-                    // Start the constant ambient soundscape (zen atmosphere): a gentle
-                    // forest-rustle bed + soft birdsong, centred at spawn with a huge radius so it
-                    // stays audible as the player roams (the listener follows the player each
-                    // frame). Volumes in the bank.
-                    {
-                        const auto& sp = gameSession->GetMetadata().spawnPoint;
-                        const glm::vec3 ambPos(sp.x, sp.y, sp.z);
-                        audioManager->PlayAmbientLoop("ambient_forest", ambPos, 1.0e6f);
-                        // the birdsong bed is now OWNED by EnvironmentalAudioSystem
-                        // (day-gated + crossfaded with the night bed) — no 24/7 birds.
-                        audioManager->PlayAmbientLoop("ambient_wind", ambPos, 1.0e6f);
-                    }
-                    // Under the ambient bed, a soft in-game music bed picked by the time of day
-                    // (day = exploration, night = dusk). The dawn/dusk detector swaps it at the
-                    // horizon crossings. PlayMusic is a no-op if that track is already playing.
-                    audioManager->PlayMusic(-renderPipeline.sun_direction().y > 0.0f
-                                                ? "music_exploration"
-                                                : "music_dusk");
-                    // first-feed SNAP — a midnight load starts on the night bed
-                    // instead of crossfading from the day default.
-                    envAudio->SetSunElevation(-renderPipeline.sun_direction().y);
-                    if (g_loading_visualizer) {
-                        g_loading_visualizer->EndVisualization();
-                    }
-                    g_playerController = std::make_unique<Luminumbra::Client::PlayerController>(
-                        window,
-                        g_camera.get(),
-                        gameSession->GetPhysicsSystem(),
-                        gameSession->ActiveRegionsEnabled() &&
-                                gameSession->GetActiveRegionLedger().tick() > 0
-                            ? gameSession->GetActiveRegionLedger().local_anchor()
-                            : std::nullopt);
-                    g_playerController->ApplyKeyBindings(
-                        g_systemConfig); // user.controls.* (rebindable)
-                    // (camera created + chunk data cleared + upload backlog drained above, before
-                    // entry)
-                    SetGameState(window, gameStateManager, GameState::IN_GAME);
-                    // show the diegetic HUD during normal play. Skipped in headless
-                    // scenario capture so the visual gates stay overlay-free.
-                    if (!scenario_config.active() && g_uiManager) {
-                        g_uiManager->RequestLoadDocument("hud.rml");
-                    }
-                    if (scenario_config.active()) {
-                        last_readiness_report =
-                            EvaluateReadiness(scenario_config, gameSession.get());
-                        if (!last_readiness_report.ready) {
-                            scenario_failed = true;
-                            scenario_failure_reason = "world_readiness_failed";
-                            runtime_state_recorder.capture("world_readiness_failed",
-                                                           &jobSystem,
-                                                           gameSession.get(),
-                                                           &renderPipeline,
-                                                           scenario_frame_count,
-                                                           last_readiness_report);
+                } else {
+                    // Automated boot callers retain their existing loading path.
+                    const auto dispatched = dispatch_entry_chunks();
+                    const float progress =
+                        g_app.loading.initial_chunks_to_load.empty()
+                            ? 1.0f
+                            : static_cast<float>(g_app.loading.generation_dispatch_index) /
+                                  static_cast<float>(g_app.loading.initial_chunks_to_load.size());
+                    if (g_loading_visualizer)
+                        g_loading_visualizer->UpdateAndRender(
+                            deltaTime,
+                            "CONSTRUCTING WORLD GEOMETRY...",
+                            progress,
+                            g_app.loading.generation_dispatch_index,
+                            g_app.loading.initial_chunks_to_load.size());
+                    if (dispatched == Luminumbra::Client::WorldEntryResult::Complete) {
+                        if (!prepare_entry_horizon()) {
+                            if (g_loading_visualizer)
+                                g_loading_visualizer->EndVisualization();
+                            SetGameState(window, gameStateManager, GameState::MAIN_MENU);
+                            if (g_uiManager)
+                                g_uiManager->RequestLoadDocument("main_menu.rml");
+                            refuse_world_entry(
+                                "Surface preparation exceeds the supported work budget.", false);
+                            break;
+                        }
+                        const bool waiting = wait_for_world_presentation();
+                        // The preload draw is never presented as an in-game frame.
+                        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                        if (waiting) {
+                            Luminumbra::Client::DrawLoadingOverlay(
+                                "Preparing world presentation", 0.95f, 0, 1, "Streaming terrain");
                         } else {
-                            scenario_ready = true;
-                            scenario_play_started_at = std::chrono::steady_clock::now();
-                            runtime_state_recorder.capture("world_entered",
-                                                           &jobSystem,
-                                                           gameSession.get(),
-                                                           &renderPipeline,
-                                                           scenario_frame_count,
-                                                           last_readiness_report);
+                            activate_loaded_world();
                         }
                     }
-                    lastFrame = static_cast<float>(glfwGetTime());
                 }
                 break;
             }
 
             case GameState::IN_GAME:
+                // Prepare before the local character driver as well as the rigid-body
+                // step below. Render camera/streaming inputs never enter this horizon.
+                if (!scenario_config.temporal_audit && advance_frame_simulation &&
+                    !scenario_config.networked_session_smoke()) {
+                    if (gameSession->SimulationHostIntegrationEnabled() && g_playerController) {
+                        gameSession->SetLocalPlayerSimulationPosition(
+                            g_playerController->GetPosition(),
+                            g_playerController->GetMovementMode() ==
+                                Luminumbra::Client::MovementMode::Walking);
+                    }
+                    if (gameSession->GetPhysicsSystem()) {
+                        if (!gameSession->PrepareSimulationCollisions(
+                                std::numeric_limits<std::uint64_t>::max())) {
+                            Luminumbra::Client::PollSessionFault(
+                                *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
+                            Luminumbra::Client::SaveSessionWhenDue(gameSession.get(),
+                                                                   session_persistence_allowed());
+                            break; // Leave this frame's simulation unconsumed on refusal.
+                        }
+                    }
+                }
                 // Scenario driving (the persistence phase + the per-scenario
                 // camera/scene drivers) runs behind the ScenarioRunner seam.
                 // kBreakCase preserves the persistence phase's original
                 // `break;` out of this case; kHandled skips the non-scenario
                 // branches below exactly like the original else-if chain did.
-                scenario_drive = scenario_runner ? scenario_runner->onGameStateInGame(deltaTime)
-                                                 : ScenarioRunner::InGameDrive::kFallThrough;
+                scenario_drive = scenario_runner && !timelapse_waiting
+                                     ? scenario_runner->onGameStateInGame(deltaTime)
+                                     : ScenarioRunner::InGameDrive::kFallThrough;
                 if (scenario_drive == ScenarioRunner::InGameDrive::kBreakCase) {
                     break;
                 }
+                if (scenario_config.temporal_audit) {
+                    // All remaining presentation consumers use the protocol delta.
+                    deltaTime = static_cast<float>(scenario_config.temporal_presentation_delta);
+                }
                 if (scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
-                    g_app.capture.profile_fly_seconds > 0.0 && g_playerController && g_camera) {
+                    g_app.capture.profile_fly_seconds > 0.0 && g_playerController && g_camera &&
+                    advance_frame_simulation) {
                     // runtime telemetry (--profile-fly): drive the player FORWARD at a constant
                     // noclip speed in normal-play mode so the SLOWFRAME logger captures a
                     // representative MOVING cost without the time-based scenario camera's
@@ -3608,8 +5791,11 @@ int main(int argc, char* argv[]) {
                     if (!g_app.profileFly.initialized) {
                         g_app.profileFly.start = glfwGetTime();
                         g_app.profileFly.initialized = true;
+                        LUMINUMBRA_CORE_INFO("PROFILEFLY start seconds={:.3f}",
+                                             g_app.capture.profile_fly_seconds);
                     }
                     const double elapsed = glfwGetTime() - g_app.profileFly.start;
+                    g_app.profileFly.elapsed = elapsed;
                     g_camera->Yaw =
                         static_cast<float>(std::fmod(elapsed * 6.0, 360.0)); // ~1 rev / 60s
                     g_camera->Pitch = 0.0f;
@@ -3618,11 +5804,15 @@ int main(int argc, char* argv[]) {
                     if (glm::length(fwd) > 1e-4f)
                         fwd = glm::normalize(fwd);
                     g_playerController->ProfileDriveNoclip(deltaTime, fwd);
-                    if (elapsed > g_app.capture.profile_fly_seconds)
+                    if (elapsed > g_app.capture.profile_fly_seconds) {
+                        g_app.profileFly.completed = true;
                         glfwSetWindowShouldClose(window, true);
+                    }
                 } else if (scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
-                           g_playerController && !g_app.hud.show_settings) {
-                    g_playerController->Update(deltaTime); // movement paused while the menu is open
+                           g_playerController && !benchmark_v4 && advance_frame_simulation) {
+                    g_playerController->SetLiveInputGate(
+                        [&](int key) { return uiInputRouter.GameplayKeyAllowed(key); });
+                    g_playerController->Update(deltaTime); // live input uses current ownership
                 }
                 if (g_app.capture.timelapse_frames > 0 && g_camera && gameSession) {
                     // FIXED timelapse camera: elevated, looking down at the grove around spawn.
@@ -3639,7 +5829,10 @@ int main(int argc, char* argv[]) {
                     // toward the nearest prey) reads as clear motion across the ground, and
                     // nobody runs out of frame as they spread.
                     const glm::vec3 camPos =
-                        g_app.capture.timelapse_rain
+                        g_app.capture.timelapse_vista
+                            ? Luminumbra::TimelapseVista::VistaFraming(glm::vec3(sp.x, sp.y, sp.z))
+                                  .position
+                        : g_app.capture.timelapse_rain
                             ? glm::vec3(sp.x + 2.0f,
                                         sp.y + 16.0f,
                                         sp.z + 26.0f) // elevated overlook for rain pooling
@@ -3655,7 +5848,10 @@ int main(int argc, char* argv[]) {
                         : showcase ? glm::vec3(sp.x, sp.y + 4.0f, sp.z + 22.0f)
                                    : glm::vec3(sp.x, sp.y + 7.0f, sp.z + 20.0f);
                     const glm::vec3 target =
-                        g_app.capture.timelapse_rain
+                        g_app.capture.timelapse_vista
+                            ? Luminumbra::TimelapseVista::VistaFraming(glm::vec3(sp.x, sp.y, sp.z))
+                                  .target
+                        : g_app.capture.timelapse_rain
                             ? glm::vec3(sp.x,
                                         sp.y - 2.0f,
                                         sp.z) // look down over the filling valley
@@ -3668,6 +5864,10 @@ int main(int argc, char* argv[]) {
                     const glm::vec3 d = glm::normalize(target - camPos);
                     g_camera->Position = camPos;
                     g_camera->Yaw = glm::degrees(std::atan2(d.z, d.x));
+                    if (g_app.capture.timelapse_vista) {
+                        g_camera->Yaw += Luminumbra::TimelapseVista::PanYawOffset(
+                            g_app.capture.timelapse_pan, g_app.capture.timelapse_captured);
+                    }
                     g_camera->Pitch = glm::degrees(std::asin(std::clamp(d.y, -1.0f, 1.0f)));
                     g_camera->updateCameraVectors();
                 }
@@ -3677,7 +5877,7 @@ int main(int argc, char* argv[]) {
                 // block.
                 if (g_app.capture.timelapse_drain && g_camera && gameSession &&
                     gameSession->GetWorldSystem() &&
-                    g_app.capture.timelapse_settle >= kTimelapseSettleFrames) {
+                    (timelapse_mode_prepared || !timelapse_presentation_gate.waiting())) {
                     auto* ws = gameSession->GetWorldSystem();
                     if (!g_app.capture.drain_state.init) {
                         // Anchor on a real SHORELINE — deep water beside a tall DRY bank — so
@@ -3703,7 +5903,10 @@ int main(int argc, char* argv[]) {
                                 tlz);
                         }
                     }
-                    if (g_app.capture.drain_state.init) {
+                    // Vista keeps its horizon framing; the drain setup above still runs.
+                    if (g_app.capture.drain_state.init &&
+                        Luminumbra::TimelapseVista::ScenarioMayFrameCamera(
+                            g_app.capture.timelapse_vista)) {
                         const glm::vec3 P(g_app.capture.drain_state.P.x,
                                           g_app.capture.drain_state.P.y,
                                           g_app.capture.drain_state.P.z);
@@ -3730,7 +5933,7 @@ int main(int argc, char* argv[]) {
                 // it.
                 if (g_app.capture.timelapse_rain && g_camera && gameSession &&
                     gameSession->GetWorldSystem() &&
-                    g_app.capture.timelapse_settle >= kTimelapseSettleFrames) {
+                    (timelapse_mode_prepared || !timelapse_presentation_gate.waiting())) {
                     auto* ws = gameSession->GetWorldSystem();
                     if (!g_app.capture.drain_state.init) {
                         ws->SetWaterHydrology(
@@ -3753,7 +5956,10 @@ int main(int argc, char* argv[]) {
                                                  bed);
                         }
                     }
-                    if (g_app.capture.drain_state.init) {
+                    // Vista keeps its horizon framing; rain and the basin edit still run.
+                    if (g_app.capture.drain_state.init &&
+                        Luminumbra::TimelapseVista::ScenarioMayFrameCamera(
+                            g_app.capture.timelapse_vista)) {
                         const glm::vec3 P(g_app.capture.drain_state.P.x,
                                           g_app.capture.drain_state.P.y,
                                           g_app.capture.drain_state.P.z);
@@ -3766,110 +5972,166 @@ int main(int argc, char* argv[]) {
                         g_camera->updateCameraVectors();
                     }
                 }
-                if (auto* physics = gameSession->GetPhysicsSystem())
-                    physics->update(deltaTime * g_app.capture.timeScale);
-                // fixed 30 Hz simulation tick (SimulationClock +
-                // OrderedEventBus drain) hosted by GameSession. Render,
-                // physics, and scenario paths above remain variable-dt.
-                // the networked-session scenario steps its client world
-                // through the lockstep driver's apply_and_step hook (in lockstep
-                // with the host), so the default per-frame tick + camera-anchored
-                // streaming are SKIPPED here -- ticking twice would desync from the
-                // host, and camera-anchored streaming would diverge the hashed world.
-                _rb_sim_t0 = std::chrono::steady_clock::now(); //
-                if (!scenario_config.networked_session_smoke()) {
-                    if (g_playerController)
-                        gameSession->SetLocalPlayerSimulationPosition(
-                            g_playerController->GetPosition(),
-                            g_playerController->GetMovementMode() ==
-                                Luminumbra::Client::MovementMode::Walking);
-                    if (traversal) {
-                        while (measuring_v3 && !gameSession->GetRegionSchedulerFault() &&
-                               traversal_ticks < static_cast<std::uint64_t>(traversal_target_tick))
-                            traversal_ticks +=
-                                gameSession->TickSimulation(1.0 / traversal->tickRate);
-                    } else if (g_app.capture.timeScale == 1.0f) {
-                        gameSession->TickSimulation(static_cast<double>(
-                            deltaTime)); // byte-identical default (gates run here)
-                    } else if (g_app.capture.timeScale > 0.0f) {
-                        // host_timescale: run the sim faster/slower. Chunk into <=4-tick steps so a
-                        // high scale isn't dropped by the catch-up clamp, capped per frame to keep
-                        // spiral protection. Determinism holds (fixed dt per tick).
-                        double simDt = static_cast<double>(deltaTime) *
-                                       static_cast<double>(g_app.capture.timeScale);
-                        const double kFourTicks = (1.0 / 30.0) * 4.0;
-                        const int budget = static_cast<int>(
-                            std::ceil(4.0 * static_cast<double>(g_app.capture.timeScale)));
-                        int ran = 0;
-                        while (simDt > 1e-9 && ran < budget) {
-                            const double step = std::min(simDt, kFourTicks);
-                            const std::uint32_t t = gameSession->TickSimulation(step);
-                            simDt -= step;
-                            if (t == 0u)
-                                break; // accumulator < 1 tick this frame
-                            ran += static_cast<int>(t);
-                        }
-                    } // g_app.capture.timeScale == 0 -> paused (no sim ticks; render/streaming
-                      // continue)
+                if (g_app.capture.timelapse_frames > 0 && !timelapse_mode_prepared &&
+                    !timelapse_presentation_gate.waiting()) {
+                    const bool mode_ready =
+                        (!g_app.capture.timelapse_drain && !g_app.capture.timelapse_rain) ||
+                        g_app.capture.drain_state.init;
+                    if (mode_ready) {
+                        timelapse_mode_prepared = true;
+                        timelapse_presentation_gate.restart_for_view();
+                    } else {
+                        capture_failure(g_app.capture.timelapse_dir / "timelapse.json",
+                                        "timelapse_mode_preparation_failed");
+                    }
+                }
+                if (scenario_config.temporal_audit) {
+                    // The runner owns physics and simulation ticks. Streaming and
+                    // uploads may progress during held renders, with water frozen.
+                    if (auto* world = gameSession->GetWorldSystem(); world && g_camera) {
+                        world->update(gameSession->GetRegistry(),
+                                      g_camera->Position,
+                                      gameSession->GetPhysicsSystem(),
+                                      /*advance_simulation=*/false);
+                        world->sync_water_authority();
+                    }
                     Luminumbra::Client::PollSessionFault(
                         *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
-                    rb_sim_ms = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - _rb_sim_t0)
-                                    .count();                         //
-                    _rb_stream_t0 = std::chrono::steady_clock::now(); //
-                    if (gameSession->GetWorldSystem() && (g_playerController || g_camera)) {
-                        // Anchor world streaming on the CAMERA (not the spawn-bound player)
-                        // whenever a fixed, benchmark or scenario camera drives the view.
-                        // Otherwise, a --cam-pos far from spawn streams around the player and the
-                        // camera sees an unloaded, unlit void (the "far-camera renders black" bug).
-                        // g_app.capture.fixed_cam covers the capture/showcase path; the scenario
-                        // smokes keep their existing behaviour.
-                        const bool cam_anchored =
-                            (g_app.capture.fixed_cam ||
-                             ((scenario_config.lod_ground_smoke() ||
-                               scenario_config.water_visual_smoke() ||
-                               scenario_config.material_visual_smoke() ||
-                               scenario_config.skybox_visual_smoke() ||
-                               scenario_config.weather_visual_smoke() ||
-                               scenario_config.cloud_shadow_smoke() ||
-                               scenario_config.precipitation_smoke() ||
-                               scenario_config.timeofday_sweep_smoke() ||
-                               scenario_config.lod_boundary_oscillation_smoke() ||
-                               scenario_config.lod_seam_arrival_smoke() ||
-                               scenario_config.player_view_smoke() ||
-                               scenario_config.farlod_horizon_smoke() ||
-                               scenario_config.skinned_mesh_visual_smoke() ||
-                               scenario_config.creature_slice_smoke()) &&
-                              scenario_ready)) &&
-                            g_camera;
-                        // PlayerController::Update may have moved g_camera back to
-                        // the player this frame; the capture pose is reapplied later
-                        // for rendering. Stream that same position now as well.
-                        Luminumbra::BenchmarkPose::StreamingInputs streaming_in{};
-                        streaming_in.fixed_cam = g_app.capture.fixed_cam;
-                        streaming_in.fixed_cam_pos = g_app.capture.fixed_cam_pos;
-                        streaming_in.benchmark_active = g_rb_active;
-                        streaming_in.has_camera = g_camera != nullptr;
-                        streaming_in.camera_pos = g_camera ? g_camera->Position : glm::vec3(0.0f);
-                        streaming_in.cam_anchored = cam_anchored;
-                        streaming_in.has_player = g_playerController != nullptr;
-                        streaming_in.player_pos = g_playerController
-                                                      ? g_playerController->GetPosition()
-                                                      : glm::vec3(0.0f);
-                        const Luminumbra::Vec3 streaming_position =
-                            Luminumbra::BenchmarkPose::SelectStreamingPosition(streaming_in);
-                        if (g_rb_active) {
-                            g_rb_last_streaming_position = streaming_position;
-                            g_rb_has_streaming_position = true;
+                } else {
+                    if (advance_frame_simulation) {
+                        if (!gameSession->SimulationHostIntegrationEnabled()) {
+                            if (auto* physics = gameSession->GetPhysicsSystem()) {
+                                physics->update(deltaTime * g_app.capture.timeScale);
+                            }
                         }
-                        gameSession->GetWorldSystem()->update(gameSession->GetRegistry(),
-                                                              streaming_position,
-                                                              gameSession->GetPhysicsSystem());
                     }
-                    rb_stream_ms = std::chrono::duration<double, std::milli>(
-                                       std::chrono::steady_clock::now() - _rb_stream_t0)
-                                       .count(); //
-                } // end !networked_session_smoke default-tick guard
+                    // fixed 30 Hz simulation tick (SimulationClock +
+                    // OrderedEventBus drain) hosted by GameSession. Render,
+                    // physics, and scenario paths above remain variable-dt.
+                    // the networked-session scenario steps its client world
+                    // through the lockstep driver's apply_and_step hook (in lockstep
+                    // with the host), so the default per-frame tick + camera-anchored
+                    // streaming are SKIPPED here -- ticking twice would desync from the
+                    // host, and camera-anchored streaming would diverge the hashed world.
+                    _rb_sim_t0 = std::chrono::steady_clock::now(); //
+                    if (!scenario_config.networked_session_smoke()) {
+                        if (advance_frame_simulation) {
+                            if (benchmark_v4 && g_camera &&
+                                !gameSession->SimulationHostIntegrationEnabled())
+                                gameSession->SetLocalPlayerSimulationPosition(g_camera->Position,
+                                                                              true);
+                            else if (g_playerController)
+                                gameSession->SetLocalPlayerSimulationPosition(
+                                    g_playerController->GetPosition(),
+                                    g_playerController->GetMovementMode() ==
+                                        Luminumbra::Client::MovementMode::Walking);
+                        }
+                        if (simulate_frame) {
+                            if (benchmark_v4) {
+                                gameSession->TickSimulation(1.0 / traversal->tickRate);
+                            } else if (traversal) {
+                                while (!gameSession->GetRegionSchedulerFault() &&
+                                       traversal_ticks <
+                                           static_cast<std::uint64_t>(traversal_target_tick)) {
+                                    const auto advanced =
+                                        gameSession->TickSimulation(1.0 / traversal->tickRate);
+                                    if (advanced == 0) {
+                                        break; // A refused collider barrier retries next frame.
+                                    }
+                                    traversal_ticks += advanced;
+                                }
+                            } else if (g_app.capture.timeScale == 1.0f) {
+                                gameSession->TickSimulation(static_cast<double>(
+                                    deltaTime)); // byte-identical default (gates run here)
+                            } else if (g_app.capture.timeScale > 0.0f) {
+                                // host_timescale: run the sim faster/slower. Chunk into <=4-tick
+                                // steps so a high scale isn't dropped by the catch-up clamp, capped
+                                // per frame to keep spiral protection. Determinism holds (fixed dt
+                                // per tick).
+                                double simDt = static_cast<double>(deltaTime) *
+                                               static_cast<double>(g_app.capture.timeScale);
+                                const double kFourTicks = (1.0 / 30.0) * 4.0;
+                                const int budget = static_cast<int>(
+                                    std::ceil(4.0 * static_cast<double>(g_app.capture.timeScale)));
+                                int ran = 0;
+                                while (simDt > 1e-9 && ran < budget) {
+                                    const double step = std::min(simDt, kFourTicks);
+                                    const std::uint32_t t = gameSession->TickSimulation(step);
+                                    simDt -= step;
+                                    if (t == 0u)
+                                        break; // accumulator < 1 tick this frame
+                                    ran += static_cast<int>(t);
+                                }
+                            }
+                        } // Paused captures still render and stream without simulation steps.
+                        Luminumbra::Client::PollSessionFault(
+                            *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
+                        Luminumbra::Client::SaveSessionWhenDue(gameSession.get(),
+                                                               session_persistence_allowed());
+                        rb_sim_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - _rb_sim_t0)
+                                        .count();                         //
+                        _rb_stream_t0 = std::chrono::steady_clock::now(); //
+                        if (gameSession->GetWorldSystem() && (g_playerController || g_camera)) {
+                            // Anchor world streaming on the CAMERA (not the spawn-bound player)
+                            // whenever a fixed, benchmark or scenario camera drives the view.
+                            // Otherwise, a --cam-pos far from spawn streams around the player and
+                            // the camera sees an unloaded, unlit void (the "far-camera renders
+                            // black" bug). g_app.capture.fixed_cam covers the capture/showcase
+                            // path; the scenario smokes keep their existing behaviour.
+                            const bool cam_anchored =
+                                (g_app.capture.fixed_cam ||
+                                 ((scenario_config.lod_ground_smoke() ||
+                                   scenario_config.water_visual_smoke() ||
+                                   scenario_config.material_visual_smoke() ||
+                                   scenario_config.skybox_visual_smoke() ||
+                                   scenario_config.weather_visual_smoke() ||
+                                   scenario_config.cloud_shadow_smoke() ||
+                                   scenario_config.precipitation_smoke() ||
+                                   scenario_config.timeofday_sweep_smoke() ||
+                                   scenario_config.lod_boundary_oscillation_smoke() ||
+                                   scenario_config.lod_seam_arrival_smoke() ||
+                                   scenario_config.player_view_smoke() ||
+                                   scenario_config.world_visual_sweep() ||
+                                   scenario_config.farlod_horizon_smoke() ||
+                                   scenario_config.skinned_mesh_visual_smoke() ||
+                                   scenario_config.creature_slice_smoke()) &&
+                                  scenario_ready)) &&
+                                g_camera;
+                            // PlayerController::Update may have moved g_camera back to
+                            // the player this frame; the capture pose is reapplied later
+                            // for rendering. Stream that same position now as well.
+                            Luminumbra::BenchmarkPose::StreamingInputs streaming_in{};
+                            streaming_in.fixed_cam = g_app.capture.fixed_cam;
+                            streaming_in.fixed_cam_pos = g_app.capture.fixed_cam_pos;
+                            streaming_in.benchmark_active = g_rb_active;
+                            streaming_in.has_camera = g_camera != nullptr;
+                            streaming_in.camera_pos =
+                                g_camera ? g_camera->Position : glm::vec3(0.0f);
+                            streaming_in.cam_anchored = cam_anchored;
+                            streaming_in.has_player = g_playerController != nullptr;
+                            streaming_in.player_pos = g_playerController
+                                                          ? g_playerController->GetPosition()
+                                                          : glm::vec3(0.0f);
+                            const Luminumbra::Vec3 streaming_position =
+                                Luminumbra::BenchmarkPose::SelectStreamingPosition(streaming_in);
+                            if (g_rb_active) {
+                                g_rb_last_streaming_position = streaming_position;
+                                g_rb_has_streaming_position = true;
+                            }
+                            gameSession->GetWorldSystem()->update(gameSession->GetRegistry(),
+                                                                  streaming_position,
+                                                                  gameSession->GetPhysicsSystem(),
+                                                                  advance_frame_simulation);
+                            // Water ran inside update(): publish its ownership now, so the next
+                            // tick's scheduler and any save or hash read see a settled frame.
+                            gameSession->GetWorldSystem()->sync_water_authority();
+                        }
+                        rb_stream_ms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - _rb_stream_t0)
+                                           .count(); //
+                    } // end !networked_session_smoke default-tick guard
+                }
                 break;
             case GameState::MAIN_MENU:
                 break;
@@ -3878,6 +6140,84 @@ int main(int argc, char* argv[]) {
                 break;
             default:
                 break;
+        }
+
+        const auto settle_workload_reload = [&]() {
+            // Restream at the reload pose before advancing the script. All
+            // work remains inside this request frame's CPU/wall/GPU interval.
+            const auto pose = traversal->sample(traversal_target_tick);
+            g_camera->Position = glm::vec3(pose.position[0], pose.position[1], pose.position[2]);
+            g_camera->Yaw = static_cast<float>(pose.yaw);
+            g_camera->Pitch = static_cast<float>(pose.pitch);
+            g_camera->updateCameraVectors();
+            auto* world = gameSession->GetWorldSystem();
+            const Measurement::ReloadWaterPause water_pause(*world);
+            Measurement::ReloadSettlingWatchdog watchdog;
+            for (;;) {
+                if (glfwWindowShouldClose(window) ||
+                    Luminumbra::Filesystem::capture_content_paths().refused() ||
+                    gameSession->GetRegionSchedulerFault() ||
+                    reload_settling_passes == std::numeric_limits<std::uint64_t>::max())
+                    return false;
+                ++reload_settling_passes;
+                world->update(gameSession->GetRegistry(),
+                              g_camera->Position,
+                              gameSession->GetPhysicsSystem(),
+                              /*advance_simulation=*/false);
+                double scatter_ms = 0, foliage_ms = 0;
+                UpdateFoliageScatter(g_app,
+                                     root_dir,
+                                     scenario_config,
+                                     g_camera.get(),
+                                     gameSession.get(),
+                                     renderPipeline,
+                                     g_playerController && g_playerController->photo_mode_active(),
+                                     scatter_ms,
+                                     foliage_ms);
+                const auto reload_budget_begin = begin_budget_frame();
+                renderPipeline.render_frame(gameSession->GetRegistry(),
+                                            *world,
+                                            *g_camera,
+                                            0.0f,
+                                            g_app.overlay.wireframe_mode);
+                finish_budget_frame(reload_budget_begin);
+                benchmark_queries->checkpoint_passes();
+                glfwPollEvents();
+                MainLoopHeartbeat().fetch_add(1, std::memory_order_relaxed);
+                const auto& streaming = world->get_streaming_telemetry_stats();
+                const auto& budget = world->get_last_streaming_budget_stats();
+                const auto& uploads = renderPipeline.get_last_mesh_upload_stats();
+                const auto* foliage = renderPipeline.foliage();
+                const bool settled =
+                    gameStateManager.GetCurrentState() == GameState::IN_GAME && scenario_ready &&
+                    !scenario_failed &&
+                    Measurement::reload_residency_observed(reload_settling_passes,
+                                                           budget.update_interval_frames) &&
+                    streaming.quiescent() && uploads.terrain_upload_candidates == 0 &&
+                    uploads.water_upload_candidates == 0 && (!foliage || !foliage->build_pending());
+                if (!watchdog.waiting(settled,
+                                      {budget.active_chunks_after,
+                                       budget.ready_chunks,
+                                       streaming.cumulative_scheduled_meshing,
+                                       foliage ? foliage->build_generation() : 0})) {
+                    if (watchdog.failed()) {
+                        LUMINUMBRA_CORE_ERROR(
+                            "Reload streaming exceeded its settling budget or made no progress");
+                        return false;
+                    }
+                    break;
+                }
+            }
+            return true;
+        };
+        if (reload_settling_pending) {
+            reload_settling_pending = false;
+            if (!settle_workload_reload()) {
+                scenario_failed = true;
+                exit_code = 2;
+                glfwSetWindowShouldClose(window, true);
+                break;
+            }
         }
 
         if (currentState != GameState::WORLD_LOADING) {
@@ -3923,9 +6263,15 @@ int main(int argc, char* argv[]) {
                         // photograph. Render+client-sim only; the gated headless
                         // world_hash is the server's and is unaffected. Skipped in
                         // capture/scenario modes (they own their own creature handling).
-                        const bool interactive_play =
+                        const bool legacy_interactive_play =
                             !scenario_config.active() && !g_app.capture.timelapse_creatures &&
                             (g_app.capture.timelapse_frames == 0 || g_app.capture.timelapse_living);
+                        const bool interactive_play =
+                            g_app.capture.feature_policy
+                                .Apply(CaptureGameplayFeatures{.ambient_animals =
+                                                                   legacy_interactive_play},
+                                       scenario_config.no_ui)
+                                .ambient_animals;
                         auto pending = std::make_shared<WorldDressingPending>();
                         pending->world = ws;
                         pending->sun_toward = sunToward;
@@ -4050,10 +6396,13 @@ int main(int argc, char* argv[]) {
                 }
                 // world_visual_sweep: the synchronous capture matrix runs at
                 // this exact point, before the per-frame render below.
-                if (scenario_runner) {
+                if (scenario_runner && !timelapse_waiting) {
                     scenario_runner->onPreRenderWorldSweep();
+                    renderPipeline.begin_gpu_pass_timing_presentation();
                 }
                 if (gameSession->GetWorldSystem() && g_camera) {
+                    // Release the previous photo hold before sampling live defaults.
+                    renderPipeline.set_time_of_day_hold(false);
                     // Live play runs on the
                     // authoritative sim tick — season AND time-of-day become pure
                     // functions of it (no more frozen season-neutral tick 0; no more
@@ -4062,9 +6411,10 @@ int main(int argc, char* argv[]) {
                     // overwrites it, so all capture paths keep their exact pins.
                     {
                         const std::uint64_t sim_tick = gameSession->GetSimulationTickCount();
-                        if (gameSession->ActiveRegionsEnabled()) {
+                        if (gameSession->ActiveRegionsEnabled() || scenario_config.temporal_audit) {
                             renderPipeline.set_world_clock(gameSession->GetWorldClock());
                         } else {
+                            renderPipeline.set_render_calendar(gameSession->GetRenderCalendar());
                             renderPipeline.set_season_tick(sim_tick);
                             renderPipeline.set_time_of_day_tick(sim_tick);
                         }
@@ -4074,7 +6424,8 @@ int main(int argc, char* argv[]) {
                         // render.live_weather switch is enabled in the shipped config.
                         // Scenario/scene weather pins below override by frame order.
                         if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
-                            if (const auto* live_weather = gameSession->GetWeatherSystem()) {
+                            if (const auto* live_weather =
+                                    pin_clear_weather ? nullptr : gameSession->GetWeatherSystem()) {
                                 const Luminumbra::Vec3 cam_pos(g_camera->Position.x,
                                                                g_camera->Position.y,
                                                                g_camera->Position.z);
@@ -4094,89 +6445,187 @@ int main(int argc, char* argv[]) {
                                 renderPipeline.set_cloud_state(
                                     Luminumbra::Rendering::WeatherBridge::BuildCloudRenderState(
                                         wsample, sim_tick));
-                            }
-                        }
-                        // Consume the simulation StrikeSchedule in live play. A
-                        // scheduled strike renders a real world-space bolt through the
-                        // ACTUAL camera view-proj (unlike the scenario's screen-anchored
-                        // capture aid), pulses by magnitude with distance attenuation,
-                        // and queues the thunder cue (distance + tick) for.
-                        // Same flag as the weather bridge; reads the schedule, writes
-                        // nothing back .
-                        if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
-                            if (const auto* lweather = gameSession->GetWeatherSystem()) {
-                                for (const auto& strike : lweather->StrikeSchedule()) {
-                                    if (strike.strike_tick > sim_tick)
-                                        continue; // not due yet
-                                    if (strike.strike_tick + 2 < sim_tick)
-                                        continue; // window passed
-                                    if (strike.strike_tick <= g_app.weather.lastStrikeTickDone &&
-                                        g_app.weather.lastStrikeTickDone != 0)
+                                // Consume the simulation StrikeSchedule in live play. Camera
+                                // weather and distance gate bolts, flashes and thunder. Visible
+                                // strikes use the camera view-projection and distance attenuation.
+                                // Same flag as the weather bridge; never writes to the schedule.
+                                g_app.weather.consumedStrikes.AdvanceTo(sim_tick);
+                                const Luminumbra::Rendering::LiveStrikeCameraWeather camera_weather{
+                                    .category = wsample.category,
+                                    .precip_intensity = wsample.precip_intensity,
+                                    .storm_intensity = wsample.storm_intensity};
+                                // Strikes consumed on the same frame share one bolt state. Every
+                                // visible strike flashes and queues thunder; bolt geometry is
+                                // built only for the strongest strikes that fit the point budget.
+                                struct ConsumedStrike {
+                                    const Luminumbra::Systems::StrikeEvent* event;
+                                    float ground_y;
+                                };
+                                std::vector<ConsumedStrike> consumed;
+                                std::vector<float> pulses;
+                                // Parallel entries are bounded by LiveStrikeTracker::kCapacity.
+                                std::vector<float> ground_flashes;
+                                auto* lws = gameSession->GetWorldSystem();
+                                for (const auto& strike : live_weather->StrikeSchedule()) {
+                                    if (!g_app.weather.consumedStrikes.TryConsume(strike)) {
                                         continue;
-                                    g_app.weather.lastStrikeTickDone = strike.strike_tick;
-                                    auto* lws = gameSession->GetWorldSystem();
+                                    }
                                     const float gy = lws ? lws->GetTerrainHeightAt(strike.world_x,
                                                                                    strike.world_z)
                                                          : 0.0f;
-                                    const auto bolt = Luminumbra::Rendering::BuildLightningBolt(
-                                        strike.world_x,
-                                        gy,
-                                        strike.world_z,
-                                        strike.magnitude,
-                                        (static_cast<std::uint64_t>(strike.storm_salt) << 32) ^
-                                            strike.strike_tick);
-                                    int fbw = 0, fbh = 0;
-                                    glfwGetFramebufferSize(window, &fbw, &fbh);
-                                    const float aspect = (fbh > 0) ? static_cast<float>(fbw) /
-                                                                         static_cast<float>(fbh)
-                                                                   : 1.0f;
-                                    const glm::mat4 vp =
-                                        glm::perspective(
-                                            glm::radians(g_camera->Zoom), aspect, 0.1f, 10000.0f) *
-                                        g_camera->GetViewMatrix();
-                                    g_app.weather.liveBolt = {};
-                                    const auto project = [&](const glm::vec3& wp) -> glm::vec2 {
-                                        const glm::vec4 clip = vp * glm::vec4(wp, 1.0f);
-                                        if (clip.w <= 0.0f)
-                                            return glm::vec2(-3.0f, -3.0f); // behind: pen-up
-                                        return glm::vec2(clip.x / clip.w, clip.y / clip.w);
-                                    };
-                                    const auto push_stroke =
-                                        [&](const std::vector<glm::vec3>& stroke) {
-                                            if (!g_app.weather.liveBolt.bolt_points_ndc.empty()) {
-                                                g_app.weather.liveBolt.bolt_points_ndc.emplace_back(
-                                                    -3.0f, -3.0f); // pen-up
-                                            }
-                                            for (const glm::vec3& wp : stroke) {
-                                                g_app.weather.liveBolt.bolt_points_ndc.push_back(
-                                                    project(wp));
-                                            }
-                                        };
-                                    push_stroke(bolt.main_channel);
-                                    for (const auto& br : bolt.branches) {
-                                        push_stroke(br);
-                                    }
                                     const glm::vec3 ground(strike.world_x, gy, strike.world_z);
                                     const float dist = glm::length(ground - g_camera->Position);
-                                    g_app.weather.liveBolt.active = true;
-                                    // Magnitude-scaled flash, attenuated with distance (a far
-                                    // strike lights the sky, a near one lights the scene).
-                                    g_app.weather.liveBolt.pulse_intensity =
-                                        0.22f * std::clamp(strike.magnitude, 0.2f, 1.0f) /
-                                        (1.0f + dist / 400.0f);
-                                    g_app.weather.liveBolt.bolt_width_ndc = 0.010f;
-                                    g_app.weather.liveBolt.bolt_glow_ndc = 0.034f;
-                                    g_app.weather.liveBolt.strike_ndc = project(ground);
-                                    g_app.weather.boltFramesLeft = 3; // a few frames of flash
+                                    const auto view = Luminumbra::Rendering::EvaluateLiveStrike(
+                                        dist, strike.magnitude, camera_weather);
+                                    if (!view.visible) {
+                                        continue;
+                                    }
+                                    pulses.push_back(view.pulse);
+                                    ground_flashes.push_back(view.ground_flash);
+                                    consumed.push_back({&strike, gy});
                                     //  hook: queue the physically-delayed thunder cue.
                                     g_app.audio.pendingThunder.push_back({strike.strike_tick,
                                                                           glfwGetTime(),
                                                                           dist,
                                                                           strike.magnitude});
                                 }
+                                std::vector<Luminumbra::Rendering::ProjectedLiveStrike>
+                                    frame_strikes;
+                                glm::vec2 ground_ndc{0.0f};
+                                float ground_flash = 0.0f;
+                                float ground_inverse_depth = 0.0f;
+                                constexpr float bolt_width = 0.010f;
+                                constexpr float bolt_glow = 0.034f;
+                                glm::vec2 view_margin{0.0f};
+                                if (!consumed.empty()) {
+                                    int fbw = 0, fbh = 0;
+                                    glfwGetFramebufferSize(window, &fbw, &fbh);
+                                    const float aspect =
+                                        (fbw > 0 && fbh > 0)
+                                            ? static_cast<float>(fbw) / static_cast<float>(fbh)
+                                            : 1.0f;
+                                    view_margin = Luminumbra::Rendering::LiveBoltViewMargin(
+                                        bolt_width, bolt_glow, aspect);
+                                    const glm::mat4 vp =
+                                        glm::perspective(
+                                            glm::radians(g_camera->Zoom), aspect, 0.1f, 10000.0f) *
+                                        g_camera->GetViewMatrix();
+                                    const auto project = [](const glm::vec4& clip) -> glm::vec2 {
+                                        if (!std::isfinite(clip.w) || !(clip.w > 0.0f)) {
+                                            return Luminumbra::Rendering::kLiveBoltPenUp;
+                                        }
+                                        const glm::vec2 ndc(clip.x / clip.w, clip.y / clip.w);
+                                        if (!std::isfinite(ndc.x) || !std::isfinite(ndc.y)) {
+                                            return Luminumbra::Rendering::kLiveBoltPenUp;
+                                        }
+                                        return ndc;
+                                    };
+                                    const auto project_strike = [&](std::size_t index) {
+                                        const auto& strike = *consumed[index].event;
+                                        const float gy = consumed[index].ground_y;
+                                        const auto bolt = Luminumbra::Rendering::BuildLightningBolt(
+                                            strike.world_x,
+                                            gy,
+                                            strike.world_z,
+                                            strike.magnitude,
+                                            (static_cast<std::uint64_t>(strike.storm_salt) << 32) ^
+                                                strike.strike_tick);
+                                        return Luminumbra::Rendering::ProjectLightningBolt(
+                                            bolt, vp, pulses[index]);
+                                    };
+                                    // Each candidate has 33 channel points and at most three
+                                    // 4-point branches. Test visibility before the 48-strike cap;
+                                    // only those retained candidates are projected a second time.
+                                    const auto selected =
+                                        Luminumbra::Rendering::SelectLiveStrikeGeometry(
+                                            pulses,
+                                            static_cast<std::size_t>(
+                                                Luminumbra::Rendering::kMaxBoltSegmentPoints) /
+                                                2,
+                                            [&](std::size_t index) {
+                                                return Luminumbra::Rendering::
+                                                    LiveStrikeMayBeVisible(project_strike(index),
+                                                                           view_margin);
+                                            });
+                                    const auto flash_selected =
+                                        Luminumbra::Rendering::SelectLiveStrikeFlashCandidates(
+                                            pulses);
+                                    // At most 48 geometry candidates plus eight flash candidates.
+                                    // Merge by original input index so ties have the same stable
+                                    // key.
+                                    auto frame_indices = selected;
+                                    for (const std::size_t index : flash_selected) {
+                                        if (!std::binary_search(
+                                                selected.begin(), selected.end(), index)) {
+                                            frame_indices.push_back(index);
+                                        }
+                                    }
+                                    std::sort(frame_indices.begin(), frame_indices.end());
+                                    frame_strikes.reserve(frame_indices.size());
+                                    for (const std::size_t index : frame_indices) {
+                                        if (std::binary_search(
+                                                selected.begin(), selected.end(), index)) {
+                                            frame_strikes.push_back(project_strike(index));
+                                        } else {
+                                            const auto& flash = *consumed[index].event;
+                                            auto& flash_only = frame_strikes.emplace_back();
+                                            flash_only.pulse = pulses[index];
+                                            flash_only.strike_ndc =
+                                                project(vp * glm::vec4(flash.world_x,
+                                                                       consumed[index].ground_y,
+                                                                       flash.world_z,
+                                                                       1.0f));
+                                        }
+                                    }
+                                    // Only the at most 56 frame candidates can light the ground.
+                                    for (const std::size_t index : frame_indices) {
+                                        if (ground_flashes[index] <= ground_flash) {
+                                            continue;
+                                        }
+                                        const auto& strike = *consumed[index].event;
+                                        const glm::vec4 clip =
+                                            vp * glm::vec4(strike.world_x,
+                                                           consumed[index].ground_y,
+                                                           strike.world_z,
+                                                           1.0f);
+                                        const auto ndc = project(clip);
+                                        if (!Luminumbra::Rendering::IsLiveBoltPenUp(ndc) &&
+                                            std::abs(ndc.x) <= 1.0f && std::abs(ndc.y) <= 1.0f) {
+                                            const float inverse_depth = 1.0f / clip.w;
+                                            if (!std::isfinite(inverse_depth) ||
+                                                !(inverse_depth > 0.0f)) {
+                                                continue;
+                                            }
+                                            ground_ndc = ndc;
+                                            ground_flash = ground_flashes[index];
+                                            ground_inverse_depth = inverse_depth;
+                                        }
+                                    }
+                                }
+                                if (!frame_strikes.empty()) {
+                                    auto composed = Luminumbra::Rendering::ComposeLiveStrikes(
+                                        frame_strikes,
+                                        static_cast<std::size_t>(
+                                            Luminumbra::Rendering::kMaxBoltSegmentPoints),
+                                        view_margin);
+                                    g_app.weather.liveBolt = {};
+                                    g_app.weather.liveBolt.active = true;
+                                    g_app.weather.liveBolt.bolt_points_ndc =
+                                        std::move(composed.points);
+                                    g_app.weather.liveBolt.pulse_intensity = composed.pulse;
+                                    g_app.weather.liveBolt.flashes = composed.flashes;
+                                    g_app.weather.liveBolt.ground_ndc = ground_ndc;
+                                    g_app.weather.liveBolt.ground_flash = ground_flash;
+                                    g_app.weather.liveBolt.ground_inverse_depth =
+                                        ground_inverse_depth;
+                                    g_app.weather.liveBolt.bolt_width_ndc = bolt_width;
+                                    g_app.weather.liveBolt.bolt_glow_ndc = bolt_glow;
+                                    g_app.weather.boltFramesLeft = 3; // a few frames of flash
+                                }
                                 if (g_app.weather.boltFramesLeft > 0) {
                                     renderPipeline.set_lightning_state(g_app.weather.liveBolt);
-                                    if (--g_app.weather.boltFramesLeft == 0) {
+                                    if ((!scenario_config.temporal_audit || deltaTime > 0.0f) &&
+                                        --g_app.weather.boltFramesLeft == 0) {
                                         g_app.weather.liveBolt = {};
                                         renderPipeline.set_lightning_state(
                                             g_app.weather.liveBolt); // clear
@@ -4188,7 +6637,8 @@ int main(int argc, char* argv[]) {
                         // live Snow-category precipitation, melt by sun elevation
                         // (SnowCoverModel.h). The switch is enabled in the shipped config.
                         if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderSnowCover)) {
-                            if (const auto* snow_weather = gameSession->GetWeatherSystem()) {
+                            if (const auto* snow_weather =
+                                    pin_clear_weather ? nullptr : gameSession->GetWeatherSystem()) {
                                 // Snow on the ground follows ground weather. Sampling
                                 // the flying camera's colder altitude whitened warm
                                 // terrain simply because the player climbed above it.
@@ -4227,6 +6677,26 @@ int main(int argc, char* argv[]) {
                             }
                         }
                     }
+                    // Environment writer order: live clock/weather, photo selection,
+                    // scenario pins, benchmark/scene pins, foliage QA, frame-scan pin,
+                    // render. World sweeps render their own pins before this path;
+                    // timelapse advances its next-frame pin after capture.
+                    const bool photo_capture_pinned =
+                        scenario_config.active() || g_rb_active ||
+                        g_app.capture.timelapse_frames != 0 || g_app.capture.scene_active ||
+                        g_app.capture.frame_scan_active || g_app.capture.render_parity_active ||
+                        g_app.capture.survey_active || !g_app.capture.bake_impostor_path.empty() ||
+                        !g_app.capture.ui_screenshot_screen.empty() || g_app.capture.ui_thumbs != 0;
+                    UpdatePhotoEnvironment(
+                        g_app, g_playerController.get(), renderPipeline, photo_capture_pinned);
+                    // Time-lapse day drift: the live clock above rewrites time of day every
+                    // frame, so re-apply the capture's drifting value here (frame order,
+                    // like the scene pins). daystep 0 keeps the live clock. It runs before
+                    // the scenario pins so a scenario's fixed time of day still wins.
+                    if (g_app.capture.timelapse_frames > 0 &&
+                        g_app.capture.timelapse_daystep > 0.0f) {
+                        renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);
+                    }
                     // Scenario capture render pins (fixed time-of-day for the
                     // visual smokes; the season sweep's pin schedule) run at
                     // this exact point so they override the live-tick
@@ -4240,8 +6710,10 @@ int main(int argc, char* argv[]) {
                         // Newborn offspring start bodyless; give them avatar bodies so they
                         // collide with the terrain (no more walking through mountains), then
                         // bake markers from the physics-resolved positions.
-                        AttachMissingCreatureBodies(gameSession->GetPhysicsSystem(),
-                                                    gameSession->GetRegistry());
+                        Luminumbra::Client::AttachMissingCreatureBodies(
+                            gameSession->GetPhysicsSystem(),
+                            gameSession->GetRegistry(),
+                            runtime.creatureBodyAttachmentCursor);
                         BakeCreatureMarkers(renderPipeline.plant_procgen(),
                                             gameSession->GetRegistry(),
                                             gameSession.get());
@@ -4275,41 +6747,62 @@ int main(int argc, char* argv[]) {
                         if (g_app.capture.scene_moon >= 0.0f)
                             renderPipeline.set_moon_illumination(
                                 g_app.capture.scene_moon); // rendering
-                        using WT = Luminumbra::Rendering::WeatherType;
-                        const WT wt = (g_app.capture.scene_weather == 1)   ? WT::Rain
-                                      : (g_app.capture.scene_weather == 2) ? WT::Snow
-                                      : (g_app.capture.scene_weather == 3) ? WT::Fog
-                                      : (g_app.capture.scene_weather == 4) ? WT::Storm
-                                                                           : WT::None;
-                        renderPipeline.set_weather(wt, g_app.capture.scene_weather_intensity);
-                        if (auto* particles = renderPipeline.particles()) {
-                            const float intensity = g_app.capture.scene_weather_intensity;
-                            particles->set_precipitation(
-                                root_dir / "data/common/particles",
-                                g_camera->Position,
-                                (wt == WT::Rain || wt == WT::Storm) ? intensity : 0.0f,
-                                wt == WT::Snow ? intensity : 0.0f);
+                        if (g_app.capture.feature_policy.UseLegacyAtmospherePins()) {
+                            using WT = Luminumbra::Rendering::WeatherType;
+                            const WT wt = (g_app.capture.scene_weather == 1)   ? WT::Rain
+                                          : (g_app.capture.scene_weather == 2) ? WT::Snow
+                                          : (g_app.capture.scene_weather == 3) ? WT::Fog
+                                          : (g_app.capture.scene_weather == 4) ? WT::Storm
+                                                                               : WT::None;
+                            renderPipeline.set_weather(wt, g_app.capture.scene_weather_intensity);
+                            if (auto* particles = renderPipeline.particles()) {
+                                const float intensity = g_app.capture.scene_weather_intensity;
+                                particles->set_precipitation(
+                                    root_dir / "data/common/particles",
+                                    g_camera->Position,
+                                    (wt == WT::Rain || wt == WT::Storm) ? intensity : 0.0f,
+                                    wt == WT::Snow ? intensity : 0.0f);
+                            }
+                            if (g_app.capture.scene_clouds) {
+                                Luminumbra::Rendering::CloudRenderState cs;
+                                cs.enabled = true;
+                                cs.shadow_enabled = g_app.capture.scene_cloud_shadow;
+                                cs.coverage_amount = g_app.capture.scene_cloud_coverage;
+                                cs.biome_variation = g_app.capture.scene_cloud_biome;
+                                cs.plane_height = g_app.capture.scene_cloud_plane;
+                                cs.shadow_strength = g_app.capture.scene_cloud_shadow_strength;
+                                renderPipeline.set_cloud_state(cs);
+                            }
                         }
-                        if (g_app.capture.scene_clouds) {
-                            Luminumbra::Rendering::CloudRenderState cs;
-                            cs.enabled = true;
-                            cs.shadow_enabled = g_app.capture.scene_cloud_shadow;
-                            cs.coverage_amount = g_app.capture.scene_cloud_coverage;
-                            cs.biome_variation = g_app.capture.scene_cloud_biome;
-                            cs.plane_height = g_app.capture.scene_cloud_plane;
-                            cs.shadow_strength = g_app.capture.scene_cloud_shadow_strength;
-                            renderPipeline.set_cloud_state(cs);
+                    }
+                    if (pin_clear_weather) {
+                        // Render-side pin after every atmosphere override. No simulation writes.
+                        Luminumbra::Rendering::WeatherRenderState clear_weather;
+                        clear_weather.driven = true;
+                        renderPipeline.set_weather_state(clear_weather);
+                        Luminumbra::Rendering::CloudRenderState clear_clouds;
+                        clear_clouds.coverage_amount = 0.0f;
+                        renderPipeline.set_cloud_state(clear_clouds);
+                        renderPipeline.set_lightning_state({});
+                        renderPipeline.set_snow_cover(0.0f);
+                        if (auto* particles = renderPipeline.particles()) {
+                            particles->set_precipitation(
+                                root_dir / "data/common/particles", g_camera->Position, 0.0f, 0.0f);
+                            particles->set_wind(glm::vec3(0.0f));
                         }
                     }
                     // Apply functional foliage QA after all camera/time overrides.
                     // Normal play, other scenarios and --play-paths retain the common path.
-                    if (!scenario_runner || !scenario_runner->onPreRenderFoliage()) {
+                    if (!scenario_runner || timelapse_waiting ||
+                        !scenario_runner->onPreRenderFoliage()) {
                         UpdateFoliageScatter(g_app,
                                              root_dir,
                                              scenario_config,
                                              g_camera.get(),
                                              gameSession.get(),
                                              renderPipeline,
+                                             g_playerController &&
+                                                 g_playerController->photo_mode_active(),
                                              rb_scatter_ms,
                                              rb_foliage_ms);
                     }
@@ -4318,15 +6811,7 @@ int main(int argc, char* argv[]) {
                     // each frame so the motes are always present as you explore.
                     {
                         if (auto* particles = renderPipeline.particles()) {
-                            if (g_app.foliage.ambientMotes ==
-                                Luminumbra::Rendering::ParticlePass::kInvalidEmitter) {
-                                g_app.foliage.ambientMotes = particles->add_emitter(
-                                    root_dir / "data/common/particles/ambient_motes.json",
-                                    g_camera->Position);
-                            } else {
-                                particles->set_emitter_origin(g_app.foliage.ambientMotes,
-                                                              g_camera->Position);
-                            }
+                            particles->update_ambient_motes(root_dir, g_camera->Position);
                         }
                     }
                     //  re-bake the LIVE sim plant roster each frame so player-seeded
@@ -4347,6 +6832,17 @@ int main(int argc, char* argv[]) {
                                            std::chrono::steady_clock::now() - _fb0)
                                            .count();
                     }
+                    if (g_app.capture.frame_scan_active && g_camera) {
+                        // Apply scan pins after live clock updates and before rendering,
+                        // including zero-settle captures and upload-wait retries.
+                        g_camera->Position = glm::vec3(8.0f, 24.0f, 8.0f);
+                        g_camera->Yaw = 35.0f;
+                        g_camera->Pitch = -14.0f;
+                        g_camera->updateCameraVectors();
+                        renderPipeline.set_time_of_day(0.04f);
+                    }
+                    const double render_phases_before = Attribution::phase_total_ms();
+                    const double render_foliage_before = foliage_scope.snapshot().rebuild_ms;
                     const auto _rb_rcall_t0 =
                         std::chrono::steady_clock::now(); // always-on (runtime telemetry)
                     renderPipeline.set_debug_view(
@@ -4356,14 +6852,126 @@ int main(int argc, char* argv[]) {
                     if (!terrain_coverage_dir.empty())
                         renderPipeline.set_terrain_coverage_diagnostics_enabled(
                             g_rb_active, terrain_coverage_bypass_camera_region_guard);
-                    renderPipeline.render_frame(gameSession->GetRegistry(),
-                                                *gameSession->GetWorldSystem(),
-                                                *g_camera,
-                                                deltaTime,
-                                                g_app.overlay.wireframe_mode);
+                    // Upload waits may omit intermediate images after required
+                    // settling frames. Every measured traversal frame draws.
+                    // Residency retries preserve the selected sun and cloud phase.
+                    const bool settling_benchmark_uploads =
+                        g_rb_active &&
+                        ((!upload_warmup_complete && g_app.benchmark.warmupFrames + 1 >=
+                                                         g_app.capture.render_benchmark_warmup) ||
+                         g_app.benchmark.measuredFrames >= g_app.capture.render_benchmark_frames);
+                    const bool settling_capture_uploads =
+                        (g_app.capture.scene_active &&
+                         g_app.capture.render_benchmark_path.empty() &&
+                         g_app.sceneCapture.settleFrames >= 55) ||
+                        (g_app.capture.survey_active && g_app.capture.survey_settle >= 45) ||
+                        (g_app.capture.frame_scan_active &&
+                         g_app.capture.frame_scan_settle >= g_app.capture.frame_scan_settle_target);
+                    auto* timelapse_legacy =
+                        timelapse_waiting ? renderPipeline.legacy_far_compatibility() : nullptr;
+                    const bool timelapse_diagnostics_enabled =
+                        timelapse_legacy && timelapse_legacy->coverage_diagnostics().enabled;
+                    if (timelapse_legacy) {
+                        timelapse_legacy->set_coverage_diagnostics_enabled(true);
+                    }
+                    const bool water_prepared =
+                        timelapse_waiting &&
+                        gameSession->GetWorldSystem()->PrepareInitialWaterPresentationNear(
+                            // The admission anchor, not the vista camera, which sits outside
+                            // the admitted spawn band. Preparation never streams.
+                            gameSession->GetMetadata().spawnPoint,
+                            presentation_radius(),
+                            /*initialize_capture_water=*/
+                            !scenario_config.networked_session_smoke());
+                    if (timelapse_waiting) {
+                        gameSession->GetWorldSystem()->sync_water_authority();
+                    }
+                    using SkyLut = Luminumbra::Rendering::SkyAtmosphereLut;
+                    // The QA link selects a scenario runner; shipping links none.
+                    const bool sky_test_harness = scenario_runner_factory != nullptr;
+                    // This is the sole interactive opt-in. Use the benchmark
+                    // request, independent of schema and warmup/measurement state.
+                    const auto sky_publication = SkyLut::select_publication(
+                        {.interactive = currentState == GameState::IN_GAME,
+                         .replay = Luminumbra::Rendering::DebugViewPass::controls().frozen ||
+                                   Luminumbra::Rendering::DebugViewPass::replay_mode(
+                                       Luminumbra::Rendering::DebugViewPass::geometry_view()),
+                         .capture =
+                             photo_capture_pinned || capture_pinned || scenario_config.active() ||
+                             g_app.capture.scene_active || !g_app.capture.frame_scan_path.empty() ||
+                             !g_app.capture.survey_dir.empty() ||
+                             !g_app.capture.ui_screens.empty() || g_app.capture.ui_preview_live ||
+                             g_app.capture.ui_fixtures || g_app.capture.fixed_cam ||
+                             g_app.capture.play_paths || g_app.capture.profile_fly_seconds != 0.0 ||
+                             !g_app.capture.debug_goto.empty() ||
+                             !g_app.capture.render_benchmark_screenshot.empty() ||
+                             path_options.diagnostics.enabled || g_app.hud.photoMode.active ||
+                             (g_playerController && g_playerController->photo_mode_active()),
+                         .benchmark = !g_app.capture.render_benchmark_path.empty(),
+                         .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
+                         .test_harness = sky_test_harness});
+                    const auto scene_budget_begin = begin_budget_frame();
+                    renderPipeline.set_diagnostic_capture_armed(
+                        !g_rb_active ||
+                        g_app.benchmark.measuredFrames == g_app.capture.render_benchmark_frames);
+                    renderPipeline.render_frame(
+                        gameSession->GetRegistry(),
+                        *gameSession->GetWorldSystem(),
+                        *g_camera,
+                        settling_benchmark_uploads || settling_capture_uploads ? 0.0f : deltaTime,
+                        g_app.overlay.wireframe_mode,
+                        settling_benchmark_uploads || settling_capture_uploads
+                            ? Luminumbra::Rendering::UploadPresentation::Settled
+                            : Luminumbra::Rendering::UploadPresentation::Streaming,
+                        Luminumbra::Rendering::RenderPipeline::DiagnosticCapturePolicy::Complete,
+                        sky_publication);
+                    finish_budget_frame(scene_budget_begin);
+                    if (scenario_config.temporal_audit) {
+                        // Fixed-site observation visits at most 25x25 columns;
+                        // never scan the resident world store per temporal step.
+                        scenario_config.temporal_presentation_ready =
+                            ObserveWorldPresentation(*gameSession->GetWorldSystem(),
+                                                     renderPipeline,
+                                                     g_camera->Position,
+                                                     presentation_radius(),
+                                                     entry_water_prepared)
+                                .ready();
+                    }
+                    if (timelapse_waiting) {
+                        if (timelapse_presentation_started_at ==
+                            std::chrono::steady_clock::time_point{}) {
+                            timelapse_presentation_started_at = std::chrono::steady_clock::now();
+                        }
+                        const auto readiness =
+                            ObserveWorldPresentation(*gameSession->GetWorldSystem(),
+                                                     renderPipeline,
+                                                     g_camera->Position,
+                                                     presentation_radius(),
+                                                     water_prepared);
+                        timelapse_presentation_gate.observe(readiness,
+                                                            std::chrono::steady_clock::now() -
+                                                                timelapse_presentation_started_at);
+                        if (timelapse_presentation_gate.timed_out()) {
+                            log_presentation_timeout(timelapse_presentation_gate);
+                            capture_failure(g_app.capture.timelapse_dir / "timelapse.json",
+                                            "timelapse_presentation_timeout");
+                        }
+                        timelapse_presentation_ready =
+                            timelapse_mode_prepared &&
+                            timelapse_presentation_gate.permits_entry(true, !scenario_failed);
+                    }
+                    if (timelapse_legacy) {
+                        timelapse_legacy->set_coverage_diagnostics_enabled(
+                            timelapse_diagnostics_enabled);
+                    }
                     rb_render_call_ms = std::chrono::duration<double, std::milli>(
                                             std::chrono::steady_clock::now() - _rb_rcall_t0)
                                             .count();
+                    rb_render_bucket_ms =
+                        Attribution::exclusive_parent_ms(rb_render_call_ms,
+                                                         render_foliage_before,
+                                                         foliage_scope.snapshot().rebuild_ms);
+                    rb_render_bucket_ms -= Attribution::phase_total_ms() - render_phases_before;
 
                     // --scene-config: self-contained capture. Settle a few frames (world
                     // stream + atmosphere), then read the clean back buffer (BEFORE any UI
@@ -4372,21 +6980,42 @@ int main(int argc, char* argv[]) {
                     if (g_app.capture.scene_active && g_app.capture.render_benchmark_path.empty()) {
                         if (g_app.sceneCapture.settleFrames < 55) {
                             ++g_app.sceneCapture.settleFrames;
-                        } else {
+                        } else if (wait_for_uploads(scene_upload_wait,
+                                                    "scene_capture",
+                                                    g_app.capture.scene_shot.string() + ".json")) {
                             int vw = 0, vh = 0;
                             glfwGetFramebufferSize(window, &vw, &vh);
-                            if (vw > 0 && vh > 0) {
-                                std::vector<unsigned char> px(static_cast<std::size_t>(vw) *
-                                                              static_cast<std::size_t>(vh) * 3u);
-                                glReadBuffer(GL_BACK);
-                                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                                glReadPixels(0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-                                WritePixelBufferPpm(g_app.capture.scene_shot, vw, vh, px);
-                                LUMINUMBRA_CORE_INFO("Scene capture written -> {} ({}x{})",
-                                                     g_app.capture.scene_shot.string(),
-                                                     vw,
-                                                     vh);
+                            std::size_t pixel_bytes = 0;
+                            if (Luminumbra::Rendering::CapturePixelBytes(vw, vh, 3, pixel_bytes)) {
+                                scene_capture_complete = Luminumbra::Rendering::WithCaptureManifest(
+                                    g_app.capture.scene_shot,
+                                    Luminumbra::Rendering::ObserveCaptureManifest(
+                                        *gameSession,
+                                        renderPipeline,
+                                        vw,
+                                        vh,
+                                        resolved_graphics,
+                                        g_app.overlay.wireframe_mode,
+                                        false),
+                                    [&] {
+                                        std::vector<unsigned char> px(pixel_bytes);
+                                        glReadBuffer(GL_BACK);
+                                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                                        glReadPixels(
+                                            0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+                                        return glGetError() == GL_NO_ERROR &&
+                                               WritePixelBufferPpm(
+                                                   g_app.capture.scene_shot, vw, vh, px);
+                                    });
+                                if (scene_capture_complete)
+                                    LUMINUMBRA_CORE_INFO("Scene capture written -> {} ({}x{})",
+                                                         g_app.capture.scene_shot.string(),
+                                                         vw,
+                                                         vh);
                             }
+                            if (!scene_capture_complete)
+                                capture_failure(g_app.capture.scene_shot.string() + ".json",
+                                                "scene_capture_incomplete");
                             glfwSetWindowShouldClose(window, GLFW_TRUE);
                         }
                     }
@@ -4399,15 +7028,34 @@ int main(int argc, char* argv[]) {
                         gameSession && gameSession->GetWorldSystem() && g_camera) {
                         if (g_app.capture.survey_settle < 45) {
                             ++g_app.capture.survey_settle;
-                        } else {
-                            Luminumbra::Rendering::RunSceneSurvey(
-                                window,
-                                *gameSession,
-                                renderPipeline,
-                                *g_camera,
-                                std::filesystem::path(g_app.capture.survey_dir),
-                                root_dir / "data/common/materials.json",
-                                g_app.overlay.wireframe_mode);
+                        } else if (wait_for_uploads(
+                                       survey_upload_wait,
+                                       "survey",
+                                       std::filesystem::path(g_app.capture.survey_dir) /
+                                           "survey.json")) {
+                            if (!Luminumbra::Rendering::RunSceneSurvey(
+                                    window,
+                                    *gameSession,
+                                    renderPipeline,
+                                    *g_camera,
+                                    std::filesystem::path(g_app.capture.survey_dir),
+                                    root_dir / "data/common/materials.json",
+                                    resolved_graphics,
+                                    g_app.overlay.wireframe_mode,
+                                    capture_verdict.get())) {
+                                exit_code = 2;
+                                const nlohmann::json failure{
+                                    {"status", "failed"},
+                                    {"capture_complete", false},
+                                    {"reason", "survey_capture_incomplete"}};
+                                if (!Luminumbra::Rendering::WriteCaptureText(
+                                        std::filesystem::path(g_app.capture.survey_dir) /
+                                            "survey.json",
+                                        failure.dump(2) + "\n"))
+                                    LUMINUMBRA_CORE_ERROR("Cannot retain survey failure report");
+                            } else {
+                                survey_complete = true;
+                            }
                             glfwSetWindowShouldClose(window, GLFW_TRUE);
                         }
                     }
@@ -4430,148 +7078,280 @@ int main(int argc, char* argv[]) {
                                               "without a report.",
                                               kFrameScanWatchdogFrames,
                                               static_cast<int>(currentState));
-                        glfwSetWindowShouldClose(window, GLFW_TRUE);
+                        capture_failure(g_app.capture.frame_scan_path, "frame_scan_watchdog");
                     }
                     if (g_app.capture.frame_scan_active && currentState == GameState::IN_GAME &&
-                        gameSession) {
-                        if (g_camera) {
-                            // Eye-level ground-inspection pose: low + a gentle down-pitch so
-                            // the near-field grass/rock/terrain fill the lower frame (card
-                            // shape + specks are visible), with terrain to the horizon above.
-                            // Deterministic fixed pose.
-                            g_camera->Position = glm::vec3(8.0f, 24.0f, 8.0f);
-                            g_camera->Yaw = 35.0f;
-                            g_camera->Pitch = -14.0f;
-                            g_camera->updateCameraVectors();
+                        gameSession && !glfwWindowShouldClose(window)) {
+                        int vw = 0, vh = 0;
+                        Luminumbra::Rendering::CaptureManifestInput frame_scan_manifest;
+                        if (g_app.capture.frame_scan_settle >=
+                            g_app.capture.frame_scan_settle_target) {
+                            // Observe the rendered frame after its scan pins were applied,
+                            // including when no settling frames were requested.
+                            glfwGetFramebufferSize(window, &vw, &vh);
+                            frame_scan_manifest = Luminumbra::Rendering::ObserveCaptureManifest(
+                                *gameSession,
+                                renderPipeline,
+                                vw,
+                                vh,
+                                resolved_graphics,
+                                g_app.overlay.wireframe_mode,
+                                false);
                         }
-                        renderPipeline.set_time_of_day(0.04f); // fixed near-noon (lit terrain)
                         if (g_app.capture.frame_scan_settle <
                             g_app.capture.frame_scan_settle_target) {
-                            ++g_app.capture
-                                  .frame_scan_settle; // let chunks stream + atmosphere settle
-                        } else {
-                            if (g_app.capture.render_parity_active) {
-                                bool parity_ok = false;
-                                if (g_app.capture.render_parity_pass == "ssao" && g_camera)
-                                    parity_ok = renderPipeline.capture_ssao_parity(
-                                        g_app.capture.render_parity_dir, *g_camera);
-                                else if (g_app.capture.render_parity_pass == "upscale_seam" &&
-                                         g_camera)
-                                    parity_ok = renderPipeline.capture_upscale_seam_parity(
-                                        *g_camera, g_app.capture.render_parity_dir);
-                                else if (g_app.capture.render_parity_pass == "frame" && g_camera)
-                                    // whole-frame A/B — dispatch the settled
-                                    // prepared frame twice, in-process FLIP must be 0.0.
-                                    parity_ok = renderPipeline.capture_frame_parity(
-                                        *g_camera, g_app.capture.render_parity_dir);
-                                else
-                                    parity_ok = false;
-                                if (parity_ok)
-                                    LUMINUMBRA_CORE_INFO("{} parity captured -> {}",
-                                                         g_app.capture.render_parity_pass,
-                                                         g_app.capture.render_parity_dir.string());
-                                else
-                                    LUMINUMBRA_CORE_ERROR("{} parity capture FAILED",
-                                                          g_app.capture.render_parity_pass);
-                            }
-                            int vw = 0, vh = 0;
-                            glfwGetFramebufferSize(window, &vw, &vh);
-                            const Luminumbra::Rendering::FrameScanReport rep =
-                                Luminumbra::Rendering::ScanFrame(renderPipeline,
-                                                                 vw,
-                                                                 vh,
-                                                                 root_dir /
-                                                                     "data/common/materials.json");
-                            if (rep.ok &&
-                                Luminumbra::Rendering::WriteFrameScanReport(
-                                    rep, std::filesystem::path(g_app.capture.frame_scan_path))) {
-                                LUMINUMBRA_CORE_INFO(
-                                    "Frame-scan written -> {} ({}x{}): {} materials, water "
-                                    "{:.1f}%, foliage {} inst, mean luma {:.3f}",
-                                    g_app.capture.frame_scan_path,
-                                    rep.width,
-                                    rep.height,
-                                    rep.materials.size(),
-                                    rep.water_coverage * 100.0,
-                                    rep.foliage_instances,
-                                    rep.mean_frame_luminance);
-                                // Also dump the scanned back buffer as a PPM next to the JSON,
-                                // so the scan is a full diagnostic (numbers + the exact image
-                                // they describe).
-                                if (vw > 0 && vh > 0) {
-                                    std::vector<unsigned char> px(static_cast<std::size_t>(vw) *
-                                                                  static_cast<std::size_t>(vh) *
-                                                                  3u);
-                                    glReadBuffer(GL_BACK);
-                                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                                    glReadPixels(0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-                                    std::filesystem::path img(g_app.capture.frame_scan_path);
-                                    img.replace_extension(".ppm");
-                                    WritePixelBufferPpm(img, vw, vh, px);
-                                    LUMINUMBRA_CORE_INFO("Frame-scan image -> {}", img.string());
+                            ++g_app.capture.frame_scan_settle;
+                        } else if (wait_for_uploads(scan_upload_wait,
+                                                    "frame_scan",
+                                                    g_app.capture.frame_scan_path)) {
+                            Luminumbra::Rendering::RenderPipeline::CaptureCleanup
+                                diagnostic_cleanup(renderPipeline);
+                            auto diagnostic_image =
+                                std::filesystem::path(g_app.capture.frame_scan_path);
+                            diagnostic_image.replace_extension(".ppm");
+                            const Luminumbra::Rendering::RenderPipeline::
+                                CaptureDestinationReservation destination_reservation(
+                                    renderPipeline, diagnostic_image);
+                            const bool destination_available = destination_reservation.acquired();
+                            bool capture_finished =
+                                destination_available &&
+                                renderPipeline.diagnostic_capture_ready() &&
+                                Luminumbra::Rendering::WithCaptureManifest(
+                                    std::filesystem::path(g_app.capture.frame_scan_path),
+                                    frame_scan_manifest,
+                                    [&] {
+                                        bool capture_ok = true;
+                                        if (g_app.capture.render_parity_active) {
+                                            bool parity_ok = false;
+                                            if (g_app.capture.render_parity_pass == "ssao" &&
+                                                g_camera)
+                                                parity_ok = renderPipeline.capture_ssao_parity(
+                                                    g_app.capture.render_parity_dir, *g_camera);
+                                            else if (g_app.capture.render_parity_pass ==
+                                                         "upscale_seam" &&
+                                                     g_camera)
+                                                parity_ok =
+                                                    renderPipeline.capture_upscale_seam_parity(
+                                                        *g_camera, g_app.capture.render_parity_dir);
+                                            else if (g_app.capture.render_parity_pass == "frame" &&
+                                                     g_camera)
+                                                // whole-frame A/B — dispatch the settled
+                                                // prepared frame twice, in-process FLIP must be
+                                                // 0.0.
+                                                parity_ok = renderPipeline.capture_frame_parity(
+                                                    *g_camera, g_app.capture.render_parity_dir);
+                                            else
+                                                parity_ok = false;
+                                            if (parity_ok)
+                                                LUMINUMBRA_CORE_INFO(
+                                                    "{} parity captured -> {}",
+                                                    g_app.capture.render_parity_pass,
+                                                    g_app.capture.render_parity_dir.string());
+                                            else {
+                                                LUMINUMBRA_CORE_ERROR(
+                                                    "{} parity capture FAILED",
+                                                    g_app.capture.render_parity_pass);
+                                                capture_ok = false;
+                                            }
+                                        }
+                                        const Luminumbra::Rendering::FrameScanReport rep =
+                                            Luminumbra::Rendering::ScanFrame(
+                                                renderPipeline,
+                                                vw,
+                                                vh,
+                                                root_dir / "data/common/materials.json");
+                                        if (rep.ok) {
+                                            LUMINUMBRA_CORE_INFO(
+                                                "Frame-scan measured -> {} ({}x{}): {} materials, "
+                                                "water "
+                                                "{:.1f}%, foliage {} inst (capacity {}), mean luma "
+                                                "{:.3f}",
+                                                g_app.capture.frame_scan_path,
+                                                rep.width,
+                                                rep.height,
+                                                rep.materials.size(),
+                                                rep.water_coverage * 100.0,
+                                                rep.foliage_instance_count_known
+                                                    ? std::to_string(rep.foliage_instances)
+                                                    : "unknown",
+                                                rep.foliage_instance_capacity,
+                                                rep.mean_frame_luminance);
+                                            // Also dump the scanned back buffer as a PPM next to
+                                            // the JSON, so the scan is a full diagnostic (numbers +
+                                            // the exact image they describe).
+                                            std::size_t pixel_bytes = 0;
+                                            if (Luminumbra::Rendering::CapturePixelBytes(
+                                                    vw, vh, 3, pixel_bytes)) {
+                                                std::vector<unsigned char> px(pixel_bytes);
+                                                glReadBuffer(GL_BACK);
+                                                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                                                glReadPixels(0,
+                                                             0,
+                                                             vw,
+                                                             vh,
+                                                             GL_RGB,
+                                                             GL_UNSIGNED_BYTE,
+                                                             px.data());
+                                                std::filesystem::path img(
+                                                    g_app.capture.frame_scan_path);
+                                                img.replace_extension(".ppm");
+                                                const bool image_written =
+                                                    glGetError() == GL_NO_ERROR &&
+                                                    WritePixelBufferPpm(img, vw, vh, px);
+                                                capture_ok = image_written && capture_ok;
+                                                if (image_written)
+                                                    LUMINUMBRA_CORE_INFO("Frame-scan image -> {}",
+                                                                         img.string());
 
-                                    // Frame-HEALTH verdict on the SAME settled frame (reuses
-                                    // px; render-only, no sim). Auto-flags
-                                    // black/unlit/blown/NaN so a broken frame is caught WITHOUT
-                                    // a human eyeballing the PPM — the 'detect what's wrong'
-                                    // capability.
-                                    std::vector<float> pos_rgb16f;
-                                    std::vector<unsigned char> albedo_rgb8;
-                                    const auto& gb_h = renderPipeline.gbuffer();
-                                    if (gb_h.position_texture != 0 &&
-                                        renderPipeline.screen_width() ==
-                                            static_cast<std::uint32_t>(vw) &&
-                                        renderPipeline.screen_height() ==
-                                            static_cast<std::uint32_t>(vh)) {
-                                        pos_rgb16f.resize(static_cast<std::size_t>(vw) * vh * 3u);
-                                        glBindTexture(GL_TEXTURE_2D, gb_h.position_texture);
-                                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                                        glGetTexImage(
-                                            GL_TEXTURE_2D, 0, GL_RGB, GL_FLOAT, pos_rgb16f.data());
-                                        if (gb_h.albedo_texture != 0) {
-                                            albedo_rgb8.resize(static_cast<std::size_t>(vw) * vh *
-                                                               3u);
-                                            glBindTexture(GL_TEXTURE_2D, gb_h.albedo_texture);
-                                            glGetTexImage(GL_TEXTURE_2D,
-                                                          0,
-                                                          GL_RGB,
-                                                          GL_UNSIGNED_BYTE,
-                                                          albedo_rgb8.data());
+                                                // Frame-HEALTH verdict on the SAME settled frame
+                                                // (reuses px; render-only, no sim). Auto-flags
+                                                // black/unlit/blown/NaN so a broken frame is caught
+                                                // WITHOUT a human eyeballing the PPM — the 'detect
+                                                // what's wrong' capability.
+                                                std::vector<float> pos_rgb16f;
+                                                std::vector<unsigned char> albedo_rgb8;
+                                                const auto& gb_h = renderPipeline.gbuffer();
+                                                if (gb_h.position_texture != 0 &&
+                                                    renderPipeline.internal_width() ==
+                                                        static_cast<std::uint32_t>(vw) &&
+                                                    renderPipeline.internal_height() ==
+                                                        static_cast<std::uint32_t>(vh)) {
+                                                    pos_rgb16f.resize(static_cast<std::size_t>(vw) *
+                                                                      static_cast<std::size_t>(vh) *
+                                                                      3u);
+                                                    glBindTexture(GL_TEXTURE_2D,
+                                                                  gb_h.position_texture);
+                                                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                                                    glGetTextureSubImage(
+                                                        gb_h.position_texture,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        vw,
+                                                        vh,
+                                                        1,
+                                                        GL_RGB,
+                                                        GL_FLOAT,
+                                                        static_cast<GLsizei>(pixel_bytes *
+                                                                             sizeof(float)),
+                                                        pos_rgb16f.data());
+                                                    if (gb_h.albedo_texture != 0) {
+                                                        albedo_rgb8.resize(
+                                                            static_cast<std::size_t>(vw) *
+                                                            static_cast<std::size_t>(vh) * 3u);
+                                                        glBindTexture(GL_TEXTURE_2D,
+                                                                      gb_h.albedo_texture);
+                                                        glGetTextureSubImage(
+                                                            gb_h.albedo_texture,
+                                                            0,
+                                                            0,
+                                                            0,
+                                                            0,
+                                                            vw,
+                                                            vh,
+                                                            1,
+                                                            GL_RGB,
+                                                            GL_UNSIGNED_BYTE,
+                                                            static_cast<GLsizei>(pixel_bytes),
+                                                            albedo_rgb8.data());
+                                                    }
+                                                    glBindTexture(GL_TEXTURE_2D, 0);
+                                                }
+                                                const auto health =
+                                                    Luminumbra::Rendering::AnalyzeFrameHealth(
+                                                        vw, vh, px, pos_rgb16f, albedo_rgb8);
+                                                Luminumbra::Rendering::CaptureVerdictFrame
+                                                    scan_metrics;
+                                                scan_metrics.defects = health.defects;
+                                                scan_metrics.set_rendered_weather(
+                                                    renderPipeline.get_weather_state(),
+                                                    renderPipeline.get_weather_type(),
+                                                    renderPipeline.get_weather_intensity(),
+                                                    renderPipeline
+                                                        .live_precipitation_particle_count());
+                                                if (health.defects.likely_edge_black_wedge() ||
+                                                    scan_metrics.likely_bright_specks()) {
+                                                    LUMINUMBRA_CORE_WARN(
+                                                        "Frame-health defects: edge pixels {}, "
+                                                        "bright specks {} ({:.2f}/MP)",
+                                                        health.defects.edge_black.pixels,
+                                                        health.defects.bright_speck_count,
+                                                        health.defects.bright_speck_per_megapixel);
+                                                }
+                                                {
+                                                    std::filesystem::path hp(
+                                                        g_app.capture.frame_scan_path);
+                                                    hp.replace_extension(".health.json");
+                                                    std::ofstream hf(
+                                                        hp, std::ios::binary | std::ios::trunc);
+                                                    const std::string j =
+                                                        Luminumbra::Rendering::FrameHealthToJson(
+                                                            health,
+                                                            scan_metrics.bright_specks_evaluated());
+                                                    hf.write(
+                                                        j.data(),
+                                                        static_cast<std::streamsize>(j.size()));
+                                                    const bool health_written =
+                                                        Luminumbra::Rendering::CloseCaptureFile(hf);
+                                                    capture_ok = health_written && capture_ok;
+                                                }
+                                                if (health.verdict.anomalous) {
+                                                    LUMINUMBRA_CORE_ERROR(
+                                                        "Frame-health ANOMALY: {} (mean "
+                                                        "luma {:.4f}, coverage "
+                                                        "{:.1f}%, black {:.1f}%)",
+                                                        health.verdict.reason,
+                                                        health.mean_luminance,
+                                                        health.gbuffer_coverage * 100.0,
+                                                        health.black_fraction * 100.0);
+                                                } else {
+                                                    LUMINUMBRA_CORE_INFO(
+                                                        "Frame-health OK (mean luma "
+                                                        "{:.4f}, coverage {:.1f}%)",
+                                                        health.mean_luminance,
+                                                        health.gbuffer_coverage * 100.0);
+                                                }
+                                                capture_ok =
+                                                    glGetError() == GL_NO_ERROR && capture_ok;
+                                            } else {
+                                                capture_ok = false;
+                                            }
+                                        } else {
+                                            capture_ok = false;
+                                            LUMINUMBRA_CORE_ERROR("Frame-scan failed -> {}",
+                                                                  g_app.capture.frame_scan_path);
                                         }
-                                        glBindTexture(GL_TEXTURE_2D, 0);
-                                    }
-                                    const auto health = Luminumbra::Rendering::AnalyzeFrameHealth(
-                                        vw, vh, px, pos_rgb16f, albedo_rgb8);
-                                    {
-                                        std::filesystem::path hp(g_app.capture.frame_scan_path);
-                                        hp.replace_extension(".health.json");
-                                        std::ofstream hf(hp, std::ios::binary | std::ios::trunc);
-                                        if (hf) {
-                                            const std::string j =
-                                                Luminumbra::Rendering::FrameHealthToJson(health);
-                                            hf.write(j.data(),
-                                                     static_cast<std::streamsize>(j.size()));
-                                        }
-                                    }
-                                    if (health.verdict.anomalous) {
-                                        LUMINUMBRA_CORE_ERROR("Frame-health ANOMALY: {} (mean "
-                                                              "luma {:.4f}, coverage "
-                                                              "{:.1f}%, black {:.1f}%)",
-                                                              health.verdict.reason,
-                                                              health.mean_luminance,
-                                                              health.gbuffer_coverage * 100.0,
-                                                              health.black_fraction * 100.0);
-                                    } else {
-                                        LUMINUMBRA_CORE_INFO("Frame-health OK (mean luma "
-                                                             "{:.4f}, coverage {:.1f}%)",
-                                                             health.mean_luminance,
-                                                             health.gbuffer_coverage * 100.0);
-                                    }
-                                }
-                            } else {
-                                LUMINUMBRA_CORE_ERROR("Frame-scan failed -> {}",
-                                                      g_app.capture.frame_scan_path);
+                                        // Publish the scan only after every required sibling
+                                        // artifact.
+                                        if (capture_ok)
+                                            capture_ok =
+                                                Luminumbra::Rendering::WriteFrameScanReport(
+                                                    rep,
+                                                    std::filesystem::path(
+                                                        g_app.capture.frame_scan_path));
+                                        return capture_ok;
+                                    });
+                            if (capture_finished && renderPipeline.capture_diagnostics_enabled()) {
+                                auto image = std::filesystem::path(g_app.capture.frame_scan_path);
+                                image.replace_extension(".ppm");
+                                capture_finished = renderPipeline.capture_diagnostics(image);
                             }
+                            frame_scan_complete = capture_finished;
+                            renderPipeline.end_diagnostic_capture();
+                            if (destination_available && !capture_finished &&
+                                renderPipeline.capture_diagnostics_enabled()) {
+                                capture_failure(g_app.capture.frame_scan_path,
+                                                "frame_capture_incomplete",
+                                                true);
+                            } else if (!destination_available) {
+                                exit_code = 2;
+                                LUMINUMBRA_CORE_ERROR(
+                                    "Frame-scan destination occupied or inaccessible: {}",
+                                    diagnostic_image.string());
+                            } else if (!capture_finished)
+                                capture_failure(g_app.capture.frame_scan_path,
+                                                "frame_capture_incomplete");
                             glfwSetWindowShouldClose(window, GLFW_TRUE);
                         }
                     }
@@ -4586,7 +7366,9 @@ int main(int argc, char* argv[]) {
                                       audioManager.get(),
                                       gameSession.get(),
                                       renderPipeline,
-                                      g_procgen);
+                                      g_procgen,
+                                      uiInputRouter,
+                                      observedFrame);
                     // Photo-mode capture loop + codex/objectives/farming HUD
                     // (app/DebugOverlays.cpp). Render-side, read-only observer.
                     UpdatePhotoModeAndHud(g_app,
@@ -4606,7 +7388,7 @@ int main(int argc, char* argv[]) {
                     // the timed-run completion check. The runner exists iff
                     // scenario_config.active(), preserving the original guard
                     // at this exact position (currentState is IN_GAME here).
-                    if (scenario_runner) {
+                    if (scenario_runner && !timelapse_waiting) {
                         scenario_runner->onPostRenderCapture(deltaTime);
                     }
                     if (runtime_boot_recorder.enabled()) {
@@ -4625,6 +7407,9 @@ int main(int argc, char* argv[]) {
                 // Menu-branch rendering: thumbs capture, menu backdrop,
                 // create-world preview diorama, UI pass, and the
                 // --ui-screenshot batch (app/MenuScreens.cpp).
+                const double menu_phases_before = Attribution::phase_total_ms();
+                const double menu_foliage_before = foliage_scope.snapshot().rebuild_ms;
+                Attribution::StageTimer menu_timer(rb_menu_ms, frame_attribution_enabled);
                 RenderMenuScreens(g_app,
                                   window,
                                   deltaTime,
@@ -4634,19 +7419,21 @@ int main(int argc, char* argv[]) {
                                   renderPipeline,
                                   g_uiManager.get(),
                                   worldgenPreview.get(),
-                                  menuPreviewState);
+                                  menuPreviewState,
+                                  uiInputRouter);
+                menu_timer.stop();
+                rb_menu_ms = Attribution::exclusive_parent_ms(
+                    rb_menu_ms, menu_foliage_before, foliage_scope.snapshot().rebuild_ms);
+                rb_menu_ms -= Attribution::phase_total_ms() - menu_phases_before;
             }
         }
 
         if (currentState == GameState::IN_GAME) {
-            // Floating creature ID nameplates for the ecology demo capture
-            // (app/DebugOverlays.cpp).
-            DrawCreatureNameplates(g_app, window, g_camera.get(), gameSession.get());
-            // Player debug UI, time-scale indicator, and the minimal crop HUD
-            // (app/DebugOverlays.cpp).
-            DrawFrameStatusOverlays(g_app, currentState, scenario_config, g_playerController.get());
-            // Live per-pass GPU profiler overlay (app/DebugOverlays.cpp).
-            DrawGpuProfilerOverlay(g_app, currentState, renderPipeline, g_uiManager.get());
+            menuPreviewState.schedule = {};
+            menuPreviewState.last_menu_frame = {};
+            // Ecology capture retains its explicit label override independently of preferences.
+            if (g_app.capture.timelapse_creatures)
+                DrawCreatureNameplates(g_app, window, g_camera.get(), gameSession.get());
             // --debug-glass-pane one-time capture subject (app/DebugOverlays.cpp).
             SpawnDebugGlassPanes(g_app, currentState, gameSession.get(), renderPipeline);
             // push the metering opt-in (idempotent per frame).
@@ -4655,69 +7442,129 @@ int main(int argc, char* argv[]) {
             renderPipeline.set_volumetric_quality(g_app.overlay.volumetric_quality);
             // Live shader authoring: reload requests, the opt-in mtime watcher,
             // and the dev shader panel (app/DebugOverlays.cpp).
-            UpdateShaderTools(g_app, currentState, renderPipeline);
-            // Settings menu (app/DebugOverlays.cpp). Render-only; user.* is
-            // never hashed.
-            DrawSettingsWindow(
-                g_app, window, g_camera.get(), audioManager.get(), g_systemConfig, g_windowState);
-            if (g_app.overlay.imgui_enabled && g_app.overlay.show_worldgen_viewer &&
-                worldGenViewer) {
-                worldGenViewer->UpdateAndRender(g_app.overlay.show_worldgen_viewer,
-                                                gameSession->GetWorldSystem());
+            if (currentState == GameState::IN_GAME && g_app.capture.timelapse_frames == 0) {
+                for (const auto& requested : developerShaderReloads) {
+                    if (requested == "all")
+                        g_app.overlay.request_shader_reload = true;
+                    else
+                        renderPipeline.enumerate_shaders(
+                            [&](const char* name, Luminumbra::Rendering::Shader* shader) {
+                                if (shader && requested == name)
+                                    renderPipeline.reload_shader(name, shader);
+                            });
+                }
+                developerShaderReloads.clear();
             }
+            UpdateShaderTools(g_app, currentState, renderPipeline);
         }
 
         //  render the RmlUi overlay in-game too (HUD / photo-mode / pause), over the scene and
         // under the ImGui debug layer. Menus still render via the else-branch above; this path
         // shows whatever in-game document is loaded (hud.rml on entry).
+        const double ui_phases_before = Attribution::phase_total_ms();
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
-        if (currentState == GameState::IN_GAME && g_uiManager) {
-            g_uiManager->Render();
-        }
+        {
+            Luminumbra::Rendering::GlDebug::GlDebugGroup ui_group("UI");
+            if (currentState == GameState::IN_GAME && g_uiManager) {
+                g_uiManager->Render();
+            }
 
-        if (g_app.overlay.imgui_enabled) {
-            ImGui::Render();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            if (g_app.overlay.imgui_enabled) {
+                if (DeveloperUiAllowed(g_app)) {
+                    Developer::DeveloperFrameAdapter developerFrame;
+                    developerFrame.draw = [&](const Developer::WidgetDef& def,
+                                              const Developer::DrawFn& contents) {
+                        Developer::DrawDeveloperWidget(
+                            developerConsole.Widgets(), developerFrame, def, contents);
+                    };
+                    developerConsole.Draw(developerFrame);
+                }
+                RefreshInputOwnership(window);
+                ImGui::Render();
+                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            }
         }
-        if (g_rb_active)
+        if (g_rb_active || frame_attribution_enabled)
             rb_ui_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                  _rb_ui_t0)
                            .count(); //
+        rb_ui_ms -= Attribution::phase_total_ms() - ui_phases_before;
 
         // Capture an additional, unmeasured frame before presentation. Hidden-window
         // front buffers are not a portable readback source (Mesa can return black).
         // Using the frame after the measured interval keeps readback out of its timings.
         if (g_rb_active && currentState == GameState::IN_GAME &&
             g_app.benchmark.measuredFrames == g_app.capture.render_benchmark_frames &&
+            renderPipeline.render_uploads_settled() &&
             !g_app.capture.render_benchmark_screenshot.empty()) {
+            Luminumbra::Rendering::RenderPipeline::CaptureCleanup diagnostic_cleanup(
+                renderPipeline);
             int width = 0, height = 0;
             glfwGetFramebufferSize(window, &width, &height);
-            if (width > 0 && height > 0) {
+            bool screenshot_complete = false;
+            const auto screenshot =
+                std::filesystem::path(g_app.capture.render_benchmark_screenshot);
+            const Luminumbra::Rendering::RenderPipeline::CaptureDestinationReservation
+                destination_reservation(renderPipeline, screenshot);
+            const bool destination_available = destination_reservation.acquired();
+            std::size_t pixel_bytes = 0;
+            if (destination_available &&
+                Luminumbra::Rendering::CapturePixelBytes(width, height, 3, pixel_bytes)) {
                 GLint previous_read_fbo = 0, previous_pack_alignment = 0;
                 glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_fbo);
                 glGetIntegerv(GL_PACK_ALIGNMENT, &previous_pack_alignment);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                 glReadBuffer(GL_BACK);
                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                std::vector<unsigned char> pixels(static_cast<size_t>(width) * height * 3u);
+                std::vector<unsigned char> pixels(pixel_bytes);
                 glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
-                WritePixelBufferPpm(
-                    std::filesystem::path(g_app.capture.render_benchmark_screenshot),
-                    width,
-                    height,
-                    pixels);
+                if (glGetError() == GL_NO_ERROR) {
+                    const auto write_screenshot = [&] {
+                        return WritePixelBufferPpm(screenshot, width, height, pixels);
+                    };
+                    if (!renderPipeline.capture_diagnostics_enabled()) {
+                        screenshot_complete = write_screenshot();
+                    } else {
+                        screenshot_complete = renderPipeline.diagnostic_capture_ready() &&
+                                              Luminumbra::Rendering::WithCaptureManifest(
+                                                  screenshot,
+                                                  Luminumbra::Rendering::ObserveCaptureManifest(
+                                                      *gameSession,
+                                                      renderPipeline,
+                                                      width,
+                                                      height,
+                                                      resolved_graphics,
+                                                      g_app.overlay.wireframe_mode,
+                                                      true),
+                                                  write_screenshot);
+                    }
+                    if (screenshot_complete && renderPipeline.capture_diagnostics_enabled()) {
+                        screenshot_complete = renderPipeline.capture_diagnostics(screenshot);
+                    }
+                }
                 glPixelStorei(GL_PACK_ALIGNMENT, previous_pack_alignment);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read_fbo));
-                LUMINUMBRA_CORE_INFO("Render benchmark screenshot -> {} ({}x{}, unmeasured frame)",
-                                     g_app.capture.render_benchmark_screenshot,
-                                     width,
-                                     height);
+                if (screenshot_complete)
+                    LUMINUMBRA_CORE_INFO(
+                        "Render benchmark screenshot -> {} ({}x{}, unmeasured frame)",
+                        g_app.capture.render_benchmark_screenshot,
+                        width,
+                        height);
             }
+            renderPipeline.end_diagnostic_capture();
+            if (!destination_available) {
+                exit_code = 2;
+                LUMINUMBRA_CORE_ERROR("Benchmark capture destination occupied or inaccessible: {}",
+                                      screenshot.string());
+            } else if (!screenshot_complete)
+                capture_failure(g_app.capture.render_benchmark_screenshot + ".json",
+                                "benchmark_screenshot_incomplete",
+                                true);
         }
 
         if (g_rb_active && currentState == GameState::IN_GAME &&
             g_app.benchmark.measuredFrames == g_app.capture.render_benchmark_frames &&
-            !terrain_coverage_dir.empty()) {
+            renderPipeline.render_uploads_settled() && !terrain_coverage_dir.empty()) {
             terrain_coverage_capture_ok =
                 renderPipeline.capture_terrain_coverage(terrain_coverage_dir);
             if (!terrain_coverage_capture_ok) {
@@ -4726,19 +7573,44 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        CaptureTimelapseFrame(
-            g_app, window, currentState, gameSession.get(), renderPipeline, g_procgen);
+        if (g_app.capture.timelapse_frames > 0) {
+            if (!CaptureTimelapseFrame(g_app,
+                                       window,
+                                       currentState,
+                                       timelapse_presentation_ready,
+                                       gameSession.get(),
+                                       renderPipeline,
+                                       resolved_graphics,
+                                       g_procgen))
+                capture_failure(g_app.capture.timelapse_dir / "timelapse.json",
+                                "timelapse_capture_incomplete");
+        }
         //  CPU-submit ends here (all GL work for the frame is
         // queued); present begins. With vsync off the swap drains the driver
         // queue, so its duration is the GPU/present wait.
         if (measuring_v3)
             benchmark_queries->end_frame();
+        // Resolve again after UI changes; settings callbacks only change the model.
+        const int swap_interval =
+            luminumbra::core::ResolveFramePacing(
+                g_systemConfig.user().vsync, g_systemConfig.user().frame_cap, pacing_overrides)
+                    .vsync
+                ? 1
+                : 0;
+        if (swap_interval != applied_swap_interval) {
+            glfwSwapInterval(swap_interval);
+            applied_swap_interval = swap_interval;
+        }
+        renderPipeline.end_gpu_pass_timing_presentation();
         if (g_rb_active)
             g_rb_before_swap = std::chrono::steady_clock::now();
         const auto _beforeSwap = std::chrono::steady_clock::now();
-        glfwSwapBuffers(window);
+        LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
+        if (currentState == GameState::WORLD_LOADING)
+            world_entry.loading_painted();
         const auto benchmark_present_end = benchmark_v3 ? std::chrono::steady_clock::now()
                                                         : std::chrono::steady_clock::time_point{};
+        report_far_transition();
         // runtime telemetry ( implementation note): localize slideshow-on-move frames. Logs the
         // phase split for any frame slower than ~30 fps. sim = TickSimulation
         // (physics+ecology), stream = SHIELD_WorldSystem::update, render = render_frame CPU,
@@ -4749,23 +7621,197 @@ int main(int argc, char* argv[]) {
                 std::chrono::duration<double, std::milli>(_now - _frameStart).count();
             const double _presentMs =
                 std::chrono::duration<double, std::milli>(_now - _beforeSwap).count();
-            if (_wallMs > 12.0 && g_app.telemetry.slowFrameCount++ < 400) {
+            // Entry callers run before the ordinary render bucket is populated,
+            // including benchmark reloads. Keep nested phases/rebuilds exclusive.
+            const double entry_stream_ms =
+                entry_presentation_work.water + entry_presentation_work.observe;
+            rb_stream_ms += entry_stream_ms;
+            rb_render_call_ms += entry_presentation_work.total - entry_stream_ms;
+            rb_render_bucket_ms +=
+                entry_presentation_work.total - entry_stream_ms - entry_presentation_work.scatter -
+                entry_presentation_work.nested_foliage - entry_presentation_work.phases;
+            rb_scatter_ms += entry_presentation_work.scatter;
+            rb_foliage_ms += entry_presentation_work.foliage;
+            const auto& foliage_frame = foliage_scope.snapshot();
+            const auto& foliage_attribution = foliage_frame.rebuild;
+            const Attribution::FrameBuckets buckets{.sim = rb_sim_ms,
+                                                    .stream = rb_stream_ms,
+                                                    .render = rb_render_bucket_ms,
+                                                    .present = _presentMs,
+                                                    .foliage = foliage_frame.rebuild_ms,
+                                                    .scatter = rb_scatter_ms,
+                                                    .rebake = rb_rebake_ms,
+                                                    .poll = rb_poll_ms,
+                                                    .menu = rb_menu_ms,
+                                                    .ui = rb_ui_ms};
+            ++attribution_frame;
+            if (frame_recorder.active()) {
+                if (!frame_recorder.record(attribution_frame,
+                                           _wallMs,
+                                           buckets,
+                                           foliage_attribution,
+                                           foliage_frame.capacity,
+                                           foliage_frame.count_known,
+                                           foliage_frame.generated_count,
+                                           foliage_frame.count_generation,
+                                           phase_scope.snapshot(),
+                                           foliage_frame.uploads,
+                                           water_scope.snapshot()))
+                    LUMINUMBRA_CORE_ERROR("Frame attribution CSV write failed");
+            }
+            // The profile-fly window logs every slow frame, so loading cannot
+            // exhaust the general cap before the measured interval.
+            const bool profile_fly_frame = g_app.profileFly.initialized;
+            if (profile_fly_frame)
+                ++g_app.profileFly.frames;
+            if (_wallMs > 12.0 && (profile_fly_frame || g_app.telemetry.slowFrameCount++ < 400)) {
+                const auto slow_far = renderPipeline.far_world_reporting_state();
                 const double _other =
-                    _wallMs - rb_sim_ms - rb_stream_ms - rb_render_call_ms - _presentMs;
-                LUMINUMBRA_CORE_WARN("SLOWFRAME {:.1f}ms ({:.0f}fps): sim={:.1f} stream={:.1f} "
-                                     "render={:.1f} present={:.1f} other={:.1f} | "
-                                     "foliage_inst={:.1f} scatter={:.1f} rebake={:.1f} poll={:.1f}",
-                                     _wallMs,
-                                     1000.0 / _wallMs,
-                                     rb_sim_ms,
-                                     rb_stream_ms,
-                                     rb_render_call_ms,
-                                     _presentMs,
-                                     _other,
-                                     rb_foliage_ms,
-                                     rb_scatter_ms,
-                                     rb_rebake_ms,
-                                     rb_poll_ms);
+                    frame_attribution_enabled
+                        ? buckets.other(_wallMs, phase_scope.snapshot())
+                        : _wallMs - rb_sim_ms - rb_stream_ms - rb_render_call_ms - _presentMs;
+                const auto& slow_uploads = renderPipeline.get_last_mesh_upload_stats();
+                LUMINUMBRA_CORE_WARN(
+                    "SLOWFRAME {:.1f}ms ({:.0f}fps): sim={:.1f} stream={:.1f} "
+                    "render={:.1f} present={:.1f} other={:.1f} | "
+                    "foliage_inst={:.1f} scatter={:.1f} rebake={:.1f} poll={:.1f} "
+                    "foliage={:.1f} menu={:.1f} ui={:.1f} | "
+                    "terrain_pending={} terrain_adopted={} terrain_failures={} "
+                    "terrain_ms={:.1f} water_pending={} water_adopted={} "
+                    "water_failures={} water_ms={:.1f} | "
+                    "far_requested={} far_effective={} far_refusal={} "
+                    "far_suppressed={} far_submission_refusal={} far_settled={}",
+                    _wallMs,
+                    1000.0 / _wallMs,
+                    rb_sim_ms,
+                    rb_stream_ms,
+                    rb_render_bucket_ms,
+                    _presentMs,
+                    _other,
+                    rb_foliage_ms,
+                    rb_scatter_ms,
+                    rb_rebake_ms,
+                    rb_poll_ms,
+                    foliage_frame.rebuild_ms,
+                    rb_menu_ms,
+                    rb_ui_ms,
+                    slow_uploads.terrain_uploads_deferred,
+                    slow_uploads.terrain_budget.adopted,
+                    slow_uploads.terrain_upload_failures,
+                    slow_uploads.terrain_budget.elapsed_ms,
+                    slow_uploads.water_uploads_deferred,
+                    slow_uploads.water_budget.adopted,
+                    slow_uploads.water_upload_failures,
+                    slow_uploads.water_budget.elapsed_ms,
+                    Luminumbra::Rendering::FarWorldModeName(slow_far.selection.requested),
+                    Luminumbra::Rendering::FarWorldModeName(slow_far.selection.effective),
+                    Luminumbra::Rendering::FarWorldRefusalName(slow_far.selection.refusal),
+                    Luminumbra::Rendering::FarWorldReportSuppressed(slow_far),
+                    Luminumbra::Rendering::FarWorldSubmissionRefusalName(
+                        slow_far.submission_refusal),
+                    slow_far.coverage_settled);
+                const auto& slow_authority = renderPipeline.far_world_diagnostic();
+                if (slow_authority.authority_kind ==
+                    Luminumbra::Rendering::FarWorldAuthorityKind::Session) {
+                    LUMINUMBRA_CORE_WARN(
+                        "  far-session: generation={}/{} serial={}/{} ready={} manifest={} "
+                        "source_error={} capture_error={} admission_status={}",
+                        slow_authority.serving_committed_generation,
+                        slow_authority.bake_generation,
+                        slow_authority.serving_serial,
+                        slow_authority.target_serial,
+                        slow_authority.latest_target_ready,
+                        slow_authority.manifest_fingerprint,
+                        static_cast<int>(slow_authority.source_failure.source),
+                        static_cast<int>(slow_authority.source_failure.capture),
+                        static_cast<int>(renderPipeline.far_world_renderer().AdmissionStatus()));
+                    if (slow_authority.refresh_work) {
+                        const auto& work = *slow_authority.refresh_work;
+                        LUMINUMBRA_CORE_WARN(
+                            "  far-refresh: read_bytes={} copied_bytes={} decode_work={} "
+                            "source_ms={:.3f} capture_work={} admission_work={} "
+                            "height_observations={}",
+                            work.source_read_bytes,
+                            work.source_copied_bytes,
+                            work.source_decode_work,
+                            work.source_ms,
+                            work.capture_work,
+                            work.admission_work,
+                            work.admission_height_observations);
+                    } else {
+                        LUMINUMBRA_CORE_WARN("  far-refresh: work unavailable");
+                    }
+                }
+                if (entry_presentation_work.total > 0) {
+                    LUMINUMBRA_CORE_WARN("  entry-split: total={:.3f} water={:.3f} scatter={:.3f} "
+                                         "foliage={:.3f} render={:.3f} observe={:.3f}",
+                                         entry_presentation_work.total,
+                                         entry_presentation_work.water,
+                                         entry_presentation_work.scatter,
+                                         entry_presentation_work.foliage,
+                                         entry_presentation_work.render,
+                                         entry_presentation_work.observe);
+                }
+                if (frame_attribution_enabled) {
+                    const auto& phases = phase_scope.snapshot();
+                    for (std::size_t index = 0; index < Attribution::kPhaseCount; ++index)
+                        LUMINUMBRA_CORE_WARN(
+                            "  phase {}={:.3f}ms",
+                            Attribution::phase_name(static_cast<Attribution::Phase>(index)),
+                            phases.milliseconds()[index]);
+                    const auto& water = water_scope.snapshot();
+                    LUMINUMBRA_CORE_WARN(
+                        "  water-split: selection={:.3f} seed_inputs={:.3f} "
+                        "initialization={:.3f} sim={:.3f} seam={:.3f} bookkeeping={:.3f} "
+                        "precomputed={} fallback={} stale={}",
+                        water.selection_ms,
+                        water.seed_inputs_ms,
+                        water.initialization_ms,
+                        water.sim_ms,
+                        water.seam_ms,
+                        water.bookkeeping_ms,
+                        water.precomputed_columns,
+                        water.fallback_columns,
+                        water.stale_columns);
+                }
+                if (frame_attribution_enabled)
+                    LUMINUMBRA_CORE_WARN(
+                        "  foliage-split: signature={:.3f} sort={:.3f} surface={:.3f} "
+                        "repack={:.3f} hash={:.3f} upload={:.3f} palette_scratch={:.3f} "
+                        "dispatch={:.3f} cpu_fallback={:.3f} rebuild_calls={} reason_mask={} "
+                        "admitted={} "
+                        "misses={} deferred={} copied_bytes={} hashed_bytes={} uploaded_bytes={} "
+                        "scratch_bytes={} backlog={} path={} fallback={} dirty_columns={} "
+                        "worker_dispatched={} worker_completed={} worker_stale_rejected={} "
+                        "worker_queue_age_frames={} other={:.3f} total={:.3f}",
+                        foliage_attribution.signature_ms,
+                        foliage_attribution.sort_ms,
+                        foliage_attribution.surface_ms,
+                        foliage_attribution.repack_ms,
+                        foliage_attribution.hash_ms,
+                        foliage_attribution.upload_ms,
+                        foliage_attribution.palette_scratch_ms,
+                        foliage_attribution.dispatch_ms,
+                        foliage_attribution.cpu_fallback_ms,
+                        foliage_attribution.rebuild_calls,
+                        foliage_attribution.reasons,
+                        foliage_attribution.admitted_columns,
+                        foliage_attribution.surface_misses,
+                        foliage_attribution.deferred_columns,
+                        foliage_attribution.copied_bytes,
+                        foliage_attribution.hashed_bytes,
+                        foliage_attribution.uploaded_bytes,
+                        foliage_attribution.scratch_bytes,
+                        foliage_attribution.backlog,
+                        Attribution::path_name(foliage_attribution.path),
+                        Attribution::fallback_name(foliage_attribution.fallback),
+                        foliage_attribution.dirty_columns,
+                        foliage_attribution.worker_dispatched,
+                        foliage_attribution.worker_completed,
+                        foliage_attribution.worker_stale_rejected,
+                        foliage_attribution.worker_queue_age_frames,
+                        foliage_attribution.other(foliage_frame.rebuild_ms),
+                        foliage_frame.rebuild_ms);
                 if (gameSession && gameSession->GetWorldSystem()) {
                     const auto& st = gameSession->GetWorldSystem()->dbg_stream_timings();
                     LUMINUMBRA_CORE_WARN(
@@ -4778,6 +7824,12 @@ int main(int argc, char* argv[]) {
                         st.meshing_pass,
                         st.collision);
                 }
+                if (profile_fly_frame) {
+                    ++g_app.profileFly.slow_frames;
+                    LUMINUMBRA_CORE_WARN("  profile-fly: t={:.3f} frame={}",
+                                         g_app.profileFly.elapsed,
+                                         g_app.profileFly.frames);
+                }
             }
         }
 
@@ -4785,7 +7837,9 @@ int main(int argc, char* argv[]) {
         // GPU_work) + present. The old benchmark summed per-pass GPU timers ONLY
         // and was blind to the CPU-submit win this path provides; it also ran at idle
         // clock, so it now reports NVML power+clock to prove the GPU is at boost.
-        if (g_rb_active && currentState == GameState::IN_GAME && gameSession) {
+        if (g_rb_active &&
+            (currentState == GameState::IN_GAME || (benchmark_v4 && benchmark_world_checked)) &&
+            gameSession) {
             const auto rb_now =
                 benchmark_v3 ? benchmark_present_end : std::chrono::steady_clock::now();
             const double cpu_submit_ms =
@@ -4804,21 +7858,119 @@ int main(int argc, char* argv[]) {
                 sample.cpu = cpu_submit_ms;
                 sample.present = present_ms;
                 if (traversal && g_camera) {
-                    traversal_camera_samples.push_back(
-                        {{"tick", traversal_target_tick},
-                         {"position",
-                          {g_camera->Position.x, g_camera->Position.y, g_camera->Position.z}},
-                         {"yaw", g_camera->Yaw},
-                         {"pitch", g_camera->Pitch}});
+                    traversal_camera_records.append(
+                        {traversal_target_tick,
+                         {g_camera->Position.x, g_camera->Position.y, g_camera->Position.z},
+                         g_camera->Yaw,
+                         g_camera->Pitch});
                 }
                 if (g_app.overlay.wireframe_mode)
-                    active_overrides["runtime:wireframe"] = "true";
+                    observed_wireframe = true;
                 if (g_app.overlay.debug_view_mode != 0)
-                    active_overrides["runtime:debug_view"] =
-                        std::to_string(g_app.overlay.debug_view_mode);
+                    observed_debug_view = g_app.overlay.debug_view_mode;
                 if (g_app.capture.timeScale != 1.0f)
-                    active_overrides["runtime:time_scale"] =
-                        std::to_string(g_app.capture.timeScale);
+                    observed_time_scale = g_app.capture.timeScale;
+            }
+            if (benchmark_v4 && measuring_v3) {
+                traversal_ticks = static_cast<std::uint64_t>(traversal_target_tick);
+                const auto selection = renderPipeline.far_world_selection();
+                const auto cave = renderPipeline.far_world_renderer().CavePolicy(selection);
+                const auto* world = gameSession->GetWorldSystem();
+                const auto& uploads = renderPipeline.get_last_mesh_upload_stats();
+                const auto* foliage = renderPipeline.foliage();
+                const bool in_game = currentState == GameState::IN_GAME;
+                const auto& streaming = world->get_streaming_telemetry_stats();
+                const bool region_scheduler_fault =
+                    gameSession->GetRegionSchedulerFault().has_value();
+                const bool settled = in_game && !region_scheduler_fault && streaming.quiescent() &&
+                                     uploads.terrain_upload_candidates == 0 &&
+                                     uploads.water_upload_candidates == 0 &&
+                                     (!foliage || !foliage->build_pending()) && scenario_ready &&
+                                     !scenario_failed;
+                const auto region =
+                    Luminumbra::world::ActiveRegionLedger::region_at(g_camera->Position);
+                bool camera_in_air = false;
+                if (traversal->kind == "cave" && in_game) {
+                    const auto coords = world->world_to_chunk_coords(g_camera->Position);
+                    const auto chunk = world->find_streamed_chunk(coords);
+                    constexpr std::size_t size_x = Luminumbra::CHUNK_SIZE_X + 1;
+                    constexpr std::size_t size_y = Luminumbra::CHUNK_SIZE_Y + 1;
+                    constexpr std::size_t size_z = Luminumbra::CHUNK_SIZE_Z + 1;
+                    // Read one nearest lattice sample only after checking the exact fixed bound.
+                    if (chunk && chunk->get_state() == Luminumbra::ChunkState::Ready &&
+                        chunk->sdf_data.size() == size_x * size_y * size_z) {
+                        const auto local =
+                            g_camera->Position -
+                            glm::vec3(coords * Luminumbra::IVec3(Luminumbra::CHUNK_SIZE_X,
+                                                                 Luminumbra::CHUNK_SIZE_Y,
+                                                                 Luminumbra::CHUNK_SIZE_Z));
+                        const auto x = static_cast<std::size_t>(
+                            std::clamp(std::lround(local.x), 0L, static_cast<long>(size_x - 1)));
+                        const auto y = static_cast<std::size_t>(
+                            std::clamp(std::lround(local.y), 0L, static_cast<long>(size_y - 1)));
+                        const auto z = static_cast<std::size_t>(
+                            std::clamp(std::lround(local.z), 0L, static_cast<long>(size_z - 1)));
+                        camera_in_air = chunk->sdf_data[x + y * size_x + z * size_x * size_y] > 0;
+                    }
+                }
+                const auto transitions_begin = workload_transition_records.size();
+                if (in_game && !g_app.hud.paused) {
+                    const auto& transitions = gameSession->GetRegionSchedule().transitions;
+                    if (transitions.size() > workload_transition_records.remaining()) {
+                        LUMINUMBRA_CORE_ERROR("Benchmark region observations exceed bounds");
+                        exit_code = 2;
+                        break;
+                    }
+                    for (const auto& transition : transitions)
+                        workload_transition_records.append({{transition.key.x, transition.key.z},
+                                                            static_cast<int>(transition.from),
+                                                            static_cast<int>(transition.to)});
+                }
+                const auto menu = Measurement::observe_menu(
+                    in_game, g_app.hud.paused, [&](const char* identifier) {
+                        if (traversal->kind != "menu_entry" || !g_uiManager ||
+                            !g_uiManager->GetContext())
+                            return false;
+                        const auto* document = g_uiManager->GetContext()->GetDocument(identifier);
+                        return document && document->IsVisible();
+                    });
+                workload_frame_records.append(
+                    {.tick = traversal_target_tick,
+                     .presentation_seconds =
+                         *Luminumbra::Client::presentation_clock().capture_seconds(),
+                     .frame = measured_frame_id,
+                     .state = menu.state,
+                     .ui_document = menu.document,
+                     .paused = menu.paused,
+                     .region = {region.x, region.z},
+                     .transitions_begin = transitions_begin,
+                     .transitions_end = workload_transition_records.size(),
+                     .far_requested = Luminumbra::Rendering::FarWorldModeName(selection.requested),
+                     .far_effective = Luminumbra::Rendering::FarWorldModeName(selection.effective),
+                     .cave_requested = cave.requested
+                                           ? std::optional<int>(static_cast<int>(*cave.requested))
+                                           : std::nullopt,
+                     .cave_effective = cave.effective
+                                           ? std::optional<int>(static_cast<int>(*cave.effective))
+                                           : std::nullopt,
+                     .underground = in_game && g_camera->Position.y <
+                                                   world->GetTerrainHeightAt(g_camera->Position.x,
+                                                                             g_camera->Position.z),
+                     .camera_in_air = camera_in_air,
+                     .foliage_build_generation = foliage ? foliage->build_generation() : 0,
+                     .terrain_uploads = uploads.terrain_uploads,
+                     .stream_queue_depth = streaming.last_queue_depth,
+                     .stream_generation_batches = streaming.generation_batches,
+                     .stream_meshing_batches = streaming.meshing_batches,
+                     .stream_pending_lod_chunks = streaming.pending_lod_chunks,
+                     .stream_promotion_pending = streaming.promotion_pending,
+                     .region_scheduler_fault = region_scheduler_fault,
+                     .terrain_upload_candidates = uploads.terrain_upload_candidates,
+                     .water_upload_candidates = uploads.water_upload_candidates,
+                     .foliage_pending = foliage && foliage->build_pending(),
+                     .world_ready = scenario_ready && !scenario_failed,
+                     .settled = settled});
+                reload_interval.observe(measured_frame_id, settled, rb_now);
             }
             rb_prev_end = rb_now;
 
@@ -4829,7 +7981,24 @@ int main(int argc, char* argv[]) {
             double gpu_power_w = 0.0, gpu_clock_mhz = 0.0;
             const bool nv = g_rb_nvml_ok && g_rb_nvml.sample(gpu_power_w, gpu_clock_mhz);
 
-            if (!terrain_coverage_dir.empty()) {
+            // At most the requested warmup and measured frames plus one final
+            // capture observation (8192 total); retries never grow this array.
+            const bool record_warmup =
+                g_app.benchmark.warmupFrames < g_app.capture.render_benchmark_warmup &&
+                (g_app.benchmark.warmupFrames + 1 < g_app.capture.render_benchmark_warmup ||
+                 renderPipeline.render_uploads_settled());
+            const bool record_measured =
+                upload_warmup_complete &&
+                g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames;
+            const bool record_capture =
+                upload_warmup_complete &&
+                g_app.benchmark.measuredFrames == g_app.capture.render_benchmark_frames &&
+                renderPipeline.render_uploads_settled();
+            if (!terrain_coverage_dir.empty() &&
+                (record_warmup || record_measured || record_capture) &&
+                terrain_coverage_frames.size() <
+                    static_cast<std::size_t>(g_app.capture.render_benchmark_warmup) +
+                        static_cast<std::size_t>(g_app.capture.render_benchmark_frames) + 1) {
                 auto coverage = renderPipeline.terrain_coverage_diagnostics();
                 coverage["benchmark_phase"] =
                     g_app.benchmark.warmupFrames < g_app.capture.render_benchmark_warmup ? "warmup"
@@ -4873,9 +8042,71 @@ int main(int argc, char* argv[]) {
             auto& rb_scatter = g_app.benchmark.scatter; // unattributed-CPU localization
             auto& rb_nv_ever = g_app.benchmark.nvmlEver;
 
-            if (rb_warm < g_app.capture.render_benchmark_warmup) {
-                ++rb_warm;
+            if (rb_warm >= g_app.capture.render_benchmark_warmup &&
+                rb_count >= g_app.capture.render_benchmark_frames &&
+                !renderPipeline.render_uploads_settled())
+                ++upload_capture_wait_frames;
+
+            if (!upload_warmup_complete) {
+                // Warmup is a minimum. Hold its final frame until presentation
+                // has caught up; traversal measurement still includes streaming.
+                if (rb_warm + 1 < g_app.capture.render_benchmark_warmup ||
+                    wait_for_uploads(warmup_upload_wait,
+                                     "benchmark_warmup",
+                                     g_app.capture.render_benchmark_path,
+                                     &warmup_upload_budget)) {
+                    if (rb_warm < g_app.capture.render_benchmark_warmup)
+                        ++rb_warm;
+                    if (benchmark_v4) {
+                        workload_warmup_wall.push_back(wall_ms > 0 ? wall_ms
+                                                                   : cpu_submit_ms + present_ms);
+                        if (rb_warm == g_app.capture.render_benchmark_warmup) {
+                            workload_windows["warmup"]["foliage"] = observe_workload_window();
+                            rb_prev_end = std::chrono::steady_clock::now();
+                        }
+                    }
+                    upload_warmup_complete = rb_warm >= g_app.capture.render_benchmark_warmup;
+                } else
+                    ++upload_warmup_wait_frames;
             } else if (rb_count < g_app.capture.render_benchmark_frames) {
+                const auto frame_id =
+                    static_cast<std::uint64_t>(rb_warm) + static_cast<std::uint64_t>(rb_count);
+                auto& frame_sample = benchmark_v3 ? measured_samples->at(frame_id)
+                                                  : measured_samples->append(frame_id);
+                const auto far_state = renderPipeline.far_world_reporting_state();
+                auto& far_sample = frame_sample.far_world;
+                far_sample.requested_mode =
+                    Luminumbra::Rendering::FarWorldModeName(far_state.selection.requested);
+                far_sample.effective_mode =
+                    Luminumbra::Rendering::FarWorldModeName(far_state.selection.effective);
+                far_sample.refusal =
+                    Luminumbra::Rendering::FarWorldRefusalName(far_state.selection.refusal);
+                far_sample.submission_refusal =
+                    Luminumbra::Rendering::FarWorldSubmissionRefusalName(
+                        far_state.submission_refusal);
+                far_sample.suppressed = Luminumbra::Rendering::FarWorldReportSuppressed(far_state);
+                far_sample.coverage_settled = far_state.coverage_settled;
+#ifdef LUMINUMBRA_ENABLE_GNS
+                far_sample.gns_compiled = true;
+#endif
+                far_sample.active_regions = gameSession->ActiveRegionsEnabled();
+                if (const auto* world = gameSession->GetWorldSystem()) {
+                    far_sample.water_cells_per_side = world->debug_water_sim_resolution();
+                    const auto& streaming = world->get_last_streaming_budget_stats();
+                    far_sample.generation_pending = streaming.deferred_generation;
+                    far_sample.meshing_pending = streaming.deferred_meshing;
+                    far_sample.generation_outstanding = streaming.generation_job_active;
+                    far_sample.meshing_outstanding = streaming.meshing_job_active;
+                }
+                far_sample.terrain_uploads_pending =
+                    renderPipeline.get_last_mesh_upload_stats().terrain_uploads_deferred;
+                if (const auto* foliage = renderPipeline.foliage())
+                    far_sample.grass_density_scale = foliage->density_scale();
+                Measurement::capture_far_world_authority(
+                    far_sample,
+                    renderPipeline.far_world_diagnostic(),
+                    renderPipeline.far_world_renderer().AdmissionStatus() ==
+                        Luminumbra::Rendering::FarHandoffAdmissionStatus::Pending);
                 rb_shadow += s.shadow_gpu_ms;
                 rb_gbuffer += s.gbuffer_gpu_ms;
                 rb_ssao += s.ssao_gpu_ms;
@@ -4887,6 +8118,24 @@ int main(int argc, char* argv[]) {
                 rb_foliage += s.foliage_gpu_ms;
                 rb_aerial += s.aerial_gpu_ms;
                 rb_final += s.final_blit_gpu_ms;
+                const std::array stage_times = {
+                    s.depth_blit_to_lighting_gpu_ms,
+                    s.opaque_snapshot_gpu_ms,
+                    s.froxel_inject_gpu_ms,
+                    s.froxel_integrate_gpu_ms,
+                    s.taau_resolve_gpu_ms,
+                    s.foliage_count_gpu_ms,
+                    s.foliage_prefix_gpu_ms,
+                    s.foliage_emit_gpu_ms,
+                    s.cloud_dome_gpu_ms,
+                    s.cloud_composite_gpu_ms,
+                };
+                for (std::size_t stage = 0; stage < stage_times.size(); ++stage) {
+                    gpu_stage_totals[stage] += stage_times[stage];
+                    if (Measurement::kLegacyPassCount + stage < Measurement::kSummedPassCount) {
+                        rb_total += stage_times[stage];
+                    }
+                }
                 rb_total += s.shadow_gpu_ms + s.gbuffer_gpu_ms + s.ssao_gpu_ms +
                             s.ssao_blur_gpu_ms + s.lighting_gpu_ms + s.water_gpu_ms +
                             s.skybox_gpu_ms + s.particle_gpu_ms + s.foliage_gpu_ms +
@@ -4916,16 +8165,21 @@ int main(int argc, char* argv[]) {
                 if (traversal && measuring_v3) {
                     traversal_measured_duration =
                         std::chrono::duration<double>(rb_now - traversal_start).count();
-                    if (traversal_ticks == static_cast<std::uint64_t>(traversal->expectedTicks))
+                    if (traversal_ticks == static_cast<std::uint64_t>(traversal->expectedTicks)) {
                         g_app.capture.render_benchmark_frames = rb_count;
-                    else if (rb_count == static_cast<int>(Measurement::kMaxFrames)) {
+                        if (benchmark_v4)
+                            workload_windows["measured"]["foliage"] = observe_workload_window();
+                    } else if (rb_count == static_cast<int>(Measurement::kMaxFrames)) {
                         LUMINUMBRA_CORE_ERROR("Traversal exhausted its 18000-frame measurement "
                                               "ring before completion");
                         exit_code = 1;
                     }
                 }
 
-            } else {
+            } else if (wait_for_uploads(capture_upload_wait,
+                                        "benchmark_capture",
+                                        g_app.capture.render_benchmark_path,
+                                        &capture_upload_budget)) {
                 const double n = static_cast<double>(std::max(1, rb_count));
                 const double np = static_cast<double>(std::max(1, rb_nv_count));
                 const double gpu_sum = rb_total / n;
@@ -4943,6 +8197,8 @@ int main(int argc, char* argv[]) {
                 }
                 j["frames"] = rb_count;
                 j["warmup_frames"] = g_app.capture.render_benchmark_warmup;
+                j["upload_settling_frames"] = {{"warmup", upload_warmup_wait_frames},
+                                               {"capture", upload_capture_wait_frames}};
                 j["width"] = renderPipeline.screen_width();
                 j["height"] = renderPipeline.screen_height();
                 j["render_scale"] = renderPipeline.render_scale();
@@ -5007,6 +8263,26 @@ int main(int argc, char* argv[]) {
                     {"estimated_vram_bytes", resources.estimated_vram_bytes},
                     {"static_model_texture_bytes", resources.static_model_texture_bytes},
                     {"tree_impostor_texture_bytes", resources.tree_impostor_texture_bytes}};
+                const auto& uploads = renderPipeline.get_last_mesh_upload_stats();
+                j["streaming"]["terrain_uploads_pending"] = uploads.terrain_uploads_deferred;
+                j["streaming"]["water_uploads_pending"] = uploads.water_uploads_deferred;
+                j["streaming"]["render_uploads_settled"] = renderPipeline.render_uploads_settled();
+                const auto upload_observation = [](const auto& work, const auto& limits) {
+                    return nlohmann::json{{"attempts", work.attempts},
+                                          {"adopted", work.adopted},
+                                          {"bytes", work.bytes},
+                                          {"byte_overshoot", work.byte_overshoot},
+                                          {"elapsed_ms", work.elapsed_ms},
+                                          {"overshoot_ms", work.overshoot_ms},
+                                          {"byte_limit", limits.bytes},
+                                          {"count_limit", limits.count},
+                                          {"progress_floor", limits.progress},
+                                          {"time_limit_ms", limits.milliseconds}};
+                };
+                j["streaming"]["terrain_upload_budget"] = upload_observation(
+                    uploads.terrain_budget, Luminumbra::Rendering::kTerrainUploadLimits);
+                j["streaming"]["water_upload_budget"] = upload_observation(
+                    uploads.water_budget, Luminumbra::Rendering::kWaterUploadLimits);
                 if (g_camera && gameSession && gameSession->GetWorldSystem()) {
                     const auto* world = gameSession->GetWorldSystem();
                     const auto coords = world->world_to_chunk_coords(g_camera->Position);
@@ -5022,11 +8298,9 @@ int main(int argc, char* argv[]) {
                                          {"mesh_indices", chunk ? chunk->mesh_indices.size() : 0},
                                          {"lod", chunk ? chunk->current_lod.load() : -1}};
                     const auto& streaming = world->get_last_streaming_budget_stats();
-                    j["streaming"] = {{"generation_pending", streaming.deferred_generation},
-                                      {"meshing_pending", streaming.deferred_meshing},
-                                      {"terrain_visible_chunks", s.terrain_visible_chunks}};
-                    const auto& uploads = renderPipeline.get_last_mesh_upload_stats();
-                    j["streaming"]["terrain_uploads_pending"] = uploads.terrain_uploads_deferred;
+                    j["streaming"].update({{"generation_pending", streaming.deferred_generation},
+                                           {"meshing_pending", streaming.deferred_meshing},
+                                           {"terrain_visible_chunks", s.terrain_visible_chunks}});
                     j["streaming"]["terrain_draws"] = s.terrain_draws;
                     j["camera"]["yaw"] = g_camera->Yaw;
                     j["camera"]["pitch"] = g_camera->Pitch;
@@ -5095,6 +8369,10 @@ int main(int argc, char* argv[]) {
                                {"aerial", rb_aerial / n},
                                {"final_blit", rb_final / n},
                                {"total", gpu_sum}};
+                for (std::size_t stage = 0; stage < gpu_stage_totals.size(); ++stage) {
+                    j["avg_ms"][Measurement::kPassNames[Measurement::kLegacyPassCount + stage]] =
+                        gpu_stage_totals[stage] / n;
+                }
                 // The honest frame attribution (the numbers that actually decide
                 // whether we are CPU-bound or GPU-bound).
                 j["avg"] = {{"cpu_submit_ms", cpu},
@@ -5119,9 +8397,25 @@ int main(int argc, char* argv[]) {
                 // Heuristic bound attribution for the log line: CPU-bound if the
                 // CPU submit dominates the GPU pass-timer sum.
                 j["bound"] = (cpu > gpu_sum * 1.1) ? "cpu" : "gpu_or_present";
+                Measurement::add_far_world_reporting(j, *measured_samples);
+                auto binding_report = renderPipeline.far_ladder_binding_report();
+                if (far_ladder_diagnostics_suppressed) {
+                    binding_report.error = "systems.json render.far_world_ladder.enabled is false.";
+                }
+                Measurement::add_far_ladder_binding(j, binding_report);
+                Measurement::add_far_budget_reporting(
+                    j, *budget_measurement, budget_storage_complete);
+                if (const auto* world = gameSession->GetWorldSystem())
+                    j["world_content_identity"] =
+                        std::to_string(Luminumbra::World::ComputeTerrainParamsHash(
+                            world->get_params(), world->get_seed()));
                 if (benchmark_v3) {
                     benchmark_queries->drain();
                     j["schema"] = "luminumbra.render_benchmark.v3";
+                    j["settings"]["effective_render"] = {
+                        {"window_mode", WindowModeName(g_windowState.mode)},
+                        {"window_visible",
+                         !hidden_window && glfwGetWindowAttrib(window, GLFW_VISIBLE) == GLFW_TRUE}};
                     Measurement::add_distributions(j, *measured_samples);
                     const auto gl_string = [](GLenum name) -> nlohmann::json {
                         const auto* value = glGetString(name);
@@ -5135,6 +8429,14 @@ int main(int argc, char* argv[]) {
                                     {"render_scale", renderPipeline.render_scale()},
                                     {"width", renderPipeline.screen_width()},
                                     {"height", renderPipeline.screen_height()}};
+                    if (observed_wireframe)
+                        active_overrides["runtime:wireframe"] = "true";
+                    if (observed_debug_view)
+                        active_overrides["runtime:debug_view"] =
+                            std::to_string(*observed_debug_view);
+                    if (observed_time_scale)
+                        active_overrides["runtime:time_scale"] =
+                            std::to_string(*observed_time_scale);
                     j["debug_overrides"] = {{"active", active_overrides},
                                             {"declared", declared_overrides}};
                     j["excluded_windows"] = nlohmann::json::array(
@@ -5145,7 +8447,7 @@ int main(int argc, char* argv[]) {
                           {"last_frame", g_app.capture.render_benchmark_warmup + rb_count},
                           {"reason", "report and optional screenshot"}}});
                     j["workload"] = benchmark_world_identity;
-                    j["workload"]["kind"] = traversal ? "traversal" : "fixed_view";
+                    j["workload"]["kind"] = traversal ? traversal->kind : "fixed_view";
                     j["workload"]["expected_frames"] = g_app.capture.render_benchmark_frames;
                     if (traversal) {
                         j["workload"]["script"] = traversal_text;
@@ -5157,17 +8459,104 @@ int main(int argc, char* argv[]) {
                         j["workload"]["actual_ticks"] = traversal_ticks;
                         j["workload"]["measured_duration_seconds"] = traversal_measured_duration;
                         j["workload"]["cold_cache"] = true;
-                        j["workload"]["camera_samples"] = traversal_camera_samples;
+                        auto& camera_samples = j["workload"]["camera_samples"] =
+                            nlohmann::json::array();
+                        for (std::size_t index = 0; index < traversal_camera_records.size();
+                             ++index) {
+                            const auto& record = traversal_camera_records.at(index);
+                            camera_samples.push_back({{"tick", record.tick},
+                                                      {"position", record.position},
+                                                      {"yaw", record.yaw},
+                                                      {"pitch", record.pitch}});
+                        }
                     }
+                }
+                if (benchmark_v4) {
+                    j["schema"] = "luminumbra.render_benchmark.v4";
+                    try {
+                        if (Luminumbra::Filesystem::capture_content_paths().refused())
+                            throw std::runtime_error("content reference escapes inventoried trees");
+                        if (capture_content() != benchmark_content)
+                            throw std::runtime_error("workload content changed during capture");
+                    } catch (const std::exception& error) {
+                        LUMINUMBRA_CORE_ERROR("Benchmark content refused: {}", error.what());
+                        exit_code = 2;
+                        break;
+                    }
+                    j["settings"]["simulation_identity"] = gameSession->SystemConfigIdentity();
+                    j["settings"]["content_files"] = benchmark_content;
+                    const auto& region_config = gameSession->GetActiveRegionLedger().config();
+#ifdef LUMINUMBRA_ENABLE_GNS
+                    j["settings"]["gns_enabled"] = true;
+#else
+                    j["settings"]["gns_enabled"] = false;
+#endif
+                    j["settings"]["active_regions"] = {
+                        {"enabled", gameSession->ActiveRegionsEnabled()},
+                        {"work_limit", region_config.work_limit},
+                        {"hold_ticks", region_config.hold_ticks},
+                        {"reduced_shift", region_config.reduced_shift}};
+                    auto workload_observations = nlohmann::json::array();
+                    for (std::size_t index = 0; index < workload_frame_records.size(); ++index)
+                        workload_observations.push_back(Measurement::workload_observation_json(
+                            workload_frame_records.at(index), workload_transition_records));
+                    const auto& last_observation = workload_observations.back();
+                    j["settings"]["far_mode"] = {
+                        {"requested", last_observation["far_requested"]},
+                        {"effective", last_observation["far_effective"]},
+                        {"cave_requested", last_observation["cave_requested"]},
+                        {"cave_effective", last_observation["cave_effective"]}};
+                    j["settings"]["graphics_preset"] =
+                        luminumbra::core::GraphicsPresetName(resolved_graphics.base_preset);
+                    j["settings"]["graphics_preset_status"] = "named";
+                    j["settings"]["effective_render"].update(
+                        {{"render_scale", renderPipeline.render_scale()},
+                         {"vsync", false},
+                         {"taau", renderPipeline.taau_enabled()},
+                         {"ssao_quality", renderPipeline.get_ssao_quality()},
+                         {"cloud_quality", renderPipeline.get_cloud_quality()},
+                         {"fov", g_camera->Zoom},
+                         {"ui_scale", g_systemConfig.user().ui_scale},
+                         {"volumetric_quality", renderPipeline.volumetric_quality()},
+                         {"width", renderPipeline.screen_width()},
+                         {"height", renderPipeline.screen_height()},
+                         {"systems", Measurement::render_systems(g_systemConfig)}});
+                    j["settings"]["effective_render"]["graphics"] =
+                        Measurement::graphics_configuration(graphics_state.Settings(),
+                                                            resolved_graphics);
+                    j["settings"]["render_overrides"] = active_overrides;
+                    j["render_identity"] = Measurement::render_identity(j["settings"]);
+                    const auto warm_stats = Measurement::summarize(workload_warmup_wall);
+                    auto& warm = workload_windows["warmup"];
+                    warm["frame_wall_samples_ms"] = workload_warmup_wall;
+                    warm["distribution"] = {{"unit", "ms"},
+                                            {"sample_count", workload_warmup_wall.size()},
+                                            {"unavailable_count", 0}};
+                    const std::array<const char*, 5> names = {"p50", "p95", "p99", "max", "mad"};
+                    for (std::size_t index = 0; index < names.size(); ++index)
+                        warm["distribution"][names[index]] = warm_stats[index];
+                    workload_windows["measured"]["distribution"] =
+                        j["distribution"]["frame_wall_ms"];
+                    j["windows"] = workload_windows;
+                    auto& actions = j["workload"]["actions"] = nlohmann::json::array();
+                    for (std::size_t index = 0; index < workload_action_records.size(); ++index) {
+                        const auto& record = workload_action_records.at(index);
+                        actions.push_back({{"tick", record.tick},
+                                           {"name", record.name},
+                                           {"succeeded", record.succeeded},
+                                           {"modified_chunks", record.modified_chunks}});
+                    }
+                    j["workload"]["observations"] = workload_observations;
+                    auto& reload = j["workload"]["reload"] = nullptr;
+                    if (const auto& result = reload_interval.result())
+                        reload = {{"request_frame", result->request_frame},
+                                  {"first_settled_frame", result->first_settled_frame},
+                                  {"elapsed_ms", result->elapsed_ms},
+                                  {"settling_passes", reload_settling_passes}};
                 }
                 std::error_code _rb_ec;
                 const std::filesystem::path rb_path(g_app.capture.render_benchmark_path);
-                if (rb_path.has_parent_path())
-                    std::filesystem::create_directories(rb_path.parent_path(), _rb_ec);
-                std::ofstream out(rb_path, benchmark_v3 ? std::ios::binary : std::ios::out);
-                out << j.dump(2);
-                out.close();
-                if (benchmark_v3 && !out) {
+                if (!Measurement::write_render_benchmark(rb_path, j, benchmark_v3)) {
                     LUMINUMBRA_CORE_ERROR("Could not write complete render benchmark artifact {}",
                                           rb_path.string());
                     exit_code = 1;
@@ -5228,6 +8617,42 @@ int main(int argc, char* argv[]) {
             }
         }
     }
+    if (g_app.capture.frame_scan_active && !frame_scan_complete && exit_code == 0)
+        capture_failure(g_app.capture.frame_scan_path, "frame_capture_incomplete");
+    if (g_app.capture.survey_active && !survey_complete && exit_code == 0)
+        capture_failure(std::filesystem::path(g_app.capture.survey_dir) / "survey.json",
+                        "survey_capture_incomplete");
+    if (g_app.capture.scene_active && g_app.capture.render_benchmark_path.empty() &&
+        !scene_capture_complete && exit_code == 0)
+        capture_failure(g_app.capture.scene_shot.string() + ".json", "scene_capture_incomplete");
+    if (g_app.capture.timelapse_frames > 0 &&
+        g_app.capture.timelapse_captured < g_app.capture.timelapse_frames && exit_code == 0)
+        capture_failure(g_app.capture.timelapse_dir / "timelapse.json",
+                        "timelapse_capture_incomplete");
+    if (menuPreviewState.capture_failed && exit_code == 0)
+        exit_code = 1;
+    // Completion record for validate-moving-hitch.ps1: slow_frames counts the
+    // profile-fly lines above, so a parser can prove it saw the whole window.
+    if (g_app.profileFly.initialized)
+        LUMINUMBRA_CORE_INFO("PROFILEFLY end frames={} slow_frames={} elapsed={:.3f} completed={}",
+                             g_app.profileFly.frames,
+                             g_app.profileFly.slow_frames,
+                             g_app.profileFly.elapsed,
+                             g_app.profileFly.completed ? 1 : 0);
+    if (!frame_recorder.finish()) {
+        LUMINUMBRA_CORE_ERROR("Frame attribution CSV finalization failed");
+        if (exit_code == 0)
+            exit_code = 1;
+    }
+    if (!renderPipeline.finish_gpu_pass_timing()) {
+        LUMINUMBRA_CORE_ERROR("GPU pass timing CSV finalization failed");
+        if (exit_code == 0)
+            exit_code = 1;
+    }
+    // Flush a final queued edit and debounce before releasing the renderer/context.
+    apply_pending_graphics();
+    if (graphics_state.SavePending())
+        save_graphics();
     std::vector<std::string> shutdown_milestones;
     const bool incremental_shutdown_record = scenario_config.hang_watchdog_seconds > 0;
     auto mark_shutdown = [&](const std::string& milestone) {
@@ -5266,6 +8691,13 @@ int main(int argc, char* argv[]) {
         scenario_runner->onShutdown();
     }
 
+    // Entry preparation can still own the waterfall pass and world. Its drain
+    // joins that worker before any renderer cleanup, including its own rollback.
+    if (world_entry.active()) {
+        world_entry.cancel();
+        world_entry.advance(run_entry_stage, drain_entry);
+    }
+
     trace_shutdown("world_readers_drain_started");
     // Same drain order as prepare_world_entry, with the far-LOD wait visible.
     renderPipeline.prepare_world_swap();
@@ -5279,15 +8711,17 @@ int main(int argc, char* argv[]) {
     // is active or when no chunk carries unsaved edits.
     // The main loop and its quit callback have returned; keep saving on this thread.
     trace_shutdown("world_save_started");
-    Luminumbra::Client::SaveSessionOnExit(
-        gameSession.get(),
-        [&] {
-            if (!g_app.menu.menu_backdrop_active && g_camera)
-                gameSession->SetSpawnPoint(g_playerController
-                                               ? g_playerController->SavedSpawnAnchor()
-                                               : g_camera->Position);
-        },
-        [&] { mark_shutdown("world_state_saved"); });
+    if (entry_save_allowed)
+        Luminumbra::Client::SaveSessionOnExit(
+            gameSession.get(),
+            session_persistence_allowed(),
+            [&] {
+                if (!g_app.menu.menu_backdrop_active && g_camera)
+                    gameSession->SetSpawnPoint(g_playerController
+                                                   ? g_playerController->SavedSpawnAnchor()
+                                                   : g_camera->Position);
+            },
+            [&] { mark_shutdown("world_state_saved"); });
 
     // Finished means the save stage returned; only world_state_saved reports success.
     trace_shutdown("world_save_finished");
@@ -5299,51 +8733,48 @@ int main(int argc, char* argv[]) {
         world_system->clear_world(gameSession->GetPhysicsSystem());
         mark_shutdown("world_cleared");
     }
-    g_playerController.reset();
+    release_player_controller();
     mark_shutdown("player_controller_reset");
     g_camera.reset();
     mark_shutdown("camera_reset");
-    if (g_uiManager) {
-        g_uiManager->Shutdown();
-        g_uiManager.reset();
-        mark_shutdown("ui_shutdown");
-    } else {
-        mark_shutdown("ui_not_started");
+    teardown_client(mark_shutdown, [&] {
+        // the  background scan holds a raw world pointer — drain
+        // it before the session (and its world) is destroyed.
+        DrainBackgroundWorldScan(jobSystem);
+        // the world-dressing placement job likewise queries the world
+        // through its callbacks — drain it too.
+        DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
+        gameSession.reset();
+        mark_shutdown("game_session_reset");
+        jobSystem.shutdown();
+        mark_shutdown("job_system_shutdown");
+        const auto shutdown_job_stats = jobSystem.get_runtime_stats();
+        runtime_state_recorder.write_shutdown(shutdown_milestones, shutdown_job_stats);
+        if (hang_watchdog) {
+            CancelPendingHangReport();
+            hang_watchdog->stop();
+        }
+    });
+    if (benchmark_v4 && Luminumbra::Filesystem::capture_content_paths().refused())
+        exit_code = 2;
+    if (capture_verdict) {
+        if (exit_code != 0 || (g_app.capture.survey_active && !survey_complete) ||
+            (!g_app.capture.survey_active &&
+             g_app.capture.timelapse_captured != g_app.capture.timelapse_frames)) {
+            capture_verdict->mark_unmeasured("capture run incomplete");
+        }
+        const auto result = capture_verdict->evaluate();
+        LUMINUMBRA_CORE_INFO("Capture verdict: {}", result.json);
+        exit_code = result.exit_code();
+        if (!Luminumbra::Rendering::CaptureVerdict::WriteJson(verdict_out, result.json)) {
+            LUMINUMBRA_CORE_ERROR("Cannot write capture verdict to {}",
+                                  Luminumbra::Filesystem::GenericUtf8PathString(verdict_out));
+            exit_code = 2;
+        }
     }
-    if (g_loading_visualizer) {
-        g_loading_visualizer->Shutdown();
-        g_loading_visualizer.reset();
-        mark_shutdown("loading_visualizer_shutdown");
-    }
-    audioManager->Shutdown();
-    mark_shutdown("audio_shutdown");
-    renderPipeline.shutdown();
-    mark_shutdown("renderer_shutdown");
-    if (g_app.overlay.imgui_enabled) {
-        ImGui_ImplOpenGL3_Shutdown();
-        ImGui_ImplGlfw_Shutdown();
-        ImGui::DestroyContext();
-        mark_shutdown("imgui_shutdown");
-    } else {
-        mark_shutdown("imgui_not_started");
-    }
-    // the  background scan holds a raw world pointer — drain
-    // it before the session (and its world) is destroyed.
-    DrainBackgroundWorldScan(jobSystem);
-    // the world-dressing placement job likewise queries the world
-    // through its callbacks — drain it too.
-    DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
-    gameSession.reset();
-    mark_shutdown("game_session_reset");
-    jobSystem.shutdown();
-    mark_shutdown("job_system_shutdown");
-    const auto shutdown_job_stats = jobSystem.get_runtime_stats();
-    runtime_state_recorder.write_shutdown(shutdown_milestones, shutdown_job_stats);
-    if (hang_watchdog) {
-        CancelPendingHangReport();
-        hang_watchdog->stop();
-    }
-    glfwDestroyWindow(window);
-    glfwTerminate();
+    // Completion marker for tools/perf/check_shader_cache_evidence.py. It follows the
+    // teardown summary and is written only when the whole run succeeded.
+    if (exit_code == 0)
+        LUMINUMBRA_CORE_INFO("[shader-cache] run complete exit_code=0");
     return exit_code;
 }

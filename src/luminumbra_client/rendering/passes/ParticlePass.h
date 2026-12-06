@@ -6,8 +6,10 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -54,6 +56,10 @@ class Shader;
 // ===========================================================================
 class ParticlePass {
 public:
+    struct CallerState {
+        GLboolean cull_enabled = GL_FALSE;
+        static CallerState QueryExternal();
+    };
     // --- Pinned capacities (documented design). ---
     static constexpr std::size_t kMaxInstances = 65536; // global ring pool
     static constexpr std::size_t kMaxEmitters = 256;    // concurrent emitters
@@ -171,6 +177,23 @@ public:
     std::size_t live_particle_count() const {
         return m_live_count;
     }
+    // Render-only rain, snow and impact splashes; excludes ambient and waterfall particles.
+    std::size_t live_precipitation_particle_count() const;
+    // Slots examined by the most recent update, including particles that die.
+    // Constant-time, render-only work diagnostic; no particle storage is exposed.
+    std::size_t update_slot_visits() const {
+        return m_update_slot_visits;
+    }
+    // Render-only diagnostic copy in pool order, bounded by kMaxInstances.
+    // Reports ownership and motion without exposing mutable particle storage.
+    struct LiveParticleState {
+        glm::vec3 pos{0.0f};
+        glm::vec3 vel{0.0f};
+        float age = 0.0f;
+        float lifetime = 1.0f;
+        uint32_t emitter_index = 0;
+    };
+    std::vector<LiveParticleState> live_particle_states() const;
     // the instance count update prepared for this
     // frame, exposed so RenderPipeline::capture_particle_parity can assert
     // execute's return value (the relocated stat source) without friending the
@@ -185,6 +208,14 @@ public:
     static constexpr uint32_t kInvalidEmitter = 0xFFFFFFFFu;
     uint32_t add_emitter(const std::filesystem::path& json_path, const glm::vec3& world_origin);
     void clear_emitters();
+    // Remove the previous world's waterfall spray and its live particles,
+    // preserving other emitters and their particle/template indices.
+    void clear_waterfall_spray();
+
+    // The pass owns this cache: full clears invalidate it, spray removal remaps it.
+    // Repeated updates recenter it in constant time; failed loads can be retried.
+    void update_ambient_motes(const std::filesystem::path& root_path,
+                              const glm::vec3& camera_position);
 
     //  RE-CENTER an existing emitter's spawn region on a
     // new base origin (render-only). `base_origin` is the same un-offset world
@@ -199,7 +230,11 @@ public:
 
     // Live weather owns at most one rain and one snow emitter. Changing intensity
     // stops/starts emission without clearing unrelated particles; in-flight drops
-    // keep their world positions when the camera moves. Reset by clear_emitters.
+    // keep their world positions when the camera moves. Switching precipitation
+    // type retires the disabled type at the next update(), from the final intensities
+    // of the frame, so layered overrides that call this again do not churn particles;
+    // disabling both lets drops age out naturally.
+    // Reset by clear_emitters.
     void set_precipitation(const std::filesystem::path& particle_data_root,
                            const glm::vec3& camera_position,
                            float rain_intensity,
@@ -223,7 +258,13 @@ public:
     uint32_t add_waterfall_spray(const std::filesystem::path& json_path,
                                  const glm::vec3& plunge_pos,
                                  float drop_height,
-                                 float channel_width);
+                                 float channel_width,
+                                 std::size_t sheet_site = kInvalidEmitter);
+
+    // Site identity travels with the emitter through spray compaction. Unbound
+    // standalone emitters retain their authored intensity; missing bound sites
+    // stop spawning. Existing particles retain their remaining lifetime.
+    void set_waterfall_live_factors(std::span<const float> live_factors);
 
     // per-frame WIND velocity (world-space; horizontal XZ carried in
     // x/z, y usually 0) sampled by the client from the  wind field / replicated
@@ -264,7 +305,13 @@ public:
     // G-buffer depth/lit-scene draw target) from the RenderContext seam instead
     // of RenderPipeline&. RETURNS the instances drawn (0 on a no-op) so the
     // pipeline owns the stat bump at the call site.
-    std::size_t execute(const RenderContext& ctx, const Camera& camera);
+    // Shipping dispatch supplies known enable state; direct hosts preserve arbitrary state.
+    std::size_t execute(const RenderContext& ctx, const Camera& camera, const CallerState& caller);
+    std::size_t execute_external(const RenderContext& ctx, const Camera& camera);
+    // Preserve the existing direct-call boundary for previews and pass consumers.
+    std::size_t execute(const RenderContext& ctx, const Camera& camera) {
+        return execute_external(ctx, camera);
+    }
 
 private:
     struct ActiveEmitter {
@@ -275,6 +322,9 @@ private:
         double spawn_accumulator = 0.0; // fractional particles carried frame to frame
         uint64_t rng_state = 0;         // xorshift state, render-only
         float spawn_scale = 1.0f;       // live presentation intensity, not authored data
+        bool precip_may_have_particles = false;
+        bool waterfall_spray = false;
+        std::size_t waterfall_site = kInvalidEmitter;
     };
 
     // Render-only particle (motion state lives here, NEVER snapshotted).
@@ -288,6 +338,8 @@ private:
     };
 
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
+    void retire_emitter_particles(uint32_t emitter_index);
+    void retire_switched_precipitation();
     void map_instances_for_frame();
     //  spawn a small splash burst at world_pos using the registered
     // splash template emitter (no-op when none registered). Render-only.
@@ -303,13 +355,17 @@ private:
     std::vector<EmitterDescriptor> m_descriptors;
 
     // Ring buffer of live particles (oldest evicted on overflow).
+    struct ActiveSlots;
+    std::unique_ptr<ActiveSlots> m_active_slots;
     std::vector<Particle> m_particles;
+    std::size_t m_update_slot_visits = 0;
     std::size_t m_ring_head = 0; // next write slot
     std::size_t m_live_count = 0;
 
     // Per-frame instance count actually written to the mapping.
     std::size_t m_frame_instance_count = 0;
     uint32_t m_next_emitter_id = 0;
+    std::size_t m_ambient_emitter_index = kMaxEmitters;
     std::array<uint32_t, 2> m_precip_emitters{kInvalidEmitter, kInvalidEmitter};
     std::array<bool, 2> m_precip_load_attempted{};
 

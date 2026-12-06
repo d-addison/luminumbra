@@ -13,17 +13,23 @@
 // - Residency is bounded by 384 MiB. Regions leaving the wanted set are
 //   freed immediately; over-budget residency evicts the farthest regions.
 
+#include "FarLodIntegrationBudget.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/FarLodStore.h"
 
 #include <glad/glad.h>
 #include <glm/glm.hpp>
 
+#include <array>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Systems {
@@ -34,10 +40,51 @@ struct FarLodSdfSnapshot;
 namespace Luminumbra::Rendering {
 
 class Shader;
+struct FarWorldSelection;
+
+// Coverage of nonempty live chunks submitted to GPU storage or a draw pass.
+// The caller owns the lifetime: resident chunks survive frame visibility changes.
+// Storage is bounded by the largest live GPU chunk set or submitted pass seen.
+class SubmittedLiveTerrain {
+public:
+    void clear();
+    void add_origin(const glm::vec3& origin);
+    // Bulk frame replacement: sort once, retain capacity, then O(log n) queries.
+    // Incremental resident updates use add_origin/remove_chunk instead.
+    void assign_origins(std::span<const glm::vec4> origins);
+    // Const diagnostic for verifying bulk-frame storage reuse.
+    std::size_t submission_capacity() const {
+        return m_submitted_chunks.capacity();
+    }
+    void remove_chunk(u64 chunk_id);
+    bool covers(const glm::vec3& position) const;
+
+private:
+    std::unordered_set<u64> m_chunks;
+    // Bounded by the successful live draw commands in the largest submitted frame.
+    // Sorted key/active pairs let retirement invalidate in place without shifting entries.
+    std::vector<std::pair<u64, bool>> m_submitted_chunks;
+    std::size_t submitted_index(u64 chunk_id) const;
+};
+
+enum class StaticPropSubmission {
+    Mesh,
+    Impostor,
+    Refused
+};
+
+// Live geometry keeps its existing representation regardless of far availability.
+// Impostor candidates without live support require confirmed resident far terrain
+// for either selection. Unknown coverage must be passed as false.
+StaticPropSubmission SelectStaticPropSubmission(const FarWorldSelection& selection,
+                                                bool impostor_candidate,
+                                                bool live_terrain_owned,
+                                                bool far_terrain_resident) noexcept;
 
 struct FarLodWorkerBuildOutcome {
     bool ok = false;
     bool changed = false;
+    bool terrain_has_sdf = false;
     std::string error;
     World::FarLodTile tile;
     World::FarLodRegionMesh mesh;
@@ -70,6 +117,23 @@ public:
     // Bound legacy distant geometry inside the 3200 m camera far plane. This is
     // a finite horizon; elevated views can still see its outer edge.
     static constexpr float kFarClipOuterRadiusMeters = 3050.0f;
+    // Only derived far presentation changes. Wanted-set admission and outer
+    // clipping move together; live residency and authority are untouched.
+    void set_horizon(float radius_m, float outer_clip_m);
+    float wanted_radius_m() const {
+        return m_wanted_radius_m;
+    }
+    float outer_clip_m() const {
+        return m_outer_clip_m;
+    }
+    struct RegionAdmission {
+        float nearest_m;
+        World::FarLodTier tier;
+        bool wanted;
+    };
+    // Const diagnostic shared with scheduling, including boundary regions and
+    // regions carrying edits. Authority freshness is checked separately.
+    RegionAdmission region_admission(int rx, int rz, const glm::vec3& anchor) const;
     // Far meshes sit slightly below the live surface so live geometry always
     // wins where the two coincide (quantization can lift far samples at most
     // 1/32 m above the analytic surface).
@@ -91,7 +155,7 @@ public:
     // visible hitch when flying through fill-in. So it stays at 6 — the deliberate smoothness
     // value. Mountains residency is a release-lane property; the gate fix + diagnostics stand.
     static constexpr std::size_t kMaxBuildDispatchesPerFrame = 8;
-    static constexpr std::size_t kMaxUploadsPerFrame = 6;
+    static constexpr std::size_t kMaxUploadsPerFrame = FarLodIntegrationBudget::kMaxUploads;
 
     struct FrameStats {
         bool enabled = false;
@@ -124,7 +188,12 @@ public:
         std::size_t builds_failed_total =
             0; // cumulative rejected builds (nonzero => empty-mesh failures, hypothesis b)
         std::size_t evictions_this_frame = 0; // regions evicted this frame (wanted-set + budget)
-        std::size_t pending_depth = 0;        // build jobs in flight at end of update()
+        u64 tiles_saved_async = 0;            // worker completions observed this frame
+        std::size_t pending_saves = 0;
+        u64 tile_save_failures = 0;
+        std::size_t snapshot_bytes_copied = 0;
+        std::size_t integration_uploads_deferred = 0;
+        std::size_t pending_depth = 0; // build jobs in flight at end of update()
     };
 
     // Opt-in capture diagnostics. No region walk or allocation while disabled.
@@ -174,9 +243,8 @@ public:
     }
     // Optional persistence root: when set, edited (authoritative) far tiles
     // load from the LMR1 store before falling back to pristine generation.
-    void set_save_dir(std::filesystem::path save_dir) {
-        m_save_dir = std::move(save_dir);
-    }
+    // Drains the old path before accepting any work for a replacement world.
+    void set_save_dir(std::filesystem::path save_dir);
     void set_enabled(bool enabled) {
         m_enabled = enabled;
     }
@@ -196,8 +264,8 @@ public:
     //     radial clips and instead discards far fragments whose world XZ is
     //     within `inner_radius_m` of the centre (the live slice owns that space),
     //     so the coarse far mesh cannot poke through the fine live slice.
-    // The crash-safety drain (prepare_world_swap before the bound world is freed)
-    // is unchanged. clear_preview_anchor returns to first-person streaming.
+    // Wait for world readers before freeing the bound world, then retire its binding.
+    // clear_preview_anchor returns to first-person streaming.
     void set_preview_anchor(const glm::vec3& center, float inner_radius_m) {
         m_preview_mode = true;
         m_preview_anchor = center;
@@ -210,8 +278,14 @@ public:
         return m_preview_mode;
     }
 
-    // Waits for in-flight tile builds (they sample the world system) and
-    // drops the world binding. MUST run before the bound world is destroyed.
+    // Wait only for writes already accepted by the bounded cache writer.
+    // Retains the world binding, pending builds and ready uploads.
+    void wait_for_accepted_cache_writes();
+    // Finish builds and accepted writers before a fallible replacement; retain results/binding.
+    void wait_for_world_readers();
+
+    // Waits for in-flight tile builds and drops the world binding. A fallible
+    // replacement first waits for readers, then retires the binding after adoption.
     void prepare_world_swap();
     // prepare_world_swap + frees every GL resource.
     void shutdown();
@@ -219,6 +293,20 @@ public:
     // Ring-diff scheduling + finished-build integration + eviction. Called
     // once per rendered frame from RenderPipeline::render_frame.
     void update(const Systems::SHIELD_WorldSystem& world_system, const glm::vec3& camera_position);
+
+    SubmittedLiveTerrain& submitted_live_terrain() {
+        return m_submitted_live_terrain;
+    }
+
+    // Updated only on successful live uploads and resource retirement, even when
+    // far rendering is disabled. Never cleared by frustum or distance culling.
+    SubmittedLiveTerrain& resident_live_terrain() {
+        return m_resident_live_terrain;
+    }
+
+    // Render-thread residency query for far props. One region lookup; excludes
+    // the clipped live slice, empty terrain and positions outside the draw band.
+    bool terrain_resident_at(const glm::vec3& position) const;
 
     // Draws resident far-region meshes with the ALREADY BOUND terrain
     // geometry shader (VoxelVertex layout is identical). Region-AABB frustum
@@ -241,7 +329,11 @@ public:
     }
 
 private:
+    SubmittedLiveTerrain m_submitted_live_terrain;
+    SubmittedLiveTerrain m_resident_live_terrain;
     struct ResidentRegion {
+        std::array<u64, 4> diagnostic_generation{};
+        bool terrain_has_sdf = false;
         World::FarLodTier tier = World::FarLodTier::F1;
         int rx = 0;
         int rz = 0;
@@ -266,6 +358,10 @@ private:
     };
 
     struct BuildResult {
+        bool terrain_has_sdf = false;
+        u64 queued_frame = 0;
+        std::size_t upload_bytes = 0;
+        bool has_edited_samples = false;
         u64 epoch = 0;
         // Immutable owner-thread capture used by this build.  Keeping the
         // shared value through completion lets integration reject results from
@@ -297,18 +393,22 @@ private:
 
     struct SharedBuildState {
         std::mutex mutex;
-        std::vector<BuildResult> completed;
+        std::deque<BuildResult> completed;
     };
 
     static u64 region_key(int rx, int rz);
     void bind_world(const Systems::SHIELD_WorldSystem& world_system);
     void wait_for_builds();
     void release_region(ResidentRegion& region);
+    bool build_result_current(const BuildResult& result) const;
+    void queue_completed_saves();
     void integrate_completed_builds();
     std::size_t total_resident_bytes() const;
 
     JobSystem* m_job_system = nullptr;
     bool m_enabled = true;
+    float m_wanted_radius_m = kF2OuterRangeMeters;
+    float m_outer_clip_m = kFarClipOuterRadiusMeters;
     std::filesystem::path m_save_dir;
 
     const Systems::SHIELD_WorldSystem* m_world = nullptr;
@@ -330,6 +430,9 @@ private:
     u64 m_frame = 0;
 
     std::shared_ptr<SharedBuildState> m_shared = std::make_shared<SharedBuildState>();
+    std::deque<BuildResult> m_ready_builds;
+    World::AsyncFarLodStore m_tile_saves;
+    u64 m_saved_observed = 0;
     std::vector<JobHandle> m_inflight_handles;
     std::unordered_map<u64, World::FarLodTier> m_pending;
     std::unordered_map<u64, ResidentRegion> m_residents;

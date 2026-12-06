@@ -1,4 +1,6 @@
 #include "SsaoPass.h"
+#include "core/Profiler.h"
+#include "rendering/AttributedGl.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
 #include "../RenderResourceRegistry.h"
@@ -6,6 +8,8 @@
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
 #include <random>
@@ -14,10 +18,21 @@
 
 namespace Luminumbra::Rendering {
 
+namespace {
+// The legacy kernel array; location of element 0 addresses all 64 vec3 entries.
+constexpr std::array<const char*, 1> kSampleUniformNames{"u_samples[0]"};
+
+// GL query handed to ResolvePassUniformLocations.
+GLint QueryUniformLocation(std::uint32_t program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+} // namespace
+
 SsaoPass::SsaoPass() = default;
 SsaoPass::~SsaoPass() = default;
 
 void SsaoPass::init_shaders(const std::filesystem::path& root_path) {
+    m_sample_location.Reset();
     m_ssao.ssaoShader =
         std::make_unique<Shader>((root_path / "res/shaders/ssao.vert").string().c_str(),
                                  (root_path / "res/shaders/ssao.frag").string().c_str());
@@ -33,21 +48,14 @@ void SsaoPass::init_shaders(const std::filesystem::path& root_path) {
     m_ssao.upsampleShader = std::make_unique<Shader>(
         (root_path / "res/shaders/ssao.vert").string().c_str(),
         (root_path / "res/shaders/ssao_bilateral_upsample.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_ssao.ssaoShader ? m_ssao.ssaoShader->Id() : 0u, "shader.ssao");
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_ssao.blurShader ? m_ssao.blurShader->Id() : 0u, "shader.ssao_blur");
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_ssao.gtaoShader ? m_ssao.gtaoShader->Id() : 0u, "shader.ssao_gtao");
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_ssao.upsampleShader ? m_ssao.upsampleShader->Id() : 0u,
-                            "shader.ssao_bilateral_upsample");
 
     // validate each AO program's sampler bindings against the registry.
-    const auto validate = [](const std::unique_ptr<Shader>& s, const char* name) {
+    const auto validate = [](std::unique_ptr<Shader>& s, const char* name) {
         if (s && s->IsValid()) {
-            if (const ExpectedLayout* layout = FindPassExpectedLayout(name))
-                s->ValidateLayout(*layout);
+            if (const ExpectedLayout* layout = FindPassExpectedLayout(name);
+                layout && !s->ValidateLayout(*layout)) {
+                s.reset();
+            }
         }
     };
     validate(m_ssao.ssaoShader, "ssao");
@@ -108,6 +116,7 @@ void SsaoPass::init_ssao(RenderResourceRegistry& registry, u32 width, u32 height
 
     std::uniform_real_distribution<float> randomFloats(0.0, 1.0);
     std::default_random_engine generator;
+    m_ssao.kernel.clear();
     for (unsigned int i = 0; i < 64; ++i) {
         glm::vec3 sample(randomFloats(generator) * 2.0 - 1.0,
                          randomFloats(generator) * 2.0 - 1.0,
@@ -125,8 +134,9 @@ void SsaoPass::init_ssao(RenderResourceRegistry& registry, u32 width, u32 height
             randomFloats(generator) * 2.0 - 1.0, randomFloats(generator) * 2.0 - 1.0, 0.0f));
     }
     glGenTextures(1, &m_ssao.noiseTexture);
-    PassGl::label_gl_object(GL_TEXTURE, m_ssao.noiseTexture, "ssao.noise");
+
     glBindTexture(GL_TEXTURE_2D, m_ssao.noiseTexture);
+    PassGl::label_gl_object(GL_TEXTURE, m_ssao.noiseTexture, "ssao.noise");
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, 4, 4, 0, GL_RGB, GL_FLOAT, &ssaoNoise[0]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -158,6 +168,7 @@ void SsaoPass::destroy_ssao(RenderResourceRegistry& registry) {
 }
 
 void SsaoPass::reset_shaders() {
+    m_sample_location.Reset();
     m_ssao.ssaoShader.reset();
     m_ssao.blurShader.reset();
     m_ssao.gtaoShader.reset();
@@ -169,8 +180,12 @@ void SsaoPass::reset_shaders() {
 // the fullscreen quad, screen size, quality, and camera from the RenderContext.
 // The ssao_draws stat bump moved to the call site (the pipeline owns stats).
 void SsaoPass::execute_ssao(const RenderContext& ctx) {
-    const Camera& camera = *ctx.camera;
+    LUMIN_PROFILE_ZONE_N("GL SsaoPass.execute_ssao");
     const int quality = ctx.ssao_quality;
+    const bool use_gtao = quality > 0 && m_ssao.gtaoShader && m_ssao.gtaoShader->IsValid();
+    if (!use_gtao && (!m_ssao.ssaoShader || !m_ssao.ssaoShader->IsValid()))
+        return;
+    const Camera& camera = *ctx.camera;
     // quality 3 = half-res GTAO: render into the 1/2-per-axis FBO (1/4 the fragments),
     // then execute_blur does the depth-aware upsample to full res.
     const bool halfres = (quality == 3) && m_ssao.halfFBO != 0 && m_ssao.upsampleShader &&
@@ -191,7 +206,7 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
     // byte-identical). The half-res GTAO sub-scaling composes on top of this.
     const glm::vec2 screen_size(ctx.internal_w(), ctx.internal_h());
 
-    if (quality > 0 && m_ssao.gtaoShader && m_ssao.gtaoShader->IsValid()) {
+    if (use_gtao) {
         // Render-optimization (ssao-gtao): XeGTAO horizon-slice AO. Reads the SAME
         // view-space G-buffer. High = 3x6 = 18 spp; Low = 2x4 = 8 spp.
         m_ssao.gtaoShader->use();
@@ -231,13 +246,20 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
         m_ssao.ssaoShader->setInt("gPosition", 0);
         m_ssao.ssaoShader->setInt("gNormalMaterial", 1);
         m_ssao.ssaoShader->setInt("u_noiseTexture", 2);
-        for (unsigned int i = 0; i < 64; ++i)
-            m_ssao.ssaoShader->setVec3("u_samples[" + std::to_string(i) + "]", m_ssao.kernel[i]);
+        // One upload of the whole kernel by location; the values are the same as the former
+        // 64 per-element writes. The location resolves once per program generation.
+        const auto& sample_loc = ResolvePassUniformLocations(
+            m_sample_location, *m_ssao.ssaoShader, kSampleUniformNames, QueryUniformLocation);
+        const std::size_t sample_count = std::min<std::size_t>(m_ssao.kernel.size(), 64);
+        if (sample_count != 0) {
+            glUniform3fv(
+                sample_loc[0], static_cast<GLsizei>(sample_count), &m_ssao.kernel.front().x);
+        }
         m_ssao.ssaoShader->setMat4("u_projection", projection);
         m_ssao.ssaoShader->setVec2("u_screenSize", screen_size);
     }
     glBindVertexArray(ctx.screen_quad_vao);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
     glBindVertexArray(0);
     if (halfres)
         glViewport(0,
@@ -248,6 +270,7 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
 }
 
 void SsaoPass::execute_blur(const RenderContext& ctx) {
+    LUMIN_PROFILE_ZONE_N("GL SsaoPass.execute_blur");
     // Half-res GTAO (quality 3): joint-bilateral depth-aware upsample of the half-res
     // AO into the full-res blur target (replaces the box blur; also denoises).
     if (ctx.ssao_quality == 3 && m_ssao.halfFBO != 0 && m_ssao.upsampleShader &&
@@ -274,11 +297,13 @@ void SsaoPass::execute_blur(const RenderContext& ctx) {
         m_ssao.upsampleShader->setVec2(
             "u_halfTexel", glm::vec2(1.0f / (float)m_ssao.halfW, 1.0f / (float)m_ssao.halfH));
         glBindVertexArray(ctx.screen_quad_vao);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
         glBindVertexArray(0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         return;
     }
+    if (!m_ssao.blurShader || !m_ssao.blurShader->IsValid())
+        return;
     glBindFramebuffer(GL_FRAMEBUFFER, m_ssao.blurFBO);
     glClear(GL_COLOR_BUFFER_BIT);
     m_ssao.blurShader->use();
@@ -286,7 +311,7 @@ void SsaoPass::execute_blur(const RenderContext& ctx) {
     glBindTexture(GL_TEXTURE_2D, m_ssao.ssaoColorBuffer);
     m_ssao.blurShader->setInt("u_ssaoInput", 0);
     glBindVertexArray(ctx.screen_quad_vao);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
     glBindVertexArray(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }

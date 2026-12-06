@@ -20,6 +20,37 @@ struct FarLodRegionSdfAssembly;
 } // namespace Luminumbra::World
 
 namespace Luminumbra::World::MarchingCubes {
+// Water cells just outside a square water grid, captured from the adjacent
+// columns so chunks on either side of a border share one corner height. Layout:
+// the west column (x = -1), east column (x = resolution), north row (z = -1),
+// south row (z = resolution), each in grid order, then the corners NW, NE, SW,
+// SE. That is 4 * resolution + 4 cells, far smaller than a padded grid.
+inline constexpr std::size_t kNoWaterRingCell = static_cast<std::size_t>(-1);
+
+constexpr std::size_t WaterRingCellCount(int resolution) {
+    return static_cast<std::size_t>(resolution) * 4u + 4u;
+}
+
+// Ring slot of grid cell (cell_x, cell_z), or kNoWaterRingCell for cells inside
+// the grid or farther than one cell outside it.
+constexpr std::size_t WaterRingIndex(int resolution, int cell_x, int cell_z) {
+    const auto count = static_cast<std::size_t>(resolution);
+    const bool x_inside = cell_x >= 0 && cell_x < resolution;
+    const bool z_inside = cell_z >= 0 && cell_z < resolution;
+    const bool x_outside = cell_x == -1 || cell_x == resolution;
+    const bool z_outside = cell_z == -1 || cell_z == resolution;
+    if (x_outside && z_inside) {
+        return (cell_x < 0 ? 0u : count) + static_cast<std::size_t>(cell_z);
+    }
+    if (x_inside && z_outside) {
+        return (cell_z < 0 ? 2u * count : 3u * count) + static_cast<std::size_t>(cell_x);
+    }
+    if (x_outside && z_outside) {
+        return 4u * count + (cell_z < 0 ? 0u : 2u) + (cell_x < 0 ? 0u : 1u);
+    }
+    return kNoWaterRingCell;
+}
+
 struct TerrainMeshBuildStats {
     std::size_t jobs = 0;
     std::size_t step1_jobs = 0;

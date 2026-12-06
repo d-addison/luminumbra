@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Ratchet strict compiler diagnostics in the client libraries.
+
+The first-party warning policy that CMake applies to a target (-Wall -Wextra
+-Wpedantic, fatal under CI) deliberately leaves the client libraries and their
+rendering tests out, and it never enables -Wshadow, -Wconversion or
+-Wsign-conversion. This checker compiles the changed client translation units,
+and every unit that includes a changed header, with a strict flag set under
+-fsyntax-only, and fails when a unit reports a diagnostic that
+tools/ci/strict_diagnostics_baseline.json does not allow.
+
+Baseline entries are keyed by translation unit, compiler family, the file the
+diagnostic points at and the warning option, with a count. Line numbers are not
+part of the key, so unrelated edits do not churn the baseline. A count above the
+baseline is a new diagnostic. A count below it is a fixed entry: it fails too,
+until `--shrink-only` removes it, so a fix cannot silently regress later.
+`--shrink-only` never adds an entry and never raises a count; `--seed` only
+creates a baseline that does not exist yet.
+
+Only C++ sources, headers and header templates (`Name.h.in`, which configure
+turns into a generated header) are selected, through tools/ci/changed_tus.py's
+dependency scan; other changed paths cannot introduce a diagnostic. Each
+compiler's own compile database is scanned, so a consumer that only one compiler
+builds is kept. A diagnostic in a generated header is attributed to its template.
+Local runs include staged, unstaged and untracked changes; --committed-only
+restricts the diff to commits, as CI does on a clean checkout.
+
+A header selection that the configure provenance cannot prove falls back, in
+changed_tus.select, to every unit. The ratchet does not follow that fallback: it
+analyzes the units whose dependency scan includes a changed input, which is what
+it documents. A selection above --max-pairs compiler-unit pairs is deferred by
+name instead of attempted: it could not finish inside the CI step budget. A
+deferral never passes silently. The first --max-pairs pairs, in path then compiler
+order, are still analyzed, and the run then exits 4 (deferred) because the rest
+was not checked. Run --all (or name units with --tu) for the whole selection. A
+reviewed change may accept one deferral by committing DEFERRAL_OVERRIDE: it names
+the sha256 fingerprint the deferral message prints and a reason, applies to that
+exact selection only, and is logged by the run. Violations in the analyzed subset
+still fail.
+
+Exit status: 0 passed (or a deferral accepted by the committed override), 1 ratchet
+violation, 2 error, 3 time budget exhausted, 4 selection deferred.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+ROOT = Path(__file__).resolve().parents[2]
+_SPEC = importlib.util.spec_from_file_location("_strict_ratchet_changed_tus", ROOT / "tools/ci/changed_tus.py")
+CT = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(CT)
+
+BASELINE = "tools/ci/strict_diagnostics_baseline.json"
+SCHEMA = 1
+# Translation units the ratchet covers: the client library and the client-linked
+# tests. Server, common and simulation units keep the CMake first-party policy.
+SCOPE_PREFIXES = ("src/luminumbra_client/", "test/audio/", "test/client/", "test/performance/",
+                  "test/rendering/", "test/ui/")
+# Diagnostics are attributed to the file they point at, but only first-party
+# files count: third-party headers are not ours to fix.
+OWNED_TOP_LEVELS = ("src", "include", "test", "tools")
+# Header templates configure turns into generated headers (EngineVersion.h.in).
+TEMPLATE_SUFFIX = ".in"
+TEMPLATE_SKIPPED_DIRECTORIES = frozenset({".git", "node_modules", "third_party", "vendor"})
+COMPILERS = ("gcc", "clang")
+DEFAULT_BUDGET_SECONDS = 900
+# Largest diff selection analyzed. A pair costs about 12 CPU-seconds (the whole
+# scope, roughly 590 pairs, takes about an hour at two jobs), so 40 pairs fit the
+# 600 s CI step with room for the dependency scans. Larger selections are deferred.
+DEFAULT_MAX_PAIRS = 40
+DEFERRAL_OVERRIDE = "tools/ci/strict_ratchet_deferral.json"
+JOB_TIMEOUT_SECONDS = CT.CI_JOB_TIMEOUT_SECONDS
+JOB_RESERVE_SECONDS = CT.CI_JOB_RESERVE_SECONDS
+EXIT_VIOLATION, EXIT_ERROR, EXIT_BUDGET, EXIT_DEFERRED = 1, 2, 3, 4
+
+COMMON_FLAGS = ("-Wall", "-Wextra", "-Wpedantic", "-Wunused", "-Wmissing-field-initializers",
+                "-Wshadow", "-Wconversion", "-Wsign-conversion")
+# GCC has no -Wshorten-64-to-32; Clang already enables it through -Wconversion,
+# and naming it keeps the intent explicit.
+COMPILER_FLAGS = {"gcc": (), "clang": ("-Wshorten-64-to-32",)}
+OUTPUT_FLAGS = ("-fsyntax-only", "-fdiagnostics-color=never", "-fdiagnostics-show-option",
+                "-fmessage-length=0")
+CARET_FLAGS = {"gcc": "-fno-diagnostics-show-caret", "clang": "-fno-caret-diagnostics"}
+DIAGNOSTIC = re.compile(r"^(?P<file>.+?):(?P<line>[1-9][0-9]*):(?P<column>[1-9][0-9]*): "
+                        r"(?P<severity>warning|error|fatal error): (?P<message>.*?)"
+                        r"(?: \[-W(?P<option>[A-Za-z0-9_+.=-]+(?:,-W[A-Za-z0-9_+.=-]+)*)\])?$")
+
+
+class Budget(CT.CiBudget):
+    """The shared bounded runner, logging under this tool's name."""
+
+    def log(self, message: str) -> None:
+        print(f"strict ratchet: {message}", file=sys.stderr, flush=True)
+
+
+class RatchetError(ValueError):
+    """Unreadable input, an invalid baseline or a failed compile."""
+
+
+Key = tuple[str, str, str, str]  # translation unit, compiler, diagnostic file, option
+
+
+def in_scope(relative: str) -> bool:
+    return relative.endswith(tuple(CT.SOURCE_SUFFIXES)) and relative.startswith(SCOPE_PREFIXES)
+
+
+def strict_flags(compiler: str) -> list[str]:
+    """The ordered strict set; -Wno-error keeps diagnostics countable, not fatal."""
+    return [*COMMON_FLAGS, *COMPILER_FLAGS[compiler], "-Wno-error", *OUTPUT_FLAGS, CARET_FLAGS[compiler]]
+
+
+def strict_command(entry: dict, compiler: str) -> list[str]:
+    command = CT.replay_arguments(entry)
+    if "-w" in command or "-Wno-everything" in command:
+        raise RatchetError(f"{entry['file']}: a warning-disabled command cannot be ratcheted")
+    return command + strict_flags(compiler)
+
+
+Templates = dict[tuple[str, str], str]  # (directory name, generated header name) -> template path
+
+
+def template_output_name(name: str) -> str | None:
+    """The generated header a header template configures into, else None."""
+    stem = name[:-len(TEMPLATE_SUFFIX)]
+    if name.lower().endswith(TEMPLATE_SUFFIX) and Path(stem).suffix.lower() in CT.HEADER_SUFFIXES:
+        return stem
+    return None
+
+
+def template_key(path: Path) -> tuple[str, str] | None:
+    """Match key of the header a template generates: its directory name and file name.
+
+    The configure step places the generated header under the build tree at a
+    different prefix than the template, so only the trailing components can match.
+    """
+    output = template_output_name(path.name)
+    return (path.parent.name, output) if output else None
+
+
+def find_templates(root: Path) -> Templates:
+    """First-party header templates in the checkout, keyed by the header they generate."""
+    found: Templates = {}
+    for top in OWNED_TOP_LEVELS:
+        for directory, children, files in os.walk(root / top):
+            children[:] = sorted(c for c in children if c not in TEMPLATE_SKIPPED_DIRECTORIES)
+            for name in sorted(files):
+                key = template_key(Path(directory) / name)
+                if key:
+                    found.setdefault(key, (Path(directory) / name).relative_to(root).as_posix())
+    return found
+
+
+def owned_path(root: Path, directory: Path, name: str, templates: Templates | None = None) -> str | None:
+    """Return the checkout-relative path of an owned diagnostic file, else None.
+
+    A diagnostic in a generated header is attributed to its first-party template,
+    so a change to the template is judged by the warnings it causes.
+    """
+    path = Path(os.path.normpath(os.path.join(directory, name)))
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        relative = None
+    if relative is not None and relative.parts[0] in OWNED_TOP_LEVELS:
+        return relative.as_posix()
+    return templates.get((path.parent.name, path.name)) if templates else None
+
+
+def parse_diagnostics(root: Path, directory: Path, output: str,
+                      templates: Templates | None = None) -> tuple[Counter, int, list[str]]:
+    """Return (count per (file, option), ignored third-party count, hard errors).
+
+    Positions are deduplicated, so a header diagnostic reported once per
+    instantiation of the same line counts once. Notes never count.
+    """
+    seen, ignored, errors = set(), 0, []
+    for line in output.splitlines():
+        match = DIAGNOSTIC.fullmatch(line)
+        if not match:
+            continue
+        option = match["option"]
+        # An error without a warning option is a real compile failure. One with an
+        # option is a warning promoted by a -Werror in the database command.
+        if match["severity"] == "fatal error" or (match["severity"] == "error" and not option):
+            errors.append(line)
+            continue
+        # Clang spells promotion `[-Werror,-Wname]`, GCC `[-Werror=name]`. The last
+        # listed option names the warning; drop its -W prefix to match baseline keys.
+        option = (option or "unspecified").split(",")[-1].removeprefix("-W").removeprefix("error=")
+        path = owned_path(root, directory, match["file"], templates)
+        if path is None:
+            ignored += 1
+            continue
+        seen.add((path, int(match["line"]), int(match["column"]), option))
+    return Counter((path, option) for path, _, _, option in seen), ignored, errors
+
+
+def analyze_entry(root: Path, entry: dict, compiler: str,
+                  templates: Templates | None = None) -> tuple[Counter, int]:
+    """Compile one translation unit and return its diagnostics keyed like the baseline."""
+    relative = entry["file"].relative_to(root).as_posix()
+    result = CT.execute(strict_command(entry, compiler), entry["directory"], check=False)
+    counts, ignored, errors = parse_diagnostics(root, entry["directory"], result.stdout + "\n" + result.stderr,
+                                                templates)
+    if errors or result.returncode:
+        detail = "\n".join(errors[:5]) or (result.stderr.strip().splitlines() or ["no output"])[-1]
+        raise RatchetError(f"{compiler} could not compile {relative} (exit {result.returncode}): {detail}")
+    return Counter({(relative, compiler, path, option): count for (path, option), count in counts.items()}), ignored
+
+
+def to_entries(allowed: Counter) -> list[dict]:
+    return [{"tu": tu, "compiler": compiler, "file": path, "option": option, "count": count}
+            for (tu, compiler, path, option), count in sorted(allowed.items())]
+
+
+def serialize(allowed: Counter) -> str:
+    return json.dumps({"schema": SCHEMA, "entries": to_entries(allowed)}, indent=2) + "\n"
+
+
+def parse_baseline(text: str) -> Counter:
+    data = json.loads(text)
+    if (not isinstance(data, dict) or set(data) != {"schema", "entries"}
+            or type(data["schema"]) is not int or data["schema"] != SCHEMA
+            or not isinstance(data["entries"], list)):
+        raise RatchetError("invalid baseline schema")
+    result = Counter()
+    for item in data["entries"]:
+        if (not isinstance(item, dict) or set(item) != {"tu", "compiler", "file", "option", "count"}
+                or not all(isinstance(item[key], str) and item[key]
+                           for key in ("tu", "compiler", "file", "option"))
+                or type(item["count"]) is not int or item["count"] <= 0
+                or item["compiler"] not in COMPILERS or not in_scope(item["tu"])):
+            raise RatchetError(f"invalid baseline entry: {item!r}")
+        key = (item["tu"], item["compiler"], item["file"], item["option"])
+        if key in result:
+            raise RatchetError(f"duplicate baseline entry: {item!r}")
+        result[key] = item["count"]
+    if to_entries(result) != data["entries"]:
+        raise RatchetError("baseline entries must be sorted by tu, compiler, file and option")
+    return result
+
+
+def load_baseline(root: Path, relative: str) -> Counter:
+    path = root / relative
+    if not path.is_file():
+        raise RatchetError(f"missing baseline {relative}")
+    return parse_baseline(path.read_text(encoding="utf-8"))
+
+
+def target_baseline(root: Path, ref: str, relative: str) -> Counter | None:
+    """Return the baseline committed at ref, or None when ref predates it."""
+    resolved = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"],
+                              cwd=root, capture_output=True, text=True, check=False)
+    if resolved.returncode != 0:
+        raise RatchetError(f"unknown target revision: {ref}")
+    commit = resolved.stdout.strip()
+    entry = subprocess.run(["git", "ls-tree", "-z", commit, "--", relative],
+                           cwd=root, capture_output=True, check=False)
+    if entry.returncode != 0:
+        raise RatchetError(f"cannot locate target baseline {ref}:{relative}")
+    if not entry.stdout:
+        return None  # Seeding: the target has no baseline yet.
+    shown = subprocess.run(["git", "show", f"{commit}:{relative}"], cwd=root, capture_output=True, check=False)
+    if shown.returncode != 0:
+        raise RatchetError(f"cannot read target baseline {ref}:{relative}")
+    try:
+        return parse_baseline(shown.stdout.decode("utf-8"))
+    except ValueError as error:
+        raise RatchetError(f"invalid target baseline {ref}:{relative}: {error}") from error
+
+
+def growth(allowed: Counter, target: Counter | None) -> list[str]:
+    """Entries or counts the baseline gained over the target: the file may only shrink."""
+    if target is None:
+        return []
+    return [f"baseline grew {tu} [{compiler}] {path} -W{option} (+{count}); fix the diagnostic instead"
+            for (tu, compiler, path, option), count in sorted((allowed - target).items())]
+
+
+def compare(observed: Counter, allowed: Counter, analyzed: set[tuple[str, str]], root: Path) -> list[str]:
+    """Violations for the analyzed (tu, compiler) pairs and for baseline units that vanished."""
+    errors = []
+    for key, count in sorted(observed.items()):
+        tu, compiler, path, option = key
+        extra = count - allowed.get(key, 0)
+        if extra > 0:
+            errors.append(f"new diagnostic: {tu} [{compiler}] {path} -W{option} (x{extra}: {count} reported, "
+                          f"{allowed.get(key, 0)} allowed); fix it, do not baseline it")
+    for key, count in sorted(allowed.items()):
+        tu, compiler, path, option = key
+        missing = not (root / tu).is_file()
+        if (tu, compiler) in analyzed or missing:
+            left = count - observed.get(key, 0) if not missing else count
+            if left > 0:
+                why = "the translation unit no longer exists" if missing else "fixed"
+                errors.append(f"stale baseline: {tu} [{compiler}] {path} -W{option} (x{left}, {why}); "
+                              f"run tools/ci/strict_ratchet.py --shrink-only")
+    return errors
+
+
+def shrink(allowed: Counter, observed: Counter, analyzed: set[tuple[str, str]], root: Path) -> Counter:
+    """Keep min(allowed, observed) for analyzed units and drop vanished units; add nothing."""
+    result = Counter()
+    for key, count in allowed.items():
+        tu, compiler, _, _ = key
+        if not (root / tu).is_file():
+            continue
+        kept = min(count, observed.get(key, 0)) if (tu, compiler) in analyzed else count
+        if kept > 0:
+            result[key] = kept
+    return result
+
+
+def write_atomic(path: Path, text: str) -> None:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", delete=False, dir=path.parent) as stream:
+        stream.write(text)
+    os.replace(stream.name, path)
+
+
+def budget_seconds(args) -> tuple[float, float | None]:
+    seconds = args.time_budget_seconds
+    if args.job_started_epoch is None:
+        return seconds, None
+    # Setup before this command already used part of the job timeout.
+    used = max(0.0, time.time() - args.job_started_epoch)
+    return max(0.0, min(seconds, JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - used)), used
+
+
+def header_consumers(args, root: Path, budget, label: str, entries: list[dict], headers: set[Path],
+                     templates: set[Path]) -> set[Path]:
+    """Units of one compiler's database that consume a changed header or header template.
+
+    Each compiler is scanned on its own: a unit that only one compiler builds, or
+    that one compiler reaches through different preprocessor branches, still counts.
+    """
+    scans = []
+
+    def scan_runner(function, items, jobs):
+        scans.append(budget.map("scan-" + label, function, items, jobs,
+                                lambda index, entry: CT.unit_name(root, entry, index)))
+        return scans[-1]
+    build = CT.checked_resolve(root / getattr(args, label + "_build_dir"))
+    consumers = set()
+    if headers:
+        selected, info = CT.select(root, entries, headers, args.jobs, build, scan_runner=scan_runner)
+        inputs = {CT.checked_resolve(p) for p in headers}
+        scanned = set().union(*scans[-1]) if scans else set()
+        if info.get("full_selection") and scans and all(p.exists() for p in headers) \
+                and inputs <= scanned:
+            # Unproven configure provenance selects every unit. When every changed
+            # header is a direct dependency of some unit, keep to the units whose own
+            # scan includes a changed input. A deleted header, or one reached only
+            # through a configure copy, keeps the full selection (and its deferral).
+            selected = [entry for entry, scan in zip(entries, scans[-1]) if scan & inputs]
+        consumers |= {e["file"] for e in selected}
+    if templates:
+        # configure_file output lands in the build tree, where the provenance reader
+        # cannot follow the computed paths. A unit consumes a template when its scan
+        # reaches a header generated under the template's name.
+        keys = {template_key(p) for p in templates}
+        scan = scans[-1] if scans else scan_runner(CT.dependencies, entries, args.jobs)
+        consumers |= {entry["file"] for entry, found in zip(entries, scan)
+                      if any((d.parent.name, d.name) in keys for d in found)}
+    return consumers
+
+
+def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> list[tuple[str, dict]]:
+    """Return the (compiler, entry) pairs to analyze, ordered by compiler then path."""
+    scoped = {label: sorted((e for e in entries if in_scope(e["file"].relative_to(root).as_posix())),
+                            key=lambda e: e["file"].as_posix())
+              for label, entries in databases.items()}
+    listed = {e["file"] for entries in scoped.values() for e in entries}
+    chosen = {label: set() for label in scoped}  # per compiler: header consumers
+    if args.all:
+        files = set(listed)
+    elif args.tu:
+        files = {CT.checked_resolve(root / t) for t in args.tu}
+        unknown = sorted(p.relative_to(root).as_posix() for p in files - listed)
+        if unknown:
+            raise RatchetError("not a client translation unit in the compile database: " + ", ".join(unknown))
+    else:
+        # Local runs see the working tree too, so the documented command checks an
+        # edit before it is committed; CI passes --committed-only.
+        worktree = not args.committed_only
+        changed = {p for p in CT.changed_paths(root, args.base_ref, worktree, worktree)
+                   if p.suffix.lower() in CT.SOURCE_SUFFIXES | CT.HEADER_SUFFIXES or template_key(p)}
+        templates = {p for p in changed if template_key(p) and CT.first_party(p.relative_to(root))}
+        changed -= templates
+        sources = {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES and p.is_file()}
+        headers = changed - {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES}
+        orphans = sorted(p.relative_to(root).as_posix() for p in sources - listed
+                         if in_scope(p.relative_to(root).as_posix()))
+        if orphans:
+            raise RatchetError("missing compile database entry (possibly disabled configuration): "
+                               + ", ".join(orphans))
+        files = sources & listed
+        if headers or templates:
+            for label, entries in scoped.items():
+                chosen[label] = header_consumers(args, root, budget, label, entries, headers, templates)
+    return [(label, entry) for label in COMPILERS if label in scoped
+            for entry in scoped[label] if entry["file"] in files or entry["file"] in chosen[label]]
+
+
+def selection_fingerprint(root: Path, units: list[tuple[str, dict]]) -> str:
+    lines = sorted(f"{label} {entry['file'].relative_to(root).as_posix()}" for label, entry in units)
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def bounded_subset(units: list[tuple[str, dict]], limit: int, root: Path) -> list[tuple[str, dict]]:
+    """The first `limit` pairs in path then compiler order, so both compilers are sampled."""
+    ordered = sorted(units, key=lambda unit: (unit[1]["file"].relative_to(root).as_posix(), unit[0]))
+    return ordered[:limit]
+
+
+def accepted_deferral(root: Path, relative: str, fingerprint: str) -> str | None:
+    """The reviewed reason a committed override gives for exactly this selection, else None."""
+    path = root / relative
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise RatchetError(f"invalid deferral override {relative}: {error}") from error
+    if (not isinstance(data, dict) or set(data) != {"schema", "selection", "reason"}
+            or type(data["schema"]) is not int or data["schema"] != SCHEMA
+            or not isinstance(data["selection"], str) or not isinstance(data["reason"], str)
+            or not data["reason"].strip()):
+        raise RatchetError(f"invalid deferral override {relative}: expected schema, selection and reason")
+    return data["reason"].strip() if data["selection"] == fingerprint else None
+
+
+def run(args, root: Path) -> int:
+    budget_total, used = budget_seconds(args)
+    started = time.monotonic()
+    budget = Budget(budget_total, started)
+    CT._ACTIVE_BUDGET = budget
+    summary = {"status": "failed"}
+    try:
+        if used is not None:
+            budget.log(f"{used:.0f}s of the job already used; time budget {budget_total:g}s")
+        if budget_total <= 0:
+            raise CT.BudgetExceeded("the job's own setup used the time left before its timeout")
+        if not 1 <= args.jobs <= 4:
+            raise RatchetError("--jobs must be between 1 and 4")
+        baseline_path = args.baseline
+        if args.seed:
+            if (root / baseline_path).exists():
+                raise RatchetError(f"{baseline_path} exists; --seed only creates a baseline, "
+                                   "use --shrink-only to remove fixed entries")
+            if not args.all:
+                raise RatchetError("--seed analyzes every client translation unit: pass --all")
+            allowed = Counter()
+        else:
+            allowed = load_baseline(root, baseline_path)
+            if args.target:
+                grown = growth(allowed, target_baseline(root, args.target, baseline_path))
+                if grown:
+                    print("\n".join(grown), file=sys.stderr)
+                    return EXIT_VIOLATION
+        databases = {}
+        for label in COMPILERS:
+            directory = getattr(args, label + "_build_dir")
+            if directory is not None:
+                databases[label] = CT.read_database(root, CT.checked_resolve(root / directory))
+                if not databases[label]:
+                    raise RatchetError(f"empty {label} compile database")
+        if not databases:
+            raise RatchetError("pass --gcc-build-dir and/or --clang-build-dir")
+        units = select_units(args, root, budget, databases)
+        budget.log(f"{len(units)} compiler-unit pairs: "
+                   + ", ".join(f"{label} {sum(1 for l, _ in units if l == label)}" for label in databases))
+        deferral = None
+        if len(units) > args.max_pairs and not (args.all or args.tu or args.shrink_only):
+            # The cap bounds the CI step, not the verdict: analyze a deterministic
+            # subset of that size and fail afterwards, so deferral cannot pass silently.
+            deferral = (len(units), selection_fingerprint(root, units))
+            units = bounded_subset(units, args.max_pairs, root)
+            budget.log(f"selection above {args.max_pairs} pairs; analyzing the first {len(units)} "
+                       "in path order and deferring the rest")
+        templates = find_templates(root)
+        results = budget.map("strict", lambda unit: analyze_entry(root, unit[1], unit[0], templates), units,
+                             args.jobs, lambda index, unit: f"{unit[0]}:{CT.unit_name(root, unit[1], index)}")
+        observed, ignored = Counter(), 0
+        for counts, skipped in results:
+            observed.update(counts)
+            ignored += skipped
+        analyzed = {(entry["file"].relative_to(root).as_posix(), label) for label, entry in units}
+        if args.seed:
+            write_atomic(root / baseline_path, serialize(observed))
+            print(f"strict ratchet: seeded {sum(observed.values())} diagnostics in {len(observed)} entries "
+                  f"over {len(analyzed)} compiler-unit pairs")
+            return 0
+        summary.update(analyzed=len(analyzed), diagnostics=sum(observed.values()), ignored_third_party=ignored)
+        if args.shrink_only:
+            shrunk = shrink(allowed, observed, analyzed, root)
+            new = [e for e in compare(observed, allowed, set(), root) if e.startswith("new diagnostic")]
+            write_atomic(root / baseline_path, serialize(shrunk))
+            print(f"strict ratchet: baseline {sum(allowed.values())} -> {sum(shrunk.values())} diagnostics "
+                  f"({len(analyzed)} compiler-unit pairs analyzed)")
+            if new:
+                print("\n".join(new), file=sys.stderr)
+                return EXIT_VIOLATION
+            return 0
+        errors = compare(observed, allowed, analyzed, root)
+        if deferral:
+            selected, fingerprint = deferral
+            summary.update(selected_pairs=selected, max_pairs=args.max_pairs, selection=fingerprint[:16])
+        if errors:
+            print("\n".join(errors), file=sys.stderr)
+            print(f"strict ratchet: {len(errors)} violation(s) over {len(analyzed)} compiler-unit pairs"
+                  + (f" (selection of {deferral[0]} pairs deferred past them)" if deferral else ""),
+                  file=sys.stderr)
+            return EXIT_VIOLATION
+        if deferral:
+            selected, fingerprint = deferral
+            reason = accepted_deferral(root, args.deferral_override, fingerprint)
+            if reason is None:
+                summary["status"] = "deferred"
+                print(f"strict ratchet deferred: the selection is {selected} compiler-unit pairs, above the limit "
+                      f"of {args.max_pairs}. The first {len(analyzed)} pairs in path order passed; the remaining "
+                      f"{selected - len(analyzed)} were NOT analyzed, so the gate fails. Run "
+                      "tools/ci/strict_ratchet.py --all (about an hour at two jobs) or name units with --tu to "
+                      f"check the whole selection. To accept this exact selection, commit {args.deferral_override} "
+                      f'as {{"schema": 1, "selection": "{fingerprint}", "reason": "<why>"}} for review.',
+                      file=sys.stderr)
+                return EXIT_DEFERRED
+            summary["status"] = "deferral_overridden"
+            print(f"strict ratchet: deferral of {selected - len(analyzed)} of {selected} compiler-unit pairs "
+                  f"accepted by the committed override {args.deferral_override} (selection {fingerprint}): "
+                  f"{reason}", file=sys.stderr)
+            print(f"strict ratchet ok with accepted deferral: {len(analyzed)} compiler-unit pairs analyzed, "
+                  f"{sum(observed.values())} baselined diagnostics, {ignored} third-party ignored")
+            return 0
+        print(f"strict ratchet ok: {len(analyzed)} compiler-unit pairs analyzed, "
+              f"{sum(observed.values())} baselined diagnostics, {ignored} third-party ignored")
+        summary["status"] = "passed"
+        return 0
+    except CT.BudgetExceeded as error:
+        print(f"strict ratchet: time budget exhausted: {error}", file=sys.stderr)
+        summary["status"] = "budget_exceeded"
+        return EXIT_BUDGET
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f"strict ratchet: {error}", file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        CT._ACTIVE_BUDGET = None
+        summary["seconds"] = round(time.monotonic() - started, 1)
+        if args.summary_file is not None:
+            try:
+                with args.summary_file.open("a", encoding="utf-8") as stream:
+                    stream.write(f"### Strict diagnostics ratchet\n\nstatus: {summary['status']}; "
+                                 + "; ".join(f"{k} {v}" for k, v in sorted(summary.items()) if k != "status")
+                                 + "\n")
+            except OSError as error:
+                print(f"strict ratchet: summary not written: {error}", file=sys.stderr)
+
+
+def positive_seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number greater than zero: {text!r}")
+    return value
+
+
+def positive_count(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"must be greater than zero: {text!r}")
+    return value
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--baseline", default=BASELINE, help="checkout-relative baseline path")
+    parser.add_argument("--gcc-build-dir", type=Path)
+    parser.add_argument("--clang-build-dir", type=Path)
+    parser.add_argument("--base-ref", default=os.environ.get("LUMINUMBRA_BASE_REF") or "origin/devel")
+    parser.add_argument("--target", help="revision whose committed baseline may not grow")
+    parser.add_argument("--tu", action="append", default=[], help="analyze this translation unit instead of the diff")
+    parser.add_argument("--all", action="store_true", help="analyze every client translation unit")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--shrink-only", action="store_true",
+                       help="drop fixed baseline entries for the analyzed units; never adds an entry")
+    modes.add_argument("--seed", action="store_true",
+                       help="create a baseline that does not exist yet (needs --all)")
+    parser.add_argument("--committed-only", action="store_true",
+                        help="select from commits only; the default also covers staged, unstaged and "
+                             "untracked changes (CI runs on a clean checkout)")
+    parser.add_argument("--max-pairs", type=positive_count, default=DEFAULT_MAX_PAIRS,
+                        help="analyze only this many compiler-unit pairs of a larger diff selection, "
+                             "then fail as deferred unless the committed override accepts the selection")
+    parser.add_argument("--deferral-override", default=DEFERRAL_OVERRIDE,
+                        help="checkout-relative file that accepts one named deferred selection")
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--time-budget-seconds", type=positive_seconds, default=DEFAULT_BUDGET_SECONDS)
+    parser.add_argument("--job-started-epoch", type=positive_seconds)
+    parser.add_argument("--summary-file", type=Path)
+    args = parser.parse_args(argv)
+    if args.all and args.tu:
+        parser.error("--all and --tu are exclusive")
+    try:
+        root = CT.checked_resolve(args.root)
+        for option, value in (("--baseline", args.baseline), ("--deferral-override", args.deferral_override)):
+            PurePosixPath(value)
+            if Path(value).is_absolute() or ".." in Path(value).parts:
+                raise RatchetError(f"{option} must be a checkout-relative path")
+        return run(args, root)
+    except (ValueError, OSError) as error:
+        print(f"strict ratchet: {error}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

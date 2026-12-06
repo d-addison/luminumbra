@@ -1,21 +1,17 @@
 #include "SimulationEventBus.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <iomanip>
+#include <iterator>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
+
+#include <nlohmann/json.hpp>
 
 namespace luminumbra::simulation {
 namespace {
-
-bool event_order_less(const SimulationEvent& lhs, const SimulationEvent& rhs) {
-    if (lhs.tick != rhs.tick) {
-        return lhs.tick < rhs.tick;
-    }
-    if (lhs.lane != rhs.lane) {
-        return lhs.lane < rhs.lane;
-    }
-    return lhs.sequence < rhs.sequence;
-}
 
 void mix_byte(std::uint64_t& hash, unsigned char value) {
     constexpr std::uint64_t fnv_prime = 1099511628211ull;
@@ -24,7 +20,8 @@ void mix_byte(std::uint64_t& hash, unsigned char value) {
 }
 
 void mix_text(std::uint64_t& hash, const std::string& value) {
-    for (const unsigned char byte : value) {
+    for (const char character : value) {
+        const auto byte = static_cast<unsigned char>(character);
         mix_byte(hash, byte);
     }
 }
@@ -36,41 +33,93 @@ std::string event_key(const SimulationEvent& event) {
     return out.str();
 }
 
+std::size_t quoted_size(const std::string& text) {
+    std::size_t bytes = text.size() + 2;
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte == '"' || byte == '\\' || byte == '\b' || byte == '\t' || byte == '\n' ||
+            byte == '\f' || byte == '\r') {
+            ++bytes;
+        } else if (byte < 0x20) {
+            bytes += 5;
+        }
+    }
+    return bytes;
+}
+
 } // namespace
+
+std::string SimulationEvent::canonical_bytes() const {
+    return "{\"tick\":" + std::to_string(tick) + ",\"lane\":" + std::to_string(lane) +
+           ",\"sequence\":" + std::to_string(sequence) +
+           ",\"topic\":" + nlohmann::json(topic).dump() +
+           ",\"payload\":" + nlohmann::json(payload).dump() + '}';
+}
+
+std::size_t SimulationEvent::canonical_size() const {
+    // Count escaping without parsing payload text: event delivery also permits opaque bytes.
+    constexpr std::string_view kFields =
+        "{\"tick\":,\"lane\":,\"sequence\":,\"topic\":,\"payload\":}";
+    return kFields.size() + std::to_string(tick).size() + std::to_string(lane).size() +
+           std::to_string(sequence).size() + quoted_size(topic) + quoted_size(payload);
+}
 
 std::uint64_t OrderedEventBus::publish(std::uint64_t tick,
                                        std::string topic,
                                        std::string payload,
                                        std::int32_t lane) {
+    if (next_sequence_ == std::numeric_limits<std::uint64_t>::max())
+        throw std::overflow_error("Simulation event sequence exhausted");
     const std::uint64_t sequence = next_sequence_++;
-    pending_events_.push_back(SimulationEvent{
-        tick,
-        lane,
-        sequence,
-        std::move(topic),
-        std::move(payload),
-    });
+    pending_events_.push_back({SimulationEvent{
+                                   tick,
+                                   lane,
+                                   sequence,
+                                   std::move(topic),
+                                   std::move(payload),
+                               },
+                               0,
+                               std::nullopt});
+    order_dirty_ = true;
+    const auto& event = pending_events_.back().event;
+    pending_bytes_[event.topic] += event.canonical_size() + 1;
     return sequence;
 }
 
-std::vector<SimulationEvent> OrderedEventBus::drain(std::uint64_t inclusive_tick) {
-    std::stable_sort(pending_events_.begin(), pending_events_.end(), event_order_less);
-
-    std::vector<SimulationEvent> delivered;
-    auto first_future = pending_events_.begin();
-    while (first_future != pending_events_.end() && first_future->tick <= inclusive_tick) {
-        delivered.push_back(*first_future);
-        ++first_future;
+std::vector<SimulationEvent>
+OrderedEventBus::drain(std::uint64_t inclusive_tick,
+                       const std::function<bool()>& continue_delivery) {
+    if (continue_delivery) {
+        return drain(inclusive_tick, [&continue_delivery] { return continue_delivery(); });
     }
-    pending_events_.erase(pending_events_.begin(), first_future);
+    return drain(inclusive_tick, [] { return true; });
+}
 
-    for (const SimulationEvent& event : delivered) {
-        for (const Handler& handler : handlers_) {
-            handler(event);
-        }
+void OrderedEventBus::drain_without_capture(std::uint64_t inclusive_tick,
+                                            const std::function<bool()>& continue_delivery) {
+    if (continue_delivery) {
+        drain_without_capture(inclusive_tick, [&continue_delivery] { return continue_delivery(); });
+        return;
     }
+    drain_without_capture(inclusive_tick, [] { return true; });
+}
 
-    return delivered;
+void OrderedEventBus::sort_pending_if_needed() {
+    if (!order_dirty_) {
+        return;
+    }
+    std::stable_sort(
+        pending_events_.begin(), pending_events_.end(), [this](const auto& lhs, const auto& rhs) {
+            count_work(drain_work_.sort_comparisons, 1);
+            if (lhs.event.tick != rhs.event.tick) {
+                return lhs.event.tick < rhs.event.tick;
+            }
+            if (lhs.event.lane != rhs.event.lane) {
+                return lhs.event.lane < rhs.event.lane;
+            }
+            return lhs.event.sequence < rhs.event.sequence;
+        });
+    order_dirty_ = false;
 }
 
 void OrderedEventBus::subscribe(Handler handler) {
@@ -78,13 +127,44 @@ void OrderedEventBus::subscribe(Handler handler) {
 }
 
 void OrderedEventBus::clear() {
+    order_dirty_ = false;
     pending_events_.clear();
+    pending_batch_size_ = 0;
+    pending_bytes_.clear();
     handlers_.clear();
     next_sequence_ = 0;
 }
 
 std::size_t OrderedEventBus::pending_count() const noexcept {
     return pending_events_.size();
+}
+
+std::size_t OrderedEventBus::pending_bytes(std::string_view topic) const {
+    const auto found = pending_bytes_.find(topic);
+    return found == pending_bytes_.end() ? 0 : found->second;
+}
+
+std::vector<SimulationEvent> OrderedEventBus::pending_events() const {
+    std::vector<SimulationEvent> events;
+    for (const auto& pending : pending_events_)
+        events.push_back(pending.event);
+    std::sort(events.begin(), events.end(), [](const auto& a, const auto& b) {
+        return a.sequence < b.sequence;
+    });
+    return events;
+}
+
+void OrderedEventBus::restore_pending(std::vector<SimulationEvent> events,
+                                      std::uint64_t next_sequence) {
+    order_dirty_ = true;
+    pending_events_.clear();
+    pending_batch_size_ = 0;
+    pending_bytes_.clear();
+    for (auto& event : events) {
+        pending_bytes_[event.topic] += event.canonical_size() + 1;
+        pending_events_.push_back({std::move(event), 0, std::nullopt});
+    }
+    next_sequence_ = next_sequence;
 }
 
 std::vector<SimulationEvent> make_eventbus_order_fixture() {

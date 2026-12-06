@@ -9,6 +9,12 @@ from pathlib import Path, PurePosixPath
 import re
 import struct
 
+from fixture_paths import read_bytes, resolve_reference
+
+
+# Recorded foliage byte hashes retain the historical FNV-1a seed.
+FNV1A64_HISTORICAL_BASIS = 1469598103934665603
+
 
 class Refusal(ValueError):
     pass
@@ -30,7 +36,7 @@ def integer(value):
 
 
 def fnv(data):
-    value = 1469598103934665603
+    value = FNV1A64_HISTORICAL_BASIS
     for byte in data:
         value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
     return value
@@ -44,15 +50,20 @@ def local(root, name, limit):
     require(re.fullmatch(r'[A-Za-z0-9_./-]+', name) is not None,
             "unsafe artifact name")
     root = root.resolve()
-    path = root.joinpath(*relative.parts)
-    require(path.resolve().is_relative_to(root), "escaped artifact")
+    try:
+        path = resolve_reference(root, name)
+    except ValueError as exc:
+        raise Refusal("escaped artifact") from exc
     check = path
     while check != root:
         require(not check.is_symlink() and not (getattr(check.lstat(), "st_file_attributes", 0) & 0x400),
                 "linked artifact")
         check = check.parent
     require(path.is_file() and 0 < path.stat().st_size <= limit, "missing/oversized artifact")
-    return path.read_bytes()
+    try:
+        return read_bytes(root, path, limit=limit)
+    except ValueError as exc:
+        raise Refusal(str(exc)) from exc
 
 
 def expected_view_projection(camera):

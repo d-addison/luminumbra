@@ -4,6 +4,7 @@
 #endif
 
 #include "core/CrashReport.h"
+#include "core/NativeFileOwner.h"
 
 #include <array>
 #include <atomic>
@@ -346,7 +347,9 @@ void HandleFatalSignal(int signo, siginfo_t* info, void* context) {
 
 bool InstallAlternateStack() {
     constexpr std::size_t kAlternateStackBytes = 64 * 1024;
-    static std::unique_ptr<char[]> stack;
+    // Intentionally retain successful storage for the process lifetime: fatal signal
+    // handlers remain installed during static destruction and may still use this stack.
+    static char* stack = nullptr;
     static thread_local bool installed_on_this_thread = false;
     // The server installs once on its entry thread. Keep that ownership even if the
     // thread exits: a different thread must never share its alternate-stack storage.
@@ -365,14 +368,14 @@ bool InstallAlternateStack() {
         }
     }
     stack_t alternate{};
-    alternate.ss_sp = stack ? stack.get() : candidate.get();
+    alternate.ss_sp = stack ? stack : candidate.get();
     alternate.ss_size = kAlternateStackBytes;
     alternate.ss_flags = 0;
     if (::sigaltstack(&alternate, nullptr) != 0) {
         return false;
     }
     if (candidate) {
-        stack = std::move(candidate);
+        stack = candidate.release();
     }
     installed_on_this_thread = true;
     return true;
@@ -630,12 +633,8 @@ bool InstallCrashCapture(const std::filesystem::path& crash_dir, std::string_vie
         return false;
     }
 #endif
+    Luminumbra::Filesystem::NativeFileOwner pending(candidate.target);
     if (!WriteHeader(candidate.target, program_name, pid)) {
-#if defined(_WIN32)
-        CloseHandle(candidate.target);
-#else
-        ::close(candidate.target);
-#endif
         return false;
     }
     std::filesystem::path report = crash_dir / candidate.report.filename();
@@ -650,11 +649,11 @@ bool InstallCrashCapture(const std::filesystem::path& crash_dir, std::string_vie
     SetUnhandledExceptionFilter(&HandleUnhandledException);
 #else
     if (!InstallSignalHandlers()) {
-        ::close(candidate.target);
         return false;
     }
     g_report_fd.store(candidate.target);
 #endif
+    pending.release(); // Published targets remain open for the crash handlers.
     targets[target_count++] = std::move(candidate);
     ReportPathStorage() = std::move(report);
     return true;

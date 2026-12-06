@@ -4,30 +4,28 @@
 
 #include <glad/glad.h>
 
-#include "core/Log.h"
+#include "core/RuntimeScenarioConfig.h"
 #include "core/RuntimeScenarioHarness.h"
-#include "core/scenarios/ScenarioCommon.h"
-#include "luminumbra_common/ai/CreatureSpeciesRegistry.h" //  species base_color -> creature tint
-#include "luminumbra_common/animation/AnimationRuntime.h"
-#include "luminumbra_common/components/CoreComponents.h"
-#include "luminumbra_common/components/InstinctComponents.h"
-#include "luminumbra_common/core/Environment.h"
+#include "luminumbra/core/Types.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/ecs/EntitySnapshot.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
-#include "luminumbra_common/systems/CreatureProcgen.h" //  genome -> body-proportion build
+#include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
-#include "luminumbra_common/systems/WeatherSystem.h"
-#include "luminumbra_common/systems/WindFieldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/SurfaceWorkBudget.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
-#include "rendering/Camera.h"
-#include "rendering/LightningBolt.h"
-#include "rendering/passes/FoliagePass.h"
-#include "rendering/passes/ParticlePass.h"
+#include <cstdint>
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
+#include <string>
+#include <utility>
+#include <vector>
 // lockstep transport seam (engine-generic; ILockstepTransport +
 // LoopbackTransport + LockstepSession). Named SendFrame/TryReceiveFrame to dodge
 // the <windows.h> SendMessage macro (see LockstepSession.h note).
@@ -36,10 +34,7 @@
 // weather/wind state through the REAL EnvironmentalAudioSystem atmosphere model +
 // the AudioPropagationSystem ambience bed and emits the AtmosphereAudio artifact.
 // Client-side dressing only -- no world_hash, no visual-gate dependency.
-#include "audio/AudioPropagationSystem.h"
-#include "audio/EnvironmentalAudioSystem.h"
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,8 +42,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <limits>
-#include <sstream>
 #include <system_error>
 
 namespace Luminumbra::Client::ScenarioHarness {
@@ -71,15 +64,8 @@ struct NetSessionPeerContext {
     Luminumbra::world::GameSession* session = nullptr;
     Luminumbra::Vec3 spawn_anchor{0.0f};
     double fixed_dt = 1.0 / 30.0;
-    // The client peer owns no
-    // independent wind/weather/aether/scent/ecology field state — it renders the
-    // server-authoritative world via `session` and captures only the bare chunk
-    // hash. Those fields are SERVER-side (GameSession::Get*FieldSystem /
-    // ComputeScentSubHash / ai::ComputeEcologySubHash, folded by the server's
-    // ComposeWorldHash). If a client-owned copy of any of them is ever added to
-    // this context, the size assert below fails to compile — forcing a revisit of
-    // the server-authoritative hash boundary before the quantities can diverge.
 };
+
 namespace net_capture_tripwire {
 // Reference layout: the EXACTLY-three members the client peer is allowed to own
 // (a pointer to the server-authoritative session it renders, the hashed-step
@@ -89,7 +75,8 @@ struct ExpectedPeerContextLayout {
     Luminumbra::Vec3 spawn_anchor{0.0f};
     double fixed_dt = 1.0 / 30.0;
 };
-// Same intent for the captured message: tick + the bare-chunk sub-hash set only.
+// The message retains its existing tick and hash slots; composite capture
+// changes the selected quantity without adding independent runtime field state.
 struct ExpectedHashMsgLayout {
     std::uint64_t tick = 0;
     std::string world_hash, terrain, water, entities;
@@ -103,8 +90,8 @@ static_assert(sizeof(NetSessionPeerContext) ==
 static_assert(sizeof(Luminumbra::Net::HashMsg) ==
                   sizeof(net_capture_tripwire::ExpectedHashMsgLayout),
               "Luminumbra::Net::HashMsg shape changed: a composite sub-term "
-              "(wind/weather/aether/scents/ecology) must not be folded into the "
-              "client capture path without revisiting the deferred client fold.");
+              "(wind/weather/aether/scents/ecology) must not be added to the "
+              "client capture path without revisiting the authority capture contract.");
 
 // the client's WORLD-AFFECTING input set is EMPTY today (no gameplay
 // inputs yet). The empty blob still travels the lockstep path -- it is collected
@@ -114,6 +101,12 @@ static_assert(sizeof(Luminumbra::Net::HashMsg) ==
 // render state applied locally each frame, never round-tripped.
 std::vector<std::uint8_t> NetSessionCollectInput(std::uint64_t /*tick*/, void* /*user*/) {
     return {};
+}
+
+const std::string* NetSessionRegionScheduleDigest(void* user) {
+    const auto* ctx = static_cast<NetSessionPeerContext*>(user);
+    return ctx->session->ActiveRegionsEnabled() ? &ctx->session->GetRegionSchedule().digest
+                                                : nullptr;
 }
 
 // Applies the agreed merged input set (empty today) and advances the world by
@@ -138,56 +131,72 @@ bool NetSessionApplyStep(std::uint64_t /*tick*/,
     // then quiesce so the next scheduler decision observes the identical settled
     // state on both peers. The streaming anchor is the spawn point -- NOT the
     // client camera -- so render-side look can never alter the hashed world.
-    physics_system->update(static_cast<float>(ctx->fixed_dt));
-    const std::uint32_t ran = ctx->session->TickSimulation(ctx->fixed_dt);
+    // This driver has the same zero-avatar roster as its CLI replay boot.
+    if (!ctx->session->SetHostSimulationAnchors({}) ||
+        !ctx->session->PrepareSimulationCollisions(ctx->session->GetSimulationTickCount() + 1)) {
+        return false; // No physics or session tick is consumed on refusal.
+    }
+    if (!ctx->session->SimulationHostIntegrationEnabled()) {
+        physics_system->update(static_cast<float>(ctx->fixed_dt));
+    }
+    const std::uint32_t ran =
+        ctx->session->TickSimulation(ctx->fixed_dt, /*defer_water_authority=*/true);
     world_system->update(ctx->session->GetRegistry(), ctx->spawn_anchor, physics_system);
     world_system->wait_for_streaming_jobs();
+    // Water ran in update(); publish its ownership once the tick's last writer has finished.
+    world_system->sync_water_authority();
     return ran == 1;
 }
 
-// Captures this peer's CLIENT-PATH hashes (the BARE streamed-chunk world_hash +
-// terrain/water/entities sub-hashes) over the live streamed-chunk snapshot.
-//
-// This is not the same quantity as ServerWorldRunner::ComputeWorldHashAndSubHashes.
-// The server COMPOSITE world_hash ComposeWorldHash-folds five MORE
-// server-authoritative sub-terms on top of the chunk hash —
-// wind|weather|aether|scents|ecology — none of which the client owns independent
-// state for (those fields live on the server-authoritative session; the client
-// renders the server's world). So the client deliberately pins the bare chunk hash
-// (its own deterministic value, 5b316f81a0c72a71), and the NetworkedSession oracle
-// is host==client over THIS client quantity on both peers (both compute the same
-// bare hash) — directly comparable, not the composite. Wiring the client to fold
-// the full canonical quantity belongs to the server-authoritative boundary. The static_assert
-// below keeps that boundary honest: it fails to compile if a client-owned wind/weather/
-// aether/scent/ecology field is ever added to this capture context without
-// revisiting the fold decision.
+// Preserve the scenario artifact's established streamed quantity and gate pin.
 void NetSessionCaptureHashes(std::uint64_t tick, Luminumbra::Net::HashMsg& out, void* user) {
     auto* ctx = static_cast<NetSessionPeerContext*>(user);
-    out.tick = tick;
     if (!ctx || !ctx->session || !ctx->session->GetWorldSystem()) {
-        return;
+        throw Luminumbra::Persistence::AuthorityCaptureRefused();
     }
-    auto* world_system = ctx->session->GetWorldSystem();
-    world_system->wait_for_streaming_jobs();
-
-    Luminumbra::WorldStreamingState state;
-    for (const auto& chunk : world_system->snapshot_streamed_chunks()) {
-        state.insert_chunk(chunk);
-    }
-    Luminumbra::Persistence::WorldSaveService service;
-    out.world_hash = service.world_hash(state);
-
-    // Terrain/water authority only here (no streamed game entities), so the
-    // entities sub-hash is the stable checksum of the EMPTY canonical ECS
-    // snapshot -- present (not blank) so an entity-bearing world reports an
-    // entity-section divergence rather than a silent gap. Same as the server.
     const std::string empty_entities = Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
         Luminumbra::Ecs::EntityRegistrySnapshot{});
-    const Luminumbra::Persistence::WorldStreamingStateSubHashes sub =
-        Luminumbra::Persistence::ComputeWorldStreamingStateSubHashes(state, empty_entities);
-    out.terrain = sub.terrain;
-    out.water = sub.water;
-    out.entities = sub.entities;
+    const auto result = ctx->session->CaptureAuthorityHashes(
+        empty_entities,
+        Luminumbra::Persistence::AuthorityCaptureParts::StreamedAndSubHashes,
+        Luminumbra::Persistence::AuthoritySubHashMask::Terrain |
+            Luminumbra::Persistence::AuthoritySubHashMask::Water |
+            Luminumbra::Persistence::AuthoritySubHashMask::Entities);
+    if (!result.capture) {
+        throw Luminumbra::Persistence::AuthorityCaptureRefused();
+    }
+    out.tick = tick;
+    out.world_hash = result.capture->streamed;
+    out.terrain = result.capture->sub.terrain;
+    out.water = result.capture->sub.water;
+    out.entities = result.capture->sub.entities;
+}
+
+// Lockstep recordings capture the canonical composite quantity used by playback.
+// Both callbacks use the checked GameSession authority capture implementation.
+void NetSessionCaptureAuthorityHashes(std::uint64_t tick,
+                                      Luminumbra::Net::HashMsg& out,
+                                      void* user) {
+    auto* ctx = static_cast<NetSessionPeerContext*>(user);
+    if (!ctx || !ctx->session || !ctx->session->GetWorldSystem()) {
+        throw Luminumbra::Persistence::AuthorityCaptureRefused();
+    }
+    const std::string empty_entities = Luminumbra::Ecs::SerializeEntityRegistrySnapshotJson(
+        Luminumbra::Ecs::EntityRegistrySnapshot{});
+    const auto result = ctx->session->CaptureAuthorityHashes(
+        empty_entities,
+        Luminumbra::Persistence::AuthorityCaptureParts::All,
+        Luminumbra::Persistence::AuthoritySubHashMask::Terrain |
+            Luminumbra::Persistence::AuthoritySubHashMask::Water |
+            Luminumbra::Persistence::AuthoritySubHashMask::Entities);
+    if (!result.capture) {
+        throw Luminumbra::Persistence::AuthorityCaptureRefused();
+    }
+    out.tick = tick;
+    out.world_hash = result.capture->composite;
+    out.terrain = result.capture->sub.terrain;
+    out.water = result.capture->sub.water;
+    out.entities = result.capture->sub.entities;
 }
 
 } // namespace
@@ -208,6 +217,7 @@ struct NetworkedSessionDriver::Impl {
     NetSessionPeerContext client_ctx;
 
     NetworkedSessionDriver::Config config;
+    std::uint64_t preparation_retries = 0;
 
     // Telemetry for the artifact.
     std::uint64_t hash_exchanges = 0;    // cadence ticks where hashes compared
@@ -235,8 +245,17 @@ NetworkedSessionDriver::~NetworkedSessionDriver() {
 
 bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_session,
                                    const Config& config) {
+    if (!World::SurfaceRadiiSupported(config.surface_radius, config.collision_radius)) {
+        m_failure_reason = "surface_radius_unsupported";
+        return false;
+    }
     if (!client_session) {
         m_failure_reason = "client_session_null";
+        return false;
+    }
+    if (client_session->GetSimulationTickCount() != 0 ||
+        client_session->PresetContentHash().empty()) {
+        m_failure_reason = "client_boot_not_fresh";
         return false;
     }
     m_impl->config = config;
@@ -249,14 +268,11 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     m_impl->host_session = std::make_unique<Luminumbra::world::GameSession>();
     m_impl->host_session->SetJobSystem(&m_impl->host_job_system);
     m_impl->host_session->SetRootPath(config.root_path);
-    auto systems_path = std::filesystem::path(config.root_path) / "data/common/systems.json";
-    std::error_code systems_error;
-    if (!std::filesystem::exists(systems_path, systems_error))
-        systems_path = std::filesystem::path("data/common/systems.json");
+    m_impl->host_session->SetSaveRootPath(client_session->GetSaveRootPath());
     m_impl->host_session->ApplySystemConfig(
         config.systems_config_override
             ? *config.systems_config_override
-            : luminumbra::core::SystemConfig::LoadFromFile(systems_path.string()));
+            : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(config.root_path));
     if (!m_impl->host_session->CreateWorld(
             "Networked Host",
             std::to_string(config.seed),
@@ -275,10 +291,11 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
         m_failure_reason = "host_world_systems_missing";
         return false;
     }
+    host_ws->debug_set_streaming_radius_cap(config.test_streaming_radius_cap);
     m_spawn_anchor = m_impl->host_session->GetMetadata().spawnPoint;
-    if (!host_ws->EnsureSurfaceReadyNear(
-            m_spawn_anchor, host_phys, config.surface_radius, config.collision_radius)) {
-        m_failure_reason = "host_surface_not_ready";
+    if (!m_impl->host_session->PrepareInitialSimulation(config.surface_radius,
+                                                        config.collision_radius)) {
+        m_failure_reason = "host_initial_simulation_not_ready";
         return false;
     }
 
@@ -295,23 +312,37 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     Luminumbra::Net::LockstepHooks hooks_template;
     hooks_template.collect_local_input = &NetSessionCollectInput;
     hooks_template.apply_and_step = &NetSessionApplyStep;
-    hooks_template.capture_hashes = &NetSessionCaptureHashes;
+    hooks_template.capture_hashes = &NetSessionCaptureAuthorityHashes;
+    hooks_template.region_schedule_digest = &NetSessionRegionScheduleDigest;
 
     Luminumbra::Net::LockstepConfig host_cfg;
-    host_cfg.seed = config.seed;
-    host_cfg.preset = config.preset;
+    host_cfg.seed = m_impl->host_session->GetMetadata().resolvedSeed;
+    host_cfg.preset = m_impl->host_session->GetMetadata().worldType;
     host_cfg.tick_rate_hz = 30;
     host_cfg.local_client_id = 0;
     host_cfg.peer_client_id = 1;
     // This driver steps one authoritative host; its client renders that host's state.
     host_cfg.system_config_identity = m_impl->host_session->SystemConfigIdentity();
     host_cfg.preset_content_hash = m_impl->host_session->PresetContentHash();
+    host_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
+        Luminumbra::Replay::CaptureReplayHeader(
+            *m_impl->host_session,
+            static_cast<std::uint32_t>(config.surface_radius),
+            static_cast<std::uint32_t>(config.collision_radius)));
     host_cfg.hash_cadence_ticks = config.hash_cadence_ticks;
     Luminumbra::Net::LockstepConfig client_cfg = host_cfg;
     client_cfg.local_client_id = 1;
     client_cfg.peer_client_id = 0;
+    client_cfg.seed = client_session->GetMetadata().resolvedSeed;
+    client_cfg.preset = client_session->GetMetadata().worldType;
     client_cfg.system_config_identity = client_session->SystemConfigIdentity();
     client_cfg.preset_content_hash = client_session->PresetContentHash();
+
+    client_cfg.replay_header = std::make_shared<const Luminumbra::Replay::ReplayHeader>(
+        Luminumbra::Replay::CaptureReplayHeader(
+            *client_session,
+            static_cast<std::uint32_t>(config.surface_radius),
+            static_cast<std::uint32_t>(config.collision_radius)));
 
     Luminumbra::Net::LockstepHooks host_hooks = hooks_template;
     host_hooks.user = &m_impl->host_ctx;
@@ -322,28 +353,22 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
         host_cfg, m_impl->host_transport.get(), host_hooks);
     m_impl->client = std::make_unique<Luminumbra::Net::LockstepSession>(
         client_cfg, m_impl->client_transport.get(), client_hooks);
+    m_impl->host->SetDumpPath(Luminumbra::Filesystem::GenericPathString(
+        m_impl->host_session->GetWorldSaveDir() / "desync.lrec1"));
+    m_impl->client->SetDumpPath(Luminumbra::Filesystem::GenericPathString(
+        client_session->GetWorldSaveDir() / "desync.lrec1"));
+    // Both sessions own bounded disk replay recorders, including the scenario
+    // path; late desyncs populate their existing status.dump_path automatically.
 
     // Handshake: queue both Hellos first, then complete both ends (single-process
     // driver order, exactly as RunLockstepLoopback does).
     {
-        Luminumbra::Net::HelloMsg ch;
-        ch.seed = config.seed;
-        ch.preset = config.preset;
-        ch.tick_rate_hz = 30;
-        ch.client_id = 1;
-        ch.system_config_identity = client_cfg.system_config_identity;
-        ch.preset_content_hash = client_cfg.preset_content_hash;
+        const auto ch = Luminumbra::Net::MakeLockstepHello(client_cfg);
         if (!m_impl->client_transport->SendFrame(Luminumbra::Net::EncodeHello(ch))) {
             m_failure_reason = "handshake_failed";
             return false;
         }
-        Luminumbra::Net::HelloMsg hh;
-        hh.seed = config.seed;
-        hh.preset = config.preset;
-        hh.tick_rate_hz = 30;
-        hh.client_id = 0;
-        hh.system_config_identity = host_cfg.system_config_identity;
-        hh.preset_content_hash = host_cfg.preset_content_hash;
+        const auto hh = Luminumbra::Net::MakeLockstepHello(host_cfg);
         if (!m_impl->host_transport->SendFrame(Luminumbra::Net::EncodeHello(hh))) {
             m_failure_reason = "handshake_failed";
             return false;
@@ -353,6 +378,12 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
         m_failure_reason = "handshake_failed";
         return false;
     }
+    // Match the runner's zero-avatar authority roster before tick preparation.
+    // An explicitly empty replicated set suppresses the local spawn anchor;
+    // leaving it absent would schedule different regions on replay. Wait for
+    // successful admission so a refusal preserves the caller's anchor selection.
+    m_impl->host_session->SetReplicatedSimulationAnchors({});
+    client_session->SetReplicatedSimulationAnchors({});
     return true;
 }
 
@@ -361,6 +392,36 @@ bool NetworkedSessionDriver::StepAgreedTick() {
         return false;
     }
     const std::uint64_t budget = m_impl->config.budget_ticks;
+    // apply_and_step(false) is terminal in lockstep. Preflight both worlds before
+    // either peer consumes inputs, so resource refusal waits for the next frame.
+    // The hook reuses this tick's publication and cannot spend the budget twice.
+    bool retry = false;
+    for (auto* ctx : {&m_impl->host_ctx, &m_impl->client_ctx}) {
+        const bool prepared =
+            !ctx->session->GetRegionSchedulerFault() &&
+            ctx->session->SetHostSimulationAnchors({}) &&
+            ctx->session->PrepareSimulationCollisions(ctx->session->GetSimulationTickCount() + 1);
+        if (ctx->session->GetRegionSchedulerFault()) {
+            m_failure_reason = "region_preparation_fault";
+            m_finished = true;
+            return false;
+        }
+        if (!prepared) {
+            retry = true; // Still inspect the other peer for terminal faults.
+        }
+    }
+    if (retry) {
+        // Run-wide retries cannot exceed the requested tick budget, even when
+        // preparation refuses before the bounded pump can consume any input.
+        const std::uint64_t max_preparation_retries = budget;
+        if (m_impl->preparation_retries < max_preparation_retries) {
+            ++m_impl->preparation_retries;
+            return true;
+        }
+        m_failure_reason = "region_preparation_stalled_at_tick_" + std::to_string(m_agreed_ticks);
+        m_finished = true;
+        return false;
+    }
 
     // Pump both peers until BOTH advance one more agreed tick (or terminate). The
     // loopback is in-process, so a bounded pump count is enough; a runaway is
@@ -419,26 +480,46 @@ void NetworkedSessionDriver::Disconnect() {
     if (m_impl->client) {
         m_impl->client->Disconnect();
     }
-    m_disconnected = true;
-    // A clean Bye on both ends with no desync == clean shutdown.
-    if (!m_desynced) {
-        m_impl->clean_disconnect = true;
+    const auto host_status =
+        m_impl->host ? m_impl->host->Status() : Luminumbra::Net::LockstepStatus{};
+    const auto client_status =
+        m_impl->client ? m_impl->client->Status() : Luminumbra::Net::LockstepStatus{};
+    if (host_status.desynced || client_status.desynced) {
+        m_desynced = true;
+        m_failure_reason =
+            "desync_tick_" + std::to_string(host_status.desynced ? host_status.desync_tick
+                                                                 : client_status.desync_tick);
     }
+    // Disconnect may yield while queued checkpoints drain. Keep continuation
+    // available and never advertise a clean shutdown before both ends terminate.
+    m_disconnected = (!m_impl->host || host_status.peer_disconnected) &&
+                     (!m_impl->client || client_status.peer_disconnected);
+    m_impl->clean_disconnect = m_impl->host && m_impl->client && m_disconnected && !m_desynced;
 }
 
 bool NetworkedSessionDriver::WriteArtifact(const std::filesystem::path& artifact_dir,
                                            double duration_seconds) {
+    // Refresh closure and late checkpoint status before evaluating the artifact.
+    Disconnect();
     // Settle both worlds and capture the final hashes for the equality assert.
     std::string host_hash;
     std::string client_hash;
     if (m_impl->host_session && m_impl->host_session->GetWorldSystem() &&
         m_impl->client_ctx.session && m_impl->client_ctx.session->GetWorldSystem()) {
         Luminumbra::Net::HashMsg hm;
-        NetSessionCaptureHashes(m_agreed_ticks, hm, &m_impl->host_ctx);
-        host_hash = hm.world_hash;
+        try {
+            NetSessionCaptureHashes(m_agreed_ticks, hm, &m_impl->host_ctx);
+            host_hash = hm.world_hash;
+        } catch (const Luminumbra::Persistence::AuthorityCaptureRefused&) {
+            host_hash.clear();
+        }
         Luminumbra::Net::HashMsg cm;
-        NetSessionCaptureHashes(m_agreed_ticks, cm, &m_impl->client_ctx);
-        client_hash = cm.world_hash;
+        try {
+            NetSessionCaptureHashes(m_agreed_ticks, cm, &m_impl->client_ctx);
+            client_hash = cm.world_hash;
+        } catch (const Luminumbra::Persistence::AuthorityCaptureRefused&) {
+            client_hash.clear();
+        }
     }
     m_impl->last_world_hash = host_hash;
 
@@ -450,12 +531,14 @@ bool NetworkedSessionDriver::WriteArtifact(const std::filesystem::path& artifact
     const bool end_hashes_equal = !host_hash.empty() && host_hash == client_hash;
     const bool reached_budget = host_status.agreed_tick == m_impl->config.budget_ticks &&
                                 client_status.agreed_tick == m_impl->config.budget_ticks;
-    const bool passed = m_failure_reason.empty() && !m_desynced && reached_budget &&
-                        end_hashes_equal && m_impl->clean_disconnect;
+    const bool passed = m_failure_reason.empty() && !m_desynced && host_status.peer_disconnected &&
+                        client_status.peer_disconnected && !host_status.desynced &&
+                        !client_status.desynced && reached_budget && end_hashes_equal &&
+                        m_impl->clean_disconnect;
 
     const GLDebugRuntimeStats gl_debug = CurrentGLDebugRuntimeStats();
 
-    nlohmann::json artifact{
+    const nlohmann::json artifact{
         {"schema", "luminumbra.networked_session.v1"},
         {"generated_by", "luminumbra_client_qa_app --scenario networked_session_smoke ()"},
         {"preset", m_impl->config.preset},

@@ -1,16 +1,24 @@
 #include "BoundedConsoleSink.h"
+#include "NativeFileOwner.h"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
+
+#include <spdlog/common.h>
+#include <spdlog/details/log_msg.h>
 
 #ifdef _WIN32
+#include <algorithm>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -21,7 +29,9 @@
 #else
 #include <cerrno>
 #include <csignal>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 #endif
 
@@ -53,11 +63,8 @@ constexpr std::string_view kTruncationMarker = "...[truncated]\n";
 
 class HandleOutput final : public ConsoleOutput {
 public:
-    explicit HandleOutput(HANDLE handle)
-        : m_handle(handle) {}
-    ~HandleOutput() override {
-        CloseHandle(m_handle);
-    }
+    explicit HandleOutput(Luminumbra::Filesystem::NativeFileOwner&& handle) noexcept
+        : m_handle(std::move(handle)) {}
 
     HandleOutput(const HandleOutput&) = delete;
     HandleOutput& operator=(const HandleOutput&) = delete;
@@ -68,7 +75,7 @@ public:
             DWORD written = 0;
             // ERROR_BROKEN_PIPE, ERROR_INVALID_HANDLE and any other failure are
             // treated as a dead destination.
-            if (!WriteFile(m_handle, data, chunk, &written, nullptr) || written == 0) {
+            if (!WriteFile(m_handle.get(), data, chunk, &written, nullptr) || written == 0) {
                 return Status::Dead;
             }
             data += written;
@@ -78,26 +85,23 @@ public:
     }
 
 private:
-    HANDLE m_handle;
+    Luminumbra::Filesystem::NativeFileOwner m_handle;
 };
 
 #else
 
 class FdOutput final : public ConsoleOutput {
 public:
-    FdOutput(int fd, FileDescriptorWriteFn write_fn)
-        : m_fd(fd)
+    FdOutput(Luminumbra::Filesystem::NativeFileOwner&& fd, FileDescriptorWriteFn write_fn) noexcept
+        : m_fd(std::move(fd))
         , m_write(write_fn) {}
-    ~FdOutput() override {
-        ::close(m_fd);
-    }
 
     FdOutput(const FdOutput&) = delete;
     FdOutput& operator=(const FdOutput&) = delete;
 
     Status write(const char* data, std::size_t length) override {
         while (length > 0) {
-            const ssize_t written = m_write(m_fd, data, length);
+            const ssize_t written = m_write(m_fd.get(), data, length);
             if (written < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -120,7 +124,7 @@ public:
     }
 
 private:
-    int m_fd;
+    Luminumbra::Filesystem::NativeFileOwner m_fd;
     FileDescriptorWriteFn m_write;
 };
 
@@ -177,7 +181,7 @@ void BoundedConsoleSink::sink_it_(const spdlog::details::log_msg& msg) {
         line.assign(formatted.data(), formatted.size());
     }
 
-    std::lock_guard<std::mutex> lock(m_state->mu);
+    const std::lock_guard<std::mutex> lock(m_state->mu);
     if (m_state->dead || m_state->queue.size() >= m_state->limits.max_messages ||
         m_state->queued_bytes + line.size() > m_state->limits.max_queued_bytes) {
         m_state->dropped.fetch_add(1, std::memory_order_relaxed);
@@ -192,7 +196,7 @@ void BoundedConsoleSink::flush_() {
     // Nothing is buffered outside the queue, and the writer owns delivery, so
     // there is no I/O to perform. Taking the lock only orders this call with
     // queue updates.
-    std::lock_guard<std::mutex> lock(m_state->mu);
+    const std::lock_guard<std::mutex> lock(m_state->mu);
 }
 
 void BoundedConsoleSink::RunWriter(const std::shared_ptr<State>& state) {
@@ -273,8 +277,16 @@ std::shared_ptr<ConsoleOutput> BoundedConsoleSink::MakeStdoutOutput() {
                          DUPLICATE_SAME_ACCESS)) {
         return nullptr;
     }
-    return std::make_shared<HandleOutput>(duplicate);
+    Luminumbra::Filesystem::NativeFileOwner retained(duplicate);
+    return std::make_shared<HandleOutput>(std::move(retained));
 #else
+    IgnoreDefaultSigpipe();
+    return MakeFileDescriptorOutput(STDOUT_FILENO);
+#endif
+}
+
+#ifndef _WIN32
+void BoundedConsoleSink::IgnoreDefaultSigpipe() {
     // A write to a pipe whose reader has exited raises SIGPIPE, which terminates
     // the process by default. Only the default disposition is changed; a handler
     // the host application installed is left alone.
@@ -282,18 +294,15 @@ std::shared_ptr<ConsoleOutput> BoundedConsoleSink::MakeStdoutOutput() {
     if (sigaction(SIGPIPE, nullptr, &current) == 0 && current.sa_handler == SIG_DFL) {
         std::signal(SIGPIPE, SIG_IGN);
     }
-    return MakeFileDescriptorOutput(STDOUT_FILENO);
-#endif
 }
 
-#ifndef _WIN32
 std::shared_ptr<ConsoleOutput>
 BoundedConsoleSink::MakeFileDescriptorOutput(int fd, FileDescriptorWriteFn write_fn) {
-    const int duplicate = ::dup(fd);
-    if (duplicate < 0) {
+    Luminumbra::Filesystem::NativeFileOwner retained(::dup(fd));
+    if (retained.get() < 0) {
         return nullptr;
     }
-    return std::make_shared<FdOutput>(duplicate, write_fn);
+    return std::make_shared<FdOutput>(std::move(retained), write_fn);
 }
 #endif
 

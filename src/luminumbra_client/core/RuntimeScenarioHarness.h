@@ -77,12 +77,33 @@ void ApplyWaterVisualCamera(Luminumbra::Rendering::Camera* camera,
 void ApplyWaterReflectionCamera(Luminumbra::Rendering::Camera* camera,
                                 const WaterVisualCameraTarget& target);
 
+// Bottom-up geometry evidence from the same completed frame as RGB. Reversed-Z
+// depth == 0 is clear sky; surviving transparent water fragments are non-sky.
+// Bounded to 4096 x 4096 pixels (16 MiB for the mask).
+struct SkyPixelMask {
+    int width = 0;
+    int height = 0;
+    std::vector<unsigned char> pixels;
+    bool valid_for(int image_width, int image_height) const;
+};
+
+SkyPixelMask BuildSkyPixelMask(const std::vector<float>& depth,
+                               int width,
+                               int height,
+                               const std::vector<unsigned char>& water_coverage = {});
+// Refuse incomplete or mismatched evidence rather than reporting zero defects.
+void ValidateScenarioPixelBuffers(const std::vector<unsigned char>& pixels,
+                                  const SkyPixelMask& sky_mask,
+                                  int width,
+                                  int height);
+
 struct ScreenshotPixelStats {
     int width = 0;
     int height = 0;
     std::uint64_t roi_pixels = 0;
     std::uint64_t water_like_pixels = 0;
     std::uint64_t dark_pixels = 0;
+    // Legacy name: all clear-depth sky pixels in the unchanged ROI.
     std::uint64_t bright_sky_like_pixels = 0;
     double water_like_ratio = 0.0;
 };
@@ -91,17 +112,16 @@ struct LodHolePixelStats {
     int width = 0;
     int height = 0;
     std::uint64_t roi_pixels = 0;
+    // Legacy colour bucket names: each now counts clear-depth sky in the ROI.
     std::uint64_t dark_void_pixels = 0;
     std::uint64_t near_black_pixels = 0;
     std::uint64_t background_blue_pixels = 0;
     double dark_void_ratio = 0.0;
     double near_black_ratio = 0.0;
     double background_blue_ratio = 0.0;
-    // Connected components (8-connectivity) of void (RGB <= 10) ROI pixels
-    // with at least kMinNearBlackClusterPx pixels. Narrow LOD seam crack
-    // slivers form connected runs of pure-black hole pixels even when the
-    // total near-black ratio stays below the area threshold, so the seam
-    // gate enforces the cluster count directly.
+    // Connected components (8-connectivity) of clear-depth sky ROI pixels
+    // with at least kMinNearBlackClusterPx pixels. The seam gate enforces
+    // this count even when the total uncovered ratio stays below its budget.
     std::uint64_t near_black_cluster_count = 0;
     std::uint64_t largest_near_black_cluster_px = 0;
 };
@@ -157,7 +177,15 @@ struct WaterCausticsSample {
     double texture_mean_abs_delta = -1.0;
 };
 
-WaterCausticsSample SampleBackbufferWaterLuminance(int width, int height, double elapsed_seconds);
+WaterCausticsSample AnalyzeWaterLuminance(const std::vector<unsigned char>& pixels,
+                                          const SkyPixelMask& sky_mask,
+                                          int width,
+                                          int height,
+                                          double elapsed_seconds);
+WaterCausticsSample SampleBackbufferWaterLuminance(const SkyPixelMask& sky_mask,
+                                                   int width,
+                                                   int height,
+                                                   double elapsed_seconds);
 
 // Reads back the generated caustics texture (RGBA8) and computes the mean
 // absolute per-channel delta against `previous_texels` (when non-empty),
@@ -182,6 +210,7 @@ struct WaterReflectionStats {
 };
 
 WaterReflectionStats AnalyzeWaterReflection(const std::vector<unsigned char>& pixels,
+                                            const SkyPixelMask& sky_mask,
                                             int width,
                                             int height,
                                             const Luminumbra::Vec3& sky_reference);
@@ -294,6 +323,8 @@ void WriteSkyboxVisualAnalysis(
 // streak structure (horizontal luminance gradient energy, since vertical
 // streaks create high-frequency variation across columns).
 struct WeatherPixelStats {
+    // Resolved render inputs captured with these pixels; diagnostic JSON only.
+    nlohmann::json atmosphere = nlohmann::json::object();
     int width = 0;
     int height = 0;
     std::uint64_t sky_roi_pixels = 0;
@@ -556,6 +587,8 @@ void WritePrecipitationAnalysis(
 // generic emissive-material night check with an honest fallback when no
 // emissive registry material is discoverable in a surface capture.
 struct TimeOfDayPixelStats {
+    // Resolved render inputs captured with these pixels; diagnostic JSON only.
+    nlohmann::json atmosphere = nlohmann::json::object();
     int width = 0;
     int height = 0;
     double frame_mean_luminance = 0.0;
@@ -690,21 +723,31 @@ void WriteTimeOfDaySweepAnalysis(
     const TimeOfDayPixelStats& emissive_stats,
     const Luminumbra::Rendering::RenderPipeline::RenderPassFrameStats& render_pass);
 
-ScreenshotPixelStats
-AnalyzeScreenshotPixels(const std::vector<unsigned char>& pixels, int width, int height);
-LodHolePixelStats
-AnalyzeLodHolePixels(const std::vector<unsigned char>& pixels, int width, int height);
-MaterialPixelStats
-AnalyzeMaterialPixels(const std::vector<unsigned char>& pixels, int width, int height);
+ScreenshotPixelStats AnalyzeScreenshotPixels(const std::vector<unsigned char>& pixels,
+                                             const SkyPixelMask& sky_mask,
+                                             int width,
+                                             int height);
+LodHolePixelStats AnalyzeLodHolePixels(const std::vector<unsigned char>& pixels,
+                                       const SkyPixelMask& sky_mask,
+                                       int width,
+                                       int height);
+MaterialPixelStats AnalyzeMaterialPixels(const std::vector<unsigned char>& pixels,
+                                         const SkyPixelMask& sky_mask,
+                                         int width,
+                                         int height);
 
+// Statistics require matching completed-frame geometry evidence.
 bool WriteBackbufferPpm(const std::filesystem::path& path,
                         int width,
                         int height,
                         ScreenshotPixelStats* out_stats = nullptr,
-                        LodHolePixelStats* out_lod_hole_stats = nullptr);
+                        LodHolePixelStats* out_lod_hole_stats = nullptr,
+                        const SkyPixelMask* sky_mask = nullptr);
 
-std::vector<unsigned char>
-BuildMaterialHeatmap(const std::vector<unsigned char>& pixels, int width, int height);
+std::vector<unsigned char> BuildMaterialHeatmap(const std::vector<unsigned char>& pixels,
+                                                const SkyPixelMask& sky_mask,
+                                                int width,
+                                                int height);
 
 nlohmann::json LodHolePixelStatsToJson(const LodHolePixelStats& stats);
 nlohmann::json ScreenshotPixelStatsToJson(const ScreenshotPixelStats& stats);
@@ -868,18 +911,14 @@ struct PlayerViewPixelStats {
     std::uint64_t below_horizon_pixels = 0;
     std::uint64_t below_horizon_sky_pixels = 0;
     double below_horizon_sky_ratio = 0.0;
-    // Degenerate-void clusters (8-connectivity, >= 12 px) under the STRICT
-    // void predicate max(r,g,b) <= 2. The LOD-seam gate's RGB <= 10 sliver
-    // predicate was tuned on the default preset; on the mountains preset
-    // legitimately shadowed cliff faces have a continuous dark tail (~5% of
-    // frame pixels <= 10 at noon, measured) while true voids - backface
-    // peeks through missing geometry - stay at RGB 0-2. Missing chunks that
-    // open to the skybox are caught by the sky classifier instead.
+    // Uncovered clusters (8-connectivity, >= 12 px) in the below-horizon ROI.
+    // Finite-depth shadowed cliffs remain geometry, independent of RGB.
     std::uint64_t void_cluster_count = 0;
     std::uint64_t largest_void_cluster_px = 0;
 };
 
 PlayerViewPixelStats AnalyzePlayerViewPixels(const std::vector<unsigned char>& pixels,
+                                             const SkyPixelMask& sky_mask,
                                              int width,
                                              int height,
                                              int horizon_row_from_top);
@@ -890,6 +929,7 @@ struct PlayerViewStationCapture {
     PlayerViewPixelStats sky;
     LodHolePixelStats holes;
     Luminumbra::Systems::SHIELD_WorldSystem::FrustumSurfaceCoverageStats coverage;
+    nlohmann::json terrain_peak;
 };
 
 // True when any column within the player-view coverage range holds open
@@ -960,6 +1000,7 @@ bool ComputeFarLodBoundaryBandRows(Luminumbra::world::GameSession* game_session,
                                    int& out_bottom_row_from_top);
 
 FarLodBoundaryBandStats AnalyzeFarLodBoundaryBand(const std::vector<unsigned char>& pixels,
+                                                  const SkyPixelMask& sky_mask,
                                                   int width,
                                                   int height,
                                                   int band_top_row_from_top,
@@ -988,11 +1029,11 @@ struct FarLodHorizonSkySliverStats {
 // far-OFF intrusion pixel in their 3x3 neighborhood are cancelled (pixel-aligned
 // live geometry), so the result is far-attributable only. nullptr = raw far-ON.
 FarLodHorizonSkySliverStats
-AnalyzeFarLodHorizonSkySliver(const std::vector<unsigned char>& pixels,
+AnalyzeFarLodHorizonSkySliver(const SkyPixelMask& sky_mask,
                               int width,
                               int height,
                               int horizon_row_from_top,
-                              const std::vector<unsigned char>* cancel_baseline = nullptr);
+                              const SkyPixelMask* cancel_baseline = nullptr);
 
 struct FarLodHorizonStationCapture {
     FarLodHorizonStation station;
@@ -1065,6 +1106,7 @@ struct FarLodHorizonStationCapture {
 // ring ends); out_sand_flat_pixels (optional) counts sun-bright warm sand-flat
 // pixels (the sand-flat-brightness band). Pass nullptr to skip the sand count.
 void AnalyzeFarLodBoundaryBandWater(const std::vector<unsigned char>& pixels,
+                                    const SkyPixelMask& sky_mask,
                                     int width,
                                     int height,
                                     int band_top_row_from_top,
@@ -1310,6 +1352,7 @@ struct CreatureSliceComposition {
 // pixel coordinates (the projected creature position); pass valid=false-making
 // out-of-frame coordinates and the ROI metrics stay zero.
 CreatureSliceComposition AnalyzeCreatureSliceComposition(const std::vector<unsigned char>& pixels,
+                                                         const SkyPixelMask& sky_mask,
                                                          int width,
                                                          int height,
                                                          int creature_screen_x_from_left,
@@ -1404,6 +1447,10 @@ public:
         std::optional<std::string> preset_json_override;
         int surface_radius = 12;
         int collision_radius = 4;
+        // Test harness only: cap ongoing streaming as well as the initial horizon.
+        // Zero preserves normal residency. The client must use the same cap before
+        // initial preparation; this diagnostic is not part of the replay format.
+        int test_streaming_radius_cap = 0;
     };
 
     NetworkedSessionDriver();
@@ -1444,7 +1491,8 @@ public:
         return m_failure_reason;
     }
 
-    // Sends a clean Bye on both ends and tears down the host world. Idempotent.
+    // Sends Bye and drains both ends in bounded batches. Repeated calls continue
+    // pending closure; a clean artifact requires both session ends to terminate.
     void Disconnect();
 
     // Writes the runtime artifact (schema luminumbra.networked_session.v1) and
@@ -1489,9 +1537,17 @@ struct WorldVisualSweepDeps {
     std::filesystem::path artifact_dir;
     // Renders ONE frame with the current camera/pipeline state and presents it,
     // then reads the backbuffer into `out_pixels` (RGB, bottom-up glReadPixels
-    // layout) and reports the framebuffer size. Returns false on a GL/size error.
-    std::function<bool(std::vector<unsigned char>& out_pixels, int& width, int& height)>
+    // layout) and reports the framebuffer size. stream_world runs the normal
+    // streaming/water update at the camera, only during warmup.
+    // A nonempty attribution_dir captures this exact frame before present.
+    // Returns false on a GL/size or attribution write error.
+    std::function<bool(std::vector<unsigned char>& out_pixels,
+                       int& width,
+                       int& height,
+                       bool stream_world,
+                       const std::filesystem::path& attribution_dir)>
         render_and_read;
+    int readiness_timeout_seconds = 120;
     // Whether to also capture the winter season pass (summer is always captured).
     bool include_winter = true;
 };

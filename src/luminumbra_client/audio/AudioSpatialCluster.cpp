@@ -9,7 +9,7 @@
 namespace Luminumbra::Client {
 
 AudioSpatialCluster::AudioSpatialCluster() {
-    m_sources_to_process.reserve(m_max_audio_sources);
+    m_sources_to_process.reserve(static_cast<std::size_t>(m_max_audio_sources));
     LUMINUMBRA_CORE_INFO("Audio Spatial Clustering System Initialized");
 }
 
@@ -58,8 +58,9 @@ void AudioSpatialCluster::Update(const glm::vec3& listener_pos, float delta_time
               });
 
     // Limit processing to max sources
-    if (m_sources_to_process.size() > m_max_audio_sources) {
-        m_sources_to_process.resize(m_max_audio_sources);
+    if (m_sources_to_process.size() >
+        static_cast<std::vector<AudioSource*>::size_type>(m_max_audio_sources)) {
+        m_sources_to_process.resize(static_cast<std::size_t>(m_max_audio_sources));
     }
 
     if (m_clustering_enabled && m_sources_to_process.size() > MAX_SOURCES_PER_CLUSTER) {
@@ -80,12 +81,12 @@ void AudioSpatialCluster::Update(const glm::vec3& listener_pos, float delta_time
     }
 }
 
-void AudioSpatialCluster::AddAudioSource(u32 event_handle,
+void AudioSpatialCluster::AddAudioSource(Luminumbra::Common::AudioEventHandle event_handle,
                                          const glm::vec3& position,
                                          float volume,
                                          float min_distance,
                                          float max_distance) {
-    auto source = std::make_unique<AudioSource>();
+    auto source = std::make_shared<AudioSource>();
     source->position = position;
     source->volume = volume;
     source->min_distance = min_distance;
@@ -97,25 +98,36 @@ void AudioSpatialCluster::AddAudioSource(u32 event_handle,
     m_active_sources[event_handle] = std::move(source);
 }
 
-void AudioSpatialCluster::RemoveAudioSource(u32 event_handle) {
+void AudioSpatialCluster::RemoveAudioSource(Luminumbra::Common::AudioEventHandle event_handle) {
     auto it = m_active_sources.find(event_handle);
     if (it != m_active_sources.end()) {
         it->second->is_active = false; // Mark for removal on next update
     }
 }
 
-void AudioSpatialCluster::UpdateSourcePosition(u32 event_handle, const glm::vec3& position) {
+void AudioSpatialCluster::UpdateSourcePosition(Luminumbra::Common::AudioEventHandle event_handle,
+                                               const glm::vec3& position) {
     auto it = m_active_sources.find(event_handle);
     if (it != m_active_sources.end()) {
         it->second->position = position;
     }
 }
 
-void AudioSpatialCluster::UpdateSourceVolume(u32 event_handle, float volume) {
+void AudioSpatialCluster::UpdateSourceVolume(Luminumbra::Common::AudioEventHandle event_handle,
+                                             float volume) {
     auto it = m_active_sources.find(event_handle);
     if (it != m_active_sources.end()) {
         it->second->volume = volume;
     }
+}
+
+std::optional<float>
+AudioSpatialCluster::GetSourceAttenuation(Luminumbra::Common::AudioEventHandle event_handle) const {
+    const auto source_it = m_active_sources.find(event_handle);
+    if (source_it == m_active_sources.end()) {
+        return std::nullopt;
+    }
+    return source_it->second->last_calculated_attenuation;
 }
 
 void AudioSpatialCluster::BuildClusters() {
@@ -190,7 +202,7 @@ void AudioSpatialCluster::BuildRecursive(ClusterNode* node,
     std::vector<std::vector<AudioSource*>> child_sources(8);
 
     for (auto* source : sources) {
-        int child_index = 0;
+        std::size_t child_index = 0;
         if (source->position.x >= center.x)
             child_index += 1;
         if (source->position.y >= center.y)
@@ -203,7 +215,7 @@ void AudioSpatialCluster::BuildRecursive(ClusterNode* node,
 
     // Create children for non-empty octants
     node->is_leaf = false;
-    for (int i = 0; i < 8; ++i) {
+    for (std::size_t i = 0; i < 8; ++i) {
         if (!child_sources[i].empty()) {
             node->children[i] = std::make_unique<ClusterNode>(child_bounds[i]);
             BuildRecursive(node->children[i].get(), child_sources[i], depth + 1);
@@ -372,13 +384,14 @@ void AudioSpatialCluster::CalculateBatchedOcclusion(const std::vector<AudioSourc
                                                     const glm::vec3& listener_pos) {
     // Use new batched physics system if available, otherwise fallback to old system
     if (m_physics_system) {
-        // Clear previous pending queries
-        m_pending_occlusion_queries.clear();
-
         // Queue all occlusion queries in the physics system's batch
         auto& batch_queries = m_physics_system->GetBatchedQueries();
 
         for (auto* source : sources) {
+            const auto source_it = m_active_sources.find(source->event_handle);
+            if (source_it == m_active_sources.end() || source_it->second.get() != source) {
+                continue;
+            }
             float distance = glm::distance(source->position, listener_pos);
 
             // Only calculate occlusion for close sources
@@ -391,18 +404,24 @@ void AudioSpatialCluster::CalculateBatchedOcclusion(const std::vector<AudioSourc
                 float priority =
                     1.0f / (1.0f + distance * 0.01f); // Closer sources get higher priority
 
-                int query_id = batch_queries.QueueRaycast(
+                batch_queries.QueueRaycast(
                     source->position,
                     listener_pos,
-                    [this, source, listener_pos](
+                    [source_identity = std::weak_ptr<AudioSource>(source_it->second), listener_pos](
                         const ::Luminumbra::Systems::PhysicsSystem::AudioRaycastResult& result) {
-                        // Callback when the raycast completes
+                        // Lock the queued identity, never a replacement at the same handle.
+                        // Removal rejects results immediately, before update retires storage.
+                        const auto live_source = source_identity.lock();
+                        if (!live_source || !live_source->is_active) {
+                            return;
+                        }
                         float occlusion = 0.0f;
-                        if (result.hit) {
+                        const float direct_distance =
+                            glm::distance(live_source->position, listener_pos);
+                        if (result.hit && direct_distance > 0.0f) {
                             float total_distance =
-                                glm::distance(source->position, result.hit_point) +
+                                glm::distance(live_source->position, result.hit_point) +
                                 glm::distance(result.hit_point, listener_pos);
-                            float direct_distance = glm::distance(source->position, listener_pos);
                             float path_factor = total_distance / direct_distance;
 
                             occlusion =
@@ -410,13 +429,10 @@ void AudioSpatialCluster::CalculateBatchedOcclusion(const std::vector<AudioSourc
                         }
 
                         // Apply the calculated occlusion to the source's attenuation
-                        source->last_calculated_attenuation *=
+                        live_source->last_calculated_attenuation *=
                             (1.0f - std::clamp(occlusion, 0.0f, 0.95f));
                     },
                     priority);
-
-                // Store the query for fallback handling
-                m_pending_occlusion_queries.push_back({source, query_id, fallback_occlusion});
 
                 // Apply fallback occlusion immediately for this frame
                 source->last_calculated_attenuation *=

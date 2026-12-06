@@ -1,16 +1,77 @@
 #pragma once
 
+#include "RegionalCadenceWorkload.h"
 #include "luminumbra_common/simulation/SimBudgetProfile.h"
 #include "luminumbra_common/simulation/SimBudgetTelemetry.h"
 #include <cstddef>
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace Luminumbra::Server {
+
+// Independent diagnostic block; telemetry-v2 stage identities and units stay unchanged.
+inline nlohmann::json RegionalCadenceJson(const RegionalCadenceDiagnostics& diagnostic) {
+    nlohmann::json owners = nlohmann::json::array();
+    for (const auto& owner : diagnostic.owners) {
+        owners.push_back({{"x", owner.key.x},
+                          {"z", owner.key.z},
+                          {"plant_services", owner.services},
+                          {"elapsed_steps", owner.elapsed_steps},
+                          {"last_plant_tick", owner.last_plant_tick},
+                          {"max_service_gap", owner.max_service_gap},
+                          {"service_gap", owner.service_gap},
+                          {"frozen_samples", owner.frozen_samples},
+                          {"unadmitted_samples", owner.unadmitted_samples},
+                          {"frozen_services", owner.frozen_services},
+                          {"missing_samples", owner.missing_samples},
+                          {"water_services", owner.water_services},
+                          {"water_interior_windows", owner.water_interior_windows},
+                          {"water_service_gap", owner.water_service_gap},
+                          {"max_water_service_gap", owner.max_water_service_gap},
+                          {"frozen_water_windows", owner.frozen_water_windows}});
+    }
+    return {{"tick", diagnostic.tick},
+            {"observations", diagnostic.observations},
+            {"owner_visits", diagnostic.owner_visits},
+            {"water_window_visits", diagnostic.water_window_visits},
+            {"owners", std::move(owners)},
+            {"replay_cell_visits_last", diagnostic.replay_cell_visits_last},
+            {"replay_cell_visits_max", diagnostic.replay_cell_visits_max},
+            {"preparation_pages_last", diagnostic.preparation_pages_last},
+            {"preparation_pages_max", diagnostic.preparation_pages_max},
+            {"replay_remaining_steps", diagnostic.replay_remaining_steps},
+            {"water_publications", diagnostic.water_publications},
+            {"water_deferred_samples", diagnostic.water_deferred_samples},
+            {"water_granted_windows", diagnostic.water_granted_windows},
+            {"water_border_windows", diagnostic.water_border_windows},
+            {"water_completed_cells", diagnostic.water_completed_cells},
+            {"water_preparation_cells", diagnostic.water_preparation_cells},
+            {"water_total_cells_max", diagnostic.water_total_cells_max},
+            {"water_resident_visits", diagnostic.water_resident_visits},
+            {"water_participant_visits", diagnostic.water_participant_visits}};
+}
+
+inline void AppendRegionalCadenceArtifact(nlohmann::json& artifact,
+                                          const std::optional<RegionalCadenceDiagnostics>& first,
+                                          const std::optional<RegionalCadenceDiagnostics>& replay) {
+    if (!first)
+        return;
+    const auto anchors = first->owners.size() - 1;
+    artifact["regional_cadence"] = {
+        {"schema",
+         anchors == 8 ? "luminumbra.regional_cadence.v1" : "luminumbra.regional_cadence.v2"},
+        {"workload", anchors == 8 ? "eight_distant_regions_v1" : "distant_regions_v2"},
+        {"anchors", anchors},
+        {"participants", first->owners.size()},
+        {"observations_replay_match", replay && *first == *replay},
+        {"run", RegionalCadenceJson(*first)},
+        {"replay", replay ? RegionalCadenceJson(*replay) : nlohmann::json(nullptr)}};
+}
 
 // Additive artifact extension. Calling this with a disabled collector is byte-neutral.
 inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
@@ -41,6 +102,15 @@ inline void AppendSimBudgetArtifact(nlohmann::json& artifact,
         {"work_replay_match", replay.Enabled() && first.WorkMatches(replay)},
         {"stages", std::move(stages)},
     };
+    nlohmann::json counters = nlohmann::json::array();
+    for (std::size_t i = 0; i < kSimWorkNames.size(); ++i) {
+        nlohmann::json trace = nlohmann::json::array();
+        for (const auto& sample : first.WorkItems()[i])
+            trace.push_back({{"tick", sample.tick}, {"work", sample.work}});
+        counters.push_back({{"name", kSimWorkNames[i]}, {"work_trace", std::move(trace)}});
+    }
+    artifact["sim_budget"]["work_items"] = {{"schema", "luminumbra.sim_work.v1"},
+                                            {"counters", std::move(counters)}};
 }
 
 // Evaluates a budget profile against the collector's stage ticks. The engine emits no residency

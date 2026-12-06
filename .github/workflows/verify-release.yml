@@ -1,0 +1,196 @@
+name: Verify published release
+
+# Release creates a draft; Release cut publishes it, so only its completion can
+# start post-publication verification. Resolve on a hosted runner first: most
+# scheduled cuts are NOOPs and must never occupy the single Windows runner.
+# Independent downloads run on self-hosted Windows, away from the release runner,
+# using trusted refs only. This file must also exist on main (the default branch)
+# before workflow_run or workflow_dispatch can fire, just like release-cut.yml.
+on:
+  workflow_run:
+    workflows: [Release cut]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published tag (vX.Y.Z or vX.Y.Z-rc.N)'
+        required: true
+        type: string
+      expected_commit:
+        description: 'Optional expected source commit (40 lowercase hex); otherwise resolve the successful release run'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-release-${{ inputs.tag || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      commit: ${{ steps.target.outputs.commit }}
+    steps:
+      - name: Check out trusted scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Resolve published target
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_CUT_RUN: ${{ github.event.workflow_run.id }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$GITHUB_REPOSITORY" --github-output "$GITHUB_OUTPUT")
+          if test "$EVENT_NAME" = workflow_dispatch; then
+            args+=(--tag "$RELEASE_TAG")
+            if test -n "$EXPECTED_COMMIT"; then args+=(--expected-commit "$EXPECTED_COMMIT"); fi
+          else
+            args+=(--release-cut-run "$RELEASE_CUT_RUN")
+          fi
+          python3 -I -B tools/release/resolve_release_target.py "${args[@]}"
+
+  verify:
+    needs: resolve
+    if: >-
+      needs.resolve.outputs.tag != '' &&
+      ((github.event_name == 'workflow_dispatch' &&
+        (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')) ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: [self-hosted, windows, x64, lum-windows]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps:
+      - name: Check out trusted scripts and release history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+      - name: Select Python runtime
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+          architecture: x64
+          check-latest: false
+          allow-prereleases: false
+          freethreaded: false
+          update-environment: true
+      - name: Prepare isolated verification directories
+        id: directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use native absolute paths for Python and artifact upload on Windows.
+          python -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          import tempfile
+          root = Path(tempfile.mkdtemp(prefix="verify-release-", dir=os.environ["RUNNER_TEMP"]))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as output:
+              output.write(f"root={root.as_posix()}\n")
+          PY
+      - name: Install SBOM validator dependencies
+        shell: bash
+        env:
+          VERIFY_ROOT: ${{ steps.directories.outputs.root }}
+        run: |
+          set -euo pipefail
+          python -I -B -m venv "$VERIFY_ROOT/sbom-validator"
+          "$VERIFY_ROOT/sbom-validator/Scripts/python.exe" -I -B -m pip install --disable-pip-version-check -r tools/release/requirements-sbom.txt
+      - name: Extract committed native verdicts
+        shell: bash
+        env:
+          VERIFY_ROOT: ${{ steps.directories.outputs.root }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          verdict_path="docs/release-gates/verdicts/$RELEASE_TAG"
+          # A tag without committed verdicts (for example one cut before native records existed)
+          # must not abort here: git archive would fail on the missing path and no verification
+          # report would be produced. List the tree first; a real git failure still aborts.
+          committed=$(git --no-replace-objects ls-tree --name-only "$EXPECTED_COMMIT" -- "$verdict_path/")
+          if test -z "$committed"; then
+            echo "::warning::No committed native verdicts for $RELEASE_TAG; the verifier will record that failure and still check everything else"
+            mkdir -p "$VERIFY_ROOT/verdicts/$verdict_path"
+          else
+            git -c core.autocrlf=false -c core.eol=lf archive --format=tar --output="$VERIFY_ROOT/verdicts.tar" "$EXPECTED_COMMIT" "$verdict_path"
+            python -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          import tarfile
+          root = Path(os.environ["VERIFY_ROOT"])
+          destination = root / "verdicts"
+          destination.mkdir()
+          with tarfile.open(root / "verdicts.tar", "r:") as archive:
+              archive.extractall(destination, filter="data")
+          PY
+          fi
+      - name: Verify downloaded release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONUTF8: '1'
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+          VERIFY_ROOT: ${{ steps.directories.outputs.root }}
+        run: |
+          set -euo pipefail
+          python -I -B tools/release/verify_release.py --repo "$GITHUB_REPOSITORY" \
+            --tag "$RELEASE_TAG" --expected-commit "$EXPECTED_COMMIT" \
+            --out "$VERIFY_ROOT/download" --python "$VERIFY_ROOT/sbom-validator/Scripts/python.exe" \
+            --verdicts "$VERIFY_ROOT/verdicts/docs/release-gates/verdicts/$RELEASE_TAG"
+      - name: Summarize verification result
+        if: ${{ always() }}
+        shell: bash
+        env:
+          VERIFY_ROOT: ${{ steps.directories.outputs.root }}
+        run: |
+          python -I -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          root = os.environ.get("VERIFY_ROOT")
+          report = Path(root) / "download/verify-report.json" if root else None
+          result = json.loads(report.read_text(encoding="utf-8"))["overall"] if report and report.is_file() else "No verification report produced"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"Published release verification: {result}\n")
+          PY
+      - name: Retain independent verification report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-release-${{ needs.resolve.outputs.tag }}
+          path: ${{ steps.directories.outputs.root }}/download/verify-report.json
+          if-no-files-found: error
+          retention-days: 90

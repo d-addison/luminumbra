@@ -1,6 +1,11 @@
 #include "WorldLoadingVisualizer.h"
 #include "core/Log.h"
+#include "luminumbra_client/core/PresentationClock.h"
+#include "passes/PassGlHelpers.h"
+#include "rendering/AttributedGl.h"
 #include <GLFW/glfw3.h>
+#include <cmath>
+#include <filesystem>
 #include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
 
@@ -10,9 +15,7 @@ WorldLoadingVisualizer::WorldLoadingVisualizer() {}
 
 WorldLoadingVisualizer::~WorldLoadingVisualizer() {}
 
-void WorldLoadingVisualizer::Startup(const std::filesystem::path& root_path,
-                                     int screen_width,
-                                     int screen_height) {
+void WorldLoadingVisualizer::Startup(const std::filesystem::path& root_path, int, int) {
     m_shader = std::make_unique<Rendering::Shader>(
         (root_path / "res/shaders/loading_hologram.vert").string().c_str(),
         (root_path / "res/shaders/loading_hologram.frag").string().c_str());
@@ -42,9 +45,15 @@ void WorldLoadingVisualizer::Startup(const std::filesystem::path& root_path,
     glGenBuffers(1, &m_cube_ebo);
 
     glBindVertexArray(m_cube_vao);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_VERTEX_ARRAY, m_cube_vao, "world_loading_visualizer.cube_vao");
     glBindBuffer(GL_ARRAY_BUFFER, m_cube_vbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, m_cube_vbo, "world_loading_visualizer.cube_vbo");
     glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_cube_ebo);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, m_cube_ebo, "world_loading_visualizer.cube_ebo");
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vec3), (void*)nullptr);
@@ -52,6 +61,8 @@ void WorldLoadingVisualizer::Startup(const std::filesystem::path& root_path,
     // 2. Create and configure the VBO for instance data
     glGenBuffers(1, &m_instance_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, m_instance_vbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, m_instance_vbo, "world_loading_visualizer.instance_vbo");
     glBufferData(GL_ARRAY_BUFFER, 0, nullptr, GL_DYNAMIC_DRAW);
 
     const GLuint MATRIX_ATTRIB_LOCATION = 1;
@@ -135,11 +146,15 @@ void WorldLoadingVisualizer::UpdateAndRender(float delta_time,
                                              float progress,
                                              int dispatched_chunks,
                                              std::size_t total_chunks) {
+    Luminumbra::Rendering::PassGl::ScopedDebugGroup group("world_loading");
     if (!m_is_active)
         return;
 
     // 1. Update Orbiting Camera
-    m_camera_angle += 15.0f * delta_time; // degrees per second
+    if (const auto& seconds = presentation_clock().capture_seconds())
+        m_camera_angle = static_cast<float>(std::fmod(15.0 * *seconds, 360.0));
+    else
+        m_camera_angle += 15.0f * delta_time; // degrees per second
     if (m_camera_angle > 360.0f)
         m_camera_angle -= 360.0f;
     float rad = glm::radians(m_camera_angle);
@@ -168,11 +183,12 @@ void WorldLoadingVisualizer::UpdateAndRender(float delta_time,
     m_shader->setMat4("projection",
                       m_camera->GetProjectionMatrix(1280, 720)); // Assume fixed aspect for loading
     m_shader->setMat4("view", m_camera->GetViewMatrix());
-    m_shader->setFloat("u_time", static_cast<float>(glfwGetTime()));
+    m_shader->setFloat("u_time", static_cast<float>(presentation_clock().now(glfwGetTime)));
     m_shader->setVec3("u_viewPos", m_camera->Position);
 
     glBindVertexArray(m_cube_vao);
-    glDrawElementsInstanced(GL_LINES, 24, GL_UNSIGNED_INT, nullptr, m_instance_data.size());
+    Luminumbra::Rendering::AttributedGl::Submit(
+        glDrawElementsInstanced, GL_LINES, 24, GL_UNSIGNED_INT, nullptr, m_instance_data.size());
     glBindVertexArray(0);
 
     glLineWidth(1.0f);
@@ -184,7 +200,8 @@ void WorldLoadingVisualizer::UpdateAndRender(float delta_time,
 bool DrawLoadingOverlay(const std::string& status_text,
                         float progress,
                         int dispatched_chunks,
-                        std::size_t total_chunks) {
+                        std::size_t total_chunks,
+                        const char* progress_unit) {
     if (ImGui::GetCurrentContext() == nullptr) {
         return false;
     }
@@ -204,7 +221,7 @@ bool DrawLoadingOverlay(const std::string& status_text,
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 10));
     ImGui::Text("%s", status_text.c_str());
     ImGui::ProgressBar(progress, ImVec2(500.0f, 20.0f));
-    ImGui::Text("%d / %zu Chunks Dispatched", dispatched_chunks, total_chunks);
+    ImGui::Text("%d / %zu %s", dispatched_chunks, total_chunks, progress_unit);
     ImGui::PopStyleVar();
 
     ImGui::End();

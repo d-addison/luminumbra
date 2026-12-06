@@ -4,12 +4,18 @@
 // These declarations do not replace format readers or connect runtime queues.
 #include "FarVolumeMesher.h"
 #include <glm/vec3.hpp>
+#include <memory>
 
 namespace Luminumbra::Systems {
 class SHIELD_WorldSystem;
 }
 
 namespace Luminumbra::World {
+
+class FarFrozenObservation;
+struct FarFrozenCaptureSource;
+struct FarFrozenCaptureLimits;
+enum class FarFrozenCaptureError : std::uint8_t;
 
 enum class FarCaveMode : std::uint8_t {
     BandLimited,
@@ -50,6 +56,34 @@ struct FarVolumeAuthority {
         const FarVolumePosition&, float, std::uint32_t, FarCaveMode)>
         density;
 };
+
+// Derived presentation identity. Zero refuses an unresolved dependency snapshot
+// or invalid policy. Both identity creation and capture use the worldgen scope.
+std::uint64_t WorldFarVolumeIdentity(const Systems::SHIELD_WorldSystem& world,
+                                     FarCaveMode caves,
+                                     FarVolumeNumericProfile numeric,
+                                     int water_resolution);
+
+// Owner-thread capture of a resolved canonical request and its complete normal
+// halo. Span discovery/extensions happen before capture; workers consume only
+// the returned immutable observation through its Authority adapter.
+FarFrozenCaptureError
+CaptureFarVolumeObservation(const FarVolumeRequest& request,
+                            const FarFrozenCaptureSource& source,
+                            const FarFrozenCaptureLimits& limits,
+                            const std::shared_ptr<FarVolumeMemoryPool>& pool,
+                            std::shared_ptr<const FarFrozenObservation>& output);
+
+// Production pristine terrain is sampled under one world-generation scope.
+// The remaining source callbacks provide explicit committed/volatile terrain
+// and water truth at the same host publication boundary. They are never retained.
+FarFrozenCaptureError
+CaptureWorldFarVolumeObservation(const Systems::SHIELD_WorldSystem& world,
+                                 const FarVolumeRequest& request,
+                                 const FarFrozenCaptureSource& source,
+                                 const FarFrozenCaptureLimits& limits,
+                                 const std::shared_ptr<FarVolumeMemoryPool>& pool,
+                                 std::shared_ptr<const FarFrozenObservation>& output);
 
 struct FarVolumeAuthorityLimits {
     // Required limits on actual callback invocations, not approved runtime caps.
@@ -147,6 +181,28 @@ bool CompileFarVolumeCharged(const FarVolumeCoverageIntent& intent,
                              FarVolumeCompilation& output,
                              FarVolumeFacadeFailure* failure = nullptr);
 
+// Dormant explicit-span compilation; only tests call these paths. The request
+// must have a valid key and brick-aligned nonempty span with its complete normal
+// halo in the exact-coordinate domain; identity must equal authority.field_identity.
+// FarVolumePagePlan supplies such requests. No discovery or span extension is
+// performed. Height columns are cached on demand in the same AuthoritySession.
+// Tile/mesh requests retain the exact input; output.intent is {request.key, {}}.
+// Limits cover this entire span, even when it contains several planner windows.
+// Invalid requests, identity/memory bindings and insufficient generation work
+// budgets refuse before callbacks. Other limits are enforced during compilation.
+// Charged/uncharged paths have the same transactional guarantees as above.
+bool CompileFarVolumeSpan(const FarVolumeRequest& request,
+                          const FarVolumeAuthority& authority,
+                          const FarVolumeCompilationLimits& limits,
+                          FarVolumeCompilation& output,
+                          FarVolumeFacadeFailure* failure = nullptr);
+bool CompileFarVolumeSpanCharged(const FarVolumeRequest& request,
+                                 const FarVolumeAuthority& authority,
+                                 const FarVolumeCompilationLimits& limits,
+                                 const FarVolumeMemory& memory,
+                                 FarVolumeCompilation& output,
+                                 FarVolumeFacadeFailure* failure = nullptr);
+
 // Validates the canonical sparse stream before forming its legacy integrity
 // view. Refuses non-encoded density, invalid keys/spans/order, or broken shared
 // sample identity. Does not read/write or declare a new world format.
@@ -190,5 +246,24 @@ bool CompilePristineFarVolumeCharged(const Systems::SHIELD_WorldSystem& world,
                                      const FarVolumeMemory& memory,
                                      FarVolumeCompilation& output,
                                      FarVolumeFacadeFailure* failure = nullptr);
+
+// Explicit-span counterparts using the same pristine adapter and one worldgen
+// sampling scope through generation, meshing, normal halos and checksum work.
+// request.field_identity is the caller-owned pristine authority identity.
+bool CompilePristineFarVolumeSpan(const Systems::SHIELD_WorldSystem& world,
+                                  const FarVolumeRequest& request,
+                                  FarCaveMode caves,
+                                  FarVolumeNumericProfile numeric,
+                                  const FarVolumeCompilationLimits& limits,
+                                  FarVolumeCompilation& output,
+                                  FarVolumeFacadeFailure* failure = nullptr);
+bool CompilePristineFarVolumeSpanCharged(const Systems::SHIELD_WorldSystem& world,
+                                         const FarVolumeRequest& request,
+                                         FarCaveMode caves,
+                                         FarVolumeNumericProfile numeric,
+                                         const FarVolumeCompilationLimits& limits,
+                                         const FarVolumeMemory& memory,
+                                         FarVolumeCompilation& output,
+                                         FarVolumeFacadeFailure* failure = nullptr);
 
 } // namespace Luminumbra::World

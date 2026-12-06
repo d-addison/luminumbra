@@ -147,7 +147,9 @@ std::string Patched(std::string bytes,
 }
 
 std::string ReadBytes(const std::filesystem::path& path) {
-    const std::ifstream input(path, std::ios::binary);
+    // Consuming rdbuf() mutates the buffer; keep its owning stream mutable.
+    std::ifstream input;
+    input.open(path, std::ios::binary);
     std::ostringstream bytes;
     bytes << input.rdbuf();
     return bytes.str();
@@ -623,4 +625,24 @@ TEST(FarDensity, ClassifyFarBrick) {
     EXPECT_EQ(ClassifyFarBrick(mixed), FarBrickState::Present);
 
     EXPECT_EQ(ClassifyFarBrick(Uniform(0)), FarBrickState::Present);
+}
+
+TEST(FarOverlayFiles, InvalidInputsAreRefusalsRatherThanMissingOverlays) {
+    const TempDir temp;
+    const auto key = Key(2, -1, 3);
+    const auto path = FarOverlayPath(temp.path(), key);
+    std::filesystem::create_directories(path);
+    EXPECT_EQ(ReadFarOverlay(temp.path(), key).error, FarOverlayError::IoError);
+    std::filesystem::remove(path);
+    ASSERT_TRUE(P::WorldSaveService::write_file_durably(path, "partial"));
+    EXPECT_NE(ReadFarOverlay(temp.path(), key).error, FarOverlayError::None);
+    std::filesystem::resize_file(path, kFsv1MaxFileBytes + 1);
+    EXPECT_EQ(ReadFarOverlay(temp.path(), key).error, FarOverlayError::LimitExceeded);
+    std::filesystem::remove(path);
+    EXPECT_EQ(ReadFarOverlay(temp.path(), key).error, FarOverlayError::NotFound);
+#if !defined(_WIN32)
+    // No symlink privilege is needed on this platform; include a dangling leaf.
+    std::filesystem::create_symlink(temp.path() / "absent", path);
+    EXPECT_EQ(ReadFarOverlay(temp.path(), key).error, FarOverlayError::IoError);
+#endif
 }

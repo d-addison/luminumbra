@@ -4,13 +4,34 @@
 
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace {
 namespace fs = std::filesystem;
 using Luminumbra::TestSupport::ScopedTempFile;
 } // namespace
+
+TEST(UniqueTempPath, StemHashesTheCompleteUnsanitisedTestNameBeforeTruncation) {
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    ASSERT_NE(info, nullptr);
+    const auto name = std::string(info->test_suite_name()) + "." + info->name();
+    // Frozen local fold, deliberately independent of the shared helper.
+    std::uint32_t hash = 2166136261U;
+    for (const char character : name) {
+        hash ^= static_cast<unsigned char>(character);
+        hash *= 16777619U;
+    }
+    auto hex = Luminumbra::TestSupport::detail::CompactHex(hash);
+    hex.insert(0, 8 - hex.size(), '0');
+    auto shortened = name.substr(0, 24);
+    shortened[shortened.find('.')] = '_';
+    const auto prefix = "utility-" + shortened + "_" + hex + "_";
+    EXPECT_EQ(Luminumbra::TestSupport::detail::UniqueTempStem("utility-").find(prefix), 0u);
+}
 
 TEST(UniqueTempPath, SamePrefixFilesHaveDistinctReservedDirectoriesAndCleanUp) {
     fs::path first_directory;
@@ -78,4 +99,104 @@ TEST(UniqueTempPath, ReservationSkipsPreExistingFileAndReservedDirectoryCandidat
     std::string contents;
     std::getline(blocker, contents);
     EXPECT_EQ(contents, "keep");
+}
+
+TEST(UniqueTempPath, ExhaustedDirectoryCandidatesRemainUntouched) {
+    const ScopedTempFile workspace("luminumbra-temp-exhaustion-", ".unused");
+    const auto root = workspace.Path().parent_path();
+    // Fill the helper's entire bounded candidate set without relying on clocks.
+    for (int attempt = 0; attempt < Luminumbra::TestSupport::detail::kTempPathAttempts; ++attempt) {
+        ASSERT_TRUE(fs::create_directory(root / ("candidate_" + std::to_string(attempt))));
+    }
+    const auto marker = root / "candidate_0/retained";
+    {
+        std::ofstream output(marker);
+        ASSERT_TRUE(output.is_open());
+        output << "keep";
+        ASSERT_TRUE(output.good());
+    }
+
+    std::error_code error;
+    const auto reserved =
+        Luminumbra::TestSupport::detail::ReserveTempDirectory(root, "candidate", error);
+    EXPECT_TRUE(reserved.empty());
+    EXPECT_EQ(error, std::make_error_code(std::errc::file_exists));
+    for (int attempt = 0; attempt < Luminumbra::TestSupport::detail::kTempPathAttempts; ++attempt) {
+        EXPECT_TRUE(fs::is_directory(root / ("candidate_" + std::to_string(attempt))));
+    }
+    std::ifstream input(marker);
+    ASSERT_TRUE(input.is_open());
+    std::string contents;
+    std::getline(input, contents);
+    EXPECT_EQ(contents, "keep");
+}
+
+TEST(UniqueTempPath, NonDirectoryParentRefusesWithoutRemovingTheOccupant) {
+    const ScopedTempFile workspace("luminumbra-temp-parent-", ".unused");
+    const auto parent = workspace.Path();
+    {
+        std::ofstream output(parent);
+        ASSERT_TRUE(output.is_open());
+        output << "keep";
+        ASSERT_TRUE(output.good());
+    }
+
+    std::error_code error;
+    const auto reserved =
+        Luminumbra::TestSupport::detail::ReserveTempDirectory(parent, "candidate", error);
+    EXPECT_TRUE(reserved.empty());
+    EXPECT_TRUE(error);
+    ASSERT_TRUE(fs::is_regular_file(parent));
+    std::ifstream input(parent);
+    ASSERT_TRUE(input.is_open());
+    std::string contents;
+    std::getline(input, contents);
+    EXPECT_EQ(contents, "keep");
+}
+
+// Concurrent reservations of one prefix, the way overlapping test processes
+// reserve their fixture roots, never share a directory. Failures are collected
+// on the worker threads and asserted on the test thread.
+TEST(UniqueTempPath, ConcurrentSamePrefixReservationsAreDisjoint) {
+    constexpr std::size_t kThreads = 8;
+    constexpr std::size_t kPerThread = 8;
+    std::vector<std::vector<fs::path>> roots(kThreads);
+    std::vector<std::string> failures(kThreads);
+    {
+        std::vector<std::thread> threads;
+        for (std::size_t index = 0; index < kThreads; ++index) {
+            threads.emplace_back([&, index] {
+                try {
+                    for (std::size_t count = 0; count < kPerThread; ++count) {
+                        roots[index].push_back(Luminumbra::TestSupport::CreateUniqueTempDirectory(
+                            "luminumbra-temp-concurrent-"));
+                    }
+                } catch (const std::exception& error) {
+                    failures[index] = error.what();
+                }
+            });
+        }
+        for (auto& thread : threads)
+            thread.join();
+    }
+    std::set<fs::path> distinct;
+    for (std::size_t index = 0; index < kThreads; ++index) {
+        EXPECT_TRUE(failures[index].empty()) << failures[index];
+        EXPECT_EQ(roots[index].size(), kPerThread);
+        for (const auto& root : roots[index]) {
+            EXPECT_TRUE(fs::is_directory(root)) << root;
+            distinct.insert(root);
+        }
+    }
+    EXPECT_EQ(distinct.size(), kThreads * kPerThread);
+    for (const auto& root : distinct) {
+        std::error_code cleanup;
+        fs::remove_all(root, cleanup);
+    }
+}
+
+TEST(UniqueTempPath, CurrentProcessIdIsStableAndNonZero) {
+    EXPECT_NE(Luminumbra::TestSupport::CurrentProcessId(), 0ULL);
+    EXPECT_EQ(Luminumbra::TestSupport::CurrentProcessId(),
+              Luminumbra::TestSupport::CurrentProcessId());
 }

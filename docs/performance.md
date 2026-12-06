@@ -5,6 +5,151 @@ whole-frame profiling. Measurements compare a candidate revision with its base
 using the same scenario, preset, compiler, operating system, CPU/GPU class, driver,
 and runtime settings.
 
+## Interactive performance HUD
+
+The developer registry's `perf.hud` is available in Release and QA clients and
+shown by default. Ordinary Settings and the F1 hub edit the same persisted switch;
+`widget hide perf.hud` disables it too. Observed FPS and frame milliseconds use
+the unclamped wall interval between frames, so slow frames are not concealed by
+the gameplay delta clamp. UI submission is explicitly labeled CPU time, and
+renderer counters appear only when their service is available.
+
+The GPU profiler widget (F3 by default) reports selected timed passes, not a
+whole-frame GPU measurement. Hiding either widget removes its draw/formatting
+callbacks; existing GPU timer queries still run. An explicitly enabled shader
+watcher also continues while its panel is hidden. The console snapshots bounded
+logs only while displaying them. Capture overrides suppress developer widgets
+without changing saved preferences. See [Developer console](developer-console.md)
+for bindings, commands, registration and focus behavior.
+
+## Shader program binary cache launch evidence
+
+The cache is on by default. `LUMINUMBRA_SHADER_CACHE=0` disables it;
+`LUMINUMBRA_SHADER_CACHE_DIR` overrides the cache directory. Graphics and compute
+programs share the diagnostics. An unavailable cache emits one WARN line:
+
+```text
+[shader-cache] unavailable reason=<token> formats=<n>
+```
+
+Reason tokens are `missing_entry_points`, `switch_off`, `no_gl_strings`,
+`format_count_out_of_range`, `no_cache_directory`, and `exception`. Store skip
+tokens are `zero_length`, `too_large`, `short_write`, `unlisted_format`,
+`write_failed`, and `exception`.
+
+Client teardown emits this INFO line after renderer shutdown, in this exact order:
+
+```text
+[shader-cache] summary state=<enabled|disabled|unprobed> reason=<token|none> formats=<n> hits=<n> misses=<n> rejects=<n> stores=<n> skip_zero_length=<n> skip_too_large=<n> skip_short_write=<n> skip_unlisted_format=<n> skip_write_failed=<n> skip_exception=<n>
+```
+
+Numbers are unsigned decimal. `formats` is the last observed driver format count,
+or zero before it was read; invalid negative counts are logged as zero. A successful
+probe makes the session enabled, overriding earlier unavailability. Otherwise the
+first unavailable reason is retained. `reason=none` applies to enabled and unprobed
+sessions. Diagnostic fallback still compiles from source.
+
+Teardown prints that summary on refused and failed runs too, so counters alone do
+not prove a run. The client also logs one INFO line, only on its successful exit
+path (exit code 0), after the summary:
+
+```text
+[shader-cache] run complete exit_code=0
+```
+
+Cold/warm launch evidence is only judgeable with that summary line followed by the
+completion marker. Run
+`python3 -I -B tools/perf/check_shader_cache_evidence.py --cold COLD.log --warm WARM.log --json`
+(or supply either log alone). The checker judges the last summary in each log.
+Enabled cold evidence needs stores and zero hits; enabled warm evidence needs hits
+and zero rejects. Cold hits or warm rejects fail (exit 1). Missing summaries,
+missing completion markers, disabled/unprobed sessions, cold runs storing nothing,
+or warm runs without hits are unevaluated (exit 3); malformed input, a malformed or
+repeated completion marker, or a marker before the last summary exits 2. All supplied runs must pass for
+exit 0. Store skip counters explain why a cold run may have stored nothing.
+
+Runtime boot metrics use schema `luminumbra.runtime_boot.v2`. The top-level
+`shader_cache` object in `runtime_boot.json` has the same fields, order and tokens
+as the summary line: `state`, `reason`, `formats`, `hits`, `misses`, `rejects`,
+`stores`, `skip_zero_length`, `skip_too_large`, `skip_short_write`,
+`skip_unlisted_format`, `skip_write_failed`, and `skip_exception`. State and reason
+are strings; the other fields are unsigned integers. Both encodings use the same
+in-memory diagnostic source and field formatter. The JSON snapshot is taken when
+the artifacts are written; stores after that point are not included. The CSV
+continues to contain per-frame metrics.
+
+Validate captures before comparing their frame times:
+`python3 -I -B tools/perf/compare_runtime_boot.py --cold COLD --fill FILL --warm WARM --json`.
+Each directory holds a `runtime_boot.json`; any nonempty subset of roles works.
+Warm captures require an enabled cache and at least one hit. Fill captures require
+at least one store. A cold capture is only a baseline and is never refused for its
+cache state. Refusals name the cause, exit 1, and emit no comparison. Invalid input,
+including schema v1 captures that predate cache recording, exits 2. Passing captures
+exit 0; when cold and warm are both supplied, the comparison contains cold divided
+by warm for p50/p95/p99, rounded to four decimal places. Zero warm timings or
+unrepresentable ratios produce JSON `null`. Without `--json`, the tool prints each
+capture and its refusal reason or `OK`.
+
+The manual `test/performance/run_runtime_boot_metrics.ps1` runner accepts
+`-CacheRole fill` or `-CacheRole warm` to apply these checks to its capture before
+budget evaluation. Its default `-CacheRole none` omits cache validation. Every run
+copies `shader_cache` into the observed block of `runtime_boot_summary.json`.
+
+### Cold, warm and corrupt identity
+
+Counters do not prove the cache is safe: the same fixed capture must render the same
+pixels with an empty cache, a populated cache and a cache with a damaged entry.
+`tools/perf/run_shader_cache_identity.py` runs one fixed capture three times against
+one cache directory. The corrupt run starts after the driver damages the largest
+entry (`--corrupt-entries N|all`, and `--corrupt-mode flip|truncate|garbage`). Every
+client command carries `--hidden-window` and `--no-audio`; `--dry-run` prints the
+plan without starting anything.
+
+The runs only render the same pixels if presentation time and simulation are pinned
+to the same ticks. Under the default benchmark schema both follow elapsed wall time
+and the foliage shaders use that time for sway, so a cold run and a warm run that
+start up in different amounts of time differ even with a healthy cache. Every run
+therefore uses the render benchmark v4 scripted workload (`--render-benchmark-schema
+v4 --traversal`, see `docs/render-benchmark.md`): presentation time holds zero during
+startup, advances one fixed tick per warmup and measured frame, and holds the final
+script tick for the screenshot frame. The script owns the world preset, the camera
+and the measured tick count, so the runner has no camera, preset or frame options.
+`--traversal` selects the script (default `tools/perf/fixtures/edit.traversal`, a
+`luminumbra.traversal.v2` workload that holds the camera still); the runner copies it
+into the evidence directory and records its digest. `--client` takes a bare name (a
+`PATH` lookup) or a path such as `./luminumbra_client_app`, which is made absolute.
+
+```sh
+python3 -I -B tools/perf/run_shader_cache_identity.py --client <client> --out <new-dir> --dry-run
+python3 -I -B tools/perf/run_shader_cache_identity.py --client <client> --out <new-dir>
+python3 -I -B tools/perf/check_shader_cache_identity.py <new-dir> --json
+```
+
+The validator requires, in order:
+
+- Pinned workload. Each run's own `benchmark.json` must be a
+  `luminumbra.render_benchmark.v4` record of the recorded script (the script text must
+  hash to the manifest digest) that completed every script tick, with identical
+  adapters in the three runs. A v2 or v3 record, a missing or different script or an
+  unfinished script exits 1. `--qualified-renderer` requires an exact `GL_RENDERER`;
+  the report always names the adapter, so a software renderer is never mistaken for
+  native evidence.
+- Pixel identity: the warm and corrupt captures equal the cold capture (exact pixels
+  by default; `--max-channel-delta` and `--max-differing-fraction` declare a
+  tolerance).
+- Cache behaviour: the warm run hits the cache, and the corrupt run refuses at least
+  as many entries as were damaged, stores at least as many rebuilds, and replaces
+  every damaged file with an entry that decodes (magic, version, key, length and
+  checksum; the driver binary format is only the driver's to judge). A deleted file,
+  a file left as damaged or a replacement that does not decode exits 1, as do a pixel
+  mismatch, a missing refusal and a warm run without hits.
+
+A driver that reports no program binary formats, or a log with no cache summary,
+yields exit 3 (unevaluated) for the cache claims, never exit 0, while pixel identity
+is still checked. A uniform reference capture is also unevaluated, because identical
+blank images prove nothing. Manifests written by the earlier runner (capture schema
+v1, no pinned workload) are refused with exit 2.
+
 ## Local commands
 
 Use the `perf` preset for comparable measurements and `profile` when collecting a
@@ -12,7 +157,11 @@ Tracy trace. Both retain debug symbols and frame pointers; only `profile` enable
 instrumentation.
 
 ```sh
-cmake --preset perf
+if [ ! -e build/perf ]; then
+  python3 -I -B tools/ci/rmlui_source.py init --root build/perf || exit
+fi
+python3 -I -B tools/ci/rmlui_source.py preflight --root build/perf || exit
+cmake --preset perf "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')"
 cmake --build --preset perf --target luminumbra_server_app --parallel
 python tools/perf/perf.py run \
   --workload server-smoke --layer end-to-end --preset perf \
@@ -89,6 +238,47 @@ policy. Base and candidate results with different keys are reported as
 unevaluated rather than compared. The key is recomputed during validation rather
 than trusted from the file.
 
+Fixture references are relative to the selected data root. The shared perf
+resolver follows the native preset loader's lexical rule: normalize `.` and
+`..`, reject an empty normalized path, and reject any path that escapes the
+root. The native loader (`TerrainPresetLoader.cpp`) uses host filesystem rules.
+Perf deliberately adds stricter portable parsing for authored references:
+POSIX absolute paths and Windows drive, UNC, and rooted backslash paths
+are refused on every host, including drive-relative forms such as `C:table.json`.
+Traversal escapes using either slash spelling are also refused on every host.
+These portable checks only reject references; accepted references are normalized
+using the native loader's host rules without respelling them. On POSIX,
+`extra\biomes.json` names a literal backslash filename, distinct from
+`extra/biomes.json`; on Windows, both spellings use a directory separator.
+Each normalized native path component is also checked for symlink targets
+outside the root; in-root links remain valid.
+
+`tools/perf/fixture_hash.py` checks tree entries physically before reading them,
+preserving their native names (including literal backslashes on POSIX), and validates
+authored `generation_params.biomes.table` references. Empty table strings still
+disable biomes. When hashing a preset directory separately, pass
+`--reference-root data` to select the root used by the engine. Simulation capture
+and `prepare_server_comparison.py` select this root automatically and validate
+before launching or copying fixtures. Enumerated names never pass through the
+portable reference parser. AOV inspection checks its manifest and every
+attachment against the capture directory before opening, stat'ing or hashing.
+Referenced inputs must be regular files; directories, FIFOs, sockets and devices
+are refused. Before hashing any file, reads check both the path's type and the
+opened descriptor's type, using nonblocking open where supported so a FIFO
+substituted before open cannot stall capture or comparison preparation.
+
+The tree receipt remains path-component ordered, case sensitive, with each
+entry framed as UTF-8 name, NUL, ASCII canonical SHA-256, and newline. Referenced
+dependencies already included in that tree add no bytes, preserving its hash.
+Other dependencies (including transitive references) are deduplicated by their
+normalized data-root-relative name and appended after the tree receipt as
+`NUL fixture-dependencies:v1 NUL`, followed by a compact ASCII JSON array of
+`[name, canonical_sha256]` pairs, sorted case sensitively by name. JSON escaping
+frames unusual filenames unambiguously. Missing in-root dependencies use JSON
+`null` instead of a digest, retaining fallback behavior while making their
+appearance visible. Preset-only hashes now include their referenced biome
+tables; full data and common-tree hashes without extra dependencies stay unchanged.
+
 ### Re-baselining after a deliberate fixture change
 
 Refusing to compare across a changed key is correct: if the workload's inputs
@@ -142,12 +332,55 @@ speeds; the paired comparison above is the release performance gate.
 
 ## Automation model
 
-The hosted Linux pull-request lane builds base and candidate in the same job,
-runs deterministic server batches in ABBA order, and uploads the engine evidence,
-raw samples, and comparison. Missing or incomparable evidence fails the
-measurement, while an underpowered result is an explicit warning. The workflow
-enforces the reviewed relative policy. Windows and macOS currently exercise the portable runner contract
-only; engine measurement on those systems remains non-blocking expansion work.
+Before merge, `Performance observations` runs portable runner contracts and the
+path-routed software-OpenGL preview measurement. The contracts test synthetic
+evidence and command construction; the preview measures rendering. Neither checks
+populated shipping simulation budgets or the paired water timings.
+
+The existing `Server smoke observation / base versus head` check also runs on
+ready pull requests to `devel` when their merge-base diff can affect server
+measurements. Common and server sources (including world, streaming, persistence,
+water and simulation), client world sources, fixtures, runtime data/configuration,
+world presets, build/dependency inputs, CI scripts/workflows, `tools/perf/**`
+(including baselines), persistence tooling and unknown inputs run this check.
+Documentation and other client-only source changes skip it; mixed changes run it.
+Classification uses the base revision's policy, counts both sides of renames and
+deletions, and runs measurements on missing/invalid policy or history, fork PRs,
+and uncertain classification. A base revision predating the policy runs the lane
+until the policy lands. Draft PRs skip heavy measurement; marking ready reruns it.
+Ready `main` PRs retain the promotion check for all paths.
+
+That Linux job builds base and candidate together and runs the same steps before
+and after merge:
+
+- Server smoke (30 ticks) and water smoke (300 ticks), seed 1337, with ABBA
+  batches and 20 measured samples per revision. Both comparisons retain the 5%
+  relative policy; water compares `water_phase_p95_ms`.
+- Candidate shipping-default simulation capture on default, mountains and
+  archipelago, with replay, 600 ticks, seed 1337, surface/collision radii 1 and
+  autosave every 30 ticks. The existing capture and proposal scripts run, then
+  `check_sim_budgets.py --require-complete` enforces the committed stage work
+  limits. Proposal output is evidence; it never replaces the baseline.
+- Comparison and simulation evidence uploads, including failed-run evidence
+  where available. Capture, validation and budget failures fail the PR check.
+
+The check name is unchanged; branch-protection settings are not changed by the
+workflow. It uses standard `ubuntu-24.04`, four build workers, the existing
+90-minute job cap and 20-minute capture-step cap. Allow roughly 48 minutes for
+the paired lane plus up to 20 minutes for capture; cache misses and setup can
+increase elapsed time within the job cap. This is an estimate, not a newly
+measured hosted-run duration. Unrelated `devel` PRs allocate no paired runner.
+
+After merge, pushes to `main` and `devel` still run these steps for every tip
+with a nonzero predecessor, comparing the previous tip against the pushed SHA.
+PRs compare the PR base SHA against the head SHA. These differing revision pairs
+and runner timing noise mean pre-merge success cannot guarantee post-merge
+success. Scheduled runs do not run the paired comparison; manual simulation
+qualification remains opt-in. Missing or incomparable evidence fails measurement,
+while an underpowered relative result is an explicit warning. Historical bases
+without water-smoke or the compatible perf schema retain their recorded degraded
+observation behavior. Windows and macOS exercise the portable runner contract
+only; engine measurement on those systems remains expansion work.
 
 Hardware rendering requires a labeled, fixed Windows runner with a pinned driver,
 power profile, display mode, and background-service policy. That lane runs nightly
@@ -165,7 +398,9 @@ Use the lowest layer that reproduces the regression, then correlate upward:
 - Tracy supplies cross-platform CPU zones and frame timelines when enabled in a
   dedicated profiling build.
 - Windows Performance Recorder/Analyzer and GPUView diagnose scheduling, I/O, and
-  CPU/GPU queue interaction; RenderDoc captures frame state.
+  CPU/GPU queue interaction; RenderDoc or Nsight Graphics captures OpenGL frame state.
+  PIX captures D3D12 only, so the client's PIX capture leg reports unsupported on
+  OpenGL and names RenderDoc and Nsight instead of reporting a capture as started.
 - Linux `perf` supplies sampled call stacks and hardware counters where runner
   permissions allow it.
 - macOS Instruments and `xctrace` provide time, allocation, and GPU traces.
@@ -176,6 +411,10 @@ measurement so a change can be traced from end-to-end symptoms to a subsystem an
 then to code.
 
 ## Render capture state
+
+For Windows OpenGL GPU evidence with RenderDoc or Nsight Graphics, follow the
+[GPU capture recipe](gpu-capture-recipe.md), including the separate timestamp run
+and CPU-side PIX comparison.
 
 The default `--render-benchmark` camera is `(8,56,8)`, yaw `35`, pitch `-6`,
 with render time of day `0.04`. Streaming and rendering use that pose after
@@ -264,12 +503,97 @@ The paired server lane prepares an explicit common historical workload in isolat
 `base/perf-common` and `head/perf-common` roots. Both checkouts compile the same
 guarded fixture adapter, selected only by `.perf-controlled`, to pin legacy
 simulation gates, tuning and finite hydrology. Autosave is explicitly zero. The
-receipt records source hashes and the canonical input identity, including presets
-and systems.json. Generated saves do not enter that input hash. This measures a
-common workload with the existing 5% limit; a fixture transition alone is not a pass.
+receipt records source hashes and the shared resolved-input identity used by
+simulation-budget capture, including the preset tree, resolved transitive biome
+tables, systems.json and the control marker. Generated saves do not enter that
+input hash. This measures a common workload with the existing 5% limit; a fixture
+transition alone is not a pass.
 
 Native candidate simulation-budget capture runs separately without that marker and
 requires effective active regions, High water, finite hydrology, weather rain/events
 and allocated stateful aether. Its repeated stage traces supply the existing budget
-proposal process. Null baseline identity/work ceilings require CI evidence before
-pinning; they must not be invented or treated as passing performance qualification.
+proposal process. CI enforces the committed work ceilings with `--require-complete`;
+changing them requires captured evidence and review, not automatic re-pinning.
+
+## Regional admission measurement reports
+
+`tools/perf/regional_admission_report.py` produces a file-only diagnostic report;
+measurements on representative native worlds remain pending. Workload recipes are
+inventoried in `tools/perf/fixtures/regional-admission-workloads.json`: populated
+shipping rosters, mixed cadence with boundary crossings, and growing frozen history
+with fixed active work. Recipes describe required evidence; they do not configure
+or launch those workloads. Ordinary smoke captures alone do not establish the
+mixed-cadence or frozen-history cases.
+
+Use `capture_sim_budget.py` for captures; its command already selects both
+`--planted-roster` and `--ecology-roster`. For the committed budget identity, use
+seed `1337`, `--ticks 600 --radius 1 --collision-radius 1`. Retain all three preset
+artifacts and `capture.json` externally. The report reuses the validated loader:
+shipping simulation gates, populated work, complete timer/work traces and matching
+replay hashes are required. It requires the resolved fixture hash and preset-tree
+hash, and retains source revision, dirty status and executable SHA-256.
+
+Add `regional-admission.json` inside each capture directory with schema
+`luminumbra.regional_admission_evidence.v1` and these fields:
+
+- `workload`: one recipe identifier from the workload manifest.
+- `setup`: an `{ "artifact": "setup.json", "sha256": "<64 lowercase hex>" }`
+  pin. Hash the actual UTF-8 file bytes, including line endings.
+- `build`: nonempty strings for `compiler`, `build_type`, `cmake_options` and
+  `instrumentation` (use an explicit `none` where appropriate).
+- `host`: nonempty strings for `os`, `cpu`, `gpu`, `driver`, `power_profile`,
+  `cpu_affinity` and `background_services`. Include relevant versions/settings.
+- Optional `path_evidence`: a map from preset name to an artifact/SHA-256 pin for
+  a path receipt. Missing receipts leave coverage unevaluated; invalid, stale,
+  unreadable or escaping references refuse the report.
+
+The setup document uses schema `luminumbra.regional_admission_setup.v1`, a
+nonempty `preparation` procedure, an `inputs` list of artifact/SHA-256 pins for
+all additional preparation inputs (empty for ordinary shipping rosters), positive
+`active_regions`, nonnegative `frozen_history_records` and `boundary_transitions`,
+and distinct positive integer `cadence_ticks`. Mixed workloads require at least
+two cadences and a positive transition count; history workloads require positive
+frozen history. These setup values describe the intended preparation; path
+receipts must separately establish what ran. Hash every additional resolved input,
+including initial-state data, rather than recording only a filename. References
+are confined to the capture directory and use the shared portable regular-file
+reader. Diagnostic bounds are three preset artifacts of at most 64 MiB each,
+1 MiB per metadata/setup/receipt JSON, and sixteen additional inputs of at most
+64 MiB each. These bounds do not alter simulation limits.
+
+First run the report without path receipts to obtain `workload_sha256` and each
+preset's `capture_sha256`. This hashes the canonical object containing
+`artifact_sha256` and `build` from the report, binding the receipt to the source
+revision, dirty flag and executable hash even if two builds emit identical artifacts.
+`artifact_sha256` hashes canonical artifact JSON (sorted keys, compact separators,
+ASCII escapes), rather than original artifact bytes. Attach observations
+from retained native diagnostic traces in a receipt with schema
+`luminumbra.regional_admission_paths.v1`, those two hashes, and `observations`:
+`[{ "path": "entity_admission", "tick": 1, "count": 3 }]`. Use the path names
+in the workload manifest. Each path/tick pair must be unique, ticks must be inside
+the capture, and counts must be unsigned 64-bit integers. Only positive counts
+establish exercise; empty or zero observations remain unevaluated. Receipts are
+supplied evidence, not instrumentation generated by this tool. In particular,
+nonzero `crops` or `events` stage work does not prove crop birth or event
+continuation, and no stage total proves ground settlement. Preserve the source
+traces and the procedure used to derive each receipt alongside the evidence.
+
+```sh
+python3 -I -B tools/perf/test_regional_admission_report.py
+python3 -I -B tools/perf/regional_admission_report.py EVIDENCE_DIRECTORY > REPORT.json
+python3 -I -B tools/perf/regional_admission_report.py BEFORE_DIRECTORY --compare AFTER_DIRECTORY > COMPARISON.json
+python3 -B tools/perf/check_sim_budgets.py EVIDENCE_DIRECTORY tools/perf/baselines/sim-budgets.json --require-complete
+```
+
+Reports retain p50/p95/p99/maximum timings, complete deterministic stage and
+available work-item traces, world/replay hashes, path coverage and workload
+identity. Historical captures without work-item counters label that comparison
+unevaluated. Timings are observational and never override changed work or hashes.
+Comparison reuses `sim_budget_compare.py` and requires identical recipe, setup,
+resolved fixture/preset hashes, seed, ticks, radii, build settings and host settings;
+revision and executable hashes may differ and remain visible on both sides.
+Different frozen-history sizes are separate workloads: inspect their reports
+while holding active preparation fixed, rather than treating them as a matched
+timing pair. Run the existing budget checker separately; a report is not a budget
+pass, and committed operation ceilings remain enforced and unchanged. No speedup,
+regression or native operation-bound qualification is claimed by this tooling.

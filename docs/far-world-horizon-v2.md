@@ -10,8 +10,9 @@ and packaged `data/common/systems.json`. To opt out, set
 
 Merge this entry into the existing document. Missing configuration or an absent
 flag requests Ladder. The per-user `settings.json` overlay reads only `user.*`,
-so it cannot override this render flag; there is no far-mode environment or CLI
-override. Restart the client after changing the setting.
+so it cannot override this render flag. Use `--systems-config <path>` to load
+a systems document containing the render flag. There is no dedicated far-mode
+CLI flag or environment override. Restart the client after changing the setting.
 
 Requested mode and effective mode remain separate. Unsupported backends, invalid
 or mismatched cave policy, and missing immutable authority still refuse Ladder
@@ -19,6 +20,81 @@ and select effective Legacy. Requested/effective mode and refusal reasons remain
 visible in the debug HUD and diagnostic snapshots. Normal presets still lack
 the injected immutable fixture, so the default request does not establish native
 Ladder activation or qualification.
+
+## Native diagnostics measurement
+
+`--far-ladder-diagnostics` opts into session authority binding for measurement.
+It is honored only while systems.json `render.far_world_ladder.enabled` is not
+false. Its finite chunk-index ceiling derives from the streaming resident budget
+and default parked-byte budget; tile/window limits remain separate. It changes
+no shipping defaults or authority rules revision.
+
+Benchmark JSON records `far_world.diagnostics_binding` separately from frame
+selection refusals: `enabled`, `attempted`, `attached`, `refused` are booleans;
+`refusal` is the binding refusal name, `error` retains at most 255 bytes of host
+error text, and `epoch` is the uint64 world epoch passed to configuration.
+`enabled:false` means the diagnostics object does not exist; when systems.json
+suppresses the flag, `error` names the disabled setting. A host attachment
+refusal can have `refusal:"None"` after successful configuration; inspect
+`refused` and `error` together. Missing cave policy records `InvalidCavePolicy`.
+The validator refuses a binding that contradicts this lifecycle: `attempted`
+needs `enabled`, `attached` or `refused` needs `attempted`, and `attached` and
+`refused` are never both true.
+
+The capture validator treats a capture as a diagnostics request when
+`cli:--far-ladder-diagnostics` is in `debug_overrides.active` (v3 and later) or
+when `far_world.diagnostics_binding`, which every schema records, shows any
+of `enabled`, `attempted`, `attached` or `refused` true or a non-empty `error`.
+A v2 capture has no `debug_overrides`, so its binding alone carries the request;
+a default binding (all false, empty `error`) is not a request. A request whose
+measured frames never have `effective_mode:"ladder"` is rejected, even without
+`--ladder-baseline`. The error
+includes the measured frame count, effective-mode and selection-refusal counts,
+and binding refusal name/text, or says the binding outcome was not recorded.
+
+For the native reference pair, merge `render.far_world_ladder.enabled:false`
+into a systems document for the Legacy run. Pass it with
+`--systems-config legacy-systems.json`; omitting the diagnostics flag alone
+still requests Ladder because systems.json defaults to Ladder. For example,
+add these arguments to the otherwise identical capture commands:
+
+```sh
+# Legacy reference: legacy-systems.json contains the disabled render setting.
+--systems-config legacy-systems.json --declare-render-overrides legacy-overrides.json
+# Ladder measurement: ladder-systems.json leaves enabled true or absent.
+--systems-config ladder-systems.json --far-ladder-diagnostics --declare-render-overrides ladder-overrides.json
+```
+
+`--systems-config` is outside the benchmark's known option list and must be
+declared as `"cli:--systems-config":"legacy-systems.json"` (or the Ladder path).
+The Ladder declaration also includes `"cli:--far-ladder-diagnostics":"true"`.
+Use v3 for `--declare-render-overrides`, whose object must exactly match all
+observed render overrides. The Ladder run must show effective Ladder on settled
+measured frames; use `--ladder-baseline` to require every measured frame to meet
+the full Ladder coverage and authority checks. Keep profile, capture size,
+warmup and measured frame count identical within each reference pair.
+
+## Legacy refusal fallback
+
+Effective Legacy advances and submits terrain and its water sheets after a
+Ladder refusal. If preparation changes the selection from Ladder to Legacy,
+the same frame advances Legacy once; successful Ladder preparation does not
+advance Legacy. Initial suppression and suppression published by preparation
+prevent that fallback update. This transition uses the existing bounded Legacy
+build and upload queues; it does not wait for cold terrain to become resident.
+
+Legacy upload freshness is region-scoped, so unrelated authority updates do not
+starve completed terrain and water builds. Local and halo authority changes,
+parameter changes and invalid immutable payloads still reject stale builds.
+Tree impostors require resident terrain support: submitted or resident live
+terrain, or confirmed resident terrain from the selected far renderer. Unknown
+far coverage refuses the impostor and retains the available mesh LOD fallback.
+
+Registered CPU selection and source-contract regressions cover preparation
+refusal, suppression and successful Ladder preparation. Existing terrain/water
+and impostor regressions cover residency and ownership. Native re-capture of
+the preview and archipelago horizon remains pending for issue #867; these
+checks do not establish native visual qualification or close that issue.
 
 `farlod-horizon-analysis.json` keeps the historical
 `luminumbra.farlod_horizon.v1` keys and thresholds. Its most-converged legacy

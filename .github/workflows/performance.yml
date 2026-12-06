@@ -1,4 +1,7 @@
 name: Performance observations
+# Bind qualification dispatch inputs before jobs exist, for idempotent release evidence requests.
+# Other events keep their default titles: pull request title, push commit message, workflow name.
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && format('Qualification capture {0}', inputs.expected_sha) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
   pull_request:
@@ -57,6 +60,9 @@ jobs:
     outputs:
       needs_cpp: ${{ steps.paths.outputs.needs_cpp }}
       needs_python: ${{ steps.paths.outputs.needs_python }}
+      needs_heavy: ${{ steps.paths.outputs.needs_heavy }}
+      heavy_reason: ${{ steps.paths.outputs.heavy_reason }}
+      needs_server_perf: ${{ steps.server-paths.outputs.needs_server_perf }}
     steps:
       - name: Check out repository and PR history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,6 +74,7 @@ jobs:
           CI_EVENT: ${{ github.event_name }}
           CI_REPOSITORY: ${{ github.repository }}
           CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.base_ref }}
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -75,33 +82,90 @@ jobs:
           # The explicit guard also handles bases predating the fail-open rules.
           all_lanes() {
             echo 'Classification uncertain or CI inputs changed; running all lanes'
-            printf 'needs_cpp=true\nneeds_python=true\n' >> "$GITHUB_OUTPUT"
+            printf 'needs_cpp=true\nneeds_python=true\nneeds_heavy=true\nheavy_reason=classification_uncertain\n' >> "$GITHUB_OUTPUT"
           }
-          if [ "$CI_EVENT" != pull_request ] || [ -z "$CI_BASE_SHA" ] ||
-             [ -z "$CI_HEAD_SHA" ] || [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
+          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+             [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
+             [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
             all_lanes
           elif ! git diff --quiet "$CI_BASE_SHA" "$CI_HEAD_SHA" -- tools/ci/ .github/workflows/ scripts/; then
             all_lanes
           elif git show "$CI_BASE_SHA:tools/ci/ci_paths.py" > "$RUNNER_TEMP/trusted-ci-paths.py"; then
-            if ! python3 -I -B "$RUNNER_TEMP/trusted-ci-paths.py" classify --root "$GITHUB_WORKSPACE"; then
+            rm -f "$RUNNER_TEMP/classified-paths.txt"
+            if GITHUB_OUTPUT="$RUNNER_TEMP/classified-paths.txt" python3 -I -B "$RUNNER_TEMP/trusted-ci-paths.py" classify --root "$GITHUB_WORKSPACE" &&
+               python3 -I -B -c '
+          import pathlib, sys
+          rows = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          assert len(rows) == 4
+          values = dict(row.split("=", 1) for row in rows)
+          assert set(values) == {"needs_cpp", "needs_python", "needs_heavy", "heavy_reason"}
+          assert all(values[key] in ("true", "false") for key in ("needs_cpp", "needs_python", "needs_heavy"))
+          if values["needs_heavy"] == "false":
+              assert values["heavy_reason"] == "reviewed_presentation_or_docs"
+          else:
+              assert values["needs_cpp"] == "true"
+              assert values["heavy_reason"] in ("non_pr_event", "main_or_unknown_base", "classification_uncertain", "heavy_sensitive_paths")
+          ' "$RUNNER_TEMP/classified-paths.txt"; then
+              cat "$RUNNER_TEMP/classified-paths.txt" >> "$GITHUB_OUTPUT"
+            else
               all_lanes
             fi
           else
             all_lanes
           fi
+      - name: Classify server performance paths
+        id: server-paths
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          CI_BASE_REF: ${{ github.base_ref }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Load policy from the base; old or invalid policy keeps measurements on.
+          all_perf() {
+            echo 'needs_server_perf=true' >> "$GITHUB_OUTPUT"
+          }
+          if [ "$CI_EVENT" != pull_request ] || [ "$CI_BASE_REF" != devel ] || [ -z "$CI_BASE_SHA" ] ||
+             [ -z "$CI_HEAD_SHA" ] || [ -z "$CI_REPOSITORY" ] || [ -z "$CI_HEAD_REPOSITORY" ] ||
+             [ "$CI_REPOSITORY" != "$CI_HEAD_REPOSITORY" ]; then
+            all_perf
+          elif ! git diff --quiet "$CI_BASE_SHA" "$CI_HEAD_SHA" -- tools/ci/ .github/workflows/ scripts/; then
+            all_perf
+          elif git show "$CI_BASE_SHA:tools/ci/ci_paths.py" > "$RUNNER_TEMP/trusted-perf-paths.py"; then
+            rm -f "$RUNNER_TEMP/classified-perf-paths.txt"
+            if GITHUB_OUTPUT="$RUNNER_TEMP/classified-perf-paths.txt" python3 -I -B "$RUNNER_TEMP/trusted-perf-paths.py" classify-performance --root "$GITHUB_WORKSPACE" &&
+               python3 -I -B -c '
+          import pathlib, sys
+          rows = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          assert rows in (["needs_server_perf=true"], ["needs_server_perf=false"])
+          ' "$RUNNER_TEMP/classified-perf-paths.txt"; then
+              cat "$RUNNER_TEMP/classified-perf-paths.txt" >> "$GITHUB_OUTPUT"
+            else
+              all_perf
+            fi
+          else
+            all_perf
+          fi
 
   runner-contract:
     name: Runner contract / ${{ matrix.os }}
+    # Reuse the required heavy checks' routed-skip pattern. Python inputs also
+    # matter here; uncertain classification must keep the contracts runnable.
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test performance result contract
+        shell: bash
         run: |
           python tools/perf/test_perf.py
           python tools/perf/test_fixture_hash.py
@@ -109,10 +173,20 @@ jobs:
           python tools/perf/test_render_contract.py
           python tools/perf/test_capture_sim_budget.py
           python tools/perf/test_sim_budget_gate.py
+          python tools/perf/test_terrain_aov_paths.py
           python tools/perf/test_check_residency.py
+          python tools/perf/test_plan_qualification.py
+          python tools/perf/test_run_qualification.py
+          python tools/perf/test_render_runner_evidence.py
           python tools/perf/test_render_budget.py
+          python tools/perf/test_check_gl_debug_log.py
+          python tools/perf/test_check_shader_cache_evidence.py
+          python tools/perf/test_compare_runtime_boot.py
+          python tools/perf/test_summarize_process_receipts.py
           python tools/ci/test_validate_performance_measurement.py
           python tools/ci/test_qualification_capture.py
+      - name: Test acceptance matrix execution contract
+        run: python tools/ci/test_check_acceptance_matrix.py
 
   # Drafts cannot merge. ready_for_review reruns these jobs on the same
   # head; maintainers must wait for its required checks to pass before merging.
@@ -138,8 +212,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install measurement dependencies
+        timeout-minutes: 25
         run: |
-          sudo apt-get update
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
           sudo apt-get install -y --no-install-recommends \
             build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
             libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
@@ -154,14 +229,24 @@ jobs:
           restore-keys: |
             perf-linux-x64-gcc-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
             perf-linux-x64-gcc-ccache-
+      - name: Prepare fresh RmlUi build root
+        run: python3 -I -B tools/ci/rmlui_source.py init --root build/perf
       - name: Configure
-        run: cmake --preset perf -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: cmake --preset perf "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build measurement target
-        run: cmake --build --preset perf --target worldgen_preview_test --parallel 4
+        run: cmake --build --preset perf --target worldgen_preview_test luminumbra_client_app --parallel 4
+      - name: Test native render runner
+        # These registered cases run tools/perf/test_render_runner.py with the client
+        # and generated synthetic assets; the contract job needs neither.
+        run: |
+          env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset perf --no-tests=error \
+              -R '^(RenderTraversalIntegrated|RenderWorkloadSaveLoadIntegrated|RenderWorkloadNoAudioIntegrated|RenderBenchmarkStreamRadiusRefusal|RenderEscapingAudioRefusal|RenderAbsoluteTextureRefusal|RenderParentRelativeTextureRefusal|RenderSceneConfigSeparateRefusal|RenderSceneConfigAssignmentRefusal|RenderExistingWorldOptionFormsRefusal|RenderTraversalDurationOptionFormsRefusal|RenderCaptureOptionMissingValuesRefusal|RenderTraversalOwnerOptionFormsRefusal|RenderBenchmarkImplicitCreationFailure|RenderBenchmarkMeasuredFrameBounds|RenderBenchmarkIsolationSubmission|RenderBenchmarkOverrideCollection|RenderTraversalEmbeddedPresetRefusal)$' \
+              --output-on-failure
       - name: Measure preview frame
         run: |
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset perf --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset perf --no-tests=error \
               -R '^WorldgenPreviewTest\.(PerFrameRenderProducesComparableObservation|ResolvedShippingHillsRendersWithDefaultTemporalPresentation)$' \
               --output-on-failure --output-junit performance.junit.xml
       - name: Validate measurement evidence
@@ -200,18 +285,16 @@ jobs:
 
   server-smoke-comparison:
     name: Server smoke observation / base versus head
-    # Runs on ready pull requests that target main (the promotion gate, where the
-    # water verdict is required before release) and on pushes to main and devel
-    # (so merged devel tips get complete verdicts after the fact). It is skipped on
-    # pull requests that target devel: it is not a required devel check and costs
-    # about 48 runner-minutes per push. The event.before guard stays because a
-    # first push to a branch has no base to compare against; schedule and manual
-    # events are excluded on purpose (they define no base/candidate SHA pair).
+    # Ready devel PRs run only for server performance inputs; main promotions
+    # and merged tips keep complete verdicts. Reuse the paired build and capture
+    # caps on standard runners. A first push has no base to compare against;
+    # schedule and manual events likewise define no base/candidate SHA pair.
     needs: changes
     if: >-
-      !cancelled() && needs.changes.outputs.needs_cpp != 'false' &&
+      !cancelled() &&
       (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
-      ((github.event_name == 'pull_request' && github.base_ref == 'main') ||
+      ((github.event_name == 'pull_request' && (github.base_ref == 'main' ||
+      (github.base_ref == 'devel' && (needs.changes.result != 'success' || needs.changes.outputs.needs_server_perf != 'false')))) ||
       (github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') &&
       github.event.before != '0000000000000000000000000000000000000000'))
@@ -223,14 +306,42 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: head
+          # The merge base below needs the history connecting the candidate to
+          # the target branch; a depth-1 checkout cannot compute it.
+          fetch-depth: 0
+      # A pull request is compared against the commit its branch left the
+      # target branch from, so only the PR's own changes separate the two
+      # builds. The target-branch tip would also charge the PR with every
+      # later target-branch speedup or slowdown. Push events keep the pushed
+      # range's before commit.
+      - name: Resolve comparison base
+        id: comparison-base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TIP_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          sha="$TIP_SHA"
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git -C head fetch --no-tags origin "$TIP_SHA"
+            sha=$(git -C head merge-base "$TIP_SHA" "$HEAD_SHA")
+          fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "comparison base is not a commit id: $sha" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "server-smoke: comparing candidate $HEAD_SHA against base $sha (target tip $TIP_SHA)." >> "$GITHUB_STEP_SUMMARY"
       - name: Check out base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ref: ${{ steps.comparison-base.outputs.sha }}
           path: base
       - name: Install build dependencies
+        timeout-minutes: 25
         run: |
-          sudo apt-get update
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
           sudo apt-get install -y --no-install-recommends \
             build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
             libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
@@ -240,7 +351,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
-          key: perf-paired-linux-x64-gcc-${{ github.event.pull_request.base.sha || github.event.before }}-${{ github.event.pull_request.head.sha || github.sha }}
+          key: perf-paired-linux-x64-gcc-${{ steps.comparison-base.outputs.sha }}-${{ github.event.pull_request.head.sha || github.sha }}
           restore-keys: perf-paired-linux-x64-gcc-
       - name: Prepare explicit common comparison workload
         run: |
@@ -248,7 +359,10 @@ jobs:
             --receipt build/server-comparison-fixture.json
       - name: Configure identical builds
         run: |
-          cmake -S base -B build/base -G Ninja \
+          if [[ -f base/tools/ci/rmlui_source.py ]]; then
+            python3 -I -B base/tools/ci/rmlui_source.py init --root build/base
+          fi
+          cmake -S base -B build/base "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fno-omit-frame-pointer" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -259,7 +373,8 @@ jobs:
             -DLUMINUMBRA_ENABLE_TRACY=OFF \
             -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_PROJECT_INCLUDE="$GITHUB_WORKSPACE/head/cmake/performance_manifest.cmake"
-          cmake -S head -B build/head -G Ninja \
+          python3 -I -B head/tools/ci/rmlui_source.py init --root build/head
+          cmake -S head -B build/head "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fno-omit-frame-pointer" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -283,7 +398,7 @@ jobs:
           python3 head/tools/perf/perf.py run \
             --workload server-smoke --workload-version 1 --layer end-to-end \
             --preset perf --build-manifest build/base/performance-build.json \
-            --commit "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --commit "${{ steps.comparison-base.outputs.sha }}" \
             --mode observation --warmup 1 --samples 10 --timeout 180 \
             --parameter ticks=30 --parameter surface_radius=1 \
             --parameter collision_radius=1 --parameter seed=1337 \
@@ -337,7 +452,7 @@ jobs:
           python3 head/tools/perf/perf.py run \
             --workload server-smoke --workload-version 1 --layer end-to-end \
             --preset perf --build-manifest build/base/performance-build.json \
-            --commit "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --commit "${{ steps.comparison-base.outputs.sha }}" \
             --mode observation --warmup 1 --samples 10 --timeout 180 \
             --parameter ticks=30 --parameter surface_radius=1 \
             --parameter collision_radius=1 --parameter seed=1337 \
@@ -405,7 +520,7 @@ jobs:
           python3 head/tools/perf/perf.py run \
             --workload water-smoke --workload-version 1 --layer simulation \
             --preset perf --build-manifest build/base/performance-build.json \
-            --commit "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --commit "${{ steps.comparison-base.outputs.sha }}" \
             --mode observation --warmup 1 --samples 10 --timeout 300 \
             --parameter ticks=300 --parameter surface_radius=2 \
             --parameter collision_radius=1 --parameter seed=1337 \
@@ -463,7 +578,7 @@ jobs:
           python3 head/tools/perf/perf.py run \
             --workload water-smoke --workload-version 1 --layer simulation \
             --preset perf --build-manifest build/base/performance-build.json \
-            --commit "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --commit "${{ steps.comparison-base.outputs.sha }}" \
             --mode observation --warmup 1 --samples 10 --timeout 300 \
             --parameter ticks=300 --parameter surface_radius=2 \
             --parameter collision_radius=1 --parameter seed=1337 \
@@ -592,7 +707,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
-          key: perf-paired-linux-x64-gcc-${{ github.event.pull_request.base.sha || github.event.before }}-${{ github.event.pull_request.head.sha || github.sha }}
+          key: perf-paired-linux-x64-gcc-${{ steps.comparison-base.outputs.sha }}-${{ github.event.pull_request.head.sha || github.sha }}
 
   qualification-capture:
     name: Simulation budget qualification / candidate
@@ -611,8 +726,9 @@ jobs:
         id: identity
         run: python3 tools/ci/qualification_capture.py preflight --lane server-capture --expected-sha "$QUALIFICATION_EXPECTED_SHA"
       - name: Install candidate build dependencies
+        timeout-minutes: 25
         run: |
-          sudo apt-get update
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
           sudo apt-get install -y --no-install-recommends \
             build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
             libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
@@ -631,7 +747,8 @@ jobs:
       - name: Configure candidate
         id: configure
         run: |
-          cmake -S . -B build/qualification-build -G Ninja \
+          python3 -I -B tools/ci/rmlui_source.py init --root build/qualification-build
+          cmake -S . -B build/qualification-build "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja \
             -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fno-omit-frame-pointer" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \

@@ -155,6 +155,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 148,
+      "license": "MIT",
+      "path": "data/common/items/items.json",
+      "sha256": "186f8eede4d0ffcc9ff10f9544b2ec47748afa1793195ee6bd902644ea9d3d54",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 3729,
       "license": "MIT",
       "path": "data/common/materials.json",
@@ -1023,10 +1030,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1547,
+      "bytes": 1552,
       "license": "MIT",
       "path": "data/ui/base.rcss",
-      "sha256": "6170b904975638801c36e08c915392e8ae9f4eb130c8008e993c507a8cf3aa4b",
+      "sha256": "4c961a80364e36d38a4af919a594d6153d4968cd6c396c979cd21a70859d547e",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1072,10 +1079,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 25238,
+      "bytes": 26110,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "6e37c1224c85458f3c1fb448330f722567b7bdbf5a4a735e8b42c7a5db119c2f",
+      "sha256": "c464c9a44fac0965fe5a561c2bfacfb2b69f294eb9f0aed77374e956f9c1ba14",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1093,10 +1100,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 14026,
+      "bytes": 14218,
       "license": "MIT",
       "path": "data/ui/pages.rcss",
-      "sha256": "f9c5a946f9a0d083863d8751ed9fa8f8db44debe3dea869e1204913e2bf19ee1",
+      "sha256": "670c4e67aaa14f12f54d14ae46b80cf8045062f5b66567a44307b8a45cc4c2ef",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1114,10 +1121,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 7832,
+      "bytes": 16094,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "92240f1d34220a1a17f40a6da825b7791ec161c1a62b716f363a1e6ee6a23914",
+      "sha256": "7547bbf594f3131452c0e19bfe0718b79e6095fa0b1e6abf3864c090e634df05",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1359,6 +1366,13 @@
       "source": "Luminumbra documentation assets"
     },
     {
+      "bytes": 5057,
+      "license": "MIT",
+      "path": "test/fixtures/AvatarContinuationWorld.h",
+      "sha256": "ad3d71cc9976ce08bd526989f90cb2b4c24466dfe8ef98ff70fe4caa4c16462d",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 756,
       "license": "MIT",
       "path": "test/fixtures/TerrainFixtureParams.h",
@@ -1380,10 +1394,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 995,
+      "bytes": 929,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/r.0.0.lmr",
-      "sha256": "351f81e865582c139a5c8f56294f39eed4b35df7024c4d4bee4447a2dc81d675",
+      "sha256": "be83faddcb10be2dad186de415d074db0b6ff0352fdc5b95b81e92c904f3d65e",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1394,10 +1408,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 995,
+      "bytes": 929,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/r.0.0.lmr",
-      "sha256": "351f81e865582c139a5c8f56294f39eed4b35df7024c4d4bee4447a2dc81d675",
+      "sha256": "be83faddcb10be2dad186de415d074db0b6ff0352fdc5b95b81e92c904f3d65e",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1448,6 +1462,13 @@
       "path": "test/fixtures/dem/plains.json",
       "sha256": "0eef164bdd242f1a5f90902c2d96dc33fea44d97cb9724c8f0eb5ebc7352f81d",
       "source": "documented DEM fixtures"
+    },
+    {
+      "bytes": 1210,
+      "license": "MIT",
+      "path": "test/fixtures/deterministic-work-budgets.json",
+      "sha256": "760650661062465d03fbe510307910adf345c4b058b3db1ee8495fcb86a7422f",
+      "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 960,
@@ -1534,10 +1555,101 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1618,
+      "bytes": 8740,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/correct-load.json",
+      "sha256": "f02334485f307099a02b61ac9b2eda89db9519c7dc027484677490db19b547b3",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 8746,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/correct-save.json",
+      "sha256": "e57263297e8f3bc74cbb09d2600ab0f497b48f3bf6b4de737463f8436570d221",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 7508,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/missing-load.json",
+      "sha256": "1831bff00b6a7da6270b1fc8f063138c750778d0916de0bc0774c20ed684c827",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 8705,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/reseed-load.json",
+      "sha256": "7236f85fe56adb5f3bfd3def9e98020855fe49fc2a8987de668b53b02dbdf0f2",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 8670,
+      "license": "MIT",
+      "path": "test/fixtures/storm-reload/reset-load.json",
+      "sha256": "8e140c45482d8496ec54820c6b776f524bfd3947af437111ed9533d7f65f72cf",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 142,
+      "license": "MIT",
+      "path": "test/fixtures/tidy_header_smoke.h",
+      "sha256": "93ccbaeb17192aeaaab1e134a764ebc41d1b49fad386ead8715fe4b49ba93cdb",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 49167,
+      "license": "MIT",
+      "path": "test/rendering/shader_scenes/references/material.ppm",
+      "sha256": "a7b13d68514eae8135d6f6b4921a85157476061fee5e1e70807978daba64b855",
+      "source": "Luminumbra shader scene references"
+    },
+    {
+      "bytes": 49167,
+      "license": "MIT",
+      "path": "test/rendering/shader_scenes/references/night-sky.ppm",
+      "sha256": "b0c91db903d9f48edda3769d458eade2cdf21fc1dda7a2c670cd10fd53e0d774",
+      "source": "Luminumbra shader scene references"
+    },
+    {
+      "bytes": 49167,
+      "license": "MIT",
+      "path": "test/rendering/shader_scenes/references/normal-decode.ppm",
+      "sha256": "b516ca7cc9bffbd12cecedcc0f0c28ee7f076b287601f4a99dd54bcae1fc4ad2",
+      "source": "Luminumbra shader scene references"
+    },
+    {
+      "bytes": 49167,
+      "license": "MIT",
+      "path": "test/rendering/shader_scenes/references/post-edge.ppm",
+      "sha256": "3cda07bc6988509ceeaa5522822948086fd78f9c5a8764ef06bfcd93ffdfcb72",
+      "source": "Luminumbra shader scene references"
+    },
+    {
+      "bytes": 49167,
+      "license": "MIT",
+      "path": "test/rendering/shader_scenes/references/reversed-z.ppm",
+      "sha256": "d2c0f9e1a62e750c2ea88959818e53b9e155e1ecf1516e5f1603fd9a612c1c26",
+      "source": "Luminumbra shader scene references"
+    },
+    {
+      "bytes": 49167,
+      "license": "MIT",
+      "path": "test/rendering/shader_scenes/references/terrain-blend.ppm",
+      "sha256": "b079254cb96c67ae0eeaada25d0da87536d672d333cc8b130a43b8279a5d29c3",
+      "source": "Luminumbra shader scene references"
+    },
+    {
+      "bytes": 49167,
+      "license": "MIT",
+      "path": "test/rendering/shader_scenes/references/tree-cutout.ppm",
+      "sha256": "d2f7312235786b11c22e66a155d2f4699ab7112bd80a65e30e88558a89705e95",
+      "source": "Luminumbra shader scene references"
+    },
+    {
+      "bytes": 1643,
       "license": "MIT",
       "path": "worlds/atlas/presets-rev6/README.md",
-      "sha256": "f642c9a383cf1859cdf50a0f39bfa04da44082d94c584bb55f1a4fe9d801d573",
+      "sha256": "22abb01072ad5f418e7cfb37bb7311708e29fff028189459d11d0cda253f01d8",
       "source": "Luminumbra authored worlds"
     },
     {
@@ -1611,59 +1723,66 @@
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2119,
+      "bytes": 2157,
       "license": "MIT",
       "path": "worlds/atlas/presets/amplified.json",
-      "sha256": "b9ad7ca896371e23fdb259d6e5e12b12396287d99e566012bfa18b0f47ac8468",
+      "sha256": "eafc6542e1961226b03c6fff14d9a146bc12704f5ce73dac67cb951365e362e2",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1678,
+      "bytes": 1716,
       "license": "MIT",
       "path": "worlds/atlas/presets/archipelago.json",
-      "sha256": "92dcb69fd2db07acadf0a369468272fca71eb0b05f70e5b161e0487adcdfaa53",
+      "sha256": "7a2eca05ad9fc2145529cfcd2eaee3237b0fe97bddde61989ab6b9a7ca0575f0",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2099,
+      "bytes": 2137,
       "license": "MIT",
       "path": "worlds/atlas/presets/cave_dense.json",
-      "sha256": "4b7c31ac3354db8921aea738749488525da6cb4d122a982c556a797b4ec82a1b",
+      "sha256": "416c5a8d847c31e240fe3d103ed73e769131e3488a9ef1096076f01235d67a18",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2126,
+      "bytes": 2164,
       "license": "MIT",
       "path": "worlds/atlas/presets/caverns.json",
-      "sha256": "6f5552bdf0effbbedddcd258689494dedf12623d62b39bc98b1909c24ab7e3b1",
+      "sha256": "ce2b4554cb192a0b933389dcf156c45050f09faaa85ce7ddf958b64263c2dd25",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2852,
+      "bytes": 2890,
       "license": "MIT",
       "path": "worlds/atlas/presets/default.json",
-      "sha256": "17b979e37a53cd5a584e47c9b30fdcb72f41235f26e664906f74e94cb63eb3e7",
+      "sha256": "54d96e92cf6c08037ac3cb822d76cf60ab1c7c8b45abbfb2757ae867578c7466",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1354,
+      "bytes": 1392,
       "license": "MIT",
       "path": "worlds/atlas/presets/flat_lands.json",
-      "sha256": "a5930e21a0a2d1d93361fae20672f535e0316493e2c220a75f50e17d1828938c",
+      "sha256": "ed5193fec54cd59b1c41484f598c9a42bca92fb5fd39bed7956b71f6cb9d14e9",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1762,
+      "bytes": 1800,
       "license": "MIT",
       "path": "worlds/atlas/presets/mountains.json",
-      "sha256": "312a57f03dea9fd4d9a0899a16cd30831e9d4ff9d42d2ab6b618f41b372ae64f",
+      "sha256": "d9166554506783e4ac45d97aac4c757ea3117bac5004ac97fc927b7407e91b0b",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1492,
+      "bytes": 1807,
+      "license": "MIT",
+      "path": "worlds/atlas/presets/mountains_band_limited.json",
+      "sha256": "b027bb37db2baf7bffda18e0d48f58d8e144de96c2c61240d9d2defff9c08632",
+      "source": "Luminumbra authored worlds"
+    },
+    {
+      "bytes": 1530,
       "license": "MIT",
       "path": "worlds/atlas/presets/temperate_forest.json",
-      "sha256": "ecdb37cae5d256df22c221573db5fa34c3760c10d21147106768aa81a5608cb1",
+      "sha256": "611c0a6e2d6bcdca79c2ebcad07dd3bb8d7fd0bae1d44f9a5cccfba318b77bb2",
       "source": "Luminumbra authored worlds"
     }
   ],

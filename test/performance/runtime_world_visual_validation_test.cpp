@@ -1,4 +1,6 @@
 #include "../fixtures/TerrainFixtureParams.h"
+#include "../support/GameSessionTestWorld.h"
+#include "../support/UniqueTempPath.h"
 #include "gtest/gtest.h"
 
 #define GLFW_INCLUDE_NONE
@@ -9,25 +11,36 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
+#include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "entt/entt.hpp"
+#include "entt/entity/registry.hpp"
 #include "nlohmann/json.hpp"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
 #include "core/JobSystem.h"
+#include "luminumbra_client/core/RuntimeScenarioConfig.h"
 #include "luminumbra_client/core/RuntimeScenarioHarness.h"
+#include "luminumbra_client/rendering/FarLodSystem.h"
+#include "luminumbra_common/replay/RegionScheduleTrace.h"
+#include "luminumbra_common/replay/ReplayStream.h"
+#include "luminumbra_server/modes/ModeHelpers.h"
+#include "luminumbra_server/modes/Modes.h"
 #include "systems/PhysicsSystem.h"
+#include "systems/RegionalWater.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include "world/Chunk.h"
 #include "world/TerrainPresetLoader.h"
@@ -36,6 +49,27 @@ namespace fs = std::filesystem;
 
 using namespace Luminumbra;
 using namespace Luminumbra::Systems;
+
+TEST(SurfaceWorkAdmission, DirectScenarioConfigsRefuseBeforeWorldMutation) {
+    using namespace Client::ScenarioHarness;
+    for (const bool collision : {false, true}) {
+        for (const int radius : {-1, 13, 10000, std::numeric_limits<int>::max()}) {
+            NetworkedSessionDriver::Config network;
+            network.surface_radius = collision ? 12 : radius;
+            network.collision_radius = collision ? radius : 4;
+            NetworkedSessionDriver driver;
+            // No live client is necessary: radius admission precedes even the
+            // client-null check and all host jobs, world creation and output.
+            EXPECT_FALSE(driver.Begin(nullptr, network));
+            EXPECT_EQ(driver.failure_reason(), "surface_radius_unsupported");
+            RuntimeScenarioConfig persistence;
+            persistence.horizon_radius = network.surface_radius;
+            persistence.collision_radius = network.collision_radius;
+            const auto result = RunPersistenceRoundtripSavePhase(persistence, nullptr);
+            EXPECT_EQ(result.failure_reason, "surface_radius_unsupported");
+        }
+    }
+}
 
 TEST(PrecipitationAnalysis, CrosswindRaisesSlantWithoutLengtheningStreaks) {
     constexpr int width = 160;
@@ -446,7 +480,10 @@ void WritePpm(const fs::path& path, int width, int height, const std::vector<uns
     output << "P6\n" << width << " " << height << "\n255\n";
     for (int y = height - 1; y >= 0; --y) {
         for (int x = 0; x < width; ++x) {
-            const std::size_t pixel = (static_cast<std::size_t>(y) * width + x) * 4u;
+            const std::size_t pixel =
+                (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                 static_cast<std::size_t>(x)) *
+                4u;
             const unsigned char rgb[3] = {rgba[pixel], rgba[pixel + 1u], rgba[pixel + 2u]};
             output.write(reinterpret_cast<const char*>(rgb), 3);
         }
@@ -1061,4 +1098,703 @@ TEST(RuntimeWorldVisualValidationTest, JoinReadinessKeepsCollisionBudgetNearFiel
     EXPECT_EQ(horizon.collision_chunks, 81u);
     EXPECT_GE(horizon.mesh_chunks, 600u);
     EXPECT_GT(horizon.mesh_chunks, horizon.collision_chunks);
+}
+
+namespace {
+class ClientReplayProducerTest : public testing::TestWithParam<bool> {};
+} // namespace
+
+TEST(ClientBootPreparation, MissingSystemsInvalidRadiiAndCancellationRefuseBeforeMutation) {
+    world::GameSession missing;
+    world::GameSession::BootSettleStats stats;
+    EXPECT_FALSE(missing.PrepareInitialSimulation(0, 0));
+    EXPECT_FALSE(missing.SettleInitialSimulation({}, stats));
+
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    world::GameSession client;
+    client.SetJobSystem(&jobs);
+    client.SetRootPath(root.root_string());
+    ASSERT_TRUE(client.CreateWorld("Client", "424242", "default"));
+    ASSERT_TRUE(client.LoadWorldState());
+    const auto before = TestSupport::SessionWorldHash(client);
+    for (const int radius : {-1, 13, (std::numeric_limits<int>::max)()}) {
+        EXPECT_FALSE(client.PrepareInitialSimulation(radius, 0));
+        EXPECT_FALSE(client.PrepareInitialSimulation(0, radius));
+    }
+    std::stop_source cancellation;
+    cancellation.request_stop();
+    EXPECT_FALSE(client.PrepareInitialSimulation(0, 0, cancellation.get_token()));
+    EXPECT_FALSE(client.SettleInitialSimulation({}, stats, cancellation.get_token()));
+    EXPECT_EQ(TestSupport::SessionWorldHash(client), before);
+    EXPECT_EQ(client.GetSimulationTickCount(), 0u);
+    EXPECT_FALSE(fs::exists(client.GetWorldSaveDir() / "desync.lrec1"));
+}
+
+TEST(ClientBootPreparation, LoadedEntryPreservesWaterAtTickZero) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    world::GameSession original;
+    original.SetJobSystem(&jobs);
+    original.SetRootPath(root.root_string());
+    ASSERT_TRUE(original.CreateWorld("Client", "424242", "default"));
+    ASSERT_TRUE(original.LoadWorldState());
+    original.GetWorldSystem()->debug_set_streaming_radius_cap(1);
+    ASSERT_TRUE(original.PrepareInitialSimulation(0, 0));
+    // A full snapshot keeps every settled chunk in the save. With active regions the
+    // loaded entry may regenerate clean chunks instead of adopting them; either way the
+    // shared boot preparation must reproduce the same water state at tick zero.
+    ASSERT_TRUE(original.SaveWorldStateTo(original.GetWorldSaveDir(), nullptr, true));
+    const auto before = original.ComputeChunkStateHash();
+
+    world::GameSession loaded;
+    loaded.SetJobSystem(&jobs);
+    loaded.SetRootPath(root.root_string());
+    ASSERT_TRUE(loaded.LoadWorld(original.GetMetadata().worldId));
+    loaded.GetWorldSystem()->debug_set_streaming_radius_cap(1);
+    ASSERT_TRUE(loaded.PrepareInitialSimulation(0, 0));
+    // Regional authority includes parked canonical columns; residency can differ
+    // after reopening while the complete authoritative state stays identical.
+    EXPECT_EQ(loaded.ComputeChunkStateHash(), before);
+    EXPECT_EQ(loaded.GetSimulationTickCount(), 0u);
+    EXPECT_EQ(loaded.TickSimulation(loaded.GetSimulationClock().fixed_dt()), 1u);
+}
+
+TEST(ClientBootPreparation, RadiusZeroSettlesStreamingAndWaterAtTickZero) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    world::GameSession client;
+    client.SetJobSystem(&jobs);
+    client.SetRootPath(root.root_string());
+    ASSERT_TRUE(client.CreateWorld("Client", "424242", "default"));
+    ASSERT_TRUE(client.LoadWorldState());
+    ASSERT_EQ(client.GetLastLoadedChunkCount(), 0u);
+    ASSERT_TRUE(client.GetWorldSystem()->durable_chunk_inventory().empty());
+    ASSERT_FALSE(client.RestoredWorldSnapshot());
+    client.GetWorldSystem()->debug_set_streaming_radius_cap(1);
+    ASSERT_TRUE(client.PrepareInitialSimulation(0, 0));
+    auto* world_system = client.GetWorldSystem();
+    EXPECT_GE(world_system->get_streaming_telemetry_stats().frames_observed, 240u);
+    EXPECT_TRUE(world_system->get_streaming_telemetry_stats().quiescent());
+    const auto spawn = SHIELD_WorldSystem::world_to_chunk_coords(client.GetMetadata().spawnPoint);
+    const auto chunks = world_system->snapshot_streamed_chunks();
+    ASSERT_FALSE(chunks.empty());
+    for (const auto& chunk : chunks) {
+        ASSERT_TRUE(chunk);
+    }
+    // Regional water belongs to the canonical ring around the boot
+    // anchor, including parked columns. Stacked render layers do not own grids.
+    for (int dz = -RegionalWater::kSimulationRingRadius; dz <= RegionalWater::kSimulationRingRadius;
+         ++dz) {
+        for (int dx = -RegionalWater::kSimulationRingRadius;
+             dx <= RegionalWater::kSimulationRingRadius;
+             ++dx) {
+            const auto column = world_system->inspect_water_column({spawn.x + dx, 0, spawn.z + dz});
+            ASSERT_TRUE(column);
+            EXPECT_TRUE(column->has_water_sim.load(std::memory_order_acquire));
+            EXPECT_TRUE(column->has_complete_water_state());
+            EXPECT_TRUE(column->has_water_authority());
+        }
+    }
+    EXPECT_TRUE(std::any_of(chunks.begin(), chunks.end(), [&](const auto& chunk) {
+        return chunk->get_coords().x != spawn.x || chunk->get_coords().z != spawn.z;
+    }));
+    EXPECT_EQ(client.GetSimulationTickCount(), 0u);
+}
+
+TEST(ClientBootPreparation, RegionalWaterParkingRefusalLeavesBootUncountedAndCanRetry) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    world::GameSession client;
+    client.SetActiveRegionsEnabled(true);
+    client.SetJobSystem(&jobs);
+    client.SetRootPath(root.root_string());
+    ASSERT_TRUE(client.CreateTransientWorld("Boot water refusal", "424242", "default"));
+    auto* world_system = client.GetWorldSystem();
+    world_system->debug_set_streaming_radius_cap(1);
+    const auto ledger = client.GetActiveRegionLedger().encode();
+    world_system->set_parked_bytes_limit(SHIELD_WorldSystem::kWaterColumnReservationBytes - 1);
+    world::GameSession::BootSettleStats stats;
+    EXPECT_FALSE(client.SettleInitialSimulation({}, stats));
+    EXPECT_EQ(stats.water_chunks, 0u);
+    EXPECT_EQ(stats.uninited, RegionalWater::kSimulationRingColumns);
+    EXPECT_EQ(client.GetSimulationTickCount(), 0u);
+    EXPECT_EQ(client.GetActiveRegionLedger().encode(), ledger);
+
+    world_system->set_parked_bytes_limit(RegionalWater::kSimulationRingColumns *
+                                         SHIELD_WorldSystem::kWaterColumnReservationBytes);
+    ASSERT_TRUE(client.SettleInitialSimulation({}, stats));
+    EXPECT_EQ(stats.water_chunks, RegionalWater::kSimulationRingColumns);
+    EXPECT_EQ(stats.uninited, 0u);
+    EXPECT_EQ(client.GetSimulationTickCount(), 0u);
+    EXPECT_EQ(client.GetActiveRegionLedger().encode(), ledger);
+    EXPECT_EQ(client.TickSimulation(client.GetSimulationClock().fixed_dt()), 1u);
+}
+
+TEST(ClientBootPreparation, SpawnFarTerrainBuildsAfterWaterSettle) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    world::GameSession client;
+    client.SetJobSystem(&jobs);
+    client.SetRootPath(root.root_string());
+    ASSERT_TRUE(client.CreateWorld("Client", "424242", "default"));
+    ASSERT_TRUE(client.LoadWorldState());
+    auto* world_system = client.GetWorldSystem();
+    world_system->debug_set_streaming_radius_cap(4);
+    ASSERT_TRUE(client.PrepareInitialSimulation(4, 4));
+    const auto check_tiles = [](world::GameSession& session, const fs::path& save_dir) {
+        auto* system = session.GetWorldSystem();
+        const auto spawn = session.GetMetadata().spawnPoint;
+        const int home_rx = static_cast<int>(std::floor(spawn.x / World::kFarLodRegionSizeMeters));
+        const int home_rz = static_cast<int>(std::floor(spawn.z / World::kFarLodRegionSizeMeters));
+        const auto before = TestSupport::SessionWorldHash(session);
+        // This spawn's radius-four footprint crosses both region axes. The
+        // water-owned columns need not lie in the spawn's own region.
+        std::size_t water_owned_entries = 0;
+        for (int rz = home_rz - 1; rz <= home_rz; ++rz) {
+            for (int rx = home_rx - 1; rx <= home_rx; ++rx) {
+                const auto snapshot = system->capture_far_lod_sdf_snapshot(rx, rz);
+                ASSERT_TRUE(snapshot);
+                water_owned_entries += static_cast<std::size_t>(std::count_if(
+                    snapshot->entries.begin(), snapshot->entries.end(), [](const auto& entry) {
+                        return entry.provenance == ChunkSdfProvenance::LoadedOrEdited;
+                    }));
+                for (const auto tier : {World::FarLodTier::F1, World::FarLodTier::F2}) {
+                    const auto outcome = Rendering::BuildFarLodWorkerTile(
+                        *system, *snapshot, tier, rx, rz, save_dir);
+                    EXPECT_TRUE(outcome.ok) << "region=" << rx << ',' << rz << ' ' << outcome.error;
+                    EXPECT_FALSE(outcome.mesh.vertices.empty());
+                    EXPECT_FALSE(outcome.mesh.indices.empty());
+                    EXPECT_TRUE(outcome.tile.sdf_bricks.empty());
+                    EXPECT_TRUE(system->is_far_lod_sdf_snapshot_current(*snapshot, true));
+                    if (!save_dir.empty()) {
+                        // Also recover with no live SDFs: water-only lod-0 save
+                        // records intentionally omit their regenerable terrain.
+                        Systems::FarLodSdfSnapshot durable_only;
+                        durable_only.params_hash = snapshot->params_hash;
+                        const auto recovered = Rendering::BuildFarLodWorkerTile(
+                            *system, durable_only, tier, rx, rz, save_dir);
+                        EXPECT_TRUE(recovered.ok) << recovered.error;
+                        EXPECT_FALSE(recovered.mesh.vertices.empty());
+                        EXPECT_FALSE(recovered.mesh.indices.empty());
+                        EXPECT_TRUE(recovered.tile.sdf_bricks.empty());
+                    }
+                }
+            }
+        }
+        EXPECT_GT(water_owned_entries, 0u);
+        EXPECT_EQ(TestSupport::SessionWorldHash(session), before);
+        EXPECT_EQ(session.GetSimulationTickCount(), 0u);
+    };
+    ASSERT_NO_FATAL_FAILURE(check_tiles(client, {}));
+    ASSERT_TRUE(client.SaveWorldStateTo(client.GetWorldSaveDir(), nullptr, true));
+    world::GameSession loaded;
+    loaded.SetJobSystem(&jobs);
+    loaded.SetRootPath(root.root_string());
+    ASSERT_TRUE(loaded.LoadWorld(client.GetMetadata().worldId));
+    loaded.GetWorldSystem()->debug_set_streaming_radius_cap(4);
+    ASSERT_TRUE(loaded.PrepareInitialSimulation(4, 4));
+    ASSERT_NO_FATAL_FAILURE(check_tiles(loaded, loaded.GetWorldSaveDir()));
+}
+
+TEST(ClientBootPreparation, DrainedStreamingAndWaterOnlyTerrainArePresentationReady) {
+    JobSystem jobs;
+    jobs.startup(1);
+    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    SHIELD_WorldSystem world_system(&jobs, nullptr, params, 4242);
+    entt::registry registry;
+    world_system.wait_for_streaming_jobs();
+    EXPECT_TRUE(world_system.get_streaming_telemetry_stats().quiescent());
+    auto chunk = std::make_shared<Chunk>(IVec3(0, 0, 0));
+    constexpr std::size_t kSamples =
+        static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
+    chunk->sdf_data.assign(kSamples, -1.0f);
+    // Generated data enters the scheduler as Idle, awaiting its first mesh.
+    chunk->set_state(ChunkState::Idle);
+    ASSERT_TRUE(world_system.adopt_streamed_chunk(chunk));
+    world_system.update(registry, Vec3(8.0f), nullptr, false);
+    ASSERT_EQ(world_system.get_last_streaming_budget_stats().meshing_candidates, 1u);
+    ASSERT_EQ(world_system.get_last_streaming_budget_stats().submitted_meshing, 1u);
+    ASSERT_FALSE(world_system.get_streaming_telemetry_stats().quiescent());
+    world_system.wait_for_streaming_jobs();
+    EXPECT_TRUE(world_system.get_streaming_telemetry_stats().quiescent());
+    world_system.wait_for_streaming_jobs();
+    EXPECT_TRUE(world_system.get_streaming_telemetry_stats().quiescent());
+
+    // A water-only save dependency must not hold the terrain cache stale.
+    chunk->set_water_authority();
+    chunk->mark_water_data_dirty();
+    ASSERT_TRUE(chunk->is_voxel_data_dirty());
+    ASSERT_FALSE(chunk->has_terrain_authority());
+    const auto water_only = world_system.capture_far_lod_sdf_snapshot(0, 0);
+    ASSERT_TRUE(water_only);
+    ASSERT_EQ(water_only->entries.size(), 1u);
+    EXPECT_EQ(water_only->entries.front().provenance, ChunkSdfProvenance::LoadedOrEdited);
+    ASSERT_TRUE(water_only->entries.front().payload);
+    EXPECT_EQ(water_only->entries.front().payload->source_kind,
+              World::FarLodBrickSourceKind::RegenerableCache);
+    EXPECT_TRUE(water_only->entries.front().authority_durable);
+    EXPECT_TRUE(world_system.is_far_lod_sdf_snapshot_current(*water_only, true));
+    EXPECT_TRUE(chunk->is_voxel_data_dirty());
+
+    // Edited terrain retains its save dependency, including after water ownership.
+    chunk->mark_voxel_data_dirty();
+    const auto edited = world_system.capture_far_lod_sdf_snapshot(0, 0);
+    ASSERT_TRUE(edited);
+    ASSERT_EQ(edited->entries.size(), 1u);
+    ASSERT_TRUE(edited->entries.front().payload);
+    EXPECT_EQ(edited->entries.front().payload->source_kind,
+              World::FarLodBrickSourceKind::Authoritative);
+    EXPECT_FALSE(edited->entries.front().authority_durable);
+    EXPECT_FALSE(world_system.is_far_lod_sdf_snapshot_current(*water_only, true));
+    chunk->clear_voxel_data_dirty();
+    const auto durable = world_system.capture_far_lod_sdf_snapshot(0, 0);
+    ASSERT_TRUE(durable);
+    ASSERT_EQ(durable->entries.size(), 1u);
+    EXPECT_TRUE(durable->entries.front().authority_durable);
+}
+
+TEST(ClientBootPreparation, StreamingDrainRetainsUnadmittedCandidates) {
+    JobSystem jobs;
+    jobs.startup(1);
+    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    SHIELD_WorldSystem world_system(&jobs, nullptr, params, 4242);
+    entt::registry registry;
+    // This backlog selects a 320-item prefix. Uniform SDFs keep the fixed
+    // workload bounded while exercising snapshot backpressure too.
+    constexpr int kChunks = 321;
+    constexpr std::size_t kSamples =
+        static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
+    for (int x = 0; x < kChunks; ++x) {
+        auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+        chunk->sdf_data.assign(kSamples, -1.0f);
+        chunk->set_state(ChunkState::Idle);
+        ASSERT_TRUE(world_system.adopt_streamed_chunk(chunk));
+    }
+    world_system.update(registry, Vec3(8.0f), nullptr, false);
+    const auto frame = world_system.get_last_streaming_budget_stats();
+    ASSERT_EQ(frame.meshing_candidates, static_cast<std::size_t>(kChunks));
+    ASSERT_GT(frame.meshing_budget, 0);
+    ASSERT_LT(static_cast<std::size_t>(frame.meshing_budget), frame.meshing_candidates);
+    const auto unadmitted =
+        frame.meshing_candidates - static_cast<std::size_t>(frame.meshing_budget);
+    for (int barrier = 0; barrier < 2; ++barrier) {
+        // Other public drains can consume retained work before this observation.
+        world_system.wait_for_promotion_jobs();
+        world_system.wait_for_admitted_streaming_jobs();
+        world_system.wait_for_streaming_jobs();
+        const auto& streaming = world_system.get_streaming_telemetry_stats();
+        EXPECT_FALSE(streaming.quiescent());
+        EXPECT_EQ(streaming.last_queue_depth, unadmitted);
+        EXPECT_EQ(streaming.generation_batches, 0u);
+        EXPECT_EQ(streaming.meshing_batches, 0u);
+        EXPECT_EQ(streaming.pending_lod_chunks, 0u);
+        EXPECT_FALSE(streaming.promotion_pending);
+        EXPECT_EQ(world_system.get_last_streaming_budget_stats().submitted_meshing,
+                  frame.submitted_meshing);
+    }
+}
+
+TEST_P(ClientReplayProducerTest, AutomaticDumpMatchesCliBootAndReconstructsStartWorld) {
+    namespace replay = Luminumbra::Replay;
+    const TestSupport::HeadlessRoot root;
+    const auto systems = luminumbra::core::SystemConfig::FromJsonString(
+        GetParam() ? R"({"sim":{"active_regions":{"enabled":true}}})"
+                   : R"({"sim":{"active_regions":{"enabled":false}}})");
+    ServerCliOptions options;
+    options.root = root.root_string();
+    options.seed = GetParam() ? "4294967297" : "424242";
+    options.preset = "default";
+    options.ticks = 1;
+    options.surface_radius = 0;
+    options.collision_radius = 0;
+    options.test_streaming_radius_cap = 1;
+    options.systems_config_override = systems;
+    options.record_path = (root.path() / "cli.lrec1").string();
+    ASSERT_EQ(RunRecord(options), 0);
+    const auto cli = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(cli.has_value());
+    if (!cli)
+        return;
+
+    // Ordinary client entry: create/adopt state, then use the same entry
+    // preparation as main_client before presentation, ticks or recording.
+    JobSystem client_jobs;
+    client_jobs.startup(1);
+    world::GameSession client;
+    client.SetJobSystem(&client_jobs);
+    client.SetRootPath(root.root_string());
+    client.ApplySystemConfig(systems);
+    ASSERT_TRUE(client.CreateWorld("Client", options.seed, options.preset));
+    ASSERT_TRUE(client.LoadWorldState());
+    client.GetWorldSystem()->debug_set_streaming_radius_cap(options.test_streaming_radius_cap);
+    ASSERT_TRUE(client.PrepareInitialSimulation(options.surface_radius, options.collision_radius));
+    EXPECT_EQ(client.GetSimulationTickCount(), 0u);
+    const auto start_hash = TestSupport::SessionWorldHash(client);
+    EXPECT_EQ(start_hash, cli->header.start_world_hash);
+    const auto dump = client.GetWorldSaveDir() / "desync.lrec1";
+    Client::ScenarioHarness::NetworkedSessionDriver::Config config;
+    config.seed = GetParam() ? 4294967297ull : 424242ull;
+    config.root_path = root.root_string();
+    config.systems_config_override = systems;
+    config.surface_radius = 0;
+    config.collision_radius = 0;
+    config.test_streaming_radius_cap = options.test_streaming_radius_cap;
+    config.hash_cadence_ticks = 1;
+    config.budget_ticks = 1;
+    {
+        Client::ScenarioHarness::NetworkedSessionDriver driver;
+        ASSERT_TRUE(driver.Begin(&client, config)) << driver.failure_reason();
+        // A deterministic authority edit AFTER the recorder captured tick zero
+        // forces the real desync path to publish the client's recording.
+        const auto chunks = client.GetWorldSystem()->snapshot_streamed_chunks();
+        ASSERT_FALSE(chunks.empty());
+        const auto edited = std::find_if(chunks.begin(), chunks.end(), [](const auto& chunk) {
+            return chunk && !chunk->sdf_data.empty();
+        });
+        ASSERT_NE(edited, chunks.end());
+        (*edited)->sdf_data.front() += 100.0f;
+        (*edited)->mark_voxel_data_dirty();
+        driver.StepAgreedTick();
+        driver.Disconnect();
+    }
+    const auto automatic = replay::ReadReplay(dump.string());
+    ASSERT_TRUE(automatic.has_value());
+    if (!automatic)
+        return;
+    EXPECT_EQ(automatic->header.version, replay::kLrec1BootVersion);
+    EXPECT_EQ(automatic->header.authority_boot, cli->header.authority_boot);
+    EXPECT_EQ(automatic->header.seed, cli->header.seed);
+    EXPECT_EQ(automatic->header.seed_string, cli->header.seed_string);
+    EXPECT_EQ(automatic->header.preset, cli->header.preset);
+    EXPECT_EQ(automatic->header.preset_hash, cli->header.preset_hash);
+    EXPECT_EQ(automatic->header.surface_radius, cli->header.surface_radius);
+    EXPECT_EQ(automatic->header.collision_radius, cli->header.collision_radius);
+    EXPECT_EQ(automatic->header.tick_rate_hz, cli->header.tick_rate_hz);
+    EXPECT_EQ(automatic->header.engine_version, cli->header.engine_version);
+    EXPECT_EQ(automatic->header.system_config_identity, cli->header.system_config_identity);
+    EXPECT_EQ(automatic->header.preset_content_hash, cli->header.preset_content_hash);
+    EXPECT_EQ(automatic->header.weather_schedule, cli->header.weather_schedule);
+    EXPECT_EQ(automatic->header.start_world_hash, start_hash);
+    EXPECT_EQ(automatic->header.start_world_hash, cli->header.start_world_hash);
+    const auto playback_config = ReplayRunnerConfigFrom(options, automatic->header);
+    ASSERT_TRUE(playback_config.has_value());
+    if (!playback_config)
+        return;
+    Server::ServerWorldRunner playback(*playback_config, {.owner_continuation = true});
+    ASSERT_TRUE(playback.Boot());
+    EXPECT_EQ(playback.ComputeWorldHash(), automatic->header.start_world_hash);
+    EXPECT_EQ(playback.Session()->ActiveRegionsEnabled(), GetParam());
+    const auto playback_step = playback.RunFixedTicks(1);
+    ASSERT_EQ(playback_step.ticks_executed, 1u);
+    ASSERT_FALSE(playback_step.region_fault);
+    options.replay_path = dump.string();
+    options.artifact_path = (root.path() / "client-playback.json").string();
+    // The unrecorded edit must diverge at the checkpoint, after reconstructing
+    // the identical start world. This exercises playback of the unmodified dump.
+    EXPECT_EQ(RunReplay(options), 1);
+    std::ifstream artifact_file(options.artifact_path);
+    ASSERT_TRUE(artifact_file.is_open());
+    const auto artifact = nlohmann::json::parse(artifact_file);
+    EXPECT_EQ(artifact.at("divergence_tick"), 1u);
+    EXPECT_NE(artifact.at("divergence_section"), "region_schedule");
+    if (GetParam()) {
+        replay::RegionScheduleTrace trace;
+        std::string trace_error;
+        ASSERT_TRUE(replay::ReadRegionScheduleTrace(dump, 1, trace, trace_error)) << trace_error;
+        ASSERT_EQ(trace.size(), 1u);
+        EXPECT_EQ(trace.front().second, client.GetRegionSchedule().digest);
+        EXPECT_EQ(trace.front().second, playback.Session()->GetRegionSchedule().digest);
+        replay::RegionScheduleTrace cli_trace;
+        ASSERT_TRUE(replay::ReadRegionScheduleTrace(options.record_path, 1, cli_trace, trace_error))
+            << trace_error;
+        EXPECT_EQ(trace, cli_trace);
+        artifact_file.close();
+        fs::remove(options.artifact_path);
+        fs::remove(dump.string() + ".regions.json");
+        EXPECT_EQ(RunReplay(options), 1);
+        EXPECT_FALSE(fs::exists(options.artifact_path));
+        // A valid, checksummed older schedule must reach the schedule oracle,
+        // rather than masquerading as a checkpoint/world divergence.
+        trace.front().second =
+            trace.front().second == "0000000000000000" ? "1111111111111111" : "0000000000000000";
+        ASSERT_TRUE(replay::WriteRegionScheduleTrace(dump, trace, trace_error)) << trace_error;
+        EXPECT_EQ(RunReplay(options), 1);
+        std::ifstream stale_file(options.artifact_path);
+        ASSERT_TRUE(stale_file.is_open());
+        const auto stale = nlohmann::json::parse(stale_file);
+        EXPECT_EQ(stale.at("divergence_tick"), 1u);
+        EXPECT_EQ(stale.at("divergence_section"), "region_schedule");
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(AuthorityBackends, ClientReplayProducerTest, testing::Bool());
+
+TEST(NetworkedSessionDriverTest, MissingAndAdvancedWorldsRefuseBeforeHostCreation) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    world::GameSession client;
+    client.SetRootPath(root.root_string());
+    client.SetJobSystem(&jobs);
+    Client::ScenarioHarness::NetworkedSessionDriver::Config config;
+    config.root_path = root.root_string();
+    config.surface_radius = 0;
+    config.collision_radius = 0;
+    {
+        Client::ScenarioHarness::NetworkedSessionDriver driver;
+        EXPECT_FALSE(driver.Begin(&client, config));
+        EXPECT_EQ(driver.failure_reason(), "client_boot_not_fresh");
+    }
+    ASSERT_TRUE(client.CreateWorld("Advanced client", "424242", "default"));
+    ASSERT_TRUE(client.LoadWorldState());
+    ASSERT_EQ(client.TickSimulation(client.GetSimulationClock().fixed_dt()), 1u);
+    const auto count = std::distance(fs::directory_iterator(root.path() / "worlds/saves"),
+                                     fs::directory_iterator{});
+    Client::ScenarioHarness::NetworkedSessionDriver driver;
+    EXPECT_FALSE(driver.Begin(&client, config));
+    EXPECT_EQ(driver.failure_reason(), "client_boot_not_fresh");
+    EXPECT_EQ(std::distance(fs::directory_iterator(root.path() / "worlds/saves"),
+                            fs::directory_iterator{}),
+              count);
+    EXPECT_EQ(client.GetSimulationTickCount(), 1u);
+}
+
+TEST(NetworkedSessionDriverTest, PresentationPreloadPreservesBothStartingAuthorityHashes) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    world::GameSession client;
+    client.SetJobSystem(&jobs);
+    client.SetRootPath(root.root_string());
+    client.ApplySystemConfig(
+        luminumbra::core::SystemConfig::LoadFromRuntimeRoot(root.root_string()));
+    ASSERT_TRUE(client.CreateWorld("Presentation", "424242", "default"));
+    ASSERT_TRUE(client.LoadWorldState());
+    auto* world_system = client.GetWorldSystem();
+    Client::ScenarioHarness::NetworkedSessionDriver::Config config;
+    config.test_streaming_radius_cap = 1;
+    world_system->debug_set_streaming_radius_cap(config.test_streaming_radius_cap);
+    ASSERT_TRUE(client.PrepareInitialSimulation(0, 0));
+    EXPECT_LE(world_system->get_last_streaming_budget_stats().target_render_radius,
+              config.test_streaming_radius_cap);
+    const auto before = TestSupport::SessionWorldHash(client);
+    ASSERT_TRUE(
+        world_system->PrepareInitialWaterPresentationNear(client.GetMetadata().spawnPoint, 0));
+    EXPECT_EQ(TestSupport::SessionWorldHash(client), before);
+    config.root_path = root.root_string();
+    config.surface_radius = 0;
+    config.collision_radius = 0;
+    config.budget_ticks = 0;
+    Client::ScenarioHarness::NetworkedSessionDriver driver;
+    ASSERT_TRUE(driver.Begin(&client, config)) << driver.failure_reason();
+    EXPECT_EQ(driver.agreed_ticks(), 0u);
+    const TestSupport::ScopedTempFile artifact_file("networked-session-presentation", ".json");
+    const auto artifact_dir = artifact_file.Path().parent_path();
+    EXPECT_TRUE(driver.WriteArtifact(artifact_dir, 0.0));
+    std::ifstream input(artifact_dir / "networked-session-analysis.json");
+    ASSERT_TRUE(input.is_open());
+    nlohmann::json artifact;
+    input >> artifact;
+    EXPECT_TRUE(artifact.at("end_hashes_equal").get<bool>());
+    EXPECT_EQ(client.GetWorldClock().tick(), 0u);
+}
+
+namespace {
+
+class NetworkedSessionDriverPreparationTest : public testing::Test {
+protected:
+    void SetUp() override {
+        jobs.startup(1);
+        client.SetJobSystem(&jobs);
+        client.SetRootPath(root.root_string());
+        config.root_path = root.root_string();
+        const auto systems = luminumbra::core::SystemConfig::Defaults();
+        config.systems_config_override = systems;
+        client.ApplySystemConfig(systems);
+        ASSERT_TRUE(client.CreateWorld("Preparation retries", "424242", "default"));
+        ASSERT_TRUE(client.LoadWorldState());
+        config.surface_radius = 0;
+        config.collision_radius = 0;
+        config.budget_ticks = 3;
+        config.hash_cadence_ticks = 1;
+        config.test_streaming_radius_cap = 1;
+        client.GetWorldSystem()->debug_set_streaming_radius_cap(config.test_streaming_radius_cap);
+        ASSERT_TRUE(client.PrepareInitialSimulation(0, 0));
+
+        auto params = Luminumbra::Test::SyntheticTerrainParams();
+        params.base_amplitude = 0;
+        params.peaks_amplitude = 0;
+        params.height_offset = 8;
+        params.continental_spline = {{{-1, 0}}, {{1, 0}}};
+        refusal_world = std::make_unique<SHIELD_WorldSystem>(nullptr, nullptr, params, 4242);
+        refusal_world->set_durable_residency(true);
+        auto partial = std::make_shared<Chunk>(IVec3(0, 0, 0));
+        partial->heightmap_data.assign(1, 8.0f);
+        partial->mark_sdf_loaded_or_edited();
+        ASSERT_TRUE(refusal_world->adopt_streamed_chunk(partial));
+    }
+
+    void TearDown() override {
+        ResumePreparation();
+    }
+
+    void RefusePreparation() {
+        auto* physics = client.GetPhysicsSystem();
+        // Use the existing incomplete-authority refusal, without editing either
+        // session's terrain or identity. Restore the binding before any tick runs.
+        physics->set_world_system(refusal_world.get());
+        refusal_avatar = physics->create_avatar_character({8.25f, 8.25f, 8.25f});
+        ASSERT_NE(refusal_avatar, PhysicsSystem::kInvalidAvatar);
+        ASSERT_FALSE(
+            physics->prepare_simulation_collisions({}, client.GetSimulationTickCount() + 1));
+        ASSERT_GT(physics->simulation_collision_sample_count(), 0u);
+        ASSERT_FALSE(client.GetRegionSchedulerFault());
+    }
+
+    void ResumePreparation() {
+        if (auto* physics = client.GetPhysicsSystem()) {
+            if (refusal_avatar != PhysicsSystem::kInvalidAvatar) {
+                physics->remove_avatar_character(refusal_avatar);
+                refusal_avatar = PhysicsSystem::kInvalidAvatar;
+            }
+            physics->set_world_system(client.GetWorldSystem());
+        }
+    }
+
+    void ExpectRetry(std::uint64_t tick) {
+        const auto collision_hash = client.GetPhysicsSystem()->simulation_collision_hash();
+        const auto world_hash = TestSupport::SessionWorldHash(client);
+        EXPECT_TRUE(driver.StepAgreedTick()) << driver.failure_reason();
+        EXPECT_FALSE(driver.finished());
+        EXPECT_FALSE(driver.desynced());
+        EXPECT_TRUE(driver.failure_reason().empty());
+        EXPECT_EQ(driver.agreed_ticks(), tick);
+        EXPECT_EQ(client.GetSimulationTickCount(), tick);
+        EXPECT_EQ(client.GetWorldClock().tick(), tick);
+        EXPECT_EQ(TestSupport::SessionWorldHash(client), world_hash);
+        EXPECT_EQ(client.GetPhysicsSystem()->simulation_collision_hash(), collision_hash);
+    }
+
+    TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    // The borrowed collision source outlives the session, including failed setup.
+    std::unique_ptr<SHIELD_WorldSystem> refusal_world;
+    world::GameSession client;
+    Client::ScenarioHarness::NetworkedSessionDriver::Config config;
+    Client::ScenarioHarness::NetworkedSessionDriver driver;
+    std::size_t refusal_avatar = PhysicsSystem::kInvalidAvatar;
+};
+
+} // namespace
+
+TEST_F(NetworkedSessionDriverPreparationTest,
+       PermanentPreparationRefusalIsBoundedAndLeavesTheTickPending) {
+    ASSERT_TRUE(driver.Begin(&client, config)) << driver.failure_reason();
+    ASSERT_NO_FATAL_FAILURE(RefusePreparation());
+    // Exactly budget_ticks retries plus one terminal attempt; never wait on
+    // finished(), so removing the production bound cannot hang this test.
+    for (std::uint64_t attempt = 0; attempt < config.budget_ticks; ++attempt) {
+        SCOPED_TRACE(attempt);
+        ExpectRetry(0);
+    }
+    EXPECT_FALSE(driver.StepAgreedTick());
+    EXPECT_TRUE(driver.finished());
+    EXPECT_FALSE(driver.desynced());
+    EXPECT_EQ(driver.failure_reason(), "region_preparation_stalled_at_tick_0");
+    EXPECT_EQ(driver.agreed_ticks(), 0u);
+    EXPECT_EQ(client.GetSimulationTickCount(), 0u);
+    EXPECT_EQ(client.GetWorldClock().tick(), 0u);
+    ResumePreparation();
+    EXPECT_FALSE(driver.StepAgreedTick());
+    EXPECT_EQ(driver.agreed_ticks(), 0u);
+    EXPECT_EQ(driver.failure_reason(), "region_preparation_stalled_at_tick_0");
+}
+
+TEST_F(NetworkedSessionDriverPreparationTest, ZeroBudgetRefusalTerminatesWithoutRetry) {
+    config.budget_ticks = 0;
+    ASSERT_TRUE(driver.Begin(&client, config)) << driver.failure_reason();
+    ASSERT_NO_FATAL_FAILURE(RefusePreparation());
+    EXPECT_FALSE(driver.StepAgreedTick());
+    EXPECT_TRUE(driver.finished());
+    EXPECT_EQ(driver.failure_reason(), "region_preparation_stalled_at_tick_0");
+    EXPECT_EQ(driver.agreed_ticks(), 0u);
+    EXPECT_EQ(client.GetSimulationTickCount(), 0u);
+}
+
+TEST_F(NetworkedSessionDriverPreparationTest, PreparationRecoveryAdvancesAgreedTicksNormally) {
+    ASSERT_TRUE(driver.Begin(&client, config)) << driver.failure_reason();
+    ASSERT_NO_FATAL_FAILURE(RefusePreparation());
+    for (std::uint64_t attempt = 0; attempt < config.budget_ticks - 1; ++attempt) {
+        ExpectRetry(0);
+    }
+    ResumePreparation();
+    for (std::uint64_t tick = 1; tick < config.budget_ticks; ++tick) {
+        SCOPED_TRACE(tick);
+        ASSERT_TRUE(driver.StepAgreedTick()) << driver.failure_reason();
+        EXPECT_EQ(driver.agreed_ticks(), tick);
+        EXPECT_EQ(client.GetSimulationTickCount(), tick);
+        EXPECT_FALSE(driver.desynced());
+        EXPECT_TRUE(driver.failure_reason().empty());
+    }
+    // The pump that agrees the final budgeted tick also finishes both peers, so
+    // that step reports termination; the retries spent did not shorten the run.
+    EXPECT_FALSE(driver.StepAgreedTick());
+    EXPECT_TRUE(driver.finished());
+    EXPECT_FALSE(driver.desynced());
+    EXPECT_TRUE(driver.failure_reason().empty());
+    EXPECT_EQ(driver.agreed_ticks(), config.budget_ticks);
+    EXPECT_EQ(client.GetSimulationTickCount(), config.budget_ticks);
+    EXPECT_FALSE(driver.StepAgreedTick());
+    EXPECT_EQ(driver.agreed_ticks(), config.budget_ticks);
+}
+
+TEST_F(NetworkedSessionDriverPreparationTest, SuccessfulTicksDoNotResetThePreparationRetryBudget) {
+    ASSERT_TRUE(driver.Begin(&client, config)) << driver.failure_reason();
+    ASSERT_NO_FATAL_FAILURE(RefusePreparation());
+    ExpectRetry(0);
+    ExpectRetry(0);
+    ResumePreparation();
+    ASSERT_TRUE(driver.StepAgreedTick()) << driver.failure_reason();
+    ASSERT_EQ(driver.agreed_ticks(), 1u);
+    ASSERT_NO_FATAL_FAILURE(RefusePreparation());
+    ExpectRetry(1);
+    ResumePreparation();
+    ASSERT_TRUE(driver.StepAgreedTick()) << driver.failure_reason();
+    ASSERT_EQ(driver.agreed_ticks(), 2u);
+    ASSERT_NO_FATAL_FAILURE(RefusePreparation());
+    EXPECT_FALSE(driver.StepAgreedTick());
+    EXPECT_TRUE(driver.finished());
+    EXPECT_FALSE(driver.desynced());
+    EXPECT_EQ(driver.failure_reason(), "region_preparation_stalled_at_tick_2");
+    EXPECT_EQ(driver.agreed_ticks(), 2u);
+    EXPECT_EQ(client.GetSimulationTickCount(), 2u);
+}
+
+TEST(NetworkedSessionDriverTest, MissingOrFailedSessionsCannotAdvertiseCleanDisconnect) {
+    for (const bool begin_failure : {false, true}) {
+        SCOPED_TRACE(begin_failure);
+        Client::ScenarioHarness::NetworkedSessionDriver driver;
+        if (begin_failure) {
+            EXPECT_FALSE(driver.Begin(nullptr, {}));
+            EXPECT_EQ(driver.failure_reason(), "client_session_null");
+        }
+        driver.Disconnect();
+        driver.Disconnect();
+        const TestSupport::ScopedTempFile artifact_file("networked-session-closure", ".json");
+        const auto artifact_dir = artifact_file.Path().parent_path();
+        EXPECT_FALSE(driver.WriteArtifact(artifact_dir, 0.0));
+        std::ifstream input(artifact_dir / "networked-session-analysis.json");
+        ASSERT_TRUE(input.is_open());
+        nlohmann::json artifact;
+        input >> artifact;
+        EXPECT_FALSE(artifact.at("clean_disconnect").get<bool>());
+        EXPECT_FALSE(artifact.at("passed").get<bool>());
+        input.close();
+    }
 }

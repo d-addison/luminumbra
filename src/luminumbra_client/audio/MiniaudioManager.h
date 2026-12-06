@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio/AudioAcceptance.h"
 #include "audio/IAudioManager.h"
 #include "audio/MixerModel.h"
 #include <array>
@@ -118,6 +119,29 @@ public:
         return m_engine != nullptr;
     }
 
+    // Const diagnostic reads the live engine/device and routing nodes, not launch flags.
+    AudioBackendState AcceptanceState() const {
+        auto* device = m_engine ? ma_engine_get_device(m_engine.get()) : nullptr;
+        return {.mode = "device",
+                .playback_enabled = IsPlaybackEnabled(),
+                .engine_initialized = m_engine != nullptr,
+                .device_started = device && ma_device_is_started(device) == MA_TRUE,
+                .sfx_routed = m_sfxGroup != nullptr,
+                .ambient_routed = m_ambientGroup != nullptr,
+                .events_routed = m_eventsGroup != nullptr,
+                .ui_routed = m_uiGroup != nullptr,
+                .playback_volumes =
+                    m_engine && m_sfxGroup
+                        ? std::optional<AudioVolumes>({ma_engine_get_volume(m_engine.get()),
+                                                       // Music-bus setting as applied; voice gain
+                                                       // also folds bank volume and ducking.
+                                                       m_musicVolume,
+                                                       ma_sound_group_get_volume(m_sfxGroup.get())})
+                        : std::nullopt,
+                .telemetry_enabled = false,
+                .retained_requests = 0};
+    }
+
     bool LoadBank(const std::string& bankPath) override;
     void UnloadBank(const std::string& bankPath) override;
 
@@ -131,7 +155,8 @@ public:
     bool PlayOneShot(const AudioEventID& eventID,
                      const glm::vec3& position,
                      BusId bus = BusId::Sfx) override;
-    bool PlayOneShot2D(const AudioEventID& eventID, BusId bus = BusId::Sfx) override;
+    bool
+    PlayOneShot2D(const AudioEventID& eventID, BusId bus = BusId::Sfx, float gain = 1.0f) override;
     void PlayMusic(const AudioEventID& musicEventID) override;
     void StopMusic() override;
 
@@ -152,7 +177,7 @@ public:
     bool
     SetEventParameter(AudioEventHandle handle, const AudioParamID& paramID, float value) override;
 
-    // Enhanced Audio Features
+    // Environment effects
     void SetEnvironment(const AudioEnvironment& environment);
     void SetWindParameters(const glm::vec3& direction, float strength);
     void UpdateAudioOcclusion(AudioEventHandle handle, float occlusion_factor);
@@ -246,6 +271,8 @@ private:
     void ApplyAmbientBusGain();
 
     std::string m_rootPath;
+    // Configured only for capture; callbacks outlive all engine decoder jobs.
+    ma_vfs_callbacks m_captureVfs{};
     std::unique_ptr<ma_engine> m_engine;
     std::unordered_map<AudioEventID, AudioEventDefinition> m_eventDefinitions;
 

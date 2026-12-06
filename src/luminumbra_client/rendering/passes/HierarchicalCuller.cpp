@@ -16,6 +16,9 @@ void RenderPipeline::HierarchicalCuller::BuildHierarchy(
     std::vector<ChunkCullEntry> chunk_refs;
     chunk_refs.reserve(chunks.size());
     for (const auto& chunk : chunks) {
+        if (!chunk.has_terrain_mesh()) {
+            continue;
+        }
         glm::vec3 chunk_min(static_cast<float>(chunk.coords.x * CHUNK_SIZE_X),
                             static_cast<float>(chunk.coords.y * CHUNK_SIZE_Y),
                             static_cast<float>(chunk.coords.z * CHUNK_SIZE_Z));
@@ -23,7 +26,12 @@ void RenderPipeline::HierarchicalCuller::BuildHierarchy(
         chunk_refs.push_back(ChunkCullEntry{chunk.id, chunk.coords, AABB(chunk_min, chunk_max)});
     }
 
-    // Calculate root bounding box from all chunks
+    if (chunk_refs.empty()) {
+        m_root.reset();
+        return;
+    }
+
+    // Calculate root bounding box from terrain chunks only.
     glm::vec3 min(std::numeric_limits<float>::max());
     glm::vec3 max(std::numeric_limits<float>::lowest());
 
@@ -54,11 +62,11 @@ void RenderPipeline::HierarchicalCuller::BuildRecursive(CullingNode* node,
 
     for (const auto& chunk : chunks) {
         glm::ivec3 coords = chunk.coords;
-        glm::vec3 chunk_center(coords.x * CHUNK_SIZE_X + CHUNK_SIZE_X * 0.5f,
-                               coords.y * CHUNK_SIZE_Y + CHUNK_SIZE_Y * 0.5f,
-                               coords.z * CHUNK_SIZE_Z + CHUNK_SIZE_Z * 0.5f);
+        glm::vec3 chunk_center(static_cast<float>(coords.x * CHUNK_SIZE_X) + CHUNK_SIZE_X * 0.5f,
+                               static_cast<float>(coords.y * CHUNK_SIZE_Y) + CHUNK_SIZE_Y * 0.5f,
+                               static_cast<float>(coords.z * CHUNK_SIZE_Z) + CHUNK_SIZE_Z * 0.5f);
 
-        int child_index = 0;
+        std::size_t child_index = 0;
         if (chunk_center.x >= center.x)
             child_index += 1;
         if (chunk_center.z >= center.z)
@@ -69,7 +77,7 @@ void RenderPipeline::HierarchicalCuller::BuildRecursive(CullingNode* node,
 
     // Create children for non-empty quadrants
     node->is_leaf = false;
-    for (int i = 0; i < 4; ++i) {
+    for (std::size_t i = 0; i < 4; ++i) {
         if (!child_chunks[i].empty()) {
             // Center-based partitioning can assign a chunk that straddles the split.
             // Its child must enclose the complete chunk, including the portion across

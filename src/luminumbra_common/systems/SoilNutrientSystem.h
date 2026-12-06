@@ -16,9 +16,10 @@
 //
 // DETERMINISM (this feeds world_hash once wired): the nutrient store is INTEGER
 // fixed-point milli-units — no float accumulates in sim truth. Plants are visited
-// in ascending entity-id order, but consumption is ACCUMULATED per cell first and
-// applied as one integer subtraction, so the result is independent of traversal
-// order (two plants on one cell deplete it the same regardless of id order).
+// in ascending handle order on the legacy path and common identity order on the
+// candidate path. Absorption credits follow that order when plants compete for a
+// depleted cell. The grid's total consumption is applied as one integer subtraction
+// and is independent of traversal order.
 // Regeneration is an integer step toward a baseline. NO rng (offset +18 reserved
 // but unused — the flow is pure), NO wall-clock, NO libm transcendentals.
 //
@@ -38,6 +39,8 @@
 #include "../components/CoreComponents.h"  // TransformComponent
 #include "../components/PlantComponents.h" // PlantTag, PlantGrowthComponent, PlantStage
 #include "../components/SoilComponents.h"  // SoilFeederComponent
+#include "../simulation/SimulationParticipantOrder.h"
+#include "RegionConsumerGate.h"
 
 namespace luminumbra::foliage {
 
@@ -81,6 +84,29 @@ public:
         , m_cells(static_cast<std::size_t>(m_w) * static_cast<std::size_t>(m_h),
                   initial < 0 ? 0 : initial) {}
 
+    SoilGrid(const SoilGrid& other)
+        : m_w(other.m_w)
+        , m_h(other.m_h)
+        , m_cells(other.m_cells)
+        , m_bufferCopies(other.m_bufferCopies + 1) {}
+    SoilGrid& operator=(const SoilGrid& other) {
+        if (this != &other) {
+            m_cells = other.m_cells;
+            m_w = other.m_w;
+            m_h = other.m_h;
+            m_bufferCopies = other.m_bufferCopies + 1;
+        }
+        return *this;
+    }
+    SoilGrid(SoilGrid&&) noexcept = default;
+    SoilGrid& operator=(SoilGrid&&) noexcept = default;
+
+    // Const diagnostic: full cell-buffer copies in this grid's lineage.
+    // Never persisted or hashed.
+    [[nodiscard]] std::uint64_t buffer_copies() const {
+        return m_bufferCopies;
+    }
+
     [[nodiscard]] int width() const {
         return m_w;
     }
@@ -120,7 +146,12 @@ public:
     }
 
 private:
-    friend void ApplyConsumptionAndRegen(SoilGrid&, const std::vector<std::int32_t>&);
+    friend std::int64_t ApplyConsumptionAndRegen(SoilGrid&,
+                                                 const std::vector<std::int32_t>&,
+                                                 const ::Luminumbra::world::RegionConsumerGate&,
+                                                 float,
+                                                 float,
+                                                 float);
     friend std::int32_t SampleSoilCell(const SoilGrid&, int, int);
 
     [[nodiscard]] std::size_t index(int cx, int cz) const {
@@ -138,6 +169,7 @@ private:
     int m_w;
     int m_h;
     std::vector<std::int32_t> m_cells;
+    std::uint64_t m_bufferCopies = 0;
 };
 
 // World coords -> cell index using a floor division anchored at the origin. Pure
@@ -164,6 +196,8 @@ inline std::int32_t SampleSoilCell(const SoilGrid& g, int cx, int cz) {
 
 // Telemetry / sub-hash for the soil tick.
 struct SoilNutrientStats {
+    // Observational candidate-order work only; never saved or hashed.
+    std::size_t ordering_visits = 0;
     int participants = 0;         // PlantTag + SoilFeeder plants considered this tick
     std::int64_t consumed = 0;    // total nutrient consumed this tick (milli-units)
     std::int64_t regenerated = 0; // total nutrient regenerated this tick (milli-units)
@@ -172,27 +206,51 @@ struct SoilNutrientStats {
 // Internal: apply the accumulated per-cell consumption, then regenerate every cell
 // toward the baseline. Two integer passes over the grid — deterministic and
 // order-independent (consumption was summed before this point).
-inline void ApplyConsumptionAndRegen(SoilGrid& g, const std::vector<std::int32_t>& demand) {
+inline std::int64_t
+ApplyConsumptionAndRegen(SoilGrid& g,
+                         const std::vector<std::int32_t>& demand,
+                         const ::Luminumbra::world::RegionConsumerGate& gate = {},
+                         float origin_x = 0.0f,
+                         float origin_z = 0.0f,
+                         float cell_size = 1.0f) {
+    std::int64_t regenerated = 0;
     for (std::size_t i = 0; i < g.m_cells.size(); ++i) {
+        const auto width = static_cast<std::size_t>(g.m_w);
+        if (gate.UsesPersistentPlantIdentity() &&
+            !gate.AllowsPosition({origin_x + (static_cast<float>(i % width) + 0.5f) * cell_size,
+                                  0.0f,
+                                  origin_z + (static_cast<float>(i / width) + 0.5f) * cell_size})) {
+            continue;
+        }
         std::int32_t v = g.m_cells[i];
         const std::int32_t d = (i < demand.size()) ? demand[i] : 0;
-        v -= d; // consume (already summed across plants on the cell)
-        if (v < 0)
+        v -= d; // consume (already summed across admitted plants on the cell)
+        if (v < 0) {
             v = 0;
-        v += kSoilRegenPerTick; // regenerate toward baseline
+        }
+        v += kSoilRegenPerTick;
+        regenerated += kSoilRegenPerTick;
         if (v > kSoilBaseline)
             v = kSoilBaseline;
         g.m_cells[i] = v;
     }
+    return regenerated;
 }
 
 // Advance the soil nutrient field by ONE fixed tick. Pure function of registry
-// state + the grid. id-ordered traversal; consumption is ACCUMULATED per cell
-// (order-independent) then applied with the regen step. Plants that opt in
+// state + the grid. Ordered traversal assigns depletion credits; consumption is
+// accumulated per cell (order-independent) then applied with the regen step. Plants that opt in
 // (PlantTag + SoilFeederComponent) draw from their cell proportional to growth
 // stage * feeder uptake; their `absorbed` integer accrues what they actually got.
-inline SoilNutrientStats RunSoilNutrientOnTick(
-    entt::registry& reg, SoilGrid& soil, float origin_x, float origin_z, float cell_size) {
+// StableIdentity is selected by session wiring only at authority activation.
+template<bool StableIdentity = false>
+inline SoilNutrientStats
+RunSoilNutrientOnTick(entt::registry& reg,
+                      SoilGrid& soil,
+                      float origin_x,
+                      float origin_z,
+                      float cell_size,
+                      const ::Luminumbra::world::RegionConsumerGate& gate = {}) {
     SoilNutrientStats stats;
     if (cell_size <= 0.0f || soil.width() <= 0 || soil.height() <= 0) {
         return stats; // degenerate grid: nothing to do
@@ -210,11 +268,18 @@ inline SoilNutrientStats RunSoilNutrientOnTick(
 
     // id-ordered so `absorbed` accrual is deterministic per plant.
     std::vector<entt::entity> ents;
-    for (auto e : view)
-        ents.push_back(e);
-    std::sort(ents.begin(), ents.end(), [](entt::entity a, entt::entity b) {
-        return entt::to_integral(a) < entt::to_integral(b);
-    });
+    for (auto e : view) {
+        if (gate.Allows(e)) {
+            ents.push_back(e);
+        }
+    }
+    if constexpr (StableIdentity) {
+        stats.ordering_visits += ::Luminumbra::simulation::OrderSimulationParticipants(reg, ents);
+    } else {
+        std::sort(ents.begin(), ents.end(), [](entt::entity a, entt::entity b) {
+            return entt::to_integral(a) < entt::to_integral(b);
+        });
+    }
 
     const int W = soil.width();
     const int H = soil.height();
@@ -229,6 +294,12 @@ inline SoilNutrientStats RunSoilNutrientOnTick(
         WorldToCell(tf.position.x, tf.position.z, origin_x, origin_z, cell_size, cx, cz);
         if (cx < 0 || cz < 0 || cx >= W || cz >= H)
             continue; // outside the grid -> no draw
+        if (gate.UsesPersistentPlantIdentity() &&
+            !gate.AllowsPosition({origin_x + (static_cast<float>(cx) + 0.5f) * cell_size,
+                                  0.0f,
+                                  origin_z + (static_cast<float>(cz) + 0.5f) * cell_size})) {
+            continue;
+        }
 
         // Per-plant draw (milli-units): stage weight (0..16) * uptake (milli) / scale.
         // Integer throughout (uptake milli * weight / 16 keeps the weight a 1/16 factor).
@@ -241,7 +312,7 @@ inline SoilNutrientStats RunSoilNutrientOnTick(
 
         // Track the plant's intent; the cell may not have this much (clamped on apply),
         // but `absorbed` records demand-met after the cell is known. To keep absorbed
-        // exact + order-independent we credit min(draw, available-before-regen) using
+        // exact in the selected order we credit min(draw, available-before-regen) using
         // the cell's CURRENT level minus what's already demanded this tick.
         const std::size_t ci = static_cast<std::size_t>(cz) * static_cast<std::size_t>(W) +
                                static_cast<std::size_t>(cx);
@@ -253,9 +324,8 @@ inline SoilNutrientStats RunSoilNutrientOnTick(
     }
 
     // Regen total = baseline-bounded +regen per cell (report the nominal add).
-    ApplyConsumptionAndRegen(soil, demand);
-    stats.regenerated = static_cast<std::int64_t>(kSoilRegenPerTick) *
-                        static_cast<std::int64_t>(W) * static_cast<std::int64_t>(H);
+    // Like consumption, due-cell regeneration advances once without catch-up.
+    stats.regenerated = ApplyConsumptionAndRegen(soil, demand, gate, origin_x, origin_z, cell_size);
     return stats;
 }
 

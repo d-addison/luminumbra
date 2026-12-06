@@ -1,6 +1,8 @@
 #include "ModeHelpers.h"
 #include "Modes.h"
 
+#include <utility>
+
 namespace fs = std::filesystem;
 
 #ifdef LUMINUMBRA_ENABLE_STEAM
@@ -37,6 +39,11 @@ int RunSteamHost(const ServerCliOptions& options) {
         return 1;
     }
 
+    auto host_identity = RuntimeHelloFrom(options);
+    host_identity.system_config_identity = runner.Session()->SystemConfigIdentity();
+    host_identity.preset_content_hash = runner.Session()->PresetContentHash();
+    host_identity.client_id = 0;
+
     Luminumbra::Net::SteamNetworkingTransport transport;
     if (!transport.Listen(options.port)) {
         LUMINUMBRA_CORE_ERROR("steam-host: CreateListenSocketIP failed on port {}", options.port);
@@ -54,14 +61,24 @@ int RunSteamHost(const ServerCliOptions& options) {
     }
     LUMINUMBRA_CORE_INFO("steam-host: peer connected over Steam UDP.");
 
+    Luminumbra::Net::AdmittedReplicationTransport admitted(
+        transport, Luminumbra::Net::ReplicationAdmissionRole::Host, std::move(host_identity), 1);
+    if (!AwaitReplicationAdmission(admitted, &Luminumbra::Net::SteamLink::RunCallbacks)) {
+        transport.Close();
+        Luminumbra::Net::SteamLink::Shutdown();
+        return 1;
+    }
     Luminumbra::Net::ReplicationServer server;
-    server.AddClient(1, &transport);
+    server.AddClient(1, &admitted);
     server.SetAoiChunkRadius(3, Luminumbra::CHUNK_SIZE_X * 1000);
     const std::uint32_t controlled = runner.Avatars().size() > 1 ? 1u : 0u;
     const float initial_x =
         runner.Avatars().empty() ? 0.0f : runner.Avatars()[controlled].position.x;
 
     std::uint64_t executed = 0;
+    // Refusals share the requested tick budget; permanent pressure reaches the stall path.
+    const std::uint64_t max_preparation_retries = options.ticks;
+    std::uint64_t preparation_retries = 0;
     while (executed < options.ticks) {
         Luminumbra::Net::SteamLink::RunCallbacks();
         server.PumpInbound();
@@ -72,13 +89,19 @@ int RunSteamHost(const ServerCliOptions& options) {
         }
         const auto step = runner.RunFixedTicks(1);
         executed += step.ticks_executed;
-        if (step.ticks_executed == 0) {
+        if (step.ticks_executed == 0 && !step.region_fault &&
+            preparation_retries < max_preparation_retries) {
+            ++preparation_retries;
+            std::this_thread::sleep_for(std::chrono::milliseconds(33));
+            continue;
+        }
+        if (step.region_fault || step.ticks_executed == 0) {
             LUMINUMBRA_CORE_ERROR("steam-host: tick stalled");
             return 1;
         }
         const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
         server.BroadcastSnapshot(executed, states);
-        if (!transport.IsPeerConnected()) {
+        if (!admitted.IsPeerConnected()) {
             LUMINUMBRA_CORE_WARN("steam-host: peer left at tick {}", executed);
             break;
         }
@@ -123,7 +146,16 @@ int RunSteamJoin(const ServerCliOptions& options) {
     }
     LUMINUMBRA_CORE_INFO("steam-join: connected over Steam UDP.");
 
-    Luminumbra::Net::ReplicationClient client(1, &transport);
+    auto local_identity = RuntimeHelloFrom(options);
+    local_identity.client_id = 1;
+    Luminumbra::Net::AdmittedReplicationTransport admitted(
+        transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, std::move(local_identity), 0);
+    if (!AwaitReplicationAdmission(admitted, &Luminumbra::Net::SteamLink::RunCallbacks)) {
+        transport.Close();
+        Luminumbra::Net::SteamLink::Shutdown();
+        return 1;
+    }
+    Luminumbra::Net::ReplicationClient client(1, &admitted);
     std::uint32_t last_seq = 0;
     std::size_t max_entities = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -141,7 +173,7 @@ int RunSteamJoin(const ServerCliOptions& options) {
         }
         if (last_seq >= options.ticks)
             break;
-        if (!transport.IsPeerConnected() && last_seq > 0)
+        if (!admitted.IsPeerConnected())
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }

@@ -5,7 +5,7 @@ third-party projects below, each under its own license.
 
 Dependencies are obtained in one of two ways, noted per entry:
 
-- **vendored** — source is committed in this repository under `vendor/`
+- **vendored** — source is committed in this repository, usually under `vendor/`
 - **fetched** — downloaded at configure time by CMake `FetchContent`
 
 ---
@@ -16,11 +16,30 @@ Dependencies are obtained in one of two ways, noted per entry:
 | --- | --- | --- |
 | [FastNoise2](https://github.com/Auburn/FastNoise2) | Coherent noise for terrain generation | MIT |
 | [RenderDoc](https://github.com/baldurk/renderdoc) (`renderdoc_app.h` only) | In-application graphics capture API | MIT |
+| fdlibm | Binary64 script trigonometric kernels and constants | Sun permissive notice (below) |
 
 The FastNoise2 copy in `vendor/fastnoise` includes a local correction to AVX
 reciprocal and reciprocal-square-root evaluation. A separate translation unit
 uses precise operations so CPU-specific estimates cannot change cave occupancy.
 The upstream generator expressions and explicit fused operations are retained.
+
+### fdlibm
+
+The binary64 extension in `src/luminumbra_common/core/DeterministicScriptMath.cpp`
+uses fdlibm trigonometric kernels, coefficients and the `2/pi` table. Its fixed
+integer argument reducer and double-double logarithm, exponential and power
+composition use only IEEE basic operations. Square root uses the IEEE operation.
+The existing binary32 helper retains its original results. Retain the Sun notice
+below when redistributing this implementation.
+
+```text
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+```
 
 ## Fetched at configure time
 
@@ -38,13 +57,13 @@ The upstream generator expressions and explicit fused operations are retained.
 | [miniaudio](https://github.com/mackron/miniaudio) | Audio playback and mixing | MIT or public domain |
 | [meshoptimizer](https://github.com/zeux/meshoptimizer) | Mesh optimization | MIT |
 | [GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets) | UDP networking transport (optional, `LUMINUMBRA_ENABLE_GNS`) | BSD-3-Clause |
-| [Lua](https://github.com/lua/lua) | Runtime scripting language | MIT |
-| [sol2](https://github.com/ThePhD/sol2) | C++ binding layer for Lua | MIT |
+| [Luau](https://github.com/luau-lang/luau) | Runtime scripting interpreter and compiler | MIT |
 | [spdlog](https://github.com/gabime/spdlog) | Logging | MIT |
 | [Dear ImGui](https://github.com/ocornut/imgui) | Immediate-mode debug UI | MIT |
 | [stb](https://github.com/nothings/stb) | Image loading and utility headers | MIT or public domain |
 | [GoogleTest](https://github.com/google/googletest) | Unit and integration test framework | BSD-3-Clause |
 | [LZ4](https://github.com/lz4/lz4) | Fast compression | BSD-2-Clause |
+| [Tracy](https://github.com/wolfpld/tracy) | On-demand profiling (optional, `LUMINUMBRA_ENABLE_TRACY`) | BSD-3-Clause |
 
 The stb resize header receives a local coefficient-copy correction in a private
 generated build header. `cmake/stb_resize.cmake` checks the pinned upstream header
@@ -52,6 +71,43 @@ and replaces two unaligned integer-copy macros with overlap-safe byte copies.
 It also applies the SIMD lookup-table offset to each index instead of forming a
 pointer before the table.
 The fetched source, filtering arithmetic and SIMD paths are retained.
+
+### Tracy v0.13.1
+
+The optional profile variant uses the official upstream tag `v0.13.1`, pinned to
+commit `05cceee0df3b8d7c6fa87e9638af311dbabc63cb` in `cmake/tracy.cmake`. Its
+upstream `LICENSE` is reproduced verbatim below; retain this notice when
+redistributing Tracy-enabled binaries.
+
+```text
+Tracy Profiler (https://github.com/wolfpld/tracy) is licensed under the
+3-clause BSD license.
+
+Copyright (c) 2017-2025, Bartosz Taudul <wolf@nereid.pl>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the <organization> nor the
+      names of its contributors may be used to endorse or promote products
+      derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL <COPYRIGHT HOLDER> BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ---
 
@@ -94,4 +150,5 @@ directly from Valve under their own agreement.
 
 Full license texts ship with each dependency in its own source tree. Where a
 project's license requires that its copyright notice accompany redistribution,
-that notice is preserved in the vendored source rather than reproduced here.
+that notice is preserved in the dependency's source tree. Tracy's notice is also
+reproduced above.

@@ -96,6 +96,10 @@ public:
     }
 
 private:
+    // Tests that must inspect the ring's own GL objects (for example object labels)
+    // go through this peer; the public interface stays free of backend buffer names.
+    friend struct AsyncReadbackRingTestPeer;
+
     struct Slot {
         unsigned int ssbo = 0;         // GLuint readback buffer
         void* mapped = nullptr;        // persistent READ map base

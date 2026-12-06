@@ -1,9 +1,12 @@
 #include "SceneSurvey.h"
 
 #include "Camera.h"
+#include "CaptureManifestLive.h"
+#include "CaptureVerdict.h"
 #include "FrameScan.h"
 #include "PixelIo.h"
 #include "RenderPipeline.h"
+#include "UploadBudget.h"
 #include "WaterfallDetect.h"
 #include "core/Log.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -20,7 +23,9 @@
 #include <array>
 #include <cmath>
 #include <fstream>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -35,6 +40,8 @@ struct SurveyTarget {
     float up = 20.0f;    // height above the poi (m)
     float tod = 0.04f;
     bool eye_level = false; // grass: stand AT the poi at eye height and look across (sun behind)
+    std::optional<std::size_t> waterfall_site;
+    glm::vec3 downstream{0.0f};
 };
 
 // Central-difference terrain-gradient magnitude at (x,z): the "slope" (rise/run).
@@ -47,6 +54,13 @@ float terrain_slope(SHIELD_WorldSystem& w, float x, float z, float step) {
     const float dx = (hx1 - hx0) / (2.0f * step);
     const float dz = (hz1 - hz0) / (2.0f * step);
     return std::sqrt(dx * dx + dz * dz);
+}
+
+// Generated water depth (m) at a waterfall crest; the survey prefers deep crests.
+float WaterfallCrestDepth(SHIELD_WorldSystem& w, const WaterfallSite& site) {
+    return std::max(0.0f,
+                    w.WaterLevelAt(site.crest.x, site.crest.z) -
+                        w.GetTerrainHeightAt(site.crest.x, site.crest.z));
 }
 
 // Record the framing INTENT for a POI (camera placed `back` m on the sun side, `up` m above,
@@ -65,18 +79,26 @@ frame_target(const std::string& label, glm::vec3 poi, float back, float up, floa
 
 } // namespace
 
-void RunSceneSurvey(GLFWwindow* window,
+bool RunSceneSurvey(GLFWwindow* window,
                     world::GameSession& session,
                     RenderPipeline& pipeline,
                     Camera& camera,
                     const std::filesystem::path& out_dir,
                     const std::filesystem::path& materials_json,
-                    bool wireframe) {
+                    const luminumbra::core::ResolvedGraphics& graphics,
+                    bool wireframe,
+                    CaptureVerdict* capture_verdict) {
+    if (!WriteCaptureText(out_dir / "survey.json",
+                          "{\"status\":\"failed\",\"capture_complete\":false,"
+                          "\"reason\":\"survey_capture_incomplete\"}\n")) {
+        LUMINUMBRA_CORE_ERROR("SceneSurvey: cannot initialize failure evidence");
+        return false;
+    }
     SHIELD_WorldSystem* w = session.GetWorldSystem();
     Systems::PhysicsSystem* phys = session.GetPhysicsSystem();
     if (w == nullptr || phys == nullptr) {
         LUMINUMBRA_CORE_ERROR("SceneSurvey: no world/physics");
-        return;
+        return false;
     }
     const glm::vec3 spawn(session.GetMetadata().spawnPoint);
     // Mid-angle sun (NOT near-zenith): a high sun grazes vertical rock/waterfall faces (they read
@@ -157,8 +179,9 @@ void RunSceneSurvey(GLFWwindow* window,
     {
         std::string top_biomes;
         for (int i = 0; i < 256; ++i)
-            if (biome_hist[i] > 0)
-                top_biomes += " " + std::to_string(i) + ":" + std::to_string(biome_hist[i]);
+            if (biome_hist[static_cast<std::size_t>(i)] > 0)
+                top_biomes += " " + std::to_string(i) + ":" +
+                              std::to_string(biome_hist[static_cast<std::size_t>(i)]);
         LUMINUMBRA_CORE_INFO("SceneSurvey world scan: elev [{:.0f}..{:.0f}], water_cells={}, "
                              "biomes_enabled={}, biome_hist={}",
                              elev_min,
@@ -170,28 +193,32 @@ void RunSceneSurvey(GLFWwindow* window,
 
     // --- WATERFALLS (framed from downstream, looking UP at the crest, daytime) -
     {
-        std::vector<WaterfallSite> sites = DetectWaterfalls(*w);
-        std::sort(sites.begin(), sites.end(), [](const WaterfallSite& a, const WaterfallSite& b) {
-            return a.drop_height > b.drop_height;
-        });
-        const int n = std::min<int>(2, static_cast<int>(sites.size()));
-        for (int i = 0; i < n; ++i) {
-            const glm::vec3 look = (sites[i].crest + sites[i].foot) * 0.5f;
-            targets.push_back(frame_target("waterfall_" + std::to_string(i),
-                                           look,
-                                           16.0f + sites[i].drop_height * 1.1f,
-                                           sites[i].drop_height * 0.45f + 4.0f,
-                                           kDayTod));
+        const auto& sites = pipeline.waterfall_sites();
+        const auto selected = SelectSurveyWaterfalls(
+            sites, [&](const WaterfallSite& site) { return WaterfallCrestDepth(*w, site); });
+        for (std::size_t rank = 0; rank < selected.count; ++rank) {
+            const auto site_index = selected.indices[rank];
+            const auto& site = sites[site_index];
+            const glm::vec3 look = (site.crest + site.foot) * 0.5f;
+            auto t = frame_target("waterfall_" + std::to_string(rank),
+                                  look,
+                                  16.0f + site.drop_height * 1.1f,
+                                  site.drop_height * 0.45f + 4.0f,
+                                  kDayTod);
+            t.waterfall_site = site_index;
+            t.downstream = SurveyWaterfallDownstream(site);
+            targets.push_back(t);
             LUMINUMBRA_CORE_INFO(
                 "SceneSurvey waterfall {}: drop {:.1f}m at ({:.0f},{:.0f}) lake_outlet={}",
-                i,
-                sites[i].drop_height,
-                sites[i].crest.x,
-                sites[i].crest.z,
-                sites[i].lake_outlet);
+                rank,
+                site.drop_height,
+                site.crest.x,
+                site.crest.z,
+                site.lake_outlet);
         }
-        if (n == 0)
-            LUMINUMBRA_CORE_INFO("SceneSurvey: NO waterfall sites detected in this world");
+        if (selected.count == 0) {
+            LUMINUMBRA_CORE_INFO("SceneSurvey: NO baked waterfall sites in this world");
+        }
     }
 
     // --- ROCK / CLIFF (steepest high cell) -----------------------------------
@@ -232,14 +259,15 @@ void RunSceneSurvey(GLFWwindow* window,
     // --- Capture each target -------------------------------------------------
     int fbw = 0, fbh = 0;
     glfwGetFramebufferSize(window, &fbw, &fbh);
-    std::error_code ec;
-    std::filesystem::create_directories(out_dir, ec);
+    std::size_t pixel_bytes = 0;
+    if (!CapturePixelBytes(fbw, fbh, 3, pixel_bytes))
+        return false;
     nlohmann::json index = nlohmann::json::array();
 
     for (const SurveyTarget& t : targets) {
-        // Set tod first so the sun direction for THIS capture is current, then frame with the
-        // sun BEHIND the camera (lit faces toward us). u_sunDirection points the way light travels;
-        // toward-sun = -that. Stand on the toward-sun side and look back at the POI.
+        // Set tod first so this capture's sun direction is current. Terrain and grass
+        // use the sun side; waterfalls use the downstream side to expose the falling face.
+        // u_sunDirection points the way light travels; toward-sun = -that.
         pipeline.set_time_of_day(t.tod);
         glm::vec3 toward_sun = -pipeline.sun_direction();
         glm::vec3 ts_xz(toward_sun.x, 0.0f, toward_sun.z);
@@ -254,7 +282,11 @@ void RunSceneSurvey(GLFWwindow* window,
             cam = t.poi + glm::vec3(0.0f, t.up, 0.0f);
             look = cam - ts_xz * 30.0f - glm::vec3(0.0f, 5.0f, 0.0f);
         } else {
-            cam = t.poi + ts_xz * t.back + glm::vec3(0.0f, t.up, 0.0f);
+            if (t.waterfall_site) {
+                cam = t.poi + t.downstream * t.back + glm::vec3(0.0f, t.up, 0.0f);
+            } else {
+                cam = t.poi + ts_xz * t.back + glm::vec3(0.0f, t.up, 0.0f);
+            }
             const float ground = w->GetTerrainHeightAt(cam.x, cam.z);
             cam.y = std::max(cam.y, ground + 2.5f);
             look = t.poi;
@@ -270,29 +302,121 @@ void RunSceneSurvey(GLFWwindow* window,
         const Luminumbra::Vec3 anchor(cam);
         // Stream the new region in (the chunks here are not loaded yet).
         w->update(session.GetRegistry(), anchor, phys);
-        w->EnsureSurfaceReadyNear(anchor, phys, 12, 4);
+        if (!w->EnsureSurfaceReadyNear(anchor, phys, 12, 4)) {
+            LUMINUMBRA_CORE_ERROR("SceneSurvey '{}': surface preparation refused", t.label);
+            return false;
+        }
         w->wait_for_streaming_jobs();
-        // Settle: render frames so foliage/water/atmosphere + mesh uploads catch up. Longer for
-        // water (a river needs ticks to source-fill + flow + the surface mesh to regenerate).
+        // Settle presentation and uploads. This loop does not tick GameSession;
+        // regional water authority therefore does not advance at these POIs.
         for (int i = 0; i < 130; ++i) {
             w->update(session.GetRegistry(), anchor, phys);
             pipeline.render_frame(session.GetRegistry(), *w, camera, 1.0f / 60.0f, wireframe);
         }
+        if (!settle_uploads(
+                [&] {
+                    const auto& pending = pipeline.get_last_mesh_upload_stats();
+                    return std::pair{pending.terrain_uploads_deferred +
+                                         pending.water_uploads_deferred +
+                                         pending.asset_uploads_deferred,
+                                     pending.terrain_budget.adopted + pending.water_budget.adopted +
+                                         pending.asset_budget.adopted};
+                },
+                [&] {
+                    // Adoption retries preserve the selected sun and cloud phase.
+                    pipeline.render_frame(session.GetRegistry(),
+                                          *w,
+                                          camera,
+                                          0.0f,
+                                          wireframe,
+                                          UploadPresentation::Settled);
+                })) {
+            LUMINUMBRA_CORE_ERROR("SceneSurvey '{}': render uploads did not settle", t.label);
+            return false;
+        }
         //  probe: report the live sim's max water depth (mm) so river-fill is verifiable by DATA
         // even when the dark survey scene / pixel heuristic can't show it.
-        LUMINUMBRA_CORE_INFO("SceneSurvey '{}': live max water depth = {} mm",
-                             t.label,
-                             w->debug_max_water_depth_mm());
+        LUMINUMBRA_CORE_INFO(
+            "SceneSurvey '{}': live max water depth = {} mm (session was not ticked)",
+            t.label,
+            w->debug_max_water_depth_mm());
+        if (t.waterfall_site) {
+            const auto site_index = *t.waterfall_site;
+            const auto& site = pipeline.waterfall_sites()[site_index];
+            const auto diagnostic = pipeline.waterfall_sheet_diagnostic(site_index);
+            const float bed_y = w->GetTerrainHeightAt(site.crest.x, site.crest.z);
+            const bool crest_grid = w->debug_water_grid_at(site.crest.x, site.crest.z);
+            const auto flags =
+                ClassifyWaterfallSheet(diagnostic.top_y,
+                                       bed_y,
+                                       diagnostic.live_factor,
+                                       diagnostic.sheet_draws,
+                                       crest_grid,
+                                       w->live_water_surface_at(site.crest.x, site.crest.z));
+            // Draw counts require no GPU readback. Pixel coverage would require
+            // an attribution capture/query, so it is deliberately unavailable here.
+            const nlohmann::json waterfall = {
+                {"poi", t.label},
+                {"site_index", site_index},
+                {"crest", {site.crest.x, site.crest.y, site.crest.z}},
+                {"foot", {site.foot.x, site.foot.y, site.foot.z}},
+                {"sheet_draws", diagnostic.sheet_draws},
+                {"frame_sheet_draws", diagnostic.frame_sheet_draws},
+                {"live_factor", diagnostic.live_factor},
+                {"crest_grid", crest_grid},
+                {"top_y", diagnostic.top_y},
+                {"bed_y", bed_y},
+                {"flags", static_cast<std::uint32_t>(flags)},
+                {"generated_depth_m", WaterfallCrestDepth(*w, site)},
+                {"finite_hydrology", session.FiniteHydrologyEnabled()},
+                {"session_ticked", false}};
+            LUMINUMBRA_CORE_INFO("SceneSurveyWaterfall {}", waterfall.dump());
+        }
 
-        const FrameScanReport rep = ScanFrame(pipeline, fbw, fbh, materials_json);
-        WriteFrameScanReport(rep, out_dir / (t.label + ".json"));
+        // The image and scan share a capture stem and one joint completion verdict.
+        const bool captured = WithCaptureManifest(
+            out_dir / (t.label + ".ppm"),
+            ObserveCaptureManifest(session, pipeline, fbw, fbh, graphics, wireframe, false),
+            [&] {
+                const FrameScanReport rep = ScanFrame(pipeline, fbw, fbh, materials_json);
+                if (!rep.ok)
+                    return false;
 
-        std::vector<unsigned char> px(static_cast<std::size_t>(fbw) *
-                                      static_cast<std::size_t>(fbh) * 3u);
-        glReadBuffer(GL_BACK);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, fbw, fbh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-        Luminumbra::Rendering::WritePixelBufferPpm(out_dir / (t.label + ".ppm"), fbw, fbh, px);
+                std::vector<unsigned char> px(pixel_bytes);
+                glReadBuffer(GL_BACK);
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glReadPixels(0, 0, fbw, fbh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+                if (glGetError() != GL_NO_ERROR ||
+                    !WritePixelBufferPpm(out_dir / (t.label + ".ppm"), fbw, fbh, px) ||
+                    !WriteFrameScanReport(rep, out_dir / (t.label + ".json")))
+                    return false;
+                if (capture_verdict) {
+                    const auto health = AnalyzeFrameHealth(fbw, fbh, px);
+                    if (!health.ok) {
+                        capture_verdict->mark_unmeasured("frame health readback invalid");
+                        return false;
+                    }
+                    const auto& clouds = pipeline.get_cloud_state();
+                    CaptureVerdictFrame metrics{
+                        .simulation_tick = session.GetSimulationTickCount(),
+                        .sun_elevation_degrees = glm::degrees(pipeline.get_sun_elevation_rad()),
+                        .moon_illumination = pipeline.get_moon_illumination(),
+                        .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
+                        .mean_display_luma = health.mean_luminance * 255.0,
+                        .frame_health = health.verdict,
+                        .defects = health.defects};
+                    metrics.set_rendered_weather(pipeline.get_weather_state(),
+                                                 pipeline.get_weather_type(),
+                                                 pipeline.get_weather_intensity(),
+                                                 pipeline.live_precipitation_particle_count());
+                    if (!capture_verdict->append(metrics)) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+        if (!captured)
+            return false;
 
         LUMINUMBRA_CORE_INFO(
             "SceneSurvey captured '{}' cam=({:.0f},{:.0f},{:.0f}) yaw={:.0f} pitch={:.0f}",
@@ -312,9 +436,16 @@ void RunSceneSurvey(GLFWwindow* window,
                          {"scan", t.label + ".json"}});
     }
 
-    std::ofstream(out_dir / "survey.json") << index.dump(2) << "\n";
+    if (!WriteCaptureText(out_dir / "survey.json", index.dump(2) + "\n")) {
+        // Retain failure evidence if a late flush/close truncated the index.
+        if (!WriteCaptureText(out_dir / "survey.json",
+                              "{\"status\":\"failed\",\"capture_complete\":false}\n"))
+            LUMINUMBRA_CORE_ERROR("SceneSurvey: failed to retain index failure evidence");
+        return false;
+    }
     LUMINUMBRA_CORE_INFO(
         "SceneSurvey: wrote {} POI captures -> {}", targets.size(), out_dir.string());
+    return true;
 }
 
 } // namespace Luminumbra::Rendering

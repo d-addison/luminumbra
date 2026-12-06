@@ -1,6 +1,18 @@
 # Changelog
 
-## v0.3.0 — in preparation
+## v0.3.2 — in preparation
+
+- Reduce volumetric tile render vertices from 28 to 12 bytes and optimize terrain triangle/cache order (issue #1418).
+
+- Prewarm the luminance meter program and reduction buffer during world entry so enabling metered exposure later avoids a shader compile hitch (issue #1416).
+- Stream plain-JSON terrain snapshot samples into native arrays while preserving fallback decoding and complete-load validation.
+- Make terminal Hello refusals stop input admission and simulation while allowing pending connected handshakes to retry.
+
+## v0.3.1 — in preparation
+
+- Development continues on top of v0.3.0.
+
+## v0.3.0 — 2026-10-16
 
 - Enable all shipping simulation/render SystemConfig gates in compiled and
   packaged defaults, plus rendering and ordinary client audio defaults. Explicit
@@ -13,8 +25,10 @@
 - Bind TCP admission, lockstep and replay to effective simulation configuration
   and resolved preset content, including exact biome/structure dependency bytes
   consumed from an immutable snapshot. Runtime/soak TCP Hello has a 10-second
-  deadline and releases expired slots (issue #315). Lockstep protocol and LREC1
-  replay layout are version 3; older layouts are refused.
+  deadline and releases expired slots (issue #315). Lockstep Hello is
+  version 4 and validates admission limits. Complete LREC1 output remains byte-identical
+  at version 3; diagnostic suffixes with an elided prefix use version 4. Replay readers
+  accept both versions; older layouts are refused.
 - Add revision-7 preset defaults while retaining revision-6 omission semantics.
   Current-format saves lacking embedded presets for the eight packaged
   names resolve to frozen revision-6 copies; new saves embed resolved choices.

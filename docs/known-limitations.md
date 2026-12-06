@@ -10,7 +10,7 @@ and content formats may still change.
 
 - **v0.3.0 breaks saved-world compatibility.** Create a new world. Current saves
   use LMR1 v2, the `luminumbra.persistence.world_manifest.v1` schema declaring
-  container version 2, and FSD2 v3. New packaged presets use revision 7; revision 6
+  container version 2, and FSD2 v3. New packaged presets use revision 8 with sampling revision 2; revision 6
   and omitted revisions retain historical defaults. Saves without an embedded
   packaged preset resolve to frozen revision-6 bytes, including `cave_dense`.
   Shaping is unconditional and enabled caves use
@@ -50,6 +50,10 @@ and content formats may still change.
 
   The resolution is baked into the hashed water grids, so every peer in a session
   must match and enabling the flag deliberately changes the world hash.
+  With active regions enabled, a regenerable chunk whose water was never promoted
+  to durable authority is not saved and reloads awake with `ticks_below_threshold` at 0,
+  while a saved neighbour retains its counter and can be woken for additional
+  calm steps until the regenerated neighbour sleeps.
 - **Determinism is pinned for x86 hosts only.** Terrain generation and the
   ambient (wind, weather, aether) fields cap FastNoise at its AVX2 implementation
   on x86, so AVX2 and AVX-512 hosts produce the same world hashes. Non-x86
@@ -158,7 +162,11 @@ rosters should not be confused with missing simulation wiring.
   path with the SDK root containing `public/steam/steam_api.h`):
 
   ```sh
-  cmake --preset debug -DLUMINUMBRA_ENABLE_STEAM=ON -DLUMINUMBRA_ENABLE_GNS=OFF \
+  if [ ! -e build/debug ]; then
+    python3 -I -B tools/ci/rmlui_source.py init --root build/debug || exit
+  fi
+  python3 -I -B tools/ci/rmlui_source.py preflight --root build/debug || exit
+  cmake --preset debug "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DLUMINUMBRA_ENABLE_STEAM=ON -DLUMINUMBRA_ENABLE_GNS=OFF \
     -DLUMINUMBRA_STEAM_SDK_DIR=/absolute/path/to/steamworks/sdk
   cmake --build --preset debug
   ctest --preset debug --output-on-failure -LE manual
@@ -197,10 +205,27 @@ rosters should not be confused with missing simulation wiring.
 - **Engine performance measurement blocks merges on Linux only.** Windows and
   macOS currently exercise the portable runner contract; see
   [performance measurement](performance.md) for the gate's design.
+- **Acceptance preparation cleanup trusts its own directory.** Marker cleanup
+  serializes cooperating checker processes through the refresh lock. Before
+  unlinking a marker, it verifies the file's identity and digest. It does not
+  defend against another local process that replaces the marker between that
+  final check and the unlink.
 
 ## Packaging
 
-- **No stable SDK.** The build does not yet install a versioned public SDK;
-  the supported extension paths are documented in the
-  [engine guide](engine-guide.md). Binary releases are dormant by policy —
-  releases are source-only.
+- **Header-contract SDK only.** The versioned `Luminumbra::ABI` and
+  `Luminumbra::ModuleContracts` targets install the C ABI and C++ module/scheduling
+  declarations. Module and scheduler runtime implementations are not linked by
+  these targets; a stable engine runtime SDK remains undelivered. Configure
+  `cmake -S tools/sdk -B build/sdk` and install with
+  `cmake --install build/sdk --prefix /your/install --component SDK` without
+  configuring game or content dependencies. Consumers use
+  `find_package(Luminumbra CONFIG REQUIRED COMPONENTS ABI ModuleContracts)`.
+  The [engine guide](engine-guide.md) documents the other extension paths.
+  Binary releases are dormant by policy — releases are source-only.
+
+Regional water continuation remains behind the test-only authority profile; the
+active-region switch alone does not select it. Its current planning, publication
+and compatibility boundaries are documented in
+[Regional water continuation](regional-water-continuation.md). Native qualification
+and production activation remain pending.

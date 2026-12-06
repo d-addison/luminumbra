@@ -8,7 +8,8 @@
 //
 // A SCAVENGER is a creature carrying BOTH a CreatureComponent and a ScavengerComponent (the
 // presence of the latter is the per-entity opt-in gate). A CARCASS is any creature that is
-// DEAD: CreatureComponent.eaten==1 OR (a MortalComponent is present AND its dead==1). A
+// DEAD: CreatureComponent.eaten==1 OR (a MortalComponent is present AND its dead==1), and
+// has not finished decomposing (a DecayComponent with fully_decomposed!=0 leaves no food). A
 // scavenger is only interested when it is HUNGRY (hunger above a threshold) and is itself
 // alive (a dead scavenger doesn't scavenge).
 //
@@ -38,13 +39,15 @@
 #include <cstdint>
 #include <vector>
 
-#include <entt/entt.hpp>
+#include <entt/entity/registry.hpp>
 
 #include "../components/CoreComponents.h"
 #include "../components/CreatureComponents.h"
+#include "../components/DecayComponents.h"
 #include "../components/MortalComponents.h"
 #include "../components/ScavengerComponent.h"
 #include "../core/DeterministicMath.h"
+#include "CreatureTickAdmission.h"
 
 namespace luminumbra::ai {
 
@@ -105,7 +108,8 @@ struct ScavengingTuning {
 // .wish_x/z + .feeding and CreatureComponent.hunger on feeding scavengers.
 inline ScavengingStats RunScavengingOnTick(entt::registry& reg,
                                            std::uint64_t /*tick*/,
-                                           const ScavengingTuning& tuning = {}) {
+                                           const ScavengingTuning& tuning = {},
+                                           const CreatureTickAdmission* admission = nullptr) {
     ScavengingStats stats;
 
     // ---- First pass: snapshot every carcass position. ----
@@ -118,9 +122,16 @@ inline ScavengingStats RunScavengingOnTick(entt::registry& reg,
     {
         auto cview = reg.view<Comp::CreatureComponent, Comp::TransformComponent>();
         for (auto e : cview) {
+            if (admission && !admission->Allows(e)) {
+                continue;
+            }
             const auto& cr = cview.get<Comp::CreatureComponent>(e);
             const auto* mortal = reg.try_get<Comp::MortalComponent>(e);
             if (!ScavengeIsCarcass(cr, mortal))
+                continue;
+            // Fully decomposed remains are gone: no longer food, nothing to path to.
+            const auto* decay = reg.try_get<Comp::DecayComponent>(e);
+            if (decay != nullptr && decay->fully_decomposed != 0)
                 continue;
             const auto& tf = cview.get<Comp::TransformComponent>(e);
             carcasses.push_back({tf.position.x, tf.position.z});
@@ -137,10 +148,13 @@ inline ScavengingStats RunScavengingOnTick(entt::registry& reg,
     });
     if (ents.empty())
         return stats; // empty roster -> pure no-op.
-    stats.scavengers = static_cast<int>(ents.size());
 
     // ---- Second pass: steer and feed against the frozen carcass list. ----
     for (auto e : ents) {
+        if (admission && !admission->Allows(e)) {
+            continue;
+        }
+        ++stats.scavengers;
         auto& sc = sview.get<Comp::ScavengerComponent>(e);
         auto& cr = sview.get<Comp::CreatureComponent>(e);
         const auto& tf = sview.get<Comp::TransformComponent>(e);
@@ -169,7 +183,8 @@ inline ScavengingStats RunScavengingOnTick(entt::registry& reg,
             const float dx = c.x - tf.position.x;
             const float dz = c.z - tf.position.z;
             const float d = dm::Sqrt(dx * dx + dz * dz);
-            if (bestD < 0.0f || d < bestD) {
+            if (bestD < 0.0f || d < bestD ||
+                (admission && d == bestD && (dx < bestDx || (dx == bestDx && dz < bestDz)))) {
                 bestD = d;
                 bestDx = dx;
                 bestDz = dz;

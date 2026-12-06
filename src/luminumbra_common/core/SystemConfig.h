@@ -16,25 +16,64 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <string>
 
 #include <glm/glm.hpp>
 
+#include "DeveloperBindingSetting.h"
+#include "DeveloperPanelLayout.h"
+#include "GraphicsPresets.h"
 #include "SystemConfigRegistry.gen.h" // X-macro registry GENERATED from ConfigSchema.json
 
 namespace luminumbra::core {
 
+// Settings overlays have their own version, independent of world/save/protocol formats.
+inline constexpr std::uint32_t kSettingsSchemaVersion = 1;
+
+enum class SettingsLoadState : std::uint8_t {
+    FirstLaunch,
+    Loaded,
+    MigratedLegacy,
+    Recovery
+};
+struct SettingsLoadReport {
+    SettingsLoadState state = SettingsLoadState::FirstLaunch;
+    bool needs_first_launch_detection = true; // Hook only; no hardware probing here.
+    std::string recovery_reason;
+};
+
+// Developer records are bounded during parsing; unknown stable ids survive overlays.
+// Runtime effects and session history are deliberately absent from this model.
+struct DeveloperSettings {
+    static constexpr std::size_t kRecordLimit = 256;
+    static constexpr std::size_t kIdLimit = 128;
+    int schema_version = 1;
+    std::map<std::string, bool> widgets;
+    std::map<std::string, DeveloperBindingSetting> bindings;
+    std::map<std::string, DeveloperPanelLayout> layouts;
+    bool WidgetVisible(const std::string& id, bool default_visible) const {
+        const auto it = widgets.find(id);
+        return it == widgets.end() ? default_visible : it->second;
+    }
+    bool PerfHudVisible() const {
+        return WidgetVisible("perf.hud", true);
+    }
+};
+
 // Player-facing settings (client-only; NEVER hashed). Persisted to a writable per-user
 // overlay (%APPDATA%/Luminumbra/settings.json).
 struct UserSettings {
+    DeveloperSettings developer;
     // video
     std::string resolution;                 // "" = native/default; else "WxH"
     std::string window_mode = "borderless"; // windowed | borderless | fullscreen
     bool vsync = true;                      // Saved user choices override this default.
+    int frame_cap = 0;                      // 0 = unlimited; choices in kFrameCaps.
     float fov = 45.0f;
-    float render_scale = 1.0f;
+    float render_scale = 1.0f; // Compatibility mirror on load; graphics owns persistence.
     float ui_scale = 1.0f; // HUD/UI density-independent-pixel ratio (0.5..2.5); 1.0 = native px.
                            // Lets players scale the HUD up on big/4K/ultrawide displays.
     float mouse_sensitivity = 0.025f; // 25% of the prior 0.1 default (owner request 2026-06-18)
@@ -44,6 +83,7 @@ struct UserSettings {
     float audio_music = 1.0f;
     // controls: logical InputAction name -> GLFW key code. Ordered for deterministic save.
     std::map<std::string, int> keybinds;
+    GraphicsSettings graphics;
 };
 
 // Compile-time registry of every system flag. sim.* entries first, then render.*.
@@ -74,6 +114,15 @@ enum class SysParam : std::uint8_t {
 // Values supplied to the canonical serializer. Session callers supply current effective
 // values, including tuning changed through public setters. No owner-based fallback here.
 struct SimulationIdentityValues {
+    // Bump whenever compiled authority membership/advancement rules change.
+    // Negotiated by every transport and recorded in replay admission identity.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 13;
+    // Frozen first revision whose checked capture binds the water scheduling envelope.
+    static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
+    // Historical issue #136/#138 activation revision; applies only with active regions.
+    static constexpr std::uint32_t kRegionalActivationAuthorityRulesRevision = 9;
+    static constexpr std::uint32_t kPreActivationAuthorityRulesRevision = 8;
+    static constexpr std::uint32_t kLegacyAuthorityRulesRevision = 3;
     std::array<bool, static_cast<std::size_t>(SysKey::Count)> enabled{};
     std::array<double, static_cast<std::size_t>(SysParam::Count)> scalars{};
     std::array<glm::vec3, static_cast<std::size_t>(SysParam::Count)> vectors{};
@@ -83,13 +132,26 @@ struct SimulationIdentityValues {
     std::uint64_t region_work_limit = std::numeric_limits<std::uint64_t>::max();
     std::uint32_t region_hold_ticks = 30;
     std::uint8_t region_reduced_shift = 1;
+    // Resolved calendar, independent of whether simulation or rendering owns it.
+    std::uint32_t day_length_ticks = 162000;
+    std::uint32_t days_per_year = 8;
+    std::uint32_t daylight_numerator = 2;
+    std::uint32_t daylight_denominator = 3;
+    std::uint32_t lunar_cycle_days = 8;
 
     SimulationIdentityValues();
+    [[nodiscard]] std::uint32_t EffectiveAuthorityRulesRevision() const;
     [[nodiscard]] std::string ComputeIdentity() const;
+    // Frozen revision-3 encoder for explicit historical inspection, never live admission.
+    [[nodiscard]] std::string ComputeLegacyRevision3Identity() const;
+
+private:
+    [[nodiscard]] std::string ComputeIdentityForRevision(std::uint32_t revision) const;
 };
 
 class SystemConfig {
 public:
+    SystemConfig();
     // Every sim.* registry flag, including tuning gates that select compiled defaults.
     [[nodiscard]] std::map<std::string, bool> SimulationGates() const;
     // All shipping flags on, including the far-world ladder; explicit enabled:false opts out.
@@ -98,10 +160,21 @@ public:
     // Parse a systems.json document. Malformed/empty/blank text -> all-defaults (no throw).
     [[nodiscard]] static SystemConfig FromJsonString(const std::string& json_text);
     // Load from disk. Missing/unreadable file -> all-defaults (no throw).
-    [[nodiscard]] static SystemConfig LoadFromFile(const std::string& path);
+    [[nodiscard]] static SystemConfig LoadFromFile(const std::filesystem::path& path);
+    // Runtime defaults come only from this root, including missing/unreadable-file fallback.
+    // An optional overlay changes user settings only, as in LoadLayered.
+    [[nodiscard]] static SystemConfig
+    LoadFromRuntimeRoot(const std::filesystem::path& root,
+                        const std::filesystem::path& overlay_path = {});
     // Explicit CLI overrides must be readable JSON objects; failure leaves config unchanged.
+    // Success replaces only system flags/tuning, retaining player settings and their load report.
     [[nodiscard]] static bool
-    TryLoadFromFile(const std::string& path, SystemConfig& config, std::string& error);
+    TryLoadFromFile(const std::filesystem::path& path, SystemConfig& config, std::string& error);
+
+    // Replace all sim/render flags and tuning, including resetting omitted params to fallback.
+    // Keep this config's player settings and load report together, so systems overrides/reloads
+    // cannot clear Recovery protection or first-launch detection state. Ignores source user.*.
+    void ReplaceSystemsFrom(const SystemConfig& source);
 
     // O(1) hot-path query: single bit test on the resolved flag set.
     [[nodiscard]] bool enabled(SysKey key) const {
@@ -128,20 +201,27 @@ public:
     [[nodiscard]] int keybind(const std::string& action, int fallback) const;
 
     // Parse ONLY the `user.*` section from `json_text` and overlay it onto this config
-    // (sim.*/render.* ignored). Malformed -> no change. This is the per-user overlay load.
+    // (sim.*/render.* ignored). Invalid input keeps values unchanged and reports
+    // Recovery, blocking saves to protect the original overlay. Numeric overflow outside
+    // developer layouts also throws, retaining the strict parser refusal.
     void OverlayUserFromJsonString(const std::string& json_text);
 
+    [[nodiscard]] const SettingsLoadReport& settings_load_report() const {
+        return m_settings_load_report;
+    }
+
     // Load layering: FromJsonString(defaults file) then OverlayUserFromJsonString(overlay file).
-    [[nodiscard]] static SystemConfig LoadLayered(const std::string& defaults_path,
-                                                  const std::string& overlay_path);
+    [[nodiscard]] static SystemConfig LoadLayered(const std::filesystem::path& defaults_path,
+                                                  const std::filesystem::path& overlay_path);
 
     // Write ONLY the user.* section to `path` (atomic; creates parent dirs). Returns false on
-    // I/O failure. Deterministic key order (keybinds are an ordered map).
-    bool SaveUserOverlay(const std::string& path) const;
+    // I/O/validation failure, or while in Recovery (protects the original file).
+    // Deterministic key order (keybinds and graphics overrides are ordered maps).
+    bool SaveUserOverlay(const std::filesystem::path& path) const;
 
     // Per-user overlay location: %APPDATA%/Luminumbra/settings.json (Windows) or
     // $XDG_CONFIG_HOME/luminumbra/settings.json (POSIX), with HOME fallbacks.
-    [[nodiscard]] static std::string DefaultUserOverlayPath();
+    [[nodiscard]] static std::filesystem::path DefaultUserOverlayPath();
 
 private:
     static constexpr std::size_t kParamCount = static_cast<std::size_t>(SysParam::Count);
@@ -151,6 +231,7 @@ private:
     std::uint64_t m_param_set = 0;                 // which params were explicitly set (<=64 params)
     std::array<glm::vec3, kParamCount> m_params{}; // scalar params live in .x
     UserSettings m_user{};                         // client-only; never hashed
+    SettingsLoadReport m_settings_load_report{};
 };
 
 } // namespace luminumbra::core

@@ -4,12 +4,14 @@
 
 #include "app/DebugOverlays.h"
 
+#include "app/HudDocumentSignatures.h"
 #include "audio/IAudioManager.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/core/FramePacing.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/game/CodexView.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -17,15 +19,20 @@
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
 #include "rendering/ExposureModel.h"
+#include "rendering/FarWorldBudgetDisplay.h"
 #include "rendering/PixelIo.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/Shader.h"
 #include "ui/Rml_UIManager.h"
 
+#include <charconv>
 #include <cmath>
+#include <concepts>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -38,9 +45,37 @@
 namespace Luminumbra::Client::App {
 
 using namespace Luminumbra::Client::ScenarioHarness;
-using Luminumbra::Rendering::WritePixelBufferPpm;
 
 namespace {
+
+// Compare inputs against the existing signature without constructing an owning key.
+// Integer formatting needs at most digits10 + one digit + a sign (and one spare).
+bool ConsumeHudSignature(std::string_view& signature, std::string_view part) {
+    if (!signature.starts_with(part)) {
+        return false;
+    }
+    signature.remove_prefix(part.size());
+    return true;
+}
+
+template<std::integral T>
+bool ConsumeHudSignature(std::string_view& signature, T value) {
+    char digits[std::numeric_limits<T>::digits10 + 3];
+    const auto result = std::to_chars(std::begin(digits), std::end(digits), value);
+    return result.ec == std::errc{} &&
+           ConsumeHudSignature(
+               signature, std::string_view(digits, static_cast<std::size_t>(result.ptr - digits)));
+}
+
+template<typename... Parts>
+bool ConsumeHudSignatureParts(std::string_view& signature, const Parts&... parts) {
+    return (ConsumeHudSignature(signature, parts) && ...);
+}
+
+template<typename... Parts>
+bool HudSignatureMatches(std::string_view signature, const Parts&... parts) {
+    return ConsumeHudSignatureParts(signature, parts...) && signature.empty();
+}
 
 //  map the sun's elevation (radians, >0 above horizon) to a photographic
 // scene luminance [0,1] for photo scoring. Night (sun below horizon) is dark (~0.06);
@@ -129,6 +164,14 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                                   Luminumbra::Client::Rml_UIManager* uiManager,
                                   Luminumbra::Client::IAudioManager* audioManager,
                                   Luminumbra::world::GameSession* gameSession) {
+    if (uiManager) {
+        InvalidateHudSignaturesOnDocumentChange(app.hud.hudDocumentGeneration,
+                                                uiManager->document_generation(),
+                                                app.hud.objHudSig,
+                                                app.hud.farmHudSig,
+                                                app.hud.codexSig);
+    }
+
     // Codex browse overlay (client-only). Its toggle takes precedence
     // over the HUD/viewfinder swap below and cannot open while the
     // viewfinder is active. Closing it resyncs the hud-swap state.
@@ -164,10 +207,10 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
             const luminumbra::game::CodexView cv =
                 luminumbra::game::BuildCodexView(app.hud.creatureSpecies, app.hud.photoCodex);
             const int pct = static_cast<int>(cv.completeness * 100.0f + 0.5f);
-            std::string sig = std::to_string(cv.discovered_count) + "/" +
-                              std::to_string(cv.total_species) + "|" + std::to_string(pct);
-            if (sig != app.hud.codexSig) {
-                app.hud.codexSig = sig;
+            if (!HudSignatureMatches(
+                    app.hud.codexSig, cv.discovered_count, "/", cv.total_species, "|", pct)) {
+                app.hud.codexSig = std::to_string(cv.discovered_count) + "/" +
+                                   std::to_string(cv.total_species) + "|" + std::to_string(pct);
                 if (auto* h = doc->GetElementById("codex_completion")) {
                     h->SetInnerRML(std::to_string(cv.discovered_count) + " / " +
                                    std::to_string(cv.total_species) + " discovered \xC2\xB7 " +
@@ -219,7 +262,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                 audioManager->PlayOneShot2D("objective_complete",
                                             Luminumbra::Client::BusId::Events);
             s_objDoneLast = done;
-            std::string title = "All goals complete";
+            std::string_view title = "All goals complete";
             float progress = 1.0f;
             if (cur) {
                 title = cur->title;
@@ -228,13 +271,22 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
             const int pct = static_cast<int>(progress * 100.0f + 0.5f);
             // Onboarding hint shows until the first capture lands a species.
             const bool show_tutorial = app.hud.photoCodex.species_count() == 0;
-            std::string sig = std::to_string(done) + "/" +
-                              std::to_string(app.hud.objectives.size()) + "|" + title + "|" +
-                              std::to_string(pct) + "|" + (show_tutorial ? "t1" : "t0");
-            if (sig != app.hud.objHudSig) {
-                app.hud.objHudSig = sig;
+            if (!HudSignatureMatches(app.hud.objHudSig,
+                                     done,
+                                     "/",
+                                     app.hud.objectives.size(),
+                                     "|",
+                                     title,
+                                     "|",
+                                     pct,
+                                     "|",
+                                     show_tutorial ? "t1" : "t0")) {
+                app.hud.objHudSig = std::to_string(done) + "/" +
+                                    std::to_string(app.hud.objectives.size()) + "|" +
+                                    std::string(title) + "|" + std::to_string(pct) + "|" +
+                                    (show_tutorial ? "t1" : "t0");
                 if (auto* e = hud->GetElementById("obj_title"))
-                    e->SetInnerRML(title);
+                    e->SetInnerRML(std::string(title));
                 if (auto* e = hud->GetElementById("obj_progress"))
                     e->SetInnerRML(std::to_string(pct) + "%");
                 if (auto* e = hud->GetElementById("obj_count"))
@@ -266,41 +318,66 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
             // it's discoverable).
             const bool farmed = app.hud.farming.seeds != 5 || app.hud.farming.harvests > 0;
             const bool show = (crop != entt::null) || farmed || app.hud.farmSelectedSpecies != 0;
-            std::string cropText = "no crop in reach";
-            if (crop != entt::null && freg.all_of<FC::PlantGrowthComponent>(crop)) {
+            static constexpr const char* kStage[] = {
+                "seed", "sprout", "juvenile", "mature", "flowering", "fruiting"};
+            const bool has_crop = crop != entt::null && freg.all_of<FC::PlantGrowthComponent>(crop);
+            std::string_view crop_species = "crop";
+            int crop_stage = 0;
+            int crop_quality = 0;
+            bool crop_ready = false;
+            if (has_crop) {
                 const auto& g = freg.get<FC::PlantGrowthComponent>(crop);
-                static const char* kStage[] = {
-                    "seed", "sprout", "juvenile", "mature", "flowering", "fruiting"};
-                const int s = g.stage < 6 ? static_cast<int>(g.stage) : 5;
-                // Optional species name (reverse-map the stable id; default
-                // "crop").
-                std::string sname = "crop";
-                if (app.hud.farmSpeciesLoaded) {
-                    for (const auto& t : app.hud.farmSpecies.all())
+                crop_stage = g.stage < 6 ? static_cast<int>(g.stage) : 5;
+                crop_quality = static_cast<int>(g.quality);
+                crop_ready = g.stage >= static_cast<std::uint8_t>(FC::PlantStage::Mature);
+                if (app.hud.farmSpecies.loaded()) {
+                    for (const auto& t : app.hud.farmSpecies.all()) {
                         if (luminumbra::foliage::SpeciesId16(t.id) == g.species_id) {
-                            sname = t.id;
+                            crop_species = t.id;
                             break;
                         }
+                    }
                 }
-                cropText = sname + " - " + kStage[s] + " - quality " +
-                           std::to_string(static_cast<int>(g.quality));
-                if (g.stage >= static_cast<std::uint8_t>(FC::PlantStage::Mature))
-                    cropText += " - ready (J)";
             }
             // Selected planting species (V cycles it) shown so the player knows
-            // what F plants.
-            std::string selName = "wheat";
-            if (app.hud.farmSpeciesLoaded && !app.hud.farmSpecies.all().empty())
+            // what F plants. Species storage remains stable throughout this update.
+            std::string_view selName = "wheat";
+            if (app.hud.farmSpecies.loaded() && !app.hud.farmSpecies.all().empty())
                 selName = app.hud.farmSpecies
                               .all()[static_cast<std::size_t>(app.hud.farmSelectedSpecies) %
                                      app.hud.farmSpecies.all().size()]
                               .id;
-            const std::string inv = selName + " - " + std::to_string(app.hud.farming.seeds) +
-                                    " seeds - " + std::to_string(app.hud.farming.harvests) +
-                                    " harvested";
-            const std::string sig = (show ? "1" : "0") + inv + "|" + cropText;
-            if (sig != app.hud.farmHudSig) {
-                app.hud.farmHudSig = sig;
+            std::string_view crop_signature = app.hud.farmHudSig;
+            const bool inventory_matches = ConsumeHudSignatureParts(crop_signature,
+                                                                    show ? "1" : "0",
+                                                                    selName,
+                                                                    " - ",
+                                                                    app.hud.farming.seeds,
+                                                                    " seeds - ",
+                                                                    app.hud.farming.harvests,
+                                                                    " harvested|");
+            const bool crop_matches = has_crop
+                                          ? HudSignatureMatches(crop_signature,
+                                                                crop_species,
+                                                                " - ",
+                                                                kStage[crop_stage],
+                                                                " - quality ",
+                                                                crop_quality,
+                                                                crop_ready ? " - ready (J)" : "")
+                                          : HudSignatureMatches(crop_signature, "no crop in reach");
+            if (!inventory_matches || !crop_matches) {
+                const std::string inv = std::string(selName) + " - " +
+                                        std::to_string(app.hud.farming.seeds) + " seeds - " +
+                                        std::to_string(app.hud.farming.harvests) + " harvested";
+                std::string cropText = "no crop in reach";
+                if (has_crop) {
+                    cropText = std::string(crop_species) + " - " + kStage[crop_stage] +
+                               " - quality " + std::to_string(crop_quality);
+                    if (crop_ready) {
+                        cropText += " - ready (J)";
+                    }
+                }
+                app.hud.farmHudSig = (show ? "1" : "0") + inv + "|" + cropText;
                 if (auto* e = hud->GetElementById("farming_panel"))
                     e->SetClass("hidden", !show);
                 if (auto* e = hud->GetElementById("farm_inv"))
@@ -312,8 +389,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
     }
 }
 
-// Photo-mode environment scrub, lens/exposure nudges, viewfinder readouts,
-// and the shutter capture (verbatim; same guard note as above).
+// Photo-mode lens/exposure nudges, viewfinder readouts and shutter capture.
 void UpdatePhotoCapture(ClientAppContext& app,
                         GLFWwindow* window,
                         const std::string& root_path_str,
@@ -323,23 +399,6 @@ void UpdatePhotoCapture(ClientAppContext& app,
                         Luminumbra::Client::IAudioManager* audioManager,
                         Luminumbra::world::GameSession* gameSession,
                         Luminumbra::Rendering::RenderPipeline& renderPipeline) {
-    // photo-mode ENVIRONMENT scrub state (time-of-day + weather).
-    // Render-only overrides of the visual day clock + weather overlay; they
-    // NEVER touch the sim clock or WeatherSystem (world_hash unaffected).
-    static bool s_photoEnvEngaged = false;
-    static float s_photoTod = 0.5f;
-    static int s_photoWeatherIdx = 0;
-    static bool s_photoWeatherActive = false;
-    if (!app.hud.photoMode.active && s_photoEnvEngaged) {
-        // Left photo mode: release the day-clock hold (live clock resumes); the
-        // per-frame sim weather push restores driven weather next frame.
-        s_photoEnvEngaged = false;
-        s_photoWeatherActive = false;
-        renderPipeline.set_time_of_day_hold(false);
-        //  rendering: drop the manual exposure override so
-        // the automatic time-of-day exposure curve resumes.
-        renderPipeline.set_exposure_override(-1.0f);
-    }
     if (app.hud.photoMode.active) {
         // Apply lens nudges (aperture stops + focus metres), clamped
         // to sane photographic ranges.
@@ -380,30 +439,9 @@ void UpdatePhotoCapture(ClientAppContext& app,
         // so stopping down darkens and opening up brightens the frame —
         // the photographer exposes for the light. Render-only; never
         // world_hash.
-        renderPipeline.set_exposure_override(
+        app.hud.photoExposure.Apply(
+            renderPipeline,
             Luminumbra::Rendering::ManualExposureMultiplier(app.hud.photoMode.lens));
-
-        //  /0.2: TIME-OF-DAY scrub (K/L) + WEATHER cycle (T).
-        // On entry, seed the scrub from the live clock and HOLD it (so the
-        // per-frame auto-advance stops); each frame push the scrubbed values to
-        // the render pipeline. Render-only — the sim is never touched.
-        if (!s_photoEnvEngaged) {
-            s_photoEnvEngaged = true;
-            s_photoTod = renderPipeline.get_time_of_day();
-            renderPipeline.set_time_of_day_hold(true);
-        }
-        s_photoTod += playerController->consume_tod_nudge();
-        s_photoTod -= std::floor(s_photoTod); // wrap to [0,1)
-        renderPipeline.set_time_of_day(s_photoTod);
-        if (const int wc = playerController->consume_weather_cycle(); wc != 0) {
-            s_photoWeatherActive = true;
-            s_photoWeatherIdx = (((s_photoWeatherIdx + wc) % 5) + 5) % 5;
-        }
-        if (s_photoWeatherActive) {
-            using WT = Luminumbra::Rendering::WeatherType;
-            static const WT kW[5] = {WT::None, WT::Fog, WT::Rain, WT::Snow, WT::Storm};
-            renderPipeline.set_weather(kW[s_photoWeatherIdx], s_photoWeatherIdx == 0 ? 0.0f : 0.7f);
-        }
 
         //  live-bind the viewfinder readouts to the current lens.
         if (uiManager && uiManager->GetContext()) {
@@ -458,8 +496,8 @@ void UpdatePhotoCapture(ClientAppContext& app,
                     e->SetInnerRML(ph);
                 }
                 if (auto* e = doc->GetElementById("ro_weather")) {
-                    static const char* kWN[5] = {"clear", "fog", "rain", "snow", "storm"};
-                    e->SetInnerRML(s_photoWeatherActive ? kWN[s_photoWeatherIdx] : "live");
+                    static const char* kWN[6] = {"live", "clear", "fog", "rain", "snow", "storm"};
+                    e->SetInnerRML(kWN[app.hud.photoEnvironment.weather_index]);
                 }
             }
         }
@@ -547,50 +585,77 @@ void UpdatePhotoCapture(ClientAppContext& app,
             if (is_discovery && audioManager)
                 audioManager->PlayOneShot2D("discovery", Luminumbra::Client::BusId::Events);
 
-            // Persist the framebuffer (PPM) + a verdict sidecar.
-            std::error_code _photo_ec;
-            const std::filesystem::path photo_dir = std::filesystem::path(root_path_str) / "photos";
-            std::filesystem::create_directories(photo_dir, _photo_ec);
-            const std::string stamp = "photo-" + std::to_string(app.hud.photoMode.captures);
-            if (cap_w > 0 && cap_h > 0) {
-                std::vector<unsigned char> px(static_cast<std::size_t>(cap_w) *
-                                              static_cast<std::size_t>(cap_h) * 3u);
-                glReadBuffer(GL_BACK);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0, 0, cap_w, cap_h, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-                WritePixelBufferPpm(photo_dir / (stamp + ".ppm"), cap_w, cap_h, px);
-                // Also drop a small TGA thumbnail where the gallery can load it
-                // (RmlUi decodes TGA only). The gallery enumerates these on
-                // open.
-                WriteCaptureThumbnailTga(
-                    std::filesystem::path(root_path_str) / "data" / "ui" / "captures" /
-                        ("cap_" + std::to_string(app.hud.photoMode.captures) + ".tga"),
-                    cap_w,
-                    cap_h,
-                    px,
-                    512);
-            }
+            // Score and discovery are independent of whether persistence succeeds.
+            std::vector<unsigned char> px;
+            const bool readback_ok = ReadPhotoCapturePixels(cap_w, cap_h, px);
             luminumbra::game::PhotoSidecar side;
-            side.stamp = stamp;
             side.verdict = verdict;
             side.species_id = shot.main_species_id;
             side.lens = app.hud.photoMode.lens;
             side.observation = shot.observation; // behaviour/time/light context
-            std::ofstream sidecar(photo_dir / (stamp + ".photo.json"),
-                                  std::ios::binary | std::ios::trunc);
-            if (sidecar) {
-                const std::string json = luminumbra::game::SerializePhotoSidecar(side);
-                sidecar.write(json.data(), static_cast<std::streamsize>(json.size()));
+            // This render-thread cursor survives world/session counter resets.
+            static Luminumbra::Rendering::PhotoCaptureAllocator photo_allocator;
+            const int saved_id =
+                readback_ok ? photo_allocator.Persist(root_path_str, cap_w, cap_h, px, side) : 0;
+            if (saved_id > 0) {
+                LUMINUMBRA_CORE_INFO("Photo captured: {} stars (total {}), saved photo-{}",
+                                     verdict.stars,
+                                     verdict.total,
+                                     saved_id);
+            } else {
+                LUMINUMBRA_CORE_ERROR("Photo capture could not be saved");
             }
-            LUMINUMBRA_CORE_INFO("Photo captured: {} stars (total {}), saved {}",
-                                 verdict.stars,
-                                 verdict.total,
-                                 stamp);
+            if (uiManager && uiManager->GetContext()) {
+                if (auto* doc = uiManager->GetContext()->GetDocument("photo_mode")) {
+                    if (auto* note = doc->GetElementById("verdict_note")) {
+                        if (saved_id <= 0) {
+                            if (auto* heading = doc->GetElementById("verdict_heading"))
+                                heading->SetInnerRML("Photo not saved");
+                            note->SetInnerRML(
+                                "Photo could not be saved. Check the output directory.");
+                            note->SetClass("verdict-discovery", false);
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 } // namespace
+
+void UpdatePhotoEnvironment(ClientAppContext& app,
+                            Luminumbra::Client::PlayerController* playerController,
+                            Luminumbra::Rendering::RenderPipeline& renderPipeline,
+                            bool capture_pinned) {
+    auto& photo = app.hud.photoEnvironment;
+    const bool photo_active = playerController && playerController->photo_mode_active();
+    app.hud.photoExposure.ReleaseIfInactive(renderPipeline, photo_active);
+    if (!photo_active || capture_pinned) {
+        photo = {};
+    } else if (!app.hud.paused) {
+        if (!photo.time_active) {
+            photo.time_active = true;
+            photo.time_of_day = renderPipeline.get_time_of_day();
+        }
+        photo.time_of_day += playerController->consume_tod_nudge();
+        photo.time_of_day -= std::floor(photo.time_of_day);
+        if (const int cycle = playerController->consume_weather_cycle(); cycle != 0) {
+            photo = CyclePhotoWeather(photo, cycle);
+        }
+    }
+    const PhotoEnvironmentValues live{.time_of_day = renderPipeline.get_time_of_day(),
+                                      .weather = renderPipeline.get_weather_type(),
+                                      .intensity = renderPipeline.get_weather_intensity()};
+    const auto selected = SelectPhotoEnvironment(live, photo, photo_active, capture_pinned);
+    renderPipeline.set_time_of_day_hold(selected.time_active);
+    if (selected.time_active) {
+        renderPipeline.set_time_of_day(selected.time_of_day);
+    }
+    if (selected.weather_active) {
+        app.hud.photoWeather.Apply(renderPipeline, selected.weather, selected.intensity);
+    }
+}
 
 // --- feature: photo-mode capture loop ---
 // Runs AFTER render_frame, on the RENDER side, against a CONST
@@ -628,6 +693,22 @@ void UpdatePhotoModeAndHud(ClientAppContext& app,
     }
 }
 
+void ReleasePhotoModeAndHud(ClientAppContext& app,
+                            Luminumbra::Rendering::RenderPipeline& renderPipeline) {
+    app.hud.photoMode = {};
+    app.hud.photoModeUiShown = false;
+    // Run the inactive path to retire capture-local scrub state as well. Inactive
+    // capture does not access the player, world, UI or capture destinations.
+    UpdatePhotoCapture(
+        app, nullptr, {}, nullptr, nullptr, nullptr, nullptr, nullptr, renderPipeline);
+    // Transition cleanup must also work without a subsequent gameplay frame. Release
+    // only photo-owned overrides: untouched or simulation-driven weather is retained.
+    app.hud.photoEnvironment = {};
+    app.hud.photoWeather.Restore(renderPipeline);
+    app.hud.photoExposure.ReleaseIfInactive(renderPipeline, false);
+    renderPipeline.set_time_of_day_hold(false);
+}
+
 void DrawCreatureNameplates(ClientAppContext& app,
                             GLFWwindow* window,
                             Luminumbra::Rendering::Camera* camera,
@@ -636,7 +717,7 @@ void DrawCreatureNameplates(ClientAppContext& app,
     // the world position to screen via the camera and draws a label (id + sex + generation)
     // into the ImGui foreground list, so it shows in the live view AND in the demo capture
     // (this runs even during the timelapse, unlike the gated debug windows below).
-    if (app.overlay.imgui_enabled && app.capture.timelapse_creatures && camera && gameSession) {
+    if (app.overlay.imgui_enabled && camera && gameSession) {
         int fbw = 0, fbh = 0;
         glfwGetFramebufferSize(window, &fbw, &fbh);
         if (fbw > 0 && fbh > 0) {
@@ -685,183 +766,200 @@ void DrawCreatureNameplates(ClientAppContext& app,
     }
 }
 
-void DrawFrameStatusOverlays(ClientAppContext& app,
-                             GameState currentState,
-                             const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
-                             Luminumbra::Client::PlayerController* playerController) {
-    if (app.overlay.imgui_enabled && playerController && app.capture.timelapse_frames == 0) {
-        playerController->RenderDebugUI();
-    }
-    // Always-on time-scale indicator (when not real-time) so slow-mo / fast-forward
-    // / pause is obvious at a glance.
-    if (app.overlay.imgui_enabled && app.capture.timeScale != 1.0f &&
-        app.capture.timelapse_frames == 0) {
-        ImGui::SetNextWindowPos(ImVec2(10.0f, 60.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowBgAlpha(0.5f);
-        if (ImGui::Begin("##timescale",
-                         nullptr,
-                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
-                             ImGuiWindowFlags_NoMove)) {
-            if (app.capture.timeScale == 0.0f)
-                ImGui::Text("|| PAUSED  (\\ to resume)");
-            else
-                ImGui::Text("TIME  x%.2f", app.capture.timeScale);
-        }
-        ImGui::End();
-    }
-    //  minimal crop HUD — seed/harvest inventory + the farming verb hints.
-    if (app.overlay.imgui_enabled && currentState == GameState::IN_GAME &&
-        !scenario_config.active() && app.capture.timelapse_frames == 0) {
-        ImGui::SetNextWindowPos(ImVec2(10.0f, 92.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowBgAlpha(0.45f);
-        if (ImGui::Begin("##farmhud",
-                         nullptr,
-                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
-                             ImGuiWindowFlags_NoMove)) {
-            ImGui::Text("FARM  seeds:%d  harvests:%d  yield:%.1f",
-                        app.hud.farming.seeds,
-                        app.hud.farming.harvests,
-                        app.hud.farming.total_yield);
-            ImGui::TextDisabled("F plant   G water   H fertilize   J harvest");
-        }
-        ImGui::End();
-    }
+void DrawFarmDiagnosticsContents(ClientAppContext& app) {
+    ImGui::Text("Seeds: %d  harvests: %d  yield: %.1f",
+                app.hud.farming.seeds,
+                app.hud.farming.harvests,
+                app.hud.farming.total_yield);
 }
 
-void DrawGpuProfilerOverlay(ClientAppContext& app,
-                            GameState currentState,
-                            Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                            Luminumbra::Client::Rml_UIManager* uiManager) {
-    // Live GPU profiler : per-pass GPU-ms + draw/instance counts read from the render
-    // pipeline's GL_TIMESTAMP timer ring (render-side only; never hashed). The first real
-    // interactive readout for the engine optimization pass.
-    if (app.overlay.imgui_enabled && app.overlay.show_gpu_profiler &&
-        currentState == GameState::IN_GAME && app.capture.timelapse_frames == 0) {
-        const auto& gp = renderPipeline.get_last_render_pass_stats();
-        ImGui::SetNextWindowPos(ImVec2(10.0f, 120.0f), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowBgAlpha(0.85f);
-        if (ImGui::Begin("GPU Profiler ",
-                         &app.overlay.show_gpu_profiler,
-                         ImGuiWindowFlags_AlwaysAutoResize)) {
-            const double total_ms = gp.shadow_gpu_ms + gp.gbuffer_gpu_ms + gp.ssao_gpu_ms +
-                                    gp.ssao_blur_gpu_ms + gp.lighting_gpu_ms + gp.water_gpu_ms +
-                                    gp.skybox_gpu_ms + gp.particle_gpu_ms + gp.foliage_gpu_ms +
-                                    gp.aerial_gpu_ms + gp.final_blit_gpu_ms;
-            if (!gp.gpu_timers_supported) {
-                ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
-                                   "GPU timers unsupported on this context");
+void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
+                             Luminumbra::Client::Rml_UIManager* uiManager) {
+    const auto& gp = renderPipeline.get_last_render_pass_stats();
+    const double total_ms = gp.shadow_gpu_ms + gp.gbuffer_gpu_ms + gp.ssao_gpu_ms +
+                            gp.ssao_blur_gpu_ms + gp.lighting_gpu_ms + gp.water_gpu_ms +
+                            gp.skybox_gpu_ms + gp.particle_gpu_ms + gp.foliage_gpu_ms +
+                            gp.aerial_gpu_ms + gp.final_blit_gpu_ms;
+    if (!gp.gpu_timers_supported) {
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
+                           "GPU timers unsupported on this context");
+    }
+    const ImVec4 over(1.0f, 0.45f, 0.45f, 1.0f);
+    const ImVec4 okc(0.70f, 0.85f, 0.70f, 1.0f);
+    ImGui::TextColored(total_ms > 3.333 ? over : okc,
+                       "Selected GPU passes: %6.3f ms   (reference 3.333 ms @ 300fps)",
+                       total_ms);
+    const double ui_ms = uiManager ? uiManager->GetLastUiFrameMs() : 0.0;
+    ImGui::Text("UI submit (CPU): %6.3f ms", ui_ms);
+    ImGui::Separator();
+    auto row = [&](const char* name, double ms) {
+        ImGui::TextColored(ms > 1.0 ? over : okc, "  %-11s %7.3f ms", name, ms);
+    };
+    row("gbuffer", gp.gbuffer_gpu_ms);
+    row("shadow", gp.shadow_gpu_ms);
+    row("lighting", gp.lighting_gpu_ms);
+    row("foliage", gp.foliage_gpu_ms);
+    row("particle", gp.particle_gpu_ms);
+    row("water", gp.water_gpu_ms);
+    row("ssao", gp.ssao_gpu_ms + gp.ssao_blur_gpu_ms);
+    row("aerial", gp.aerial_gpu_ms);
+    row("skybox", gp.skybox_gpu_ms);
+    row("final_blit", gp.final_blit_gpu_ms);
+    ImGui::Separator();
+    ImGui::Text("terrain: %5zu draws  %5zu chunks  %7zu tris",
+                gp.terrain_draws,
+                gp.terrain_visible_chunks,
+                gp.terrain_indices_drawn / 3);
+    ImGui::Text("far-LOD: %5zu draws  %7zu tris", gp.far_region_draws, gp.far_indices_drawn / 3);
+    const auto& fw = renderPipeline.far_world_diagnostic();
+    using namespace Luminumbra::Rendering;
+    ImGui::Text("far world: requested %s / effective %s / %s",
+                FarWorldModeName(fw.selection.requested),
+                FarWorldModeName(fw.selection.effective),
+                FarWorldRefusalName(fw.selection.refusal));
+    ImGui::Text("epoch %llu frame %llu plane %.0f numeric %d; advanced %d submitted %d",
+                static_cast<unsigned long long>(fw.world_epoch),
+                static_cast<unsigned long long>(fw.frame),
+                static_cast<double>(fw.far_plane),
+                static_cast<int>(fw.numeric),
+                fw.advanced,
+                fw.submission_occurred);
+    const auto cave_policy_name = [](std::optional<Luminumbra::World::FarCaveMode> policy) {
+        if (!policy)
+            return "none";
+        return *policy == Luminumbra::World::FarCaveMode::BoxFiltered ? "BoxFiltered"
+                                                                      : "BandLimited";
+    };
+    ImGui::Text("cave policy: requested %s / bound %s",
+                cave_policy_name(fw.requested_cave_policy),
+                cave_policy_name(fw.bound_cave_policy));
+    ImGui::Text("submission refusal: %s", FarWorldSubmissionRefusalName(fw.submission_refusal));
+    if (fw.authority_kind == FarWorldAuthorityKind::Session) {
+        ImGui::Text("session generation %llu serving %llu; serial %llu / target %llu ready %d",
+                    static_cast<unsigned long long>(fw.bake_generation),
+                    static_cast<unsigned long long>(fw.serving_committed_generation),
+                    static_cast<unsigned long long>(fw.serving_serial),
+                    static_cast<unsigned long long>(fw.target_serial),
+                    fw.latest_target_ready);
+        ImGui::Text("manifest %llu; source/capture error %d/%d; admission status %d",
+                    static_cast<unsigned long long>(fw.manifest_fingerprint),
+                    static_cast<int>(fw.source_failure.source),
+                    static_cast<int>(fw.source_failure.capture),
+                    static_cast<int>(renderPipeline.far_world_renderer().AdmissionStatus()));
+        if (fw.refresh_work) {
+            const auto& work = *fw.refresh_work;
+            ImGui::Text("source read/copied bytes %llu/%llu decode %llu (%.3f ms)",
+                        static_cast<unsigned long long>(work.source_read_bytes),
+                        static_cast<unsigned long long>(work.source_copied_bytes),
+                        static_cast<unsigned long long>(work.source_decode_work),
+                        work.source_ms);
+            ImGui::Text("capture/admission work %llu/%llu height observations %llu",
+                        static_cast<unsigned long long>(work.capture_work),
+                        static_cast<unsigned long long>(work.admission_work),
+                        static_cast<unsigned long long>(work.admission_height_observations));
+        } else {
+            ImGui::TextUnformatted("refresh work: unavailable");
+        }
+    }
+    ImGui::Text("selected %d; draws %zu indices %zu; suppression %s; water capability %d",
+                fw.selection.effective == FarWorldMode::Ladder,
+                fw.draws,
+                fw.indices,
+                fw.selection.submit ? "None" : "SubmissionOverride",
+                static_cast<int>(fw.water_capability));
+    if (!fw.captured) {
+        ImGui::TextUnformatted("Frame streaming work unavailable (snapshot unavailable).");
+    } else if (fw.advanced && fw.selection.effective == FarWorldMode::Ladder) {
+        ImGui::Text("upload attempts %zu debit %llu success %llu horizon refusal %d",
+                    fw.upload.upload_attempts,
+                    static_cast<unsigned long long>(fw.upload.upload_bytes),
+                    static_cast<unsigned long long>(fw.upload.successful_upload_bytes),
+                    fw.upload.horizon_refused);
+    } else {
+        ImGui::TextUnformatted("Frame streaming work unavailable (no Ladder advancement).");
+    }
+    if (fw.captured && !fw.complete)
+        ImGui::TextUnformatted("Incomplete snapshot: tier tile counts may be partial.");
+    const auto budget_display = ProjectFarWorldBudgetDisplay(fw);
+    for (std::size_t ti = 0; ti < budget_display.size(); ++ti) {
+        const auto& tier_display = budget_display[ti];
+        if (!tier_display.diagnostic) {
+            if (!fw.captured) {
+                ImGui::Text("V%zu residency, pool sample and streaming work unavailable "
+                            "(snapshot unavailable).",
+                            ti + 1);
+            } else {
+                ImGui::Text("V%zu residency, pool sample and streaming work unavailable", ti + 1);
             }
-            const ImVec4 over(1.0f, 0.45f, 0.45f, 1.0f);
-            const ImVec4 okc(0.70f, 0.85f, 0.70f, 1.0f);
-            ImGui::TextColored(total_ms > 3.333 ? over : okc,
-                               "GPU frame total: %6.3f ms   (budget 3.333 ms @ 300fps)",
-                               total_ms);
-            const double ui_ms = uiManager ? uiManager->GetLastUiFrameMs() : 0.0;
-            ImGui::Text("UI submit (CPU): %6.3f ms", ui_ms);
-            ImGui::Separator();
-            auto row = [&](const char* name, double ms) {
-                ImGui::TextColored(ms > 1.0 ? over : okc, "  %-11s %7.3f ms", name, ms);
-            };
-            row("gbuffer", gp.gbuffer_gpu_ms);
-            row("shadow", gp.shadow_gpu_ms);
-            row("lighting", gp.lighting_gpu_ms);
-            row("foliage", gp.foliage_gpu_ms);
-            row("particle", gp.particle_gpu_ms);
-            row("water", gp.water_gpu_ms);
-            row("ssao", gp.ssao_gpu_ms + gp.ssao_blur_gpu_ms);
-            row("aerial", gp.aerial_gpu_ms);
-            row("skybox", gp.skybox_gpu_ms);
-            row("final_blit", gp.final_blit_gpu_ms);
-            ImGui::Separator();
-            ImGui::Text("terrain: %5zu draws  %5zu chunks  %7zu tris",
-                        gp.terrain_draws,
-                        gp.terrain_visible_chunks,
-                        gp.terrain_indices_drawn / 3);
-            ImGui::Text(
-                "far-LOD: %5zu draws  %7zu tris", gp.far_region_draws, gp.far_indices_drawn / 3);
-            const auto& fw = renderPipeline.far_world_diagnostic();
-            using namespace Luminumbra::Rendering;
-            ImGui::Text("far world: requested %s / effective %s / %s",
-                        FarWorldModeName(fw.selection.requested),
-                        FarWorldModeName(fw.selection.effective),
-                        FarWorldRefusalName(fw.selection.refusal));
-            ImGui::Text("epoch %llu frame %llu plane %.0f numeric %d; advanced %d submitted %d",
-                        static_cast<unsigned long long>(fw.world_epoch),
-                        static_cast<unsigned long long>(fw.frame),
-                        static_cast<double>(fw.far_plane),
-                        static_cast<int>(fw.numeric),
-                        fw.advanced,
-                        fw.submission_occurred);
-            const auto cave_policy_name = [](std::optional<Luminumbra::World::FarCaveMode> policy) {
-                if (!policy)
-                    return "none";
-                return *policy == Luminumbra::World::FarCaveMode::BoxFiltered ? "BoxFiltered"
-                                                                              : "BandLimited";
-            };
-            ImGui::Text("cave policy: requested %s / bound %s",
-                        cave_policy_name(fw.requested_cave_policy),
-                        cave_policy_name(fw.bound_cave_policy));
-            ImGui::Text("submission refusal: %s",
-                        FarWorldSubmissionRefusalName(fw.submission_refusal));
-            ImGui::Text("selected %d; draws %zu indices %zu; suppression %s; water capability %d",
-                        fw.selection.effective == FarWorldMode::Ladder,
-                        fw.draws,
-                        fw.indices,
-                        fw.selection.submit ? "None" : "SubmissionOverride",
-                        static_cast<int>(fw.water_capability));
-            ImGui::Text("upload attempts %zu debit %llu success %llu horizon refusal %d",
-                        fw.upload.upload_attempts,
-                        static_cast<unsigned long long>(fw.upload.upload_bytes),
-                        static_cast<unsigned long long>(fw.upload.successful_upload_bytes),
-                        fw.upload.horizon_refused);
-            for (std::size_t ti = 0; ti < fw.tiers.size(); ++ti) {
-                const auto& t = fw.tiers[ti];
-                const auto& v = t.resident;
-                ImGui::Text("V%zu wanted %zu pending %zu building %zu ready %zu pairs %zu/%zu "
-                            "covering %zu drawn %zu/%zu",
-                            ti + 1,
-                            v.wanted,
-                            v.pending,
-                            v.building,
-                            v.ready,
-                            v.uploaded_pairs,
-                            v.empty_pairs,
-                            v.covering,
-                            t.draws,
-                            t.indices);
-                ImGui::Text("  water dry/wet %zu/%zu retained/submitted indices %llu/%llu",
-                            v.water_known_dry_tiles,
-                            v.water_wet_tiles,
-                            static_cast<unsigned long long>(v.retained_water_indices),
-                            static_cast<unsigned long long>(v.submitted_water_indices));
-                ImGui::Text(
-                    "  reject %zu budget latch %zu; range/budget/stale totals %llu/%llu/%llu",
+            continue;
+        }
+        const auto& t = *tier_display.diagnostic;
+        const auto& v = t.resident;
+        ImGui::Text("V%zu wanted %zu pending %zu building %zu ready %zu pairs %zu/%zu "
+                    "covering %zu drawn %zu/%zu",
+                    ti + 1,
+                    v.wanted,
+                    v.pending,
+                    v.building,
+                    v.ready,
+                    v.uploaded_pairs,
+                    v.empty_pairs,
+                    v.covering,
+                    t.draws,
+                    t.indices);
+        ImGui::Text("  water dry/wet %zu/%zu retained/submitted indices %llu/%llu",
+                    v.water_known_dry_tiles,
+                    v.water_wet_tiles,
+                    static_cast<unsigned long long>(v.retained_water_indices),
+                    static_cast<unsigned long long>(v.submitted_water_indices));
+        ImGui::Text("  reject %zu budget latch %zu; range/budget/stale totals %llu/%llu/%llu",
                     v.request_rejected,
                     v.budget_evicted,
                     static_cast<unsigned long long>(t.evicted_range),
                     static_cast<unsigned long long>(t.evicted_budget),
                     static_cast<unsigned long long>(t.stale_rebuilds));
-                ImGui::Text(
-                    "  sampled CPU/GPU logical stores %llu/%llu; retained ready CPU/GPU %llu/%llu",
+        ImGui::Text("  sampled CPU/GPU logical stores %llu/%llu; retained ready CPU/GPU %llu/%llu",
                     static_cast<unsigned long long>(v.memory.bytes_cpu),
                     static_cast<unsigned long long>(v.memory.bytes_gpu),
                     static_cast<unsigned long long>(v.ready_cpu_bytes),
                     static_cast<unsigned long long>(v.retained_gpu_bytes));
-            }
-            ImGui::TextUnformatted(
-                "Pool samples are asynchronous diagnostics, not atomic admission values.");
-            ImGui::Text("foliage: %5zu draws  %7zu instances",
-                        gp.foliage_draws,
-                        gp.foliage_instances_drawn);
+        ImGui::Text(
+            "  pool limit %llu; sampled total/peak bytes %llu/%llu; admission refusals %llu",
+            static_cast<unsigned long long>(v.memory.limit),
+            static_cast<unsigned long long>(v.memory.bytes_total),
+            static_cast<unsigned long long>(v.memory.peak_total),
+            static_cast<unsigned long long>(v.memory.admission_refusals));
+        if (tier_display.work) {
+            const auto& work = *tier_display.work;
             ImGui::Text(
-                "particle: %5zu draws  %7zu instances", gp.particle_draws, gp.particles_drawn);
-            ImGui::Text("shadow: %5zu draws", gp.shadow_draws);
-            ImGui::Text("water: %5zu draws", gp.water_draws);
+                "  frame build attempts/dispatched/completed %zu/%zu/%zu; rejected/evicted %zu/%zu",
+                work.build_attempts,
+                work.dispatched,
+                work.completed,
+                work.rejected,
+                work.evicted);
+            ImGui::Text(
+                "  frame upload attempts/successes %zu/%zu; debited/successful bytes %llu/%llu",
+                work.upload_attempts,
+                work.uploaded,
+                static_cast<unsigned long long>(work.upload_bytes),
+                static_cast<unsigned long long>(work.successful_upload_bytes));
+        } else {
+            ImGui::TextUnformatted("  Frame streaming work unavailable (no Ladder advancement).");
         }
-        ImGui::End();
     }
+    ImGui::TextUnformatted(
+        "Pool samples are asynchronous diagnostics, not atomic admission values.");
+    if (gp.foliage_instance_count_known)
+        ImGui::Text(
+            "foliage: %5zu draws  %7zu instances", gp.foliage_draws, gp.foliage_instances_drawn);
+    else
+        ImGui::Text("foliage: %5zu draws  %7zu capacity (count unavailable)",
+                    gp.foliage_draws,
+                    gp.foliage_instance_capacity);
+    ImGui::Text("particle: %5zu draws  %7zu instances", gp.particle_draws, gp.particles_drawn);
+    ImGui::Text("shadow: %5zu draws", gp.shadow_draws);
+    ImGui::Text("water: %5zu draws", gp.water_draws);
 }
 
 void SpawnDebugGlassPanes(ClientAppContext& app,
@@ -903,10 +1001,10 @@ void SpawnDebugGlassPanes(ClientAppContext& app,
 void UpdateShaderTools(ClientAppContext& app,
                        GameState currentState,
                        Luminumbra::Rendering::RenderPipeline& renderPipeline) {
-    // live shader authoring (crawl  + walk: watcher + panel ).
+    // Render-thread requests and the opt-in watcher run independently of widget drawing.
     // Render-only end to end: shaders/uniforms never feed the sim or world_hash.
     if (currentState == GameState::IN_GAME && app.capture.timelapse_frames == 0) {
-        // Crawl: reload-all requested by  (executed here, on the GL thread).
+        // Reload requests are executed here, on the GL thread.
         if (app.overlay.request_shader_reload) {
             app.overlay.request_shader_reload = false;
             renderPipeline.reload_all_shaders();
@@ -940,250 +1038,242 @@ void UpdateShaderTools(ClientAppContext& app,
                         if (changed) {
                             LUMINUMBRA_CORE_INFO("Shader source changed on disk -> reloading {}",
                                                  sh_name);
-                            sh->Reload();
+                            renderPipeline.reload_shader(sh_name, sh);
                         }
                     });
             }
         }
-        // Walk (-4): the dev shader panel — roster status, per-shader
-        // reload, and LIVE uniform editing via glProgramUniform (GL 4.5 DSA).
-        // Honesty note (-5): passes re-set most uniforms per draw; an
-        // edit persists only for uniforms a pass never sets (u_dev_*).
-        if (app.overlay.imgui_enabled && app.overlay.show_shader_panel) {
-            ImGui::SetNextWindowPos(ImVec2(10.0f, 420.0f), ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowSize(ImVec2(440.0f, 520.0f), ImGuiCond_FirstUseEver);
-            if (ImGui::Begin("Shaders ", &app.overlay.show_shader_panel)) {
-                ImGui::TextWrapped(
-                    "Live shader authoring (): edit res/shaders/ in any editor, "
-                    "reload hot-swaps rollback-safe. Uniform edits persist only for "
-                    "uniforms a pass does not re-set per frame (u_dev_* convention).");
-                if (ImGui::Button("Reload All "))
-                    app.overlay.request_shader_reload = true;
-                ImGui::SameLine();
-                ImGui::Checkbox("Auto-reload on file change", &app.overlay.shader_auto_reload);
-                ImGui::Separator();
-                renderPipeline.enumerate_shaders([&](const char* sh_name,
-                                                     Luminumbra::Rendering::Shader* sh) {
-                    if (!sh)
-                        return;
-                    ImGui::PushID(sh_name);
-                    if (ImGui::CollapsingHeader(sh_name)) {
-                        const bool sh_ok = sh->IsValid();
-                        ImGui::TextColored(sh_ok ? ImVec4(0.70f, 0.85f, 0.70f, 1.0f)
-                                                 : ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
-                                           sh_ok ? "valid" : "INVALID (prior program kept)");
-                        if (!sh->Diagnostic().empty()) {
-                            ImGui::TextWrapped("%s", sh->Diagnostic().c_str());
-                        }
-                        if (ImGui::Button("Reload"))
-                            sh->Reload();
-                        const GLuint prog = sh->Id();
-                        GLint uniform_count = 0;
-                        glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &uniform_count);
-                        for (GLint u = 0; u < uniform_count; ++u) {
-                            char uname[128];
-                            GLsizei ulen = 0;
-                            GLint usize = 0;
-                            GLenum utype = 0;
-                            glGetActiveUniform(prog,
-                                               static_cast<GLuint>(u),
-                                               sizeof(uname),
-                                               &ulen,
-                                               &usize,
-                                               &utype,
-                                               uname);
-                            if (usize != 1)
-                                continue; // arrays: not editable here
-                            const GLint loc = glGetUniformLocation(prog, uname);
-                            if (loc < 0)
-                                continue;
-                            ImGui::PushID(u);
-                            const bool looks_color =
-                                std::string_view(uname).find("olor") != std::string_view::npos;
-                            switch (utype) {
-                                case GL_FLOAT: {
-                                    float v = 0.0f;
-                                    glGetUniformfv(prog, loc, &v);
-                                    if (ImGui::DragFloat(uname, &v, 0.01f))
-                                        glProgramUniform1f(prog, loc, v);
-                                    break;
-                                }
-                                case GL_FLOAT_VEC2: {
-                                    float v[2] = {};
-                                    glGetUniformfv(prog, loc, v);
-                                    if (ImGui::DragFloat2(uname, v, 0.01f))
-                                        glProgramUniform2fv(prog, loc, 1, v);
-                                    break;
-                                }
-                                case GL_FLOAT_VEC3: {
-                                    float v[3] = {};
-                                    glGetUniformfv(prog, loc, v);
-                                    const bool edited =
-                                        looks_color
-                                            ? ImGui::ColorEdit3(uname, v, ImGuiColorEditFlags_Float)
-                                            : ImGui::DragFloat3(uname, v, 0.01f);
-                                    if (edited)
-                                        glProgramUniform3fv(prog, loc, 1, v);
-                                    break;
-                                }
-                                case GL_FLOAT_VEC4: {
-                                    float v[4] = {};
-                                    glGetUniformfv(prog, loc, v);
-                                    const bool edited =
-                                        looks_color
-                                            ? ImGui::ColorEdit4(uname, v, ImGuiColorEditFlags_Float)
-                                            : ImGui::DragFloat4(uname, v, 0.01f);
-                                    if (edited)
-                                        glProgramUniform4fv(prog, loc, 1, v);
-                                    break;
-                                }
-                                case GL_INT: {
-                                    GLint v = 0;
-                                    glGetUniformiv(prog, loc, &v);
-                                    if (ImGui::DragInt(uname, &v))
-                                        glProgramUniform1i(prog, loc, v);
-                                    break;
-                                }
-                                case GL_BOOL: {
-                                    GLint v = 0;
-                                    glGetUniformiv(prog, loc, &v);
-                                    bool b = v != 0;
-                                    if (ImGui::Checkbox(uname, &b))
-                                        glProgramUniform1i(prog, loc, b ? 1 : 0);
-                                    break;
-                                }
-                                default:
-                                    break; // samplers/matrices: display-only, skip
-                            }
-                            ImGui::PopID();
-                        }
-                    }
-                    ImGui::PopID();
-                });
-            }
-            ImGui::End();
-        }
     }
 }
 
-void DrawSettingsWindow(ClientAppContext& app,
-                        GLFWwindow* window,
-                        Luminumbra::Rendering::Camera* camera,
-                        Luminumbra::Client::IAudioManager* audioManager,
-                        luminumbra::core::SystemConfig& systemConfig,
-                        WindowState& windowState) {
-    // Settings menu ( to toggle; frees the cursor). Render-only; user.* is never
-    // hashed. Changes apply live and "Save" persists them to the per-user overlay.
-    // The polished RML settings screen (settings.rml) is the follow-on.
-    if (app.overlay.imgui_enabled && app.hud.show_settings && camera &&
-        app.capture.timelapse_frames == 0) {
-        ImGui::SetNextWindowSize(ImVec2(340, 0), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("Settings ")) {
-            luminumbra::core::UserSettings& us = systemConfig.user();
-            if (ImGui::SliderFloat(
-                    "Look sensitivity", &us.mouse_sensitivity, 0.01f, 1.0f, "%.3f")) {
-                camera->MouseSensitivity = us.mouse_sensitivity; // applied live
+void DrawShaderContents(ClientAppContext& app,
+                        Luminumbra::Rendering::RenderPipeline& renderPipeline,
+                        Debug::DeveloperConsole& console) {
+    ImGui::TextWrapped("Live shader authoring: edit res/shaders/ in any editor, "
+                       "reload hot-swaps rollback-safe. Uniform edits persist only for "
+                       "uniforms a pass does not re-set per frame (u_dev_* convention).");
+    if (ImGui::Button("Reload all"))
+        console.Submit("shader reload all");
+    ImGui::SameLine();
+    bool watch = app.overlay.shader_auto_reload;
+    if (ImGui::Checkbox("Auto-reload on file change", &watch))
+        console.Submit(watch ? "shader watch true" : "shader watch false");
+    ImGui::Separator();
+    renderPipeline.enumerate_shaders([&](const char* sh_name, Luminumbra::Rendering::Shader* sh) {
+        if (!sh)
+            return;
+        ImGui::PushID(sh_name);
+        if (ImGui::CollapsingHeader(sh_name)) {
+            const bool sh_ok = sh->IsValid();
+            ImGui::TextColored(sh_ok ? ImVec4(0.70f, 0.85f, 0.70f, 1.0f)
+                                     : ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
+                               sh_ok ? "valid" : "INVALID (prior program kept)");
+            if (!sh->Diagnostic().empty()) {
+                ImGui::TextWrapped("%s", sh->Diagnostic().c_str());
             }
-            if (ImGui::SliderFloat("FOV", &us.fov, 30.0f, 110.0f, "%.0f deg")) {
-                camera->Zoom = us.fov;
+            if (ImGui::Button("Reload"))
+                console.Commands().Dispatch("shader reload", {std::string(sh_name)});
+            const GLuint prog = sh->Id();
+            GLint uniform_count = 0;
+            // A shader whose first build failed has no program; skip uniform inspection.
+            if (prog != 0U) {
+                glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &uniform_count);
             }
-            if (ImGui::Checkbox("VSync", &us.vsync)) {
-                glfwSwapInterval(us.vsync ? 1 : 0);
-            }
-            ImGui::Separator();
-            ImGui::SliderFloat("Time scale", &app.capture.timeScale, 0.0f, 8.0f, "%.2fx");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("1x"))
-                app.capture.timeScale = 1.0f;
-            ImGui::SameLine();
-            if (ImGui::SmallButton(app.capture.timeScale == 0.0f ? "Resume" : "Pause"))
-                app.capture.timeScale = (app.capture.timeScale == 0.0f) ? 1.0f : 0.0f;
-            ImGui::TextDisabled("engine time: [ slower   ] faster   \\ reset");
-            ImGui::Separator();
-            {
-                // Window mode — applied live via ApplyWindowMode (no-op on capture-pinned
-                // runs).
-                const char* modes[] = {"windowed", "borderless", "fullscreen"};
-                int cur = 1; // default borderless
-                for (int i = 0; i < 3; ++i)
-                    if (us.window_mode == modes[i])
-                        cur = i;
-                if (ImGui::Combo("Window mode", &cur, modes, 3)) {
-                    us.window_mode = modes[cur];
-                    const WindowMode m = ParseWindowMode(us.window_mode, windowState.mode);
-                    ApplyWindowMode(window, windowState, m);
-                }
-            }
-            {
-                // Resolution — applied live in windowed mode (borderless/fullscreen use
-                // the monitor's resolution); suppressed on capture-pinned gate runs.
-                const char* resos[] = {
-                    "1280x720", "1920x1080", "2560x1440", "3440x1440", "3840x1600", "3840x2160"};
-                int rcur = -1;
-                for (int i = 0; i < 6; ++i)
-                    if (us.resolution == resos[i])
-                        rcur = i;
-                if (ImGui::Combo("Resolution", &rcur, resos, 6) && rcur >= 0) {
-                    us.resolution = resos[rcur];
-                    const std::string& r = us.resolution;
-                    const auto xp = r.find('x');
-                    if (xp != std::string::npos) {
-                        const int rw = std::atoi(r.substr(0, xp).c_str());
-                        const int rh = std::atoi(r.substr(xp + 1).c_str());
-                        if (rw > 0 && rh > 0) {
-                            windowState.windowedWidth = rw;
-                            windowState.windowedHeight = rh;
-                            if (us.window_mode == "windowed" && !windowState.capture_pinned)
-                                glfwSetWindowSize(window, rw, rh);
-                        }
+            for (GLint u = 0; u < uniform_count; ++u) {
+                char uname[128];
+                GLsizei ulen = 0;
+                GLint usize = 0;
+                GLenum utype = 0;
+                glGetActiveUniform(
+                    prog, static_cast<GLuint>(u), sizeof(uname), &ulen, &usize, &utype, uname);
+                if (usize != 1)
+                    continue; // arrays: not editable here
+                const GLint loc = glGetUniformLocation(prog, uname);
+                if (loc < 0)
+                    continue;
+                ImGui::PushID(u);
+                const bool looks_color =
+                    std::string_view(uname).find("olor") != std::string_view::npos;
+                switch (utype) {
+                    case GL_FLOAT: {
+                        float v = 0.0f;
+                        glGetUniformfv(prog, loc, &v);
+                        if (ImGui::DragFloat(uname, &v, 0.01f))
+                            glProgramUniform1f(prog, loc, v);
+                        break;
                     }
+                    case GL_FLOAT_VEC2: {
+                        float v[2] = {};
+                        glGetUniformfv(prog, loc, v);
+                        if (ImGui::DragFloat2(uname, v, 0.01f))
+                            glProgramUniform2fv(prog, loc, 1, v);
+                        break;
+                    }
+                    case GL_FLOAT_VEC3: {
+                        float v[3] = {};
+                        glGetUniformfv(prog, loc, v);
+                        const bool edited =
+                            looks_color ? ImGui::ColorEdit3(uname, v, ImGuiColorEditFlags_Float)
+                                        : ImGui::DragFloat3(uname, v, 0.01f);
+                        if (edited)
+                            glProgramUniform3fv(prog, loc, 1, v);
+                        break;
+                    }
+                    case GL_FLOAT_VEC4: {
+                        float v[4] = {};
+                        glGetUniformfv(prog, loc, v);
+                        const bool edited =
+                            looks_color ? ImGui::ColorEdit4(uname, v, ImGuiColorEditFlags_Float)
+                                        : ImGui::DragFloat4(uname, v, 0.01f);
+                        if (edited)
+                            glProgramUniform4fv(prog, loc, 1, v);
+                        break;
+                    }
+                    case GL_INT: {
+                        GLint v = 0;
+                        glGetUniformiv(prog, loc, &v);
+                        if (ImGui::DragInt(uname, &v))
+                            glProgramUniform1i(prog, loc, v);
+                        break;
+                    }
+                    case GL_BOOL: {
+                        GLint v = 0;
+                        glGetUniformiv(prog, loc, &v);
+                        bool b = v != 0;
+                        if (ImGui::Checkbox(uname, &b))
+                            glProgramUniform1i(prog, loc, b ? 1 : 0);
+                        break;
+                    }
+                    default:
+                        break; // samplers/matrices: display-only, skip
                 }
+                ImGui::PopID();
             }
-            const bool audio_disabled = audioManager && !audioManager->IsPlaybackEnabled();
-            ImGui::TextWrapped(audio_disabled ? "Audio playback disabled or unavailable."
-                               : audioManager ? "Experimental audio enabled."
-                                              : "Saved audio levels.");
-            ImGui::BeginDisabled(audio_disabled);
-            if (ImGui::SliderFloat("Master volume", &us.audio_master, 0.0f, 1.0f, "%.2f")) {
-                if (audioManager)
-                    audioManager->SetMasterVolume(us.audio_master); // applied live
-            }
-            if (ImGui::SliderFloat("Music volume", &us.audio_music, 0.0f, 1.0f, "%.2f")) {
-                if (audioManager)
-                    audioManager->SetMusicVolume(us.audio_music); // applied live (music bus)
-            }
-            if (ImGui::SliderFloat("SFX volume", &us.audio_sfx, 0.0f, 1.0f, "%.2f")) {
-                if (audioManager)
-                    audioManager->SetSfxVolume(us.audio_sfx); // applied live (sfx bus)
-            }
-            ImGui::EndDisabled();
-            if (ImGui::CollapsingHeader("Controls (keyboard)")) {
-                for (const auto& def : Luminumbra::Client::kInputActionDefs) {
-                    const int idx = static_cast<int>(def.action);
-                    const int kc = systemConfig.keybind(def.name, def.default_key);
-                    const char* kn = glfwGetKeyName(kc, 0);
-                    char btn[48];
-                    if (app.hud.rebindCaptureAction == idx)
-                        std::snprintf(btn, sizeof(btn), "press a key...##%s", def.name);
-                    else if (kn)
-                        std::snprintf(btn, sizeof(btn), "%s##%s", kn, def.name);
-                    else
-                        std::snprintf(btn, sizeof(btn), "key %d##%s", kc, def.name);
-                    ImGui::Text("%-12s", def.name);
-                    ImGui::SameLine(150);
-                    if (ImGui::Button(btn))
-                        app.hud.rebindCaptureAction = idx;
-                }
-                ImGui::TextDisabled("click a binding, then press a key (Esc cancels)");
-            }
-            if (ImGui::Button("Save settings")) {
-                const std::string path = luminumbra::core::SystemConfig::DefaultUserOverlayPath();
-                const bool ok = systemConfig.SaveUserOverlay(path);
-                LUMINUMBRA_CORE_INFO("Settings {} ({})", ok ? "saved" : "save FAILED", path);
-            }
-            ImGui::TextDisabled("user.* — client-only, never hashed");
         }
-        ImGui::End();
+        ImGui::PopID();
+    });
+}
+
+void DrawSettingsContents(ClientAppContext& app,
+                          GLFWwindow* window,
+                          Luminumbra::Rendering::Camera* camera,
+                          Luminumbra::Client::IAudioManager* audioManager,
+                          luminumbra::core::SystemConfig& systemConfig,
+                          WindowState& windowState,
+                          Debug::DeveloperConsole& console) {
+    luminumbra::core::UserSettings& us = systemConfig.user();
+    if (ImGui::SliderFloat("Look sensitivity", &us.mouse_sensitivity, 0.01f, 1.0f, "%.3f")) {
+        camera->MouseSensitivity = us.mouse_sensitivity; // applied live
+    }
+    if (ImGui::SliderFloat("FOV", &us.fov, 30.0f, 110.0f, "%.0f deg")) {
+        camera->Zoom = us.fov;
+    }
+    ImGui::Checkbox("VSync", &us.vsync);
+    const char* cap_labels[] = {"Unlimited", "30", "60", "120", "144", "165", "240"};
+    static_assert(std::size(cap_labels) == std::size(luminumbra::core::kFrameCaps));
+    constexpr int cap_count = static_cast<int>(std::size(luminumbra::core::kFrameCaps));
+    int selected_cap = 0;
+    for (int i = 0; i < cap_count; ++i) {
+        if (us.frame_cap == luminumbra::core::kFrameCaps[i])
+            selected_cap = i;
+    }
+    if (ImGui::Combo("Frame cap", &selected_cap, cap_labels, cap_count))
+        us.frame_cap = luminumbra::core::kFrameCaps[selected_cap];
+    ImGui::Separator();
+    {
+        // Window mode — applied live via ApplyWindowMode (no-op on capture-pinned
+        // runs).
+        const char* modes[] = {"windowed", "borderless", "fullscreen"};
+        int cur = 1; // default borderless
+        for (int i = 0; i < 3; ++i)
+            if (us.window_mode == modes[i])
+                cur = i;
+        if (ImGui::Combo("Window mode", &cur, modes, 3)) {
+            us.window_mode = modes[cur];
+            const WindowMode m = ParseWindowMode(us.window_mode, windowState.mode);
+            ApplyWindowMode(window, windowState, m);
+        }
+    }
+    {
+        // Resolution — applied live in windowed mode (borderless/fullscreen use
+        // the monitor's resolution); suppressed on capture-pinned gate runs.
+        const char* resos[] = {
+            "1280x720", "1920x1080", "2560x1440", "3440x1440", "3840x1600", "3840x2160"};
+        int rcur = -1;
+        for (int i = 0; i < 6; ++i)
+            if (us.resolution == resos[i])
+                rcur = i;
+        if (ImGui::Combo("Resolution", &rcur, resos, 6) && rcur >= 0) {
+            us.resolution = resos[rcur];
+            const std::string& r = us.resolution;
+            const auto xp = r.find('x');
+            if (xp != std::string::npos) {
+                const int rw = std::atoi(r.substr(0, xp).c_str());
+                const int rh = std::atoi(r.substr(xp + 1).c_str());
+                if (rw > 0 && rh > 0) {
+                    windowState.windowedWidth = rw;
+                    windowState.windowedHeight = rh;
+                    if (us.window_mode == "windowed" && !windowState.capture_pinned)
+                        glfwSetWindowSize(window, rw, rh);
+                }
+            }
+        }
+    }
+    const bool audio_disabled = audioManager && !audioManager->IsPlaybackEnabled();
+    ImGui::TextWrapped(audio_disabled ? "Audio playback disabled or unavailable."
+                       : audioManager ? "Experimental audio enabled."
+                                      : "Saved audio levels.");
+    ImGui::BeginDisabled(audio_disabled);
+    if (ImGui::SliderFloat("Master volume", &us.audio_master, 0.0f, 1.0f, "%.2f")) {
+        if (audioManager)
+            audioManager->SetMasterVolume(us.audio_master); // applied live
+    }
+    if (ImGui::SliderFloat("Music volume", &us.audio_music, 0.0f, 1.0f, "%.2f")) {
+        if (audioManager)
+            audioManager->SetMusicVolume(us.audio_music); // applied live (music bus)
+    }
+    if (ImGui::SliderFloat("SFX volume", &us.audio_sfx, 0.0f, 1.0f, "%.2f")) {
+        if (audioManager)
+            audioManager->SetSfxVolume(us.audio_sfx); // applied live (sfx bus)
+    }
+    ImGui::EndDisabled();
+    if (ImGui::CollapsingHeader("Controls (keyboard)")) {
+        for (const auto& def : Luminumbra::Client::kInputActionDefs) {
+            const int idx = static_cast<int>(def.action);
+            const int kc = systemConfig.keybind(def.name, def.default_key);
+            const char* kn = glfwGetKeyName(kc, 0);
+            char btn[48];
+            if (app.hud.rebindCaptureAction == idx)
+                std::snprintf(btn, sizeof(btn), "press a key...##%s", def.name);
+            else if (kn)
+                std::snprintf(btn, sizeof(btn), "%s##%s", kn, def.name);
+            else
+                std::snprintf(btn, sizeof(btn), "key %d##%s", kc, def.name);
+            ImGui::Text("%-12s", def.name);
+            ImGui::SameLine(150);
+            if (ImGui::Button(btn))
+                app.hud.rebindCaptureAction = idx;
+        }
+        ImGui::TextDisabled("click a binding, then press a key (Esc cancels)");
+        if (ImGui::Button("Developer bindings and hotkey help"))
+            console.SetOpen(true);
+    }
+    if (ImGui::Button("Save settings")) {
+        const auto path = luminumbra::core::SystemConfig::DefaultUserOverlayPath().u8string();
+        const bool ok = console.SavePreferences();
+        LUMINUMBRA_CORE_INFO("Settings {} ({})",
+                             ok ? "saved" : "save FAILED",
+                             std::string(path.begin(), path.end()));
+    }
+    ImGui::TextDisabled("user.* — client-only, never hashed");
+    bool perf = console.Widgets().Visible("perf.hud");
+    if (ImGui::Checkbox("Performance HUD", &perf))
+        console.Widgets().SetVisible("perf.hud", perf);
+    if (ImGui::Button("Open developer console"))
+        console.SetOpen(true);
+    if (ImGui::CollapsingHeader("Resolved shortcuts")) {
+        const auto help = console.HelpText();
+        ImGui::TextUnformatted(help.c_str());
     }
 }
 

@@ -2,7 +2,7 @@
 
 // The one-time world-entry cave-flourish region extracted verbatim from
 // main_client.cpp's frame loop: the background doline/enclosed-cave scan batch
-// (dispatched once to the JobSystem), the --debug-goto feature framing, and
+// (dispatched once per world to the JobSystem), the --debug-goto feature framing, and
 // the lumin-crystal point-light consume. Client-only decoration — the crystal
 // lights never feed any hash.
 
@@ -29,6 +29,8 @@ void UpdateCaveFlourishes(ClientAppContext& app,
 // TEARDOWN CONTRACT: the scan jobs hold a raw SHIELD_WorldSystem* — every
 // world transition (CreateWorld / session reset) MUST drain the in-flight
 // batch first, exactly as before the extraction.
+// Finish readers but retain scan results for the still-live world.
+void WaitForBackgroundWorldScan(Luminumbra::JobSystem& jobs);
 void DrainBackgroundWorldScan(Luminumbra::JobSystem& jobs);
 
 } // namespace Luminumbra::Client::App

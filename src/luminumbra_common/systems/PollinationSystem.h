@@ -10,7 +10,7 @@
 // of ids so the cross A<->B is symmetric and order-independent.
 //
 // DETERMINISM (this feeds world_hash):
-//   * id-ordered traversal (sorted by entt::to_integral) for receivers AND the
+//   * persistent-id traversal (legacy plants follow in handle order) for receivers AND the
 //     donor scan, so donor selection ties resolve to the lowest id deterministically.
 //   * the per-cross RNG is seeded ONLY from integers — DeterministicRng::seeded(
 //     kPollinationSeedOffset, lower_id, higher_id, tick) — pair-symmetric (sorted
@@ -33,10 +33,12 @@
 // creature-reproduction+16 are taken. POLLINATION CLAIMS +19.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <span>
 #include <vector>
 
-#include <entt/entt.hpp>
+#include <entt/entity/registry.hpp>
 
 #include "PlantGrowthSystem.h" // BreedPlants, ExpressGenome, namespace luminumbra::foliage, Comp alias
 
@@ -45,6 +47,10 @@
 #include "../components/PollinationComponents.h"
 #include "../core/DeterministicMath.h" // Sqrt (libm-free / IEEE-deterministic)
 #include "../core/DeterministicRng.h"
+#include "../simulation/DeterministicUniformGrid.h"
+
+#include "RegionConsumerGate.h"
+#include "RegionalPlantTicks.h"
 
 namespace luminumbra::foliage {
 
@@ -69,9 +75,10 @@ inline constexpr float kPollinationWindReach = 0.5f;
 inline constexpr float kPollinationMutationFrac = 0.05f;
 
 struct PollinationStats {
-    int considered = 0; // plants with the opt-in examined this tick
-    int donors = 0;     // plants that were flowering/fruiting (eligible to donate)
-    int crossed = 0;    // receivers that received pollen this tick
+    int considered = 0;                // plants with the opt-in examined this tick
+    int donors = 0;                    // plants that were flowering/fruiting (eligible to donate)
+    int crossed = 0;                   // receivers that received pollen this tick
+    std::uint64_t candidate_tests = 0; // broad-phase source inspections (or fallback pairs)
 };
 
 // A plant donates pollen only once it has reached a reproductive stage.
@@ -80,27 +87,65 @@ inline bool IsPollenDonor(const Comp::PlantGrowthComponent& g) {
            g.stage == static_cast<std::uint8_t>(Comp::PlantStage::Fruiting);
 }
 
-// Wind-biased effective distance from donor `d` to receiver `r`. `wind_xz` is the
-// wind direction*strength in the XZ plane (need not be normalized). With zero wind
-// this is plain Euclidean XZ distance.
-inline float PollinationEffectiveDistance(const ::Luminumbra::Vec3& d,
-                                          const ::Luminumbra::Vec3& r,
-                                          const ::Luminumbra::Vec2& wind_xz) {
+struct PollinationWind {
+    ::Luminumbra::Vec2 direction{0.0f};
+    bool active = false;
+    bool indexable = true;
+};
+
+inline PollinationWind NormalizePollinationWind(const ::Luminumbra::Vec2& wind_xz) {
+    const float wlen =
+        ::Luminumbra::DeterministicMath::Sqrt(wind_xz.x * wind_xz.x + wind_xz.y * wind_xz.y);
+    if (wlen <= 0.0f) {
+        return {};
+    }
+    // Preserve the original divisions, including exceptional float behaviour.
+    // Subnormal squared lengths can enlarge the normalized vector appreciably;
+    // use the original scan in that domain instead of assuming a unit vector.
+    return {{wind_xz.x / wlen, wind_xz.y / wlen}, true, std::isfinite(wlen) && wlen >= 1.0e-18f};
+}
+
+inline float PollinationDistanceWithWind(const ::Luminumbra::Vec3& d,
+                                         const ::Luminumbra::Vec3& r,
+                                         const PollinationWind& wind) {
     const float dx = r.x - d.x;
     const float dz = r.z - d.z;
     const float dist = ::Luminumbra::DeterministicMath::Sqrt(dx * dx + dz * dz);
 
-    // Project (r - d) onto the wind direction. Normalize the wind with the
-    // deterministic Sqrt; zero wind => zero bias.
-    const float wlen =
-        ::Luminumbra::DeterministicMath::Sqrt(wind_xz.x * wind_xz.x + wind_xz.y * wind_xz.y);
-    if (wlen <= 0.0f)
+    if (!wind.active)
         return dist;
-    const float wx = wind_xz.x / wlen;
-    const float wz = wind_xz.y / wlen;     // wind_xz.y is the Z component
+    const float wx = wind.direction.x;
+    const float wz = wind.direction.y;     // wind_xz.y is the Z component
     const float along = dx * wx + dz * wz; // >0 => receiver is downwind of donor
     float eff = dist - kPollinationWindReach * along;
     return eff < 0.0f ? 0.0f : eff;
+}
+
+// Wind-biased effective distance; unnormalized wind uses the original pair math.
+inline float PollinationEffectiveDistance(const ::Luminumbra::Vec3& d,
+                                          const ::Luminumbra::Vec3& r,
+                                          const ::Luminumbra::Vec2& wind_xz) {
+    return PollinationDistanceWithWind(d, r, NormalizePollinationWind(wind_xz));
+}
+
+struct PollinationSpatialScratch {
+    simulation::DeterministicUniformGrid grid;
+    std::vector<simulation::DeterministicUniformGrid::Point> points;
+    std::vector<entt::entity> donors;
+};
+
+inline bool PollinationGridPoint(const ::Luminumbra::Vec3& position,
+                                 simulation::DeterministicUniformGrid::Point& point) {
+    // A deliberately bounded integer projection. Other float inputs retain the
+    // original scan, including NaNs and subtraction/square overflow behaviour.
+    constexpr float coordinate_limit = 536870912.0f;
+    if (!std::isfinite(position.x) || !std::isfinite(position.z) ||
+        std::abs(position.x) > coordinate_limit || std::abs(position.z) > coordinate_limit) {
+        return false;
+    }
+    point = {static_cast<std::int64_t>(std::floor(position.x)),
+             static_cast<std::int64_t>(std::floor(position.z))};
+    return true;
 }
 
 // Build the pair seed from the SORTED ids so the cross is symmetric/order-independent.
@@ -135,16 +180,10 @@ inline Comp::PlantGenomeComponent PollinateCross(const Comp::PlantGenomeComponen
     return BreedPlants(a, b, rng, mutation_frac);
 }
 
-// Advance pollination by one fixed tick. Pure function of registry state + the tick
-// (the RNG seed). Returns telemetry counts. `wind_xz` biases donor reach (defaults
-// to still air). `world_seed` lets distinct worlds diverge.
-inline PollinationStats RunPollinationOnTick(entt::registry& reg,
-                                             std::uint64_t tick,
-                                             ::Luminumbra::Vec2 wind_xz = ::Luminumbra::Vec2(0.0f),
-                                             std::uint64_t world_seed = 0,
-                                             float mutation_frac = kPollinationMutationFrac) {
-    PollinationStats stats;
-
+// Collect admitted participants in identity order with storage bounded by the view.
+inline std::vector<entt::entity>
+CollectPollinationParticipants(entt::registry& reg,
+                               const ::Luminumbra::world::RegionConsumerGate& gate) {
     auto view = reg.view<Comp::PollinationTag,
                          Comp::PlantGenomeComponent,
                          Comp::PlantGrowthComponent,
@@ -153,26 +192,99 @@ inline PollinationStats RunPollinationOnTick(entt::registry& reg,
 
     // id-ordered participant ids so donor-selection ties + apply order are deterministic.
     std::vector<entt::entity> ents;
-    for (auto e : view)
-        ents.push_back(e);
-    std::sort(ents.begin(), ents.end(), [](entt::entity a, entt::entity b) {
-        return entt::to_integral(a) < entt::to_integral(b);
-    });
+    ents.reserve(view.size_hint()); // Bounded by the smallest participating component pool.
+    for (auto e : view) {
+        if (gate.Allows(e)) {
+            ents.push_back(e);
+        }
+    }
+    if (gate.UsesSimulationPlantIdentity()) {
+        OrderPlantsBySimulationIdentity(reg, ents, gate.PlantIdentityScratch());
+    } else {
+        std::sort(ents.begin(), ents.end(), [&reg, &gate](entt::entity a, entt::entity b) {
+            return gate.UsesPersistentPlantIdentity() ? PlantIdentityLess(reg, a, b)
+                                                      : entt::to_integral(a) < entt::to_integral(b);
+        });
+    }
+    return ents;
+}
+
+namespace pollination_detail {
+
+struct Cross {
+    entt::entity receiver;
+    std::uint64_t receiver_id;
+    std::uint64_t donor_id;
+    Comp::PlantGenomeComponent receiver_genome;
+    Comp::PlantGenomeComponent donor_genome;
+};
+
+inline PollinationStats Run(entt::registry& reg,
+                            std::span<const entt::entity> ents,
+                            std::uint64_t tick,
+                            const ::Luminumbra::Vec2& wind_xz,
+                            std::uint64_t world_seed,
+                            float mutation_frac,
+                            const ::Luminumbra::world::RegionConsumerGate& gate,
+                            std::vector<Cross>& crosses) {
+    PollinationStats stats;
+    auto view = reg.view<Comp::PollinationTag,
+                         Comp::PlantGenomeComponent,
+                         Comp::PlantGrowthComponent,
+                         Comp::TransformComponent,
+                         Comp::PollinationComponent>();
+    if (ents.empty()) {
+        return stats;
+    }
+    auto* scratch_pointer = reg.ctx().find<PollinationSpatialScratch>();
+    if (scratch_pointer == nullptr) {
+        scratch_pointer = &reg.ctx().emplace<PollinationSpatialScratch>();
+    }
+    auto& scratch = *scratch_pointer;
+    scratch.points.clear();
+    scratch.donors.clear();
+    // Scratch is retained by this registry and bounded by admitted participants.
+    scratch.points.reserve(ents.size());
+    scratch.donors.reserve(ents.size());
+    const auto wind = NormalizePollinationWind(wind_xz);
+    bool indexed = wind.indexable;
+    for (const auto entity : ents) {
+        simulation::DeterministicUniformGrid::Point point;
+        indexed =
+            PollinationGridPoint(view.get<Comp::TransformComponent>(entity).position, point) &&
+            indexed;
+        if (IsPollenDonor(view.get<Comp::PlantGrowthComponent>(entity))) {
+            scratch.points.push_back(point);
+            scratch.donors.push_back(entity);
+            ++stats.donors;
+        }
+    }
+    if (scratch.donors.empty()) {
+        for (const auto entity : ents) {
+            (void)entity;
+            ++stats.considered;
+        }
+        return stats;
+    }
+    if (indexed) {
+        scratch.grid.Build(scratch.points, 16);
+    }
 
     //  (read): for each receiver pick its best donor (smallest wind-biased
     // effective distance within reach; ties -> lowest donor id). Snapshot the cross.
-    struct Cross {
-        entt::entity receiver;
-        std::uint64_t receiver_id;
-        std::uint64_t donor_id;
-        Comp::PlantGenomeComponent receiver_genome;
-        Comp::PlantGenomeComponent donor_genome;
-    };
-    std::vector<Cross> crosses;
+    crosses.clear();
+    crosses.reserve(ents.size()); // At most one cross per admitted receiver.
 
+    const auto participant_id = [&reg, &gate](entt::entity entity) {
+        if (gate.UsesSimulationPlantIdentity())
+            return RequirePlantSimulationId(reg, entity);
+        return gate.UsesPersistentPlantIdentity()
+                   ? PlantSimulationId(reg, entity)
+                   : static_cast<std::uint64_t>(entt::to_integral(entity));
+    };
     for (auto r : ents) {
         ++stats.considered;
-        const std::uint64_t rid = static_cast<std::uint64_t>(entt::to_integral(r));
+        const std::uint64_t rid = participant_id(r);
         const auto& r_tf = view.get<Comp::TransformComponent>(r);
         const auto& r_genome = view.get<Comp::PlantGenomeComponent>(r);
 
@@ -181,16 +293,31 @@ inline PollinationStats RunPollinationOnTick(entt::registry& reg,
         float best_eff = kPollinationRadius; // strictly within reach to qualify
         bool found = false;
 
-        for (auto d : ents) { // already id-ordered -> deterministic tie-break
+        std::span<const std::size_t> candidates;
+        if (indexed) {
+            simulation::DeterministicUniformGrid::Point center;
+            (void)PollinationGridPoint(r_tf.position, center);
+            // Exact still-air reach is 6; wind expands it to 6/(1-0.5)=12.
+            // One integer metre covers floor projection and float boundary
+            // rounding (normalization's squared length is normal here).
+            static_assert(kPollinationRadius == 6.0f && kPollinationWindReach == 0.5f,
+                          "Update the pollination query extents with the reach constants");
+            const std::int64_t extent = wind.active ? 13 : 7;
+            candidates = scratch.grid.Query({center.x - extent, center.z - extent},
+                                            {center.x + extent, center.z + extent});
+        }
+        const auto count = indexed ? candidates.size() : scratch.donors.size();
+        for (std::size_t candidate = 0; candidate < count; ++candidate) {
+            const auto d = scratch.donors[indexed ? candidates[candidate] : candidate];
+            if (!indexed) {
+                ++stats.candidate_tests;
+            }
             if (d == r)
                 continue;
-            const std::uint64_t did = static_cast<std::uint64_t>(entt::to_integral(d));
-            const auto& d_growth = view.get<Comp::PlantGrowthComponent>(d);
-            if (!IsPollenDonor(d_growth))
-                continue; // only reproductive plants donate
+            const std::uint64_t did = participant_id(d);
 
             const auto& d_tf = view.get<Comp::TransformComponent>(d);
-            const float eff = PollinationEffectiveDistance(d_tf.position, r_tf.position, wind_xz);
+            const float eff = PollinationDistanceWithWind(d_tf.position, r_tf.position, wind);
             if (eff > kPollinationRadius)
                 continue; // out of (still-air) reach
             // Strictly closer wins; equal effective distance -> lower id (ents order
@@ -215,10 +342,8 @@ inline PollinationStats RunPollinationOnTick(entt::registry& reg,
         crosses.push_back(c);
     }
 
-    // Count donors for telemetry (independent of whether they pollinated anyone).
-    for (auto d : ents) {
-        if (IsPollenDonor(view.get<Comp::PlantGrowthComponent>(d)))
-            ++stats.donors;
+    if (indexed) {
+        stats.candidate_tests = scratch.grid.CandidateTests();
     }
 
     //  (apply): write the mixed next-generation genome onto each receiver's
@@ -241,6 +366,48 @@ inline PollinationStats RunPollinationOnTick(entt::registry& reg,
     }
 
     return stats;
+}
+
+} // namespace pollination_detail
+
+// Legacy one-tick entry point deliberately ignores elapsed windows.
+inline PollinationStats
+RunPollinationOnTick(entt::registry& reg,
+                     std::uint64_t tick,
+                     ::Luminumbra::Vec2 wind_xz = ::Luminumbra::Vec2(0.0f),
+                     std::uint64_t world_seed = 0,
+                     float mutation_frac = kPollinationMutationFrac,
+                     const ::Luminumbra::world::RegionConsumerGate& gate = {}) {
+    const auto participants = CollectPollinationParticipants(reg, gate);
+    std::vector<pollination_detail::Cross> crosses;
+    return pollination_detail::Run(
+        reg, participants, tick, wind_xz, world_seed, mutation_frac, gate, crosses);
+}
+
+// Sample wind/genomes/stages at due time. At each chronological virtual tick both
+// donor and receiver must have an overlapping, nonzero owner window and be born.
+// Each crossing uses that virtual tick for RNG and last_pollen_tick, increments
+// crosses once (saturating), and contributes one event to the returned totals.
+inline PollinationStats
+RunPollinationRegional(entt::registry& reg,
+                       std::uint64_t due_tick,
+                       const ::Luminumbra::world::RegionConsumerGate& gate,
+                       ::Luminumbra::Vec2 wind_xz = ::Luminumbra::Vec2(0.0f),
+                       std::uint64_t world_seed = 0,
+                       float mutation_frac = kPollinationMutationFrac) {
+    const auto participants = CollectPollinationParticipants(reg, gate);
+    plant_elapsed_detail::RegionalPlantTicks schedule(reg, participants, gate, due_tick);
+    PollinationStats total;
+    std::vector<pollination_detail::Cross> crosses;
+    schedule.Run([&](std::span<const entt::entity> active, std::uint64_t tick, std::uint32_t) {
+        const auto stats = pollination_detail::Run(
+            reg, active, tick, wind_xz, world_seed, mutation_frac, gate, crosses);
+        plant_elapsed_detail::AddCount(total.considered, stats.considered);
+        plant_elapsed_detail::AddCount(total.donors, stats.donors);
+        plant_elapsed_detail::AddCount(total.crossed, stats.crossed);
+        total.candidate_tests += stats.candidate_tests;
+    });
+    return total;
 }
 
 } // namespace luminumbra::foliage

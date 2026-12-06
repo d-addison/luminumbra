@@ -8,6 +8,7 @@
 // decoupling pin below goes RED. The trailing assertions are the standing
 // regression pin: the render-mesh publish never writes sim truth.
 #include "../support/UniqueTempPath.h"
+#include "../support/WorldgenTestData.h"
 
 #include <gtest/gtest.h>
 
@@ -62,7 +63,7 @@ std::uint64_t HashVec(const std::vector<T>& v) {
     return Fnv1a64(v.data(), v.size() * sizeof(T));
 }
 
-// Temp root containing ONLY the world preset (headless — no res/data assets).
+// Temp root containing the preset and its simulation dependencies.
 // The root is unique per fixture instance so concurrent common_tests processes
 // never share (or clobber) a directory; each TEST builds ONE instance and
 // reuses it, so within-run path stability still holds. The destructor removes
@@ -76,6 +77,7 @@ public:
         fs::copy_file(fs::path(LUMINUMBRA_SOURCE_ROOT) / "worlds" / "atlas" / "presets" /
                           "default.json",
                       root_ / "worlds" / "atlas" / "presets" / "default.json");
+        Luminumbra::TestSupport::CopyWorldgenTestData(LUMINUMBRA_SOURCE_ROOT, root_);
     }
     ~HeadlessRoot() {
         std::error_code ec;
@@ -200,13 +202,20 @@ TEST(PromotionSimTruthDecoupling, SimTruthPublishesIndependentlyOfRenderMesh) {
         target->has_collision.store(true);
         const auto mesh_version = target->mesh_version.load();
         const auto content_digest = P::WorldSaveService::region_simulation_digest(
-            {}, region, P::RegionDigestInputs{{target}, {}});
+            {},
+            region,
+            P::RegionDigestInputs{
+                .live = {target}, .parked = {}, .durable = {}, .ground_object_bytes = {}});
         world->wait_for_streaming_jobs();
         EXPECT_GT(target->mesh_version.load(), mesh_version);
         EXPECT_FALSE(target->has_collision.load());
-        EXPECT_EQ(P::WorldSaveService::region_simulation_digest(
-                      {}, region, P::RegionDigestInputs{{target}, {}}),
-                  content_digest);
+        EXPECT_EQ(
+            P::WorldSaveService::region_simulation_digest(
+                {},
+                region,
+                P::RegionDigestInputs{
+                    .live = {target}, .parked = {}, .durable = {}, .ground_object_bytes = {}}),
+            content_digest);
 
         // The render half completes under the full barrier; the mesh publish must
         // not touch sim truth (the standing "meshing never writes sim truth" pin).

@@ -8,25 +8,49 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/InstinctLocomotionSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/StimulusChannels.cpp
 
+    # Game items
+    ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
+
     # Fields
     ${CMAKE_CURRENT_LIST_DIR}/fields/ScalarFieldDiffusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fields/EnergyFieldState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/fields/FieldPageState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/fields/FoliageFieldPages.cpp
 
     # Animation
     ${CMAKE_CURRENT_LIST_DIR}/animation/AnimationRuntime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/MorphMesh.cpp
 
     # Core
+    ${CMAKE_CURRENT_LIST_DIR}/core/CommandRegistry.cpp
+    # Shared exact-byte SHA-256 for content and capture manifests.
+    ${CMAKE_CURRENT_LIST_DIR}/authoring/PrefabDigest.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/NativePluginLoader.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/NativePluginLoader.h
+    ${CMAKE_CURRENT_LIST_DIR}/../../include/luminumbra/abi/luminumbra_abi.h
     ${CMAKE_CURRENT_LIST_DIR}/core/CrashReport.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/EngineContracts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/EngineVersion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/EventBus.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/FilesystemPath.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresetClassifier.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/JobSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/IoExecutor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/Log.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/ModuleRegistry.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/PhaseScheduler.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/PaletteTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/BoundedConsoleSink.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/SimulationClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/SystemConfig.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresets.cpp
+
+    # Read-only content overlays
+    ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
+
+    # Mods
+    ${CMAKE_CURRENT_LIST_DIR}/mods/ModManifest.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/ModDependencySolver.cpp
 
     # Net
     # delay-based lockstep transport (engine-generic; LoopbackTransport
@@ -34,6 +58,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/LockstepSession.cpp
     #  authoritative-server state-replication wire protocol.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
     #  server/client replication endpoints over ILockstepTransport.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationEndpoint.cpp
     # Steamworks ISteamNetworkingSockets transport (body guarded by
@@ -49,7 +74,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/network/NetworkStateHash.cpp
 
     # Persistence
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/AuthorityContributor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldPersistenceRoundtrip.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/SaveTransaction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SavedWorldCatalog.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/AsyncSavedWorldCatalog.cpp
@@ -58,11 +85,16 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/replay/ReplayStream.cpp
 
     # Scripting
+    ${CMAKE_CURRENT_LIST_DIR}/core/DeterministicScriptMath.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/DeterministicScriptMath.h
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/SimCommandBuffer.h
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/SimScriptHost.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/LuaApiManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scripting/LuaState.cpp
 
     # Simulation
     ${CMAKE_CURRENT_LIST_DIR}/simulation/SimulationEventBus.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/simulation/DeterministicUniformGrid.cpp
     ${CMAKE_CURRENT_LIST_DIR}/simulation/SimBudgetProfile.cpp
 
     # Shield
@@ -71,6 +103,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/systems/PhysicsSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/SHIELD_WorldSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/WaterSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/RegionalWater.cpp
     # deterministic wind grid (sim-authoritative; world_hash wind slot).
     ${CMAKE_CURRENT_LIST_DIR}/systems/WindFieldSystem.cpp
     # deterministic weather core (sim-authoritative; world_hash weather slot).
@@ -82,6 +115,7 @@ set(COMMON_SOURCES
 
     # World
     ${CMAKE_CURRENT_LIST_DIR}/world/BiomeTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/MaterialRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Chunk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/FarLodStore.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/FarDensityQuantization.cpp
@@ -93,18 +127,28 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/FarVolumeTierMemory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/FarWantedSet.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/FarAuthorityOverlay.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/FarEditedBake.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/FarWorldAuthorityProducer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/FarWorldCapturePlan.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/FarFrozenObservation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ActiveRegionLedger.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GroundObjectStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WaterShare.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WaterfallSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/RegionScheduleTrace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldClock.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WorldClockAuthorityAdapter.h
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     #  semantic-knob -> generation_params response table + persisted layer.
     ${CMAKE_CURRENT_LIST_DIR}/world/KnobLayer.cpp
     #  constrained fixed-topology layer graph (compiles bit-exact to params).
     ${CMAKE_CURRENT_LIST_DIR}/world/LayerGraph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/MarchingCubes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/StationDiscovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldStreamingState.cpp
 )
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nlohmann/json.hpp"
+#include "persistence/SavedInputLimits.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -22,10 +23,13 @@ struct EntitySnapshotRecord {
     std::uint64_t entity_id = 0;
     std::string name;
     std::vector<EntityComponentSnapshot> components;
+    // Transient runtime handle for the legacy plant projection; never serialized here.
+    std::uint64_t legacy_entity_id = 0;
 };
 
 struct EntityRegistrySnapshot {
     std::vector<EntitySnapshotRecord> entities;
+    bool persistent_identity = false;
 };
 
 inline const char* EntitySnapshotSchema() {
@@ -82,12 +86,20 @@ inline std::string SerializeEntityRegistrySnapshotJson(EntityRegistrySnapshot sn
                              {"entity_count", snapshot.entities.size()},
                              {"component_count", component_count},
                              {"entities", std::move(entities)}};
+    if (snapshot.persistent_identity)
+        output["identity_mode"] = "shared_allocator_v1";
     return StableEntitySnapshotDump(output);
 }
 
 inline bool LoadEntityRegistrySnapshotJson(const std::string& json_text,
                                            EntityRegistrySnapshot& out_snapshot,
-                                           std::vector<std::string>& errors) {
+                                           std::vector<std::string>& errors,
+                                           bool sort_entities = true) {
+    if (!Persistence::SavedInputLimits::JsonDepthAllowed(json_text)) {
+        errors.push_back(
+            "Saved-input admission refused: JSON nesting depth exceeds compatibility limit.");
+        return false;
+    }
     try {
         const nlohmann::json snapshot = nlohmann::json::parse(json_text);
         if (snapshot.at("schema").get<std::string>() != EntitySnapshotSchema()) {
@@ -100,10 +112,22 @@ inline bool LoadEntityRegistrySnapshotJson(const std::string& json_text,
         }
 
         EntityRegistrySnapshot loaded;
+        if (snapshot.contains("identity_mode")) {
+            if (snapshot.at("identity_mode") != "shared_allocator_v1") {
+                errors.push_back("unknown entity identity mode");
+                return false;
+            }
+            loaded.persistent_identity = true;
+        }
         std::size_t component_count = 0;
         for (const nlohmann::json& entity_json : snapshot.at("entities")) {
             EntitySnapshotRecord entity;
+            if (!entity_json.at("entity_id").is_number_unsigned()) {
+                errors.push_back("entity ID must be an unsigned integer");
+                return false;
+            }
             entity.entity_id = entity_json.at("entity_id").get<std::uint64_t>();
+            entity.legacy_entity_id = entity.entity_id;
             entity.name = entity_json.at("name").get<std::string>();
 
             for (const nlohmann::json& component_json : entity_json.at("components")) {
@@ -114,16 +138,25 @@ inline bool LoadEntityRegistrySnapshotJson(const std::string& json_text,
             loaded.entities.push_back(std::move(entity));
         }
 
-        if (loaded.entities.size() != snapshot.at("entity_count").get<std::size_t>()) {
+        if (!snapshot.at("entity_count").is_number_unsigned()) {
+            errors.push_back("entity_count must be an unsigned integer");
+            return false;
+        }
+        if (loaded.entities.size() != snapshot.at("entity_count").get<std::uint64_t>()) {
             errors.push_back("loaded entity count does not match entity_count");
             return false;
         }
-        if (component_count != snapshot.at("component_count").get<std::size_t>()) {
+        if (!snapshot.at("component_count").is_number_unsigned()) {
+            errors.push_back("component_count must be an unsigned integer");
+            return false;
+        }
+        if (component_count != snapshot.at("component_count").get<std::uint64_t>()) {
             errors.push_back("loaded component count does not match component_count");
             return false;
         }
 
-        SortEntityRegistrySnapshot(loaded);
+        if (sort_entities)
+            SortEntityRegistrySnapshot(loaded);
         out_snapshot = std::move(loaded);
         return true;
     } catch (const std::exception& e) {

@@ -28,22 +28,37 @@
 
 #include "gtest/gtest.h"
 
+#include "../support/PersistenceFileOps.h"
 #include "../support/UniqueTempPath.h"
 
+#include "persistence/SaveTransaction.h"
+#include "persistence/WorkerBoundary.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
 #include "persistence/WorldSaveService.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include "world/Chunk.h"
 #include "world/FarLodStore.h"
+#include "world/FarWorldAuthorityProducer.h"
+#include "world/GameSession.h"
 #include "world/StructurePlacement.h"
 #include "world/WorldStreamingState.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <future>
+#include <latch>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -198,6 +213,47 @@ struct TempSaveDir {
 };
 
 constexpr int kSeed = 4242;
+
+class OwnerReadProbe {
+public:
+    OwnerReadProbe() {
+        state().owner = std::this_thread::get_id();
+        reset();
+        Persistence::detail::set_file_read_observer_for_testing(&Observe);
+    }
+    ~OwnerReadProbe() {
+        Persistence::detail::set_file_read_observer_for_testing(nullptr);
+    }
+    void reset() const {
+        state().reads.store(0);
+        state().owner_reads.store(0);
+    }
+    int reads() const {
+        return state().reads.load();
+    }
+    int owner_reads() const {
+        return state().owner_reads.load();
+    }
+
+private:
+    struct State {
+        std::thread::id owner;
+        std::atomic<int> reads{0};
+        std::atomic<int> owner_reads{0};
+    };
+    static State& state() {
+        static State probe;
+        return probe;
+    }
+    static void Observe(const fs::path&, bool opening) {
+        if (opening) {
+            ++state().reads;
+            if (std::this_thread::get_id() == state().owner) {
+                ++state().owner_reads;
+            }
+        }
+    }
+};
 
 } // namespace
 
@@ -636,8 +692,8 @@ TEST(StreamingHardening, FarLodSnapshotOwnsBytesAndRejectsStaleLiveData) {
     ASSERT_TRUE(captured);
     ASSERT_EQ(captured->entries.size(), 1u);
     const auto& entry = captured->entries.front();
-    EXPECT_EQ(entry.sdf_data.front(), -1.0f);
-    EXPECT_EQ(entry.material_data.front(), 7u);
+    EXPECT_EQ(entry.payload->sdf_data.front(), -1.0f);
+    EXPECT_EQ(entry.payload->material_data.front(), 7u);
     EXPECT_TRUE(world.is_far_lod_sdf_snapshot_current(*captured));
 
     // The worker's copy is independent from the mutable live lattice. The
@@ -645,9 +701,587 @@ TEST(StreamingHardening, FarLodSnapshotOwnsBytesAndRejectsStaleLiveData) {
     chunk->sdf_data.front() = 3.0f;
     chunk->material_data.front() = 2u;
     chunk->mark_voxel_data_dirty();
-    EXPECT_EQ(entry.sdf_data.front(), -1.0f);
-    EXPECT_EQ(entry.material_data.front(), 7u);
+    EXPECT_EQ(entry.payload->sdf_data.front(), -1.0f);
+    EXPECT_EQ(entry.payload->material_data.front(), 7u);
     EXPECT_FALSE(world.is_far_lod_sdf_snapshot_current(*captured));
+}
+
+TEST(StreamingHardening, FarLodOwnerPathsNeverLoadDiskOnlyAuthority) {
+    SHIELD_WorldSystem world(nullptr, nullptr, FixtureParams(), kSeed);
+    world.set_durable_residency(true);
+    int reads = 0;
+    int faults = 0;
+    world.set_durable_chunk_loader(
+        [&](const IVec3&) -> std::shared_ptr<Chunk> {
+            ++reads;
+            throw std::runtime_error("unreadable authority");
+        },
+        [&](const std::string&) { ++faults; });
+    world.remember_durable_chunks({{0, 0, 0}, {1000, 0, 1000}});
+    const auto captured = world.capture_far_lod_sdf_snapshot(0, 0);
+    ASSERT_TRUE(captured);
+    EXPECT_TRUE(captured->entries.empty());
+    auto evicted = *captured;
+    evicted.entries.push_back({.coords = {0, 0, 0},
+                               .provenance = ChunkSdfProvenance::LoadedOrEdited,
+                               .voxel_revision = 1,
+                               .authority_durable = true,
+                               .payload = {}});
+    EXPECT_TRUE(world.is_far_lod_sdf_snapshot_current(evicted));
+    EXPECT_EQ(reads, 0);
+    EXPECT_EQ(faults, 0);
+    world.notify_far_lod_authority_durable({0, 0, 0});
+    EXPECT_FALSE(world.is_far_lod_sdf_snapshot_current(evicted));
+    EXPECT_EQ(reads, 0);
+}
+
+TEST(StreamingHardening, DurableLoaderRunsOffOwnerForEveryRestorationEntry) {
+    const auto owner = std::this_thread::get_id();
+    for (const int workers : {1, 2}) {
+        for (const int entry : {0, 1, 2, 3, 4, 5}) {
+            SCOPED_TRACE(workers);
+            SCOPED_TRACE(entry);
+            Luminumbra::JobSystem jobs;
+            jobs.startup(static_cast<std::size_t>(workers));
+            auto params = FixtureParams();
+            params.base_amplitude = 0.0f;
+            params.height_offset = 8.0f;
+            SHIELD_WorldSystem world(&jobs, nullptr, params, kSeed);
+            world.set_durable_residency(true);
+            world.debug_set_streaming_radius_cap(1);
+            const IVec3 coords(0, 0, 0);
+            world.remember_durable_chunks({coords});
+            int reads = 0;
+            int owner_reads = 0;
+            std::string fault;
+            world.set_durable_chunk_loader(
+                [&](const IVec3& requested) {
+                    ++reads;
+                    owner_reads += std::this_thread::get_id() == owner ? 1 : 0;
+                    auto chunk = std::make_shared<Chunk>(requested);
+                    chunk->sdf_data.assign(17u * 17u * 17u, -4.0f);
+                    chunk->mark_voxel_data_dirty();
+                    return chunk;
+                },
+                [&](std::string error) { fault = std::move(error); });
+            if (entry == 0) {
+                EXPECT_TRUE(world.find_authoritative_chunk(coords));
+                EXPECT_FALSE(world.find_streamed_chunk(coords));
+            } else if (entry == 1) {
+                EXPECT_TRUE(world.restore_authoritative_chunk(coords));
+                EXPECT_TRUE(world.restore_authoritative_chunk(coords));
+            } else if (entry == 2) {
+                world.dispatch_generation_jobs(std::vector<IVec3>{coords});
+                world.wait_for_streaming_jobs();
+            } else if (entry == 3) {
+                EXPECT_TRUE(world.PrepareTerrainVoxelEdit(Vec3(8.0f), 1.0f));
+            } else if (entry == 4) {
+                EXPECT_EQ(world.EditTerrainVoxel(Vec3(8.0f), 1.0f, false, nullptr), 1);
+            } else {
+                entt::registry registry;
+                for (int step = 1; step <= 4; ++step) {
+                    SCOPED_TRACE(step);
+                    world.update(registry, Vec3(8.0f), nullptr);
+                    EXPECT_EQ(world.get_last_streaming_budget_stats().update_interval_frames, 4);
+                    EXPECT_EQ(reads, 1);
+                    EXPECT_TRUE(world.find_streamed_chunk(coords));
+                }
+            }
+            EXPECT_EQ(reads, 1);
+            EXPECT_EQ(owner_reads, 0);
+            EXPECT_TRUE(fault.empty());
+            if (entry != 0) {
+                const auto restored = world.find_streamed_chunk(coords);
+                ASSERT_TRUE(restored);
+                EXPECT_EQ(restored->sdf_provenance(), ChunkSdfProvenance::LoadedOrEdited);
+            }
+        }
+    }
+}
+
+TEST(StreamingHardening, DurableWorkerRefusalsPublishFailStopOnOwner) {
+    const auto owner = std::this_thread::get_id();
+    for (const bool update_entry : {false, true}) {
+        SCOPED_TRACE(update_entry);
+        for (const int failure : {0, 1, 2, 3, 4, 5}) {
+            SCOPED_TRACE(failure);
+            Luminumbra::JobSystem jobs;
+            jobs.startup(1);
+            auto params = FixtureParams();
+            params.base_amplitude = 0.0f;
+            params.height_offset = 8.0f;
+            SHIELD_WorldSystem world(&jobs, nullptr, params, kSeed);
+            world.debug_set_streaming_radius_cap(1);
+            world.set_durable_residency(true);
+            const IVec3 coords(0, 0, 0);
+            world.remember_durable_chunks({coords});
+            int reads = 0;
+            int owner_reads = 0;
+            int faults = 0;
+            std::thread::id fault_thread;
+            world.set_durable_chunk_loader(
+                [&](const IVec3& requested) -> std::shared_ptr<Chunk> {
+                    ++reads;
+                    owner_reads += std::this_thread::get_id() == owner ? 1 : 0;
+                    if (failure == 0) {
+                        throw std::runtime_error("unreadable or partial region");
+                    }
+                    if (failure == 1) {
+                        return nullptr;
+                    }
+                    auto chunk = std::make_shared<Chunk>(failure == 2 ? IVec3(1, 0, 0) : requested);
+                    if (failure != 3) {
+                        chunk->heightmap_data = {1.0f};
+                    }
+                    return chunk;
+                },
+                [&](const std::string&) {
+                    ++faults;
+                    fault_thread = std::this_thread::get_id();
+                });
+            if (failure == 4) {
+                jobs.shutdown();
+            }
+            if (failure == 5) {
+                world.set_durable_chunk_loader({}, [&](const std::string&) {
+                    ++faults;
+                    fault_thread = std::this_thread::get_id();
+                });
+            }
+            if (update_entry) {
+                entt::registry registry;
+                for (int step = 1; step <= 4; ++step) {
+                    SCOPED_TRACE(step);
+                    world.update(registry, Vec3(8.0f), nullptr);
+                    EXPECT_EQ(world.get_last_streaming_budget_stats().update_interval_frames, 4);
+                    EXPECT_EQ(reads, failure >= 4 ? 0 : 1);
+                    EXPECT_EQ(faults, 1);
+                }
+                EXPECT_EQ(reads, failure >= 4 ? 0 : 1);
+                EXPECT_EQ(faults, 1);
+                EXPECT_EQ(fault_thread, owner);
+            }
+            EXPECT_TRUE(world.restore_authoritative_chunk(coords));
+            EXPECT_FALSE(world.find_streamed_chunk(coords));
+            EXPECT_FALSE(world.find_authoritative_chunk(coords));
+            world.dispatch_generation_jobs(std::vector<IVec3>{coords});
+            EXPECT_FALSE(world.find_streamed_chunk(coords));
+            EXPECT_EQ(reads, failure >= 4 ? 0 : 1);
+            EXPECT_EQ(owner_reads, 0);
+            EXPECT_EQ(faults, 1);
+            EXPECT_EQ(fault_thread, owner);
+        }
+    }
+}
+
+TEST(StreamingHardening, DurableActivationRetainsFourUpdateCadenceFromStartup) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    auto params = FixtureParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 8.0f;
+    SHIELD_WorldSystem world(&jobs, nullptr, params, kSeed);
+    world.set_durable_residency(true);
+    world.debug_set_streaming_radius_cap(1);
+    world.remember_durable_chunks({{0, 0, 0}, {10, 0, 10}});
+    int reads = 0;
+    world.set_durable_chunk_loader(
+        [&](const IVec3& coords) {
+            ++reads;
+            auto chunk = std::make_shared<Chunk>(coords);
+            chunk->sdf_data.assign(17u * 17u * 17u, -4.0f);
+            chunk->mark_voxel_data_dirty();
+            return chunk;
+        },
+        {});
+    entt::registry registry;
+    world.update(registry, std::vector<Vec3>{}, nullptr);
+    EXPECT_EQ(reads, 0);
+    EXPECT_FALSE(world.find_streamed_chunk({0, 0, 0}));
+    for (int step = 2; step <= 4; ++step) {
+        SCOPED_TRACE(step);
+        world.update(registry, Vec3(8.0f), nullptr);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().update_interval_frames, 4);
+        // The empty first update keeps the first-update restoration pending for the first
+        // anchored update; the interval cadence still lands on update 4.
+        EXPECT_EQ(reads, 1);
+        EXPECT_TRUE(world.find_streamed_chunk({0, 0, 0}));
+    }
+    for (int step = 1; step <= 4; ++step) {
+        SCOPED_TRACE(step);
+        world.update(registry, Vec3(168.0f, 8.0f, 168.0f), nullptr);
+        EXPECT_EQ(reads, step == 4 ? 2 : 1);
+        EXPECT_EQ(static_cast<bool>(world.find_streamed_chunk({10, 0, 10})), step == 4);
+    }
+}
+
+TEST(StreamingHardening, WorkerBoundaryCompletesWithEveryCpuWorkerBlocked) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(2);
+    std::latch started(2);
+    std::latch release(1);
+    std::atomic<int> cpu_completed{0};
+    const auto block_cpu = [&] {
+        started.count_down();
+        release.wait();
+        ++cpu_completed;
+    };
+    jobs.dispatch(block_cpu, Luminumbra::JobPriority::High);
+    jobs.dispatch(block_cpu, Luminumbra::JobPriority::Normal);
+    started.wait();
+    bool ran = false;
+    Luminumbra::RunWorkerBoundary(&jobs, "saturated-cpu-read", [&] {
+        EXPECT_TRUE(jobs.io_executor().is_current_worker());
+        EXPECT_FALSE(jobs.is_current_worker());
+        EXPECT_EQ(cpu_completed.load(), 0);
+        ran = true;
+    });
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(cpu_completed.load(), 0);
+    release.count_down();
+    jobs.shutdown();
+    EXPECT_EQ(cpu_completed.load(), 2);
+}
+
+TEST(StreamingHardening, IoExecutorBoundsAdmissionDrainsAndRestarts) {
+    for (const std::uint64_t seed : {0u, 17u}) {
+        SCOPED_TRACE(seed);
+        Luminumbra::IoExecutor executor;
+        const auto increment = +[](void* payload) {
+            ++*static_cast<std::atomic<int>*>(payload);
+        };
+        auto count = std::make_shared<std::atomic<int>>(0);
+        EXPECT_FALSE(executor.dispatch(increment, count, "stopped"));
+        EXPECT_FALSE(executor.try_dispatch(increment, count, "stopped"));
+        executor.shutdown();
+        executor.startup(seed);
+        executor.startup(seed);
+        EXPECT_FALSE(executor.is_current_worker());
+        EXPECT_FALSE(executor.dispatch(nullptr, {}, "invalid"));
+        EXPECT_FALSE(executor.try_dispatch(nullptr, {}, "invalid"));
+        struct Blockers {
+            std::latch started{Luminumbra::IoExecutor::kWorkerCount};
+            std::latch release{1};
+        };
+        const auto blockers = std::make_shared<Blockers>();
+        for (std::size_t index = 0; index < Luminumbra::IoExecutor::kWorkerCount; ++index) {
+            ASSERT_TRUE(executor.try_dispatch(
+                +[](void* payload) {
+                    auto& state = *static_cast<Blockers*>(payload);
+                    state.started.count_down();
+                    state.release.wait();
+                },
+                blockers,
+                "block-io"));
+        }
+        blockers->started.wait();
+        for (std::size_t index = 0; index < Luminumbra::IoExecutor::kQueueCapacity; ++index) {
+            EXPECT_TRUE(executor.try_dispatch(increment, count, "queued"));
+        }
+        EXPECT_FALSE(executor.try_dispatch(increment, count, "full"));
+        EXPECT_EQ(count->load(), 0);
+        std::promise<void> submitting;
+        auto submitted = submitting.get_future();
+        std::thread sender([&] {
+            submitting.set_value();
+            EXPECT_TRUE(executor.dispatch(increment, count, "backpressure"));
+        });
+        submitted.get();
+        blockers->release.count_down();
+        sender.join();
+        executor.shutdown();
+        EXPECT_EQ(count->load(), static_cast<int>(Luminumbra::IoExecutor::kQueueCapacity + 1));
+        EXPECT_FALSE(executor.dispatch(increment, count, "closed"));
+        EXPECT_FALSE(executor.try_dispatch(increment, count, "closed"));
+        const std::weak_ptr<std::atomic<int>> released = count;
+        count.reset();
+        EXPECT_TRUE(released.expired());
+        executor.startup(seed);
+        auto restarted = std::make_shared<std::atomic<int>>(0);
+        EXPECT_TRUE(
+            executor.dispatch(+[](void*) { throw std::runtime_error("storage"); }, {}, "throwing"));
+        EXPECT_TRUE(executor.dispatch(+[](void*) { throw 1; }, {}, "unknown-exception"));
+        EXPECT_TRUE(executor.dispatch(increment, restarted, "restarted"));
+        executor.shutdown();
+        EXPECT_EQ(restarted->load(), 1);
+    }
+}
+
+TEST(StreamingHardening, IoExecutorShutdownRefusesBlockedSubmittersAndDrainsAcceptedWork) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    auto& executor = jobs.io_executor();
+    struct Blockers {
+        explicit Blockers(Luminumbra::JobSystem& pool)
+            : jobs(pool) {}
+        Luminumbra::JobSystem& jobs;
+        std::latch started{Luminumbra::IoExecutor::kWorkerCount};
+        std::latch release{1};
+        std::atomic<int> nested_completed{0};
+    };
+    const auto blockers = std::make_shared<Blockers>(jobs);
+    for (std::size_t index = 0; index < Luminumbra::IoExecutor::kWorkerCount; ++index) {
+        ASSERT_TRUE(executor.try_dispatch(
+            +[](void* payload) {
+                auto& state = *static_cast<Blockers*>(payload);
+                state.started.count_down();
+                state.release.wait();
+                const auto worker = std::this_thread::get_id();
+                Luminumbra::RunWorkerBoundary(&state.jobs, "draining-inline", [&] {
+                    EXPECT_EQ(std::this_thread::get_id(), worker);
+                    ++state.nested_completed;
+                });
+            },
+            blockers,
+            "drain-blocker"));
+    }
+    blockers->started.wait();
+    auto count = std::make_shared<std::atomic<int>>(0);
+    const auto increment = +[](void* payload) {
+        ++*static_cast<std::atomic<int>*>(payload);
+    };
+    for (std::size_t index = 0; index < Luminumbra::IoExecutor::kQueueCapacity; ++index) {
+        EXPECT_TRUE(executor.try_dispatch(increment, count, "accepted"));
+    }
+    std::promise<bool> admission;
+    auto admitted = admission.get_future();
+    std::thread sender(
+        [&] { admission.set_value(executor.dispatch(increment, count, "closed-backpressure")); });
+    std::thread closer([&] { jobs.shutdown(); });
+    // With both workers held and the queue full, only closure can wake admission.
+    EXPECT_FALSE(admitted.get());
+    EXPECT_EQ(count->load(), 0);
+    blockers->release.count_down();
+    sender.join();
+    closer.join();
+    EXPECT_EQ(count->load(), static_cast<int>(Luminumbra::IoExecutor::kQueueCapacity));
+    EXPECT_EQ(blockers->nested_completed.load(),
+              static_cast<int>(Luminumbra::IoExecutor::kWorkerCount));
+}
+
+TEST(StreamingHardening, WorkerBoundaryRunsInlineInsideIoExecutorAndRefusesStoppedLane) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::RunWorkerBoundary(&jobs, "io-outer", [&] {
+        const auto worker = std::this_thread::get_id();
+        EXPECT_TRUE(jobs.io_executor().is_current_worker());
+        Luminumbra::RunWorkerBoundary(
+            &jobs, "io-inner", [&] { EXPECT_EQ(std::this_thread::get_id(), worker); });
+        EXPECT_THROW(Luminumbra::RunWorkerBoundary(
+                         &jobs, "io-throw", [] { throw std::runtime_error("read"); }),
+                     std::runtime_error);
+    });
+    jobs.io_executor().shutdown();
+    bool ran = false;
+    EXPECT_THROW(Luminumbra::RunWorkerBoundary(&jobs, "io-stopped", [&] { ran = true; }),
+                 Luminumbra::WorkerBoundaryUnavailable);
+    EXPECT_FALSE(ran);
+    const auto batch = jobs.dispatch_batch({[&] {
+        Luminumbra::RunWorkerBoundary(&jobs, "cpu-inline-with-io-stopped", [&] { ran = true; });
+    }});
+    jobs.wait(batch);
+    EXPECT_TRUE(ran);
+    jobs.shutdown();
+}
+
+TEST(StreamingHardening, WorkerBoundaryRunsInlineInsideSingleWorkerBatch) {
+    Luminumbra::JobSystem jobs;
+    Luminumbra::JobSystem other;
+    Luminumbra::JobSystem stopped;
+    jobs.startup(1);
+    other.startup(1);
+    EXPECT_FALSE(jobs.is_current_worker());
+    std::packaged_task<std::thread::id()> task([&] {
+        const auto worker = std::this_thread::get_id();
+        EXPECT_TRUE(jobs.is_current_worker());
+        EXPECT_FALSE(other.is_current_worker());
+        std::thread::id nested;
+        Luminumbra::RunWorkerBoundary(&jobs, "test-persistence", [&] {
+            EXPECT_EQ(std::this_thread::get_id(), worker);
+            Luminumbra::RunWorkerBoundary(
+                &jobs, "test-persistence", [&] { nested = std::this_thread::get_id(); });
+        });
+        EXPECT_EQ(nested, worker);
+        EXPECT_THROW(Luminumbra::RunWorkerBoundary(
+                         &jobs, "test-persistence", [] { throw std::runtime_error("read"); }),
+                     std::runtime_error);
+        Luminumbra::RunWorkerBoundary(&other, "test-persistence", [&] {
+            EXPECT_TRUE(other.io_executor().is_current_worker());
+            EXPECT_FALSE(other.is_current_worker());
+            EXPECT_FALSE(jobs.is_current_worker());
+            EXPECT_NE(std::this_thread::get_id(), worker);
+        });
+        bool ran = false;
+        EXPECT_THROW(
+            Luminumbra::RunWorkerBoundary(&stopped, "test-persistence", [&] { ran = true; }),
+            Luminumbra::WorkerBoundaryUnavailable);
+        EXPECT_FALSE(ran);
+        return worker;
+    });
+    auto completed = task.get_future();
+    const auto batch = jobs.dispatch_batch({[&] {
+        task();
+    }});
+    jobs.wait(batch);
+    EXPECT_NE(completed.get(), std::this_thread::get_id());
+    jobs.shutdown();
+    EXPECT_FALSE(jobs.is_current_worker());
+}
+
+TEST(StreamingHardening, WorkerBoundaryPreservesCompletionExceptionsAndStandaloneExecution) {
+    const auto owner = std::this_thread::get_id();
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    std::thread::id completed;
+    Luminumbra::RunWorkerBoundary(
+        &jobs, "test-persistence", [&] { completed = std::this_thread::get_id(); });
+    EXPECT_NE(completed, owner);
+    EXPECT_THROW(Luminumbra::RunWorkerBoundary(
+                     &jobs, "test-persistence", [] { throw std::runtime_error("read"); }),
+                 std::runtime_error);
+    Luminumbra::RunWorkerBoundary(
+        nullptr, "test-persistence", [&] { completed = std::this_thread::get_id(); });
+    EXPECT_EQ(completed, owner);
+    jobs.shutdown();
+    completed = {};
+    EXPECT_THROW(
+        Luminumbra::RunWorkerBoundary(&jobs, "test-persistence", [&] { completed = owner; }),
+        std::runtime_error);
+    EXPECT_EQ(completed, std::thread::id{});
+}
+
+TEST(StreamingHardening, ExplicitMaintenanceTransactionsRetainTheirWorkerBoundaryOwnership) {
+    const TempSaveDir storage("transaction_owner");
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    const auto owner = std::this_thread::get_id();
+    std::thread::id completed;
+    {
+        Persistence::SaveTransaction transaction(
+            storage.path, 0, {}, &Persistence::WorldSaveService::member_digest);
+        std::vector<std::string> errors;
+        ASSERT_TRUE(transaction.begin(&errors));
+        EXPECT_EQ(Persistence::SaveTransaction::active_for(storage.path / "other"), nullptr);
+        Luminumbra::RunWorkerBoundary(&jobs, "test-persistence", [&] {
+            completed = std::this_thread::get_id();
+            EXPECT_EQ(Persistence::SaveTransaction::active_for(storage.path), &transaction);
+        });
+        EXPECT_EQ(completed, owner);
+        jobs.shutdown();
+        EXPECT_THROW(Luminumbra::RunWorkerBoundary(
+                         &jobs, "test-persistence", [] { throw std::runtime_error("read"); }),
+                     std::runtime_error);
+        transaction.abort(&errors);
+        EXPECT_TRUE(errors.empty());
+    }
+    completed = {};
+    EXPECT_THROW(
+        Luminumbra::RunWorkerBoundary(&jobs, "test-persistence", [&] { completed = owner; }),
+        Luminumbra::WorkerBoundaryUnavailable);
+    EXPECT_EQ(completed, std::thread::id{});
+}
+
+TEST(StreamingHardening, SessionSaveDigestFreezeAndFarCaptureNeverOpenFilesOnOwner) {
+    const TempSaveDir storage("owner_reads");
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(std::string(LUMINUMBRA_SOURCE_ROOT) +
+                        static_cast<char>(fs::path::preferred_separator));
+    session.SetSaveRootPath(storage.path);
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(true);
+    session.SetAetherStateEnabled(false);
+    session.SetRegionSchedulerConfig({1, 1, 1});
+    ASSERT_TRUE(session.CreateWorld("Owner reads", "1337", "default"));
+    const OwnerReadProbe probe;
+    ASSERT_TRUE(session.SaveWorldState());
+    EXPECT_GT(probe.reads(), 0);
+    EXPECT_EQ(probe.owner_reads(), 0);
+
+    probe.reset();
+    EXPECT_FALSE(session.ComputeChunkStateHash().empty());
+    EXPECT_GT(probe.reads(), 0);
+    EXPECT_EQ(probe.owner_reads(), 0);
+
+    // Source capture requires caller-owned storage and an explicit clock in
+    // addition to frame/read bounds. A fixed clock isolates the frame deadline.
+    World::FarWorldAuthorityConfig config{
+        {512, 1048576, 64, std::make_shared<World::FarVolumeMemoryPool>(64u * 1024u * 1024u)},
+        {{64, 128, 256, 256, 4194304, 16777216, 4194304, 16777216, 131072},
+         4,
+         {[](const void*) noexcept -> std::uint64_t { return 0; }, nullptr, 1}}};
+    std::string error;
+    probe.reset();
+    ASSERT_TRUE(session.EnableFarWorldAuthorityProducer(config, error)) << error;
+    EXPECT_GT(probe.reads(), 0);
+    EXPECT_EQ(probe.owner_reads(), 0);
+    auto* producer = session.GetFarWorldAuthorityProducer();
+    ASSERT_NE(producer, nullptr);
+    const std::array<Persistence::WorldSaveService::AuthorityWindow, 1> windows{{{0, 0, 0, 0}}};
+    ASSERT_TRUE(producer->request_capture(windows));
+    session.PumpFarWorldAuthorityCapture();
+    ASSERT_TRUE(producer->capture_status().active);
+    probe.reset();
+    session.PumpFarWorldAuthorityCapture();
+    EXPECT_TRUE(producer->capture_status().latest_ready);
+    EXPECT_GT(probe.reads(), 0);
+    EXPECT_EQ(probe.owner_reads(), 0);
+
+    ASSERT_TRUE(session.SaveWorldState());
+    probe.reset();
+    session.PumpFarWorldAuthorityCapture();
+    EXPECT_GT(probe.reads(), 0);
+    EXPECT_EQ(probe.owner_reads(), 0);
+
+    const Luminumbra::world::RegionKey far{40, -40};
+    session.PinActiveRegion(far, true);
+    probe.reset();
+    for (int tick = 0; tick < 3; ++tick) {
+        session.RecordActiveRegionWork({far, 5, 0, 0, 0});
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    }
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.GetActiveRegionLedger().records().at(far).state,
+              Luminumbra::world::RegionState::Frozen);
+    EXPECT_GT(probe.reads(), 0);
+    EXPECT_EQ(probe.owner_reads(), 0);
+
+    // Closed-pool refusals do not perform I/O inline, replace a capture, or
+    // hang a one-worker host. Restarting the same pool permits a retry.
+    ASSERT_TRUE(producer->capture_status().active);
+    jobs.shutdown();
+    probe.reset();
+    EXPECT_NO_THROW(session.PumpFarWorldAuthorityCapture());
+    EXPECT_TRUE(producer->capture_status().active);
+    for (int frame = 0; frame < 3; ++frame) {
+        EXPECT_NO_THROW(session.PumpFarWorldAuthorityCapture());
+    }
+    EXPECT_FALSE(producer->capture_status().active);
+    EXPECT_EQ(producer->capture_status().error,
+              World::FarWorldAuthorityProducer::Error::DeadlineExceeded);
+    EXPECT_FALSE(producer->capture_status().paused);
+    EXPECT_FALSE(session.EnableFarWorldAuthorityProducer(config, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(session.GetFarWorldAuthorityProducer(), producer);
+    EXPECT_FALSE(session.SaveWorldState());
+    EXPECT_EQ(probe.reads(), 0);
+    jobs.startup(1);
+    ASSERT_TRUE(session.SaveWorldState());
+    jobs.shutdown();
+    probe.reset();
+    EXPECT_NO_THROW(session.PumpFarWorldAuthorityCapture());
+    EXPECT_FALSE(producer->capture_status().latest_ready);
+    EXPECT_EQ(probe.reads(), 0);
+
+    jobs.startup(1);
+    ASSERT_TRUE(Persistence::WorldSaveService::write_file_durably(
+        session.GetWorldSaveDir() / "world_info.json", "{"));
+    probe.reset();
+    (void)session.ComputeChunkStateHash();
+    EXPECT_TRUE(session.GetRegionSchedulerFault());
+    EXPECT_GT(probe.reads(), 0);
+    EXPECT_EQ(probe.owner_reads(), 0);
 }
 
 TEST(StreamingHardening, ChunkSdfProvenanceRevisionLifecycleIsSticky) {
@@ -675,6 +1309,173 @@ TEST(StreamingHardening, ChunkSdfProvenanceRevisionLifecycleIsSticky) {
     EXPECT_EQ(chunk.sdf_provenance(), ChunkSdfProvenance::LoadedOrEdited);
     EXPECT_EQ(chunk.voxel_revision(), 1u);
     EXPECT_FALSE(chunk.is_voxel_data_dirty());
+}
+
+TEST(StreamingHardening, PendingLodPreventsStreamingQuiescence) {
+    SHIELD_WorldSystem world(nullptr, nullptr, FixtureParams(), 42);
+    entt::registry registry;
+    const auto chunk = std::make_shared<Chunk>(IVec3(0));
+    chunk->set_state(ChunkState::Ready);
+    // Published terrain can remain Ready while its replacement mesh is in flight.
+    chunk->current_lod.store(1, std::memory_order_release);
+    chunk->pending_lod.store(0, std::memory_order_release);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    world.update(registry, std::vector<Vec3>{}, nullptr);
+    const auto& stats = world.get_streaming_telemetry_stats();
+    EXPECT_EQ(stats.last_queue_depth, 0u);
+    EXPECT_EQ(stats.pending_lod_chunks, 1u);
+    EXPECT_FALSE(stats.quiescent());
+}
+
+TEST(StreamingHardening, RestoredPendingJobsResetOnlyBeforeExplicitAdoption) {
+    WorldStreamingState saved;
+    const auto original = std::make_shared<Chunk>(IVec3(0));
+    StampChunk(*original, 2u);
+    original->pending_promotion_ready.store(true);
+    original->pending_promotion_failed.store(true);
+    original->pending_generation_ready.store(true);
+    original->pending_sdf_data = {1.0f};
+    original->pending_heightmap_data = {2.0f};
+    original->pending_material_data = {3u};
+    ASSERT_TRUE(saved.insert_chunk(original));
+    WorldStreamingState restored;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(Persistence::LoadWorldStreamingStateSnapshotJson(
+        Persistence::SerializeWorldStreamingStateSnapshotJson(saved, true), restored, errors));
+    const auto loaded = restored.find_chunk(original->get_id());
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(loaded->pending_lod.load(), 0);
+    EXPECT_TRUE(loaded->pending_mesh_ready.load());
+    // This newly decoded owner has no workers. Only the adoption boundary may
+    // retire serialized reservations; ordinary live adoption preserves them.
+    loaded->pending_water_mesh_generated.store(true);
+    const auto stamp = loaded->authority_stamp();
+    const auto sdf = loaded->sdf_data;
+    const auto terrain_version = loaded->mesh_version.load();
+    const auto water_version = loaded->water_mesh_version.load();
+    loaded->reset_pending_jobs();
+    EXPECT_EQ(loaded->pending_lod.load(), -1);
+    EXPECT_FALSE(loaded->pending_mesh_ready.load());
+    EXPECT_FALSE(loaded->pending_water_mesh_generated.load());
+    EXPECT_FALSE(loaded->pending_mesh_failed.load());
+    EXPECT_FALSE(loaded->pending_promotion_ready.load());
+    EXPECT_FALSE(loaded->pending_promotion_failed.load());
+    EXPECT_FALSE(loaded->pending_generation_ready.load());
+    EXPECT_TRUE(loaded->pending_mesh_vertices.empty());
+    EXPECT_TRUE(loaded->pending_mesh_indices.empty());
+    EXPECT_TRUE(loaded->pending_water_mesh_vertices.empty());
+    EXPECT_TRUE(loaded->pending_water_mesh_indices.empty());
+    EXPECT_TRUE(loaded->pending_sdf_data.empty());
+    EXPECT_TRUE(loaded->pending_heightmap_data.empty());
+    EXPECT_TRUE(loaded->pending_material_data.empty());
+    SHIELD_WorldSystem world(nullptr, nullptr, FixtureParams(), 42);
+    ASSERT_TRUE(world.adopt_streamed_chunk(loaded));
+    EXPECT_EQ(loaded->authority_stamp(), stamp);
+    EXPECT_EQ(loaded->sdf_data, sdf);
+    EXPECT_EQ(loaded->mesh_version.load(), terrain_version);
+    EXPECT_EQ(loaded->water_mesh_version.load(), water_version);
+    loaded->pending_water_mesh_generated.store(true);
+    loaded->normalize_for_park();
+    EXPECT_FALSE(loaded->pending_water_mesh_generated.load());
+    EXPECT_EQ(loaded->authority_stamp(), stamp);
+    EXPECT_EQ(loaded->sdf_data, sdf);
+    EXPECT_EQ(original->pending_lod.load(), 0);
+    EXPECT_TRUE(original->pending_mesh_ready.load());
+}
+
+TEST(StreamingHardening, UnpublishedBatchesPreventStreamingQuiescence) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    auto params = FixtureParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 8.0f;
+    SHIELD_WorldSystem world(&jobs, nullptr, params, 42);
+    entt::registry registry;
+    const Vec3 anchor(8.0f);
+    ASSERT_TRUE(world.PrepareTerrainVoxelEdit(anchor, 1.0f));
+    // Tick-keyed publication keeps the real mesh batch outstanding regardless
+    // of worker timing. No additional chunks activate during these three updates.
+    world.begin_tick(0);
+    world.update(registry, anchor, nullptr);
+    world.quiesce_streaming_jobs_for_save();
+    world.update(registry, anchor, nullptr);
+    const auto pending = world.get_streaming_telemetry_stats();
+    // Unpublished mesh items remain in the queue depth until activation.
+    EXPECT_EQ(pending.last_queue_depth, 1u);
+    EXPECT_EQ(pending.generation_batches, 0u);
+    EXPECT_FALSE(pending.promotion_pending);
+    EXPECT_EQ(pending.meshing_batches, 1u);
+    EXPECT_EQ(pending.pending_lod_chunks, 1u);
+    EXPECT_FALSE(pending.quiescent());
+
+    // The fixed activation latency is eight ticks. Publishing the batch, rather
+    // than merely finishing its workers, releases the reload completion guard.
+    world.begin_tick(8);
+    world.activate_due(8);
+    world.update(registry, anchor, nullptr);
+    const auto complete = world.get_streaming_telemetry_stats();
+    EXPECT_EQ(complete.last_queue_depth, 0u);
+    EXPECT_EQ(complete.meshing_batches, 0u);
+    EXPECT_EQ(complete.pending_lod_chunks, 0u);
+    EXPECT_TRUE(complete.quiescent());
+}
+
+TEST(StreamingHardening, ScriptedDigPreparesFullLatticesBelowSurfaceBand) {
+    auto params = FixtureParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 64.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 42);
+    // Eight chunks meet here, far below the surface band at y=64.
+    const Vec3 center(16.0f, -64.0f, 16.0f);
+    ASSERT_FALSE(world.find_streamed_chunk(IVec3(1, -4, 1)));
+    ASSERT_TRUE(world.PrepareTerrainVoxelEdit(center, 3.0f));
+    for (int z = 0; z <= 1; ++z)
+        for (int y = -5; y <= -4; ++y)
+            for (int x = 0; x <= 1; ++x) {
+                const auto chunk = world.find_streamed_chunk(IVec3(x, y, z));
+                ASSERT_TRUE(chunk);
+                ASSERT_EQ(chunk->sdf_data.size(), 17u * 17u * 17u);
+            }
+    ASSERT_EQ(world.EditTerrainVoxel(center, 3.0f, false, nullptr), 8);
+    const auto chunk = world.find_streamed_chunk(IVec3(1, -4, 1));
+    ASSERT_TRUE(chunk);
+    EXPECT_EQ(chunk->sdf_data.front(), 3.0f);
+    EXPECT_TRUE(chunk->is_voxel_data_dirty());
+    const auto carved = chunk->sdf_data;
+    ASSERT_TRUE(world.PrepareTerrainVoxelEdit(center, 3.0f));
+    EXPECT_EQ(chunk->sdf_data, carved); // Preparation preserves earlier edits.
+    EXPECT_EQ(world.EditTerrainVoxel(center, 3.0f, false, nullptr), 0); // Already air.
+    EXPECT_EQ(chunk->sdf_data, carved);
+}
+
+TEST(StreamingHardening, ScriptedDigPromotesCoarseTerrainBeforeEditing) {
+    auto params = FixtureParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 64.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 42);
+    const Vec3 center(8.0f, -56.0f, 8.0f);
+    const auto coarse = std::make_shared<Chunk>(IVec3(0, -4, 0));
+    world.GenerateChunkData(*coarse, 4);
+    ASSERT_TRUE(coarse->sdf_data.empty());
+    ASSERT_FALSE(coarse->heightmap_data.empty());
+    ASSERT_TRUE(world.adopt_streamed_chunk(coarse));
+    ASSERT_TRUE(world.PrepareTerrainVoxelEdit(center, 3.0f));
+    ASSERT_EQ(coarse->sdf_data.size(), 17u * 17u * 17u);
+    ASSERT_EQ(world.EditTerrainVoxel(center, 3.0f, false, nullptr), 1);
+    EXPECT_EQ(coarse->sdf_data[8u + 8u * 17u + 8u * 17u * 17u], 3.0f);
+}
+
+TEST(StreamingHardening, ScriptedDigRefusesMalformedTerrainAndUnboundedRequests) {
+    SHIELD_WorldSystem world(nullptr, nullptr, FixtureParams(), 42);
+    const Vec3 center(8.0f, -56.0f, 8.0f);
+    const auto malformed = std::make_shared<Chunk>(IVec3(0, -4, 0));
+    malformed->sdf_data = {-1.0f};
+    ASSERT_TRUE(world.adopt_streamed_chunk(malformed));
+    EXPECT_FALSE(world.PrepareTerrainVoxelEdit(center, 3.0f));
+    EXPECT_EQ(malformed->sdf_data, std::vector<float>{-1.0f});
+    EXPECT_FALSE(world.PrepareTerrainVoxelEdit(center, 0.0f));
+    EXPECT_FALSE(world.PrepareTerrainVoxelEdit(center, 17.0f));
+    EXPECT_FALSE(world.PrepareTerrainVoxelEdit(Vec3(32001.0f, 0.0f, 0.0f), 1.0f));
 }
 
 TEST(StreamingHardening, ChunkRecordEditedFlagRestoresOnlyDurableAuthority) {
@@ -742,8 +1543,195 @@ TEST(StreamingHardening, FarLodSnapshotFiltersAndOrdersNegativeRegionWithHalo) {
     EXPECT_EQ(snapshot->entries[1].coords, IVec3(-32, -1, -32));
     EXPECT_EQ(snapshot->entries[2].coords, IVec3(-32, 1, -32));
     EXPECT_EQ(snapshot->entries[3].coords, IVec3(0, 0, 0));
-    EXPECT_TRUE(snapshot->entries[2].material_data.empty());
-    EXPECT_EQ(snapshot->entries[1].material_data.size(), full_lattice);
+    EXPECT_TRUE(snapshot->entries[2].payload->material_data.empty());
+    EXPECT_EQ(snapshot->entries[1].payload->material_data.size(), full_lattice);
+}
+
+// Independent full-map oracle, retaining the old eligibility and z/x/y ordering.
+void ExpectFarCaptureMatchesFullScan(SHIELD_WorldSystem& world, int rx, int rz) {
+    const auto copies = world.snapshot_copies();
+    const auto visits = world.far_lod_capture_input_items();
+    const auto captured = world.capture_far_lod_sdf_snapshot(rx, rz);
+    ASSERT_TRUE(captured);
+    EXPECT_EQ(world.snapshot_copies(), copies);
+    constexpr std::size_t samples = 17u * 17u * 17u;
+    std::vector<std::shared_ptr<Chunk>> expected;
+    std::size_t participants = 0;
+    for (const auto& chunk : world.snapshot_authoritative_chunks()) {
+        const auto coords = chunk->get_coords();
+        const bool in_footprint = coords.x >= rx * 32 - 1 && coords.x <= rx * 32 + 32 &&
+                                  coords.z >= rz * 32 - 1 && coords.z <= rz * 32 + 32;
+        participants += in_footprint ? 1u : 0u;
+        if (chunk->get_state() != ChunkState::Loading && chunk->sdf_data.size() == samples &&
+            (chunk->material_data.empty() || chunk->material_data.size() == samples) &&
+            in_footprint) {
+            expected.push_back(chunk);
+        }
+    }
+    EXPECT_EQ(world.far_lod_capture_input_items() - visits, participants);
+    std::sort(expected.begin(), expected.end(), [](const auto& lhs, const auto& rhs) {
+        const auto a = lhs->get_coords();
+        const auto b = rhs->get_coords();
+        return std::tuple(a.z, a.x, a.y) < std::tuple(b.z, b.x, b.y);
+    });
+    ASSERT_EQ(captured->entries.size(), expected.size());
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        const auto& entry = captured->entries[index];
+        const auto& chunk = expected[index];
+        ASSERT_TRUE(entry.payload);
+        EXPECT_EQ(entry.coords, chunk->get_coords());
+        EXPECT_EQ(entry.provenance, chunk->sdf_provenance());
+        EXPECT_EQ(entry.voxel_revision, chunk->voxel_revision());
+        EXPECT_EQ(entry.authority_durable, !chunk->is_voxel_data_dirty());
+        EXPECT_EQ(entry.payload->coords, chunk->get_coords());
+        EXPECT_EQ(entry.payload->revision, chunk->voxel_revision());
+        EXPECT_EQ(entry.payload->source_kind,
+                  chunk->has_terrain_authority() ? World::FarLodBrickSourceKind::Authoritative
+                                                 : World::FarLodBrickSourceKind::RegenerableCache);
+        ASSERT_EQ(entry.payload->sdf_data.size(), chunk->sdf_data.size());
+        EXPECT_EQ(std::memcmp(entry.payload->sdf_data.data(),
+                              chunk->sdf_data.data(),
+                              chunk->sdf_data.size() * sizeof(float)),
+                  0);
+        EXPECT_EQ(entry.payload->material_data, chunk->material_data);
+    }
+}
+
+TEST(StreamingHardening, FarAuthorityCaptureMatchesFullScanAcrossSeededResidencyChanges) {
+    auto params = FixtureParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 8.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, kSeed);
+    world.set_durable_residency(true);
+    world.debug_set_streaming_radius_cap(1);
+    entt::registry registry;
+    u32 random = 0x610u;
+    const auto next = [&random] {
+        random = random * 1664525u + 1013904223u;
+        return random;
+    };
+    constexpr std::array coordinates{-33, -32, -1, 0, 1, 31, 32, 33, 64};
+    std::vector<std::shared_ptr<Chunk>> roster;
+    for (int round = 0; round < 4; ++round) {
+        SCOPED_TRACE(round);
+        for (int item = 0; item < 12; ++item) {
+            const int x = coordinates[next() % coordinates.size()];
+            const int z = coordinates[next() % coordinates.size()];
+            const int y = round * 12 + item;
+            auto chunk = std::make_shared<Chunk>(IVec3(x, y - 24, z));
+            chunk->sdf_data.assign(item == 0 ? 3u : 17u * 17u * 17u,
+                                   static_cast<float>(item - round));
+            chunk->sdf_data[0] = std::bit_cast<float>(0x80000000u); // negative zero
+            if (item % 3 == 0) {
+                chunk->material_data.assign(item == 3 ? 3u : 17u * 17u * 17u,
+                                            static_cast<u8>(item));
+            }
+            chunk->mark_voxel_data_dirty();
+            ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+            if (item == 1) {
+                chunk->set_state(ChunkState::Loading);
+            }
+            roster.push_back(chunk);
+        }
+        for (int rz = -1; rz <= 1; ++rz) {
+            for (int rx = -1; rx <= 1; ++rx) {
+                ExpectFarCaptureMatchesFullScan(world, rx, rz);
+            }
+        }
+        for (const auto& chunk : roster) {
+            chunk->set_state(ChunkState::Loading);
+        }
+        // Four updates reach the ordinary eviction cadence, with a minimal wanted disc.
+        // Keep synthetic partial lattices out of meshing until eviction runs before dispatch.
+        for (int frame = 0; frame < 4; ++frame) {
+            if (frame == 3) {
+                for (const auto& chunk : roster) {
+                    chunk->set_state(ChunkState::Idle);
+                }
+            }
+            world.update(registry, Vec3(32008.0f, 8.0f, 32008.0f), nullptr);
+            world.wait_for_streaming_jobs();
+        }
+        ASSERT_GT(world.parking_status().parked_count, 0u);
+        for (int rx = -1; rx <= 1; ++rx) {
+            ExpectFarCaptureMatchesFullScan(world, rx, rx);
+        }
+        const auto parked = world.snapshot_parked_chunks();
+        ASSERT_GT(parked.size(), 1u);
+        const auto chosen_index = next() % parked.size();
+        const auto chosen = parked[chosen_index];
+        ASSERT_TRUE(world.unpark_chunk(chosen->get_id()));
+        ExpectFarCaptureMatchesFullScan(world, 0, 0);
+        // Replace a parked identity through the public adoption path.
+        const auto replaced = parked[(chosen_index + 1) % parked.size()];
+        ASSERT_FALSE(world.find_streamed_chunk(replaced->get_coords()));
+        auto replacement = std::make_shared<Chunk>(replaced->get_coords());
+        replacement->sdf_data.assign(17u * 17u * 17u, 9.0f);
+        replacement->mark_voxel_data_dirty();
+        ASSERT_TRUE(world.adopt_streamed_chunk(replacement));
+        world.set_durable_residency(false);
+        ExpectFarCaptureMatchesFullScan(world, -1, -1);
+        world.set_durable_residency(true);
+    }
+    world.set_durable_chunk_loader([](const IVec3&) { return std::shared_ptr<Chunk>{}; }, {});
+    std::vector<IVec3> durable;
+    const auto parked = world.snapshot_parked_chunks();
+    ASSERT_GT(parked.size(), 1u);
+    for (std::size_t index = 0; index < parked.size(); ++index) {
+        const auto& chunk = parked[index];
+        // Retain one dirty parked chunk to exercise clear with both indexes populated.
+        if (index != 0) {
+            chunk->clear_voxel_data_dirty();
+            chunk->clear_water_state_dirty();
+        }
+        durable.push_back(chunk->get_coords());
+    }
+    world.remember_durable_chunks(durable);
+    world.release_clean_parked_chunks();
+    EXPECT_EQ(world.parking_status().parked_count, 1u);
+    for (int rz = -1; rz <= 1; ++rz) {
+        for (int rx = -1; rx <= 1; ++rx) {
+            ExpectFarCaptureMatchesFullScan(world, rx, rz);
+        }
+    }
+    world.clear_world(nullptr);
+    for (int rz = -1; rz <= 1; ++rz) {
+        for (int rx = -1; rx <= 1; ++rx) {
+            ExpectFarCaptureMatchesFullScan(world, rx, rz);
+        }
+    }
+}
+
+TEST(StreamingHardening, FarAuthorityCaptureTickVisitsOnlyFootprintParticipants) {
+    SHIELD_WorldSystem world(nullptr, nullptr, FixtureParams(), kSeed);
+    // A 5,614-resident world: unrelated and malformed chunks must not be staged.
+    for (int item = 0; item < 5611; ++item) {
+        ASSERT_TRUE(world.adopt_streamed_chunk(std::make_shared<Chunk>(IVec3(1000 + item, 0, 0))));
+    }
+    constexpr std::array levels{Chunk::kPackedMinY, Chunk::kPackedMaxY, 0};
+    for (std::size_t item = 0; item < levels.size(); ++item) {
+        auto chunk = std::make_shared<Chunk>(IVec3(0, levels[item], 0));
+        if (item != 2) {
+            chunk->sdf_data.assign(17u * 17u * 17u, -1.0f);
+        }
+        ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    }
+    for (int tick = 0; tick < 3; ++tick) {
+        world.begin_tick(tick);
+        const auto visits = world.far_lod_capture_input_items();
+        const auto copies = world.snapshot_copies();
+        for (int preparation = 0; preparation < 3; ++preparation) {
+            const auto capture = world.capture_far_lod_sdf_snapshot(0, 0);
+            ASSERT_TRUE(capture);
+            EXPECT_EQ(capture->entries.size(), 2u);
+        }
+        EXPECT_EQ(world.far_lod_capture_input_items() - visits, 9u);
+        EXPECT_EQ(world.snapshot_copies(), copies);
+    }
+    const auto visits = world.far_lod_capture_input_items();
+    EXPECT_FALSE(world.capture_far_lod_sdf_snapshot(std::numeric_limits<int>::max(), 0));
+    EXPECT_FALSE(world.capture_far_lod_sdf_snapshot(0, std::numeric_limits<int>::min()));
+    EXPECT_EQ(world.far_lod_capture_input_items(), visits);
 }
 
 TEST(StreamingHardening, PristineTileBuildIsDeterministic) {

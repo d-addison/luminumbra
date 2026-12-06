@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import capture_sim_budget
+from fixture_paths import read_text, reference_parts
 
 
 CAPTURE_SCHEMA = "luminumbra.sim_budget_capture.v1"
@@ -34,9 +35,10 @@ def validate_workload_integer(value: Any, key: str) -> int:
     return parsed
 
 
-def read_json(path: Path) -> Any:
+def read_json(path: Path, *, root: Path | None = None, limit: int | None = None) -> Any:
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        text = read_text(root if root is not None else path.parent, path,
+                         encoding="utf-8-sig", limit=limit)
     except OSError as exc:
         raise ValueError(f"cannot read {path.name}: {exc.strerror or exc}") from exc
     try:
@@ -72,14 +74,20 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
     fixture = manifest["fixture_hash"]
     if not isinstance(fixture, str) or SHA256_HEX.fullmatch(fixture) is None:
         raise ValueError("capture.json has an invalid fixture_hash")
+    if "preset_hash" in manifest:
+        preset = manifest["preset_hash"]
+        if not isinstance(preset, str) or SHA256_HEX.fullmatch(preset) is None:
+            raise ValueError("capture.json has an invalid preset_hash")
     for key in ("surface_radius", "collision_radius"):
         value = manifest[key]
         if type(value) is not int or value <= 0:
             raise ValueError(f"capture.json has an invalid {key}")
 
 
-def load_capture(directory: Path) -> dict[str, Any]:
-    manifest = read_json(directory / "capture.json")
+def load_capture(directory: Path, *, include_artifacts: bool = False,
+                 limit: int | None = None, max_runs: int | None = None) -> dict[str, Any]:
+    """Optionally retain validated artifacts and bound diagnostic input reads."""
+    manifest = read_json(directory / "capture.json", root=directory, limit=limit)
     if not isinstance(manifest, dict) or manifest.get("schema") != CAPTURE_SCHEMA:
         raise ValueError("capture.json has a missing or unsupported schema")
     absent = [key for key in MANIFEST_KEYS if key not in manifest]
@@ -91,6 +99,8 @@ def load_capture(directory: Path) -> dict[str, Any]:
     runs = manifest.get("runs")
     if not isinstance(runs, list) or not runs:
         raise ValueError("capture.json lists no runs")
+    if max_runs is not None and len(runs) > max_runs:
+        raise ValueError("capture.json exceeds run count bound")
     presets: dict[str, dict[str, Any]] = {}
     for run in runs:
         if (not isinstance(run, dict) or not isinstance(run.get("preset"), str)
@@ -99,7 +109,9 @@ def load_capture(directory: Path) -> dict[str, Any]:
         preset, artifact = run["preset"], run["artifact"]
         if preset in presets:
             raise ValueError(f"duplicate preset in capture.json: {preset}")
-        data = read_json(directory / artifact)
+        # Validate the authored spelling once, keeping the selected directory's
+        # native path for the shared reader's metadata and containment checks.
+        data = read_json(directory.joinpath(*reference_parts(artifact)), root=directory, limit=limit)
         if not isinstance(data, dict):
             raise ValueError(f"{artifact} is not a JSON object")
         try:
@@ -107,6 +119,9 @@ def load_capture(directory: Path) -> dict[str, Any]:
         except (TypeError, KeyError, AttributeError) as exc:
             raise ValueError(f"{artifact} is malformed: {exc}") from exc
         presets[preset] = {"stages": summarize_stages(data["sim_budget"]["stages"])}
+        if include_artifacts:
+            # Keep the validated object; consumers need not reopen the pathname.
+            presets[preset]["artifact"] = data
     return {"manifest": manifest, "presets": presets}
 
 

@@ -1,10 +1,13 @@
 # src/CMakeLists.txt
 
+luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/startup/RuntimeEntry.cpp")
+
 # --- Common Library (Core Engine Logic) ---
 add_subdirectory(luminumbra_common)
 
 # --- Client Library (Rendering, UI, Input) ---
-# The shared source manifest is the single source of truth for the client.
+# The shared manifest includes the developer registry and widget adapters in every
+# client build configuration, including Release and the QA client.
 include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_client/sources.cmake")
 
 # Create the library from the first-party client source manifest.
@@ -21,13 +24,18 @@ target_include_directories(luminumbra_client PUBLIC
     # The 'src' directory, which is the root for includes like "luminumbra_common/..."
     ${CMAKE_CURRENT_SOURCE_DIR}
 
+)
+target_include_directories(luminumbra_client SYSTEM PUBLIC
     # vendor root, for single-header vendor libs included as "<lib>/<header>.h"
     # (e.g. renderdoc/renderdoc_app.h -- the  in-app capture API).
     ${CMAKE_SOURCE_DIR}/vendor
 )
 
 target_link_libraries(luminumbra_client PUBLIC
+    meshoptimizer
     luminumbra_common
+    # Empty in default builds; profiling builds opt in through the interface.
+    luminumbra_profiler
     rmlui
     glfw
     miniaudio
@@ -37,11 +45,14 @@ target_link_libraries(luminumbra_client PUBLIC
     spdlog
     glm
     nlohmann_json
-    sol2
-    lua
     imgui
     stb_headers
 )
+
+if(WIN32)
+    # SteadyFrameTiming pairs the coarse fallback's timer-resolution request.
+    target_link_libraries(luminumbra_client PUBLIC winmm)
+endif()
 
 # --- Client QA Library (RuntimeScenarioHarness) ---
 # The QA scenario harness (the gate/scenario driver behind
@@ -88,32 +99,34 @@ target_link_libraries(luminumbra_server_app PRIVATE
 luminumbra_configure_first_party_target(luminumbra_server_app)
 
 # --- Client Executables ---
-# Two binaries share the main_client.cpp entry TU:
-#   luminumbra_client_app     - the shipping interactive client. Links ONLY
-#                               luminumbra_client (no QA harness in the image);
-#                               `--scenario` exits with the documented
-#                               availability error (exit code 6).
-#   luminumbra_client_qa_app  - the QA/gate binary. Compiles the same TU with
-#                               LUMINUMBRA_QA_RUNNER=1 (enables the
-#                               CreateScenarioRunner call) and links the
-#                               harness. tools/gates scenario runs target this.
-add_executable(luminumbra_client_app
+# Compile the main body once. Each executable keeps the baseline startup wrapper
+# and selects scenario availability through its linked factory implementation.
+add_library(luminumbra_client_main OBJECT
     ${CLIENT_APP_SOURCES}
+)
+target_link_libraries(luminumbra_client_main PUBLIC luminumbra_client)
+
+# Shipping links the unavailable factory; QA links the scenario harness factory.
+add_library(luminumbra_client_shipping STATIC
+    ${CLIENT_SHIPPING_SOURCES}
+)
+target_link_libraries(luminumbra_client_shipping PUBLIC luminumbra_client)
+
+add_executable(luminumbra_client_app
+    ${CLIENT_ENTRY_SOURCES}
 )
 
 target_link_libraries(luminumbra_client_app PRIVATE
-    luminumbra_client
+    luminumbra_client_main
+    luminumbra_client_shipping
 )
 
 add_executable(luminumbra_client_qa_app
-    ${CLIENT_APP_SOURCES}
-)
-
-target_compile_definitions(luminumbra_client_qa_app PRIVATE
-    LUMINUMBRA_QA_RUNNER=1
+    ${CLIENT_ENTRY_SOURCES}
 )
 
 target_link_libraries(luminumbra_client_qa_app PRIVATE
+    luminumbra_client_main
     luminumbra_client_qa
     luminumbra_client
 )

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "IoExecutor.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -9,6 +11,10 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#if defined(LUMINUMBRA_ENABLE_TRACY)
+#include <chrono>
+#endif
 
 namespace Luminumbra {
 
@@ -54,10 +60,24 @@ public:
     void startup(std::size_t worker_count = 0);
     void shutdown();
     void dispatch(Job job, JobPriority priority = JobPriority::Normal);
+    // Nonblocking admission under the queue lock. The shared payload owns all
+    // task state until execution finishes; no callable wrapper is allocated.
+    // Rejects when either lane's combined depth reaches queue_limit, or closed.
+    bool try_dispatch(void (*task)(void*),
+                      std::shared_ptr<void> payload,
+                      std::size_t queue_limit,
+                      JobPriority priority = JobPriority::Normal);
     JobHandle dispatch_batch(const std::vector<Job>& jobs,
                              JobPriority priority = JobPriority::Normal);
     void wait(const JobHandle& handle);
     RuntimeStats get_runtime_stats() const;
+    // True only on a worker belonging to this pool, including shutdown draining.
+    bool is_current_worker() const noexcept;
+    // Owned with the CPU pool, so every host and standalone world shares its
+    // existing startup/shutdown lifetime without a process-global executor.
+    IoExecutor& io_executor() noexcept {
+        return m_io_executor;
+    }
 
 private:
     // a pooled, allocation-free job slot. The
@@ -74,6 +94,11 @@ private:
     struct PooledJob {
         Job job;
         std::shared_ptr<JobCompletionState> completion;
+        void (*task)(void*) = nullptr;
+        std::shared_ptr<void> payload;
+#if defined(LUMINUMBRA_ENABLE_TRACY)
+        std::chrono::steady_clock::time_point enqueued_at{};
+#endif
     };
 
     // a contiguous ring buffer of PooledJob slots.
@@ -125,6 +150,7 @@ private:
     // the private PooledJob type.
     static void run_slot(PooledJob& slot);
 
+    IoExecutor m_io_executor;
     std::vector<std::thread> m_workers;
     PooledQueue m_high_queue;
     PooledQueue m_normal_queue;

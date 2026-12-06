@@ -14,9 +14,10 @@ import subprocess
 from typing import Any
 
 from fixture_hash import fixture_hash
+from fixture_paths import read_text, resolve_reference
+from resolved_fixture import PRESETS, resolved_fixture_hash as capture_fixture_hash
 
 
-PRESETS = ("default", "mountains", "archipelago")
 STAGES = (
     "server_physics", "animation", "instinct", "perception", "scent", "locomotion",
     "creatures", "wind", "weather", "wind_weather", "aether", "energy", "irrigation", "soil", "plants",
@@ -24,22 +25,48 @@ STAGES = (
     "circadian", "territory", "packs", "migration", "events", "server_streaming",
     "server_water",
 )
+WORK_ITEMS = (
+    "water_cells", "streaming_generation", "streaming_meshing", "physics_bodies",
+    "physics_characters", "active_region_records", "active_region_due", "snapshot_copies",
+    "activation_queries",
+)
 
 
 def integer(value: Any) -> bool:
     return type(value) is int and 0 <= value < 2**64
 
 
+def validate_work_items(work: Any, ticks: int) -> None:
+    """Validate the additive diagnostic extension without accepting partial coverage."""
+    if not isinstance(work, dict) or work.get("schema") != "luminumbra.sim_work.v1":
+        raise ValueError("missing or unsupported work_items schema")
+    counters = work.get("counters")
+    if (not isinstance(counters, list) or len(counters) != len(WORK_ITEMS)
+            or any(not isinstance(c, dict) for c in counters)
+            or [c.get("name") for c in counters] != list(WORK_ITEMS)):
+        raise ValueError("missing, duplicate, reordered or unsupported work_items counter")
+    # Nine traces, each bounded by the requested capture tick count. Never
+    # materialize a tick range or copy the traces during validation.
+    for counter in counters:
+        trace = counter.get("work_trace")
+        if not isinstance(trace, list) or len(trace) != ticks:
+            raise ValueError(f"incomplete work_items trace: {counter['name']}")
+        for tick, sample in enumerate(trace, start=1):
+            if (not isinstance(sample, dict) or not integer(sample.get("tick"))
+                    or sample["tick"] != tick or not integer(sample.get("work"))):
+                raise ValueError(f"invalid work_items sample: {counter['name']}")
+
+
 def shipping_simulation_gates() -> tuple[str, ...]:
     """Use the shipping systems document, ignoring its explanatory comment entries."""
-    path = Path(__file__).resolve().parents[2] / "data/common/systems.json"
-    systems = json.loads(path.read_text(encoding="utf-8-sig"))
+    path = resolve_reference(Path(__file__).resolve().parents[2] / "data/common", "systems.json")
+    systems = json.loads(read_text(path.parent, path, encoding="utf-8-sig"))
     return tuple(sorted(name for name, gate in systems["sim"].items()
                         if isinstance(gate, dict) and "enabled" in gate))
 
 
-def validate_artifact(data: dict[str, Any], preset: str, seed: str, ticks: int) -> None:
-    """Ignore unknown object keys; refuse incomplete, corrupt or future evidence."""
+def validate_smoke_identity(data: dict[str, Any], preset: str, seed: str, ticks: int) -> None:
+    """Validate the shared telemetry-on/off smoke identity and shipping gates."""
     for field in ("world_hash", "world_hash_replay"):
         value = data.get(field)
         if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{16}", value) is None:
@@ -54,11 +81,20 @@ def validate_artifact(data: dict[str, Any], preset: str, seed: str, ticks: int) 
     required = shipping_simulation_gates() + ("finite_hydrology", "weather_rain")
     if not isinstance(effective, dict) or any(effective.get(key) is not True for key in required):
         raise ValueError("capture did not activate the shipping simulation defaults")
+
+
+def validate_artifact(data: dict[str, Any], preset: str, seed: str, ticks: int) -> None:
+    """Ignore unknown object keys; refuse incomplete, corrupt or future evidence."""
+    validate_smoke_identity(data, preset, seed, ticks)
     budget = data.get("sim_budget")
     if not isinstance(budget, dict) or budget.get("schema") != "luminumbra.sim_budget.v2":
         raise ValueError("missing or unsupported sim_budget schema")
     if budget.get("work_replay_match") is not True:
         raise ValueError("simulation work counts did not reproduce")
+    # Historical v2 captures predate this optional extension. Present but invalid
+    # data is always refused, including null; absence alone remains compatible.
+    if "work_items" in budget:
+        validate_work_items(budget["work_items"], ticks)
     stages = budget.get("stages")
     if (not isinstance(stages, list) or any(not isinstance(s, dict) for s in stages)
             or [s.get("name") for s in stages] != list(STAGES)):
@@ -101,6 +137,29 @@ def validate_artifact(data: dict[str, Any], preset: str, seed: str, ticks: int) 
         raise ValueError("capture did not exercise the populated simulation")
 
 
+def validate_neutrality(traced: dict[str, Any], disabled: dict[str, Any],
+                        preset: str, seed: str, ticks: int) -> None:
+    """Compare an already validated trace with its ordinary smoke counterpart."""
+    validate_smoke_identity(disabled, preset, seed, ticks)
+    if "sim_budget" in disabled:
+        raise ValueError("telemetry-disabled artifact contains sim_budget")
+    if any(disabled[field] != traced["world_hash"]
+           for field in ("world_hash", "world_hash_replay")):
+        raise ValueError("telemetry neutrality world hash mismatch")
+    if (disabled["effective_simulation"] != traced["effective_simulation"]
+            or any(type(value) is not bool for data in (traced, disabled)
+                   for value in data["effective_simulation"].values())):
+        raise ValueError("telemetry neutrality effective gates mismatch")
+    # Exactly two smoke runs, each bounded by the requested tick count.
+    for data in (traced, disabled):
+        runs = data.get("runs")
+        if (not isinstance(runs, list) or len(runs) != 2
+                or any(not isinstance(run, dict)
+                       or not integer(run.get("ticks_executed"))
+                       or run["ticks_executed"] != ticks for run in runs)):
+            raise ValueError("telemetry neutrality requires two complete smoke runs")
+
+
 def command(binary: Path, root: Path, artifact: Path, preset: str,
             seed: str, ticks: int, radius: int, collision_radius: int) -> list[str]:
     return [str(binary), "--root", str(root), "--smoke", "--no-audio", "--sim-budget",
@@ -127,6 +186,8 @@ def main() -> int:
     parser.add_argument("--seed", default="1337")
     parser.add_argument("--radius", type=positive_int, default=1)
     parser.add_argument("--collision-radius", type=positive_int, default=1)
+    parser.add_argument("--check-neutrality", action="store_true",
+                        help="also capture telemetry-off smoke runs and require matching hashes/gates")
     args = parser.parse_args()
     binary = args.binary.resolve()
     evidence = args.evidence_dir.resolve()
@@ -134,8 +195,16 @@ def main() -> int:
         parser.error(f"server executable does not exist: {binary}")
     if evidence.exists():
         parser.error(f"evidence directory already exists: {evidence}")
+    if args.check_neutrality and evidence.is_relative_to(root):
+        parser.error("neutrality evidence directory must be outside the checkout")
     if not args.seed:
         parser.error("seed must be explicit and nonempty")
+    try:
+        input_hash = capture_fixture_hash(root)
+        preset_hash = fixture_hash(resolve_reference(root, "worlds/atlas/presets"),
+                                   reference_root=resolve_reference(root, "data"))
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"Capture refused: {exc}\n")
     evidence.mkdir(parents=True)
     binary_digest = hashlib.sha256()
     with binary.open("rb") as stream:
@@ -146,7 +215,8 @@ def main() -> int:
         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
         "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)),
         "binary_sha256": binary_digest.hexdigest(),
-        "fixture_hash": fixture_hash(root / "data/common", scope="headless-server"),
+        "fixture_hash": input_hash,
+        "preset_hash": preset_hash,
         "seed": args.seed, "ticks": args.ticks, "surface_radius": args.radius,
         "collision_radius": args.collision_radius, "runs": [],
     }
@@ -158,9 +228,29 @@ def main() -> int:
             print(f"Capturing {preset}: {args.ticks} ticks per replay", flush=True)
             with (evidence / f"{preset}.log").open("wb") as log:
                 subprocess.run(argv, cwd=root, stdout=log, stderr=subprocess.STDOUT, check=True)
-            data = json.loads(artifact.read_text(encoding="utf-8-sig"))
+            data = json.loads(read_text(evidence, resolve_reference(evidence, artifact.name), encoding="utf-8-sig"))
             validate_artifact(data, preset, args.seed, args.ticks)
-            manifest["runs"].append({"preset": preset, "artifact": artifact.name, "command": argv})
+            run = {"preset": preset, "artifact": artifact.name, "command": argv}
+            if args.check_neutrality:
+                counterpart = evidence / f"{preset}-telemetry-off.json"
+                # Derive from the exact traced command: only telemetry and output differ.
+                disabled_argv = argv.copy()
+                disabled_argv.remove("--sim-budget")
+                disabled_argv[-1] = str(counterpart)
+                print(f"Checking telemetry neutrality for {preset}", flush=True)
+                with counterpart.with_suffix(".log").open("wb") as log:
+                    subprocess.run(disabled_argv, cwd=root, stdout=log,
+                                   stderr=subprocess.STDOUT, check=True)
+                disabled = json.loads(read_text(evidence, resolve_reference(evidence, counterpart.name),
+                                                encoding="utf-8-sig"))
+                validate_neutrality(data, disabled, preset, args.seed, args.ticks)
+                run["telemetry_off"] = {"artifact": counterpart.name, "command": disabled_argv}
+            manifest["runs"].append(run)
+        final_input_hash = capture_fixture_hash(root)
+        final_preset_hash = fixture_hash(resolve_reference(root, "worlds/atlas/presets"),
+                                         reference_root=resolve_reference(root, "data"))
+        if (final_input_hash, final_preset_hash) != (input_hash, preset_hash):
+            raise ValueError("fixture hashes changed during capture")
         (evidence / "capture.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Capture refused: {exc}; incomplete evidence retained in {evidence}\n")

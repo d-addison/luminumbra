@@ -1,12 +1,18 @@
 #pragma once
 
+#include "RegionalCadenceWorkload.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/simulation/SimBudgetProfile.h"
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
+
+namespace Luminumbra::Systems {
+struct WeatherSchedule;
+}
 
 struct ServerCliOptions {
     std::string root;
@@ -14,6 +20,8 @@ struct ServerCliOptions {
     std::string preset_json_path;
     std::optional<luminumbra::core::SystemConfig> systems_config_override;
     std::optional<std::string> preset_json_override;
+    // Programmatic recording workload; playback always uses the recorded header.
+    std::shared_ptr<const Luminumbra::Systems::WeatherSchedule> weather_schedule;
     std::string preset = "default";
     std::string seed = "424242";
     std::string world_id;
@@ -23,6 +31,8 @@ struct ServerCliOptions {
     int test_streaming_radius_cap = 0;
     // Five minutes at the canonical 30 Hz clock; 0 disables autosave.
     std::uint64_t autosave_ticks = 9000;
+    bool autosave_ticks_explicit = false;
+    std::uint64_t parked_bytes_limit = 256ull * 1024ull * 1024ull;
     //  spawn N deterministic player avatars (phyllotaxis ring
     // around spawn). 0 = none (byte-identical to the zero-avatar lane). With --smoke the
     // double-run already asserts the entities sub-hash matches, so --smoke --avatars N
@@ -54,6 +64,16 @@ struct ServerCliOptions {
     // percentiles and sim-load counters in the smoke artifact (see
     // ServerWorldRunnerConfig::water_smoke). Observability only; implies --smoke.
     bool water_smoke = false;
+    // Keep workload refusal before world/artifact creation or replay dispatch.
+    [[nodiscard]] bool SupportsRegionalCadenceWorkload() const {
+        return !lockstep_loopback && !heavy && !weather_bench && !aether_bench && !wind_bench &&
+               !net_soak && !net_soak_client && !net_host && !net_join && !replicate &&
+               mutate_replay_fixture.empty() && replay_path.empty() && record_path.empty() &&
+               world_id.empty() && avatars == 0 && !ecology_roster && !planted_roster && !moving &&
+               !water_smoke;
+    }
+    Luminumbra::Server::RegionalCadenceSelection
+        regional_cadence_workload{}; // --regional-cadence-workload implies smoke.
     bool sim_budget = false; // Opt-in simulation stage observation; default artifact unchanged.
     // --sim-budget-profile <path>: operator-supplied budget profile (implies --sim-budget and
     // --smoke). Parsed and validated before any world creation; never affects simulation output.

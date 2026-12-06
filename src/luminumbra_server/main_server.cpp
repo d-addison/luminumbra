@@ -25,6 +25,13 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "nlohmann/json.hpp"
 
 #include "ServerWorldRunner.h"
@@ -35,6 +42,7 @@
 #include "luminumbra_common/core/CrashReport.h"
 #include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/GnsTransport.h" // body #ifdef LUMINUMBRA_ENABLE_GNS
 #include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
@@ -44,6 +52,8 @@
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
+#include "luminumbra_common/world/StreamingBounds.h"
+#include "luminumbra_common/world/SurfaceWorkBudget.h"
 
 #include "luminumbra_common/systems/AetherFieldSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -163,8 +173,23 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             if (const char* v = next_value(i))
                 options.preset = v;
         } else if (std::strcmp(arg, "--seed") == 0) {
-            if (const char* v = next_value(i))
+            if (const char* v = next_value(i)) {
+#if defined(_WIN32)
+                // The narrow value only proves presence; the seed is re-read as UTF-16.
+                static_cast<void>(v);
+                const auto utf8_seed =
+                    Luminumbra::world::WorldSeedFromWindowsCommandLine(GetCommandLineW(), argc, i);
+                if (!utf8_seed) {
+                    LUMINUMBRA_CORE_ERROR("--seed requires valid Unicode text of at most 4 KiB "
+                                          "in UTF-8 and matching native command-line arguments");
+                    options.parse_error = true;
+                } else {
+                    options.seed = *utf8_seed;
+                }
+#else
                 options.seed = v;
+#endif
+            }
         } else if (std::strcmp(arg, "--world-id") == 0) {
             if (const char* v = next_value(i))
                 options.world_id = v;
@@ -173,16 +198,25 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
                 options.ticks = std::strtoull(v, nullptr, 10);
         } else if (std::strcmp(arg, "--radius") == 0) {
             if (const char* v = next_value(i))
-                options.surface_radius = std::atoi(v);
+                options.parse_error =
+                    !Luminumbra::World::TryParseSurfaceRadius(v, options.surface_radius) ||
+                    options.parse_error;
         } else if (std::strcmp(arg, "--collision-radius") == 0) {
             if (const char* v = next_value(i))
-                options.collision_radius = std::atoi(v);
+                options.parse_error =
+                    !Luminumbra::World::TryParseSurfaceRadius(v, options.collision_radius) ||
+                    options.parse_error;
         } else if (std::strcmp(arg, "--test-streaming-radius-cap") == 0) {
             if (const char* v = next_value(i))
                 options.test_streaming_radius_cap = std::atoi(v);
         } else if (std::strcmp(arg, "--autosave-ticks") == 0) {
-            if (const char* v = next_value(i))
+            if (const char* v = next_value(i)) {
                 options.autosave_ticks = std::strtoull(v, nullptr, 10);
+                options.autosave_ticks_explicit = true;
+            }
+        } else if (std::strcmp(arg, "--parked-bytes-limit") == 0) {
+            if (const char* v = next_value(i))
+                options.parked_bytes_limit = std::strtoull(v, nullptr, 10);
         } else if (std::strcmp(arg, "--avatars") == 0) {
             if (const char* v = next_value(i))
                 options.avatars = std::atoi(v);
@@ -201,6 +235,16 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             // (the WaterCrossBuild gate compares debug vs release sequences).
             options.smoke = true;
             options.water_hash_trace = true;
+        } else if (std::strcmp(arg, "--regional-cadence-workload") == 0) {
+            options.smoke = true;
+            options.sim_budget = true;
+            options.regional_cadence_workload = true;
+        } else if (std::strcmp(arg, "--regional-cadence-anchors") == 0) {
+            const char* value = next_value(i);
+            if (!value || !options.regional_cadence_workload.SetAnchors(value)) {
+                LUMINUMBRA_CORE_ERROR("--regional-cadence-anchors requires one of 1, 8, 32, 64");
+                options.parse_error = true;
+            }
         } else if (std::strcmp(arg, "--sim-budget") == 0) {
             options.smoke = true;
             options.sim_budget = true;
@@ -270,13 +314,17 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             options.parse_error = true;
         }
     }
+    if (!options.regional_cadence_workload.Valid()) {
+        LUMINUMBRA_CORE_ERROR("--regional-cadence-anchors requires --regional-cadence-workload");
+        options.parse_error = true;
+    }
     return options;
 }
 
-// Loads and validates --sim-budget-profile before any world is created. Returns 0 when no
-// profile was requested or it was accepted, 2 when it could not be read or was refused.
+// Refuses incompatible smoke diagnostics and validates --sim-budget-profile before boot.
+// Returns 0 for accepted options, 2 for incompatible flags or an unreadable/refused profile.
 int LoadSimBudgetProfileOption(ServerCliOptions& options) {
-    if (options.sim_budget_profile_path.empty()) {
+    if (options.sim_budget_profile_path.empty() && !options.regional_cadence_workload) {
         return 0;
     }
     // Only the smoke lane evaluates a profile; refuse modes that dispatch earlier or elsewhere
@@ -285,10 +333,16 @@ int LoadSimBudgetProfileOption(ServerCliOptions& options) {
         !options.replay_path.empty() || !options.record_path.empty() || options.heavy ||
         options.weather_bench || options.aether_bench || options.wind_bench || options.net_soak ||
         options.net_soak_client || options.net_host || options.net_join || options.replicate) {
-        LUMINUMBRA_CORE_ERROR("sim-budget-profile refused: only the smoke lane enforces a "
-                              "profile; remove the incompatible mode flag");
+        LUMINUMBRA_CORE_ERROR("Smoke diagnostic flags require the standalone smoke lane");
         return 2;
     }
+    if (options.regional_cadence_workload && !options.SupportsRegionalCadenceWorkload()) {
+        LUMINUMBRA_CORE_ERROR(
+            "Regional workload requires fresh fixed inputs without other rosters");
+        return 2;
+    }
+    if (options.sim_budget_profile_path.empty())
+        return 0;
     const std::string& path = options.sim_budget_profile_path;
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) {
@@ -317,22 +371,30 @@ int LoadSimBudgetProfileOption(ServerCliOptions& options) {
 }
 
 int main(int argc, char* argv[]) {
+    if (luminumbra::core::PrintEngineVersionIfRequested(
+            argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
+        return 0;
+    }
     Log::Init();
-    LUMINUMBRA_CORE_INFO("Luminumbra headless server");
+    LUMINUMBRA_CORE_INFO("Luminumbra headless server {}", luminumbra::core::kEngineVersionString);
 
     ServerCliOptions options = ParseOptions(argc, argv);
     if (options.parse_error) {
         LUMINUMBRA_CORE_ERROR(
             "Usage: luminumbra_server_app [--smoke] [--water-smoke] [--sim-budget] [--no-audio] "
-            "[--sim-budget-profile <path>] "
+            "[--sim-budget-profile <path>] [--regional-cadence-workload "
+            "[--regional-cadence-anchors <1|8|32|64>]] "
             "[--heavy [--heavy-resim <n>]] "
             "[--record <path>] [--replay <path>] [--mutate-replay-fixture <path>] "
             "[--lockstep-loopback [--lockstep-delay-input <n>] [--lockstep-corrupt-tick <t>] "
             "[--lockstep-dump <path>]] "
             "[--root <path>] [--preset <name>] [--systems-config <path>] [--preset-json <path>] "
             "[--seed <seed>] [--world-id <id>] [--ticks <n>] [--radius <chunks>] "
-            "[--collision-radius <chunks>] [--autosave-ticks <n>] [--clients <n>] "
-            "[--player-id <id>] [--server-mode] [--crash-dir <path>] [--artifact <path>]");
+            "[--collision-radius <chunks>] [--autosave-ticks <n>] [--parked-bytes-limit <bytes>] "
+            "[--clients <n>] "
+            "[--player-id <id>] [--server-mode] [--crash-dir <path>] [--artifact <path>] "
+            "(parked chunks also capped at {})",
+            Luminumbra::World::kMaxParkedChunks);
         return 2;
     }
     if (const int profile_status = LoadSimBudgetProfileOption(options); profile_status != 0) {

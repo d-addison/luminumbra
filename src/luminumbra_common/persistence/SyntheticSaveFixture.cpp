@@ -1,5 +1,6 @@
 #include "SyntheticSaveFixture.h"
 
+#include "SavedJsonAdmission.h"
 #include "SavedWorldCatalog.h"
 #include "WorldPersistenceRoundtrip.h"
 #include "WorldSaveService.h"
@@ -11,7 +12,6 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -20,7 +20,7 @@
 namespace Luminumbra::Persistence {
 namespace {
 namespace fs = std::filesystem;
-using json = nlohmann::json;
+using Json = nlohmann::json;
 
 std::uint64_t SplitMix64(std::uint64_t x) {
     x += 0x9E3779B97F4A7C15ull;
@@ -96,11 +96,12 @@ void FillChunk(Chunk& chunk, const SyntheticSaveSpec& spec, std::uint64_t index)
     if (spec.payload == FixturePayload::Noise) {
         for (std::size_t k = 0; k < sdf_count; ++k) {
             const auto h = LatticeHash(spec.seed, index, k);
-            chunk.sdf_data[k] = (static_cast<int>(h >> 56) - 128) / 16.0f;
+            chunk.sdf_data[k] = static_cast<float>(static_cast<int>(h >> 56) - 128) / 16.0f;
         }
         for (std::size_t k = 0; k < heightmap_count; ++k) {
             const auto h = LatticeHash(spec.seed, index, k + 0x1000000ull);
-            chunk.heightmap_data[k] = 8.0f + (static_cast<int>(h >> 56) % 32) / 4.0f;
+            chunk.heightmap_data[k] =
+                8.0f + static_cast<float>(static_cast<int>(h >> 56) % 32) / 4.0f;
         }
     }
     if (index < spec.edit_count) {
@@ -167,7 +168,31 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
         if (spec.preset_source.empty())
             return Fail(std::move(report), "preset_source is required for a new save.");
 
+        // An occupied leaf takes precedence over unreadable preset input. This
+        // inspection never authorizes overwriting: create_directory below is exclusive.
         std::error_code ec;
+        const auto leaf = fs::symlink_status(report.save_dir, ec);
+        if (leaf.type() != fs::file_type::not_found) {
+            if (ec)
+                return Fail(std::move(report), "cannot inspect save directory: " + ec.message());
+            return Fail(std::move(report), "save already exists; refusing to overwrite it.");
+        }
+        if (ec && ec != std::errc::no_such_file_or_directory)
+            return Fail(std::move(report), "cannot inspect save directory: " + ec.message());
+        ec.clear();
+
+        std::string preset_bytes;
+        {
+            const SavedInputFile input(spec.preset_source);
+            if (!input.read(preset_bytes, SavedInputLimits::kPresetBytes) ||
+                !SavedInputLimits::JsonDepthAllowed(preset_bytes))
+                return Fail(std::move(report), "cannot read preset within compatibility limits");
+        }
+        const auto preset_json = Json::parse(preset_bytes, nullptr, false);
+        if (preset_json.is_discarded())
+            return Fail(std::move(report), "cannot parse preset JSON");
+        const auto preset_identity = StableChecksum(preset_json.dump());
+
         static_cast<void>(fs::create_directories(report.save_dir.parent_path(), ec));
         if (ec)
             return Fail(std::move(report),
@@ -180,16 +205,12 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
             return Fail(std::move(report), "save already exists; refusing to overwrite it.");
         cleanup.MarkCreated();
 
-        if (!fs::copy_file(spec.preset_source, report.save_dir / "preset.json", ec))
+        std::vector<std::string> save_errors;
+        if (!WorldSaveService::write_file_durably(
+                report.save_dir / "preset.json", preset_bytes, &save_errors))
             return Fail(std::move(report),
-                        "cannot copy preset: " + spec.preset_source.generic_string() + " (" +
-                            ec.message() + ")");
-        std::string preset_identity;
-        {
-            std::ifstream input(report.save_dir / "preset.json");
-            preset_identity = StableChecksum(json::parse(input).dump());
-        }
-        const json metadata = {
+                        save_errors.empty() ? "cannot persist preset" : save_errors.front());
+        const Json metadata = {
             {"container_version", WorldSaveService::kContainerVersion},
             {"presetFormat", kSavedPresetFormat},
             {"presetIdentity", preset_identity},
@@ -200,11 +221,6 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
             {"spawnPoint", {{"x", 8}, {"y", 18}, {"z", 8}}},
             {"waterSimCursor", 0},
         };
-        std::vector<std::string> errors;
-        if (!WorldSaveService::save_metadata(metadata.dump(4) + "\n", report.save_dir, &errors))
-            return Fail(std::move(report),
-                        errors.empty() ? "metadata write failed" : errors.front());
-
         WorldStreamingState state;
         const auto coords = SyntheticChunkCoords(spec.chunk_count);
         for (std::size_t i = 0; i < coords.size(); ++i) {
@@ -212,10 +228,15 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
             FillChunk(*chunk, spec, static_cast<std::uint64_t>(i));
             chunk->mark_sdf_loaded_or_edited();
         }
-        std::vector<std::string> save_errors;
         if (!WorldSaveService{}.save_world(state, report.save_dir, &save_errors))
             return Fail(std::move(report),
                         save_errors.empty() ? "world save failed" : save_errors.front());
+        // Publish catalog metadata only after all required state exists. The
+        // owned new directory is removed by cleanup if either writer fails.
+        if (!WorldSaveService::save_metadata(
+                metadata.dump(4) + "\n", report.save_dir, &save_errors))
+            return Fail(std::move(report),
+                        save_errors.empty() ? "metadata write failed" : save_errors.front());
         report.chunks_written = spec.chunk_count;
 
         const auto region_dir = WorldSaveService::region_directory(report.save_dir);

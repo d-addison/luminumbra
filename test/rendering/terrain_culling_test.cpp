@@ -2,6 +2,8 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
 
 #include <array>
 #include <set>
@@ -79,4 +81,72 @@ TEST(TerrainCulling, SavedCameraPoseKeepsLoadedFillVisible) {
     const auto chunks = FixtureGrid();
     SCOPED_TRACE("issue 62 saved pose");
     ExpectCullMatchesOracle(chunks, glm::vec3(8.415f, 17.124952f, 8.01f), -90.0f);
+}
+
+// A slow pan must never cull against an earlier pose. The right screen edge is where chunks
+// enter view during a rightward turn; a plane set carried over from a previous frame left
+// the newly exposed strip culled, and the empty dome behind it drew as a black wedge.
+TEST(TerrainCulling, SlowPanCullsAgainstThisFramesPlanes) {
+    using namespace Luminumbra;
+    ASSERT_TRUE(glfwInit());
+    struct GlLifetime {
+        GLFWwindow* window = nullptr;
+        ~GlLifetime() {
+            if (window)
+                glfwDestroyWindow(window);
+            glfwTerminate();
+        }
+    } gl;
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    gl.window = glfwCreateWindow(16, 16, "pan", nullptr, nullptr);
+    ASSERT_NE(gl.window, nullptr);
+    glfwMakeContextCurrent(gl.window);
+    ASSERT_TRUE(gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)));
+
+    Rendering::RenderPipeline pipeline;
+    constexpr u32 kWidth = 1920;
+    constexpr u32 kHeight = 1080;
+    constexpr float kPanDegreesPerFrame = 0.12f;
+    Rendering::Camera camera(
+        glm::vec3(14.0f, 25.0132f, 16.0f), glm::vec3(0.0f, 1.0f, 0.0f), -159.15f, -3.4f);
+    camera.SelectFarWorldPlane(Rendering::FarWorldMode::Legacy);
+    // The test camera advances well past the 2.9 degree swing that a stale plane set
+    // tolerated, so any carried-over planes disagree with the live pose.
+    for (int frame = 0; frame < 60; ++frame) {
+        SCOPED_TRACE(testing::Message() << "frame=" << frame);
+        camera.Yaw = -159.15f + kPanDegreesPerFrame * static_cast<float>(frame);
+        camera.updateCameraVectors();
+        glm::vec4 planes[6];
+        Rendering::TerrainCullingTestPeer::PrepareCamera(
+            pipeline, camera, kWidth, kHeight, glm::vec2(0.0f), planes);
+
+        const glm::mat4 view_projection =
+            camera.GetProjectionMatrix(kWidth, kHeight) * camera.GetViewMatrix();
+        glm::vec4 fresh[6];
+        Rendering::PassGl::ExtractFrustumPlanes(view_projection, fresh);
+        for (int i = 0; i < 6; ++i) {
+            EXPECT_EQ(planes[i], fresh[i]) << "plane " << i;
+        }
+
+        // World points just inside the right screen edge must be inside the published
+        // planes, and a chunk holding such a point must survive the culler.
+        const glm::mat4 inverse = glm::inverse(view_projection);
+        for (const float ndc_depth : {0.02f, 0.005f}) {
+            for (const float ndc_y : {-0.5f, 0.0f, 0.5f}) {
+                const glm::vec4 clip = inverse * glm::vec4(0.995f, ndc_y, ndc_depth, 1.0f);
+                const glm::vec3 point = glm::vec3(clip) / clip.w;
+                for (const auto& plane : planes) {
+                    EXPECT_GE(glm::dot(plane, glm::vec4(point, 1.0f)), 0.0f);
+                }
+                const IVec3 coords(static_cast<int>(std::floor(point.x / CHUNK_SIZE_X)),
+                                   static_cast<int>(std::floor(point.y / CHUNK_SIZE_Y)),
+                                   static_cast<int>(std::floor(point.z / CHUNK_SIZE_Z)));
+                EXPECT_TRUE(Rendering::TerrainCullingTestPeer::Cull({coords}, planes)
+                                .contains(Chunk::calculate_id(coords)));
+            }
+        }
+    }
 }

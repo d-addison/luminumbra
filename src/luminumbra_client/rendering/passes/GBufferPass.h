@@ -1,23 +1,34 @@
 #pragma once
 
+#include "../StaticPropSpatialIndex.h"
+#include "../UploadBudget.h"
 #include "FarWorldPassUniforms.h"
+#include "PassUniformLocations.h"
 
 #include "../GBuffer.h"       // GBuffer attachments (value member)
 #include "../RenderContext.h" // per-frame pass contract (RenderContext)
 #include "../RenderInputs.h"  // GBufferPassInput / GBufferDrawStats
 
-#include <entt/entt.hpp> // entt::registry& execute param (un-fwd-declarable typedef)
-#include <glad/glad.h>   // GLuint for the owned VBO/VAO/SSBO members
-#include <glm/glm.hpp>   // glm::vec3/vec4/mat4 in the cached-prop structs
+#include <entt/entity/registry.hpp> // entt::registry& execute param
+#include <glad/glad.h>              // GLuint for the owned VBO/VAO/SSBO members
+#include <glm/glm.hpp>              // glm::vec3/vec4/mat4 in the cached-prop structs
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+namespace Luminumbra {
+class Chunk;
+class JobSystem;
+} // namespace Luminumbra
 
 namespace Luminumbra::Rendering {
 
@@ -25,6 +36,12 @@ class Camera;
 class StaticDrawPass;
 class Shader;
 struct Mesh;
+class TreeShadowCasterIndex;
+
+// Uniform counts for the per-batch (static props) and per-creature (skinned) draw loops.
+inline constexpr std::size_t kStaticBatchUniformCount = 11;
+inline constexpr std::size_t kSkinnedDrawUniformCount = 3;
+
 class RenderResourceRegistry;
 
 // Deferred geometry (G-Buffer) render pass extracted from RenderPipeline
@@ -40,9 +57,45 @@ class RenderResourceRegistry;
 // live-terrain submit callback, far-LOD system, root path, static-model UV
 // texture lane and tree-impostor bundle arrive via GBufferPassInput. No
 // RenderPipeline& and no `friend` reach. entt::registry& is a separate param
-// (its type is an un-fwd-declarable typedef).
+// (the official entity/fwd.hpp header declares the registry alias).
 class GBufferPass {
 public:
+    // Two cascade submissions share a hard frame budget; no world traversal or LOD requests.
+    static constexpr std::size_t kTreeCasterInstanceBudget = 2048;
+    static constexpr float kTreeCasterMaxDistance = 40.0f;
+    static constexpr std::size_t kTreeCasterCandidateBudget = 8192;
+    static constexpr std::size_t kTreeCasterGroupBudget = 256;
+    struct ShadowCasterView {
+        glm::vec3 camera_position{0.0f};
+        float time_seconds = 0.0f;
+        int cascade = 0;
+        GLuint static_model_texture_array = 0;
+        const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
+    };
+    // Prepare once before ShadowPass using this frame's camera, then share both cascades.
+    // Bounded cache selection and support checks; resident meshes only, independent of frustum.
+    void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
+    void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
+    struct ShadowCasterWork {
+        std::size_t candidate_visits = 0; // BVH nodes, including internal nodes and refused leaves
+        std::size_t submitted_instances = 0;
+    };
+    // Last prepared selection in distance/content order; clock-free render diagnostics.
+    const std::vector<glm::vec3>& shadow_caster_positions() const noexcept {
+        return m_shadowCasterPositions;
+    }
+    std::size_t shadow_caster_prepared_visits() const noexcept {
+        return m_shadowCasterPreparedVisits;
+    }
+    // Last cascade submission, including empty/refused submissions; no GL queries.
+    const ShadowCasterWork& shadow_caster_work() const noexcept {
+        return m_shadowCasterWork;
+    }
+
+    struct CallerState {
+        GLboolean cull_enabled = GL_FALSE;
+        static CallerState QueryExternal();
+    };
     GBufferPass();
     ~GBufferPass();
 
@@ -68,8 +121,19 @@ public:
     // RenderContext seam. Returns the draw stats the
     // call site folds into RenderPassFrameStats with the exact =/+= policy
     // (terrain_visible_chunks '=', all other counters '+=').
+    // Shipping dispatch supplies known enable state; direct hosts preserve arbitrary state.
+    GBufferDrawStats execute(const RenderContext& ctx,
+                             entt::registry& registry,
+                             const GBufferPassInput& input,
+                             const CallerState& caller);
+    GBufferDrawStats execute_external(const RenderContext& ctx,
+                                      entt::registry& registry,
+                                      const GBufferPassInput& input);
+    // Preserve the existing direct-call boundary for previews and pass consumers.
     GBufferDrawStats
-    execute(const RenderContext& ctx, entt::registry& registry, const GBufferPassInput& input);
+    execute(const RenderContext& ctx, entt::registry& registry, const GBufferPassInput& input) {
+        return execute_external(ctx, registry, input);
+    }
 
     GBuffer& gbuffer() {
         return m_gbuffer;
@@ -92,6 +156,10 @@ public:
     GLuint instance_matrix_vbo() const {
         return m_instanceMatrixVBO;
     }
+    // Const diagnostics for conservative spatial traversal on the last frame.
+    const StaticPropSpatialIndex::Work& static_prop_work() const {
+        return m_staticPropIndex.work();
+    }
     // CPU submit cost of the static-prop pass on the last frame (ms).
     double last_static_prop_cpu_ms() const {
         return m_last_static_prop_cpu_ms;
@@ -105,8 +173,36 @@ public:
     // palette.
     void register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh);
     [[nodiscard]] bool has_cached_mesh(const std::string& key) const;
+    // Read-only residency diagnostic; never requests or loads an asset.
+    const Mesh* cached_mesh(const std::string& key, bool skinned = false) const;
+    struct MeshPreparationStats {
+        UploadWorkStats work{};
+        std::size_t pending = 0;
+        std::size_t inventory_visits = 0;
+    };
+    // Called by frame preparation, including the existing entry preload draw.
+    // Settled waits for CPU jobs, but retains the same per-frame GL budget.
+    MeshPreparationStats prepare_meshes(entt::registry& registry,
+                                        const std::filesystem::path& root_path,
+                                        UploadPresentation presentation);
+    void attach_mesh_jobs(JobSystem* jobs);
+    static constexpr UploadLimits kMeshUploadLimits{4 * 1024 * 1024, 2, 1, 3.0};
+
+    // CPU preparation shared by direct hosts and the draw path. Runtime edits
+    // must use registry.patch/replace so EnTT emits its component update signal.
+    // Returns the number of instances rebuilt (zero for an unchanged registry).
+    std::size_t prepare_static_props(entt::registry& registry, bool frozen = false);
+    // Read-only diagnostic; the pointer remains valid until the next cache rebuild.
+    const glm::mat4* cached_static_prop_model(entt::entity entity) const;
 
 private:
+    struct MeshPreparation;
+    std::unique_ptr<MeshPreparation> m_mesh_preparation;
+    Mesh* lookup_mesh(const std::string& key,
+                      bool skinned,
+                      bool frozen,
+                      const std::filesystem::path& root_path);
+    void request_mesh(const std::string& key, bool skinned, const std::filesystem::path& root_path);
     void geometry_pass_chunks(const RenderContext& ctx,
                               const GBufferPassInput& input,
                               const Camera& camera,
@@ -117,7 +213,8 @@ private:
                                      entt::registry& registry,
                                      const Camera& camera,
                                      const glm::vec4 (&frustum_planes)[6],
-                                     GBufferDrawStats& stats);
+                                     GBufferDrawStats& stats,
+                                     const CallerState& caller);
     void geometry_pass_skinned_meshes(const RenderContext& ctx,
                                       const GBufferPassInput& input,
                                       entt::registry& registry,
@@ -128,6 +225,10 @@ private:
     FarWorldPassUniforms m_geometry_far_uniforms, m_static_far_uniforms, m_skinned_far_uniforms;
     FarWorldPassUniforms m_geometry_ladder_uniforms, m_static_ladder_uniforms,
         m_skinned_ladder_uniforms;
+    // Per-batch / per-creature uniform locations, resolved when a shader is built or
+    // reloaded. Diagnostic variants use call-local storage, never these members.
+    PassUniformLocations<kStaticBatchUniformCount> m_static_batch_locations;
+    PassUniformLocations<kSkinnedDrawUniformCount> m_skinned_draw_locations;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
     std::unique_ptr<Shader> m_geometry_shader;
@@ -154,29 +255,62 @@ private:
     GLuint m_jointPaletteSSBO = 0;
     std::size_t m_jointPaletteSSBOCapacityBytes = 0;
 
-    // cached static-prop instance data. Props are scattered
-    // ONCE and never move, so their model matrix + albedo tint + base-mesh hash
-    // are precomputed once instead of rebuilt for ALL ~84k instances every frame
+    // Cached static-prop instance data. Model matrix + albedo tint + base-mesh hash
+    // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame
     // (the measured CPU-submit bottleneck: lines that built translate*rotate*scale
     // + the leaf/bark tint hash per instance per frame). Per frame we only do
     // distance->LOD + frustum cull (still using the per-LOD resolved mesh sphere,
     // so the visible set is identical) + append into the reused per-group buffers.
-    //; rebuilt when the static-mesh population changes. This flat array
+    // This flat array
     // is also the upload-once source 's GPU compute cull will consume.
     struct CachedStaticProp {
+        entt::entity entity = entt::null;
         glm::mat4 model;                // precomputed translate * rotate * scale
         glm::vec3 position;             // transform.position (distance + sphere center)
         glm::vec3 tint;                 // precomputed per-instance albedo tint
-        float maxScale = 1.0f;          // max(scale.xyz) for the cull radius
+        float maxScale = 1.0f;          // largest model basis length for the cull radius
         std::uint64_t baseMeshHash = 0; // fnv64(meshPath) — resolve memo / group key seed
         std::uint32_t pathIndex = 0;    // index into m_propMeshPaths (stable storage)
         std::uint32_t materialId = 0;
         //  impostors: classified ONCE at cache build (not per-frame string search). 1 = this prop
         // is a tree part replaced by the LOD3 impostor; impostorLeaf = the per-tree representative.
+        bool authoredTree = false;
         bool impostorTree = false;
         bool impostorLeaf = false;
+        bool terrainAnchored = false; // procedural rocks/shrubs retain their generated support
+        // Index into m_anchorChunks for terrain-anchored props, resolved at cache build.
+        std::uint32_t anchorSlot = std::numeric_limits<std::uint32_t>::max();
+        // Draw-time memo of the support answer for the slot generation it was
+        // evaluated at (0 = never); it never changes what the prop is.
+        mutable std::uint32_t supportGeneration = 0;
+        mutable bool supportRemoved = false;
     };
     std::vector<CachedStaticProp> m_staticPropCache;
+    StaticPropSpatialIndex m_staticPropIndex;
+    bool m_staticPropIndexValid = false;
+    // Mesh arrivals change resolved bounds, so the index records their generation.
+    std::uint64_t m_staticPropIndexGeneration = 0;
+    // Compare bits so a repeated unknown (NaN) atlas bound does not rebuild every frame.
+    std::array<std::uint32_t, 4> m_staticPropImpostorBounds{};
+    StaticPropStreamSelection m_impostorSelection;
+    // One streamed-chunk lookup per anchor chunk per frame, shared by every prop in
+    // it. Chunks without terrain authority resolve to null and skip the SDF read.
+    // References are dropped after the prop loop, so no chunk outlives a frame here.
+    struct AnchorChunkSlot {
+        glm::ivec3 coords{0};
+        std::shared_ptr<const ::Luminumbra::Chunk> chunk;
+        bool resolved = false;
+        // Identity of the chunk the cached prop answers came from. A weak owner
+        // never extends a chunk's lifetime and cannot alias a later allocation.
+        std::weak_ptr<const ::Luminumbra::Chunk> supportOwner;
+        std::uint32_t supportRevision = 0;
+        const float* supportSdf = nullptr;
+        std::uint32_t supportGeneration = 1; // never 0, so new props evaluate once
+    };
+    std::vector<AnchorChunkSlot> m_anchorChunks;
+    std::vector<std::uint32_t> m_resolvedAnchorSlots; // capacity reserved at cache build
+    // Four resident-cache lookup paths per distinct base path, prepared only on cache rebuild.
+    std::vector<std::array<std::string, kTreeLodCount>> m_propLodPaths;
     std::vector<std::string> m_propMeshPaths;           // interned unique mesh paths
     std::size_t m_staticPropCachePopulation = SIZE_MAX; // invalidation signal
     void build_static_prop_cache(entt::registry& registry);
@@ -191,10 +325,41 @@ private:
         std::uint32_t materialId = 0;
         std::vector<glm::mat4> mats;
         std::vector<glm::vec3> tints;
+        StaticPropStreamSelection selection;
         bool active = false; // appeared this frame
     };
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
-    std::unordered_map<std::uint64_t, std::pair<Mesh*, std::string>> m_resolveMemo; // persistent
+    struct ShadowCasterMaterial {
+        int alpha_test = 0;
+        int albedo_layer = -1;
+        bool two_sided = false;
+        float wind_strength = 0.0f;
+    };
+    static ShadowCasterMaterial classify_shadow_caster(const InstanceBatchCached& batch,
+                                                       const ShadowCasterView& view);
+    // At most 256 batches and 1,024 selected matrices total; query pops are capped at 8,192 nodes.
+    std::unique_ptr<TreeShadowCasterIndex> m_treeCasterIndex;
+    std::vector<InstanceBatchCached> m_shadowCasterGroups;
+    std::size_t m_shadowCasterPreparedVisits = 0;
+    std::vector<glm::vec3> m_shadowCasterPositions;
+    bool static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp);
+    void release_anchor_chunks();
+    ShadowCasterWork m_shadowCasterWork;
+    struct ResolvedMesh {
+        Mesh* first = nullptr;
+        std::string second;
+        std::uint64_t generation = 0;
+    };
+    using ResolvedStaticProps = std::unordered_map<std::uint64_t, ResolvedMesh>;
+    ResolvedStaticProps m_resolveMemo; // persistent
+    ResolvedStaticProps::iterator resolve_static_prop_lod(const RenderContext& ctx,
+                                                          const GBufferPassInput& input,
+                                                          const CachedStaticProp& cp,
+                                                          int lod);
+    const std::vector<std::size_t>& static_prop_candidates(const RenderContext& ctx,
+                                                           const GBufferPassInput& input,
+                                                           const glm::vec3& cameraPos,
+                                                           const glm::vec4 (&frustum_planes)[6]);
     double m_last_static_prop_cpu_ms = 0.0; // CPU submit cost, last frame
 };
 

@@ -7,16 +7,7 @@
 
 namespace Luminumbra::Rendering {
 namespace {
-static_assert(std::is_standard_layout_v<VoxelVertex>);
-static_assert(std::is_same_v<decltype(std::declval<VoxelVertex>().material_id), std::uint32_t>);
-static_assert(std::is_same_v<decltype(std::declval<VoxelVertex>().position.x), float>);
-static_assert(std::is_same_v<decltype(std::declval<VoxelVertex>().normal.x), float>);
-static_assert(std::is_standard_layout_v<Vec3>);
-static_assert(sizeof(float) == 4);
-static_assert(offsetof(Vec3, x) == 0);
-static_assert(offsetof(Vec3, y) == sizeof(float));
-static_assert(offsetof(Vec3, z) == 2 * sizeof(float));
-static_assert(sizeof(VoxelVertex) <= std::numeric_limits<std::int32_t>::max());
+static_assert(sizeof(FarTileVertex) <= std::numeric_limits<std::int32_t>::max());
 
 class RestoreBindings {
 public:
@@ -46,14 +37,15 @@ private:
 
 bool CheckFarVolumeGpuSizes(std::uint64_t vertices,
                             std::uint64_t indices,
-                            FarVolumeGpuSizes& sizes) noexcept {
+                            FarVolumeGpuSizes& sizes,
+                            std::uint64_t vertex_size) noexcept {
     constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
     constexpr auto store_max = std::numeric_limits<std::intptr_t>::max();
     constexpr auto count_max = std::numeric_limits<std::int32_t>::max();
-    if (!vertices || !indices || indices % 3 != 0 || vertices > maximum / sizeof(VoxelVertex) ||
-        indices > maximum / sizeof(std::uint32_t))
+    if (!vertex_size || !vertices || !indices || indices % 3 != 0 ||
+        vertices > maximum / vertex_size || indices > maximum / sizeof(std::uint32_t))
         return false;
-    const auto vertex_bytes = vertices * sizeof(VoxelVertex);
+    const auto vertex_bytes = vertices * vertex_size;
     const auto index_bytes = indices * sizeof(std::uint32_t);
     if (index_bytes > maximum - vertex_bytes || vertex_bytes > std::uint64_t(store_max) ||
         index_bytes > std::uint64_t(store_max) || indices > std::uint64_t(count_max))
@@ -63,10 +55,14 @@ bool CheckFarVolumeGpuSizes(std::uint64_t vertices,
 }
 
 FarVolumeGlAllocation::~FarVolumeGlAllocation() noexcept {
-    if (!vao_ && !vbo_ && !ebo_)
+    if (!pooled_ && !vao_ && !vbo_ && !ebo_)
         return;
     if (!driver_.ValidContext())
         std::terminate();
+    if (pooled_) {
+        driver_.ReleasePooledTile(slot_);
+        return;
+    }
     if (vao_)
         driver_.DeleteVertexArray(vao_);
     if (vbo_)
@@ -86,6 +82,23 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
             return nullptr;
     if (!driver.ValidContext() || driver.HasError())
         return nullptr;
+    FarVolumePoolSlot slot;
+    if (driver.AcquirePooledTile(mesh.vertices.data(),
+                                 sizes.vertex_bytes,
+                                 mesh.indices.data(),
+                                 sizes.index_bytes,
+                                 slot)) {
+        try {
+            auto pooled =
+                std::unique_ptr<FarVolumeGlAllocation>(new FarVolumeGlAllocation(driver, sizes));
+            pooled->slot_ = slot;
+            pooled->pooled_ = true;
+            return pooled;
+        } catch (...) {
+            driver.ReleasePooledTile(slot);
+            throw;
+        }
+    }
     std::uint32_t saved_vao = 0, saved_vbo = 0;
     driver.GetVertexArrayBinding(saved_vao);
     if (driver.HasError())
@@ -133,11 +146,11 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
     constexpr FarVolumeVertexAttribute attributes[] = {FarVolumeVertexAttribute::Position,
                                                        FarVolumeVertexAttribute::Normal,
                                                        FarVolumeVertexAttribute::Material};
-    constexpr std::size_t offsets[] = {offsetof(VoxelVertex, position),
-                                       offsetof(VoxelVertex, normal),
-                                       offsetof(VoxelVertex, material_id)};
+    constexpr std::size_t offsets[] = {offsetof(FarTileVertex, position),
+                                       offsetof(FarTileVertex, normal),
+                                       offsetof(FarTileVertex, material)};
     for (std::size_t i = 0; i < 3; ++i) {
-        driver.SetAttribute(attributes[i], std::int32_t(sizeof(VoxelVertex)), offsets[i]);
+        driver.SetAttribute(attributes[i], std::int32_t(sizeof(FarTileVertex)), offsets[i]);
         if (driver.HasError())
             return nullptr;
         driver.EnableAttribute(attributes[i]);
@@ -150,8 +163,21 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
 }
 bool DrawFarVolumeGpu(const FarVolumeGpuAllocation& resource, FarVolumeGpuDriver& driver) noexcept {
     const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(&resource);
-    if (!allocation || !allocation->UsesDriver(driver) || !allocation->native_vao() ||
-        allocation->index_count() <= 0 || !driver.ValidContext() || driver.HasError())
+    if (!allocation || !allocation->UsesDriver(driver) ||
+        !(allocation->native_vao() || allocation->pooled()) ||
+        (allocation->index_count() <= 0 || !driver.ValidContext()))
+        return false;
+    if (allocation->pooled()) {
+        return driver.SubmissionStateOwned()
+                   ? driver.DrawOwnedPooledTile(allocation->pool_slot(), allocation->index_count())
+                   : driver.DrawPooledTile(allocation->pool_slot(), allocation->index_count());
+    }
+    if (driver.SubmissionStateOwned())
+        return driver.DrawOwnedTile(allocation->native_vao(),
+                                    allocation->native_vbo(),
+                                    allocation->native_ebo(),
+                                    allocation->index_count());
+    if (driver.HasError())
         return false;
     std::uint32_t saved_vao = 0;
     driver.GetVertexArrayBinding(saved_vao);

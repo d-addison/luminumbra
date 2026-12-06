@@ -1,5 +1,7 @@
 #include "AetherFieldSystem.h"
 
+#include "../world/GameSession.h"
+
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -92,6 +94,31 @@ void AetherFieldSystem::Update(std::uint64_t tick,
                                const Vec3& region_anchor,
                                const WindFieldSystem* wind) {
     m_last_tick = tick;
+    if (HasRegionalBackend()) {
+        // Rendering reads the same authoritative sampler through this derived texture grid.
+        const double cell_x = std::floor(static_cast<double>(region_anchor.x) / kAetherCellSizeM);
+        const double cell_z = std::floor(static_cast<double>(region_anchor.z) / kAetherCellSizeM);
+        // Strict bounds leave room for the grid half-extent: the adjacent double below
+        // 2^63 is 1024 cells away. Reject before any floating-to-integer conversion.
+        if (!std::isfinite(cell_x) || !std::isfinite(cell_z) || cell_x <= -0x1p63 ||
+            cell_x >= 0x1p63 || cell_z <= -0x1p63 || cell_z >= 0x1p63) {
+            m_grid.set_origin_cells(0, 0);
+            m_grid.reset(0.0f);
+            return;
+        }
+        const auto cx = static_cast<std::int64_t>(cell_x);
+        const auto cz = static_cast<std::int64_t>(cell_z);
+        m_grid.set_origin_cells(cx - kAetherExtentCells / 2, cz - kAetherExtentCells / 2);
+        for (int z = 0; z < m_grid.extent_cells(); ++z)
+            for (int x = 0; x < m_grid.extent_cells(); ++x) {
+                const auto px = static_cast<float>(m_grid.origin_cell_x() + x) * kAetherCellSizeM +
+                                kAetherCellSizeM * 0.5f;
+                const auto pz = static_cast<float>(m_grid.origin_cell_z() + z) * kAetherCellSizeM +
+                                kAetherCellSizeM * 0.5f;
+                m_grid.at(x, z) = SampleRegional(Vec3(px, 0, pz));
+            }
+        return;
+    }
 
     // 1) Anchor the grid origin on the streamed region (pure integer).
     const float cell = m_grid.cell_size_m();
@@ -208,6 +235,8 @@ void AetherFieldSystem::Update(std::uint64_t tick,
 }
 
 float AetherFieldSystem::SampleAether(const Vec3& world_pos) const {
+    if (HasRegionalBackend())
+        return SampleRegional(world_pos);
     int lx = 0;
     int lz = 0;
     bool in_region = false;
@@ -219,6 +248,11 @@ float AetherFieldSystem::SampleAether(const Vec3& world_pos) const {
 }
 
 std::string AetherFieldSystem::ComputeAetherSubHash() const {
+    if (m_sessionBinding.session) {
+        return m_sessionBinding.session->ComputeRegionalAetherSubHash();
+    }
+    if (m_regional_hash)
+        return m_regional_hash();
     std::uint64_t hash = 14695981039346656037ull; // fnv offset basis
     MixU64(hash, static_cast<std::uint64_t>(static_cast<std::uint32_t>(m_aether_seed)));
     MixU64(hash, m_last_tick);
@@ -237,6 +271,37 @@ std::string AetherFieldSystem::ComputeAetherSubHash() const {
     std::ostringstream stream;
     stream << std::hex << std::setw(16) << std::setfill('0') << hash;
     return stream.str();
+}
+
+AetherFieldSystem& AetherFieldSystem::operator=(AetherFieldSystem&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    m_sessionBinding = other.m_sessionBinding;
+    m_regional_sample = std::move(other.m_regional_sample);
+    m_regional_hash = std::move(other.m_regional_hash);
+    m_grid = std::move(other.m_grid);
+    m_emission_noise = std::move(other.m_emission_noise);
+    m_scratch_px = std::move(other.m_scratch_px);
+    m_scratch_pz = std::move(other.m_scratch_pz);
+    m_scratch_emission = std::move(other.m_scratch_emission);
+    m_scratch_advected = std::move(other.m_scratch_advected);
+    m_aether_seed = other.m_aether_seed;
+    m_last_tick = other.m_last_tick;
+    return *this;
+}
+
+void AetherFieldSystem::BindRegionalSession(const world::GameSession& session) {
+    m_regional_sample = {};
+    m_regional_hash = {};
+    m_sessionBinding.session = &session;
+}
+
+float AetherFieldSystem::SampleRegional(const Vec3& position) const {
+    if (m_sessionBinding.session) {
+        return m_sessionBinding.session->SampleRegionalAether(position);
+    }
+    return m_regional_sample(position);
 }
 
 } // namespace Luminumbra::Systems

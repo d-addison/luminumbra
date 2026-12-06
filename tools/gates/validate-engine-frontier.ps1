@@ -5,10 +5,15 @@
     [string]$BuildPreset = "debug",
     [int]$SmokeSeconds = 30,
     [ValidateSet("Legacy", "Ladder")]
-    [string]$FarWorldRenderer = "Ladder"
+    [string]$FarWorldRenderer = "Ladder",
+    # Opt-in leg of the existing TimeOfDaySweep family; native-pending.
+    [switch]$TemporalAudit
 )
 
 $ErrorActionPreference = "Stop"
+if ($TemporalAudit -and $Mode -ne "TimeOfDaySweep") {
+    throw "-TemporalAudit requires -Mode TimeOfDaySweep"
+}
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $ScriptDir "nightly-provenance.ps1")
 . (Join-Path $ScriptDir "capture-artifact-validation.ps1")
@@ -1098,7 +1103,8 @@ function Test-UiTestBaseline {
         "ui_smoke_test",
         "initial_world_loading_perf_test",
         "runtime_world_visual_validation_test",
-        "octa_impostor_test"
+        "octa_impostor_test",
+        "temporal_sweep_test"
     )) {
         Assert-ArrayContains -Values $ctest.required_executables -Needle $executable -Description "CTest manifest required_executables"
     }
@@ -3033,6 +3039,10 @@ function Test-Precipitation {
 }
 
 function Test-TimeOfDaySweep {
+    if ($TemporalAudit) {
+        Test-FixedSiteTemporalAudit
+        return
+    }
     $exe = Get-ClientExe
     $visualDir = "build/$BuildPreset/test-artifacts/runtime/timeofday-sweep"
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $visualDir
@@ -3194,6 +3204,113 @@ function Test-TimeOfDaySweep {
     }
 }
 
+# Native-pending: this leg requires a native completed-frame A4-capable site.
+# It is explicit, so All retains the existing frontier workload.
+function Test-FixedSiteTemporalAudit {
+    $exe = Get-ClientExe
+    $visualDir = "build/$BuildPreset/test-artifacts/runtime/temporal-audit"
+    if (Test-Path $visualDir) {
+        throw "Temporal output already exists; choose a fresh runtime output tree"
+    }
+    Invoke-Checked -FilePath $exe -ArgumentList @(
+        "--scenario=temporal_audit", "--capture-diagnostics",
+        "--temporal-audit-plan=weather-cycle", "--temporal-start-tick=0",
+        "--temporal-tick-rate=30", "--temporal-day-ticks=162000",
+        "--temporal-dawn-tick=27000", "--temporal-dusk-tick=135000",
+        "--temporal-strike-tick=1800", "--temporal-site=spawn",
+        "--temporal-roi=full-frame", "--no-audio", "--no-ui",
+        "--runtime-artifact-dir", $visualDir
+    ) -TimeoutSeconds ([Math]::Max(150, $SmokeSeconds + 90))
+    $sequenceDir = Join-Path $visualDir "temporal"
+    $manifestStream = [System.IO.File]::OpenRead(
+        [System.IO.Path]::GetFullPath((Join-Path $sequenceDir "sequence.json")))
+    try {
+        # Match the transport's 16 MiB manifest reservation, using one handle.
+        $manifestLength = $manifestStream.Length
+        if ($manifestLength -le 0 -or $manifestLength -gt 16777216) {
+            throw "Temporal completion manifest exceeds its reservation"
+        }
+        $manifestBytes = New-Object byte[] ([int]$manifestLength)
+        $offset = 0
+        while ($offset -lt $manifestBytes.Length) {
+            $received = $manifestStream.Read($manifestBytes, $offset, $manifestBytes.Length - $offset)
+            if ($received -eq 0) { throw "Temporal completion manifest truncated" }
+            $offset += $received
+        }
+        if ($manifestStream.ReadByte() -ne -1) { throw "Temporal completion manifest grew" }
+        $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+        $manifest = $utf8.GetString($manifestBytes) | ConvertFrom-Json
+    } finally {
+        $manifestStream.Dispose()
+    }
+    if ($manifest.schema -ne "luminumbra.temporal_audit_sequence" -or
+        $manifest.version -ne 1 -or $manifest.status -ne "complete" -or
+        @($manifest.frames).Count -eq 0 -or @($manifest.frames).Count -gt 4096 -or
+        @($manifest.frames).Count -ne @($manifest.plan.frames).Count) {
+        throw "Temporal completion manifest missing, partial or unsupported"
+    }
+    $index = 0
+    [long]$totalBytes = $manifestLength
+    foreach ($frame in $manifest.frames) {
+        $planned = $manifest.plan.frames[$index]
+        $expectedNames = @("frame-$index.ppm", "frame-$index.manifest.json")
+        foreach ($suffix in @("albedo.pfm", "normal.pfm", "depth.pfm", "material.pfm",
+                              "ids.bin", "draws.json", "diagnostics.json")) {
+            $expectedNames += "frame-$index.ppm.$suffix"
+        }
+        if ($frame.index -ne $index -or $frame.tick -ne $planned.tick -or
+            $frame.sub_tick_60 -ne $planned.sub_tick_60 -or
+            $frame.kind -ne $planned.kind -or $frame.control -ne $planned.control -or
+            $frame.hold_frame -ne $planned.hold_frame -or
+            @($frame.payloads).Count -ne $expectedNames.Count) {
+            throw "Temporal frame order/schedule/payload count mismatch"
+        }
+        $payloadIndex = 0
+        foreach ($payload in $frame.payloads) {
+            $leaf = [string]$payload.path
+            if ($leaf -cne $expectedNames[$payloadIndex] -or
+                $payload.bytes -le 0 -or $payload.bytes -gt 134217728 -or
+                $payload.bytes -gt 549755813888 - $totalBytes) {
+                throw "Temporal payload must match the expected completed-frame A4 bundle"
+            }
+            $totalBytes += $payload.bytes
+            $path = Join-Path $sequenceDir $leaf
+            $stream = [System.IO.File]::OpenRead([System.IO.Path]::GetFullPath($path))
+            $hash = $null
+            try {
+                $hash = [System.Security.Cryptography.SHA256]::Create()
+                if ($stream.Length -ne $payload.bytes) {
+                    throw "Temporal payload length mismatch: $leaf"
+                }
+                # Hash from the same handle; at most 128 MiB and a 64 KiB buffer.
+                $buffer = New-Object byte[] 65536
+                [long]$remaining = $payload.bytes
+                while ($remaining -gt 0) {
+                    $received = $stream.Read($buffer, 0, [int][Math]::Min($remaining, 65536))
+                    if ($received -eq 0) { throw "Temporal payload truncated: $leaf" }
+                    $null = $hash.TransformBlock($buffer, 0, $received, $buffer, 0)
+                    $remaining -= $received
+                }
+                if ($stream.ReadByte() -ne -1) { throw "Temporal payload grew: $leaf" }
+                $null = $hash.TransformFinalBlock([byte[]]@(), 0, 0)
+                $digest = [BitConverter]::ToString($hash.Hash).Replace("-", "").ToLowerInvariant()
+                if ($digest -cne $payload.sha256) {
+                    throw "Temporal payload length/hash mismatch: $leaf"
+                }
+            } finally {
+                try {
+                    if ($null -ne $hash) { $hash.Dispose() }
+                } finally {
+                    $stream.Dispose()
+                }
+            }
+            ++$payloadIndex
+        }
+        ++$index
+    }
+    Write-Host "Temporal fixed-site capture completed; visual qualification remains native-pending"
+}
+
 # ---  WorldVisualSweep mode ---
 # Drives the world_visual_sweep capture matrix (times-of-day x camera angles x
 # weather x season) from a feature-rich archipelago anchor and guards PRODUCTION
@@ -3204,7 +3321,7 @@ function Test-TimeOfDaySweep {
 #   * foliage_draws > 0 in the down-pitched DAYTIME clear cells,
 #   * particle_draws > 0 AND lightning active in every STORM cell,
 #   * cloud coverage > 0 in the up-pitched STORM cells,
-#   * water-like pixels present in the water-aimed DAYTIME cells,
+#   * depth-tested water pixels present in the target region of every water-aimed cell,
 #   * NO rain leaking into clear cells (particle_draws == 0).
 # the scenario drives the existing one-way bridges and never writes
 # world_hash. The gate also assembles the labelled montages for review.
@@ -3288,12 +3405,13 @@ function Test-WorldVisualSweep {
         }
     }
 
-    $waterCells = @($cells | Where-Object { $_.water_aimed -and $_.daytime })
-    if ($waterCells.Count -lt 1) { throw "world_visual_sweep has no water-aimed daytime cells" }
+    $waterCells = @($cells | Where-Object { $_.water_aimed })
+    if ($waterCells.Count -lt 1) { throw "world_visual_sweep has no water-aimed cells" }
     foreach ($cell in $waterCells) {
-        if ([int64]$cell.water_like_pixels -lt 1) {
-            throw "world_visual_sweep water-aimed cell shows no water: $($cell.file)"
+        if (-not $cell.water_mask_valid -or [int64]$cell.visible_water_pixels -lt 1) {
+            throw "world_visual_sweep water-aimed cell shows no depth-tested water in target region: $($cell.file)"
         }
+        Assert-PpmArtifact -Path $cell.water_mask_file -ArtifactDir $visualDir -Name "WorldVisualSweep water mask"
     }
 
     # No rain may leak into clear cells (clean clear-vs-storm separation).
@@ -3462,7 +3580,7 @@ function Test-PlayerView {
 # checked only when the artifact mode is ladder; otherwise ladder_checked is
 # reported false. Complete v2 checks every required station's retained ON frame,
 # deadline <=90 seconds, current spanning identities and independent wanted set.
-# An explicit Ladder run refuses until immutable fixture authority is supported.
+# Ladder qualification requires effective session authority at every station.
 
 # File-only controls exercise selected-mode dispatch and combined water evidence
 # through the same independent validator used below.
@@ -3472,7 +3590,7 @@ function Assert-FarHorizonWaterNegativeControls {
         if (Get-Command $candidate -ErrorAction SilentlyContinue) { $waterPython = $candidate; break }
     }
     if (-not $waterPython) { throw "far water controls require Python 3 (stdlib only)" }
-    & $waterPython -B -m unittest discover -s (Join-Path $PSScriptRoot ".") -p "test_far_ladder_oracle.py"
+    & $waterPython -I -B -m unittest discover -s (Join-Path $PSScriptRoot ".") -p "test_far_ladder_oracle.py"
     if ($LASTEXITCODE -ne 0) { throw "FarLodHorizon v2 mode/water negative controls failed" }
 }
 
@@ -3486,19 +3604,46 @@ function Assert-FarHorizonLegacyCompatibility {
     }
 }
 
+function Assert-FarHorizonVisualStations {
+    param([object]$Analysis, [object]$Oracle)
+    Assert-FarOracleObject $Analysis "horizon visuals" "analysis" @("stations", "aggregates")
+    Assert-FarOracleObject $Analysis.aggregates "horizon visuals" "aggregates" @("captured_stations", "expected_stations")
+    Assert-FarOracleArray $Analysis.stations "horizon visuals" "stations"
+    $captured = Get-FarOracleInteger $Analysis.aggregates.captured_stations "horizon visuals" "captured_stations"
+    $expected = Get-FarOracleInteger $Analysis.aggregates.expected_stations "horizon visuals" "expected_stations"
+    $visualRows = @($Analysis.stations)
+    $oracleRows = @($Oracle.stations)
+    if ($visualRows.Count -eq 0 -or $visualRows.Count -ne $oracleRows.Count -or
+        $captured -ne $visualRows.Count -or $expected -ne $visualRows.Count) {
+        throw "FarLodHorizon incomplete visual stations"
+    }
+    for ($index = 0; $index -lt $oracleRows.Count; $index++) {
+        $visual = $visualRows[$index]
+        $retained = $oracleRows[$index]
+        Assert-FarOracleObject $visual "horizon visuals" "station" @("name", "camera", "passed")
+        Assert-FarOracleObject $visual.camera "horizon visuals" "camera" @("world_x", "world_y", "world_z")
+        if ($visual.name -cne $retained.name -or $visual.passed -isnot [bool] -or -not $visual.passed) {
+            throw "FarLodHorizon mismatched or failed visual station"
+        }
+        foreach ($axis in @("world_x", "world_y", "world_z")) {
+            $coordinate = Get-FarOracleCoordinate $visual.camera.$axis "horizon visuals" "camera.$axis"
+            if ($coordinate -ne $retained.camera.$axis) {
+                throw "FarLodHorizon stale visual camera"
+            }
+        }
+    }
+}
+
 function Test-FarLodHorizon {
     Assert-FarHorizonWaterNegativeControls
-    if ($FarWorldRenderer -eq "Ladder") {
-        throw "FarLodHorizon Ladder qualification is unsupported: the world presets lack injected immutable authority; native cave/edit/budget/water qualification remains NEEDS-NATIVE-RUN. A refused Legacy fallback cannot qualify Ladder."
-    }
-    # The validator selector does not override the client's systems.json request.
-    # Legacy qualification must explicitly opt out through the existing setting.
+    # The selector validates the actual client request; it never edits settings.
     $systems = Get-Content -LiteralPath "data/common/systems.json" -Raw | ConvertFrom-Json
+    $wantLadder = $FarWorldRenderer -eq "Ladder"
     if ($systems.render.far_world_ladder.enabled -isnot [bool] -or
-        $systems.render.far_world_ladder.enabled -ne $false) {
-        throw "FarLodHorizon Legacy requires explicit render.far_world_ladder.enabled:false in data/common/systems.json. The default request is Ladder; a refused fallback is not an explicit Legacy request."
+        $systems.render.far_world_ladder.enabled -ne $wantLadder) {
+        throw "FarLodHorizon $FarWorldRenderer requires matching explicit render.far_world_ladder.enabled in data/common/systems.json. A refused fallback cannot qualify."
     }
-    Write-Host "FarLodHorizon selected renderer: $FarWorldRenderer (explicit Legacy opt-out; ladder_checked:false)"
+    Write-Host "FarLodHorizon selected renderer: $FarWorldRenderer"
     $exe = Get-ClientExe
     $runSeconds = [Math]::Max(680, $SmokeSeconds)
 
@@ -3511,7 +3656,7 @@ function Test-FarLodHorizon {
     # boundary-band-coverage assertion is gated to the sea preset).
     $waterBearingPresets = @("mountains", "archipelago")
     $openWaterPresets = @("archipelago")
-    foreach ($preset in @("mountains", "default", "archipelago")) {
+    foreach ($preset in @("mountains", "default", "archipelago", "cave_dense")) {
         $viewDir = "build/$BuildPreset/test-artifacts/runtime/farlod-horizon-$preset"
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $viewDir
         New-Item -ItemType Directory -Force -Path $viewDir | Out-Null
@@ -3531,15 +3676,28 @@ function Test-FarLodHorizon {
         # Runs retained #199 aggregate checks plus the strict station/pose validator.
         $oracleResult = Assert-FarHorizonV2Artifact -Path (Join-Path $viewDir "farlod-horizon-ladder-oracle.json") -Renderer ($FarWorldRenderer.ToLowerInvariant())
         if ($oracle.world_preset -ne $preset) { throw "farlod horizon ($preset) wrong v2 preset" }
-        Assert-FarHorizonLegacyCompatibility -SelectedEvidence $oracleResult
-        $analysisPath = Join-Path $viewDir "farlod-horizon-analysis.json"
-        $analysis = Read-JsonArtifact -Path $analysisPath -Schema "luminumbra.farlod_horizon.v1"
-        Assert-FarLodHorizonStationCoverage -Analysis $analysis -Name "farlod horizon ($preset)"
-        foreach ($counter in @("regions_wanted", "regions_resident", "regions_missing")) {
-            $oracleCount = Get-FarOracleInteger $oracle.legacy.$counter "farlod horizon ($preset) oracle" "legacy.$counter"
-            $analysisCount = Get-FarOracleInteger $analysis.farlod.$counter "farlod horizon ($preset)" "farlod.$counter"
-            if ($oracleCount -ne $analysisCount) {
-                throw "farlod horizon ($preset) oracle legacy.$counter $oracleCount differs from runtime farlod.$counter $analysisCount"
+        if ($wantLadder) {
+            if ($oracleResult.Mode -cne "ladder" -or $oracleResult.LadderChecked -ne $true) {
+                throw "FarLodHorizon wrong-mode: session Ladder evidence required"
+            }
+            foreach ($station in $oracle.stations) {
+                if ($station.snapshot.authority_kind -cne "session") {
+                    throw "FarLodHorizon Ladder requires session authority at every station"
+                }
+            }
+            $analysis = Read-JsonArtifact -Path (Join-Path $viewDir "farlod-horizon-visual.json") -Schema "luminumbra.farlod_horizon.visual.v1"
+            Assert-FarHorizonVisualStations -Analysis $analysis -Oracle $oracle
+        } else {
+            Assert-FarHorizonLegacyCompatibility -SelectedEvidence $oracleResult
+            $analysisPath = Join-Path $viewDir "farlod-horizon-analysis.json"
+            $analysis = Read-JsonArtifact -Path $analysisPath -Schema "luminumbra.farlod_horizon.v1"
+            Assert-FarLodHorizonStationCoverage -Analysis $analysis -Name "farlod horizon ($preset)"
+            foreach ($counter in @("regions_wanted", "regions_resident", "regions_missing")) {
+                $oracleCount = Get-FarOracleInteger $oracle.legacy.$counter "farlod horizon ($preset) oracle" "legacy.$counter"
+                $analysisCount = Get-FarOracleInteger $analysis.farlod.$counter "farlod horizon ($preset)" "farlod.$counter"
+                if ($oracleCount -ne $analysisCount) {
+                    throw "farlod horizon ($preset) oracle legacy.$counter $oracleCount differs from runtime farlod.$counter $analysisCount"
+                }
             }
         }
         $ladderCheckedText = "false"
@@ -3556,21 +3714,23 @@ function Test-FarLodHorizon {
             throw "farlod horizon ($preset) captured $($analysis.aggregates.captured_stations) of $($analysis.aggregates.expected_stations) stations"
         }
 
-        # Retain the aggregate checks alongside the per-station independent
-        # coverage checks above. thresholds.f2_outer_range_m is v1 metadata.
-        if ([int64]$analysis.farlod.regions_missing -gt 0) {
-            throw "farlod horizon ($preset) has $($analysis.farlod.regions_missing) missing wanted far regions after settle"
-        }
-        if ([int64]$analysis.farlod.regions_resident -le 0 -or [int64]$analysis.farlod.regions_wanted -le 0) {
-            throw "farlod horizon ($preset) reports no resident/wanted far regions - the far path did not run"
-        }
-        # Resident byte budget.
-        if ([int64]$analysis.farlod.farlod_resident_bytes -le 0 -or
-            [int64]$analysis.farlod.farlod_resident_bytes -ge [int64]$analysis.thresholds.resident_budget_bytes) {
-            throw "farlod horizon ($preset) resident bytes $($analysis.farlod.farlod_resident_bytes) outside (0, $($analysis.thresholds.resident_budget_bytes))"
-        }
-        if ([int64]$analysis.farlod.far_region_draws -le 0 -or [int64]$analysis.farlod.far_indices_drawn -le 0) {
-            throw "farlod horizon ($preset) drew no far region meshes at capture time"
+        if (-not $wantLadder) {
+            # Retain the aggregate checks alongside the per-station independent
+            # coverage checks above. thresholds.f2_outer_range_m is v1 metadata.
+            if ([int64]$analysis.farlod.regions_missing -gt 0) {
+                throw "farlod horizon ($preset) has $($analysis.farlod.regions_missing) missing wanted far regions after settle"
+            }
+            if ([int64]$analysis.farlod.regions_resident -le 0 -or [int64]$analysis.farlod.regions_wanted -le 0) {
+                throw "farlod horizon ($preset) reports no resident/wanted far regions - the far path did not run"
+            }
+            # Resident byte budget.
+            if ([int64]$analysis.farlod.farlod_resident_bytes -le 0 -or
+                [int64]$analysis.farlod.farlod_resident_bytes -ge [int64]$analysis.thresholds.resident_budget_bytes) {
+                throw "farlod horizon ($preset) resident bytes $($analysis.farlod.farlod_resident_bytes) outside (0, $($analysis.thresholds.resident_budget_bytes))"
+            }
+            if ([int64]$analysis.farlod.far_region_draws -le 0 -or [int64]$analysis.farlod.far_indices_drawn -le 0) {
+                throw "farlod horizon ($preset) drew no far region meshes at capture time"
+            }
         }
 
         # gbuffer GPU delta vs the in-run far-disabled baseline.
@@ -3581,6 +3741,8 @@ function Test-FarLodHorizon {
             if ([double]$analysis.gbuffer.gbuffer_delta_ms -ge [double]$analysis.thresholds.max_gbuffer_delta_ms) {
                 throw "farlod horizon ($preset) gbuffer GPU delta $($analysis.gbuffer.gbuffer_delta_ms) ms exceeds $($analysis.thresholds.max_gbuffer_delta_ms) ms (baseline $($analysis.gbuffer.baseline_gbuffer_gpu_ms), far $($analysis.gbuffer.far_gbuffer_gpu_ms))"
             }
+        } elseif ($wantLadder) {
+            throw "FarLodHorizon Ladder qualification requires GPU timer samples"
         } else {
             Write-Host "farlod horizon ($preset): GPU timers unsupported on this context; gbuffer delta gate not applicable"
         }
@@ -3610,20 +3772,24 @@ function Test-FarLodHorizon {
             }
         }
 
-        # Telemetry surfaces in last-known-runtime.json.
-        $runtimeState = Get-Content (Join-Path $viewDir "last-known-runtime.json") -Raw | ConvertFrom-Json
-        if ($null -eq $runtimeState.farlod -or $null -eq $runtimeState.farlod.farlod_resident_bytes) {
-            throw "farlod horizon ($preset) last-known-runtime.json is missing the farlod telemetry section"
+        if (-not $wantLadder) {
+            # Telemetry surfaces in last-known-runtime.json.
+            $runtimeState = Get-Content (Join-Path $viewDir "last-known-runtime.json") -Raw | ConvertFrom-Json
+            if ($null -eq $runtimeState.farlod -or $null -eq $runtimeState.farlod.farlod_resident_bytes) {
+                throw "farlod horizon ($preset) last-known-runtime.json is missing the farlod telemetry section"
+            }
         }
 
         if (-not $analysis.passed) {
             throw "farlod horizon ($preset) analysis reported failure"
         }
-        Write-Host ("farlod horizon ({0}): wanted={1} resident={2} missing={3} resident_bytes={4} draws={5} indices={6} gbuffer baseline={7}ms far={8}ms delta={9}ms max_sky={10} bands_resolved={11}" -f `
-            $preset, $analysis.farlod.regions_wanted, $analysis.farlod.regions_resident, $analysis.farlod.regions_missing, `
-            $analysis.farlod.farlod_resident_bytes, $analysis.farlod.far_region_draws, $analysis.farlod.far_indices_drawn, `
-            $analysis.gbuffer.baseline_gbuffer_gpu_ms, $analysis.gbuffer.far_gbuffer_gpu_ms, $analysis.gbuffer.gbuffer_delta_ms, `
-            $analysis.aggregates.max_below_horizon_sky_ratio, $analysis.aggregates.bands_resolved)
+        if (-not $wantLadder) {
+            Write-Host ("farlod horizon ({0}): wanted={1} resident={2} missing={3} resident_bytes={4} draws={5} indices={6} gbuffer baseline={7}ms far={8}ms delta={9}ms max_sky={10} bands_resolved={11}" -f `
+                $preset, $analysis.farlod.regions_wanted, $analysis.farlod.regions_resident, $analysis.farlod.regions_missing, `
+                $analysis.farlod.farlod_resident_bytes, $analysis.farlod.far_region_draws, $analysis.farlod.far_indices_drawn, `
+                $analysis.gbuffer.baseline_gbuffer_gpu_ms, $analysis.gbuffer.far_gbuffer_gpu_ms, $analysis.gbuffer.gbuffer_delta_ms, `
+                $analysis.aggregates.max_below_horizon_sky_ratio, $analysis.aggregates.bands_resolved)
+        }
 
         # water-continuity gate. On a water-bearing
         # preset the far path must render a flat water sheet where the live
@@ -3635,6 +3801,9 @@ function Test-FarLodHorizon {
         # skipped. The below-horizon sky-ratio gate above already proves the
         # combined far terrain+water leaves no sky/void band below the horizon.
         $maxWaterDraws = [int]$analysis.far_water.max_water_sheet_draws
+        if ($wantLadder) {
+            $maxWaterDraws = ($oracle.stations | ForEach-Object { $_.snapshot.submitted_water_indices } | Measure-Object -Maximum).Maximum
+        }
         $maxBandWaterRatio = [double]$analysis.aggregates.max_boundary_band_water_ratio
         #  re-derived far-water band FLOOR (open sea). The
         # pre-aerial-perspective classifier passed on a degenerate ~0.013 reading
@@ -4010,7 +4179,14 @@ function Test-PopulatedAsan {
     # so this mode owns its build (it is opt-in, not on the default lane).
     if (-not (Test-Path $serverExe)) {
         Write-Host "PopulatedAsan: building the debug-asan server exe (first run)..."
-        & cmake --preset debug-asan
+        # Enroll only an absent preset binaryDir; CMake strictly checks existing roots.
+        if (-not (Test-Path -LiteralPath $asanBuildDir)) {
+            & python -I -B tools/ci/rmlui_source.py init --root $asanBuildDir
+            if ($LASTEXITCODE -ne 0) { throw "RmlUi workspace initialization failed ($LASTEXITCODE)" }
+        }
+        & python -I -B tools/ci/rmlui_source.py preflight --root $asanBuildDir
+        if ($LASTEXITCODE -ne 0) { throw "RmlUi workspace preflight failed ($LASTEXITCODE)" }
+        & cmake --preset debug-asan "-DPython3_EXECUTABLE=$(& python -I -B -c 'import sys; print(sys.executable)')"
         if ($LASTEXITCODE -ne 0) {
             throw "PopulatedAsan: cmake --preset debug-asan configure failed (exit $LASTEXITCODE)"
         }
@@ -5250,7 +5426,14 @@ function Test-SimOptLevelParity {
     if ($env:PATH -notlike "$ucrt*") { $env:PATH = "$ucrt;$env:PATH" }
     try {
         Write-Host "sim-opt-parity: configuring + building $parityPreset (GameSession.cpp @ -)..."
-        & cmake --preset $parityPreset
+        # Enroll only an absent preset binaryDir; CMake strictly checks existing roots.
+        if (-not (Test-Path -LiteralPath $parityDir)) {
+            & python -I -B tools/ci/rmlui_source.py init --root $parityDir
+            if ($LASTEXITCODE -ne 0) { throw "RmlUi workspace initialization failed ($LASTEXITCODE)" }
+        }
+        & python -I -B tools/ci/rmlui_source.py preflight --root $parityDir
+        if ($LASTEXITCODE -ne 0) { throw "RmlUi workspace preflight failed ($LASTEXITCODE)" }
+        & cmake --preset $parityPreset "-DPython3_EXECUTABLE=$(& python -I -B -c 'import sys; print(sys.executable)')"
         if ($LASTEXITCODE -ne 0) { throw "sim-opt-parity: cmake configure ($parityPreset) failed ($LASTEXITCODE)" }
         & cmake --build --preset $parityPreset --target luminumbra_server_app
         if ($LASTEXITCODE -ne 0) {
@@ -6869,8 +7052,8 @@ function Test-ProfilerDeterminismNeutral {
     # three invariants that keep it neutral, failing listing EVERY breach, not just the
     # first:
     #   1. cmake/tracy.cmake declares option(LUMINUMBRA_ENABLE_TRACY...) default OFF.
-    #   2. core/Profiler.h has the #else no-op branch (macros -> ((void)0)) -- the shim
-    #      is not hard-wired active.
+    #   2. core/Profiler.h gates all Tracy code; disabled events expand to nothing,
+    #      while lock/wait wrappers preserve only the original operation.
     #   3. no production TU #defines LUMINUMBRA_ENABLE_TRACY (only CMake may, when ON).
     $repo = (Get-Location).Path
     $violations = New-Object System.Collections.Generic.List[string]
@@ -6891,17 +7074,50 @@ function Test-ProfilerDeterminismNeutral {
         }
     }
 
-    # 2. Profiler.h no-op #else branch.
+    # 2. Check the complete disabled branch, not a no-op token elsewhere in the file.
     $shim = Join-Path $repo "src/luminumbra_common/core/Profiler.h"
     if (-not (Test-Path $shim)) {
         $violations.Add("src/luminumbra_common/core/Profiler.h: MISSING (the profiler shim)")
     } else {
         $shimTxt = Get-Content $shim -Raw
-        if ($shimTxt -notmatch '#else') {
-            $violations.Add("Profiler.h: no #else branch -- the shim must define no-op macros when LUMINUMBRA_ENABLE_TRACY is undefined")
-        }
-        if ($shimTxt -notmatch '\(\(void\)0\)') {
-            $violations.Add("Profiler.h: no ((void)0) expansion found -- the disabled macros must emit nothing")
+        $commentPattern = '(?s)/\*.*?\*/|//[^\r\n]*'
+        $shimCode = [regex]::Replace($shimTxt, $commentPattern, '')
+        # Anchor the whole header so includes or symbols outside the opt-in gate fail.
+        # The enabled branch has no nested conditionals; reject them rather than
+        # accidentally selecting an unrelated #else. Accept both LF and CRLF.
+        $shimPattern = '(?ms)\A\s*#pragma[ \t]+once\s+#if[ \t]+defined\(LUMINUMBRA_ENABLE_TRACY\)[ \t]*\r?\n(?<enabled>.*?)^#else[ \t]*\r?\n(?<disabled>.*?)^#endif[ \t\r\n]*\z'
+        $enabledDirectivePattern = '(?m)^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|else|endif)\b'
+        $shimMatch = [regex]::Match($shimCode, $shimPattern)
+        if (-not $shimMatch.Success -or
+            [regex]::IsMatch($shimMatch.Groups['enabled'].Value, $enabledDirectivePattern)) {
+            $violations.Add("Profiler.h: expected one complete LUMINUMBRA_ENABLE_TRACY conditional with no code outside it")
+        } else {
+            # Exact definitions also reject evaluated arguments, continuations,
+            # extra directives/includes, duplicate macros and emitted declarations.
+            $disabledDefinitions = @(
+                '#define LUMIN_PROFILE_FRAME()',
+                '#define LUMIN_PROFILE_FRAME_N(name)',
+                '#define LUMIN_PROFILE_ZONE()',
+                '#define LUMIN_PROFILE_ZONE_N(name)',
+                '#define LUMIN_PROFILE_PLOT(name, val)',
+                '#define LUMIN_PROFILE_MSG(txt, size)',
+                '#define LUMIN_PROFILE_THREAD(name)',
+                '#define LUMIN_PROFILE_LOCK(type, variable, mutex, name) type variable(mutex)',
+                '#define LUMIN_PROFILE_WAIT(name, ...) (__VA_ARGS__)'
+            )
+            $seenDefinitions = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($line in ($shimMatch.Groups['disabled'].Value -split '\r?\n')) {
+                $definition = $line.Trim()
+                if ($definition.Length -eq 0) { continue }
+                if ($definition -cnotin $disabledDefinitions -or -not $seenDefinitions.Add($definition)) {
+                    $violations.Add("Profiler.h: unexpected disabled code: $definition")
+                }
+            }
+            foreach ($definition in $disabledDefinitions) {
+                if (-not $seenDefinitions.Contains($definition)) {
+                    $violations.Add("Profiler.h: missing disabled definition: $definition")
+                }
+            }
         }
     }
 

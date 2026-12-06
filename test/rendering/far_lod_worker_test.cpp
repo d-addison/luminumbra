@@ -7,6 +7,8 @@
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/FarLodSystem.h"
 #include "luminumbra_client/rendering/Shader.h"
+#include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #define GLFW_INCLUDE_NONE
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -18,8 +20,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -113,7 +117,7 @@ std::vector<PlaneSegmentBits> SharedPlaneSegments(const FarLodRegionMesh& mesh,
             indices[2] >= mesh.vertices.size()) {
             continue;
         }
-        for (int edge = 0; edge < 3; ++edge) {
+        for (std::size_t edge = 0; edge < 3; ++edge) {
             const VoxelVertex& a = mesh.vertices[indices[edge]];
             const VoxelVertex& b = mesh.vertices[indices[(edge + 1) % 3]];
             // A region mesh is closed on one side of this exact sample plane,
@@ -137,56 +141,6 @@ std::vector<PlaneSegmentBits> SharedPlaneSegments(const FarLodRegionMesh& mesh,
     }
     std::sort(segments.begin(), segments.end());
     return segments;
-}
-
-std::size_t CountIndexedWorldVertex(const FarLodRegionMesh& mesh,
-                                    int region_x,
-                                    int region_z,
-                                    float world_x,
-                                    float world_y,
-                                    float world_z,
-                                    u32 material) {
-    const float local_x = world_x - static_cast<float>(region_x * kFarLodRegionSizeMeters);
-    const float local_z = world_z - static_cast<float>(region_z * kFarLodRegionSizeMeters);
-    std::set<u32> matches;
-    for (const u32 index : mesh.indices) {
-        if (index >= mesh.vertices.size())
-            continue;
-        const VoxelVertex& vertex = mesh.vertices[index];
-        if (vertex.position.x == local_x && vertex.position.y == world_y &&
-            vertex.position.z == local_z && vertex.material_id == material) {
-            matches.insert(index);
-        }
-    }
-    return matches.size();
-}
-
-std::size_t CountIndexedWorldPosition(const FarLodRegionMesh& mesh,
-                                      int region_x,
-                                      int region_z,
-                                      float world_x,
-                                      float world_y,
-                                      float world_z) {
-    const float local_x = world_x - static_cast<float>(region_x * kFarLodRegionSizeMeters);
-    const float local_z = world_z - static_cast<float>(region_z * kFarLodRegionSizeMeters);
-    std::set<u32> matches;
-    for (const u32 index : mesh.indices) {
-        if (index >= mesh.vertices.size())
-            continue;
-        const VoxelVertex& vertex = mesh.vertices[index];
-        if (vertex.position.x == local_x && vertex.position.y == world_y &&
-            vertex.position.z == local_z) {
-            matches.insert(index);
-        }
-    }
-    return matches.size();
-}
-
-bool PlaneSegmentsContainHeight(const std::vector<PlaneSegmentBits>& segments, float world_y) {
-    const u32 height_bits = std::bit_cast<u32>(world_y);
-    return std::any_of(segments.begin(), segments.end(), [&](const auto& segment) {
-        return segment[0][1] == height_bits || segment[1][1] == height_bits;
-    });
 }
 
 struct CrossRegionBuildResult {
@@ -222,27 +176,6 @@ bool SetPlanarAuthority(Chunk& chunk, float surface_y, u8 material) {
                                           static_cast<std::size_t>(y) * side +
                                           static_cast<std::size_t>(z) * side * side;
                 chunk.sdf_data[index] = static_cast<float>(y) - surface_y;
-            }
-        }
-    }
-    chunk.mark_voxel_data_dirty();
-    return true;
-}
-
-bool SetBoundaryRampedAuthority(Chunk& chunk, float shared_face_y, float interior_y, u8 material) {
-    const int side = CHUNK_SIZE_X + 1;
-    const std::size_t expected_samples = static_cast<std::size_t>(side) * side * side;
-    if (chunk.sdf_data.size() != expected_samples)
-        return false;
-    chunk.material_data.assign(expected_samples, material);
-    for (int z = 0; z <= CHUNK_SIZE_Z; ++z) {
-        for (int y = 0; y <= CHUNK_SIZE_Y; ++y) {
-            for (int x = 0; x <= CHUNK_SIZE_X; ++x) {
-                const float surface = x == 0 ? shared_face_y : interior_y;
-                const std::size_t index = static_cast<std::size_t>(x) +
-                                          static_cast<std::size_t>(y) * side +
-                                          static_cast<std::size_t>(z) * side * side;
-                chunk.sdf_data[index] = static_cast<float>(y) - surface;
             }
         }
     }
@@ -396,6 +329,7 @@ TEST(FarLodWorker, AuthoritativeCaptureBuildsPersistsAndStales) {
         }
     }
     chunk->mark_voxel_data_dirty();
+    chunk->set_water_authority(); // Water ownership must not hide edited terrain.
     ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
     const auto snapshot = world.capture_far_lod_sdf_snapshot(0, 0);
     ASSERT_TRUE(snapshot);
@@ -465,8 +399,10 @@ TEST(FarLodWorker, ParamsRebasePreservesAuthorityAndRegeneratesBackground) {
         static_cast<std::size_t>(old_authority - old_outcome.tile.sdf_bricks.begin());
     const std::size_t samples = FarLodSdfBrickSampleCount(FarLodTier::F1);
     const std::vector<i16> old_density(
-        old_outcome.tile.sdf_density_q.begin() + old_authority_index * samples,
-        old_outcome.tile.sdf_density_q.begin() + (old_authority_index + 1u) * samples);
+        old_outcome.tile.sdf_density_q.begin() +
+            static_cast<std::ptrdiff_t>(old_authority_index * samples),
+        old_outcome.tile.sdf_density_q.begin() +
+            static_cast<std::ptrdiff_t>((old_authority_index + 1u) * samples));
 
     TerrainGenParams new_params = old_params;
     new_params.height_offset = 24.0f;
@@ -495,8 +431,10 @@ TEST(FarLodWorker, ParamsRebasePreservesAuthorityAndRegeneratesBackground) {
     const std::size_t new_authority_index =
         static_cast<std::size_t>(new_authority - rebased.tile.sdf_bricks.begin());
     const std::vector<i16> new_density(
-        rebased.tile.sdf_density_q.begin() + new_authority_index * samples,
-        rebased.tile.sdf_density_q.begin() + (new_authority_index + 1u) * samples);
+        rebased.tile.sdf_density_q.begin() +
+            static_cast<std::ptrdiff_t>(new_authority_index * samples),
+        rebased.tile.sdf_density_q.begin() +
+            static_cast<std::ptrdiff_t>((new_authority_index + 1u) * samples));
     EXPECT_EQ(new_density, old_density);
 }
 
@@ -1194,6 +1132,57 @@ TEST(FarLodWorker, DurableChunkTruthRepairsOldFarWithoutAStreamedSnapshot) {
     }
 }
 
+TEST(FarLodWorker, HomeTileStreamValidationDoesNotGrowWithDurableOverlayCount) {
+    const TerrainGenParams params = FlatParams();
+    for (const int durable_count : {1, 4}) {
+        SCOPED_TRACE(::testing::Message() << "durable_count=" << durable_count);
+        const TempSaveDir save;
+
+        SHIELD_WorldSystem old_world(nullptr, nullptr, params, 1337);
+        auto old_chunk = std::make_shared<Chunk>(IVec3(5, 0, 5));
+        old_world.GenerateChunkData(*old_chunk, 1);
+        ASSERT_TRUE(SetPlanarAuthority(*old_chunk, 7.0f, 231u));
+        ASSERT_TRUE(old_world.adopt_streamed_chunk(old_chunk));
+        const auto old_snapshot = old_world.capture_far_lod_sdf_snapshot(0, 0);
+        ASSERT_TRUE(old_snapshot);
+        const auto old_home =
+            BuildFarLodWorkerTile(old_world, *old_snapshot, FarLodTier::F1, 0, 0, {});
+        ASSERT_TRUE(old_home.ok) << old_home.error;
+        ASSERT_FALSE(old_home.tile.sdf_bricks.empty());
+        std::vector<std::string> errors;
+        ASSERT_TRUE(FarLodStore(save.path).save_tile(old_home.tile, &errors));
+
+        const SHIELD_WorldSystem generation_world(nullptr, nullptr, params, 1337);
+        WorldStreamingState durable_state;
+        for (int index = 0; index < durable_count; ++index) {
+            auto durable_chunk = std::make_shared<Chunk>(IVec3(12 + index, 0, 12));
+            generation_world.GenerateChunkData(*durable_chunk, 1);
+            ASSERT_TRUE(SetPlanarAuthority(*durable_chunk, 11.0f, 229u));
+            durable_state.insert_chunk(durable_chunk);
+        }
+        const Persistence::WorldSaveService save_service;
+        errors.clear();
+        ASSERT_TRUE(save_service.save_world(durable_state, save.path, &errors));
+        ASSERT_TRUE(errors.empty());
+
+        const SHIELD_WorldSystem recovery_world(nullptr, nullptr, params, 1337);
+        const auto recovery_snapshot = recovery_world.capture_far_lod_sdf_snapshot(0, 0);
+        ASSERT_TRUE(recovery_snapshot);
+        ASSERT_TRUE(recovery_snapshot->entries.empty());
+        const u64 validations_before = FarLodStore::brick_validation_count_for_testing();
+        const auto recovered = BuildFarLodWorkerTile(
+            recovery_world, *recovery_snapshot, FarLodTier::F1, 0, 0, save.path);
+        const u64 validations =
+            FarLodStore::brick_validation_count_for_testing() - validations_before;
+        ASSERT_TRUE(recovered.ok) << recovered.error;
+        EXPECT_EQ(recovered.tile.sdf_bricks.size(),
+                  old_home.tile.sdf_bricks.size() + static_cast<std::size_t>(durable_count));
+        // Decoding the persisted home tile validates it once; every durable
+        // chunk then updates it, and only the first update re-validates it.
+        EXPECT_EQ(validations, 2u);
+    }
+}
+
 TEST(TreeImpostorMaterial, FilteredLeafEdgesPreserveColorNormalRoughnessAndOcclusion) {
     if (!glfwInit())
         GTEST_SKIP() << "glfwInit failed";
@@ -1258,7 +1247,7 @@ void main() {
     const std::array<float, 8> albedo{0.2f, 0.4f, 0.05f, 1.0f, 0, 0, 0, 0};
     const std::array<float, 8> normal_surface{0.5f, 0.5f, 0.8f, 0.4f, 0, 0, 0, 0};
     for (int i = 0; i < 2; ++i) {
-        glActiveTexture(GL_TEXTURE0 + i);
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
         glBindTexture(GL_TEXTURE_2D, gl.textures[static_cast<std::size_t>(5 + i)]);
         glTexImage2D(GL_TEXTURE_2D,
                      0,
@@ -1300,7 +1289,7 @@ void main() {
             EXPECT_EQ(color, clear) << "low-coverage gaps must remain empty";
             continue;
         }
-        for (int i = 0; i < 3; ++i)
+        for (std::size_t i = 0; i < 3u; ++i)
             EXPECT_NEAR(color[i], albedo[i], 0.002f);
         EXPECT_NEAR(color[3], 0.8f, 0.002f);
         glReadBuffer(GL_COLOR_ATTACHMENT1);
@@ -1358,6 +1347,9 @@ void main() { color = vec4(1); }
     SHIELD_WorldSystem world(nullptr, nullptr, FlatParams(), 1337);
     FarLodSystem far;
     far.attach_job_system(&jobs);
+    // Exercise camera-region ownership without a distant-tier upload backlog.
+    // The full-horizon byte/count admission policy has its own FIFO regressions.
+    far.set_horizon(FarLodSystem::kF1OuterRangeMeters, FarLodSystem::kF1OuterRangeMeters + 50.0f);
     const glm::vec3 camera(256, 1200, 256);
     for (int frame = 0; frame < 12; ++frame) {
         far.update(world, camera);
@@ -1365,6 +1357,21 @@ void main() { color = vec4(1); }
         }}));
     }
     ASSERT_GT(far.stats().regions_resident, 0u);
+    // The orbit camera is farther than the outer clip from this resident terrain.
+    const glm::vec3 preview_tree(camera.x, 12, camera.z);
+    ASSERT_GT(glm::length(preview_tree - camera), far.outer_clip_m());
+    EXPECT_FALSE(far.terrain_resident_at(preview_tree));
+    far.set_preview_anchor(preview_tree, 0.0f);
+    EXPECT_TRUE(far.terrain_resident_at(preview_tree));
+    EXPECT_FALSE(far.terrain_resident_at(preview_tree + glm::vec3(4000, 0, 0)));
+    EXPECT_FALSE(far.terrain_resident_at({0, std::numeric_limits<float>::infinity(), 0}));
+    far.set_enabled(false);
+    EXPECT_FALSE(far.terrain_resident_at(preview_tree));
+    far.set_enabled(true);
+    far.set_preview_anchor(preview_tree, 1.0f);
+    EXPECT_FALSE(far.terrain_resident_at(preview_tree));
+    far.clear_preview_anchor();
+    EXPECT_FALSE(far.terrain_resident_at(preview_tree));
     shader.use();
     const auto view = glm::lookAt(camera, camera - glm::vec3(0, 1, 0), glm::vec3(0, 0, -1));
     shader.setMat4("view", view);
@@ -1386,10 +1393,37 @@ void main() { color = vec4(1); }
     // resident regions cannot fill a missing centre tile from this camera.
     for (int y : {16, 32, 48})
         for (int x : {16, 32, 48})
-            EXPECT_EQ(pixels[(y * 64 + x) * 4], 255) << "missing ground at " << x << "," << y;
+            EXPECT_EQ(pixels[static_cast<std::size_t>((y * 64 + x) * 4)], 255)
+                << "missing ground at " << x << "," << y;
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     far.shutdown();
     jobs.shutdown();
+}
+
+void ExpectFarPropResidency(FarLodSystem& far, const glm::vec3& camera, float surface_height) {
+    const glm::vec3 far_prop(camera.x + 300.0f, surface_height, camera.z);
+    EXPECT_TRUE(far.terrain_resident_at(far_prop));
+    EXPECT_FALSE(far.terrain_resident_at(glm::vec3(camera.x, surface_height, camera.z)));
+    EXPECT_FALSE(far.terrain_resident_at(far_prop + glm::vec3(4000, 0, 0)));
+    far.set_enabled(false);
+    EXPECT_FALSE(far.terrain_resident_at(far_prop));
+    far.set_enabled(true);
+    far.set_preview_anchor(far_prop, 1.0f);
+    EXPECT_FALSE(far.terrain_resident_at(far_prop));
+    far.set_preview_anchor(far_prop, 0.0f);
+    EXPECT_TRUE(far.terrain_resident_at(far_prop));
+    far.clear_preview_anchor();
+}
+
+TEST(FarLodWorker, FarPropsRequireResidentTerrainAndFinitePositions) {
+    FarLodSystem far;
+    for (const glm::vec3 position : {glm::vec3(300, 12, 0),
+                                     glm::vec3(-300, 12, -1),
+                                     glm::vec3(std::numeric_limits<float>::infinity(), 0, 0),
+                                     glm::vec3(0, std::numeric_limits<float>::quiet_NaN(), 0),
+                                     glm::vec3(0, 0, std::numeric_limits<float>::max())}) {
+        EXPECT_FALSE(far.terrain_resident_at(position));
+    }
 }
 
 // Uses the production vertex and fragment shaders, the real region scheduler,
@@ -1462,7 +1496,7 @@ TEST(FarLodWorker, CameraRegionCoveragePreservesLiveTerrainAndWaterOwnership) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glGenTextures(1, &gl.array);
     for (int unit = 1; unit <= 6; ++unit) {
-        glActiveTexture(GL_TEXTURE0 + unit);
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
         glBindTexture(GL_TEXTURE_2D_ARRAY, gl.array);
     }
     const std::array<unsigned char, 4> texel{128, 128, 255, 255};
@@ -1529,6 +1563,10 @@ TEST(FarLodWorker, CameraRegionCoveragePreservesLiveTerrainAndWaterOwnership) {
         SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
         FarLodSystem far;
         far.attach_job_system(&jobs);
+        // Keep all nine neighbouring regions, including boundary crossings,
+        // while isolating ownership from the full-horizon FIFO upload budget.
+        far.set_horizon(FarLodSystem::kF1OuterRangeMeters,
+                        FarLodSystem::kF1OuterRangeMeters + 50.0f);
         far.set_coverage_diagnostics_enabled(true);
         const glm::mat4 projection =
             ReversedZPerspective(glm::radians(45.0f), 2.0f, NEAR_PLANE, FAR_PLANE);
@@ -1561,7 +1599,10 @@ TEST(FarLodWorker, CameraRegionCoveragePreservesLiveTerrainAndWaterOwnership) {
                 far.update(world, pose.camera);
                 jobs.wait(jobs.dispatch_batch({[] {
                 }}));
+                // Unrelated authority changes must not starve terrain and water uploads.
+                world.notify_far_lod_authority_changed(IVec3(10000, 0, 10000));
             }
+            ExpectFarPropResidency(far, pose.camera, surface_height);
             const int rx = static_cast<int>(std::floor(pose.camera.x / 512.0f));
             const int rz = static_cast<int>(std::floor(pose.camera.z / 512.0f));
             const auto camera_row = [&]() -> const FarLodSystem::RegionCoverage* {
@@ -1713,4 +1754,39 @@ TEST(FarLodWorker, DefaultCaveStreamsEveryNeighbouringMesh) {
         }
     }
     jobs.shutdown();
+}
+
+TEST(FarLodWorker, MissingOrInvalidImmutableAuthorityPayloadIsRejected) {
+    const SHIELD_WorldSystem world(nullptr, nullptr, FlatParams(), 1337);
+    Systems::FarLodSdfSnapshot snapshot;
+    snapshot.params_hash = ComputeTerrainParamsHash(world.get_params(), world.get_seed());
+    snapshot.entries.push_back(FarLodSdfSnapshotEntry{
+        .coords = IVec3(0, 0, 0),
+        .provenance = ChunkSdfProvenance::LoadedOrEdited,
+        .voxel_revision = 1,
+        .authority_durable = true,
+        .payload = {},
+    });
+    for (const auto tier : {FarLodTier::F1, FarLodTier::F2}) {
+        // Missing payload, empty/partial authoritative lattices and unknown
+        // source kinds must still refuse instead of taking the pristine path.
+        for (int invalid = 0; invalid < 4; ++invalid) {
+            SCOPED_TRACE(::testing::Message()
+                         << "tier=" << static_cast<int>(tier) << " invalid=" << invalid);
+            auto payload = std::make_shared<World::FarLodSdfSnapshot>();
+            payload->coords = IVec3(0, 0, 0);
+            payload->revision = 1u;
+            constexpr std::size_t kSamples = static_cast<std::size_t>(CHUNK_SIZE_X + 1) *
+                                             (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
+            if (invalid >= 2)
+                payload->sdf_data.assign(invalid == 2 ? kSamples - 1u : kSamples, -1.0f);
+            if (invalid == 3)
+                payload->source_kind = static_cast<FarLodBrickSourceKind>(255);
+            snapshot.entries.front().payload = invalid == 0 ? nullptr : payload;
+            const auto outcome = BuildFarLodWorkerTile(world, snapshot, tier, 0, 0, {});
+            EXPECT_FALSE(outcome.ok);
+            EXPECT_FALSE(outcome.error.empty());
+            EXPECT_TRUE(outcome.mesh.vertices.empty());
+        }
+    }
 }

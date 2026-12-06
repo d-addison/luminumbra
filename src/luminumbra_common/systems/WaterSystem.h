@@ -1,15 +1,25 @@
 #pragma once
 #include "../../../include/luminumbra/core/Types.h"
 #include "../core/JobSystem.h"
-#include "entt/entt.hpp"
+#include "../core/WaterAttribution.h"
+#include "entt/entity/registry.hpp"
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Luminumbra {
 class Chunk;
-}
+struct HighWaterSeedInputs;
+} // namespace Luminumbra
+namespace Luminumbra::world {
+class ActiveRegionLedger;
+struct RegionSchedule;
+struct RegionWork;
+} // namespace Luminumbra::world
 namespace Luminumbra::Systems {
 class SHIELD_WorldSystem;
 }
@@ -21,6 +31,10 @@ struct TransformComponent;
 }
 
 namespace Luminumbra::Systems {
+
+namespace RegionalWater {
+struct Plan;
+}
 
 namespace WaterScheduling {
 
@@ -45,6 +59,51 @@ Selection SelectPriorityWindow(std::vector<Candidate> candidates,
                                std::size_t cursor);
 
 } // namespace WaterScheduling
+
+namespace WaterKernels {
+
+// Refuse leaves both integer authority and runtime mirrors unchanged. Saturate retains the
+// legacy solver's depth clamps, saturation sinks and receiver-limited seam transfers.
+enum class OverflowPolicy {
+    Refuse,
+    Saturate
+};
+struct InteriorInputs {
+    bool finite_hydrology = true;
+    std::int32_t rain_mm = 0;
+    std::int32_t evap_mm = 0;
+    const WeatherSystem* weather_rain = nullptr;
+    std::int32_t weather_scale_mm = 0;
+};
+struct Result {
+    bool applied = false;
+    bool saturated = false;
+    bool water_mesh_invalidated = false; // The step reached the water remesh interval.
+    std::int64_t source_mm = 0;
+    std::int64_t sink_mm = 0;
+    std::int64_t depth_before = 0;
+    std::int64_t depth_after = 0;
+    int wet_pairs = 0;
+    std::size_t cells_visited = 0; // Interior cells or seam pairs committed by this call.
+};
+
+// Grids are bounded to 32x32 cells. Invalid shapes refuse before indexing; Refuse also
+// requires complete momentum storage and nonnegative depths. Accounting is per call.
+Result StepInterior(Chunk& chunk,
+                    SHIELD_WorldSystem& shield,
+                    const InteriorInputs& inputs,
+                    OverflowPolicy policy = OverflowPolicy::Refuse);
+// Equal resolution is required. Refuse validates that owner is the neighbor's immediate
+// -X or -Z chunk; Saturate retains the legacy caller's topology selection.
+Result StepSharedFace(Chunk& owner,
+                      Chunk& neighbor,
+                      bool is_x,
+                      OverflowPolicy policy = OverflowPolicy::Refuse);
+// Advances the coalesced remesh cadence after a committed depth change above 1 mm.
+// Returns true when the interval is reached and the water mesh was invalidated.
+bool AdvanceWaterMeshCadence(Chunk& chunk) noexcept;
+
+} // namespace WaterKernels
 
 // Adaptive water grid resolution levels
 enum class WaterDetailLevel {
@@ -73,12 +132,70 @@ public:
 
      * @param registry The main ECS registry.
 
-     * @param active_chunks A map of currently loaded chunks from the SHIELD system.
+     * @param active_chunks Participating admitted chunks, or loaded chunks in legacy mode.
+     * @param deterministic_authority Order admission and resize independently of residency.
 
      */
 
     void update(entt::registry& registry,
-                const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>& active_chunks);
+                const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>& active_chunks,
+                bool deterministic_authority = false);
+
+    // Initializes an exclusively owned generated chunk without stepping water or changing
+    // scheduler state. Optional terrain contains exactly one height per simulation cell.
+    // Incomplete terrain falls back to world generation. Generation workers must hold
+    // the world's sampling scope, as for other world-generation queries.
+    void InitializeGeneratedWater(Chunk& chunk, std::span<const float> terrain = {}) const;
+
+    // Owner-thread meshing work set: one id per changed chunk until publication or
+    // loss of residency/eligibility. Never hashed or persisted. Retaining ids lets
+    // water-only scheduler passes visit changed chunks rather than all residents.
+    // Storage is bounded by pending residents plus distinct changes since the last pass.
+    [[nodiscard]] const std::unordered_set<ChunkID>& mesh_invalidations() const;
+    void retain_mesh_invalidation(ChunkID id);
+    void acknowledge_mesh_invalidation(ChunkID id);
+
+    // Explicit owner-thread execution; the caller supplies only participating residents.
+    // Disabled by default. Streaming updates bind queries only while enabled; fixed-tick
+    // session integration is separate. Refusal preserves every published output.
+    void SetRegionalScheduling(bool enabled) {
+        m_regional_scheduling = enabled;
+    }
+    // Adoption starts a new execution timeline; repeated ticks still refuse within it.
+    void ResetRegionalTimeline();
+    struct RegionalWork {
+        std::uint64_t global_windows = 0, border_windows = 0, allocated_windows = 0;
+        std::uint64_t preparation_cells = 0, water_cells = 0, total_cells = 0;
+        std::int64_t source_mm = 0, sink_mm = 0;
+        // Physical volume in mm * quarter-square-metres, integral at every resolution.
+        std::int64_t volume_before_qmm = 0, volume_after_qmm = 0;
+        std::int64_t preparation_volume_qmm = 0, source_volume_qmm = 0, sink_volume_qmm = 0;
+        std::size_t residents_visited = 0, participants_visited = 0;
+        std::vector<ChunkID> visits;
+        bool operator==(const RegionalWork&) const = default;
+    };
+    [[nodiscard]] const RegionalWork& regional_work() const {
+        return m_regional_work;
+    }
+    // Explicit simulation admission; session integration is separate. The supplied
+    // schedule is authoritative; planning filters it to admitted due owners. Admission uses
+    // at most RegionalWater::kMaxSimulationColumns candidates from
+    // RegionalWater::kMaxSimulationAnchors anchors and
+    // RegionalWater::kMaxSimulationSources explicit sources and generated crests combined;
+    // only funded columns may read committed payloads or generate terrain.
+    // Parking pressure defers the whole call without publishing accounting.
+    void UpdateRegionalFromSimulation(entt::registry& registry,
+                                      std::span<const Vec3> anchors,
+                                      world::ActiveRegionLedger& ledger,
+                                      const world::RegionSchedule& schedule,
+                                      std::vector<world::RegionWork>& completed,
+                                      std::uint64_t cell_budget = 4096);
+    void UpdateRegional(entt::registry& registry,
+                        std::span<const std::shared_ptr<Chunk>> resident,
+                        world::ActiveRegionLedger& ledger,
+                        const world::RegionSchedule& schedule,
+                        std::vector<world::RegionWork>& completed,
+                        std::uint64_t cell_budget = 4096);
 
     /**
      * @brief Sets the ECS entity whose TransformComponent drives camera-relative water LOD.
@@ -123,8 +240,12 @@ public:
 
     // TERRAFORM the water bed: adjust water_bed_mm by delta_mm (dig<0 / dam>0) for
     // cells within radius_m of world_pos + wake them; the fixed-point solver then drains/pools for
-    // free. Deterministic (replicate as a command for host==peer). Returns cells edited.
-    int EditTerrainBed(const Vec3& world_pos, std::int32_t delta_mm, float radius_m);
+    // free. Returns cells touched, including saturated beds. An explicit owner map is
+    // borrowed for this call only; omission uses the most recent update's map.
+    int EditTerrainBed(const Vec3& world_pos,
+                       std::int32_t delta_mm,
+                       float radius_m,
+                       const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>* chunks = nullptr);
 
     //  FINITE HYDROLOGY: configure the conserved-water cycle. finite=true removes the perpetual
     // river source (water becomes finite/drainable); rain_mm_per_tick adds uniform rainfall (the
@@ -173,12 +294,20 @@ public:
     // advances each awake chunk's ticks_below_threshold only once per rotation — with ~2900
     // awake chunks that is one sleep-counter step per ~45 ticks, x120 needed, >> any sane
     // settle cap (measured: the loaded heavy-oracle session exits its 400-cap with ALL 5433
-    // water chunks still awake). Boot mode lifts BOTH caps (init ALL pending in parallel,
+    // water chunks still awake). Boot mode lifts BOTH caps (init ALL pending in order,
     // sim ALL awake chunks) so settle converges; loading-phase wall time is the only cost.
     // Set ONLY around the Boot settle loop — live-play behaviour is byte-identical.
     void SetBootSettleMode(bool on) {
         m_boot_settle_mode = on;
     }
+
+    // Owner-thread boot continuation immediately after update of this same chunk map.
+    // Registry/residency must stay fixed until return.
+    // Refusal changes nothing. Wall-clock timings retain only work actually executed.
+    bool
+    TryContinueSleepingBootPasses(entt::registry& registry,
+                                  const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>& chunks,
+                                  std::uint64_t skipped);
 
     // gated High-resolution water (sim.water_high_res). The session owner calls
     // this ONCE at construction, BEFORE the first update() — never mid-run: the hashed
@@ -192,7 +321,8 @@ public:
         return m_sim_resolution;
     }
 
-    // boot-time save-migration pass: resize EVERY loaded water chunk to the session
+    // Legacy boot-time save-migration pass; regional scheduling defers all resizing
+    // to funded preparation. Resize every loaded legacy water chunk to the session
     // resolution in one call, bypassing MAX_WATER_RESIZES_PER_TICK (that cap bounds
     // LIVE frame cost; a loaded world whose saved resolution mismatches the session
     // flag would otherwise converge at 1 chunk/tick while the seam pass — which
@@ -220,7 +350,11 @@ public:
     // RUNTIME TELEMETRY ONLY (never hashed, never persisted), the DbgStreamTimings
     // pattern from SHIELD_WorldSystem. Localizes where the per-tick water budget goes.
     struct DbgWaterTimings {
-        double init = 0.0;        // adaptive-resize scan/apply + first-time grid seeding
+        double init = 0.0; // adaptive-resize scan/apply + first-time grid seeding
+        // Finer init subzones are populated only inside opt-in frame attribution.
+        double selection = 0.0;
+        double seed_inputs = 0.0;
+        double initialization = 0.0;
         double sim = 0.0;         // per-chunk fixed-point kernel (StepChunkWaterFixed)
         double seam = 0.0;        // cross-chunk owner-edge shared-flux pass
         double bookkeeping = 0.0; // sources, wake/sleep scans, window selection, mass telemetry
@@ -228,17 +362,32 @@ public:
     [[nodiscard]] const DbgWaterTimings& dbg_water_timings() const {
         return m_dbg_water;
     }
+    // Latest-update work counters, never hashed or persisted.
+    [[nodiscard]] const WaterAttribution::Frame& dbg_seed_attribution() const {
+        return m_seed_attribution;
+    }
 
     // The sim-window cursor is EVOLUTION-RELEVANT state whenever more chunks are awake than the
     // derived window. At Medium it retains the historical flat rotation byte-for-byte. At High it
     // drives the fair-share portion of the deterministic activity-priority budget. It stays in
     // sorted CHUNK-INDEX space and is persisted as world_info.json waterSimCursor, so a loaded
-    // session resumes the same selection sequence from the same water state. Not itself hashed.
+    // session resumes the same selection sequence from the same water state. Nonzero cursors
+    // participate in the authoritative world hash and the water checkpoint.
     [[nodiscard]] std::size_t GetSimWindowCursor() const {
         return m_water_sim_cursor;
     }
     void SetSimWindowCursor(std::size_t cursor) {
         m_water_sim_cursor = cursor;
+    }
+
+    // Discard derived selection data after replacing a world snapshot.
+    void ResetActivityCache() {
+        m_water_activity_cache.clear();
+    }
+
+    // Diagnostic: candidates visited during the latest grid preparation pass.
+    [[nodiscard]] std::size_t grid_candidates_visited_last_update() const {
+        return m_grid_candidates_visited_last_update;
     }
 
     // --- Adaptive Water Grid System ---
@@ -258,16 +407,36 @@ public:
      * @param chunk The chunk to resize
      * @param new_level The new detail level
      */
-    void ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level);
+    // False leaves the chunk unchanged; incomplete grids remain ineligible for
+    // simulation, seams and external water edits until valid state is supplied.
+    bool ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level);
 
 private:
+    void ExecuteRegionalPlan(const RegionalWater::Plan& plan,
+                             std::span<const std::shared_ptr<Chunk>> participants,
+                             world::ActiveRegionLedger& ledger,
+                             std::uint64_t tick,
+                             std::vector<world::RegionWork>& completed,
+                             std::size_t source_count);
     // (water performance contract) The float render-mirror sim (dispatch_simulation_jobs /
     // simulate_chunk_water + its WaterChunkSnapshot/Output/Neighbors structs) was DEAD CODE — zero
     // callers; the live path is the integer  StepChunkWaterFixed. Removed.
     Vec3 get_camera_position(entt::registry& registry) const;
+    void inject_water_sources(entt::registry& registry, bool deterministic_authority);
 
+    std::vector<std::shared_ptr<HighWaterSeedInputs>>
+    prepare_high_water_seed_inputs(std::span<Chunk* const> to_init,
+                                   bool defer_fallback,
+                                   std::span<const std::vector<float>> terrain);
+    void initialize_water_chunks(std::span<Chunk* const> to_init, bool deterministic_authority);
+    void seed_chunk_water(Chunk* chunk,
+                          std::span<const float> terrain,
+                          const HighWaterSeedInputs* inputs) const;
+
+    bool m_regional_scheduling = false;
+    std::optional<std::uint64_t> m_last_regional_tick;
+    RegionalWork m_regional_work;
     JobSystem* m_job_system;
-
     SHIELD_WorldSystem* m_shield_system;
 
     // Holds a read-only pointer to the main chunk map from SHIELD_WorldSystem.
@@ -289,6 +458,7 @@ private:
     std::int64_t m_debug_sources_seen = 0;
     std::int64_t m_debug_source_injected_mm = 0;
     std::uint64_t m_water_epoch = 0; //  (see water_epoch())
+    std::unordered_set<ChunkID> m_mesh_invalidations;
 
     // boot-settle mode (see SetBootSettleMode). Lifts the init/sim caps during Boot.
     bool m_boot_settle_mode = false;
@@ -351,7 +521,9 @@ private:
     std::size_t m_dbg_awake_water_chunks = 0; // see dbg_awake_water_chunks()
     std::size_t m_dbg_cells_simmed = 0;       // see dbg_cells_simmed()
     std::size_t m_cells_stepped_last_update = 0;
+    std::size_t m_grid_candidates_visited_last_update = 0;
     DbgWaterTimings m_dbg_water; // sub-phase telemetry (see dbg_water_timings())
+    WaterAttribution::Frame m_seed_attribution{};
 
     std::size_t m_water_sim_cursor = 0;
     // Derived acceleration structure only: entries are reconstructed from persisted integer water

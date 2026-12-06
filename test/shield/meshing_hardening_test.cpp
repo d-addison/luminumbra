@@ -2,8 +2,8 @@
 // =====================================================================================
 // ADVERSARIAL meshing + worldgen determinism hardening gate.
 //
-// Hunts the bugs the happy-path meshing tests (test_meshing_determinism.cpp,
-// test_world_generation.cpp) MISS: re-mesh byte drift, per-vertex normal ULP
+// Hunts the bugs the happy-path meshing tests (meshing_determinism_test.cpp,
+// world_generation_test.cpp) MISS: re-mesh byte drift, per-vertex normal ULP
 // drift from non-canonical accumulation order, chunk-seam field/mesh
 // discontinuity, LOD "re-roll" instead of deterministic reduction, generation
 // order leakage (hidden global/static state), and degenerate-input crashes /
@@ -24,13 +24,21 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <future>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 
+#include "core/JobSystem.h"
+#include "entt/entity/fwd.hpp"
+#include "systems/PhysicsSystem.h"
 #include "systems/SHIELD_WorldSystem.h"
+#include "systems/WaterSystem.h"
 #include "world/Chunk.h"
 #include "world/MarchingCubes.h"
 
@@ -406,8 +414,8 @@ TEST(MeshingHardening, HeightmapSeamContinuityAcrossXBoundary) {
 
     const int hm_stride = CHUNK_SIZE_X + 1;
     for (int z = 0; z < hm_stride; ++z) {
-        const f32 a = left.heightmap_data[CHUNK_SIZE_X + z * hm_stride];
-        const f32 b = right.heightmap_data[0 + z * hm_stride];
+        const f32 a = left.heightmap_data[static_cast<std::size_t>(CHUNK_SIZE_X + z * hm_stride)];
+        const f32 b = right.heightmap_data[static_cast<std::size_t>(z * hm_stride)];
         EXPECT_FLOAT_EQ(a, b) << "heightmap seam mismatch at z=" << z;
     }
 }
@@ -683,6 +691,124 @@ TEST(MeshingHardening, FlatSurfaceWindingAndNormalsConsistentlyUp) {
     }
 }
 
+// A planar surface exactly on the chunk boundary: density = world_y - 16 gives
+// the lower chunk (y 0..16) only negative samples plus a zero top layer, and the
+// upper chunk (y 16..32) a zero bottom layer plus positive samples. Cell
+// classification treats zero as air, so the lower chunk owns the surface and the
+// upper chunk has no solid sample. The mesher must not discard the lower lattice
+// for lacking a strictly positive sample: that leaves a hole in the terrain.
+TEST(MeshingHardening, BoundaryAlignedPlaneIsMeshedByExactlyOneChunk) {
+    SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+    constexpr float kBoundaryY = static_cast<float>(CHUNK_SIZE_Y);
+    const auto fill_plane = [&](Chunk& chunk) {
+        chunk.sdf_data.resize(static_cast<std::size_t>(kLat) * kLat * kLat);
+        const float base_y = static_cast<float>(chunk.get_coords().y * CHUNK_SIZE_Y);
+        for (int z = 0; z < kLat; ++z) {
+            for (int y = 0; y < kLat; ++y) {
+                for (int x = 0; x < kLat; ++x) {
+                    chunk.sdf_data[SdfIndex(x, y, z)] = base_y + static_cast<float>(y) - kBoundaryY;
+                }
+            }
+        }
+    };
+
+    for (const int step : {1, 2, 4}) {
+        Chunk lower(IVec3(0, 0, 0));
+        Chunk upper(IVec3(0, 1, 0));
+        fill_plane(lower);
+        fill_plane(upper);
+        World::MarchingCubes::PolygoniseTerrain(world, lower, 0.0f, step);
+        World::MarchingCubes::PolygoniseTerrain(world, upper, 0.0f, step);
+
+        // The upper chunk has no solid sample, so it can emit nothing.
+        EXPECT_TRUE(upper.mesh_vertices.empty()) << "step " << step;
+        EXPECT_TRUE(upper.mesh_indices.empty()) << "step " << step;
+
+        // The lower chunk must cover the whole footprint at the boundary plane.
+        ASSERT_FALSE(lower.mesh_vertices.empty()) << "boundary plane dropped, step " << step;
+        ASSERT_FALSE(lower.mesh_indices.empty()) << "boundary plane dropped, step " << step;
+        const std::size_t cells_per_axis = static_cast<std::size_t>(CHUNK_SIZE_X / step);
+        EXPECT_EQ(lower.mesh_indices.size(), cells_per_axis * cells_per_axis * 2u * 3u)
+            << "step " << step;
+
+        float covered_area = 0.0f;
+        for (const auto& vertex : lower.mesh_vertices) {
+            EXPECT_FLOAT_EQ(vertex.position.y, kBoundaryY) << "step " << step;
+        }
+        for (std::size_t i = 0; i < lower.mesh_indices.size(); i += 3) {
+            const Vec3 a = lower.mesh_vertices[lower.mesh_indices[i]].position;
+            const Vec3 b = lower.mesh_vertices[lower.mesh_indices[i + 1]].position;
+            const Vec3 c = lower.mesh_vertices[lower.mesh_indices[i + 2]].position;
+            const Vec3 face = glm::cross(b - a, c - a);
+            EXPECT_GT(face.y, 0.0f) << "inverted boundary triangle, step " << step;
+            covered_area += 0.5f * glm::length(face);
+        }
+        EXPECT_FLOAT_EQ(covered_area, static_cast<float>(CHUNK_SIZE_X * CHUNK_SIZE_Z))
+            << "boundary plane has a hole, step " << step;
+    }
+}
+
+// A lattice whose every sample equals the isolevel has no solid sample and no
+// crossing: it stays empty, so the air-side fix does not invent a surface.
+TEST(MeshingHardening, AllIsolevelSDFMeshesEmpty) {
+    SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+    Chunk chunk(IVec3(0, 0, 0));
+    chunk.sdf_data.assign(static_cast<std::size_t>(kLat) * kLat * kLat, 0.0f);
+    World::MarchingCubes::PolygoniseTerrain(world, chunk, 0.0f, 1);
+    EXPECT_TRUE(chunk.mesh_vertices.empty());
+    EXPECT_TRUE(chunk.mesh_indices.empty());
+}
+
+TEST(MeshingHardening, UnequalDisconnectedSurfacesKeepOutwardWindingAndLocalNormals) {
+    SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+    // Opposite solid corners (case 65) and opposite cavities (case 190).
+    // Unequal amplitudes make the cell-average gradient face into one component.
+    for (const int step : {1, 2, 4}) {
+        for (const auto amplitudes : {std::array<float, 2>{1.0f, 10.0f}, {10.0f, 1.0f}}) {
+            for (const float polarity : {1.0f, -1.0f}) {
+                Chunk chunk(IVec3(0));
+                constexpr int side = CHUNK_SIZE_X + 1;
+                chunk.sdf_data.assign(static_cast<std::size_t>(side * side * side), polarity);
+                for (std::size_t component = 0; component < amplitudes.size(); ++component) {
+                    const int coordinate = static_cast<int>(component + 1) * step;
+                    const auto index =
+                        static_cast<std::size_t>(coordinate * (1 + side + side * side));
+                    chunk.sdf_data[index] = -polarity * amplitudes[component];
+                }
+                World::MarchingCubes::PolygoniseTerrain(world, chunk, 0.0f, step);
+                ASSERT_EQ(chunk.mesh_indices.size(), 48u);
+                const auto density = [&](const Vec3& position) {
+                    const auto tent = [&](float center) {
+                        const Vec3 weight =
+                            glm::max(Vec3(0.0f), Vec3(1.0f) - glm::abs(position - Vec3(center)));
+                        return weight.x * weight.y * weight.z;
+                    };
+                    return polarity * (1.0f - (1.0f + amplitudes[0]) * tent(1.0f) -
+                                       (1.0f + amplitudes[1]) * tent(2.0f));
+                };
+                for (std::size_t i = 0; i < chunk.mesh_indices.size(); i += 3) {
+                    const Vec3 a = chunk.mesh_vertices[chunk.mesh_indices[i]].position /
+                                   static_cast<float>(step);
+                    const Vec3 b = chunk.mesh_vertices[chunk.mesh_indices[i + 1]].position /
+                                   static_cast<float>(step);
+                    const Vec3 c = chunk.mesh_vertices[chunk.mesh_indices[i + 2]].position /
+                                   static_cast<float>(step);
+                    const Vec3 face = glm::cross(b - a, c - a);
+                    ASSERT_GT(glm::dot(face, face), 0.0f);
+                    const Vec3 center = (a + b + c) / 3.0f;
+                    const Vec3 offset = glm::normalize(face) * 0.001f;
+                    EXPECT_GT(density(center + offset), density(center - offset));
+                }
+                for (const auto& vertex : chunk.mesh_vertices) {
+                    const Vec3 position = vertex.position / static_cast<float>(step);
+                    const Vec3 offset = vertex.normal * 0.001f;
+                    EXPECT_GT(density(position + offset), density(position - offset));
+                }
+            }
+        }
+    }
+}
+
 // Material ids on a meshed terrain surface must never be Air or Water (those are
 // non-rendering); a stray Air vertex is a G-buffer artefact. (Same contract as
 // the sibling, re-asserted across the cave preset which exercises the fallback
@@ -942,4 +1068,1386 @@ TEST(StreamingHardening, MalformedSdfChunkRegeneratesByteIdenticalToFresh) {
         << "regenerated SDF must be byte-identical to fresh generation";
     EXPECT_EQ(HashVec(chunk.mesh_vertices), HashVec(fresh.vertices));
     EXPECT_EQ(HashVec(chunk.mesh_indices), HashVec(fresh.indices));
+}
+
+namespace {
+// Occupy the sole worker before dispatch, with release guaranteed on assertion
+// failure before the world's destructor drains its jobs. No sleep or timing
+// determines whether the mesh input predates the edit.
+class PausedMeshWorker {
+public:
+    explicit PausedMeshWorker(JobSystem& jobs)
+        : jobs_(jobs) {
+        const auto released = release_.get_future().share();
+        handle_ = jobs_.dispatch_batch({[this, released] {
+            started_.set_value();
+            released.wait();
+        }});
+        started_.get_future().wait();
+    }
+    ~PausedMeshWorker() {
+        release();
+        jobs_.wait(handle_);
+    }
+    void release() {
+        if (!released_) {
+            released_ = true;
+            release_.set_value();
+        }
+    }
+
+private:
+    JobSystem& jobs_;
+    std::promise<void> started_;
+    std::promise<void> release_;
+    JobHandle handle_;
+    bool released_ = false;
+};
+
+std::shared_ptr<Chunk>
+AdoptFlatMesh(SHIELD_WorldSystem& world, int lod, const IVec3& coords = IVec3(0)) {
+    auto chunk = std::make_shared<Chunk>(coords);
+    world.GenerateChunkData(*chunk);
+    if (lod >= 0)
+        World::MarchingCubes::PolygoniseTerrain(world, *chunk, 0.0f, lod == 0 ? 1 : 4);
+    chunk->current_lod.store(lod);
+    chunk->set_state(lod < 0 ? ChunkState::Idle : ChunkState::Ready);
+    if (!world.adopt_streamed_chunk(chunk))
+        return {};
+    return chunk;
+}
+
+void ExpectEditedMesh(const SHIELD_WorldSystem& world, const Chunk& chunk) {
+    Chunk expected(chunk.get_coords());
+    expected.sdf_data = chunk.sdf_data;
+    expected.heightmap_data = chunk.heightmap_data;
+    expected.material_data = chunk.material_data;
+    World::MarchingCubes::PolygoniseTerrain(world, expected, 0.0f, 1);
+    EXPECT_EQ(HashVec(chunk.mesh_vertices), HashVec(expected.mesh_vertices));
+    EXPECT_EQ(chunk.mesh_indices, expected.mesh_indices);
+    EXPECT_EQ(chunk.current_lod.load(), 0);
+}
+
+bool SettleStreaming(SHIELD_WorldSystem& world, entt::registry& registry, const Vec3& anchor) {
+    int elided_frames = 0;
+    // Radius-one fixtures drain within 128 passes. Require two full activation
+    // intervals without a candidate scan, then stop on an activation boundary.
+    for (int frame = 1; frame <= 128; ++frame) {
+        world.update(registry, anchor, nullptr, false);
+        world.wait_for_streaming_jobs();
+        const auto& stats = world.get_last_streaming_budget_stats();
+        if (stats.meshing_budget == 0 && stats.scheduled_generation == 0 &&
+            stats.deferred_generation == 0 && world.get_streaming_telemetry_stats().quiescent()) {
+            ++elided_frames;
+        } else {
+            elided_frames = 0;
+        }
+        const int interval = stats.update_interval_frames;
+        if (elided_frames >= 2 * interval && frame % interval == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AcknowledgeWaterMeshInvalidations(WaterSystem& water) {
+    const bool pending = !water.mesh_invalidations().empty();
+    while (!water.mesh_invalidations().empty()) {
+        water.acknowledge_mesh_invalidation(*water.mesh_invalidations().begin());
+    }
+    return pending;
+}
+
+void ExpectWaterMeshRetirement(SHIELD_WorldSystem& world,
+                               WaterSystem& water,
+                               entt::registry& registry,
+                               const Vec3& anchor,
+                               const std::shared_ptr<Chunk>& chunk) {
+    ASSERT_TRUE(SettleStreaming(world, registry, anchor));
+    // Retire disabled, coarse and absent owners without reopening terrain scans.
+    ASSERT_TRUE(water.ResizeSimulationGrid(*chunk, WaterDetailLevel::Off));
+    const auto hits = world.activation_index_counters().span_cache_hits;
+    world.update(registry, anchor, nullptr, false);
+    EXPECT_TRUE(water.mesh_invalidations().empty());
+    EXPECT_EQ(world.activation_index_counters().span_cache_hits, hits);
+
+    const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> participants = {
+        {chunk->get_id(), chunk}};
+    water.update(registry, participants); // re-seed at the session grid
+    ASSERT_TRUE(chunk->has_water_sim.load());
+    // Every resident layer renders this column's grid, so the whole stack is coarse.
+    std::vector<std::shared_ptr<Chunk>> column;
+    for (int y = -8; y <= 8; ++y) {
+        const auto coords = chunk->get_coords();
+        if (auto layer = world.find_streamed_chunk(IVec3(coords.x, y, coords.z))) {
+            column.push_back(std::move(layer));
+        }
+    }
+    ASSERT_FALSE(column.empty());
+    for (const auto& layer : column) {
+        ASSERT_EQ(layer->current_lod.load(), 0);
+        layer->current_lod.store(1);
+    }
+    world.update(registry, anchor, nullptr, false);
+    EXPECT_TRUE(water.mesh_invalidations().empty());
+    EXPECT_EQ(world.activation_index_counters().span_cache_hits, hits);
+    for (const auto& layer : column) {
+        layer->current_lod.store(0);
+    }
+
+    auto absent = std::make_shared<Chunk>(IVec3(64, 0, 0));
+    const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> nonresidents = {
+        {absent->get_id(), absent}};
+    water.update(registry, nonresidents);
+    ASSERT_TRUE(water.mesh_invalidations().contains(absent->get_id()));
+    world.update(registry, anchor, nullptr, false);
+    EXPECT_TRUE(water.mesh_invalidations().empty());
+    EXPECT_EQ(world.activation_index_counters().span_cache_hits, hits);
+}
+} // namespace
+
+TEST(StreamingHardening, SettledRegenerationPublishesTerrainWithUnchangedAnchorsAndCount) {
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+    world.debug_set_streaming_radius_cap(1);
+    entt::registry registry;
+    const Vec3 anchor(8);
+    ASSERT_TRUE(SettleStreaming(world, registry, anchor));
+    const auto original = world.find_streamed_chunk(IVec3(0));
+    ASSERT_NE(original, nullptr);
+    ASSERT_FALSE(original->mesh_vertices.empty());
+    const auto count = world.get_runtime_chunk_stats().total_chunks;
+    const auto generation = world.debug_dirty_generation();
+
+    world.regenerate_all_chunks(nullptr);
+    EXPECT_GT(world.debug_dirty_generation(), generation);
+    world.wait_for_streaming_jobs();
+    ASSERT_EQ(world.get_runtime_chunk_stats().total_chunks, count);
+    const auto replacement = world.find_streamed_chunk(IVec3(0));
+    ASSERT_NE(replacement, nullptr);
+    ASSERT_NE(replacement, original);
+    ASSERT_EQ(replacement->get_state(), ChunkState::Idle);
+    ASSERT_TRUE(replacement->mesh_vertices.empty());
+
+    // The next pass precedes activation: equal anchors/count cannot wake it.
+    world.update(registry, anchor, nullptr, false);
+    const auto& stats = world.get_last_streaming_budget_stats();
+    EXPECT_GT(stats.submitted_meshing, 0u);
+    EXPECT_LE(stats.submitted_meshing, static_cast<std::size_t>(stats.meshing_budget));
+    world.wait_for_streaming_jobs();
+    ASSERT_TRUE(SettleStreaming(world, registry, anchor));
+    EXPECT_EQ(world.get_runtime_chunk_stats().total_chunks, count);
+    EXPECT_EQ(replacement->get_state(), ChunkState::Ready);
+    EXPECT_GT(replacement->mesh_version.load(), 0u);
+    EXPECT_FALSE(replacement->mesh_vertices.empty());
+    ExpectEditedMesh(world, *replacement);
+}
+
+TEST(StreamingHardening, ClearWorldInvalidatesSettledAndEmptyWorlds) {
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+    world.debug_set_streaming_radius_cap(1);
+    entt::registry registry;
+    ASSERT_TRUE(SettleStreaming(world, registry, Vec3(8)));
+    // Repeated clears must also invalidate an already empty world.
+    for (int clear = 0; clear < 2; ++clear) {
+        const auto generation = world.debug_dirty_generation();
+        world.clear_world(nullptr);
+        EXPECT_GT(world.debug_dirty_generation(), generation);
+        EXPECT_EQ(world.get_runtime_chunk_stats().total_chunks, 0u);
+        EXPECT_EQ(world.pending_publication_chunks(), 0u);
+    }
+    world.regenerate_all_chunks(nullptr);
+    EXPECT_EQ(world.get_runtime_chunk_stats().total_chunks, 0u);
+    EXPECT_EQ(world.pending_publication_chunks(), 0u);
+}
+
+TEST(StreamingHardening, SettledWaterSimulationWakesMeshingWithoutStreamingChanges) {
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+    WaterSystem water(&jobs, &world);
+    water.SetSimResolution(8);
+    world.SetWaterSystem(&water);
+    world.debug_set_streaming_radius_cap(1);
+    entt::registry registry;
+    const Vec3 anchor(8);
+    ASSERT_TRUE(SettleStreaming(world, registry, anchor));
+    auto chunk = world.find_streamed_chunk(IVec3(0));
+    ASSERT_NE(chunk, nullptr);
+    ASSERT_EQ(chunk->current_lod.load(), 0);
+    chunk->current_water_resolution.store(8);
+    chunk->has_water_sim.store(true);
+    chunk->water_bed_mm.assign(64, 10000);
+    chunk->water_depth_mm.assign(64, 2000);
+    chunk->water_edge_flux.assign(128, 0);
+    chunk->water_sim_terrain_height.assign(64, 10.0f);
+    chunk->water_level_data.assign(64, 12.0f);
+    chunk->water_flow_data.assign(64, Vec2(0));
+    chunk->is_water_sleeping.store(false);
+    World::MarchingCubes::GenerateWaterMesh(water, world, *chunk);
+    ASSERT_TRUE(chunk->water_mesh_generated.load());
+    ASSERT_FALSE(chunk->water_mesh_vertices.empty());
+    const auto mesh = HashVec(chunk->water_mesh_vertices);
+    const auto water_version = chunk->water_mesh_version.load();
+    const auto terrain_version = chunk->mesh_version.load();
+    const auto count = world.get_runtime_chunk_stats().total_chunks;
+    const auto generation = world.debug_dirty_generation();
+    const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> participants = {
+        {chunk->get_id(), chunk}};
+    water.SetHydrology(true, 0, 0);
+    for (int tick = 0; tick < 32; ++tick) {
+        water.update(registry, participants);
+        EXPECT_EQ(water.cells_stepped_last_update(), 64u);
+        EXPECT_TRUE(water.mesh_invalidations().empty());
+        EXPECT_TRUE(chunk->water_mesh_generated.load());
+        EXPECT_EQ(chunk->water_level_data.front(), 12.0f);
+    }
+    water.SetHydrology(true, 0, 2);
+
+    // Public simulation updates touch only this participating grid. Streaming
+    // updates observe the invalidation even when they do not advance simulation.
+    for (int tick = 0; tick < 32; ++tick) {
+        water.update(registry, participants);
+        ASSERT_EQ(water.cells_stepped_last_update(), 64u);
+        if (!chunk->water_mesh_generated.load()) {
+            break;
+        }
+        world.update(registry, anchor, nullptr, false);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().meshing_budget, 0);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, 0u);
+    }
+    ASSERT_FALSE(chunk->water_mesh_generated.load());
+    ASSERT_LT(chunk->water_level_data.front(), 12.0f);
+    ASSERT_EQ(world.debug_dirty_generation(), generation);
+    ASSERT_EQ(world.get_runtime_chunk_stats().total_chunks, count);
+    // Every resident layer of the column renders from the one column water
+    // source, so a source invalidation wakes exactly that column's stack.
+    std::size_t column_layers = 0;
+    for (int y = -8; y <= 8; ++y) {
+        if (world.find_streamed_chunk(IVec3(0, y, 0))) {
+            ++column_layers;
+        }
+    }
+    ASSERT_GE(column_layers, 1u);
+    world.update(registry, anchor, nullptr, false);
+    const auto& stats = world.get_last_streaming_budget_stats();
+    EXPECT_EQ(stats.submitted_meshing, column_layers);
+    EXPECT_LE(stats.submitted_meshing, static_cast<std::size_t>(stats.meshing_budget));
+    EXPECT_LE(world.last_meshing_snapshot_bytes(), SHIELD_WorldSystem::kMeshingSnapshotByteBudget);
+    world.wait_for_streaming_jobs();
+    EXPECT_TRUE(chunk->water_mesh_generated.load());
+    EXPECT_GT(chunk->water_mesh_version.load(), water_version);
+    EXPECT_NE(HashVec(chunk->water_mesh_vertices), mesh);
+    EXPECT_EQ(chunk->mesh_version.load(), terrain_version);
+
+    // Flow can invalidate on different ticks in different chunks. Across repeated
+    // wakes and their publication retries, at most two span lookups per woken
+    // column layer are allowed (LOD and candidate priority). A full resident scan
+    // also looks up every unrelated ready column and exceeds this bound.
+    for (int tick = 0; tick < 64; ++tick) {
+        water.update(registry, participants);
+        const auto pending = water.mesh_invalidations().size();
+        const auto hits = world.activation_index_counters().span_cache_hits;
+        world.update(registry, anchor, nullptr, false);
+        EXPECT_LE(world.activation_index_counters().span_cache_hits - hits,
+                  2u * pending * column_layers);
+        EXPECT_LE(world.get_last_streaming_budget_stats().meshing_candidates,
+                  pending * column_layers);
+        EXPECT_EQ(world.debug_dirty_generation(), generation);
+        world.wait_for_streaming_jobs();
+    }
+    EXPECT_GT(chunk->water_mesh_version.load(), water_version + 1u);
+
+    ASSERT_TRUE(SettleStreaming(world, registry, anchor));
+    // An invalidation taken while a worker owns the old snapshot must survive
+    // both the pending frame and rejection of that snapshot's water geometry.
+    for (int tick = 0; tick < 32 && chunk->water_mesh_generated.load(); ++tick) {
+        water.update(registry, participants);
+    }
+    ASSERT_FALSE(chunk->water_mesh_generated.load());
+    ASSERT_TRUE(water.mesh_invalidations().contains(chunk->get_id()));
+    {
+        PausedMeshWorker paused(jobs);
+        world.update(registry, anchor, nullptr, false);
+        ASSERT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, column_layers);
+        ASSERT_EQ(chunk->pending_lod.load(), 0);
+        water.update(registry, participants);
+        const auto hits = world.activation_index_counters().span_cache_hits;
+        world.update(registry, anchor, nullptr, false);
+        EXPECT_EQ(world.activation_index_counters().span_cache_hits, hits);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, 0u);
+        EXPECT_TRUE(water.mesh_invalidations().contains(chunk->get_id()));
+        paused.release();
+        world.wait_for_streaming_jobs();
+    }
+    ASSERT_FALSE(chunk->water_mesh_generated.load());
+    const auto retry_hits = world.activation_index_counters().span_cache_hits;
+    world.update(registry, anchor, nullptr, false);
+    EXPECT_LE(world.activation_index_counters().span_cache_hits - retry_hits, 2u * column_layers);
+    EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, column_layers);
+    world.wait_for_streaming_jobs();
+    EXPECT_TRUE(chunk->water_mesh_generated.load());
+    ASSERT_TRUE(SettleStreaming(world, registry, anchor));
+    EXPECT_TRUE(water.mesh_invalidations().empty());
+    const auto published = chunk->water_mesh_version.load();
+    // No invalidation across activation ticks: neither scan nor dispatch runs.
+    for (int frame = 0; frame < 8; ++frame) {
+        world.update(registry, anchor, nullptr, false);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().meshing_budget, 0);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, 0u);
+        EXPECT_EQ(chunk->water_mesh_version.load(), published);
+    }
+    world.debug_force_water_remesh();
+    world.update(registry, anchor, nullptr, false);
+    EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, 1u);
+    world.wait_for_streaming_jobs();
+    EXPECT_GT(chunk->water_mesh_version.load(), published);
+
+    ExpectWaterMeshRetirement(world, water, registry, anchor, chunk);
+    world.SetWaterSystem(nullptr);
+}
+
+TEST(StreamingHardening, RetainedWaterDescriptorsDrainWithoutInvalidationOwners) {
+    JobSystem jobs;
+    jobs.startup(1);
+    WaterSystem water(&jobs, nullptr);
+    water.SetBootPaused(true);
+    SHIELD_WorldSystem world(&jobs, &water, MakeFlatSurfaceParams(), 1337);
+    entt::registry registry;
+    std::vector<std::shared_ptr<Chunk>> chunks;
+    // Forty-nine 32*32 grids exceed the 256 KiB snapshot cap, leaving a
+    // retained prefix. All chunks remain in LOD0 at the unchanged origin.
+    for (int z = -3; z <= 3; ++z) {
+        for (int x = -3; x <= 3; ++x) {
+            auto chunk = AdoptFlatMesh(world, 0, IVec3(x, 0, z));
+            ASSERT_NE(chunk, nullptr);
+            chunk->current_water_resolution.store(32);
+            chunk->has_water_sim.store(true);
+            chunk->water_level_data.assign(1024, 12.0f);
+            chunk->water_depth_mm.assign(1024, 2000);
+            chunk->water_mesh_generated.store(true);
+            chunks.push_back(chunk);
+        }
+    }
+    const std::vector<Vec3> anchors;
+    world.update(registry, anchors, nullptr, false);
+    ASSERT_EQ(world.get_last_streaming_budget_stats().meshing_candidates, 0u);
+    for (const auto& chunk : chunks) {
+        chunk->water_mesh_generated.store(false);
+        water.retain_mesh_invalidation(chunk->get_id());
+    }
+    {
+        PausedMeshWorker paused(jobs);
+        world.update(registry, anchors, nullptr, false);
+        ASSERT_GT(world.get_last_streaming_budget_stats().deferred_meshing, 0u);
+        ASSERT_LT(world.pending_publication_chunks(), chunks.size());
+        const auto retained = chunks.size() - world.pending_publication_chunks();
+        // A descriptor retains ownership even when its originating request is
+        // acknowledged; it must still drain without another residency change.
+        ASSERT_TRUE(AcknowledgeWaterMeshInvalidations(water));
+        const auto hits = world.activation_index_counters().span_cache_hits;
+        world.update(registry, anchors, nullptr, false);
+        EXPECT_GT(world.get_last_streaming_budget_stats().scheduled_meshing, 0u);
+        EXPECT_EQ(world.activation_index_counters().span_cache_hits - hits, 2u * retained);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().meshing_candidates, retained);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, retained);
+        EXPECT_EQ(world.pending_publication_chunks(), chunks.size());
+        paused.release();
+        world.wait_for_streaming_jobs();
+    }
+    for (const auto& chunk : chunks) {
+        EXPECT_TRUE(chunk->water_mesh_generated.load());
+    }
+    world.SetWaterSystem(nullptr);
+}
+
+TEST(StreamingHardening, WaterMeshInvalidationHandoffCoversSiblingMutationsAndRefusals) {
+    SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+    WaterSystem water(nullptr, &world);
+    water.SetSimResolution(8);
+    entt::registry registry;
+    auto chunk = std::make_shared<Chunk>(IVec3(0));
+    const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> participants = {
+        {chunk->get_id(), chunk}};
+    EXPECT_FALSE(AcknowledgeWaterMeshInvalidations(water));
+    water.update(registry, participants); // first-time seeding invalidates
+    // Paused and empty updates must retain a pending handoff.
+    water.SetBootPaused(true);
+    water.update(registry, participants);
+    water.update(registry, {});
+    EXPECT_EQ(water.mesh_invalidations().size(), 1u);
+    EXPECT_TRUE(water.mesh_invalidations().contains(chunk->get_id()));
+    EXPECT_TRUE(AcknowledgeWaterMeshInvalidations(water));
+    EXPECT_FALSE(AcknowledgeWaterMeshInvalidations(water));
+    water.update(registry, participants);
+    EXPECT_FALSE(AcknowledgeWaterMeshInvalidations(water));
+
+    ASSERT_GT(water.EditTerrainBed(Vec3(8), 100, 20.0f), 0);
+    ASSERT_GT(water.EditTerrainBed(Vec3(8), 100, 20.0f), 0);
+    EXPECT_EQ(water.mesh_invalidations().size(), 1u);
+    EXPECT_TRUE(AcknowledgeWaterMeshInvalidations(water));
+    EXPECT_EQ(water.EditTerrainBed(Vec3(8), 0, 20.0f), 0);
+    EXPECT_EQ(water.EditTerrainBed(Vec3(4096), 100, 1.0f), 0);
+    EXPECT_FALSE(AcknowledgeWaterMeshInvalidations(water));
+    ASSERT_TRUE(water.ResizeSimulationGrid(*chunk, WaterDetailLevel::High));
+    EXPECT_TRUE(AcknowledgeWaterMeshInvalidations(water));
+    EXPECT_TRUE(water.ResizeSimulationGrid(*chunk, WaterDetailLevel::High));
+    EXPECT_FALSE(AcknowledgeWaterMeshInvalidations(water));
+    chunk->water_depth_mm.pop_back();
+    EXPECT_FALSE(water.ResizeSimulationGrid(*chunk, WaterDetailLevel::Medium));
+    EXPECT_FALSE(AcknowledgeWaterMeshInvalidations(water));
+    EXPECT_FALSE(water.ResizeSimulationGrid(*chunk, static_cast<WaterDetailLevel>(1)));
+    EXPECT_FALSE(AcknowledgeWaterMeshInvalidations(water));
+    ASSERT_TRUE(water.ResizeSimulationGrid(*chunk, WaterDetailLevel::Off));
+    EXPECT_TRUE(AcknowledgeWaterMeshInvalidations(water));
+    EXPECT_FALSE(AcknowledgeWaterMeshInvalidations(water));
+}
+
+TEST(StreamingHardening, DelayedTerrainCompletionRetainsEditInvalidationAcrossBothLanes) {
+    // Empty chunks use High; existing meshes changing LOD use Normal. Exercise
+    // both forced and due-tick drains, and both carve and fill mutations.
+    for (const int old_lod : {-1, 2}) {
+        for (const bool fill : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << old_lod << ":" << fill);
+            JobSystem jobs;
+            jobs.startup(1);
+            SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+            world.debug_set_streaming_radius_cap(1);
+            if (fill)
+                world.begin_tick(10);
+            auto chunk = AdoptFlatMesh(world, old_lod);
+            ASSERT_NE(chunk, nullptr);
+            const auto old_vertices = HashVec(chunk->mesh_vertices);
+            const auto old_indices = chunk->mesh_indices;
+            const auto old_version = chunk->mesh_version.load();
+            chunk->has_collision.store(true);
+            PausedMeshWorker paused(jobs);
+            entt::registry registry;
+            world.update(registry, Vec3(8), nullptr);
+            ASSERT_EQ(chunk->pending_lod.load(), 0);
+            ASSERT_FALSE(chunk->pending_mesh_ready.load());
+            const auto revision = chunk->voxel_revision();
+            ASSERT_EQ(world.EditTerrainVoxel(Vec3(8), 2.0f, fill, nullptr), 1);
+            ASSERT_GT(chunk->voxel_revision(), revision);
+            ASSERT_EQ(chunk->current_lod.load(), -1);
+            paused.release();
+            if (fill)
+                world.activate_due(100);
+            else
+                world.wait_for_streaming_jobs();
+            EXPECT_EQ(chunk->current_lod.load(), -1);
+            EXPECT_EQ(HashVec(chunk->mesh_vertices), old_vertices);
+            EXPECT_EQ(chunk->mesh_indices, old_indices);
+            EXPECT_EQ(chunk->mesh_version.load(), old_version);
+            EXPECT_EQ(chunk->applied_transition_faces.load(), 0);
+            EXPECT_TRUE(chunk->has_collision.load());
+            EXPECT_TRUE(chunk->is_voxel_data_dirty());
+            EXPECT_EQ(chunk->pending_lod.load(), -1);
+            EXPECT_FALSE(chunk->pending_mesh_ready.load());
+            EXPECT_FALSE(chunk->pending_mesh_failed.load());
+            EXPECT_TRUE(chunk->pending_mesh_vertices.empty());
+            EXPECT_TRUE(chunk->pending_mesh_indices.empty());
+            world.update(registry, Vec3(8), nullptr);
+            world.wait_for_streaming_jobs();
+            ExpectEditedMesh(world, *chunk);
+            EXPECT_GT(chunk->mesh_version.load(), old_version);
+        }
+    }
+}
+
+TEST(StreamingHardening, SynchronousEditRebuildCannotBeSkippedByStaleCompletion) {
+    for (const bool fill : {false, true}) {
+        JobSystem jobs;
+        jobs.startup(1);
+        PhysicsSystem physics;
+        physics.startup();
+        SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+        world.debug_set_streaming_radius_cap(1);
+        auto chunk = AdoptFlatMesh(world, 2);
+        ASSERT_NE(chunk, nullptr);
+        PausedMeshWorker paused(jobs);
+        entt::registry registry;
+        world.update(registry, Vec3(8), nullptr);
+        ASSERT_EQ(chunk->pending_lod.load(), 0);
+        const auto old_mesh = HashVec(chunk->mesh_vertices);
+        world.SetVoxelEditObserver([&](const IVec3&) {
+            paused.release();
+            // Finish the old snapshot without publication; the production
+            // synchronous preparation below must drain and reject it.
+            world.quiesce_streaming_jobs_for_save();
+        });
+        ASSERT_EQ(world.EditTerrainVoxel(Vec3(8), 2.0f, fill, &physics), 1);
+        world.SetVoxelEditObserver({});
+        ExpectEditedMesh(world, *chunk);
+        EXPECT_NE(HashVec(chunk->mesh_vertices), old_mesh);
+        EXPECT_TRUE(chunk->has_collision.load());
+        EXPECT_TRUE(chunk->is_voxel_data_dirty());
+        EXPECT_EQ(world.pending_publication_chunks(), 0u);
+    }
+}
+
+TEST(StreamingHardening, RefusedSynchronousEditReopensSettledCandidateScan) {
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+    world.debug_set_streaming_radius_cap(1);
+    auto chunk = AdoptFlatMesh(world, 0);
+    ASSERT_NE(chunk, nullptr);
+    entt::registry registry;
+    world.update(registry, Vec3(8), nullptr);
+    ASSERT_EQ(world.get_last_streaming_budget_stats().meshing_candidates, 0u);
+    ASSERT_EQ(world.EditTerrainVoxel(Vec3(8), 2.0f, false, nullptr), 1);
+    world.update(registry, Vec3(8), nullptr);
+    EXPECT_GT(world.get_last_streaming_budget_stats().submitted_meshing, 0u);
+    world.wait_for_streaming_jobs();
+    ExpectEditedMesh(world, *chunk);
+}
+
+TEST(StreamingHardening, RefusedWorkerDispatchLeavesEditedMeshAndCollisionUntouched) {
+    // A stopped job system refuses the batch; no ready result can be published.
+    JobSystem jobs;
+    SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+    auto chunk = AdoptFlatMesh(world, 2);
+    ASSERT_NE(chunk, nullptr);
+    const auto old_mesh = HashVec(chunk->mesh_vertices);
+    const auto old_version = chunk->mesh_version.load();
+    chunk->has_collision.store(true);
+    entt::registry registry;
+    world.update(registry, Vec3(8), nullptr);
+    ASSERT_EQ(chunk->pending_lod.load(), 0);
+    ASSERT_EQ(world.EditTerrainVoxel(Vec3(8), 2.0f, false, nullptr), 1);
+    world.wait_for_streaming_jobs();
+    EXPECT_EQ(chunk->current_lod.load(), -1);
+    EXPECT_EQ(HashVec(chunk->mesh_vertices), old_mesh);
+    EXPECT_EQ(chunk->mesh_version.load(), old_version);
+    EXPECT_TRUE(chunk->has_collision.load());
+    EXPECT_EQ(chunk->pending_lod.load(), -1);
+    EXPECT_FALSE(chunk->pending_mesh_failed.load());
+    EXPECT_EQ(chunk->get_state(), ChunkState::Ready);
+}
+
+TEST(StreamingHardening, StaleTerrainRejectsWaterMeshUntilEditedSnapshotCompletes) {
+    JobSystem jobs;
+    jobs.startup(1);
+    WaterSystem water(nullptr, nullptr);
+    water.SetBootPaused(true);
+    SHIELD_WorldSystem world(&jobs, &water, MakeFlatSurfaceParams(), 1337);
+    auto chunk = AdoptFlatMesh(world, 2);
+    ASSERT_NE(chunk, nullptr);
+    chunk->current_water_resolution.store(4);
+    chunk->has_water_sim.store(true);
+    chunk->water_level_data.assign(16, 10.0f);
+    chunk->water_depth_mm.assign(16, 2000);
+    chunk->mark_water_data_dirty();
+    PausedMeshWorker paused(jobs);
+    entt::registry registry;
+    world.update(registry, Vec3(8), nullptr);
+    ASSERT_EQ(chunk->pending_lod.load(), 0);
+    const auto water_version = chunk->water_mesh_version.load();
+    ASSERT_TRUE(chunk->water_mesh_vertices.empty());
+    ASSERT_TRUE(chunk->water_mesh_indices.empty());
+    // Water geometry shares the terrain snapshot for beds and culling.
+    chunk->sdf_data.assign(chunk->sdf_data.size(), 1.0f);
+    chunk->mark_voxel_data_dirty();
+    chunk->current_lod.store(-1);
+    paused.release();
+    world.wait_for_streaming_jobs();
+    EXPECT_EQ(chunk->current_lod.load(), -1);
+    EXPECT_EQ(chunk->water_mesh_version.load(), water_version);
+    EXPECT_TRUE(chunk->water_mesh_vertices.empty());
+    EXPECT_TRUE(chunk->water_mesh_indices.empty());
+    EXPECT_FALSE(chunk->water_mesh_generated.load());
+    const auto terrain_version = chunk->mesh_version.load();
+    world.update(registry, Vec3(8), nullptr);
+    world.wait_for_streaming_jobs();
+    EXPECT_TRUE(chunk->mesh_vertices.empty());
+    EXPECT_GT(chunk->mesh_version.load(), terrain_version);
+    EXPECT_GT(chunk->water_mesh_version.load(), water_version);
+    EXPECT_EQ(chunk->water_mesh_vertices.size(), 64u);
+    EXPECT_EQ(chunk->water_mesh_indices.size(), 96u);
+    EXPECT_TRUE(chunk->water_mesh_generated.load());
+
+    // Water-only work must not change LOD, terrain version, or collision state.
+    const auto terrain_after = chunk->mesh_version.load();
+    const auto water_after = chunk->water_mesh_version.load();
+    chunk->water_mesh_generated.store(false);
+    chunk->has_collision.store(true);
+    world.update(registry, Vec3(8), nullptr);
+    world.wait_for_streaming_jobs();
+    EXPECT_EQ(chunk->current_lod.load(), 0);
+    EXPECT_EQ(chunk->mesh_version.load(), terrain_after);
+    EXPECT_TRUE(chunk->has_collision.load());
+    EXPECT_GT(chunk->water_mesh_version.load(), water_after);
+    EXPECT_TRUE(chunk->water_mesh_generated.load());
+    world.SetWaterSystem(nullptr);
+}
+
+TEST(StreamingHardening, WaterRevisionChangeDoesNotRejectCurrentTerrainCompletion) {
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+    auto chunk = AdoptFlatMesh(world, 2);
+    ASSERT_NE(chunk, nullptr);
+    PausedMeshWorker paused(jobs);
+    entt::registry registry;
+    world.update(registry, Vec3(8), nullptr);
+    ASSERT_EQ(chunk->pending_lod.load(), 0);
+    const auto terrain_version = chunk->mesh_version.load();
+    const auto voxel_revision = chunk->voxel_revision();
+    const auto authority_revision = chunk->authority_hash_revision();
+    const auto terrain_edit_generation = chunk->water_seed_edit_generation();
+    chunk->mark_water_data_dirty();
+    const auto water_version = ++chunk->water_mesh_version;
+    ASSERT_EQ(chunk->voxel_revision(), voxel_revision);
+    ASSERT_GT(chunk->authority_hash_revision(), authority_revision);
+    ASSERT_EQ(chunk->water_seed_edit_generation(), terrain_edit_generation);
+    paused.release();
+    world.wait_for_streaming_jobs();
+    ExpectEditedMesh(world, *chunk);
+    EXPECT_GT(chunk->mesh_version.load(), terrain_version);
+    EXPECT_EQ(chunk->water_mesh_version.load(), water_version);
+    EXPECT_FALSE(chunk->water_mesh_generated.load());
+}
+
+TEST(StreamingHardening, RegeneratedVoxelRevisionCannotReviveQueuedTerrainCompletion) {
+    for (const bool due_publication : {false, true}) {
+        SCOPED_TRACE(due_publication);
+        JobSystem jobs;
+        jobs.startup(1);
+        SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+        auto chunk = AdoptFlatMesh(world, 2);
+        ASSERT_NE(chunk, nullptr);
+        const auto old_vertices = HashVec(chunk->mesh_vertices);
+        const auto old_version = chunk->mesh_version.load();
+        const auto voxel_revision = chunk->voxel_revision();
+        const auto edit_generation = chunk->water_seed_edit_generation();
+        chunk->has_collision.store(true);
+        PausedMeshWorker paused(jobs);
+        if (due_publication) {
+            world.begin_tick(0);
+        }
+        entt::registry registry;
+        world.update(registry, Vec3(8), nullptr);
+        ASSERT_EQ(chunk->pending_lod.load(), 0);
+        chunk->mark_voxel_data_dirty();
+        chunk->mark_sdf_generated_current_params();
+        ASSERT_EQ(chunk->voxel_revision(), voxel_revision);
+        ASSERT_GT(chunk->water_seed_edit_generation(), edit_generation);
+        chunk->current_lod.store(-1);
+        paused.release();
+        if (due_publication) {
+            world.quiesce_streaming_jobs_for_save();
+            world.activate_due(8);
+        } else {
+            world.wait_for_streaming_jobs();
+        }
+        EXPECT_EQ(chunk->current_lod.load(), -1);
+        EXPECT_EQ(chunk->mesh_version.load(), old_version);
+        EXPECT_EQ(HashVec(chunk->mesh_vertices), old_vertices);
+        EXPECT_TRUE(chunk->has_collision.load());
+        EXPECT_EQ(chunk->pending_lod.load(), -1);
+        EXPECT_FALSE(chunk->pending_mesh_ready.load());
+        EXPECT_TRUE(chunk->pending_mesh_vertices.empty());
+    }
+}
+
+TEST(StreamingHardening, MeshSnapshotOwnersSurviveQueuedWorkAndReleaseAfterWorldClear) {
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+    auto chunk = AdoptFlatMesh(world, 2);
+    ASSERT_NE(chunk, nullptr);
+    const std::weak_ptr<Chunk> owner = chunk;
+    PausedMeshWorker paused(jobs);
+    entt::registry registry;
+    world.update(registry, Vec3(8), nullptr);
+    ASSERT_EQ(chunk->pending_lod.load(), 0);
+    chunk.reset();
+    EXPECT_FALSE(owner.expired());
+    paused.release();
+    // clear_world must join and retire every pending snapshot before releasing
+    // resident ownership. No worker can outlive the world or its input owner.
+    world.clear_world(nullptr);
+    // Joining also retires the job callable after its completion notification.
+    jobs.shutdown();
+    EXPECT_TRUE(owner.expired());
+    EXPECT_EQ(world.pending_publication_chunks(), 0u);
+}
+
+TEST(StreamingHardening, PromotionCompletionCannotReplaceNewTerrainOrWaterAuthority) {
+    for (const bool due_publication : {false, true}) {
+        for (const bool voxel_edit : {false, true}) {
+            SCOPED_TRACE(due_publication);
+            SCOPED_TRACE(voxel_edit);
+            JobSystem jobs;
+            jobs.startup(1);
+            SHIELD_WorldSystem world(&jobs, nullptr, MakeFlatSurfaceParams(), 1337);
+            auto chunk = AdoptFlatMesh(world, 2);
+            ASSERT_NE(chunk, nullptr);
+            chunk->sdf_data.clear();
+            const auto old_mesh = HashVec(chunk->mesh_vertices);
+            const auto old_version = chunk->mesh_version.load();
+            chunk->has_collision.store(true);
+            PausedMeshWorker paused(jobs);
+            if (due_publication) {
+                world.begin_tick(0);
+            }
+            entt::registry registry;
+            world.update(registry, std::vector<Vec3>{}, nullptr);
+            ASSERT_EQ(world.promotion_dispatch_totals().chunks, 1u);
+            ASSERT_EQ(chunk->pending_lod.load(), 0);
+            if (voxel_edit) {
+                chunk->sdf_data.assign(static_cast<std::size_t>(kLat * kLat * kLat), 1.0f);
+                chunk->mark_voxel_data_dirty();
+                chunk->current_lod.store(-1);
+            } else {
+                chunk->mark_sdf_loaded_or_edited();
+                chunk->mark_water_data_dirty();
+            }
+            const auto authority = chunk->authority_stamp();
+            const auto edited_sdf = chunk->sdf_data;
+            const auto retained_heightmap = chunk->heightmap_data;
+            paused.release();
+            if (due_publication) {
+                world.quiesce_streaming_jobs_for_save();
+                ASSERT_TRUE(chunk->pending_promotion_ready.load());
+                world.activate_due(7);
+                EXPECT_EQ(chunk->pending_lod.load(), 0);
+                world.activate_due(8);
+            } else {
+                world.wait_for_streaming_jobs();
+            }
+            EXPECT_EQ(chunk->authority_stamp(), authority);
+            EXPECT_EQ(chunk->sdf_data, edited_sdf);
+            EXPECT_EQ(chunk->heightmap_data, retained_heightmap);
+            EXPECT_EQ(HashVec(chunk->mesh_vertices), old_mesh);
+            EXPECT_EQ(chunk->mesh_version.load(), old_version);
+            EXPECT_EQ(chunk->current_lod.load(), voxel_edit ? -1 : 2);
+            EXPECT_TRUE(chunk->has_collision.load());
+            EXPECT_TRUE(chunk->is_voxel_data_dirty());
+            EXPECT_EQ(chunk->pending_lod.load(), -1);
+            EXPECT_FALSE(chunk->pending_promotion_ready.load());
+            EXPECT_FALSE(chunk->pending_promotion_failed.load());
+            EXPECT_TRUE(chunk->pending_sdf_data.empty());
+            EXPECT_TRUE(chunk->pending_heightmap_data.empty());
+            EXPECT_TRUE(chunk->pending_material_data.empty());
+            EXPECT_EQ(world.pending_publication_chunks(), 0u);
+        }
+    }
+}
+
+TEST(StreamingHardening, MalformedAuthorityCannotEnterGenerationPromotion) {
+    for (const bool malformed_sdf : {false, true}) {
+        for (const bool complete_heightmap : {false, true}) {
+            SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+            auto chunk = AdoptFlatMesh(world, 2);
+            ASSERT_NE(chunk, nullptr);
+            chunk->sdf_data = malformed_sdf ? std::vector<float>{1.0f} : std::vector<float>{};
+            if (!complete_heightmap) {
+                chunk->heightmap_data = {8.0f};
+            }
+            chunk->mark_voxel_data_dirty();
+            const auto authority = chunk->authority_stamp();
+            const auto retained_sdf = chunk->sdf_data;
+            const auto old_mesh = HashVec(chunk->mesh_vertices);
+            const auto old_version = chunk->mesh_version.load();
+            chunk->has_collision.store(true);
+            entt::registry registry;
+            world.update(registry, std::vector<Vec3>{}, nullptr);
+            world.wait_for_streaming_jobs();
+            EXPECT_EQ(world.promotion_dispatch_totals().chunks, 0u);
+            EXPECT_EQ(chunk->pending_lod.load(), -1);
+            EXPECT_EQ(chunk->authority_stamp(), authority);
+            EXPECT_EQ(chunk->sdf_data, retained_sdf);
+            if (!malformed_sdf && complete_heightmap) {
+                EXPECT_EQ(chunk->current_lod.load(), 1);
+                EXPECT_EQ(chunk->mesh_version.load(), old_version + 1u);
+                EXPECT_FALSE(chunk->has_collision.load());
+            } else {
+                EXPECT_EQ(HashVec(chunk->mesh_vertices), old_mesh);
+                EXPECT_EQ(chunk->mesh_version.load(), old_version);
+                EXPECT_TRUE(chunk->has_collision.load());
+            }
+        }
+    }
+}
+
+TEST(StreamingHardening, WaterAuthoritySurvivesTerrainBackfill) {
+    for (const bool due_publication : {false, true}) {
+        for (const bool authority_before_dispatch : {false, true}) {
+            for (const bool malformed_sdf : {false, true}) {
+                SCOPED_TRACE(due_publication);
+                SCOPED_TRACE(authority_before_dispatch);
+                SCOPED_TRACE(malformed_sdf);
+                JobSystem jobs;
+                jobs.startup(1);
+                WaterSystem water(&jobs, nullptr);
+                water.SetBootPaused(true);
+                SHIELD_WorldSystem world(&jobs, &water, MakeFlatSurfaceParams(), 1337);
+                auto chunk = AdoptFlatMesh(world, 2);
+                ASSERT_NE(chunk, nullptr);
+                const auto expected_sdf = chunk->sdf_data;
+                const auto expected_heightmap = chunk->heightmap_data;
+                const auto terrain_version = chunk->mesh_version.load();
+                chunk->sdf_data = malformed_sdf ? std::vector<float>{1.0f} : std::vector<float>{};
+                Chunk water_state(chunk->get_coords());
+                water_state.current_water_resolution.store(4);
+                water_state.has_water_sim.store(true);
+                water_state.water_level_data.assign(16, 10.0f);
+                water_state.water_depth_mm.assign(16, 2000);
+                water_state.water_bed_mm.assign(16, 8000);
+                water_state.water_edge_flux.assign(32, 0);
+                water_state.water_src_mm.assign(16, 0);
+                water_state.water_flow_data.assign(16, Vec2(0.0f));
+                water_state.water_sim_terrain_height.assign(16, 8.0f);
+                water_state.water_rest_level.assign(16, 10.0f);
+                const auto claim_water = [&] {
+                    chunk->current_water_resolution.store(4);
+                    chunk->has_water_sim.store(true);
+                    chunk->water_level_data = water_state.water_level_data;
+                    chunk->water_depth_mm = water_state.water_depth_mm;
+                    chunk->water_bed_mm = water_state.water_bed_mm;
+                    chunk->water_edge_flux = water_state.water_edge_flux;
+                    chunk->water_src_mm = water_state.water_src_mm;
+                    chunk->water_flow_data = water_state.water_flow_data;
+                    chunk->water_sim_terrain_height = water_state.water_sim_terrain_height;
+                    chunk->water_rest_level = water_state.water_rest_level;
+                    chunk->mark_water_data_dirty();
+                };
+                if (authority_before_dispatch) {
+                    claim_water();
+                }
+                PausedMeshWorker paused(jobs);
+                if (due_publication) {
+                    world.begin_tick(0);
+                }
+                entt::registry registry;
+                world.update(registry, std::vector<Vec3>{}, nullptr);
+                ASSERT_EQ(world.promotion_dispatch_totals().chunks, 1u);
+                ASSERT_EQ(chunk->pending_lod.load(), 0);
+                if (!authority_before_dispatch) {
+                    claim_water();
+                }
+                ASSERT_TRUE(chunk->has_water_authority());
+                ASSERT_FALSE(chunk->has_terrain_authority());
+                paused.release();
+                if (due_publication) {
+                    world.quiesce_streaming_jobs_for_save();
+                    world.activate_due(7);
+                    EXPECT_EQ(chunk->pending_lod.load(), 0);
+                    world.activate_due(8);
+                } else {
+                    world.wait_for_streaming_jobs();
+                }
+                EXPECT_EQ(chunk->sdf_data, expected_sdf);
+                EXPECT_EQ(chunk->heightmap_data, expected_heightmap);
+                EXPECT_TRUE(chunk->same_water_state(water_state));
+                EXPECT_EQ(chunk->water_src_mm, water_state.water_src_mm);
+                EXPECT_EQ(chunk->water_rest_level, water_state.water_rest_level);
+                EXPECT_TRUE(chunk->water_mesh_generated.load());
+                EXPECT_TRUE(chunk->has_water_authority());
+                EXPECT_FALSE(chunk->has_terrain_authority());
+                EXPECT_TRUE(chunk->is_voxel_data_dirty());
+                EXPECT_EQ(chunk->mesh_version.load(), terrain_version + 1u);
+                ExpectEditedMesh(world, *chunk);
+                EXPECT_EQ(chunk->pending_lod.load(), -1);
+                EXPECT_FALSE(chunk->pending_promotion_ready.load());
+                EXPECT_TRUE(chunk->pending_sdf_data.empty());
+                EXPECT_EQ(world.pending_publication_chunks(), 0u);
+                world.update(registry, std::vector<Vec3>{}, nullptr);
+                EXPECT_EQ(world.promotion_dispatch_totals().chunks, 1u);
+                EXPECT_EQ(world.get_last_streaming_budget_stats().scheduled_meshing, 0u);
+            }
+        }
+    }
+}
+
+TEST(StreamingHardening, CoarseTerrainAuthorityRequiresCompleteHeightmapWithoutSdf) {
+    for (const bool complete_heightmap : {false, true}) {
+        SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+        auto chunk = AdoptFlatMesh(world, 0, IVec3(64, 0, 0));
+        ASSERT_NE(chunk, nullptr);
+        chunk->sdf_data.clear();
+        if (!complete_heightmap) {
+            chunk->heightmap_data = {8.0f};
+        }
+        chunk->mark_voxel_data_dirty();
+        chunk->has_collision.store(true);
+        const auto stamp = chunk->authority_stamp();
+        const auto old_mesh = HashVec(chunk->mesh_vertices);
+        const auto old_version = chunk->mesh_version.load();
+        entt::registry registry;
+        world.update(registry, std::vector<Vec3>{}, nullptr);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().meshing_candidates, 1u);
+        EXPECT_EQ(world.promotion_dispatch_totals().chunks, 0u);
+        EXPECT_EQ(chunk->pending_lod.load(), -1);
+        EXPECT_TRUE(chunk->sdf_data.empty());
+        EXPECT_TRUE(chunk->is_voxel_data_dirty());
+        EXPECT_EQ(chunk->authority_stamp(), stamp);
+        if (complete_heightmap) {
+            EXPECT_GT(chunk->current_lod.load(), 0);
+            EXPECT_EQ(chunk->mesh_version.load(), old_version + 1u);
+            EXPECT_FALSE(chunk->has_collision.load());
+        } else {
+            EXPECT_EQ(chunk->current_lod.load(), 0);
+            EXPECT_EQ(chunk->mesh_version.load(), old_version);
+            EXPECT_EQ(HashVec(chunk->mesh_vertices), old_mesh);
+            EXPECT_TRUE(chunk->has_collision.load());
+        }
+    }
+}
+
+namespace {
+std::shared_ptr<Chunk> AdoptWetHeightmapFallback(SHIELD_WorldSystem& world) {
+    auto chunk = std::make_shared<Chunk>(IVec3(0));
+    chunk->heightmap_data.assign(289u, 8.0f);
+    chunk->mark_sdf_loaded_or_edited();
+    World::MarchingCubes::PolygoniseTerrain(world, *chunk, 0.0f, 2);
+    chunk->current_lod.store(1);
+    chunk->set_state(ChunkState::Ready);
+    chunk->has_water_sim.store(true);
+    chunk->current_water_resolution.store(4);
+    chunk->water_level_data.assign(16u, 10.0f);
+    chunk->water_depth_mm.assign(16u, 2000);
+    if (!world.adopt_streamed_chunk(chunk)) {
+        return {};
+    }
+    return chunk;
+}
+} // namespace
+
+TEST(StreamingHardening, WaterOnlyPublicationUsesWaterFreshnessWhileTerrainNeedsRebuild) {
+    for (const bool workers : {false, true}) {
+        for (const bool stale_water : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << workers << ':' << stale_water);
+            JobSystem jobs;
+            if (workers) {
+                jobs.startup(1);
+            }
+            WaterSystem water(nullptr, nullptr);
+            water.SetBootPaused(true);
+            SHIELD_WorldSystem world(
+                workers ? &jobs : nullptr, &water, MakeFlatSurfaceParams(), 1337);
+            auto chunk = AdoptWetHeightmapFallback(world);
+            ASSERT_NE(chunk, nullptr);
+            const auto terrain = HashVec(chunk->mesh_vertices);
+            chunk->has_collision.store(true);
+            entt::registry registry;
+            world.begin_tick(0);
+            world.update(registry, std::vector<Vec3>{}, nullptr, false);
+            ASSERT_EQ(chunk->pending_lod.load(), 0);
+            world.quiesce_streaming_jobs_for_save();
+            ASSERT_EQ(chunk->pending_water_mesh_vertices.size(), 64u);
+
+            // Terrain freshness changes after dispatch; water-only work consumes
+            // no terrain snapshot. Remove its indexed wake to test publication's
+            // terrain retry independently of water invalidations and activation.
+            chunk->mark_voxel_data_dirty();
+            chunk->current_lod.store(-1);
+            const auto terrain_version = ++chunk->mesh_version;
+            if (stale_water) {
+                ++chunk->water_mesh_version;
+            }
+            ASSERT_TRUE(AcknowledgeWaterMeshInvalidations(water));
+            world.activate_due(8);
+            EXPECT_EQ(chunk->current_lod.load(), -1);
+            EXPECT_EQ(chunk->mesh_version.load(), terrain_version);
+            EXPECT_EQ(HashVec(chunk->mesh_vertices), terrain);
+            EXPECT_TRUE(chunk->has_collision.load());
+            EXPECT_EQ(chunk->water_mesh_version.load(), 1u);
+            EXPECT_EQ(chunk->water_mesh_vertices.size(), stale_water ? 0u : 64u);
+            EXPECT_EQ(chunk->water_mesh_indices.size(), stale_water ? 0u : 96u);
+            EXPECT_EQ(chunk->water_mesh_generated.load(), !stale_water);
+
+            // Equal anchors/count, no activation or invalidation: publication
+            // itself must reopen the invalid terrain LOD before settling.
+            world.update(registry, std::vector<Vec3>{}, nullptr, false);
+            EXPECT_EQ(chunk->pending_lod.load(), 1);
+            world.wait_for_streaming_jobs();
+            EXPECT_EQ(chunk->mesh_version.load(), terrain_version + 1u);
+            EXPECT_EQ(chunk->current_lod.load(), 1);
+            EXPECT_EQ(world.promotion_dispatch_totals().chunks, 0u);
+        }
+    }
+}
+
+TEST(StreamingHardening, HeightmapTransitionRemeshPrecedesDirtyWaterAndSurvivesPendingPublication) {
+    for (const bool workers : {false, true}) {
+        for (const bool pending_water : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << workers << ':' << pending_water);
+            JobSystem jobs;
+            if (workers) {
+                jobs.startup(1);
+            }
+            WaterSystem water(nullptr, nullptr);
+            water.SetBootPaused(true);
+            SHIELD_WorldSystem world(
+                workers ? &jobs : nullptr, &water, MakeFlatSurfaceParams(), 1337);
+            auto chunk = AdoptWetHeightmapFallback(world);
+            ASSERT_NE(chunk, nullptr);
+            chunk->water_mesh_generated.store(!pending_water);
+            entt::registry registry;
+            world.begin_tick(0);
+            world.update(registry, std::vector<Vec3>{}, nullptr, false);
+            ASSERT_EQ(chunk->pending_lod.load(), pending_water ? 0 : -1);
+            auto neighbor = AdoptFlatMesh(world, 0, IVec3(1, 0, 0));
+            ASSERT_NE(neighbor, nullptr);
+            ASSERT_FALSE(neighbor->mesh_vertices.empty());
+            chunk->water_mesh_generated.store(false);
+            water.retain_mesh_invalidation(chunk->get_id());
+
+            // Anchors remain stationary through the finer neighbor's arrival.
+            // In the pending case the full pass must remain open until the
+            // terrain obligation can be admitted after water publication.
+            world.update(registry, std::vector<Vec3>{}, nullptr, false);
+            ASSERT_EQ(chunk->pending_lod.load(), pending_water ? 0 : 1);
+            if (pending_water) {
+                ASSERT_TRUE(AcknowledgeWaterMeshInvalidations(water));
+                world.activate_due(8);
+                ASSERT_EQ(chunk->mesh_version.load(), 0u);
+                world.update(registry, std::vector<Vec3>{}, nullptr, false);
+                EXPECT_EQ(chunk->pending_lod.load(), 1);
+            }
+            world.wait_for_streaming_jobs();
+            EXPECT_EQ(chunk->mesh_version.load(), 1u);
+            EXPECT_EQ(chunk->current_lod.load(), 1);
+            EXPECT_EQ(chunk->applied_transition_faces.load(),
+                      World::MarchingCubes::TransitionFaceMaxX);
+            Chunk expected(IVec3(0));
+            expected.heightmap_data = chunk->heightmap_data;
+            World::MarchingCubes::PolygoniseTerrain(world, expected, 0.0f, 2);
+            World::MarchingCubes::AddBoundaryTransitionSkirts(
+                expected, 2, World::MarchingCubes::TransitionFaceMaxX);
+            EXPECT_EQ(HashVec(chunk->mesh_vertices), HashVec(expected.mesh_vertices));
+            EXPECT_EQ(chunk->mesh_indices, expected.mesh_indices);
+            EXPECT_EQ(world.promotion_dispatch_totals().chunks, 0u);
+        }
+    }
+}
+
+TEST(StreamingHardening, HeightmapTransitionRemeshPreservesPublishedWater) {
+    for (const bool workers : {false, true}) {
+        for (const int water_case : {0, 1, 2, 3}) {
+            SCOPED_TRACE(::testing::Message() << workers << ':' << water_case);
+            JobSystem jobs;
+            if (workers) {
+                jobs.startup(1);
+            }
+            WaterSystem water(nullptr, nullptr);
+            water.SetBootPaused(true);
+            SHIELD_WorldSystem world(
+                workers ? &jobs : nullptr, &water, MakeFlatSurfaceParams(), 1337);
+            auto chunk = AdoptWetHeightmapFallback(world);
+            ASSERT_NE(chunk, nullptr);
+            if (water_case == 2) {
+                chunk->water_depth_mm.assign(16u, 0);
+            }
+            World::MarchingCubes::GenerateWaterMesh(water, world, *chunk);
+            ++chunk->water_mesh_version;
+            ASSERT_TRUE(chunk->water_mesh_generated.load());
+            ASSERT_EQ(chunk->water_mesh_indices.empty(), water_case == 2);
+            if (water_case == 1 || water_case == 3) {
+                chunk->water_mesh_generated.store(false);
+                water.retain_mesh_invalidation(chunk->get_id());
+            }
+            if (water_case == 3) {
+                chunk->current_water_resolution.store(0);
+                chunk->water_level_data.resize(1u);
+            }
+            chunk->water_mesh_dirty_ticks = 5;
+            const auto water_vertices = HashVec(chunk->water_mesh_vertices);
+            const auto water_indices = chunk->water_mesh_indices;
+            const auto water_version = chunk->water_mesh_version.load();
+            const bool water_generated = chunk->water_mesh_generated.load();
+            auto neighbor = AdoptFlatMesh(world, 0, IVec3(1, 0, 0));
+            ASSERT_NE(neighbor, nullptr);
+            ASSERT_FALSE(neighbor->mesh_vertices.empty());
+            entt::registry registry;
+            world.begin_tick(0);
+            world.update(registry, std::vector<Vec3>{}, nullptr, false);
+            ASSERT_EQ(chunk->pending_lod.load(), 1);
+            world.quiesce_streaming_jobs_for_save();
+            ASSERT_TRUE(chunk->pending_mesh_ready.load());
+            ASSERT_TRUE(chunk->pending_water_mesh_vertices.empty());
+            ASSERT_TRUE(chunk->pending_water_mesh_indices.empty());
+            world.activate_due(7);
+            EXPECT_EQ(chunk->mesh_version.load(), 0u);
+            world.begin_tick(8);
+            world.activate_due(8);
+            EXPECT_EQ(chunk->pending_lod.load(), -1);
+            EXPECT_EQ(chunk->mesh_version.load(), 1u);
+            EXPECT_EQ(chunk->current_lod.load(), 1);
+            EXPECT_EQ(chunk->applied_transition_faces.load(),
+                      World::MarchingCubes::TransitionFaceMaxX);
+            EXPECT_EQ(chunk->water_mesh_version.load(), water_version);
+            EXPECT_EQ(HashVec(chunk->water_mesh_vertices), water_vertices);
+            EXPECT_EQ(chunk->water_mesh_indices, water_indices);
+            EXPECT_EQ(chunk->water_mesh_generated.load(), water_generated);
+            EXPECT_EQ(chunk->water_mesh_dirty_ticks, 5);
+            EXPECT_EQ(world.promotion_dispatch_totals().chunks, 0u);
+        }
+    }
+}
+
+TEST(StreamingHardening, PendingWaterPublicationRetainsLodChangeAndLateVoxelEdit) {
+    for (const bool workers : {false, true}) {
+        for (const bool voxel_edit : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << workers << ':' << voxel_edit);
+            JobSystem jobs;
+            if (workers) {
+                jobs.startup(1);
+            }
+            WaterSystem water(nullptr, nullptr);
+            water.SetBootPaused(true);
+            SHIELD_WorldSystem world(
+                workers ? &jobs : nullptr, &water, MakeFlatSurfaceParams(), 1337);
+            auto chunk = AdoptWetHeightmapFallback(world);
+            ASSERT_NE(chunk, nullptr);
+            entt::registry registry;
+            world.begin_tick(0);
+            world.update(registry, std::vector<Vec3>{}, nullptr, false);
+            ASSERT_EQ(chunk->pending_lod.load(), 0);
+            world.quiesce_streaming_jobs_for_save();
+            std::vector<Vec3> anchors;
+            if (voxel_edit) {
+                // Voxel preparation supplies a full lattice before a late edit.
+                Chunk prepared(IVec3(0));
+                world.GenerateChunkData(prepared);
+                chunk->sdf_data = prepared.sdf_data;
+                ASSERT_EQ(world.EditTerrainVoxel(Vec3(8), 2.0f, false, nullptr), 1);
+                ASSERT_EQ(chunk->current_lod.load(), -1);
+            } else {
+                anchors.emplace_back(600.0f, 8.0f, 8.0f);
+            }
+            world.update(registry, anchors, nullptr, false);
+            EXPECT_EQ(chunk->pending_lod.load(), 0);
+            ASSERT_TRUE(AcknowledgeWaterMeshInvalidations(water));
+            world.activate_due(8);
+            EXPECT_EQ(chunk->mesh_version.load(), 0u);
+            EXPECT_EQ(chunk->current_lod.load(), voxel_edit ? -1 : 1);
+            EXPECT_EQ(chunk->water_mesh_version.load(), 1u);
+
+            // The anchors and residency now stay unchanged. A pending terrain
+            // obligation must prevent the preceding pass from settling.
+            world.update(registry, anchors, nullptr, false);
+            EXPECT_EQ(chunk->pending_lod.load(), voxel_edit ? 0 : 2);
+            world.wait_for_streaming_jobs();
+            EXPECT_EQ(chunk->mesh_version.load(), 1u);
+            EXPECT_EQ(chunk->current_lod.load(), voxel_edit ? 0 : 2);
+            if (voxel_edit) {
+                ExpectEditedMesh(world, *chunk);
+            }
+        }
+    }
+}
+
+TEST(StreamingHardening, HeightmapWaterInvalidationWakesOnlyInsideWaterBand) {
+    for (const bool workers : {false, true}) {
+        JobSystem jobs;
+        if (workers) {
+            jobs.startup(1);
+        }
+        WaterSystem water(nullptr, nullptr);
+        water.SetBootPaused(true);
+        SHIELD_WorldSystem world(workers ? &jobs : nullptr, &water, MakeFlatSurfaceParams(), 1337);
+        auto chunk = AdoptWetHeightmapFallback(world);
+        ASSERT_NE(chunk, nullptr);
+        entt::registry registry;
+        // No anchors means no activation work; the default LOD origin is near.
+        world.update(registry, std::vector<Vec3>{}, nullptr, false);
+        world.wait_for_streaming_jobs();
+        ASSERT_TRUE(chunk->water_mesh_generated.load());
+        const auto water_version = chunk->water_mesh_version.load();
+        chunk->water_mesh_generated.store(false);
+        water.retain_mesh_invalidation(chunk->get_id());
+        // LOD1 terrain is unchanged at this distance, but water is out of range.
+        const std::vector<Vec3> anchors{Vec3(300.0f, 8.0f, 8.0f)};
+        world.update(registry, anchors, nullptr, false);
+        EXPECT_EQ(chunk->current_lod.load(), 1);
+        EXPECT_EQ(chunk->water_mesh_version.load(), water_version + 1u);
+        EXPECT_TRUE(chunk->water_mesh_vertices.empty());
+        EXPECT_TRUE(chunk->water_mesh_indices.empty());
+        EXPECT_FALSE(chunk->water_mesh_generated.load());
+        EXPECT_TRUE(water.mesh_invalidations().empty());
+        const auto hits = world.activation_index_counters().span_cache_hits;
+        world.update(registry, anchors, nullptr, false);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().meshing_budget, 0);
+        EXPECT_EQ(world.activation_index_counters().span_cache_hits, hits);
+        // An anchor change brings the same owner back into the water band.
+        world.update(registry, std::vector<Vec3>{}, nullptr, false);
+        world.wait_for_streaming_jobs();
+        EXPECT_EQ(chunk->current_lod.load(), 1);
+        EXPECT_EQ(chunk->mesh_version.load(), 0u);
+        EXPECT_EQ(chunk->water_mesh_version.load(), water_version + 2u);
+        EXPECT_TRUE(chunk->water_mesh_generated.load());
+        world.update(registry, std::vector<Vec3>{}, nullptr, false);
+        ASSERT_TRUE(water.mesh_invalidations().empty());
+        chunk->water_mesh_generated.store(false);
+        water.retain_mesh_invalidation(chunk->get_id());
+        const auto retry_hits = world.activation_index_counters().span_cache_hits;
+        world.update(registry, std::vector<Vec3>{}, nullptr, false);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, 1u);
+        EXPECT_LE(world.activation_index_counters().span_cache_hits - retry_hits, 2u);
+        world.wait_for_streaming_jobs();
+        EXPECT_EQ(chunk->mesh_version.load(), 0u);
+        EXPECT_EQ(chunk->water_mesh_version.load(), water_version + 3u);
+        EXPECT_TRUE(chunk->water_mesh_generated.load());
+    }
+}
+
+namespace {
+void CheckHeightmapWaterDepartureCase(bool workers,
+                                      int water_case,
+                                      bool pending_water,
+                                      bool early_reentry) {
+    SCOPED_TRACE(::testing::Message() << workers << ':' << water_case);
+    const bool dirty_water = water_case == 1;
+    const bool empty_water = water_case == 2;
+    JobSystem jobs;
+    if (workers) {
+        jobs.startup(1);
+    }
+    WaterSystem water(nullptr, nullptr);
+    water.SetBootPaused(true);
+    SHIELD_WorldSystem world(workers ? &jobs : nullptr, &water, MakeFlatSurfaceParams(), 1337);
+    auto chunk = AdoptWetHeightmapFallback(world);
+    ASSERT_NE(chunk, nullptr);
+    entt::registry registry;
+    const std::vector<Vec3> near_anchors;
+    const std::vector<Vec3> far_anchors{Vec3(300.0f, 8.0f, 8.0f)};
+    if (empty_water) {
+        chunk->water_depth_mm.assign(16u, 0);
+    }
+    World::MarchingCubes::GenerateWaterMesh(water, world, *chunk);
+    ++chunk->water_mesh_version;
+    ASSERT_TRUE(chunk->water_mesh_generated.load());
+    EXPECT_EQ(chunk->water_mesh_vertices.empty(), empty_water);
+    EXPECT_EQ(chunk->water_mesh_indices.empty(), empty_water);
+    const auto terrain = HashVec(chunk->mesh_vertices);
+    const auto terrain_indices = chunk->mesh_indices;
+    const auto terrain_version = chunk->mesh_version.load();
+    const auto water_version = chunk->water_mesh_version.load();
+    chunk->has_collision.store(true);
+    std::unique_ptr<PausedMeshWorker> paused;
+    if (pending_water) {
+        if (workers) {
+            paused = std::make_unique<PausedMeshWorker>(jobs);
+        }
+        world.begin_tick(10);
+        chunk->water_depth_mm.assign(16u, 2000);
+        chunk->water_mesh_generated.store(false);
+        water.retain_mesh_invalidation(chunk->get_id());
+        world.update(registry, near_anchors, nullptr, false);
+        ASSERT_EQ(chunk->pending_lod.load(), 0);
+        EXPECT_EQ(chunk->pending_mesh_ready.load(), !workers);
+    } else {
+        world.update(registry, near_anchors, nullptr, false);
+        ASSERT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, 0u);
+        if (dirty_water) {
+            chunk->water_mesh_generated.store(false);
+            water.retain_mesh_invalidation(chunk->get_id());
+        }
+    }
+    // Unknown and partial water metadata cannot prevent departure. No
+    // grid is needed to replace published water with an empty mesh.
+    if (dirty_water) {
+        chunk->current_water_resolution.store(0);
+        chunk->water_level_data.resize(1u);
+    }
+    world.update(registry, far_anchors, nullptr, false);
+    EXPECT_EQ(chunk->water_mesh_version.load(), water_version + 1u);
+    EXPECT_TRUE(chunk->water_mesh_vertices.empty());
+    EXPECT_TRUE(chunk->water_mesh_indices.empty());
+    EXPECT_FALSE(chunk->water_mesh_generated.load());
+    EXPECT_EQ(chunk->mesh_version.load(), terrain_version);
+    EXPECT_EQ(HashVec(chunk->mesh_vertices), terrain);
+    EXPECT_EQ(chunk->mesh_indices, terrain_indices);
+    EXPECT_TRUE(chunk->has_collision.load());
+    EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, 0u);
+
+    // Re-entry must use today's grid, even if an old result still owns
+    // pending_lod. In the other case the scheduler settles out of band.
+    chunk->current_water_resolution.store(4);
+    chunk->water_level_data.assign(16u, 12.0f);
+    chunk->water_depth_mm.assign(16u, 4000);
+    if (early_reentry) {
+        world.update(registry, near_anchors, nullptr, false);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, 0u);
+    }
+    if (paused) {
+        paused->release();
+    }
+    world.quiesce_streaming_jobs_for_save();
+    if (pending_water) {
+        ASSERT_TRUE(chunk->pending_mesh_ready.load());
+        ASSERT_FALSE(chunk->pending_water_mesh_indices.empty());
+        world.activate_due(17);
+        EXPECT_EQ(chunk->pending_lod.load(), 0);
+        world.begin_tick(18);
+        world.activate_due(18);
+        EXPECT_EQ(chunk->water_mesh_version.load(), water_version + 1u);
+        EXPECT_TRUE(chunk->water_mesh_vertices.empty());
+        EXPECT_TRUE(chunk->water_mesh_indices.empty());
+        EXPECT_FALSE(chunk->pending_water_mesh_generated.load());
+        EXPECT_TRUE(chunk->pending_water_mesh_indices.empty());
+    }
+    ASSERT_EQ(chunk->pending_lod.load(), -1);
+    if (!early_reentry) {
+        // Acknowledgement drains in one indexed pass without terrain
+        // work, including when the live grid is still wet.
+        const auto hits = world.activation_index_counters().span_cache_hits;
+        world.update(registry, far_anchors, nullptr, false);
+        EXPECT_TRUE(water.mesh_invalidations().empty());
+        EXPECT_LE(world.activation_index_counters().span_cache_hits - hits,
+                  pending_water ? 1u : 0u);
+        EXPECT_EQ(world.get_last_streaming_budget_stats().meshing_candidates, 0u);
+        EXPECT_TRUE(world.get_streaming_telemetry_stats().quiescent());
+        EXPECT_EQ(chunk->water_mesh_version.load(), water_version + 1u);
+        EXPECT_TRUE(chunk->water_mesh_vertices.empty());
+        EXPECT_TRUE(chunk->water_mesh_indices.empty());
+    }
+    world.update(registry, near_anchors, nullptr, false);
+    EXPECT_EQ(world.get_last_streaming_budget_stats().submitted_meshing, 1u);
+    world.wait_for_streaming_jobs();
+    EXPECT_EQ(chunk->water_mesh_version.load(), water_version + 2u);
+    EXPECT_TRUE(chunk->water_mesh_generated.load());
+    Chunk expected(IVec3(0));
+    expected.current_water_resolution.store(4);
+    expected.has_water_sim.store(true);
+    expected.water_level_data = chunk->water_level_data;
+    expected.water_depth_mm = chunk->water_depth_mm;
+    World::MarchingCubes::GenerateWaterMesh(water, world, expected);
+    ASSERT_FALSE(expected.water_mesh_indices.empty());
+    EXPECT_EQ(HashVec(chunk->water_mesh_vertices), HashVec(expected.water_mesh_vertices));
+    EXPECT_EQ(chunk->water_mesh_indices, expected.water_mesh_indices);
+    EXPECT_EQ(chunk->current_lod.load(), 1);
+    EXPECT_EQ(chunk->mesh_version.load(), terrain_version);
+    EXPECT_EQ(HashVec(chunk->mesh_vertices), terrain);
+    EXPECT_EQ(chunk->mesh_indices, terrain_indices);
+    EXPECT_TRUE(chunk->has_collision.load());
+    EXPECT_EQ(world.promotion_dispatch_totals().chunks, 0u);
+}
+
+void CheckHeightmapWaterDeparture(bool pending_water, bool early_reentry) {
+    for (const bool workers : {false, true}) {
+        for (const int water_case : {0, 1, 2}) {
+            CheckHeightmapWaterDepartureCase(workers, water_case, pending_water, early_reentry);
+        }
+    }
+}
+} // namespace
+
+TEST(StreamingHardening, HeightmapWaterDeparturePublishesEmptyWithoutTerrainRemesh) {
+    CheckHeightmapWaterDeparture(false, false);
+}
+
+TEST(StreamingHardening, HeightmapWaterDepartureDiscardsLateWaterPublication) {
+    CheckHeightmapWaterDeparture(true, false);
+}
+
+TEST(StreamingHardening, HeightmapWaterReentryBeforeLatePublicationUsesCurrentGrid) {
+    CheckHeightmapWaterDeparture(true, true);
 }

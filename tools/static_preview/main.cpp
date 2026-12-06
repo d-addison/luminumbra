@@ -14,6 +14,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <system_error>
 #include <thread>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -44,7 +45,7 @@ std::vector<std::uint8_t> Read(const fs::path& path, std::uintmax_t limit = 256u
             "Missing or oversized input file");
     std::ifstream input(path, std::ios::binary);
     std::vector<std::uint8_t> bytes(static_cast<size_t>(fs::file_size(path)));
-    input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     Require(input.good() && input.peek() == std::char_traits<char>::eof(),
             "Input changed or could not be read completely");
     return bytes;
@@ -55,7 +56,8 @@ std::string Hash(std::span<const std::uint8_t> bytes) {
 void Write(const fs::path& path, std::span<const std::uint8_t> bytes) {
     Require(!fs::exists(path), "Capture member already exists");
     std::ofstream output(path, std::ios::binary);
-    output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    output.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
     output.close();
     Require(output.good(), "Capture member write failed");
 }
@@ -101,7 +103,10 @@ public:
                               {{"schema", "luminumbra.static_preview.hang.v1"},
                                {"pid", Pid()},
                                {"deadline_seconds", 60}});
-                } catch (...) {}
+                } catch (...) {
+                    // The report is best-effort: its failure must not prevent the deadline
+                    // diagnostic and exit status 124 below from terminating a hung capture.
+                }
                 std::cerr << "static-preview watchdog deadline exceeded\n" << std::flush;
                 std::_Exit(124);
             }
@@ -136,6 +141,17 @@ Json Parse(const std::vector<std::uint8_t>& bytes) {
             keys.pop_back();
         return true;
     });
+}
+// The refusal handler may only report on a directory it can inspect without throwing: an
+// output directory that became inaccessible must not replace the refusal with std::terminate.
+bool CanWriteFailureReport(const fs::path& output) {
+    std::error_code error;
+    if (!fs::is_directory(fs::status(output, error)) || error)
+        return false;
+    const auto report = fs::status(output / "failure.json", error);
+    if (error && report.type() != fs::file_type::not_found)
+        return false;
+    return !fs::exists(report);
 }
 } // namespace
 int main(int argc, char** argv) {
@@ -376,12 +392,15 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "static-preview refused: " << error.what() << '\n';
-        if (owns_output && fs::is_directory(output) && !fs::exists(output / "failure.json")) {
+        if (owns_output && CanWriteFailureReport(output)) {
             try {
                 WriteJson(
                     output / "failure.json",
                     {{"status", "refused"}, {"error", error.what()}, {"visual_approved", false}});
-            } catch (...) {}
+            } catch (...) {
+                // The refusal is already on stderr; a best-effort report failure must not
+                // replace that primary error or prevent returning status 1 below.
+            }
         }
         return 1;
     }

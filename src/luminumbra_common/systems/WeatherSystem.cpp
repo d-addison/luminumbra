@@ -1,10 +1,18 @@
 #include "WeatherSystem.h"
 
+#include "../world/GameSession.h"
+#include "../world/WorldClock.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iomanip>
+#include <span>
 #include <sstream>
+#include <tuple>
 #include <vector>
 
 #include "../core/DeterministicMath.h"
@@ -44,6 +52,8 @@ constexpr std::uint64_t kStormSpawnEpochTicks = 45; // a spawn opportunity every
 constexpr std::uint32_t kStormLifetimeTicks = 240;  // 8 s at 30 Hz
 constexpr std::uint32_t kStormRampTicks = 45;       // ramp-in / decay-out window
 constexpr float kStormRadiusM = 220.0f;             // influence radius (world metres)
+constexpr double kStormBinSizeM = 512.0;
+static_assert(2 * kStormRadiusM < kStormBinSizeM);
 constexpr float kStormPeakIntensity = 1.0f;
 
 // Lightning strike schedule. A storm cell whose envelope intensity is
@@ -113,6 +123,159 @@ float UnitFloat(std::uint64_t key) {
 
 } // namespace
 
+bool WeatherSchedule::valid() const {
+    if (phases.empty() || phases.size() > kMaxPhases)
+        return false;
+    const auto first = phases.front().start_tick;
+    std::uint64_t previous = first;
+    for (std::size_t i = 0; i < phases.size(); ++i) {
+        const auto& phase = phases[i];
+        if (phase.start_tick >= (std::uint64_t{1} << 62) ||
+            (i != 0 && phase.start_tick <= previous) || phase.start_tick - first > kMaxSpanTicks ||
+            static_cast<unsigned>(phase.category) >= kWeatherCategoryCount)
+            return false;
+        previous = phase.start_tick;
+    }
+    return !strike_tick || (*strike_tick != 0 && *strike_tick >= first && *strike_tick <= previous);
+}
+
+std::string WeatherSchedule::canonical_bytes() const {
+    if (!valid())
+        return {};
+    std::string bytes = "WSC1";
+    bytes.reserve(kMaxEncodedBytes);
+    const auto append = [&bytes](std::uint64_t value, unsigned digits) {
+        constexpr std::string_view hex = "0123456789abcdef";
+        for (unsigned i = digits; i != 0; --i)
+            bytes.push_back(hex[(value >> ((i - 1) * 4)) & 15]);
+    };
+    append(phases.size(), 2);
+    for (const auto& phase : phases) {
+        append(phase.start_tick, 16);
+        append(static_cast<std::uint8_t>(phase.category), 2);
+        append(phase.precipitation, 4);
+        append(phase.storm, 4);
+    }
+    append(strike_tick.has_value() ? 1 : 0, 2);
+    if (strike_tick)
+        append(*strike_tick, 16);
+    return bytes;
+}
+
+bool WeatherSchedule::Decode(std::string_view bytes, WeatherSchedule& out) {
+    if (bytes.size() < 8 || bytes.size() > kMaxEncodedBytes || !bytes.starts_with("WSC1"))
+        return false;
+    std::size_t cursor = 4;
+    const auto read = [&bytes, &cursor](unsigned digits, std::uint64_t& value) {
+        if (digits > bytes.size() - cursor)
+            return false;
+        value = 0;
+        for (unsigned i = 0; i < digits; ++i) {
+            const char c = bytes[cursor++];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                return false;
+            value = (value << 4) | static_cast<unsigned>(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        return true;
+    };
+    std::uint64_t count = 0;
+    if (!read(2, count) || count == 0 || count > kMaxPhases)
+        return false;
+    const auto minimum = 8 + static_cast<std::size_t>(count) * 26;
+    if (bytes.size() != minimum && bytes.size() != minimum + 16)
+        return false;
+    WeatherSchedule decoded;
+    decoded.phases.reserve(static_cast<std::size_t>(count));
+    for (std::uint64_t i = 0; i < count; ++i) {
+        std::uint64_t tick = 0, category = 0, precipitation = 0, storm = 0;
+        if (!read(16, tick) || !read(2, category) || !read(4, precipitation) || !read(4, storm) ||
+            category >= kWeatherCategoryCount)
+            return false;
+        decoded.phases.push_back({tick,
+                                  static_cast<WeatherCategory>(category),
+                                  static_cast<std::uint16_t>(precipitation),
+                                  static_cast<std::uint16_t>(storm)});
+    }
+    std::uint64_t present = 0;
+    if (!read(2, present) || present > 1)
+        return false;
+    if (present != 0) {
+        std::uint64_t tick = 0;
+        if (!read(16, tick))
+            return false;
+        decoded.strike_tick = tick;
+    }
+    if (cursor != bytes.size() || !decoded.valid())
+        return false;
+    out = std::move(decoded);
+    return true;
+}
+
+WeatherSample WeatherSchedule::Sample(std::uint64_t tick) const {
+    if (!valid())
+        return {};
+    const auto upper = std::upper_bound(
+        phases.begin(), phases.end(), tick, [](std::uint64_t time, const Phase& phase) {
+            return time < phase.start_tick;
+        });
+    const auto& left = upper == phases.begin() ? phases.front() : *(upper - 1);
+    const auto intensity = [&](std::uint16_t Phase::*member) {
+        std::uint64_t value = left.*member;
+        if (upper != phases.begin() && upper != phases.end()) {
+            const auto span = upper->start_tick - left.start_tick;
+            const auto elapsed = tick - left.start_tick;
+            value = (value * (span - elapsed) + ((*upper).*member) * elapsed) / span;
+        }
+        return static_cast<float>(value) / 65535.0f;
+    };
+    return {.category = left.category,
+            .precip_intensity = intensity(&Phase::precipitation),
+            .storm_intensity = intensity(&Phase::storm),
+            .wind = Vec2(0.0f)};
+}
+
+bool WeatherSystem::SetSchedule(const WeatherSchedule& schedule) {
+    if (m_hasUpdatedOrRestored || !schedule.valid())
+        return false;
+    m_schedule = schedule;
+    m_scheduleBytes = schedule.canonical_bytes();
+    m_storm_cells.clear();
+    m_strikes.clear();
+    m_scheduledStrikes.reserve(1);
+    m_scheduledPresentations.reserve(1);
+    UpdateSchedule(0, Vec3(0.0f));
+    return true;
+}
+
+void WeatherSystem::UpdateSchedule(std::uint64_t tick, const Vec3& anchor) {
+    if (!m_schedule)
+        return;
+    m_last_tick = tick;
+    m_scheduleAnchor = anchor;
+    m_scheduledSample = m_schedule->Sample(tick);
+    m_anchor_category = m_scheduledSample.category;
+    m_scheduledStrikes.clear();
+    if (!m_schedule->strike_tick || tick < *m_schedule->strike_tick ||
+        tick - *m_schedule->strike_tick > kStrikePresentationGraceTicks) {
+        m_scheduledPresentations.clear();
+        return;
+    }
+    const auto strike_tick = *m_schedule->strike_tick;
+    const auto seed = static_cast<std::uint64_t>(static_cast<std::uint32_t>(m_lightning_seed));
+    const auto salt = Mix64(seed ^ strike_tick);
+    const StrikeEvent strike{strike_tick,
+                             anchor.x + (UnitFloat(salt) * 2.0f - 1.0f) * 32.0f,
+                             anchor.z + (UnitFloat(salt ^ 1) * 2.0f - 1.0f) * 32.0f,
+                             0.5f + UnitFloat(salt ^ 2) * 0.5f,
+                             static_cast<std::uint32_t>(salt)};
+    const bool undelivered =
+        !m_scheduledDeliveredThrough || strike_tick > *m_scheduledDeliveredThrough;
+    if (tick == strike_tick && undelivered)
+        m_scheduledStrikes.push_back(strike);
+    if (undelivered && m_scheduledPresentations.empty())
+        m_scheduledPresentations.push_back(strike);
+}
+
 const char* WeatherCategoryName(WeatherCategory category) noexcept {
     switch (category) {
         case WeatherCategory::Clear:
@@ -162,6 +325,114 @@ WeatherSystem::WeatherSystem(int world_seed)
 
     // Seed the fields at tick 0 so a pre-Update sample is coherent.
     Update(0, Vec3(0.0f), nullptr);
+    // Construction is setup; only a caller's tick or restore locks installation.
+    m_hasUpdatedOrRestored = false;
+    m_constructorState = true;
+}
+
+WeatherSystem::WeatherSystem(const WeatherSystem& other)
+    : m_schedule(other.m_schedule)
+    , m_scheduleBytes(other.m_scheduleBytes)
+    , m_scheduledSample(other.m_scheduledSample)
+    , m_scheduledStrikes(other.m_scheduledStrikes)
+    , m_scheduledPresentations(other.m_scheduledPresentations)
+    , m_scheduledDeliveredThrough(other.m_scheduledDeliveredThrough)
+    , m_hasUpdatedOrRestored(other.m_hasUpdatedOrRestored)
+    , m_scheduleAnchor(other.m_scheduleAnchor)
+    , m_sessionBinding(other.m_sessionBinding)
+    , m_regional_sample(other.m_regional_sample)
+    , m_regional_hash(other.m_regional_hash)
+    , m_regionalWeatherKeyed(other.m_regionalWeatherKeyed)
+    , m_regionalProjectionWork(other.m_regionalProjectionWork)
+    , m_regionalStormNodeChanges(other.m_regionalStormNodeChanges)
+    , m_regionalStorms(other.m_regionalStorms)
+    , m_regionalStrikes(other.m_regionalStrikes)
+    , m_regionalStrikesDeliveredThrough(other.m_regionalStrikesDeliveredThrough)
+    , m_hiddenRegionalStrikes(other.m_hiddenRegionalStrikes)
+    , m_regionalStormIndex(other.m_regionalStormIndex)
+    , m_regionalStormCache(other.m_regionalStormCache)
+    , m_regionalStrikeCache(other.m_regionalStrikeCache)
+    , m_regionalStormCacheValid(other.m_regionalStormCacheValid)
+    , m_regionalStrikeCacheValid(other.m_regionalStrikeCacheValid)
+    , m_weather_seed(other.m_weather_seed)
+    , m_lightning_seed(other.m_lightning_seed)
+    , m_precip(other.m_precip)
+    , m_category(other.m_category)
+    , m_grid_extent(other.m_grid_extent)
+    , m_grid_cell_size(other.m_grid_cell_size)
+    , m_anchor_wind(other.m_anchor_wind)
+    , m_anchor_category(other.m_anchor_category)
+    , m_last_tick(other.m_last_tick)
+    , m_fieldAnchor(other.m_fieldAnchor)
+    , m_constructorState(other.m_constructorState)
+    , m_storm_cells(other.m_storm_cells)
+    , m_strikes(other.m_strikes)
+    , m_pressure_noise(other.m_pressure_noise)
+    , m_temperature_noise(other.m_temperature_noise)
+    , m_humidity_noise(other.m_humidity_noise)
+    , m_scratch_px(other.m_scratch_px)
+    , m_scratch_pz(other.m_scratch_pz)
+    , m_scratch_pressure(other.m_scratch_pressure)
+    , m_scratch_temperature(other.m_scratch_temperature)
+    , m_scratch_humidity(other.m_scratch_humidity) {
+    if (m_schedule) {
+        // Empty vector copies need the same one-event bound as initial installation.
+        m_scheduledStrikes.reserve(1);
+        m_scheduledPresentations.reserve(1);
+    }
+    if (other.m_sessionBinding.session) {
+        SelectRegionalBackend(false);
+    }
+}
+
+WeatherSystem::WeatherSystem(WeatherSystem&& other)
+    : m_schedule(std::move(other.m_schedule))
+    , m_scheduleBytes(std::move(other.m_scheduleBytes))
+    , m_scheduledSample(other.m_scheduledSample)
+    , m_scheduledStrikes(std::move(other.m_scheduledStrikes))
+    , m_scheduledPresentations(std::move(other.m_scheduledPresentations))
+    , m_scheduledDeliveredThrough(other.m_scheduledDeliveredThrough)
+    , m_hasUpdatedOrRestored(other.m_hasUpdatedOrRestored)
+    , m_scheduleAnchor(other.m_scheduleAnchor)
+    , m_sessionBinding(other.m_sessionBinding)
+    , m_regional_sample(std::move(other.m_regional_sample))
+    , m_regional_hash(std::move(other.m_regional_hash))
+    , m_regionalWeatherKeyed(other.m_regionalWeatherKeyed)
+    , m_regionalProjectionWork(other.m_regionalProjectionWork)
+    , m_regionalStormNodeChanges(other.m_regionalStormNodeChanges)
+    , m_regionalStorms(std::move(other.m_regionalStorms))
+    , m_regionalStrikes(std::move(other.m_regionalStrikes))
+    , m_regionalStrikesDeliveredThrough(other.m_regionalStrikesDeliveredThrough)
+    , m_hiddenRegionalStrikes(other.m_hiddenRegionalStrikes)
+    , m_regionalStormIndex(std::move(other.m_regionalStormIndex))
+    , m_regionalStormCache(std::move(other.m_regionalStormCache))
+    , m_regionalStrikeCache(std::move(other.m_regionalStrikeCache))
+    , m_regionalStormCacheValid(other.m_regionalStormCacheValid)
+    , m_regionalStrikeCacheValid(other.m_regionalStrikeCacheValid)
+    , m_weather_seed(other.m_weather_seed)
+    , m_lightning_seed(other.m_lightning_seed)
+    , m_precip(std::move(other.m_precip))
+    , m_category(std::move(other.m_category))
+    , m_grid_extent(other.m_grid_extent)
+    , m_grid_cell_size(other.m_grid_cell_size)
+    , m_anchor_wind(other.m_anchor_wind)
+    , m_anchor_category(other.m_anchor_category)
+    , m_last_tick(other.m_last_tick)
+    , m_fieldAnchor(other.m_fieldAnchor)
+    , m_constructorState(other.m_constructorState)
+    , m_storm_cells(std::move(other.m_storm_cells))
+    , m_strikes(std::move(other.m_strikes))
+    , m_pressure_noise(std::move(other.m_pressure_noise))
+    , m_temperature_noise(std::move(other.m_temperature_noise))
+    , m_humidity_noise(std::move(other.m_humidity_noise))
+    , m_scratch_px(std::move(other.m_scratch_px))
+    , m_scratch_pz(std::move(other.m_scratch_pz))
+    , m_scratch_pressure(std::move(other.m_scratch_pressure))
+    , m_scratch_temperature(std::move(other.m_scratch_temperature))
+    , m_scratch_humidity(std::move(other.m_scratch_humidity)) {
+    if (other.m_sessionBinding.session) {
+        SelectRegionalBackend(false);
+    }
 }
 
 void WeatherSystem::LocalCell(const Vec3& world_pos,
@@ -452,45 +723,394 @@ void WeatherSystem::StepStrikes(std::uint64_t tick) {
 }
 
 std::vector<StrikeEvent> WeatherSystem::StrikesThisTick() const {
+    if (m_schedule)
+        return m_scheduledStrikes;
     std::vector<StrikeEvent> out;
-    for (const StrikeEvent& s : m_strikes) {
-        if (s.strike_tick == m_last_tick) {
-            out.push_back(s);
+    if (m_regionalWeatherKeyed) {
+        if (m_regionalStrikesDeliveredThrough &&
+            m_last_tick <= *m_regionalStrikesDeliveredThrough) {
+            return out;
+        }
+        auto event = m_regionalStrikes.lower_bound({m_last_tick, 0, 0, 0});
+        while (event != m_regionalStrikes.end() && std::get<0>(event->first) == m_last_tick) {
+            out.push_back(event->second);
+            ++event;
+        }
+    } else {
+        for (const auto& strike : m_strikes) {
+            if (strike.strike_tick == m_last_tick) {
+                out.push_back(strike);
+            }
         }
     }
     return out;
 }
 
+namespace {
+
+bool SameStormProjection(const StormCell& a, const StormCell& b) {
+    return DeterministicMath::BitsOf(a.center_world.x) ==
+               DeterministicMath::BitsOf(b.center_world.x) &&
+           DeterministicMath::BitsOf(a.center_world.y) ==
+               DeterministicMath::BitsOf(b.center_world.y) &&
+           DeterministicMath::BitsOf(a.velocity.x) == DeterministicMath::BitsOf(b.velocity.x) &&
+           DeterministicMath::BitsOf(a.velocity.y) == DeterministicMath::BitsOf(b.velocity.y) &&
+           DeterministicMath::BitsOf(a.intensity) == DeterministicMath::BitsOf(b.intensity) &&
+           a.spawn_tick == b.spawn_tick && a.lifetime_ticks == b.lifetime_ticks &&
+           a.seed_salt == b.seed_salt;
+}
+
+template<typename Visitor>
+void VisitStormBins(const StormCell& storm, const Visitor& visit) {
+    const auto& center = storm.center_world;
+    if (!std::isfinite(center.x) || !std::isfinite(center.y))
+        return;
+    // Double bin coordinates avoid integer conversion overflow even for extreme queries.
+    const std::array xs{
+        std::floor((static_cast<double>(center.x) - kStormRadiusM) / kStormBinSizeM),
+        std::floor((static_cast<double>(center.x) + kStormRadiusM) / kStormBinSizeM)};
+    const std::array zs{
+        std::floor((static_cast<double>(center.y) - kStormRadiusM) / kStormBinSizeM),
+        std::floor((static_cast<double>(center.y) + kStormRadiusM) / kStormBinSizeM)};
+    // Two endpoints per axis, at most four references per storm.
+    for (std::size_t x = 0; x < xs.size(); ++x) {
+        if (x == 1 && xs[0] == xs[1])
+            continue;
+        for (std::size_t z = 0; z < zs.size(); ++z) {
+            if (z == 1 && zs[0] == zs[1])
+                continue;
+            visit(std::array{xs[x], zs[z]});
+        }
+    }
+}
+
+} // namespace
+
+void WeatherSystem::PutRegionalStorm(const StormCell& storm) {
+    PutRegionalStormAt({storm.spawn_tick, storm.seed_salt}, storm);
+}
+
+void WeatherSystem::PutRegionalStormAt(StormIdentity identity, const StormCell& storm) {
+    ++m_regionalProjectionWork;
+    const auto found = m_regionalStorms.find(identity);
+    if (found != m_regionalStorms.end() && SameStormProjection(found->second, storm)) {
+        return;
+    }
+    std::array<StormBin, 4> bins{};
+    std::size_t bin_count = 0;
+    VisitStormBins(storm, [&](const StormBin& bin) { bins[bin_count++] = bin; });
+    const std::span<const StormBin> next_bins(bins.data(), bin_count);
+    if (found != m_regionalStorms.end()) {
+        VisitStormBins(found->second, [&](const StormBin& bin) {
+            ++m_regionalProjectionWork;
+            if (std::find(next_bins.begin(), next_bins.end(), bin) != next_bins.end()) {
+                return;
+            }
+            const auto entry = m_regionalStormIndex.find(bin);
+            if (entry != m_regionalStormIndex.end()) {
+                m_regionalStormNodeChanges += entry->second.erase(identity);
+                if (entry->second.empty()) {
+                    m_regionalStormIndex.erase(entry);
+                    ++m_regionalStormNodeChanges;
+                }
+            }
+        });
+        found->second = storm;
+    } else {
+        m_regionalStorms.emplace(identity, storm);
+        ++m_regionalStormNodeChanges;
+    }
+    for (const auto& bin : next_bins) {
+        ++m_regionalProjectionWork;
+        const auto [entry, bin_inserted] = m_regionalStormIndex.try_emplace(bin);
+        const auto [member, inserted] = entry->second.insert_or_assign(identity, storm);
+        (void)member;
+        m_regionalStormNodeChanges +=
+            static_cast<std::size_t>(bin_inserted) + static_cast<std::size_t>(inserted);
+    }
+    m_regionalStormCacheValid = false;
+}
+
+void WeatherSystem::EraseRegionalStorm(StormIdentity identity) {
+    ++m_regionalProjectionWork;
+    const auto found = m_regionalStorms.find(identity);
+    if (found == m_regionalStorms.end()) {
+        return;
+    }
+    VisitStormBins(found->second, [&](const StormBin& bin) {
+        ++m_regionalProjectionWork;
+        const auto entry = m_regionalStormIndex.find(bin);
+        if (entry != m_regionalStormIndex.end()) {
+            m_regionalStormNodeChanges += entry->second.erase(identity);
+            if (entry->second.empty()) {
+                m_regionalStormIndex.erase(entry);
+                ++m_regionalStormNodeChanges;
+            }
+        }
+    });
+    m_regionalStorms.erase(found);
+    ++m_regionalStormNodeChanges;
+    m_regionalStormCacheValid = false;
+}
+
+void WeatherSystem::PutRegionalStrike(const StrikeEvent& strike) {
+    ++m_regionalProjectionWork;
+    const auto [entry, inserted] =
+        m_regionalStrikes.insert_or_assign({strike.strike_tick,
+                                            strike.storm_salt,
+                                            DeterministicMath::BitsOf(strike.world_x),
+                                            DeterministicMath::BitsOf(strike.world_z)},
+                                           strike);
+    (void)entry;
+    if (inserted && m_regionalStrikesDeliveredThrough &&
+        strike.strike_tick <= *m_regionalStrikesDeliveredThrough) {
+        ++m_hiddenRegionalStrikes;
+    }
+    m_regionalStrikeCacheValid = false;
+}
+void WeatherSystem::EraseRegionalStrike(const StrikeEvent& strike) {
+    ++m_regionalProjectionWork;
+    const auto removed = m_regionalStrikes.erase({strike.strike_tick,
+                                                  strike.storm_salt,
+                                                  DeterministicMath::BitsOf(strike.world_x),
+                                                  DeterministicMath::BitsOf(strike.world_z)});
+    if (removed != 0 && m_regionalStrikesDeliveredThrough &&
+        strike.strike_tick <= *m_regionalStrikesDeliveredThrough) {
+        --m_hiddenRegionalStrikes;
+    }
+    m_regionalStrikeCacheValid = false;
+}
+
+void WeatherSystem::RevealRegionalStrikeSchedule() {
+    m_regionalStrikesDeliveredThrough.reset();
+    m_hiddenRegionalStrikes = 0;
+    m_regionalStrikeCacheValid = false;
+}
+
+void WeatherSystem::RebuildRegionalStormIndex() {
+    m_regionalStormIndex.clear();
+    m_regionalStorms.clear();
+    for (std::size_t index = 0; index < m_storm_cells.size(); ++index) {
+        PutRegionalStormAt({index, 0}, m_storm_cells[index]);
+    }
+}
+
+void WeatherSystem::BindRegionalBackend(std::function<WeatherSample(const Vec3&)> sample,
+                                        std::function<std::string()> hash) {
+    if (static_cast<bool>(sample) != static_cast<bool>(hash)) {
+        throw std::invalid_argument("regional backend needs both a sampler and a hash");
+    }
+    SelectRegionalBackend(static_cast<bool>(sample));
+    m_sessionBinding.session = nullptr;
+    m_regional_sample = std::move(sample);
+    m_regional_hash = std::move(hash);
+}
+
+void WeatherSystem::SelectRegionalBackend(bool enabled) {
+    if (!enabled && m_regionalWeatherKeyed) {
+        m_storm_cells = StormCells();
+        m_strikes = StrikeSchedule();
+        m_regionalWeatherKeyed = false;
+    }
+    if (!enabled) {
+        m_regionalStorms.clear();
+        m_regionalStrikes.clear();
+        m_regionalStormIndex.clear();
+        m_regionalStrikesDeliveredThrough.reset();
+        m_hiddenRegionalStrikes = 0;
+        m_regionalStormCache.clear();
+        m_regionalStrikeCache.clear();
+        m_regionalStormCacheValid = m_regionalStrikeCacheValid = false;
+    }
+    if (enabled && !m_regionalWeatherKeyed) {
+        RebuildRegionalStormIndex();
+    }
+}
+
+void WeatherSystem::AdoptRegionalWeather(std::uint64_t tick,
+                                         const Vec3& anchor,
+                                         std::vector<StormCell> storms,
+                                         std::vector<StrikeEvent> strikes,
+                                         bool identity_ordered,
+                                         bool restoring) {
+    m_regionalWeatherKeyed = identity_ordered;
+    m_regionalStormIndex.clear();
+    m_regionalStorms.clear();
+    m_regionalStrikes.clear();
+    m_regionalStrikesDeliveredThrough = restoring ? std::optional(tick) : std::nullopt;
+    m_hiddenRegionalStrikes = 0;
+    m_regionalStormCacheValid = m_regionalStrikeCacheValid = false;
+    if (m_schedule && restoring) {
+        m_scheduledDeliveredThrough = tick;
+        m_scheduledPresentations.clear();
+    }
+    if (identity_ordered) {
+        for (const auto& storm : storms) {
+            PutRegionalStorm(storm);
+        }
+        for (const auto& strike : strikes) {
+            PutRegionalStrike(strike);
+        }
+    } else {
+        m_storm_cells = std::move(storms);
+        m_strikes = std::move(strikes);
+        RebuildRegionalStormIndex();
+    }
+    RefreshRegionalWeather(tick, anchor);
+}
+
+const std::vector<StormCell>& WeatherSystem::StormCells() const {
+    if (m_schedule) {
+        // A schedule declares weather directly, without procedural storm cells.
+        static const std::vector<StormCell> empty;
+        return empty;
+    }
+    if (!m_regionalWeatherKeyed) {
+        return m_storm_cells;
+    }
+    if (!m_regionalStormCacheValid) {
+        m_regionalStormCache.clear();
+        for (const auto& [identity, storm] : m_regionalStorms) {
+            (void)identity;
+            m_regionalStormCache.push_back(storm);
+        }
+        m_regionalStormCacheValid = true;
+    }
+    return m_regionalStormCache;
+}
+const std::vector<StrikeEvent>& WeatherSystem::StrikeSchedule() const {
+    if (m_schedule)
+        return m_scheduledPresentations;
+    if (!m_regionalWeatherKeyed) {
+        return m_strikes;
+    }
+    if (!m_regionalStrikeCacheValid) {
+        m_regionalStrikeCache.clear();
+        for (const auto& [identity, strike] : m_regionalStrikes) {
+            (void)identity;
+            if (!m_regionalStrikesDeliveredThrough ||
+                strike.strike_tick > *m_regionalStrikesDeliveredThrough) {
+                m_regionalStrikeCache.push_back(strike);
+            }
+        }
+        m_regionalStrikeCacheValid = true;
+    }
+    return m_regionalStrikeCache;
+}
+
+void WeatherSystem::RefreshRegionalWeather(std::uint64_t tick, const Vec3& anchor) {
+    m_hasUpdatedOrRestored = true;
+    m_constructorState = false;
+    m_last_tick = tick;
+    if (HasRegionalBackend()) {
+        const auto sample = SampleRegional(anchor);
+        m_anchor_category = sample.category;
+        m_anchor_wind = sample.wind;
+    }
+    UpdateSchedule(tick, anchor);
+}
+
+void WeatherSystem::RefreshRegionalWeather(std::uint64_t tick,
+                                           const Vec3& anchor,
+                                           std::vector<StrikeEvent> strikes) {
+    RefreshRegionalWeather(tick, anchor);
+    if (!m_regionalWeatherKeyed) {
+        m_strikes = std::move(strikes);
+        return;
+    }
+    m_regionalStrikes.clear();
+    RevealRegionalStrikeSchedule();
+    for (const auto& strike : strikes) {
+        PutRegionalStrike(strike);
+    }
+}
+
+void WeatherSystem::UpdateRegionalStorm(std::size_t index, const StormCell& storm) {
+    if (!m_regionalWeatherKeyed) {
+        m_storm_cells.at(index) = storm;
+        PutRegionalStormAt({index, 0}, storm);
+        return;
+    }
+    const auto previous = StormCells().at(index);
+    if (previous.spawn_tick != storm.spawn_tick || previous.seed_salt != storm.seed_salt) {
+        EraseRegionalStorm({previous.spawn_tick, previous.seed_salt});
+    }
+    PutRegionalStorm(storm);
+}
+
+const WeatherSystem::StormEntries* WeatherSystem::RegionalStormEntries(const Vec3& position) const {
+    if (!std::isfinite(position.x) || !std::isfinite(position.z)) {
+        return nullptr;
+    }
+    const auto found =
+        m_regionalStormIndex.find({std::floor(static_cast<double>(position.x) / kStormBinSizeM),
+                                   std::floor(static_cast<double>(position.z) / kStormBinSizeM)});
+    return found == m_regionalStormIndex.end() ? nullptr : &found->second;
+}
+
+std::size_t WeatherSystem::storm_candidates_at(const Vec3& world_pos) const {
+    if (m_schedule) {
+        return 0;
+    }
+    if (!HasRegionalBackend()) {
+        return m_storm_cells.size();
+    }
+    const auto* entries = RegionalStormEntries(world_pos);
+    return entries ? entries->size() : 0;
+}
+
 float WeatherSystem::StormPrecipAt(const Vec3& world_pos) const {
     float precip = 0.0f;
-    for (const StormCell& cell : m_storm_cells) {
+    const auto add = [&world_pos, &precip](const StormCell& cell) {
         const float dx = world_pos.x - cell.center_world.x;
         const float dz = world_pos.z - cell.center_world.y;
         const float dist = DeterministicMath::Sqrt(dx * dx + dz * dz);
         if (dist >= kStormRadiusM) {
-            continue;
+            return;
         }
-        // Smooth falloff (1 - (d/r))^2, scaled by the cell intensity envelope.
         const float t = 1.0f - (dist / kStormRadiusM);
         const float falloff = t * t;
         precip += cell.intensity * falloff;
+    };
+    if (HasRegionalBackend()) {
+        if (const auto* entries = RegionalStormEntries(world_pos)) {
+            for (const auto& [identity, cell] : *entries) {
+                (void)identity;
+                add(cell);
+            }
+        }
+    } else {
+        for (const auto& cell : m_storm_cells) {
+            add(cell);
+        }
     }
     return precip > 1.0f ? 1.0f : precip;
 }
 
 float WeatherSystem::StormIntensityAt(const Vec3& world_pos) const {
     float best = 0.0f;
-    for (const StormCell& cell : m_storm_cells) {
+    const auto add = [&world_pos, &best](const StormCell& cell) {
         const float dx = world_pos.x - cell.center_world.x;
         const float dz = world_pos.z - cell.center_world.y;
         const float dist = DeterministicMath::Sqrt(dx * dx + dz * dz);
-        if (dist >= kStormRadiusM) {
-            continue;
+        if (dist < kStormRadiusM) {
+            const float t = 1.0f - (dist / kStormRadiusM);
+            const float value = cell.intensity * t;
+            if (value > best) {
+                best = value;
+            }
         }
-        const float t = 1.0f - (dist / kStormRadiusM);
-        const float v = cell.intensity * t;
-        if (v > best) {
-            best = v;
+    };
+    if (HasRegionalBackend()) {
+        if (const auto* entries = RegionalStormEntries(world_pos)) {
+            for (const auto& [identity, cell] : *entries) {
+                (void)identity;
+                add(cell);
+            }
+        }
+    } else {
+        for (const auto& cell : m_storm_cells) {
+            add(cell);
         }
     }
     return best;
@@ -499,6 +1119,20 @@ float WeatherSystem::StormIntensityAt(const Vec3& world_pos) const {
 void WeatherSystem::UpdateFromClock(std::uint64_t tick,
                                     const Vec3& region_anchor,
                                     WindFieldSystem& wind) {
+    m_hasUpdatedOrRestored = true;
+    m_constructorState = false;
+    if (m_schedule) {
+        wind.ClearStormPerturbations();
+        wind.Update(tick, region_anchor);
+        Update(tick, region_anchor, &wind);
+        return;
+    }
+    if (HasRegionalBackend()) {
+        m_last_tick = tick;
+        wind.Update(tick, region_anchor);
+        UpdateSchedule(tick, region_anchor);
+        return;
+    }
     wind.ClearStormPerturbations();
     wind.Update(tick, region_anchor);
     Update(tick, region_anchor, &wind);
@@ -509,9 +1143,118 @@ void WeatherSystem::UpdateFromClock(std::uint64_t tick,
         wind.SampleWind(Vec3(region_anchor.x, 5.0f, region_anchor.z), WindLayer::Ground);
 }
 
+bool ValidAmbientContinuation(const AmbientContinuation& state) {
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!std::isfinite(state.anchor[axis]) || state.anchor[axis] < -16777216.0f ||
+            state.anchor[axis] >= 16777216.0f) {
+            return false;
+        }
+    }
+    if (state.tick > world::WorldClock::kTickLimit || state.storms.size() > kMaxStormCells ||
+        state.strikes.size() > kMaxLiveStrikes || state.wind.size() > kMaxStormCells ||
+        (state.constructor_state &&
+         (state.tick != 0 || state.anchor != Vec3(0) || !state.storms.empty() ||
+          !state.strikes.empty() || !state.wind.empty()))) {
+        return false;
+    }
+    const auto finite = [](float value) {
+        return std::isfinite(value);
+    };
+    const auto position = [&finite](const Vec2& value) {
+        return finite(value.x) && finite(value.y) && std::abs(value.x) < 33554432.0f &&
+               std::abs(value.y) < 33554432.0f;
+    };
+    const auto unit = [&finite](float value) {
+        return finite(value) && value >= 0 && value <= 1;
+    };
+    for (std::size_t i = 0; i < state.storms.size(); ++i) {
+        const auto& storm = state.storms[i];
+        if (!position(storm.center_world) || !position(storm.velocity) || !unit(storm.intensity) ||
+            storm.lifetime_ticks != kStormLifetimeTicks || storm.spawn_tick > state.tick ||
+            state.tick - storm.spawn_tick >= storm.lifetime_ticks ||
+            (i != 0 && state.storms[i - 1].spawn_tick >= storm.spawn_tick)) {
+            return false;
+        }
+    }
+    const auto strike_key = [](const StrikeEvent& strike) {
+        return std::tuple(strike.strike_tick,
+                          strike.storm_salt,
+                          DeterministicMath::BitsOf(strike.world_x),
+                          DeterministicMath::BitsOf(strike.world_z));
+    };
+    for (std::size_t i = 0; i < state.strikes.size(); ++i) {
+        const auto& strike = state.strikes[i];
+        if (strike.strike_tick < state.tick || strike.strike_tick > world::WorldClock::kTickLimit ||
+            !position({strike.world_x, strike.world_z}) || !unit(strike.magnitude) ||
+            (i != 0 && strike_key(state.strikes[i - 1]) > strike_key(strike))) {
+            return false;
+        }
+    }
+    for (const auto& perturbation : state.wind) {
+        if (!position(perturbation.center_world) || !position(perturbation.velocity) ||
+            perturbation.radius_m != 96.0f || !unit(perturbation.intensity) ||
+            perturbation.intensity == 0) {
+            return false;
+        }
+    }
+    return std::is_sorted(state.wind.begin(), state.wind.end(), AmbientWindPerturbationLess);
+}
+
+bool WeatherSystem::CaptureContinuation(const WindFieldSystem& wind,
+                                        AmbientContinuation& state) const {
+    const auto inputs = wind.continuation_perturbations();
+    if (m_schedule || HasRegionalBackend() || !inputs || wind.last_tick() != m_last_tick ||
+        wind.field_anchor() != m_fieldAnchor || m_storm_cells.size() > kMaxStormCells ||
+        m_strikes.size() > kMaxLiveStrikes) {
+        return false;
+    }
+    AmbientContinuation candidate{.tick = m_last_tick,
+                                  .anchor = m_fieldAnchor,
+                                  .constructor_state = m_constructorState,
+                                  .storms = m_storm_cells,
+                                  .strikes = m_strikes,
+                                  .wind = {inputs->begin(), inputs->end()}};
+    if (!ValidAmbientContinuation(candidate)) {
+        return false;
+    }
+    state = std::move(candidate);
+    return true;
+}
+
+void WeatherSystem::RestoreContinuation(const AmbientContinuation& state, WindFieldSystem& wind) {
+    if (m_schedule || HasRegionalBackend() || !ValidAmbientContinuation(state)) {
+        throw std::invalid_argument("invalid ambient continuation");
+    }
+    wind.RestoreContinuation(state);
+    RebuildFields(state.tick, state.anchor);
+    m_storm_cells = state.storms;
+    m_strikes = state.strikes;
+    m_last_tick = state.tick;
+    m_fieldAnchor = state.anchor;
+    m_hasUpdatedOrRestored = true;
+    m_constructorState = state.constructor_state;
+    m_anchor_wind =
+        state.constructor_state
+            ? Vec2(0)
+            : wind.SampleWind(Vec3(state.anchor.x, 5.0f, state.anchor.z), WindLayer::Ground);
+}
+
 void WeatherSystem::RestoreAtTick(std::uint64_t tick,
                                   const Vec3& region_anchor,
                                   WindFieldSystem& wind) {
+    m_hasUpdatedOrRestored = true;
+    m_constructorState = false;
+    if (m_schedule) {
+        m_scheduledDeliveredThrough = tick;
+        m_scheduledPresentations.clear();
+        UpdateFromClock(tick, region_anchor, wind);
+        return;
+    }
+    if (HasRegionalBackend()) {
+        // Storms are adopted projections; wind still has to reach the restored tick.
+        UpdateFromClock(tick, region_anchor, wind);
+        return;
+    }
     // At most ceil(240/45) storms can coexist, below the cap. Motion samples
     // base wind, so earlier storms cannot affect the survivors of this window.
     static_assert(kMaxStormCells >
@@ -530,8 +1273,20 @@ void WeatherSystem::RestoreAtTick(std::uint64_t tick,
 void WeatherSystem::Update(std::uint64_t tick,
                            const Vec3& region_anchor,
                            const WindFieldSystem* wind) {
+    m_hasUpdatedOrRestored = true;
+    m_constructorState = false;
     m_last_tick = tick;
+    if (m_schedule) {
+        UpdateSchedule(tick, region_anchor);
+        m_anchor_wind =
+            wind ? wind->SampleWind(Vec3(region_anchor.x, 5.0f, region_anchor.z), WindLayer::Ground)
+                 : Vec2(0.0f);
+        return;
+    }
+    if (HasRegionalBackend())
+        return;
     // 1) Category map + base precipitation field for this tick.
+    m_fieldAnchor = region_anchor;
     RebuildFields(tick, region_anchor);
     // 2) Storm cells: age/advect existing, spawn on the deterministic schedule.
     StepStormCells(tick, region_anchor, wind);
@@ -549,6 +1304,10 @@ void WeatherSystem::Update(std::uint64_t tick,
 }
 
 WeatherCategory WeatherSystem::CategoryAt(const Vec3& world_pos) const {
+    if (m_schedule)
+        return m_scheduledSample.category;
+    if (HasRegionalBackend())
+        return SampleRegional(world_pos).category;
     int lx = 0;
     int lz = 0;
     bool in_region = false;
@@ -560,6 +1319,11 @@ WeatherCategory WeatherSystem::CategoryAt(const Vec3& world_pos) const {
 }
 
 float WeatherSystem::PrecipitationAt(const Vec3& world_pos) const {
+    if (m_schedule)
+        return m_scheduledSample.precip_intensity;
+    if (HasRegionalBackend())
+        return (std::min)(1.0f,
+                          SampleRegional(world_pos).precip_intensity + StormPrecipAt(world_pos));
     int lx = 0;
     int lz = 0;
     bool in_region = false;
@@ -573,6 +1337,18 @@ float WeatherSystem::PrecipitationAt(const Vec3& world_pos) const {
 }
 
 WeatherSample WeatherSystem::SampleAt(const Vec3& world_pos) const {
+    if (m_schedule) {
+        auto sample = m_scheduledSample;
+        sample.wind = HasRegionalBackend() ? SampleRegional(world_pos).wind : m_anchor_wind;
+        return sample;
+    }
+    if (HasRegionalBackend()) {
+        auto sample = SampleRegional(world_pos);
+        sample.precip_intensity =
+            (std::min)(1.0f, sample.precip_intensity + StormPrecipAt(world_pos));
+        sample.storm_intensity = StormIntensityAt(world_pos);
+        return sample;
+    }
     WeatherSample sample;
     sample.category = CategoryAt(world_pos);
     sample.precip_intensity = PrecipitationAt(world_pos);
@@ -582,6 +1358,32 @@ WeatherSample WeatherSystem::SampleAt(const Vec3& world_pos) const {
 }
 
 std::string WeatherSystem::ComputeWeatherSubHash() const {
+    if (m_schedule) {
+        std::uint64_t hash = 14695981039346656037ull;
+        for (const auto c : m_scheduleBytes)
+            MixU8(hash, static_cast<std::uint8_t>(c));
+        MixU64(hash, m_last_tick);
+        MixU64(hash, static_cast<std::uint32_t>(m_weather_seed));
+        MixU64(hash, static_cast<std::uint32_t>(m_lightning_seed));
+        MixFloat(hash, m_scheduleAnchor.x);
+        MixFloat(hash, m_scheduleAnchor.z);
+        const std::string regional = m_sessionBinding.session
+                                         ? m_sessionBinding.session->ComputeRegionalWeatherSubHash()
+                                     : m_regional_hash ? m_regional_hash()
+                                                       : std::string();
+        for (const auto c : regional)
+            MixU8(hash, static_cast<std::uint8_t>(c));
+        constexpr std::string_view hex = "0123456789abcdef";
+        std::string result(16, '0');
+        for (unsigned i = 0; i < 16; ++i)
+            result[i] = hex[(hash >> ((15 - i) * 4)) & 15];
+        return result;
+    }
+    if (m_sessionBinding.session) {
+        return m_sessionBinding.session->ComputeRegionalWeatherSubHash();
+    }
+    if (m_regional_hash)
+        return m_regional_hash();
     // fnv1a-64 over: seed, tick, grid geometry, origin, the per-cell category +
     // precip in the FieldGrid canonical order, then the bounded storm-cell set
     // (count + each cell's pos/velocity/intensity/spawn/lifetime/salt), then the
@@ -637,6 +1439,83 @@ std::string WeatherSystem::ComputeWeatherSubHash() const {
     std::ostringstream stream;
     stream << std::hex << std::setw(16) << std::setfill('0') << hash;
     return stream.str();
+}
+
+WeatherSystem& WeatherSystem::operator=(WeatherSystem&& other) {
+    if (this == &other) {
+        return *this;
+    }
+    if (other.m_sessionBinding.session) {
+        // Materialize before replacing the destination: allocation failure leaves it intact.
+        WeatherSystem detached(std::move(other));
+        return *this = std::move(detached);
+    }
+    m_schedule = std::move(other.m_schedule);
+    m_scheduleBytes = std::move(other.m_scheduleBytes);
+    m_scheduledSample = other.m_scheduledSample;
+    m_scheduledStrikes = std::move(other.m_scheduledStrikes);
+    m_scheduledPresentations = std::move(other.m_scheduledPresentations);
+    m_scheduledDeliveredThrough = other.m_scheduledDeliveredThrough;
+    m_hasUpdatedOrRestored = other.m_hasUpdatedOrRestored;
+    m_scheduleAnchor = other.m_scheduleAnchor;
+    m_sessionBinding = other.m_sessionBinding;
+    m_regional_sample = std::move(other.m_regional_sample);
+    m_regional_hash = std::move(other.m_regional_hash);
+    m_regionalStorms = std::move(other.m_regionalStorms);
+    m_regionalStrikes = std::move(other.m_regionalStrikes);
+    m_regionalStormIndex = std::move(other.m_regionalStormIndex);
+    m_regionalStormCache = std::move(other.m_regionalStormCache);
+    m_regionalStrikeCache = std::move(other.m_regionalStrikeCache);
+    m_precip = std::move(other.m_precip);
+    m_category = std::move(other.m_category);
+    m_storm_cells = std::move(other.m_storm_cells);
+    m_strikes = std::move(other.m_strikes);
+    m_pressure_noise = std::move(other.m_pressure_noise);
+    m_temperature_noise = std::move(other.m_temperature_noise);
+    m_humidity_noise = std::move(other.m_humidity_noise);
+    m_scratch_px = std::move(other.m_scratch_px);
+    m_scratch_pz = std::move(other.m_scratch_pz);
+    m_scratch_pressure = std::move(other.m_scratch_pressure);
+    m_scratch_temperature = std::move(other.m_scratch_temperature);
+    m_scratch_humidity = std::move(other.m_scratch_humidity);
+    m_regionalWeatherKeyed = other.m_regionalWeatherKeyed;
+    m_regionalProjectionWork = other.m_regionalProjectionWork;
+    m_regionalStormNodeChanges = other.m_regionalStormNodeChanges;
+    m_regionalStrikesDeliveredThrough = other.m_regionalStrikesDeliveredThrough;
+    m_hiddenRegionalStrikes = other.m_hiddenRegionalStrikes;
+    m_regionalStormCacheValid = other.m_regionalStormCacheValid;
+    m_regionalStrikeCacheValid = other.m_regionalStrikeCacheValid;
+    m_weather_seed = other.m_weather_seed;
+    m_lightning_seed = other.m_lightning_seed;
+    m_grid_extent = other.m_grid_extent;
+    m_grid_cell_size = other.m_grid_cell_size;
+    m_anchor_wind = other.m_anchor_wind;
+    m_anchor_category = other.m_anchor_category;
+    m_last_tick = other.m_last_tick;
+    m_fieldAnchor = other.m_fieldAnchor;
+    m_constructorState = other.m_constructorState;
+    return *this;
+}
+
+WeatherSystem& WeatherSystem::operator=(const WeatherSystem& other) {
+    if (this == &other) {
+        return *this;
+    }
+    return *this = WeatherSystem(other);
+}
+
+void WeatherSystem::BindRegionalSession(const world::GameSession& session) {
+    SelectRegionalBackend(true);
+    m_regional_sample = {};
+    m_regional_hash = {};
+    m_sessionBinding.session = &session;
+}
+
+WeatherSample WeatherSystem::SampleRegional(const Vec3& position) const {
+    if (m_sessionBinding.session) {
+        return m_sessionBinding.session->SampleRegionalWeather(position);
+    }
+    return m_regional_sample(position);
 }
 
 } // namespace Luminumbra::Systems

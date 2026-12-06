@@ -4,12 +4,16 @@
 
 #include "app/RuntimeStateRecorder.h"
 
+#include "audio/MiniaudioManager.h"
+#include "audio/NullAudioManager.h"
 #include "core/Log.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h" // retained Legacy compatibility telemetry
+#include "rendering/ProgramBinaryCache.h"
 #include "rendering/RenderPipeline.h"
+#include "ui/Rml_UIManager.h"
 
 #include <algorithm>
 #include <cmath>
@@ -114,13 +118,64 @@ bool MemoryWatermarkExceeded(const RuntimeScenarioConfig& config,
     return measured_bytes > config.memory_watermark_mb * 1024ull * 1024ull;
 }
 
-RuntimeStateRecorder::RuntimeStateRecorder(RuntimeScenarioConfig config,
-                                           std::unique_ptr<Luminumbra::Rendering::Camera>& g_camera)
+RuntimeStateRecorder::RuntimeStateRecorder(
+    RuntimeScenarioConfig config, std::unique_ptr<Luminumbra::Rendering::Camera>& camera_ref)
     : m_config(std::move(config))
-    , g_camera(g_camera)
+    , g_camera(camera_ref)
     , m_started_at(std::chrono::steady_clock::now()) {
     std::error_code ec;
     std::filesystem::create_directories(m_config.artifact_dir, ec);
+}
+
+void RuntimeStateRecorder::bind_audio_acceptance(const std::unique_ptr<IAudioManager>& audio,
+                                                 const luminumbra::core::SystemConfig& settings,
+                                                 const std::unique_ptr<Rml_UIManager>& ui,
+                                                 bool enable_audio_requested) {
+    m_audio = &audio;
+    m_audio_settings = &settings;
+    m_audio_ui = &ui;
+    const auto& user = settings.user();
+    m_loaded_audio_volumes = AudioVolumes{user.audio_master, user.audio_music, user.audio_sfx};
+    m_enable_audio_requested = enable_audio_requested;
+}
+
+bool RuntimeStateRecorder::audio_controls_changed() {
+    if (!m_audio_ui || !*m_audio_ui) {
+        return false;
+    }
+    const auto generation = (*m_audio_ui)->document_generation();
+    if (generation == m_audio_document_generation) {
+        return false;
+    }
+    m_audio_document_generation = generation;
+    return (*m_audio_ui)->AudioControlsState().present == 3;
+}
+
+nlohmann::json RuntimeStateRecorder::audio_acceptance_json() const {
+    AudioBackendState backend;
+    if (m_audio && *m_audio) {
+        if (const auto* device = dynamic_cast<const MiniaudioManager*>(m_audio->get())) {
+            backend = device->AcceptanceState();
+        } else if (const auto* null_audio = dynamic_cast<const NullAudioManager*>(m_audio->get())) {
+            backend = null_audio->AcceptanceState();
+        } else {
+            backend.mode = "unknown";
+        }
+    }
+    std::optional<AudioVolumes> current;
+    if (m_audio_settings) {
+        const auto& user = m_audio_settings->user();
+        current = AudioVolumes{user.audio_master, user.audio_music, user.audio_sfx};
+    }
+    const AudioControlState controls =
+        m_audio_ui && *m_audio_ui ? (*m_audio_ui)->AudioControlsState() : AudioControlState{};
+    return BuildAudioAcceptance({.no_audio = m_config.no_audio,
+                                 .enable_audio = m_enable_audio_requested,
+                                 .telemetry = !m_config.audio_telemetry_path.empty()},
+                                m_loaded_audio_volumes,
+                                current,
+                                backend,
+                                controls);
 }
 
 const std::filesystem::path& RuntimeStateRecorder::artifact_dir() const {
@@ -381,6 +436,7 @@ RuntimeStateRecorder::build_state_json(const std::string& phase,
           {"no_ui", m_config.no_ui},
           {"hidden_window", m_config.hidden_window},
           {"memory_watermark_mb", m_config.memory_watermark_mb}}},
+        {"audio_acceptance", audio_acceptance_json()},
         {"memory", MemoryToJson(memory)},
         {"estimated_vram_bytes", 0},
         {"chunk_states", nlohmann::json::object()},
@@ -474,7 +530,12 @@ RuntimeStateRecorder::build_state_json(const std::string& phase,
                 {"farlod_builds_integrated_failed", farlod_stats.builds_integrated_failed},
                 {"farlod_builds_failed_total", farlod_stats.builds_failed_total},
                 {"farlod_evictions_this_frame", farlod_stats.evictions_this_frame},
-                {"farlod_pending_depth", farlod_stats.pending_depth}};
+                {"farlod_pending_depth", farlod_stats.pending_depth},
+                {"tiles_saved_async", farlod_stats.tiles_saved_async},
+                {"pending_saves", farlod_stats.pending_saves},
+                {"tile_save_failures", farlod_stats.tile_save_failures},
+                {"snapshot_bytes_copied", farlod_stats.snapshot_bytes_copied},
+                {"integration_uploads_deferred", farlod_stats.integration_uploads_deferred}};
         }
     }
 
@@ -492,11 +553,11 @@ RuntimeScenarioFrameRecorder::RuntimeScenarioFrameRecorder(
     bool enabled,
     int coverage_radius,
     std::filesystem::path output_dir,
-    std::unique_ptr<Luminumbra::Rendering::Camera>& g_camera)
+    std::unique_ptr<Luminumbra::Rendering::Camera>& camera_ref)
     : m_enabled(enabled)
     , m_coverage_radius(std::max(0, coverage_radius))
     , m_output_dir(std::move(output_dir))
-    , g_camera(g_camera)
+    , g_camera(camera_ref)
     , m_started_at(std::chrono::steady_clock::now()) {}
 
 bool RuntimeScenarioFrameRecorder::enabled() const {
@@ -549,9 +610,38 @@ void RuntimeScenarioFrameRecorder::record_frame(
     sample.water_stale_upload_candidates = upload.water_stale_upload_candidates;
     sample.water_stale_uploads_deferred = upload.water_stale_uploads_deferred;
     sample.water_deferred_nearer_than_selected = upload.water_deferred_nearer_than_selected;
+    if (const auto* farlod = render_pipeline.legacy_far_compatibility()) {
+        const auto& far_stats = farlod->stats();
+        sample.far_tiles_saved_async = far_stats.tiles_saved_async;
+        sample.far_pending_saves = far_stats.pending_saves;
+        sample.far_snapshot_bytes_copied = far_stats.snapshot_bytes_copied;
+        sample.far_integration_uploads_deferred = far_stats.integration_uploads_deferred;
+    }
     sample.gl_debug_errors = gl_debug.errors;
     m_samples.push_back(sample);
 }
+
+namespace {
+
+// Flushes and closes an artifact stream, reporting a write or close failure that
+// would otherwise leave a truncated file behind while the caller reports success.
+bool FinishArtifactStream(std::ofstream& output,
+                          const std::filesystem::path& path,
+                          const char* description) {
+    output.flush();
+    if (!output) {
+        LUMINUMBRA_CORE_ERROR("Failed to write {}: {}", description, path.string());
+        return false;
+    }
+    output.close();
+    if (!output) {
+        LUMINUMBRA_CORE_ERROR("Failed to close {}: {}", description, path.string());
+        return false;
+    }
+    return true;
+}
+
+} // namespace
 
 bool RuntimeScenarioFrameRecorder::write_artifacts() const {
     if (!m_enabled) {
@@ -603,6 +693,11 @@ bool RuntimeScenarioFrameRecorder::write_json(const std::filesystem::path& path)
                {"water_stale_uploads_deferred", sample.water_stale_uploads_deferred},
                {"water_deferred_nearer_than_selected",
                 sample.water_deferred_nearer_than_selected}}},
+             {"farlod",
+              {{"tiles_saved_async", sample.far_tiles_saved_async},
+               {"pending_saves", sample.far_pending_saves},
+               {"snapshot_bytes_copied", sample.far_snapshot_bytes_copied},
+               {"integration_uploads_deferred", sample.far_integration_uploads_deferred}}},
              {"gl_debug_errors", sample.gl_debug_errors}});
     }
 
@@ -618,7 +713,7 @@ bool RuntimeScenarioFrameRecorder::write_json(const std::filesystem::path& path)
         return false;
     }
     output << std::setw(2) << artifact << '\n';
-    return true;
+    return FinishArtifactStream(output, path, "runtime frame JSON");
 }
 
 bool RuntimeScenarioFrameRecorder::write_csv(const std::filesystem::path& path) const {
@@ -635,7 +730,8 @@ bool RuntimeScenarioFrameRecorder::write_csv(const std::filesystem::path& path) 
               "candidates,terrain_stale_uploads_deferred,terrain_deferred_nearer_than_selected,"
               "water_upload_candidates,water_uploads,water_uploads_deferred,water_stale_upload_"
               "candidates,water_stale_uploads_deferred,water_deferred_nearer_than_selected,gl_"
-              "debug_errors\n";
+              "debug_errors,far_tiles_saved_async,far_pending_saves,far_snapshot_bytes_copied,"
+              "far_integration_uploads_deferred\n";
     for (const RuntimeScenarioFrameSample& sample : m_samples) {
         output << sample.frame << ',' << sample.elapsed_seconds << ',' << sample.delta_ms << ','
                << sample.camera_position.x << ',' << sample.camera_position.y << ','
@@ -651,10 +747,12 @@ bool RuntimeScenarioFrameRecorder::write_csv(const std::filesystem::path& path) 
                << sample.water_upload_candidates << ',' << sample.water_uploads << ','
                << sample.water_uploads_deferred << ',' << sample.water_stale_upload_candidates
                << ',' << sample.water_stale_uploads_deferred << ','
-               << sample.water_deferred_nearer_than_selected << ',' << sample.gl_debug_errors
+               << sample.water_deferred_nearer_than_selected << ',' << sample.gl_debug_errors << ','
+               << sample.far_tiles_saved_async << ',' << sample.far_pending_saves << ','
+               << sample.far_snapshot_bytes_copied << ',' << sample.far_integration_uploads_deferred
                << '\n';
     }
-    return true;
+    return FinishArtifactStream(output, path, "runtime frame CSV");
 }
 
 RuntimeBootMetricsRecorder::RuntimeBootMetricsRecorder(bool enabled,
@@ -841,10 +939,16 @@ bool RuntimeBootMetricsRecorder::write_json(const std::filesystem::path& path) c
     }
 
     output << "{\n";
-    output << "  \"schema\": \"luminumbra.runtime_boot.v1\",\n";
+    output << "  \"schema\": \"luminumbra.runtime_boot.v2\",\n";
     output << "  \"frames_requested\": " << m_target_frames << ",\n";
     output << "  \"frames_recorded\": " << m_frames.size() << ",\n";
     output << "  \"elapsed_ms\": " << elapsed_ms << ",\n";
+    // Snapshot at artifact write time; stores after this point are not included.
+    output << "  \"shader_cache\": "
+           << Luminumbra::Rendering::ProgramBinaryCache::FormatSummaryJson(
+                  Luminumbra::Rendering::ProgramBinaryCache::Counters(),
+                  Luminumbra::Rendering::ProgramBinaryCache::SessionAvailability())
+           << ",\n";
     output << "  \"frame_time_ms\": {\n";
     output << "    \"p50\": " << p50_ms << ",\n";
     output << "    \"p95\": " << p95_ms << ",\n";
@@ -901,7 +1005,7 @@ bool RuntimeBootMetricsRecorder::write_json(const std::filesystem::path& path) c
         output << "}\n";
     }
     output << "}\n";
-    return true;
+    return FinishArtifactStream(output, path, "runtime boot metrics JSON");
 }
 
 bool RuntimeBootMetricsRecorder::write_csv(const std::filesystem::path& path) const {
@@ -931,7 +1035,7 @@ bool RuntimeBootMetricsRecorder::write_csv(const std::filesystem::path& path) co
                << frame.water_slots_created << ',' << frame.water_slots_reused << ','
                << frame.water_slots_grown << ',' << frame.water_upload_failures << '\n';
     }
-    return true;
+    return FinishArtifactStream(output, path, "runtime boot metrics CSV");
 }
 
 } // namespace Luminumbra::Client::App

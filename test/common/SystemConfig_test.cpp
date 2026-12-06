@@ -6,25 +6,195 @@
 #include "../support/UniqueTempPath.h"
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
+#include <array>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <ios>
+#include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 
-#include <glm/glm.hpp>
+#include <glm/ext/vector_float3.hpp>
 #include <iomanip>
 
+#include "luminumbra_client/rendering/FarWorldCaveSelection.h"
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
+#include "luminumbra_client/rendering/FarWorldSelection.h"
+#include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/components/CreatureComponents.h"
+#include "luminumbra_common/components/MortalComponents.h"
+#include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/core/FramePacing.h"
+#include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/core/SystemConfigRegistry.gen.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h" // StableChecksum
+#include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/world/FarVolume.h"
+#include "luminumbra_common/world/GameSession.h"
 
 using luminumbra::core::SysKey;
 using luminumbra::core::SysParam;
 using luminumbra::core::SystemConfig;
 
 namespace {
+
+class RuntimeSystemConfig : public testing::Test {
+protected:
+    const std::filesystem::path& Directory() const {
+        return directory;
+    }
+    const std::filesystem::path& Runtime() const {
+        return runtime;
+    }
+    void SetUp() override {
+        previous_cwd = std::filesystem::current_path();
+        directory = Luminumbra::TestSupport::CreateUniqueTempDirectory("runtime-config-");
+        runtime = directory / std::filesystem::path(u8"runtime-\u4e16\u754c-\u03a9");
+        std::filesystem::create_directories(runtime / "data/common");
+        const auto unrelated = directory / "launch";
+        std::filesystem::create_directories(unrelated / "data/common");
+        Write(unrelated / "data/common/systems.json",
+              R"({"sim":{"erosion":{"enabled":false}},"user":{"video":{"fov":60}}})");
+        std::filesystem::current_path(unrelated);
+    }
+    void TearDown() override {
+        std::error_code error;
+        std::filesystem::current_path(previous_cwd, error);
+        std::filesystem::remove_all(directory, error);
+    }
+    static void Write(const std::filesystem::path& path, const std::string& bytes) {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output << bytes;
+        ASSERT_TRUE(output.good());
+    }
+
+private:
+    std::filesystem::path directory;
+    std::filesystem::path runtime;
+    std::filesystem::path previous_cwd;
+};
+
+TEST_F(RuntimeSystemConfig, OverlayReplacementFailurePreservesBytesAndRetryOverwrites) {
+    const auto path = Directory() / "settings.json";
+    auto config = SystemConfig::FromJsonString(R"({"user":{"video":{"fov":80}}})");
+    ASSERT_TRUE(config.SaveUserOverlay(path));
+    std::string before;
+    {
+        const std::ifstream input(path, std::ios::binary);
+        std::ostringstream bytes;
+        bytes << input.rdbuf();
+        before = bytes.str();
+    }
+    config.user().fov = 100.0f;
+    Luminumbra::Persistence::WorldSaveService::set_interrupt_before_region_replace_for_testing(
+        true);
+    const bool saved = config.SaveUserOverlay(path);
+    Luminumbra::Persistence::WorldSaveService::set_interrupt_before_region_replace_for_testing(
+        false);
+    EXPECT_FALSE(saved);
+    {
+        const std::ifstream input(path, std::ios::binary);
+        std::ostringstream bytes;
+        bytes << input.rdbuf();
+        EXPECT_EQ(bytes.str(), before);
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(Directory()))
+        EXPECT_EQ(
+            Luminumbra::Filesystem::GenericUtf8PathString(entry.path().filename()).find(".tmp."),
+            std::string::npos);
+    ASSERT_TRUE(config.SaveUserOverlay(path));
+    EXPECT_FLOAT_EQ(SystemConfig::LoadFromFile(path).user().fov, 100.0f);
+    config.user().fov = 110.0f;
+    ASSERT_TRUE(config.SaveUserOverlay(path));
+    EXPECT_FLOAT_EQ(SystemConfig::LoadFromFile(path).user().fov, 110.0f);
+}
+
+TEST_F(RuntimeSystemConfig, DefaultsAndUserOverlayComeFromRuntimeRoot) {
+    Write(Runtime() / "data/common/systems.json",
+          R"({"sim":{"plant_growth":{"enabled":false}},"user":{"video":{"fov":80}}})");
+    const auto defaults = SystemConfig::LoadFromRuntimeRoot(Runtime());
+    EXPECT_TRUE(defaults.enabled(SysKey::SimErosion));
+    EXPECT_FALSE(defaults.enabled(SysKey::SimPlantGrowth));
+    EXPECT_FLOAT_EQ(defaults.user().fov, 80.0f);
+
+    const auto overlay = Directory() / "settings.json";
+    Write(overlay, R"({"sim":{"plant_growth":{"enabled":true}},"user":{"video":{"fov":100}}})");
+    const auto layered = SystemConfig::LoadFromRuntimeRoot(Runtime(), overlay);
+    EXPECT_TRUE(layered.enabled(SysKey::SimErosion));
+    EXPECT_FALSE(layered.enabled(SysKey::SimPlantGrowth));
+    EXPECT_FLOAT_EQ(layered.user().fov, 100.0f);
+}
+
+TEST_F(RuntimeSystemConfig, NativePathsPreserveLayeringAndExplicitFailure) {
+    const auto defaults = Runtime() / "data/common/systems.json";
+    const auto overlay = Runtime() / std::filesystem::path(u8"settings-\u4e16\u754c.json");
+    const auto explicit_path = Runtime() / std::filesystem::path(u8"override-\u03a9.json");
+    Write(defaults, R"({"sim":{"plant_growth":{"enabled":false}},"user":{"video":{"fov":80}}})");
+    Write(overlay, R"({"sim":{"plant_growth":{"enabled":true}},"user":{"video":{"fov":100}}})");
+    Write(explicit_path, R"({"sim":{"erosion":{"enabled":false}},"user":{"video":{"fov":60}}})");
+    EXPECT_FALSE(SystemConfig::LoadFromFile(defaults).enabled(SysKey::SimPlantGrowth));
+    auto config = SystemConfig::LoadLayered(defaults, overlay);
+    EXPECT_FALSE(config.enabled(SysKey::SimPlantGrowth));
+    EXPECT_TRUE(config.enabled(SysKey::SimErosion));
+    EXPECT_FLOAT_EQ(config.user().fov, 100.0f);
+    EXPECT_EQ(config.ComputeConfigSubHash(),
+              SystemConfig::LoadFromRuntimeRoot(Runtime(), overlay).ComputeConfigSubHash());
+    std::string error;
+    ASSERT_TRUE(SystemConfig::TryLoadFromFile(explicit_path, config, error)) << error;
+    EXPECT_FALSE(config.enabled(SysKey::SimErosion));
+    EXPECT_FLOAT_EQ(config.user().fov, 100.0f);
+    const auto hash = config.ComputeConfigSubHash();
+    for (const auto* invalid : {"", "{", "[]", "null", "{} trailing"}) {
+        Write(explicit_path, invalid);
+        EXPECT_FALSE(SystemConfig::TryLoadFromFile(explicit_path, config, error));
+        EXPECT_EQ(config.ComputeConfigSubHash(), hash);
+        EXPECT_FLOAT_EQ(config.user().fov, 100.0f);
+    }
+    std::filesystem::remove(explicit_path);
+    EXPECT_FALSE(SystemConfig::TryLoadFromFile(explicit_path, config, error));
+    EXPECT_EQ(config.ComputeConfigSubHash(), hash);
+    ASSERT_TRUE(config.SaveUserOverlay(overlay));
+    EXPECT_FLOAT_EQ(SystemConfig::LoadLayered(defaults, overlay).user().fov, 100.0f);
+    std::filesystem::remove(overlay);
+    EXPECT_TRUE(SystemConfig::LoadLayered(defaults, overlay)
+                    .settings_load_report()
+                    .needs_first_launch_detection);
+    std::filesystem::create_directory(overlay);
+    EXPECT_EQ(SystemConfig::LoadLayered(defaults, overlay).settings_load_report().state,
+              luminumbra::core::SettingsLoadState::Recovery);
+    const auto blocked_parent = Runtime() / std::filesystem::path(u8"blocked-\u4e16\u754c");
+    Write(blocked_parent, "unchanged blocker bytes");
+    EXPECT_FALSE(config.SaveUserOverlay(blocked_parent / "settings.json"));
+    const std::ifstream blocker(blocked_parent, std::ios::binary);
+    std::ostringstream blocker_bytes;
+    blocker_bytes << blocker.rdbuf();
+    EXPECT_EQ(blocker_bytes.str(), "unchanged blocker bytes");
+}
+
+TEST_F(RuntimeSystemConfig, UnavailableOrPartialRuntimeDefaultsNeverUseLaunchDirectory) {
+    const auto file = Runtime() / "data/common/systems.json";
+    const auto expect_defaults = [&] {
+        const auto config = SystemConfig::LoadFromRuntimeRoot(Runtime());
+        EXPECT_TRUE(config.enabled(SysKey::SimErosion));
+        EXPECT_EQ(config.ComputeConfigSubHash(), SystemConfig::Defaults().ComputeConfigSubHash());
+        EXPECT_FLOAT_EQ(config.user().fov, SystemConfig::Defaults().user().fov);
+    };
+    expect_defaults(); // Missing defaults.
+    std::filesystem::create_directory(file);
+    expect_defaults(); // A directory cannot supply a configuration document.
+    std::filesystem::remove(file);
+    for (const auto* bytes : {"", " ", "{\"sim\":"}) {
+        Write(file, bytes);
+        expect_defaults();
+    }
+}
 
 constexpr const char* kSimulationGateNames[]{
 #define SIM_GATE_Sim(NAME) NAME,
@@ -71,13 +241,249 @@ std::string ConfigIdentity(const SystemConfig& config) {
 TEST(SystemConfig, SimulationIdentityPinsShippingDefaults) {
     // Exact little-endian scalar serialization, independently computed with stdlib Python.
     // See docs/development/system-config-identity.md for the complete computation.
-    EXPECT_EQ(ConfigIdentity(SystemConfig::Defaults()), "60ab3c242d54ce89");
+    EXPECT_EQ(Luminumbra::world::GameSession{}.LegacyRevision3SystemConfigIdentity(),
+              "60ab3c242d54ce89");
+    EXPECT_EQ(ConfigIdentity(SystemConfig::Defaults()), "d927d41f80a63381");
     const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
                       "data/common/systems.json";
     ASSERT_TRUE(std::filesystem::exists(path));
-    EXPECT_EQ(ConfigIdentity(SystemConfig::LoadFromFile(path.string())), "60ab3c242d54ce89");
+    Luminumbra::world::GameSession legacy;
+    legacy.ApplySystemConfig(SystemConfig::LoadFromFile(path));
+    EXPECT_EQ(legacy.LegacyRevision3SystemConfigIdentity(), "60ab3c242d54ce89");
+    EXPECT_EQ(ConfigIdentity(SystemConfig::LoadFromFile(path)), "d927d41f80a63381");
     EXPECT_EQ(luminumbra::core::SimulationIdentityValues{}.ComputeIdentity(),
               ConfigIdentity(SystemConfig::Defaults()));
+    // The previously admitted revision-4 shipping identity must no longer match.
+    EXPECT_NE(ConfigIdentity(SystemConfig::Defaults()), "2f2a9405252345a8");
+    // The revision-5 shipping identity must no longer match either.
+    EXPECT_NE(ConfigIdentity(SystemConfig::Defaults()), "35e233a89e8c87b1");
+    // Nor the revision-7 identity from before reproduction-born creatures could die.
+    EXPECT_NE(ConfigIdentity(SystemConfig::Defaults()), "bf3da613768a50cb");
+}
+
+TEST(SystemConfig, RegionalCadenceAuthorityIdentity) {
+    using Values = luminumbra::core::SimulationIdentityValues;
+    namespace C = Luminumbra::Components;
+    Luminumbra::world::GameSession session;
+    EXPECT_EQ(Values::kAuthorityRulesRevision, 13u);
+    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 13u);
+    EXPECT_EQ(session.SystemConfigIdentity(), "d927d41f80a63381");
+    EXPECT_NE(session.SystemConfigIdentity(), "bf48b15682a969bd");
+    EXPECT_TRUE(session.SimulationHostIntegrationEnabled());
+    session.SetActiveRegionsEnabled(false);
+    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 13u);
+    EXPECT_NE(session.SystemConfigIdentity(), "bafe22eabc5fc385");
+    EXPECT_EQ(session.SystemConfigIdentity(), "f3262c50214c5f40");
+    EXPECT_FALSE(session.SimulationHostIntegrationEnabled());
+    session.SetActiveRegionsEnabled(true);
+    EXPECT_EQ(session.SystemConfigIdentity(), "d927d41f80a63381");
+
+    // Public production construction must dispatch elapsed consumers, including
+    // reduced owners. Twelve ticks and one inert creature keep this bounded.
+    session.SetReplicatedSimulationAnchors({});
+    session.SetRegionSchedulerConfig({.work_limit = 1000000, .hold_ticks = 2, .reduced_shift = 1});
+    session.PinActiveRegion({0, 0}, true);
+    auto& registry = session.GetRegistry();
+    const auto mortal = registry.create();
+    registry.emplace<C::TransformComponent>(mortal).position = {8, 0, 8};
+    registry.emplace<C::MortalComponent>(mortal).lifespan_ticks = 100000;
+    registry.emplace<C::CreatureComponent>(mortal).eaten = true;
+    std::uint32_t serviced = 0;
+    bool saw_reduced = false;
+    for (std::uint32_t tick = 1; tick <= 12; ++tick) {
+        if (tick == 2 || tick == 3 || (tick > 3 && tick % 2 == 1))
+            session.RecordActiveRegionWork({{0, 0}, 2000000, 0, 0, 0});
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        saw_reduced = saw_reduced || session.GetActiveRegionLedger().records().at({0, 0}).state ==
+                                         Luminumbra::world::RegionState::Reduced;
+        if (!session.GetRegionSchedule().due.empty()) {
+            ++serviced;
+            EXPECT_EQ(registry.get<C::MortalComponent>(mortal).age_ticks, tick);
+        }
+    }
+    EXPECT_TRUE(saw_reduced);
+    EXPECT_LT(serviced, 12u);
+}
+
+TEST(SystemConfig, FrozenHistoricalIdentityVectorsCoverEveryAppliedSetting) {
+    // Fixed reference digests from the frozen 297-byte revision-3 projection and
+    // independent encoding: 339 bytes with regions off, 359 with regions on.
+    struct Vector {
+        const char* name;
+        std::array<const char*, 4> hashes;
+    };
+    constexpr Vector vectors[]{
+        {"hydrology_weather",
+         {"b1975c398a0d70f1", "04f5fc0bac80d54f", "23be26e2546a0e7a", "0d17d87dbbc5ef96"}},
+        {"weather_events",
+         {"979cacb197b79b45", "51991e54ec7be2e3", "455e323c2d5080de", "e4a9a882903b1c12"}},
+        {"aether_state",
+         {"4da37f266978b979", "f0f4b0aecc975c97", "a9f11c36b15d4702", "cb8a7d450841b69e"}},
+        {"water_high_res",
+         {"f19ddc19ff363221", "e1f8415fdfa9c35f", "77bc1aa8d3d992aa", "8faba851880cb906"}},
+        {"active_regions",
+         {"0820e02bb23ece12", "f3262c50214c5f40", "60ab3c242d54ce89", "d927d41f80a63381"}},
+        {"mutation_rate",
+         {"685d3dd6e3bacd77", "60bbc2a8d6521f4d", "87c6f0914eb60e88", "88942195f5526584"}},
+        {"energy_drain_per_second",
+         {"f308a2a1a5d112a9", "b8f3254996b7f7db", "2049da7218c8c4b2", "01cc99b5e8a823ea"}},
+        {"energy_rest_recover",
+         {"f316851aa23f4334", "4340cb64d4ade84a", "5c667288b978f003", "901a301064f06ec3"}},
+        {"energy_sleep_recover",
+         {"07d7dc3b1cb8e286", "cc966c30660b8bfc", "10afe978edc705ad", "314f84e7e443c4b5"}},
+        {"hunger_growth_per_second",
+         {"789f49bc80b89f48", "2da36fb94a4d23a2", "fcded29c6381fc37", "7a07bf5f1a1050fb"}},
+        {"hunger_graze_sate",
+         {"e0c54945f81bebd2", "fcc32b866107dd80", "bfa151bde98c6f49", "673c63fe8be048c1"}},
+        {"stamina_rest_recover",
+         {"1d8582c805590483", "e01fc2e55b888e6d", "7fbbf8d5d02193b4", "6ad5415f4b0a7fe4"}},
+        {"stamina_move_drain",
+         {"32e3f58cad39f794", "973579de9fdde576", "3670057f1b14c3e3", "ff0b4bb6d7c8a787"}},
+        {"herd_weight",
+         {"01da4d6dacc5ce11", "3fbac31a78555413", "0cd5ce25eea4171a", "1b606bc2f31767e2"}},
+        {"alignment_weight",
+         {"8548338bfa873dd2", "ab822cd0076ebe00", "64243c03ebf7c149", "4c00a8d6be444541"}},
+        {"catch_radius",
+         {"9c9a064a0d815352", "978dc4fffbd19e00", "77592945e93dc0c9", "1a3516c9bbfd2541"}},
+        {"catch_satiation",
+         {"ff92cc970fa81e81", "8ea0a8b7d41d03eb", "f4b51fb6cf0e578a", "7099ab817212e15a"}},
+        {"flock_neighbor_radius",
+         {"66d35a8ed48e9382", "2164a81d045e5f30", "57846f6b4646eff9", "420bad1548a2b951"}},
+        {"flock_separation_radius",
+         {"f36052321e998752", "6cc61867bd1fd280", "ce1f752dfa55f4c9", "3c953c9399474dc1"}},
+        {"flock_cohesion_weight",
+         {"35799529611c3ef7", "e8dbff525f64b555", "6419052d9ac49008", "44b22bd1d2baab8c"}},
+        {"flock_separation_weight",
+         {"fc70e688455b7206", "1a5527d7b7a7d06c", "7b895025fac53f2d", "c5a1fa5084ba6c45"}},
+        {"graze_radius",
+         {"43327ef3839a8cd2", "4bf67d58a0b1af80", "220e876b750b1049", "e4ec58c83df4bac1"}},
+        {"graze_per_creature",
+         {"fc072684a572ed4b", "8fa55fa361de0a61", "4821155bbaf8af5c", "d1766e559bebc7e0"}},
+        {"regrow_per_tick",
+         {"8829887f8c91cf3d", "046698f340ce1767", "a26425a9c07e3cd6", "25242fa96a6c6ece"}},
+        {"feed_per_graze",
+         {"6a01bedb4fea3e78", "f413651c342e5a1a", "4b8920bf3f9be767", "275cf2c6fa80a4f3"}},
+        {"rise_rate_per_second",
+         {"d58e9289ead43be3", "5d2936316ccbb435", "d20282977cf96f94", "8aa7f586e9c6afac"}},
+        {"drink_rate_per_second",
+         {"23959a73c2d11e52", "505181091b364280", "fe54bd6f9e8d8bc9", "bf6ee4bdfe18bdc1"}},
+        {"seek_threshold",
+         {"a4818c84cd83cc33", "ce572a10e567f4a5", "77c086e95acb7d64", "914d15d7d5e1e47c"}},
+        {"hunger_threshold",
+         {"187dca69ca9a513b", "79ab4564bd853985", "0e2a413a6b9f490c", "71539844850c311c"}},
+        {"feed_radius",
+         {"23cb6d3f5fd7e78b", "1cfefa9b1f36c89d", "3262959885cf209c", "f45123b81079dbf4"}},
+        {"feed_rate_per_tick",
+         {"2634683024d49a3b", "67f7808d8888df29", "1be0df00c5d9920c", "c6a572ce75ad5b08"}},
+        {"maturity_ticks",
+         {"aa5addef1bd017a3", "3d133230f39b4db1", "8da2c96e50024954", "ce610ff29f032b50"}},
+        {"cooldown_ticks",
+         {"9855901802c6298b", "3cb6ab688bd529d1", "a6ecb87128bd629c", "1284dad2496d1c30"}},
+        {"healthy_stamina",
+         {"6f47172c8a7d2fd2", "a3bf5eebbf2e3e00", "4e231fa47bedb349", "d7acf5be059bc541"}},
+        {"mate_seek_radius",
+         {"f2dc3640d6074196", "7d592ce8025c462c", "ea4ca76611a910fd", "bdfeb20bec3e7305"}},
+        {"courtship_radius",
+         {"75bdd1c6e3c940d2", "20dcbee46ae7b880", "5499da3ed539c449", "188937b5974a13c1"}},
+        {"courtship_ticks",
+         {"bdf689fe074c9c27", "36e4d5eaa31af78d", "1c0427bf58fe8038", "6f3aed7f73f8fec4"}},
+        {"spawn_radius",
+         {"9d31f8449f67230e", "4fb30f2892af6f20", "cfe1b76e5757ddb5", "dc74d35fadc1e0a1"}},
+        {"deposit",
+         {"7568296522c4fe1b", "1b9d2b9c00acd98d", "2857e1634040ad6c", "b47d70d0c80280c4"}},
+        {"trail_weight",
+         {"5f470b8621134834", "804cbf409b5dfd5a", "c896f8f4384cf503", "03f308f934f2e133"}},
+        {"goal_weight",
+         {"39b325ecef65bad3", "5cf8de5fdb0d0dd5", "05629935822ec304", "ce8ae56b4f8da80c"}},
+        {"amplitude",
+         {"a01007e699175c93", "2cacb03e3a2d1465", "fdcc2987aac02fdc", "9a14ac39bd593be4"}},
+    };
+    const auto variants = Luminumbra::TestSupport::SimulationConfigVariants();
+    ASSERT_EQ(variants.size(), std::size(vectors));
+    for (std::size_t i = 0; i < variants.size(); ++i) {
+        ASSERT_EQ(variants[i].first, vectors[i].name);
+        for (const bool regions : {false, true}) {
+            SCOPED_TRACE(variants[i].first + (regions ? " regions on" : " regions off"));
+            Luminumbra::world::GameSession session;
+            session.ApplySystemConfig(variants[i].second);
+            session.SetActiveRegionsEnabled(regions);
+            const std::size_t offset = regions ? 2u : 0u;
+            EXPECT_EQ(session.LegacyRevision3SystemConfigIdentity(), vectors[i].hashes[offset]);
+            EXPECT_EQ(session.SystemConfigIdentity(), vectors[i].hashes[offset + 1]);
+        }
+    }
+}
+
+TEST(SystemConfig, FrozenIdentitySessionOptionsCoverBothRegionProfiles) {
+    constexpr std::array<const char*, 2> expected[]{
+        {"6940021d07bb62cf", "9c96d05c2f629b2d"},
+        {"dc39d8a56618c7ff", "7aa0673947864739"},
+        {"0017f78957d1631d", "104e314889e9108b"},
+        {"c66b76418c25cab5", "4b12248c50eae4b3"},
+        {"fb71ff0134ef6715", "46e990a2695ccf53"},
+        {"0820df2bb23ecc5f", "2b98d7f3045f37d9"},
+        {"973a17daa4bfe1cc", "9903447e47acef18"},
+        {"e49a4f3da30a6690", "07c1eb73fb64bda8"},
+        {"8426406d0826954e", "a1ec9e1da9795fe2"},
+        {"acd293f874d98fe6", "50151db326e82cda"},
+        {"6d5a1d4eaaa43586", "1c770d27dc8c747a"},
+        {"60ab39242d54c970", "5915e892f61c7948"},
+    };
+    std::size_t index = 0;
+    for (const bool regions : {false, true}) {
+        for (int option = 0; option < 6; ++option) {
+            SCOPED_TRACE(::testing::Message() << "regions=" << regions << " option=" << option);
+            Luminumbra::world::GameSession session;
+            session.SetActiveRegionsEnabled(regions);
+            auto scheduler = Luminumbra::world::RegionSchedulerConfig{};
+            switch (option) {
+                case 0:
+                    session.SetFiniteHydrologyEnabled(false);
+                    break;
+                case 1:
+                    session.SetWeatherRainEnabled(true, 26);
+                    break;
+                case 2:
+                    session.SetWeatherRainEnabled(true, std::numeric_limits<std::int32_t>::min());
+                    break;
+                case 3:
+                    --scheduler.work_limit;
+                    session.SetRegionSchedulerConfig(scheduler);
+                    break;
+                case 4:
+                    ++scheduler.hold_ticks;
+                    session.SetRegionSchedulerConfig(scheduler);
+                    break;
+                case 5:
+                    ++scheduler.reduced_shift;
+                    session.SetRegionSchedulerConfig(scheduler);
+                    break;
+            }
+            EXPECT_EQ(session.LegacyRevision3SystemConfigIdentity(), expected[index][0]);
+            EXPECT_EQ(session.SystemConfigIdentity(), expected[index][1]);
+            ++index;
+        }
+    }
+    EXPECT_EQ(index, std::size(expected));
+}
+
+TEST(SystemConfig, HistoricalInspectionDoesNotReplaceResolvedCalendarIdentity) {
+    luminumbra::core::SimulationIdentityValues values;
+    const auto historical = values.ComputeLegacyRevision3Identity();
+    const auto current = values.ComputeIdentity();
+    ++values.day_length_ticks;
+    EXPECT_EQ(values.ComputeLegacyRevision3Identity(), historical);
+    EXPECT_NE(values.ComputeIdentity(), current);
+
+    Luminumbra::world::GameSession session;
+    const auto selected_calendar = Luminumbra::world::WorldCalendar::Legacy();
+    const auto selected_identity = session.SystemConfigIdentity(selected_calendar);
+    EXPECT_NE(selected_identity, session.SystemConfigIdentity());
+    EXPECT_EQ(session.LegacyRevision3SystemConfigIdentity(), historical);
+    session.SetActiveRegionsEnabled(false);
+    EXPECT_EQ(session.SystemConfigIdentity(), session.SystemConfigIdentity(selected_calendar));
+    EXPECT_NE(session.LegacyRevision3SystemConfigIdentity(), session.SystemConfigIdentity());
 }
 
 TEST(SystemConfig, SimulationIdentityCoversEveryAppliedInput) {
@@ -154,18 +560,19 @@ TEST(SystemConfig, ExplicitOverrideLoadsHistoricalConfiguration) {
                       "fixtures/historical-defaults-off.json";
     SystemConfig config;
     std::string error = "previous error";
-    ASSERT_TRUE(SystemConfig::TryLoadFromFile(path.string(), config, error)) << error;
+    ASSERT_TRUE(SystemConfig::TryLoadFromFile(path, config, error)) << error;
     EXPECT_TRUE(error.empty());
 #define EXPECT_HISTORICAL_KEY(ENUM, SECTION, JSON_SECTION, JSON_NAME, RESIDENCY)                   \
-    if (std::string(JSON_SECTION) == "sim")                                                        \
-        EXPECT_FALSE(config.enabled(SysKey::ENUM)) << JSON_NAME;
+    if (std::string(JSON_SECTION) == "sim") {                                                      \
+        EXPECT_FALSE(config.enabled(SysKey::ENUM)) << (JSON_NAME);                                 \
+    }
     LUMIN_CONFIG_KEY_TABLE(EXPECT_HISTORICAL_KEY)
 #undef EXPECT_HISTORICAL_KEY
     EXPECT_TRUE(config.ComputeConfigSubHash().empty());
     EXPECT_TRUE(config.enabled(SysKey::RenderFarWorldLadder));
     EXPECT_FALSE(config.enabled(SysKey::RenderCircadian));
     EXPECT_NE(ConfigIdentity(config), ConfigIdentity(SystemConfig::Defaults()));
-    EXPECT_EQ(ConfigIdentity(config), ConfigIdentity(SystemConfig::LoadFromFile(path.string())));
+    EXPECT_EQ(ConfigIdentity(config), ConfigIdentity(SystemConfig::LoadFromFile(path)));
 }
 
 TEST(SystemConfig, ExplicitOverrideRefusesInvalidFilesWithoutChangingSnapshot) {
@@ -177,7 +584,7 @@ TEST(SystemConfig, ExplicitOverrideRefusesInvalidFilesWithoutChangingSnapshot) {
         SystemConfig::FromJsonString(R"({"sim":{"water_high_res":{"enabled":false}}})");
     const auto identity = ConfigIdentity(config);
     std::string error;
-    EXPECT_FALSE(SystemConfig::TryLoadFromFile(path.string(), config, error));
+    EXPECT_FALSE(SystemConfig::TryLoadFromFile(path, config, error));
     EXPECT_FALSE(error.empty());
     EXPECT_EQ(ConfigIdentity(config), identity);
     for (const char* text : {"",
@@ -192,10 +599,45 @@ TEST(SystemConfig, ExplicitOverrideRefusesInvalidFilesWithoutChangingSnapshot) {
             ASSERT_TRUE(file.good());
             file << text;
         }
-        EXPECT_FALSE(SystemConfig::TryLoadFromFile(path.string(), config, error));
+        EXPECT_FALSE(SystemConfig::TryLoadFromFile(path, config, error));
         EXPECT_FALSE(error.empty());
         EXPECT_EQ(ConfigIdentity(config), identity);
     }
+    std::filesystem::remove_all(directory, remove_error);
+}
+
+TEST(SystemConfig, FileReadersRefuseRawNulWithoutChangingExplicitSnapshot) {
+    const auto directory =
+        Luminumbra::TestSupport::CreateUniqueTempDirectory("lumin-systemconfig-nul-");
+    const auto path = directory / "override.json";
+    SystemConfig config =
+        SystemConfig::FromJsonString(R"({"sim":{"water_high_res":{"enabled":false}}})");
+    const auto identity = ConfigIdentity(config);
+    const std::string valid = R"({"sim":{"plant_growth":{"enabled":false}}})";
+    for (const auto position : {std::size_t{0}, valid.size() / 2, valid.size()}) {
+        auto bytes = valid;
+        bytes.insert(position, 1, '\0');
+        bytes += "garbage";
+        {
+            std::ofstream file(path, std::ios::binary);
+            ASSERT_TRUE(file.good());
+            file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            file.close();
+            ASSERT_FALSE(file.fail());
+        }
+        std::string error;
+        EXPECT_FALSE(SystemConfig::TryLoadFromFile(path, config, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(ConfigIdentity(config), identity);
+        EXPECT_TRUE(SystemConfig::LoadFromFile(path).enabled(SysKey::SimPlantGrowth));
+        EXPECT_TRUE(SystemConfig::FromJsonString(bytes).enabled(SysKey::SimPlantGrowth));
+        config.user().frame_cap = 60;
+        config.OverlayUserFromJsonString(bytes);
+        EXPECT_EQ(config.user().frame_cap, 60);
+        EXPECT_EQ(config.settings_load_report().state,
+                  luminumbra::core::SettingsLoadState::Recovery);
+    }
+    std::error_code remove_error;
     std::filesystem::remove_all(directory, remove_error);
 }
 
@@ -435,6 +877,68 @@ TEST(SystemConfig, UserVideoDefaults) {
     const auto& u = config.user();
     EXPECT_FLOAT_EQ(u.mouse_sensitivity, 0.025f);
     EXPECT_TRUE(u.vsync);
+    EXPECT_EQ(u.frame_cap, 0);
+}
+
+TEST(SystemConfig, FramePacingPersistsEverySupportedChoice) {
+    for (const int cap : {0, 30, 60, 120, 144, 165, 240}) {
+        for (const bool vsync : {false, true}) {
+            SCOPED_TRACE(cap);
+            SCOPED_TRACE(vsync);
+            const Luminumbra::TestSupport::ScopedTempFile file("frame_pacing_", ".json");
+            const nlohmann::json document = {
+                {"user", {{"video", {{"vsync", vsync}, {"frame_cap", cap}}}}}};
+            const auto config = SystemConfig::FromJsonString(document.dump());
+            EXPECT_EQ(config.user().vsync, vsync);
+            EXPECT_EQ(config.user().frame_cap, cap);
+            ASSERT_TRUE(config.SaveUserOverlay(file.Path()));
+            const auto reloaded = SystemConfig::LoadLayered("", file.Path());
+            EXPECT_EQ(reloaded.user().vsync, vsync);
+            EXPECT_EQ(reloaded.user().frame_cap, cap);
+            EXPECT_EQ(reloaded.ComputeConfigSubHash(),
+                      SystemConfig::Defaults().ComputeConfigSubHash());
+        }
+    }
+}
+
+TEST(SystemConfig, InvalidFramePacingValuesKeepDefaultsOrPreviousOverlay) {
+    const auto invalid_caps = nlohmann::json::parse(
+        R"([null,true,false,"30","60","165","unlimited",30.0,60.0,60.5,165.0,
+            -1,1,29,31,61,164,166,300,[],{},4294967326,4294967356,4294967461,
+            18446744073709551615,-9223372036854775808])");
+    for (const auto& cap : invalid_caps) {
+        SCOPED_TRACE(cap.dump());
+        const nlohmann::json document = {{"user", {{"video", {{"frame_cap", cap}}}}}};
+        EXPECT_EQ(SystemConfig::FromJsonString(document.dump()).user().frame_cap, 0);
+        auto config = SystemConfig::Defaults();
+        config.OverlayUserFromJsonString(R"({"user":{"video":{"frame_cap":144}}})");
+        config.OverlayUserFromJsonString(document.dump());
+        EXPECT_EQ(config.user().frame_cap, 144);
+    }
+    const auto invalid_vsync = nlohmann::json::parse(R"([null,0,1,"on","off",[],{}])");
+    for (const auto& vsync : invalid_vsync) {
+        SCOPED_TRACE(vsync.dump());
+        const nlohmann::json document = {{"user", {{"video", {{"vsync", vsync}}}}}};
+        EXPECT_TRUE(SystemConfig::FromJsonString(document.dump()).user().vsync);
+        auto config = SystemConfig::Defaults();
+        config.OverlayUserFromJsonString(R"({"user":{"video":{"vsync":false}}})");
+        config.OverlayUserFromJsonString(document.dump());
+        EXPECT_FALSE(config.user().vsync);
+    }
+    auto config = SystemConfig::Defaults();
+    config.OverlayUserFromJsonString(R"({"user":{"video":{"vsync":false,"frame_cap":240}}})");
+    config.OverlayUserFromJsonString(R"({"user":{"video":{"unknown_setting":120}}})");
+    config.OverlayUserFromJsonString(R"({"user":{"video":{}}})");
+    EXPECT_FALSE(config.user().vsync);
+    EXPECT_EQ(config.user().frame_cap, 240);
+}
+
+TEST(SystemConfig, InvalidInMemoryFrameCapSavesAsUnlimited) {
+    const Luminumbra::TestSupport::ScopedTempFile file("frame_pacing_", ".json");
+    auto config = SystemConfig::Defaults();
+    config.user().frame_cap = 61;
+    ASSERT_TRUE(config.SaveUserOverlay(file.Path()));
+    EXPECT_EQ(SystemConfig::LoadFromFile(file.Path()).user().frame_cap, 0);
 }
 
 // -105 — keybind map resolves action->key; missing action -> fallback.
@@ -466,18 +970,18 @@ TEST(SystemConfig, UserOverlaySaveReload) {
     std::filesystem::remove_all(dir, rm_ec); // non-throwing pre-clean
     const std::filesystem::path path = dir / "settings.json";
 
-    SystemConfig cfg = SystemConfig::FromJsonString(R"({
+    const SystemConfig cfg = SystemConfig::FromJsonString(R"({
       "sim": { "erosion": { "enabled": true } },
       "user": { "video": { "fov": 95.0, "window_mode": "windowed" },
                 "controls": { "Sprint": 340 } }
     })");
-    ASSERT_TRUE(cfg.SaveUserOverlay(path.string()));
+    ASSERT_TRUE(cfg.SaveUserOverlay(path));
 
     // The written file must contain only user.* — no sim/render keys. Scope the stream so
     // its handle is closed before cleanup (Windows can't delete an open file).
     std::string text;
     {
-        std::ifstream in(path);
+        const std::ifstream in(path);
         std::ostringstream ss;
         ss << in.rdbuf();
         text = ss.str();
@@ -486,7 +990,7 @@ TEST(SystemConfig, UserOverlaySaveReload) {
     EXPECT_EQ(text.find("\"sim\""), std::string::npos);
     EXPECT_EQ(text.find("\"render\""), std::string::npos);
 
-    const SystemConfig reloaded = SystemConfig::LoadFromFile(path.string());
+    const SystemConfig reloaded = SystemConfig::LoadFromFile(path);
     EXPECT_FLOAT_EQ(reloaded.user().fov, 95.0f);
     EXPECT_EQ(reloaded.user().window_mode, "windowed");
     EXPECT_EQ(reloaded.keybind("Sprint", -1), 340);
@@ -528,7 +1032,7 @@ TEST(SystemConfig, EnabledMissingTrueFalseAndMalformed) {
                               "{\"enabled\":null}",
                               "false"}) {
         auto json = nlohmann::json::parse(entry);
-        nlohmann::json document = {{"sim", {{"erosion", json}}}};
+        const nlohmann::json document = {{"sim", {{"erosion", json}}}};
         const auto cfg = SystemConfig::FromJsonString(document.dump());
         const bool expected = !(json.is_object() && json.contains("enabled") &&
                                 json["enabled"].is_boolean() && !json["enabled"].get<bool>());
@@ -545,10 +1049,10 @@ TEST(SystemConfig, PackagedFlagsAgreeWithCompiledDefaults) {
 #define CHECK_PACKAGED_FLAG(name, section, json_section, json_name, residency)                     \
     EXPECT_EQ(document.at(json_section).at(json_name).at("enabled").get<bool>(),                   \
               SystemConfig::Defaults().enabled(SysKey::name))                                      \
-        << json_name;
+        << (json_name);
     LUMIN_CONFIG_KEY_TABLE(CHECK_PACKAGED_FLAG)
 #undef CHECK_PACKAGED_FLAG
-    const auto packaged = SystemConfig::LoadFromFile(path.string());
+    const auto packaged = SystemConfig::LoadFromFile(path);
     for (unsigned key = 0; key < static_cast<unsigned>(SysKey::Count); ++key)
         EXPECT_EQ(packaged.enabled(static_cast<SysKey>(key)),
                   SystemConfig::Defaults().enabled(static_cast<SysKey>(key)))
@@ -659,14 +1163,15 @@ TEST(SystemConfig, CaveFieldIsRenderOnlyAndIgnoredByUserOverlay) {
             EXPECT_EQ(cfg.ComputeConfigSubHash(), sim.ComputeConfigSubHash());
             cfg.OverlayUserFromJsonString(R"({"render":{"far_world_ladder":{
                 "enabled":true,"params":{"cave_field":1}}}})");
-            if (std::string(code) == "0")
+            if (std::string(code) == "0") {
                 EXPECT_EQ(ResolveFarWorldCaveField(cfg.param(SysParam::FarWorldCaveField, -1)),
                           FarCaveMode::BandLimited);
-            else if (std::string(code) == "1")
+            } else if (std::string(code) == "1") {
                 EXPECT_EQ(ResolveFarWorldCaveField(cfg.param(SysParam::FarWorldCaveField, -1)),
                           FarCaveMode::BoxFiltered);
-            else
+            } else {
                 EXPECT_FALSE(ResolveFarWorldCaveField(cfg.param(SysParam::FarWorldCaveField, -1)));
+            }
             EXPECT_EQ(cfg.enabled(SysKey::RenderFarWorldLadder), std::string(enabled) == "true");
         }
     }

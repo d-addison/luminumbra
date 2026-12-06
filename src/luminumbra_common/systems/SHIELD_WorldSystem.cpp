@@ -1,28 +1,50 @@
 #include "SHIELD_WorldSystem.h"
 #include "../core/FilesystemPath.h"
+#include "../core/IntegerPrimitives.h"
 #include "../core/JobWatchdog.h" // opt-in named-phase wedge reporter for unbounded waits
 #include "../core/Log.h"
+#include "../core/WaterSeedInputs.h"
+#include "../persistence/WorkerBoundary.h"
+#include "../persistence/WorldSaveService.h"
 #include "../world/FarLodStore.h"
 #include "../world/HydraulicErosion.h" //
 #include "../world/MarchingCubes.h"
+#include "../world/NearTerrainMeshSnapshot.h"
+#include "../world/WaterfallSites.h"
+#include "RegionalWater.h"
 #include "WaterSystem.h"
-#include "entt/entt.hpp"
+#include "core/Profiler.h"
+#include "entt/entity/fwd.hpp"
+#include "luminumbra/core/Types.h"
 #include "systems/PhysicsSystem.h"
+#include "world/SurfaceWorkBudget.h"
+#include "world/TerrainCollision.h"
 #include <algorithm> // Required for std::max and std::min
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cassert>
 #include <chrono> // runtime telemetry ( implementation note): per-sub-phase streaming timing
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib> // std::llabs (hydro cache eviction distance)
 #include <cstring> // std::memcpy for the deterministic water-state hash
 #include <filesystem>
+#include <glm/common.hpp>
+#include <iterator>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <stdexcept>
 #include <thread> // opt-in job-wedge watchdog monitor thread
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 constexpr int BASE_WORK_BUDGET_EQUIVALENT = 320;
 const int MAX_CHUNKS_TO_PROCESS_PER_FRAME =
@@ -37,7 +59,7 @@ const int MAX_COLLISION_MESHES_PER_FRAME = 16;
 // lane that generation batches ride on, delaying neighbor arrival and
 // inflating late-neighbor transition remesh churn.
 constexpr std::size_t MAX_HIGH_PRIORITY_MESHING_JOBS_PER_DISPATCH = 32;
-constexpr size_t STREAMING_MAX_ACTIVE_CHUNKS_BUDGET = 8192;
+constexpr size_t STREAMING_MAX_ACTIVE_CHUNKS_BUDGET = Luminumbra::World::kStreamingMaxActiveChunks;
 constexpr int STREAMING_ACTIVATION_INTERVAL_FRAMES = 4;
 constexpr int STREAMING_NEAR_VERTICAL_STACK_RADIUS = 4;
 constexpr int STREAMING_MID_VERTICAL_STACK_RADIUS = 12;
@@ -51,6 +73,18 @@ constexpr std::size_t STREAMING_APPROX_CHUNKS_PER_SURFACE_COLUMN = 3;
 constexpr std::size_t kFullSdfLattice = static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_X + 1) *
                                         (Luminumbra::CHUNK_SIZE_Y + 1) *
                                         (Luminumbra::CHUNK_SIZE_Z + 1);
+constexpr std::size_t kHeightmapCells =
+    static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_X + 1) * (Luminumbra::CHUNK_SIZE_Z + 1);
+static_assert(kHeightmapCells * sizeof(float) == Luminumbra::World::kSmallestParkedChunkBytes);
+// Fixed lattice/grid bounds make every size calculation safe before allocation.
+// Reserving this maximum for stage A guarantees its entire stage-B handoff fits.
+constexpr std::size_t kMaxMeshingSnapshotBytes =
+    kFullSdfLattice * (sizeof(float) + sizeof(Luminumbra::u8)) + kHeightmapCells * sizeof(float) +
+    std::size_t{32} * 32u * (2u * sizeof(float) + sizeof(Luminumbra::Vec2) + sizeof(std::int32_t)) +
+    Luminumbra::World::MarchingCubes::WaterRingCellCount(32) *
+        (sizeof(float) + sizeof(std::int32_t));
+static_assert(kMaxMeshingSnapshotBytes <=
+              Luminumbra::Systems::SHIELD_WorldSystem::kMeshingSnapshotByteBudget);
 
 //  (activation queue ): the FIXED activation pipeline latency K, in sim
 // ticks. A batch dispatched at tick D becomes sim-visible at D+K — a pure
@@ -72,6 +106,41 @@ constexpr std::size_t kMaxGenerationBatchesInFlight = 3;
 constexpr std::size_t kMaxMeshingBatchesInFlight =
     static_cast<std::size_t>(kActivationPipelineLatencyTicks) + 1;
 
+namespace {
+bool HasPublishedFarLodSdf(const Luminumbra::Chunk* chunk) {
+    // Loading vectors belong to the generation worker until owner publication.
+    return chunk && chunk->get_state() != Luminumbra::ChunkState::Loading &&
+           chunk->sdf_data.size() == kFullSdfLattice &&
+           (chunk->material_data.empty() || chunk->material_data.size() == kFullSdfLattice);
+}
+
+// Persistence may supply a rejected grid; bound before multiplying or indexing.
+bool IsBoundedWaterResolution(int resolution) {
+    return resolution > 1 && resolution <= 32 && 32 % resolution == 0;
+}
+
+// All dispatches nested in one update share the same byte allowance. Explicit
+// blocking drains start a fresh bounded pass for each finite request prefix.
+class MeshingSnapshotPass {
+public:
+    MeshingSnapshotPass(std::size_t& bytes, bool& active)
+        : m_active(active)
+        , m_was_active(active) {
+        if (!active) {
+            bytes = 0;
+        }
+        active = true;
+    }
+    ~MeshingSnapshotPass() {
+        m_active = m_was_active;
+    }
+
+private:
+    bool& m_active;
+    bool m_was_active;
+};
+} // namespace
+
 // SIMD over-read guard for FastNoise2's
 // GenPositionArray2D. That entry point's tail does an UNCONDITIONAL full-width
 // SIMD load of the input position arrays (FS_Load_f32(&xPosArray[index]) in
@@ -86,13 +155,94 @@ constexpr std::size_t kMaxMeshingBatchesInFlight =
 // back into results, so heights/materials for indices [0,count) are byte-
 // identical and the world_hash is unchanged.
 constexpr std::size_t kNoiseSimdWidth = 16;
-constexpr std::size_t PadToNoiseSimd(std::size_t count) {
+std::size_t PadToNoiseSimd(std::size_t count) {
+    // FastNoise narrows to int; every allocation leaves at most 15 tail lanes.
+    if (count > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        count > std::vector<float>().max_size() - (kNoiseSimdWidth - 1)) {
+        throw std::length_error("Noise position array is too large");
+    }
     return count + (kNoiseSimdWidth - 1);
 }
 
 namespace Luminumbra::Systems {
 
 namespace {
+
+std::shared_ptr<const World::NearTerrainMeshSnapshot> CaptureNearTerrainMeshEvidence(
+    const SHIELD_WorldSystem& world, const Chunk& chunk, int step, u32 mesh_version) {
+    auto evidence = std::make_shared<World::NearTerrainMeshSnapshot>();
+    evidence->mesh_version = mesh_version;
+    evidence->sample_step = step;
+    evidence->generated_current_params =
+        chunk.sdf_provenance() == ChunkSdfProvenance::GeneratedCurrentParams &&
+        !chunk.has_terrain_authority() && chunk.voxel_revision() == 0;
+    evidence->unedited_halo = true;
+    const auto coords = chunk.get_coords();
+    std::size_t index = 0;
+    // Exactly 27 lookups per mesh job; no world scan or live data read by workers.
+    for (int z = -1; z <= 1; ++z) {
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x, ++index) {
+                const IVec3 adjacent = coords + IVec3(x, y, z);
+                if (adjacent.x < Chunk::kPackedMinXz || adjacent.x > Chunk::kPackedMaxXz ||
+                    adjacent.z < Chunk::kPackedMinXz || adjacent.z > Chunk::kPackedMaxXz ||
+                    adjacent.y < Chunk::kPackedMinY || adjacent.y > Chunk::kPackedMaxY) {
+                    evidence->unedited_halo = false;
+                    continue;
+                }
+                const auto neighbour = world.find_streamed_chunk(adjacent);
+                if (!neighbour || neighbour->get_state() == ChunkState::Loading ||
+                    neighbour->get_state() == ChunkState::Unloaded ||
+                    neighbour->get_state() == ChunkState::Unloading) {
+                    evidence->unedited_halo = false;
+                    continue;
+                }
+                evidence->halo[index] = {
+                    neighbour, neighbour->near_terrain_epoch.load(std::memory_order_acquire)};
+                if (neighbour->sdf_provenance() != ChunkSdfProvenance::GeneratedCurrentParams ||
+                    neighbour->has_terrain_authority() || neighbour->voxel_revision() != 0 ||
+                    (neighbour->sdf_data.size() != kFullSdfLattice &&
+                     neighbour->heightmap_data.size() != kHeightmapCells)) {
+                    evidence->unedited_halo = false;
+                }
+            }
+        }
+    }
+    return evidence;
+}
+
+std::size_t MeshingSnapshotBytes(const Luminumbra::Chunk& chunk,
+                                 bool terrain_required,
+                                 const Luminumbra::Chunk& water_source) {
+    std::size_t bytes = 0;
+    if (terrain_required) {
+        if (chunk.sdf_data.size() == kFullSdfLattice) {
+            bytes += kFullSdfLattice * sizeof(float);
+        }
+        if (chunk.heightmap_data.size() == kHeightmapCells) {
+            bytes += kHeightmapCells * sizeof(float);
+        }
+        if (chunk.material_data.size() == kFullSdfLattice) {
+            bytes += kFullSdfLattice * sizeof(Luminumbra::u8);
+        }
+    }
+    const int resolution = water_source.current_water_resolution.load(std::memory_order_acquire);
+    if (resolution > 1 && resolution <= 32) {
+        const auto cells =
+            static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
+        bytes += std::min(cells, water_source.water_level_data.size()) * sizeof(float);
+        bytes += std::min(cells, water_source.water_flow_data.size()) * sizeof(Luminumbra::Vec2);
+        bytes += std::min(cells, water_source.water_sim_terrain_height.size()) * sizeof(float);
+        if (water_source.water_depth_mm.size() == cells) {
+            bytes += cells * sizeof(std::int32_t);
+        }
+        // Every supported snapshot allocates the entire ring, even with absent neighbours.
+        // The checked resolution bounds it to 132 cells before allocation.
+        bytes += Luminumbra::World::MarchingCubes::WaterRingCellCount(resolution) *
+                 (sizeof(float) + sizeof(std::int32_t));
+    }
+    return bytes;
+}
 
 template<typename T>
 FastNoise::SmartNode<T> NewWorldNoise() {
@@ -248,7 +398,7 @@ struct SurfaceBreakFeature {
 // Decode the feature (if any) authored in doline cell (cx, cz). Pure fn of seed +
 // cell coords. The same decode runs on CPU and GPU.
 SurfaceBreakFeature
-DecodeSurfaceBreakCell(int seed, int cx, int cz, const TerrainGenParams& params) {
+CalculateSurfaceBreakCell(int seed, int cx, int cz, const TerrainGenParams& params) {
     SurfaceBreakFeature f;
     SbSplitMix64 rng(SbCellSeed(seed, kSurfaceBreakSalt, cx, cz));
     const float accept = rng.next_unit();
@@ -277,6 +427,84 @@ DecodeSurfaceBreakCell(int seed, int cx, int cz, const TerrainGenParams& params)
     f.shaft = rng.next_unit() < 0.25f; // a quarter are deep cenote shafts
     f.valid = true;
     return f;
+}
+
+SurfaceBreakFeature
+DecodeSurfaceBreakCell(int seed, int cx, int cz, const TerrainGenParams& params) {
+    // Scalar density queries revisit the same 3x3 neighborhood at every height.
+    // Keep the pure decoder's complete input, including float bits, so reuse is
+    // independent of world lifetime, parameter changes and worker scheduling.
+    struct Key {
+        int seed = 0;
+        int x = 0;
+        int z = 0;
+        u32 density = 0;
+        u32 cell_size = 0;
+        u32 max_radius = 0;
+        bool operator==(const Key&) const = default;
+    };
+    struct Entry {
+        Key key;
+        SurfaceBreakFeature feature;
+        bool occupied = false;
+    };
+    static thread_local std::array<Entry, 64> entries{};
+    const Key key{seed,
+                  cx,
+                  cz,
+                  std::bit_cast<u32>(params.surface_break_density),
+                  std::bit_cast<u32>(params.feature_cell_size),
+                  std::bit_cast<u32>(params.max_feature_radius)};
+    const auto index = (static_cast<u32>(cx) & 7u) | ((static_cast<u32>(cz) & 7u) << 3u);
+    auto& entry = entries[index];
+    if (!entry.occupied || entry.key != key) {
+        entry.feature = CalculateSurfaceBreakCell(seed, cx, cz, params);
+        entry.key = key;
+        entry.occupied = true;
+    }
+    return entry.feature;
+}
+
+// Fixed per-call working sets: misses replace FIFO, never grow with vertex count.
+template<class Key, class Value, std::size_t Capacity>
+class SamplingWorkingSet {
+    struct Entry {
+        Key key{};
+        Value value{};
+    };
+    std::array<Entry, Capacity> entries{};
+    std::size_t used = 0;
+    std::size_t next = 0;
+
+public:
+    Value* find(const Key& key) {
+        for (std::size_t i = 0; i < used; ++i) {
+            if (entries[i].key == key)
+                return &entries[i].value;
+        }
+        return nullptr;
+    }
+    const Value& insert(const Key& key, Value value) {
+        entries[next] = {key, std::move(value)};
+        const auto index = next;
+        next = (next + 1) % Capacity;
+        used = std::min(used + 1, Capacity);
+        return entries[index].value;
+    }
+};
+
+SurfaceBreakFeature
+CachedSurfaceBreakCell(int seed,
+                       int cx,
+                       int cz,
+                       const TerrainGenParams& params,
+                       SamplingWorkingSet<std::pair<int, int>, SurfaceBreakFeature, 16>& features,
+                       std::size_t& sampled_cells) {
+    const std::pair<int, int> key{cx, cz};
+    if (const auto* value = features.find(key))
+        return *value;
+    ++sampled_cells;
+    return features.insert(key, DecodeSurfaceBreakCell(seed, cx, cz, params));
 }
 
 // Legacy single-material classifier (biome_id == kNoBiome). Kept as the exact
@@ -366,22 +594,167 @@ int streaming_radius_for_pressure(std::size_t active_chunks,
     return radius;
 }
 
-void clear_streaming_state_counts(SHIELD_WorldSystem::StreamingBudgetFrameStats& stats) {
-    stats.ready_chunks = 0;
-    stats.renderable_chunks = 0;
-    stats.idle_chunks = 0;
-    stats.loading_chunks = 0;
-    stats.meshing_chunks = 0;
+void copy_streaming_state_counts(SHIELD_WorldSystem::StreamingBudgetFrameStats& stats,
+                                 const World::ActivationResidencyIndex::LifecycleCounts& counts) {
+    stats.ready_chunks = counts.ready_chunks;
+    stats.renderable_chunks = counts.renderable_chunks;
+    stats.idle_chunks = counts.idle_chunks;
+    stats.loading_chunks = counts.loading_chunks;
+    stats.meshing_chunks = counts.meshing_chunks;
 }
 
-void replace_chunk_collision(PhysicsSystem& physics_system, Luminumbra::Chunk& chunk) {
-    const ChunkID id = chunk.get_id();
-    physics_system.remove_chunk_collision(id);
-    physics_system.add_chunk_collision(chunk);
+bool HasAuthoritativeHeightmapOnly(const Chunk& chunk) {
+    return chunk.has_terrain_authority() && chunk.sdf_data.empty() &&
+           chunk.heightmap_data.size() == kHeightmapCells;
+}
+
+int TerrainMeshLod(const Chunk& chunk, int requested_lod) {
+    // Saved heightmaps cannot supply the full lattice required by terrain LOD0.
+    return HasAuthoritativeHeightmapOnly(chunk) ? std::max(requested_lod, 1) : requested_lod;
+}
+
+u8 RequiredTransitionFaces(const World::ActivationResidencyIndex& index,
+                           const Chunk& chunk,
+                           int lod_level,
+                           int step) {
+    // Read indexed neighbor LODs on the owner thread. Descriptors carry the
+    // complete mask through bounded dispatch subpasses; later passes detect
+    // newly arrived seams without rescanning the world during dispatch.
+    const auto& meshed_columns = index.columns();
+    if (step <= 1) {
+        return Luminumbra::World::MarchingCubes::kNoTransitionFaces;
+    }
+    const IVec3 coords = chunk.get_coords();
+    u8 required = Luminumbra::World::MarchingCubes::kNoTransitionFaces;
+    auto require_face_if_neighbor_is_finer =
+        [&](int dx, int dz, Luminumbra::World::MarchingCubes::TerrainTransitionFace face) {
+            const auto column_it =
+                meshed_columns.find(horizontal_chunk_key(coords.x + dx, coords.z + dz));
+            if (column_it == meshed_columns.end()) {
+                return;
+            }
+            for (const auto& [neighbor_id, neighbor] : column_it->second.residents) {
+                (void)neighbor_id;
+                if (neighbor->mesh_vertices.empty() || neighbor->mesh_indices.empty())
+                    continue;
+                const int neighbor_lod = neighbor->current_lod.load(std::memory_order_acquire);
+                if (neighbor_lod < 0)
+                    continue;
+                if (neighbor_lod < lod_level ||
+                    (neighbor_lod != lod_level && neighbor->get_coords().y != coords.y)) {
+                    required |=
+                        static_cast<Luminumbra::World::MarchingCubes::TerrainTransitionFaceMask>(
+                            face);
+                    return;
+                }
+            }
+        };
+    require_face_if_neighbor_is_finer(-1, 0, Luminumbra::World::MarchingCubes::TransitionFaceMinX);
+    require_face_if_neighbor_is_finer(1, 0, Luminumbra::World::MarchingCubes::TransitionFaceMaxX);
+    require_face_if_neighbor_is_finer(0, -1, Luminumbra::World::MarchingCubes::TransitionFaceMinZ);
+    require_face_if_neighbor_is_finer(0, 1, Luminumbra::World::MarchingCubes::TransitionFaceMaxZ);
+    return required;
+}
+
+bool HasRenderableGeometry(const Chunk& chunk) {
+    return (!chunk.mesh_vertices.empty() && !chunk.mesh_indices.empty()) ||
+           (!chunk.water_mesh_vertices.empty() && !chunk.water_mesh_indices.empty());
+}
+
+void ClearPublishedWaterMesh(const SHIELD_WorldSystem& world_system, Chunk& chunk) {
+    if (!chunk.water_mesh_vertices.empty() || !chunk.water_mesh_indices.empty()) {
+        world_system.notify_renderable_chunks_changed();
+    }
+    chunk.water_mesh_vertices.clear();
+    chunk.water_mesh_indices.clear();
+    chunk.water_mesh_generated.store(false, std::memory_order_release);
+}
+
+template<typename Iterator>
+void ClearUnavailableWaterMesh(const SHIELD_WorldSystem& world_system,
+                               const Iterator& resident,
+                               const Iterator& end) {
+    if (resident == end) {
+        return;
+    }
+    // The last source can disappear while a remote owner still holds geometry
+    // or a pending snapshot. Retain terrain readiness when rejecting that water.
+    Chunk& owner = *resident->second;
+    const bool had_geometry =
+        !owner.water_mesh_vertices.empty() || !owner.water_mesh_indices.empty();
+    ClearPublishedWaterMesh(world_system, owner);
+    if (had_geometry) {
+        // Publish the empty replacement: upload discovery keys on this version, and a
+        // terrain-renderable owner would otherwise keep drawing its old water.
+        owner.water_mesh_version.fetch_add(1);
+    }
+    ++owner.water_mesh_owner_version;
+}
+
+bool replace_chunk_collision(PhysicsSystem& physics_system, Luminumbra::Chunk& chunk) {
+    if (!physics_system.refresh_chunk_collision(chunk)) {
+        return false;
+    }
     chunk.has_collision.store(true, std::memory_order_release);
+    return true;
 }
 
 } // namespace
+
+// Chunk jobs own these snapshots. At shipping cell pitches, four region/cell
+// entries cover a chunk crossing both seams; 3x3 feature neighborhoods fit in
+// sixteen cells. Smaller pitches and arbitrary batches may evict/recompute,
+// with the same fixed storage bound.
+struct SHIELD_WorldSystem::SamplingCache {
+    SamplingWorkingSet<std::pair<std::int64_t, std::int64_t>,
+                       std::shared_ptr<const std::vector<float>>,
+                       4>
+        hydro;
+    SamplingWorkingSet<std::pair<float, float>, std::array<float, 4>, 4> lakes;
+    SamplingWorkingSet<std::pair<int, int>, SurfaceBreakFeature, 16> features;
+    MaterialSamplingWork work{};
+};
+
+struct SHIELD_WorldSystem::WaterfallCrestCache {
+    std::once_flag once;
+    std::vector<ChunkID> columns;
+    std::atomic<std::uint64_t> scans{0};
+};
+
+const std::vector<ChunkID>& SHIELD_WorldSystem::waterfall_crest_columns() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    auto& cache = *m_waterfall_crest_cache;
+    std::call_once(cache.once, [this, &cache] {
+        const auto sites = World::DetectWaterfalls(*this);
+        // At most 2 * 385 * 385 candidates from the default lattice before clustering.
+        std::vector<ChunkID> columns;
+        columns.reserve(sites.size());
+        for (const auto& site : sites) {
+            const auto coords = world_to_chunk_coords({site.crest.x, 0.0f, site.crest.z});
+            if (coords.x < Chunk::kPackedMinXz || coords.x > Chunk::kPackedMaxXz ||
+                coords.z < Chunk::kPackedMinXz || coords.z > Chunk::kPackedMaxXz) {
+                continue;
+            }
+            columns.push_back(Chunk::calculate_id(coords));
+        }
+        std::sort(columns.begin(), columns.end());
+        columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+        cache.columns = std::move(columns);
+        cache.scans.fetch_add(1, std::memory_order_relaxed);
+    });
+    return cache.columns;
+}
+
+std::uint64_t SHIELD_WorldSystem::waterfall_crest_scan_count() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    return m_waterfall_crest_cache->scans.load(std::memory_order_relaxed);
+}
+
+void SHIELD_WorldSystem::debug_set_waterfall_crest_columns(std::vector<ChunkID> columns) {
+    auto cache = std::make_unique<WaterfallCrestCache>();
+    std::call_once(cache->once, [&] { cache->columns = std::move(columns); });
+    m_waterfall_crest_cache = std::move(cache);
+}
 
 SHIELD_WorldSystem::SHIELD_WorldSystem(JobSystem* job_system,
                                        WaterSystem* water_system,
@@ -394,17 +767,62 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(JobSystem* job_system,
     reinitialize_noise();
 }
 
+SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSeedSamplerTag)
+    : m_job_system(nullptr)
+    , m_params(source.m_params)
+    , m_seed(source.m_seed)
+    , m_terrain_generator(source.m_terrain_generator)
+    , m_cave_generator(source.m_cave_generator)
+    , m_spaghetti_generator(source.m_spaghetti_generator)
+    , m_worley_generator(source.m_worley_generator)
+    , m_island_mask_generator(source.m_island_mask_generator)
+    , m_continentalness_generator(source.m_continentalness_generator)
+    , m_erosion_generator(source.m_erosion_generator)
+    , m_peaks_generator(source.m_peaks_generator)
+    , m_warp_generator(source.m_warp_generator)
+    , m_temperature_generator(source.m_temperature_generator)
+    , m_humidity_generator(source.m_humidity_generator)
+    , m_river_generator(source.m_river_generator)
+    , m_water_system(nullptr) {
+    m_waterfall_crest_cache = std::make_unique<WaterfallCrestCache>();
+    // The epoch is held by capture. Nodes are configured before publication and
+    // replaced on reset, never mutated. Surface/rest sampling does not consult
+    // material or structure tables: no content reload or world-sized data copy.
+    // Copy at most the existing 2048 hydro handles; region bytes stay shared const.
+    const std::shared_lock<std::shared_mutex> hydro_lock(source.m_hydro_mutex);
+    m_hydro_cache = source.m_hydro_cache;
+}
+
+std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_water_seed_sampler() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    return std::shared_ptr<const SHIELD_WorldSystem>(
+        new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
+}
+
 SHIELD_WorldSystem::~SHIELD_WorldSystem() {
-    wait_for_generation_jobs();
-    // Drain promotion workers with RAW waits — teardown must not publish or
-    // dispatch stage-B jobs, only guarantee no worker still touches chunks.
-    if (m_job_system && m_streaming_state.promotion_job_handle_high.counter) {
-        m_job_system->wait(m_streaming_state.promotion_job_handle_high);
+    // Teardown fences every owned callback without publishing or admitting work.
+    quiesce_streaming_jobs_for_save();
+    for (const auto& [id, chunk] : m_streaming_state.chunks) {
+        (void)id;
+        chunk->invalidate_near_terrain_snapshot();
     }
-    if (m_job_system && m_streaming_state.promotion_job_handle.counter) {
-        m_job_system->wait(m_streaming_state.promotion_job_handle);
+    if (m_far_world_changes) {
+        m_far_world_changes->clear();
     }
-    wait_for_meshing_jobs();
+}
+
+void SHIELD_WorldSystem::release_session_services(SessionServicesKey) {
+    quiesce_streaming_jobs_for_save();
+    m_job_system = nullptr;
+    m_water_system = nullptr;
+    m_voxelEditObserver = {};
+    m_waterAuthorityObserver = {};
+    m_durable_chunk_loader = {};
+    m_durable_chunk_fault = {};
+}
+bool SHIELD_WorldSystem::session_services_released() const {
+    return !m_job_system && !m_water_system && !m_voxelEditObserver && !m_waterAuthorityObserver &&
+           !m_durable_chunk_loader && !m_durable_chunk_fault;
 }
 
 void SHIELD_WorldSystem::wait_for_generation_jobs() {
@@ -452,9 +870,18 @@ bool SHIELD_WorldSystem::publish_front_generation_batch(bool force) {
         }
         if (chunk->pending_generation_ready.load(std::memory_order_acquire)) {
             chunk->pending_generation_ready.store(false, std::memory_order_release);
+            invalidate_collision_samples(chunk->get_coords());
             if (chunk->get_state() == Luminumbra::ChunkState::Loading) {
-                chunk->set_state(Luminumbra::ChunkState::Idle);
+                set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Idle);
             }
+            if (m_far_world_changes) {
+                m_far_world_changes->notify(chunk->get_coords(),
+                                            World::FarWorldAuthorityChange::Membership);
+            }
+            // Publish invalidation with authority, never from the generating job.
+            const auto it = m_streaming_state.chunks.find(chunk->get_id());
+            if (it != m_streaming_state.chunks.end() && it->second == chunk)
+                publish_generated_column_span(*chunk);
         }
     }
     m_streaming_state.generation_batches.pop_front();
@@ -465,6 +892,22 @@ void SHIELD_WorldSystem::publish_completed_generation_jobs(bool force) {
     // Drain every publishable front batch, in FIFO order (publication order
     // == dispatch order — deterministic).
     while (publish_front_generation_batch(force)) {}
+}
+
+std::vector<IVec3> SHIELD_WorldSystem::generation_queue_prefix(std::size_t max_count) const {
+    // Bound diagnostic storage independently of world size and caller input.
+    const auto count = std::min(max_count, std::size_t{1024});
+    std::vector<IVec3> result;
+    result.reserve(count);
+    for (const auto& batch : m_streaming_state.generation_batches) {
+        for (const auto& chunk : batch.chunks) {
+            if (result.size() == count)
+                return result;
+            if (chunk)
+                result.push_back(chunk->get_coords());
+        }
+    }
+    return result;
 }
 
 void SHIELD_WorldSystem::wait_for_meshing_jobs() {
@@ -506,6 +949,19 @@ bool SHIELD_WorldSystem::meshing_batch_outstanding() const {
 
 bool SHIELD_WorldSystem::generation_batch_outstanding() const {
     return !m_streaming_state.generation_batches.empty();
+}
+
+std::size_t SHIELD_WorldSystem::pending_publication_chunks() const {
+    std::size_t pending = m_streaming_state.promotion_job_chunks.size() +
+                          m_streaming_state.pending_promotion_mesh.size();
+    // Streaming updates bound FIFO depths to kMaxGenerationBatchesInFlight (3)
+    // and kMaxMeshingBatchesInFlight (9); boot generation callers drain explicitly.
+    // No per-chunk scan or worker-counter read.
+    for (const auto& batch : m_streaming_state.generation_batches)
+        pending += batch.chunks.size();
+    for (const auto& batch : m_streaming_state.meshing_batches)
+        pending += batch.chunks.size();
+    return pending;
 }
 
 bool SHIELD_WorldSystem::sim_available_lod0(const ::Luminumbra::Chunk& chunk) {
@@ -590,6 +1046,7 @@ SHIELD_WorldSystem::ActivationShadowReport SHIELD_WorldSystem::activation_shadow
 }
 
 void SHIELD_WorldSystem::quiesce_streaming_jobs_for_save() {
+    wait_for_hydro_prefetch_jobs();
     if (!m_job_system) {
         return;
     }
@@ -615,7 +1072,7 @@ void SHIELD_WorldSystem::quiesce_streaming_jobs_for_save() {
 }
 
 void SHIELD_WorldSystem::activate_due(std::int64_t tick) {
-    // activation queue : publish, in FIFO order, exactly the batches due at or
+    // Publish, in stable due order, exactly the batches due at or
     // before `tick`. A due-but-unfinished batch BLOCKS on its jobs (K
     // under-covering is a wall-clock cost, never a schedule change); a batch
     // with due_tick -1 (no tick source at dispatch) publishes when drained.
@@ -623,59 +1080,86 @@ void SHIELD_WorldSystem::activate_due(std::int64_t tick) {
     // ActivationQueueSemantics gtest; the per-tick barrier force-drains
     // everything regardless of due ticks.
 
-    // Generation lane.
-    while (!m_streaming_state.generation_batches.empty()) {
-        auto& front = m_streaming_state.generation_batches.front();
-        const bool due =
-            front.due_tick < 0 ? !has_active_job(front.handle) : front.due_tick <= tick;
-        if (!due) {
-            break;
-        }
-        if (m_job_system && front.handle.counter) {
-            m_job_system->wait(front.handle);
-        }
-        publish_front_generation_batch(/*force=*/true);
-    }
-
-    // Promotion lane (depth 1): publish sim truth + dispatch stage B when due.
-    if (promotion_pipeline_pending()) {
-        const std::int64_t promo_due = m_streaming_state.promotion_due_tick;
-        const bool due = promo_due < 0 ? !promotion_jobs_active() : promo_due <= tick;
-        if (due) {
-            if (m_job_system) {
-                if (m_streaming_state.promotion_job_handle_high.counter) {
-                    m_job_system->wait(m_streaming_state.promotion_job_handle_high);
-                }
-                if (m_streaming_state.promotion_job_handle.counter) {
-                    m_job_system->wait(m_streaming_state.promotion_job_handle);
-                }
+    bool dispatched_deferred = false;
+    do {
+        dispatched_deferred = false;
+        // Generation lane.
+        while (!m_streaming_state.generation_batches.empty()) {
+            auto& front = m_streaming_state.generation_batches.front();
+            const bool due =
+                front.due_tick < 0 ? !has_active_job(front.handle) : front.due_tick <= tick;
+            if (!due) {
+                break;
             }
-            process_completed_promotion_jobs(/*force=*/true);
-            if (!promotion_pipeline_pending()) {
-                m_streaming_state.promotion_due_tick = -1;
-            }
-        }
-    }
-
-    // Meshing lane.
-    while (!m_streaming_state.meshing_batches.empty()) {
-        auto& front = m_streaming_state.meshing_batches.front();
-        const bool due = front.due_tick < 0
-                             ? !(has_active_job(front.handle) || has_active_job(front.handle_high))
-                             : front.due_tick <= tick;
-        if (!due) {
-            break;
-        }
-        if (m_job_system) {
-            if (front.handle_high.counter) {
-                m_job_system->wait(front.handle_high);
-            }
-            if (front.handle.counter) {
+            if (m_job_system && front.handle.counter) {
                 m_job_system->wait(front.handle);
             }
+            publish_front_generation_batch(/*force=*/true);
         }
-        publish_front_meshing_batch(/*force=*/true);
-    }
+
+        // Promotion lane (depth 1): publish sim truth + dispatch stage B when due.
+        if (promotion_pipeline_pending()) {
+            const std::int64_t promo_due = m_streaming_state.promotion_due_tick;
+            const bool due = promo_due < 0 ? !promotion_jobs_active() : promo_due <= tick;
+            if (due) {
+                if (m_job_system) {
+                    if (m_streaming_state.promotion_job_handle_high.counter) {
+                        m_job_system->wait(m_streaming_state.promotion_job_handle_high);
+                    }
+                    if (m_streaming_state.promotion_job_handle.counter) {
+                        m_job_system->wait(m_streaming_state.promotion_job_handle);
+                    }
+                }
+                process_completed_promotion_jobs(/*force=*/true);
+                if (!promotion_pipeline_pending()) {
+                    m_streaming_state.promotion_due_tick = -1;
+                }
+            }
+        }
+
+        // Meshing lane.
+        while (!m_streaming_state.meshing_batches.empty()) {
+            auto& front = m_streaming_state.meshing_batches.front();
+            const bool due = front.due_tick < 0 ? !(has_active_job(front.handle) ||
+                                                    has_active_job(front.handle_high))
+                                                : front.due_tick <= tick;
+            if (!due) {
+                break;
+            }
+            if (m_job_system) {
+                if (front.handle_high.counter) {
+                    m_job_system->wait(front.handle_high);
+                }
+                if (front.handle.counter) {
+                    m_job_system->wait(front.handle);
+                }
+            }
+            publish_front_meshing_batch(/*force=*/true);
+        }
+        // Stage B may have been held behind a full meshing FIFO above. Complete
+        // that handoff only after due batches actually freed its lane.
+        if (!m_streaming_state.pending_promotion_mesh.empty() &&
+            (m_streaming_state.promotion_due_tick < 0 ||
+             m_streaming_state.promotion_due_tick <= tick) &&
+            m_streaming_state.meshing_batches.size() < kMaxMeshingBatchesInFlight) {
+            const auto before = m_streaming_state.pending_promotion_mesh.size();
+            process_completed_promotion_jobs(/*force=*/true);
+            dispatched_deferred = m_streaming_state.pending_promotion_mesh.size() < before;
+        }
+        // Deferred descriptors belong to their original dispatch tick. Settle that
+        // finite prefix when due, without forcing future batches to publish early.
+        if (deferred_meshing_pending() &&
+            (m_deferred_meshing_due_tick < 0 || m_deferred_meshing_due_tick <= tick) &&
+            !promotion_pipeline_pending() &&
+            m_streaming_state.meshing_batches.size() < kMaxMeshingBatchesInFlight) {
+            const auto before = m_deferred_meshing_cursor;
+            dispatch_deferred_meshing();
+            dispatched_deferred = dispatched_deferred || m_deferred_meshing_cursor != before ||
+                                  !deferred_meshing_pending();
+        }
+        // Every continuation consumes a descriptor or completes a stage-B handoff.
+        // Tick-stamped jobs block when due; unticked jobs use completion checks.
+    } while (dispatched_deferred);
 }
 
 void SHIELD_WorldSystem::wait_for_promotion_jobs() {
@@ -706,30 +1190,42 @@ void SHIELD_WorldSystem::process_completed_promotion_jobs(bool force) {
             }
             const bool ready = chunk->pending_promotion_ready.load(std::memory_order_acquire);
             const bool failed = chunk->pending_promotion_failed.load(std::memory_order_acquire);
-            if (ready && !failed && !chunk->pending_sdf_data.empty()) {
+            if (ready && !failed && !chunk->pending_sdf_data.empty() &&
+                !chunk->has_terrain_authority()) {
                 // The LOD0-promotion publish (, moved here from
                 // process_completed_meshing_jobs by ): pure
                 // generation output, not an edit — the dirty flag stays
                 // clear (matching GenerateChunkData's contract).
+                const Persistence::WorldSaveService::SaveOwnership ownership;
+                const bool replaced_authority =
+                    chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
                 chunk->sdf_data = std::move(chunk->pending_sdf_data);
                 chunk->heightmap_data = std::move(chunk->pending_heightmap_data);
                 // publish the promoted structure material channel
                 // alongside the SDF (empty -> empty, lazy alloc preserved).
                 chunk->material_data = std::move(chunk->pending_material_data);
                 chunk->mark_sdf_generated_current_params();
-                chunk->clear_voxel_data_dirty();
+                chunk->clear_voxel_data_dirty_after_generation();
+                invalidate_collision_samples(chunk->get_coords());
+                if (replaced_authority) {
+                    bump_far_lod_authority_revision(chunk->get_coords());
+                }
+                const auto resident = m_streaming_state.chunks.find(chunk->get_id());
+                if (resident != m_streaming_state.chunks.end() && resident->second == chunk)
+                    publish_generated_column_span(*chunk);
                 shadow_note_promotion_published(chunk->get_id()); //  shadow
                 m_streaming_state.pending_promotion_mesh.push_back(job_chunk);
             } else {
                 // Stage-A failure: revert the transient Meshing state (the
                 // meshing lane's failure reversion, verbatim) so the chunk
                 // re-candidates on a later pass.
-                if (chunk->mesh_vertices.empty() || chunk->mesh_indices.empty()) {
-                    chunk->set_state(Luminumbra::ChunkState::Idle);
+                if (!HasRenderableGeometry(*chunk)) {
+                    set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Idle);
                 } else {
-                    chunk->set_state(Luminumbra::ChunkState::Ready);
+                    set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Ready);
                 }
                 chunk->pending_lod.store(-1, std::memory_order_release);
+                m_activation_index.observe_lifecycle(*chunk);
             }
             chunk->pending_sdf_data.clear();
             chunk->pending_heightmap_data.clear();
@@ -748,6 +1244,14 @@ void SHIELD_WorldSystem::process_completed_promotion_jobs(bool force) {
     //  5b: gate by FIFO depth (deterministic), not raw job activity.
     if (!m_streaming_state.pending_promotion_mesh.empty() &&
         m_streaming_state.meshing_batches.size() < kMaxMeshingBatchesInFlight) {
+        if (m_meshing_snapshot_pass_active &&
+            m_streaming_state.pending_promotion_mesh.size() >
+                (kMeshingSnapshotByteBudget - m_last_meshing_snapshot_bytes) /
+                    kMaxMeshingSnapshotBytes) {
+            return; // Keep every reservation until the entire handoff fits.
+        }
+        // Stage A reserved kMaxMeshingSnapshotBytes per item. This entire stage-B
+        // queue fits kMeshingSnapshotByteBudget even if water grids changed size.
         std::vector<MeshingWorkItem> stage_b;
         stage_b.reserve(m_streaming_state.pending_promotion_mesh.size());
         for (const auto& item : m_streaming_state.pending_promotion_mesh) {
@@ -761,24 +1265,33 @@ void SHIELD_WorldSystem::process_completed_promotion_jobs(bool force) {
             if (it == m_streaming_state.chunks.end() || it->second.get() != item.chunk.get()) {
                 continue;
             }
-            stage_b.push_back(
-                {item.chunk, item.lod_level, /*terrain_mesh_required=*/true, item.high_priority});
+            // Stage A reserved this LOD without starting a meshing job. Release
+            // that reservation at the main-thread handoff so the ordinary
+            // in-flight guard admits exactly one stage-B dispatch.
+            item.chunk->pending_lod.store(-1, std::memory_order_release);
+            m_activation_index.observe_lifecycle(*item.chunk);
+            stage_b.push_back({item.chunk,
+                               item.lod_level,
+                               /*terrain_mesh_required=*/true,
+                               item.high_priority,
+                               item.transition_faces});
         }
         m_streaming_state.pending_promotion_mesh.clear();
         if (!stage_b.empty()) {
-            dispatch_meshing_jobs(stage_b);
+            dispatch_meshing_jobs(stage_b, m_streaming_state.promotion_due_tick);
         }
     }
 }
 
-void SHIELD_WorldSystem::dispatch_promotion_jobs(
-    const std::vector<MeshingWorkItem>& chunks_to_promote) {
+std::size_t
+SHIELD_WorldSystem::dispatch_promotion_jobs(const std::vector<MeshingWorkItem>& chunks_to_promote,
+                                            std::int64_t due_tick) {
     process_completed_promotion_jobs(/*force=*/false);
     if (promotion_jobs_active()) {
         // One promotion batch in flight at a time (the meshing lane's
         // semantics); refused items re-candidate on a later pass, exactly as
         // a refused meshing dispatch would.
-        return;
+        return 0;
     }
 
     std::vector<Luminumbra::Job> high_priority_jobs;
@@ -790,10 +1303,10 @@ void SHIELD_WorldSystem::dispatch_promotion_jobs(
         // Same state trajectory as a meshing dispatch: a chunk with an active
         // (coarse) mesh stays Ready so it keeps rendering while the promotion
         // is pending; a meshless chunk flips to Meshing.
-        const bool has_active_mesh = chunk->get_state() == Luminumbra::ChunkState::Ready &&
-                                     !chunk->mesh_vertices.empty() && !chunk->mesh_indices.empty();
+        const bool has_active_mesh =
+            chunk->get_state() == Luminumbra::ChunkState::Ready && HasRenderableGeometry(*chunk);
         if (!has_active_mesh) {
-            chunk->set_state(Luminumbra::ChunkState::Meshing);
+            set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Meshing);
         }
         chunk->pending_sdf_data.clear();
         chunk->pending_heightmap_data.clear();
@@ -801,8 +1314,9 @@ void SHIELD_WorldSystem::dispatch_promotion_jobs(
         chunk->pending_promotion_ready.store(false, std::memory_order_release);
         chunk->pending_promotion_failed.store(false, std::memory_order_release);
         chunk->pending_lod.store(work_item.lod_level, std::memory_order_release);
+        m_activation_index.observe_lifecycle(*chunk);
         m_streaming_state.promotion_job_chunks.push_back(
-            {chunk, work_item.lod_level, work_item.high_priority});
+            {chunk, work_item.lod_level, work_item.high_priority, work_item.transition_faces});
         shadow_note_promotion_dispatch(chunk->get_id()); //  shadow
 
         auto& lane_jobs = work_item.high_priority ? high_priority_jobs : normal_priority_jobs;
@@ -839,8 +1353,7 @@ void SHIELD_WorldSystem::dispatch_promotion_jobs(
     m_promotion_batches_dispatched++;
     m_promotion_chunks_dispatched += m_streaming_state.promotion_job_chunks.size();
     // tick-keyed activation stamp (inert until the swap).
-    m_streaming_state.promotion_due_tick =
-        m_current_sim_tick >= 0 ? m_current_sim_tick + kActivationPipelineLatencyTicks : -1;
+    m_streaming_state.promotion_due_tick = due_tick;
 
     if (m_job_system && (!high_priority_jobs.empty() || !normal_priority_jobs.empty())) {
         if (!high_priority_jobs.empty()) {
@@ -858,8 +1371,10 @@ void SHIELD_WorldSystem::dispatch_promotion_jobs(
         for (auto& job : normal_priority_jobs) {
             job();
         }
-        process_completed_promotion_jobs(/*force=*/true);
+        // Inline completion obeys the same activation schedule as worker completion.
+        process_completed_promotion_jobs(/*force=*/false);
     }
+    return chunks_to_promote.size();
 }
 
 void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
@@ -877,7 +1392,18 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
             pending.store(false, std::memory_order_release);
         }
     } writer_intent_reset{m_worldgen_writer_pending};
-    std::unique_lock<std::shared_mutex> worldgen_epoch(m_worldgen_epoch_mutex);
+    LUMIN_PROFILE_LOCK(std::unique_lock<std::shared_mutex>,
+                       worldgen_epoch,
+                       m_worldgen_epoch_mutex,
+                       "Worldgen epoch lock wait");
+    // Default detection depends only on this generated identity, never water epochs.
+    m_waterfall_crest_cache = std::make_unique<WaterfallCrestCache>();
+    // All seed payloads from the previous generator set become unusable. Never
+    // wrap the key: at saturation consumers conservatively use inline sampling.
+    const auto seed_generation = m_water_seed_terrain_generation.load(std::memory_order_relaxed);
+    if (seed_generation != std::numeric_limits<std::uint64_t>::max()) {
+        m_water_seed_terrain_generation.store(seed_generation + 1, std::memory_order_release);
+    }
     // Publish parameters and seed under the same epoch as their generators.
     // Preview readers must retain the previous complete world until they release it.
     if (params) {
@@ -887,9 +1413,21 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
         m_seed = *seed;
     }
 
-    // Terrain height is a pure function of seed/params; drop the cached
-    // per-column surface spans whenever either changes.
-    m_column_surface_span_cache.clear();
+    // Lock order is epoch -> hydro. Every bake holds the shared epoch, so
+    // none can publish offsets from the old generators after this invalidation.
+    // Per-job caches retain immutable shared region ownership until they finish.
+    {
+        const std::unique_lock<std::shared_mutex> hydro_lock(m_hydro_mutex);
+        m_hydro_cache.clear();
+    }
+    // Terrain height is a pure function of seed/params; drop dependent spans too.
+    m_activation_index.invalidate_spans();
+    m_activation_plan_valid = false;
+    m_activation_has_run = false;
+    {
+        const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
+        m_hydro_prefetch_inflight.clear();
+    }
 
     // FastNoise2 uses a node-based system to build complex generators.
 
@@ -1098,8 +1636,6 @@ SHIELD_WorldSystem::ComputeShapedHeightSample(float world_x, float world_z) cons
 
 SHIELD_WorldSystem::ShapedHeightSample SHIELD_WorldSystem::ComputeShapedHeightSampleImpl(
     float world_x, float world_z, bool apply_hydro) const {
-    ShapedHeightSample sample;
-
     // Sampling scopes hold the shared epoch while reinitialization takes the
     // exclusive epoch. Shaping nodes are always built; local references pin
     // their lifetimes throughout this sample without an algorithm fallback.
@@ -1131,20 +1667,50 @@ SHIELD_WorldSystem::ShapedHeightSample SHIELD_WorldSystem::ComputeShapedHeightSa
     const float peaks_valleys = peaks_gen->GenSingle2D(
         sample_x * m_params.peaks_frequency, sample_z * m_params.peaks_frequency, m_seed + 5);
 
+    const float base_noise = m_terrain_generator->GenSingle2D(
+        sample_x * m_params.base_frequency, sample_z * m_params.base_frequency, m_seed);
+    const float island_noise =
+        m_params.island_mask_enabled
+            ? m_island_mask_generator->GenSingle2D(world_x * m_params.island_mask_frequency,
+                                                   world_z * m_params.island_mask_frequency,
+                                                   m_seed + 2)
+            : 0.0f;
+    auto sample = CombineShapedHeightSample(world_x,
+                                            world_z,
+                                            {.continentalness = continentalness,
+                                             .erosion = erosion,
+                                             .peaks_valleys = peaks_valleys,
+                                             .base_noise = base_noise,
+                                             .island_noise = island_noise},
+                                            /*complete_shaping=*/true);
+    if (apply_hydro && m_params.hydro_enabled) {
+        sample.final_height += SampleHydroOffsetMeters(world_x, world_z);
+    }
+    return sample;
+}
+
+SHIELD_WorldSystem::ShapedHeightSample
+SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
+                                              float world_z,
+                                              const ShapingNoiseSample& noise,
+                                              bool complete_shaping,
+                                              SamplingCache* cache) const {
+    ShapedHeightSample sample;
+
     const float base_level =
-        EvaluateShapingSpline(m_params.continental_spline, continentalness, 0.0f);
+        EvaluateShapingSpline(m_params.continental_spline, noise.continentalness, 0.0f);
     const float amplitude_multiplier =
-        EvaluateShapingSpline(m_params.erosion_spline, erosion, 1.0f);
+        EvaluateShapingSpline(m_params.erosion_spline, noise.erosion, 1.0f);
     // Ridge term: peaks only where erosion is low (eroded land is flat).
-    const float erosion_01 = std::clamp((erosion + 1.0f) * 0.5f, 0.0f, 1.0f);
-    float ridge = EvaluateShapingSpline(m_params.peaks_spline, peaks_valleys, 0.0f) *
+    const float erosion_01 = std::clamp((noise.erosion + 1.0f) * 0.5f, 0.0f, 1.0f);
+    float ridge = EvaluateShapingSpline(m_params.peaks_spline, noise.peaks_valleys, 0.0f) *
                   m_params.peaks_amplitude * std::max(0.0f, 1.0f - erosion_01);
 
     //  per-biome morphology: scale the ridge by the (continuous)
     // temperature field — cold ground (alpine) gets taller/rugged peaks, warm
     // lowlands gentler. Only the ridge term; smooth so no seams. Byte-identical
     // to the batched path in ComputeShapedHeightGrid.
-    if (m_params.biome_relief_enabled && m_temperature_generator) {
+    if (complete_shaping && m_params.biome_relief_enabled && m_temperature_generator) {
         const float temp =
             m_temperature_generator->GenSingle2D(world_x * m_params.temperature_frequency,
                                                  world_z * m_params.temperature_frequency,
@@ -1153,23 +1719,21 @@ SHIELD_WorldSystem::ShapedHeightSample SHIELD_WorldSystem::ComputeShapedHeightSa
         ridge *= 1.0f + m_params.biome_relief_strength * (2.0f * cold01 - 1.0f);
     }
 
-    sample.base_noise = m_terrain_generator->GenSingle2D(
-        sample_x * m_params.base_frequency, sample_z * m_params.base_frequency, m_seed);
+    sample.base_noise = noise.base_noise;
     float terrain_height = m_params.height_offset + base_level +
                            amplitude_multiplier * (sample.base_noise * m_params.base_amplitude) +
                            ridge;
     //  cliffs: terrace the shaped height inside cliff zones (byte-identical
     // to ComputeShapedHeightGrid). No-op when cliffs disabled / outside a zone.
-    terrain_height = CliffTerracedHeight(world_x, world_z, terrain_height);
+    if (complete_shaping) {
+        terrain_height = CliffTerracedHeight(world_x, world_z, terrain_height);
+    }
     sample.pre_island_height = terrain_height;
     sample.final_height = terrain_height;
 
     if (m_params.island_mask_enabled) {
         sample.island_applied = true;
-        sample.island_noise =
-            m_island_mask_generator->GenSingle2D(world_x * m_params.island_mask_frequency,
-                                                 world_z * m_params.island_mask_frequency,
-                                                 m_seed + 2);
+        sample.island_noise = noise.island_noise;
         sample.island_mask = glm::smoothstep(0.1f, 0.25f, sample.island_noise);
         sample.final_height = glm::mix(m_params.height_offset, terrain_height, sample.island_mask);
     }
@@ -1193,9 +1757,9 @@ SHIELD_WorldSystem::ShapedHeightSample SHIELD_WorldSystem::ComputeShapedHeightSa
     // floor below SEA_LEVEL so the global water plane fills it (mirrors the river
     // carve; lake_max_carve gates it to low terrain only). Skipped (byte-zero) when
     // lakes are disabled. Kept byte-identical to ComputeShapedHeightGrid.
-    if (m_params.lakes_enabled) {
+    if (complete_shaping && m_params.lakes_enabled) {
         const float lake_influence = LakeInfluenceFromNoise(world_x, world_z);
-        const float lake_surface = LakeSurfaceLevel(world_x, world_z);
+        const float lake_surface = LakeSurfaceLevel(world_x, world_z, cache);
         sample.final_height -= LakeCarveAmount(sample.final_height, lake_influence, lake_surface);
     }
 
@@ -1203,17 +1767,12 @@ SHIELD_WorldSystem::ShapedHeightSample SHIELD_WorldSystem::ComputeShapedHeightSa
     // doline footprint so the feature reads at distance/coarse-LOD (the SDF carve
     // alone is invisible on the SDF-ignoring far path). Folded into ALL THREE
     // height paths byte-identically. No-op (0) when surface_breaks disabled.
-    sample.final_height -= SurfaceBreakRimDepression(world_x, world_z);
-
-    // hydraulic/thermal relief (decision a). Added LAST so the baked
-    // drainage/talus sits in the final surface EVERY height consumer reads
-    // (collision/spawn/water/far-LOD/mesh). The per-region bake samples the
-    // NO-hydro height (apply_hydro=false) so this never recurses. Skipped (byte-
-    // identical legacy path) when hydro is disabled -> world_hash unchanged.
-    if (apply_hydro && m_params.hydro_enabled) {
-        sample.final_height += SampleHydroOffsetMeters(world_x, world_z);
+    if (complete_shaping) {
+        sample.final_height -= SurfaceBreakRimDepression(world_x, world_z, cache);
     }
 
+    // Callers add hydraulic relief LAST. The bake uses the frozen historical
+    // substrate without hydro, preserving the terrain in existing saved worlds.
     return sample;
 }
 
@@ -1240,7 +1799,9 @@ std::int64_t HydroFloorDiv(std::int64_t a, std::int64_t b) {
 }
 } // namespace
 
-float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x, float world_z) const {
+float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x,
+                                                  float world_z,
+                                                  SamplingCache* cache) const {
     const float cs = m_params.hydro_cell_size_m;
     if (cs <= 0.0f) {
         return 0.0f;
@@ -1262,10 +1823,11 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x, float world_z) 
         const int m = kHydroRegionCells + 2 * halo;
         const std::size_t cells = static_cast<std::size_t>(m) * static_cast<std::size_t>(m);
         // Build the padded grid's world coords, then sample the NO-hydro base
-        // heights in ONE SIMD batch (apply_hydro=false: no recursion, and the
+        // heights in ONE SIMD batch (ApplyHydro=false: no recursion, and the
         // GenPositionArray2D path is ~10x faster than per-cell GenSingle2D --
-        // keeps the bake off the far-LOD settle critical path). Byte-identical to
-        // the scalar path (position-array parity gate), so the offset is unchanged.
+        // keeps the bake off the far-LOD settle critical path). Freeze the
+        // historical substrate: adding the four missing shaping stages here
+        // would change generated terrain in existing worlds (issue #453).
         std::vector<float> xs(cells, 0.0f);
         std::vector<float> zs(cells, 0.0f);
         for (int pz = 0; pz < m; ++pz) {
@@ -1277,11 +1839,11 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x, float world_z) 
             }
         }
         std::vector<float> heights(cells, 0.0f);
-        ComputeShapedHeightsAtPositions(xs.data(),
-                                        zs.data(),
-                                        cells,
-                                        heights.data(),
-                                        /*apply_hydro=*/false);
+        ComputeShapedHeightsAtPositionsImpl<false>(xs.data(),
+                                                   zs.data(),
+                                                   cells,
+                                                   heights.data(),
+                                                   /*complete_shaping=*/false);
         World::HydroErosionParams p;
         p.iterations = m_params.hydro_iterations;
         p.talus_height = m_params.hydro_talus_height;
@@ -1300,8 +1862,8 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x, float world_z) 
     // Fetch one global cell's baked offset. Warm-cache reads take a SHARED lock
     // (concurrent across chunk-gen jobs); a cold region is baked OUTSIDE the lock
     // then inserted under the exclusive lock. std::map node storage keeps cached
-    // values stable; recompute-on-load (not persisted), deterministic.
-    auto offset_at = [this, &bake_region](std::int64_t gx, std::int64_t gz) -> float {
+    // values immutable; recompute-on-load (not persisted), deterministic.
+    auto offset_at = [this, &bake_region, cache](std::int64_t gx, std::int64_t gz) -> float {
         const std::int64_t rx = HydroFloorDiv(gx, kHydroRegionCells);
         const std::int64_t rz = HydroFloorDiv(gz, kHydroRegionCells);
         const int lx = static_cast<int>(gx - rx * kHydroRegionCells);
@@ -1310,21 +1872,34 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x, float world_z) 
         const std::size_t local =
             static_cast<std::size_t>(lz) * static_cast<std::size_t>(kHydroRegionCells) +
             static_cast<std::size_t>(lx);
+        if (cache) {
+            if (const auto* retained = cache->hydro.find(key))
+                return (**retained)[local];
+            ++cache->work.hydro_regions;
+        }
+        std::shared_ptr<const std::vector<float>> region;
         {
-            std::shared_lock<std::shared_mutex> rlock(m_hydro_mutex);
-            auto it = m_hydro_cache.find(key);
-            if (it != m_hydro_cache.end()) {
-                return it->second[local];
+            const std::shared_lock<std::shared_mutex> rlock(m_hydro_mutex);
+            const auto found = m_hydro_cache.find(key);
+            if (found != m_hydro_cache.end()) {
+                if (!cache)
+                    return (*found->second)[local];
+                region = found->second;
             }
         }
-        std::vector<float> baked = bake_region(rx, rz); // outside any lock
-        std::unique_lock<std::shared_mutex> wlock(m_hydro_mutex);
+        if (region) {
+            if (cache)
+                cache->hydro.insert(key, region);
+            return (*region)[local];
+        }
+        auto baked = std::make_shared<const std::vector<float>>(bake_region(rx, rz));
+        const std::unique_lock<std::shared_mutex> wlock(m_hydro_mutex);
         auto it = m_hydro_cache.try_emplace(key, std::move(baked)).first;
         // Bound the cache: past the cap, evict the region FARTHEST (Chebyshev)
         // from the one just requested — the just-requested key approximates the
         // current activity centre, so hot neighbourhoods survive and only stale
         // far-behind regions fall out. Safe under the exclusive lock: readers
-        // copy a single float under a lock and never retain references. Purely
+        // retain immutable region ownership or copy a float under the lock. Purely
         // a cost bound; a re-read of an evicted region re-bakes byte-identically.
         if (m_hydro_cache.size() > kHydroCacheMaxRegions) {
             auto victim = m_hydro_cache.end();
@@ -1341,7 +1916,10 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x, float world_z) 
                 m_hydro_cache.erase(victim);
             }
         }
-        return it->second[local];
+        region = it->second;
+        if (cache)
+            cache->hydro.insert(key, region);
+        return (*region)[local];
     };
 
     const float o00 = offset_at(gx0, gz0);
@@ -1354,11 +1932,24 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x, float world_z) 
 }
 
 void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m) const {
+    LUMIN_PROFILE_ZONE_N("Hydrology prefetch batch");
     // Warm the hydraulic-erosion region cache AHEAD of chunk-gen demand on
     // background jobs, so the (expensive) per-region bake never lands on the
     // gen/main critical path when the camera flies into new terrain. Each region
     // bakes ONCE; the inflight set stops re-dispatching it before its job lands,
     // and the cache check stops re-dispatching baked regions.
+    const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
+    if (has_active_job(m_hydro_prefetch_handle)) {
+        return;
+    }
+    {
+        // A drained counter may precede destruction of its last callable copy.
+        // Keep the single batch until every callback owner releases its key.
+        const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
+        if (!m_hydro_prefetch_inflight.empty()) {
+            return;
+        }
+    }
     const float cs = m_params.hydro_cell_size_m;
     if (!m_params.hydro_enabled || m_job_system == nullptr || cs <= 0.0f) {
         return;
@@ -1369,6 +1960,18 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
         HydroFloorDiv(static_cast<std::int64_t>(std::floor(cx / cs)), kHydroRegionCells);
     const std::int64_t crz =
         HydroFloorDiv(static_cast<std::int64_t>(std::floor(cz / cs)), kHydroRegionCells);
+    struct Completion {
+        const SHIELD_WorldSystem& world;
+        std::pair<std::int64_t, std::int64_t> key;
+        bool registered = false;
+        ~Completion() {
+            if (!registered)
+                return;
+            const std::lock_guard<std::mutex> lock(world.m_hydro_prefetch_mutex);
+            world.m_hydro_prefetch_inflight.erase(key);
+            world.m_hydro_prefetch_finished.notify_all();
+        }
+    };
     std::vector<Job> jobs;
     for (std::int64_t dz = -reach; dz <= reach; ++dz) {
         for (std::int64_t dx = -reach; dx <= reach; ++dx) {
@@ -1379,26 +1982,46 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
                     continue; // already baked
                 }
             }
+            std::shared_ptr<Completion> completion;
             {
                 std::lock_guard<std::mutex> g(m_hydro_prefetch_mutex);
-                if (!m_hydro_prefetch_inflight.insert(rkey).second) {
+                if (m_hydro_prefetch_inflight.contains(rkey)) {
                     continue; // already queued
                 }
+                // Allocate before registration so an allocation failure cannot
+                // leave a key behind that reset/teardown would wait on forever.
+                completion = std::make_shared<Completion>(*this, rkey);
+                m_hydro_prefetch_inflight.insert(rkey);
+                completion->registered = true;
             }
             const float sample_x =
                 static_cast<float>(rkey.first * kHydroRegionCells) * cs + region_m * 0.5f;
             const float sample_z =
                 static_cast<float>(rkey.second * kHydroRegionCells) * cs + region_m * 0.5f;
-            jobs.emplace_back([this, rkey, sample_x, sample_z]() {
+            // The last callable copy releases the inflight key, including when
+            // dispatch is rejected or a bake throws. Teardown waits for these
+            // owners before releasing the world they reference.
+            jobs.emplace_back([this, completion, sample_x, sample_z]() {
+                static_cast<void>(completion);
+                const auto worldgen_scope = acquire_worldgen_sample_scope();
                 SampleHydroOffsetMeters(sample_x, sample_z); // triggers + caches the region bake
-                std::lock_guard<std::mutex> g(m_hydro_prefetch_mutex);
-                m_hydro_prefetch_inflight.erase(rkey);
             });
         }
     }
     if (!jobs.empty()) {
-        m_job_system->dispatch_batch(jobs); // fire-and-forget background bakes
+        m_hydro_prefetch_handle = m_job_system->dispatch_batch(jobs);
     }
+}
+
+void SHIELD_WorldSystem::wait_for_hydro_prefetch_jobs() const {
+    const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
+    if (m_job_system && m_hydro_prefetch_handle.counter) {
+        m_job_system->wait(m_hydro_prefetch_handle);
+    }
+    m_hydro_prefetch_handle = {};
+    std::unique_lock<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
+    m_hydro_prefetch_finished.wait(prefetch_lock,
+                                   [this]() { return m_hydro_prefetch_inflight.empty(); });
 }
 
 float SHIELD_WorldSystem::RiverCarveAmount(float final_height, float influence) const {
@@ -1447,6 +2070,12 @@ float SHIELD_WorldSystem::ContinentalBaseHeight(float world_x, float world_z) co
 }
 
 float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x, float world_z) const {
+    return LakeSurfaceLevel(world_x, world_z, nullptr);
+}
+
+float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x,
+                                           float world_z,
+                                           SamplingCache* cache) const {
     // the lake surface must be near-constant (flat) over a lake's extent AND
     // continuous across the coarse-cell boundaries. The old code snapped to the
     // NEAREST 768 m node (std::round), so a lake straddling a cell boundary saw two
@@ -1470,10 +2099,22 @@ float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x, float world_z) const {
     const float z0 = fz0 * kLakeCellMeters;
     const float x1 = x0 + kLakeCellMeters;
     const float z1 = z0 + kLakeCellMeters;
-    const float h00 = ContinentalBaseHeight(x0, z0);
-    const float h10 = ContinentalBaseHeight(x1, z0);
-    const float h01 = ContinentalBaseHeight(x0, z1);
-    const float h11 = ContinentalBaseHeight(x1, z1);
+    const std::pair<float, float> key{fx0, fz0};
+    const auto* retained = cache ? cache->lakes.find(key) : nullptr;
+    std::array<float, 4> corners{};
+    if (retained) {
+        corners = *retained;
+    } else {
+        corners = {ContinentalBaseHeight(x0, z0),
+                   ContinentalBaseHeight(x1, z0),
+                   ContinentalBaseHeight(x0, z1),
+                   ContinentalBaseHeight(x1, z1)};
+        if (cache) {
+            cache->lakes.insert(key, corners);
+            ++cache->work.lake_cells;
+        }
+    }
+    const auto [h00, h10, h01, h11] = corners;
     const float a = h00 + (h10 - h00) * tx;
     const float b = h01 + (h11 - h01) * tx;
     const float surface = a + (b - a) * tz;
@@ -1481,12 +2122,22 @@ float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x, float world_z) const {
 }
 
 float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
-    // Sea level everywhere, RAISED to the local (flat) lake surface inside a lake
-    // basin so perched lakes sit at their basin elevation. max with SEA_LEVEL
-    // keeps lakes that dip below sea level merged with the ocean.
+    // Initial surfaces only: finite hydrology never restores these levels after
+    // seeding. Sea and lake surfaces retain precedence where they are deeper.
     float level = SEA_LEVEL;
     if (m_params.lakes_enabled && LakeInfluenceFromNoise(world_x, world_z) > 0.0f) {
         level = std::max(level, LakeSurfaceLevel(world_x, world_z));
+    }
+    const float influence = RiverInfluenceFromNoise(world_x, world_z);
+    if (influence > 0.0f) {
+        const auto shaped = ComputeShapedHeightSample(world_x, world_z);
+        // The generated depth is metres, scaled by the same course influence as
+        // the carve. Limit it to the actual carve so a shallow bank cannot spill.
+        // Later relief shifts bed and bank together; no terrain or RNG is changed.
+        const float bank_depth =
+            std::max(0.0f, RiverCarveAmount(shaped.pre_carve_height, influence));
+        const float depth = std::clamp(m_params.river_depth * influence, 0.0f, bank_depth);
+        level = std::max(level, shaped.final_height + depth);
     }
     return level;
 }
@@ -1504,7 +2155,7 @@ bool SHIELD_WorldSystem::IsUnderwater(const Vec3& world_pos) const {
         if (coords.x != column.x || coords.z != column.z)
             continue;
         const int res = chunk->current_water_resolution.load(std::memory_order_relaxed);
-        if (res <= 1)
+        if (!IsBoundedWaterResolution(res))
             continue;
         const std::size_t side = static_cast<std::size_t>(res);
         if (chunk->water_bed_mm.size() != side * side ||
@@ -1513,9 +2164,11 @@ bool SHIELD_WorldSystem::IsUnderwater(const Vec3& world_pos) const {
         has_live_grid = true;
         const float lx = world_pos.x - static_cast<float>(coords.x * CHUNK_SIZE_X);
         const float lz = world_pos.z - static_cast<float>(coords.z * CHUNK_SIZE_Z);
-        const int x = std::clamp(static_cast<int>(lx * res / CHUNK_SIZE_X), 0, res - 1);
-        const int z = std::clamp(static_cast<int>(lz * res / CHUNK_SIZE_Z), 0, res - 1);
-        const std::size_t cell = static_cast<std::size_t>(z) * side + x;
+        const int x =
+            std::clamp(static_cast<int>(lx * static_cast<float>(res) / CHUNK_SIZE_X), 0, res - 1);
+        const int z =
+            std::clamp(static_cast<int>(lz * static_cast<float>(res) / CHUNK_SIZE_Z), 0, res - 1);
+        const std::size_t cell = static_cast<std::size_t>(z) * side + static_cast<std::size_t>(x);
         const float bed = static_cast<float>(chunk->water_bed_mm[cell]) / 1000.0f;
         const float depth = static_cast<float>(chunk->water_depth_mm[cell]) / 1000.0f;
         if (depth > 0.05f && world_pos.y >= bed && world_pos.y < bed + depth - 0.05f)
@@ -1717,6 +2370,23 @@ float SHIELD_WorldSystem::SamplePristineFarDensity(const Vec3& wp,
     return std::max(filtered, analytic);
 }
 
+float SHIELD_WorldSystem::SurfaceBreakCellSize() const {
+    return m_params.surface_breaks_enabled ? m_params.feature_cell_size : 0.0f;
+}
+
+float SHIELD_WorldSystem::SurfaceBreakMaxRadius() const {
+    return m_params.surface_breaks_enabled ? m_params.max_feature_radius : 0.0f;
+}
+
+SHIELD_WorldSystem::SurfaceBreakInfo SHIELD_WorldSystem::SurfaceBreakInCell(int cell_x,
+                                                                            int cell_z) const {
+    if (!m_params.surface_breaks_enabled || m_params.feature_cell_size <= 0.0f) {
+        return {};
+    }
+    const SurfaceBreakFeature f = DecodeSurfaceBreakCell(m_seed, cell_x, cell_z, m_params);
+    return {f.valid, f.center_x, f.center_z, f.radius, f.depth, f.shaft};
+}
+
 SHIELD_WorldSystem::SurfaceBreakInfo
 SHIELD_WorldSystem::FindLargestSurfaceBreak(float near_x, float near_z, float scan_radius_m) const {
     SurfaceBreakInfo best;
@@ -1751,8 +2421,8 @@ SHIELD_WorldSystem::FindLargestSurfaceBreak(float near_x, float near_z, float sc
     return best;
 }
 
-SHIELD_WorldSystem::SurfaceBreakSample
-SHIELD_WorldSystem::sample_surface_breaks(const Vec3& world_pos, float surface_h) const {
+SHIELD_WorldSystem::SurfaceBreakSample SHIELD_WorldSystem::sample_surface_breaks(
+    const Vec3& world_pos, float surface_h, SamplingCache* cache) const {
     SurfaceBreakSample out{kCaveSurfaceCapDepth, 0.0f};
     if (!m_params.surface_breaks_enabled) {
         return out; // byte-identical disabled path
@@ -1770,7 +2440,14 @@ SHIELD_WorldSystem::sample_surface_breaks(const Vec3& world_pos, float surface_h
         for (int dx = -1; dx <= 1; ++dx) {
             const int cx = base_cx + dx;
             const int cz = base_cz + dz;
-            const SurfaceBreakFeature f = DecodeSurfaceBreakCell(m_seed, cx, cz, m_params);
+            const SurfaceBreakFeature f =
+                cache ? CachedSurfaceBreakCell(m_seed,
+                                               cx,
+                                               cz,
+                                               m_params,
+                                               cache->features,
+                                               cache->work.surface_break_cells)
+                      : DecodeSurfaceBreakCell(m_seed, cx, cz, m_params);
             if (!f.valid) {
                 continue;
             }
@@ -1836,7 +2513,9 @@ SHIELD_WorldSystem::sample_surface_breaks(const Vec3& world_pos, float surface_h
 // bowl that DIPS the surface inside a doline footprint so the feature reads even on
 // the SDF-ignoring coarse path. Pure 2D (no cave probe) so it is cheap to fold into
 // every height consumer; returns metres to subtract from the surface height.
-float SHIELD_WorldSystem::SurfaceBreakRimDepression(float world_x, float world_z) const {
+float SHIELD_WorldSystem::SurfaceBreakRimDepression(float world_x,
+                                                    float world_z,
+                                                    SamplingCache* cache) const {
     if (!m_params.surface_breaks_enabled) {
         return 0.0f;
     }
@@ -1850,7 +2529,13 @@ float SHIELD_WorldSystem::SurfaceBreakRimDepression(float world_x, float world_z
     for (int dz = -1; dz <= 1; ++dz) {
         for (int dx = -1; dx <= 1; ++dx) {
             const SurfaceBreakFeature f =
-                DecodeSurfaceBreakCell(m_seed, base_cx + dx, base_cz + dz, m_params);
+                cache ? CachedSurfaceBreakCell(m_seed,
+                                               base_cx + dx,
+                                               base_cz + dz,
+                                               m_params,
+                                               cache->features,
+                                               cache->work.surface_break_cells)
+                      : DecodeSurfaceBreakCell(m_seed, base_cx + dx, base_cz + dz, m_params);
             if (!f.valid) {
                 continue;
             }
@@ -1934,16 +2619,22 @@ float SHIELD_WorldSystem::ComputeShapedHeight(float world_x, float world_z) cons
 
 void SHIELD_WorldSystem::ComputeShapedHeightGrid(
     int base_x, int base_z, int size_x, int size_z, float* out) const {
+    LUMIN_PROFILE_ZONE_N("Terrain height grid batch");
     // SIMD-batched twin of ComputeShapedHeightSample over an integer-aligned
     // column grid. MUST stay byte-for-byte equal to calling ComputeShapedHeight
     // per column (the batch-vs-scalar parity gtest pins ==), so the per-channel
     // math below mirrors ComputeShapedHeightSample EXACTLY; only the noise reads
     // move from per-point GenSingle2D to the SIMD batch entry points (which
     // produce identical float bits on this build, proven by the parity gate).
-    const std::size_t count = static_cast<std::size_t>(size_x) * static_cast<std::size_t>(size_z);
-    if (count == 0) {
+    if (size_x <= 0 || size_z <= 0) {
         return;
     }
+    // GenUniformGrid2D multiplies its signed dimensions internally.
+    if (size_x > std::numeric_limits<int>::max() / size_z) {
+        throw std::length_error("Height grid is too large");
+    }
+    const std::size_t count = static_cast<std::size_t>(size_x) * static_cast<std::size_t>(size_z);
+    const std::size_t noise_pad = PadToNoiseSimd(count);
 
     // --- 1. Unwarped control + warp channels on the integer lattice (SIMD). ---
     std::vector<float> warp_x_grid(count);
@@ -1989,7 +2680,6 @@ void SHIELD_WorldSystem::ComputeShapedHeightGrid(
     // is not a multiple of the SIMD width -- count = size_x*size_z is rarely a
     // multiple of 16) cannot over-read/over-write past the count-sized vectors.
     // Padding is never consumed (only [0,count) is read back) -> hash-neutral.
-    const std::size_t noise_pad = PadToNoiseSimd(count);
     std::vector<float> base_px(noise_pad);
     std::vector<float> base_py(noise_pad);
     std::vector<float> peaks_px(noise_pad);
@@ -2042,68 +2732,22 @@ void SHIELD_WorldSystem::ComputeShapedHeightGrid(
     }
 
     // --- 4. Combine per column, mirroring ComputeShapedHeightSample exactly. ---
+    SamplingCache cache;
     for (int z = 0; z < size_z; ++z) {
         for (int x = 0; x < size_x; ++x) {
             const std::size_t i = static_cast<std::size_t>(x) +
                                   static_cast<std::size_t>(z) * static_cast<std::size_t>(size_x);
-            const float continentalness = continentalness_grid[i];
-            const float erosion = erosion_grid[i];
-            const float peaks_valleys = peaks_noise[i];
-
-            const float base_level =
-                EvaluateShapingSpline(m_params.continental_spline, continentalness, 0.0f);
-            const float amplitude_multiplier =
-                EvaluateShapingSpline(m_params.erosion_spline, erosion, 1.0f);
-            const float erosion_01 = std::clamp((erosion + 1.0f) * 0.5f, 0.0f, 1.0f);
-            float ridge = EvaluateShapingSpline(m_params.peaks_spline, peaks_valleys, 0.0f) *
-                          m_params.peaks_amplitude * std::max(0.0f, 1.0f - erosion_01);
-
-            //  per-biome morphology — byte-identical to ComputeShapedHeightSampleImpl.
-            if (m_params.biome_relief_enabled && m_temperature_generator) {
-                const float world_x = static_cast<float>(base_x + x);
-                const float world_z = static_cast<float>(base_z + z);
-                const float temp =
-                    m_temperature_generator->GenSingle2D(world_x * m_params.temperature_frequency,
-                                                         world_z * m_params.temperature_frequency,
-                                                         m_seed + 8);
-                const float cold01 = std::clamp(0.5f - 0.5f * temp, 0.0f, 1.0f);
-                ridge *= 1.0f + m_params.biome_relief_strength * (2.0f * cold01 - 1.0f);
-            }
-
-            float terrain_height =
-                m_params.height_offset + base_level +
-                amplitude_multiplier * (base_noise[i] * m_params.base_amplitude) + ridge;
-
-            //  cliffs — byte-identical to ComputeShapedHeightSampleImpl.
-            terrain_height = CliffTerracedHeight(
-                static_cast<float>(base_x + x), static_cast<float>(base_z + z), terrain_height);
-
-            if (m_params.island_mask_enabled) {
-                const float mask = glm::smoothstep(0.1f, 0.25f, island_noise[i]);
-                terrain_height = glm::mix(m_params.height_offset, terrain_height, mask);
-            }
-
-            if (m_params.rivers_enabled) {
-                const float world_x = static_cast<float>(base_x + x);
-                const float world_z = static_cast<float>(base_z + z);
-                const float influence = RiverInfluenceFromNoise(world_x, world_z);
-                terrain_height -= RiverCarveAmount(terrain_height, influence);
-            }
-
-            // Lake carve — byte-identical to ComputeShapedHeightSampleImpl.
-            if (m_params.lakes_enabled) {
-                const float world_x = static_cast<float>(base_x + x);
-                const float world_z = static_cast<float>(base_z + z);
-                const float lake_influence = LakeInfluenceFromNoise(world_x, world_z);
-                const float lake_surface = LakeSurfaceLevel(world_x, world_z);
-                terrain_height -= LakeCarveAmount(terrain_height, lake_influence, lake_surface);
-            }
-
-            //  rim depression — byte-identical to ComputeShapedHeightSampleImpl.
-            terrain_height -= SurfaceBreakRimDepression(static_cast<float>(base_x + x),
-                                                        static_cast<float>(base_z + z));
-
-            out[i] = terrain_height;
+            out[i] = CombineShapedHeightSample(
+                         static_cast<float>(base_x + x),
+                         static_cast<float>(base_z + z),
+                         {.continentalness = continentalness_grid[i],
+                          .erosion = erosion_grid[i],
+                          .peaks_valleys = peaks_noise[i],
+                          .base_noise = base_noise[i],
+                          .island_noise = m_params.island_mask_enabled ? island_noise[i] : 0.0f},
+                         /*complete_shaping=*/true,
+                         &cache)
+                         .final_height;
         }
     }
 
@@ -2117,8 +2761,8 @@ void SHIELD_WorldSystem::ComputeShapedHeightGrid(
                 const std::size_t i =
                     static_cast<std::size_t>(x) +
                     static_cast<std::size_t>(z) * static_cast<std::size_t>(size_x);
-                out[i] += SampleHydroOffsetMeters(static_cast<float>(base_x + x),
-                                                  static_cast<float>(base_z + z));
+                out[i] += SampleHydroOffsetMeters(
+                    static_cast<float>(base_x + x), static_cast<float>(base_z + z), &cache);
             }
         }
     }
@@ -2272,6 +2916,17 @@ MaterialType SHIELD_WorldSystem::SurfaceVertexMaterial(float world_x,
 
 void SHIELD_WorldSystem::ComputeShapedHeightsAtPositions(
     const float* xs, const float* zs, std::size_t count, float* out, bool apply_hydro) const {
+    LUMIN_PROFILE_ZONE_N("Terrain height position batch");
+    if (apply_hydro) {
+        ComputeShapedHeightsAtPositionsImpl<true>(xs, zs, count, out, /*complete_shaping=*/true);
+    } else {
+        ComputeShapedHeightsAtPositionsImpl<false>(xs, zs, count, out, /*complete_shaping=*/true);
+    }
+}
+
+template<bool ApplyHydro>
+void SHIELD_WorldSystem::ComputeShapedHeightsAtPositionsImpl(
+    const float* xs, const float* zs, std::size_t count, float* out, bool complete_shaping) const {
     if (count == 0) {
         return;
     }
@@ -2338,45 +2993,47 @@ void SHIELD_WorldSystem::ComputeShapedHeightsAtPositions(
                                           0.0f,
                                           m_seed + 5);
 
-    std::vector<float> island_noise;
+    SamplingCache cache;
     for (std::size_t i = 0; i < count; ++i) {
-        const float base_level =
-            EvaluateShapingSpline(m_params.continental_spline, continentalness[i], 0.0f);
-        const float amplitude_multiplier =
-            EvaluateShapingSpline(m_params.erosion_spline, erosion[i], 1.0f);
-        const float erosion_01 = std::clamp((erosion[i] + 1.0f) * 0.5f, 0.0f, 1.0f);
-        const float ridge = EvaluateShapingSpline(m_params.peaks_spline, peaks_noise[i], 0.0f) *
-                            m_params.peaks_amplitude * std::max(0.0f, 1.0f - erosion_01);
-        float h = m_params.height_offset + base_level +
-                  amplitude_multiplier * (base_noise[i] * m_params.base_amplitude) + ridge;
-        if (m_params.island_mask_enabled) {
-            const float in =
-                m_island_mask_generator->GenSingle2D(xs[i] * m_params.island_mask_frequency,
-                                                     zs[i] * m_params.island_mask_frequency,
-                                                     m_seed + 2);
-            const float mask = glm::smoothstep(0.1f, 0.25f, in);
-            h = glm::mix(m_params.height_offset, h, mask);
+        const float island_noise =
+            m_params.island_mask_enabled
+                ? m_island_mask_generator->GenSingle2D(xs[i] * m_params.island_mask_frequency,
+                                                       zs[i] * m_params.island_mask_frequency,
+                                                       m_seed + 2)
+                : 0.0f;
+        const float height = CombineShapedHeightSample(xs[i],
+                                                       zs[i],
+                                                       {.continentalness = continentalness[i],
+                                                        .erosion = erosion[i],
+                                                        .peaks_valleys = peaks_noise[i],
+                                                        .base_noise = base_noise[i],
+                                                        .island_noise = island_noise},
+                                                       complete_shaping,
+                                                       &cache)
+                                 .final_height;
+        if constexpr (ApplyHydro) {
+            if (m_params.hydro_enabled) {
+                out[i] = height + SampleHydroOffsetMeters(xs[i], zs[i], &cache);
+            } else {
+                out[i] = height;
+            }
+        } else {
+            out[i] = height;
         }
-        if (m_params.rivers_enabled) {
-            const float influence = RiverInfluenceFromNoise(xs[i], zs[i]);
-            h -= RiverCarveAmount(h, influence);
-        }
-        // add the baked hydro offset so this matches GetTerrainHeightAt
-        // (apply_hydro=false on the erosion bake's own base samples -> no recursion).
-        if (apply_hydro && m_params.hydro_enabled) {
-            h += SampleHydroOffsetMeters(xs[i], zs[i]);
-        }
-        out[i] = h;
     }
 }
 
 void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
                                                  std::size_t count,
-                                                 u32* out_materials) const {
+                                                 u32* out_materials,
+                                                 MaterialSamplingWork* work) const {
+    if (work)
+        *work = {};
     if (count == 0) {
         return;
     }
 
+    SamplingCache cache;
     // --- Batched shaped height + climate for every vertex (x,z). ---
     // GenPositionArray2D samples at (xPos[i] + xOffset, yPos[i] + yOffset); we
     // fold the per-channel frequency into the coordinate arrays (zero offsets),
@@ -2484,33 +3141,50 @@ void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
     }
 
     // --- Per-vertex combine + classification (mirrors the scalar path). ---
+    // A fixed 4 KiB direct-mapped column cache reuses exact horizontal samples
+    // across vertices on vertical edges. Collisions only recompute; there is no
+    // probing, allocation or scan proportional to the number of vertices.
+    struct MaterialColumnSample {
+        float x = 0.0f;
+        float z = 0.0f;
+        float height = 0.0f;
+        bool valid = false;
+    };
+    std::array<MaterialColumnSample, 256> columns{};
+    const bool complete_shaping = m_params.surface_sampling_revision >= kSurfaceSamplingRevision;
     for (std::size_t i = 0; i < count; ++i) {
         const Vec3& p = positions[i];
 
-        // Shaped final height at (x,z) - identical math to
-        // ComputeShapedHeightSample (no island mask in the shipped shaped
-        // presets; include it for completeness when enabled).
-        const float base_level =
-            EvaluateShapingSpline(m_params.continental_spline, continentalness[i], 0.0f);
-        const float amplitude_multiplier =
-            EvaluateShapingSpline(m_params.erosion_spline, erosion[i], 1.0f);
-        const float erosion_01 = std::clamp((erosion[i] + 1.0f) * 0.5f, 0.0f, 1.0f);
-        const float ridge = EvaluateShapingSpline(m_params.peaks_spline, peaks_noise[i], 0.0f) *
-                            m_params.peaks_amplitude * std::max(0.0f, 1.0f - erosion_01);
-        float final_height = m_params.height_offset + base_level +
-                             amplitude_multiplier * (base_noise[i] * m_params.base_amplitude) +
-                             ridge;
-        if (m_params.island_mask_enabled) {
+        const u32 coordinate_hash =
+            std::bit_cast<u32>(p.x) * 0x9e3779b9u ^ std::rotl(std::bit_cast<u32>(p.z), 16);
+        const std::size_t column_index =
+            (coordinate_hash ^ (coordinate_hash >> 16)) % columns.size();
+        auto& column = columns[column_index];
+        float final_height = 0.0f;
+        if (column.valid && column.x == p.x && column.z == p.z) {
+            final_height = column.height;
+        } else {
             const float island_noise =
-                m_island_mask_generator->GenSingle2D(p.x * m_params.island_mask_frequency,
-                                                     p.z * m_params.island_mask_frequency,
-                                                     m_seed + 2);
-            const float mask = glm::smoothstep(0.1f, 0.25f, island_noise);
-            final_height = glm::mix(m_params.height_offset, final_height, mask);
-        }
-        if (m_params.rivers_enabled) {
-            const float influence = RiverInfluenceFromNoise(p.x, p.z);
-            final_height -= RiverCarveAmount(final_height, influence);
+                m_params.island_mask_enabled
+                    ? m_island_mask_generator->GenSingle2D(p.x * m_params.island_mask_frequency,
+                                                           p.z * m_params.island_mask_frequency,
+                                                           m_seed + 2)
+                    : 0.0f;
+            final_height = CombineShapedHeightSample(p.x,
+                                                     p.z,
+                                                     {.continentalness = continentalness[i],
+                                                      .erosion = erosion[i],
+                                                      .peaks_valleys = peaks_noise[i],
+                                                      .base_noise = base_noise[i],
+                                                      .island_noise = island_noise},
+                                                     complete_shaping,
+                                                     &cache)
+                               .final_height;
+            if (complete_shaping && m_params.hydro_enabled) {
+                final_height += SampleHydroOffsetMeters(p.x, p.z, &cache);
+            }
+            column = {p.x, p.z, final_height, true};
+            ++cache.work.shaped_columns;
         }
 
         // Biome id (batched climate + the reused +3/+4/+5 shaping noises).
@@ -2531,7 +3205,7 @@ void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
         float final_density = terrain_density;
         if (m_params.caves_enabled) {
             const Vec3 wp(p.x, world_y, p.z);
-            const SurfaceBreakSample sb = sample_surface_breaks(wp, final_height);
+            const SurfaceBreakSample sb = sample_surface_breaks(wp, final_height, &cache);
             // single composition point (cheese + noise-router spaghetti tunnels).
             final_density = EvaluateCaveDensity(wp, terrain_density, sb.effective_cap, sb.carve);
         }
@@ -2548,6 +3222,8 @@ void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
         out_materials[i] = static_cast<u32>(
             SurfaceMaterialForColumn(p.y - 0.1f, final_height, biome_id, river_bank));
     }
+    if (work)
+        *work = cache.work;
 }
 
 SHIELD_WorldSystem::ColumnSurfaceSpan
@@ -2561,13 +3237,26 @@ SHIELD_WorldSystem::compute_column_surface_span(int chunk_x, int chunk_z) const 
 
     // batch the 5 footprint height samples (center + 4
     // corners) through the SIMD position-array path instead of 5 scalar
-    // GenSingle2D sweeps. Byte-identical heights (same shaped helper), but the
+    // GenSingle2D sweeps. Revision 2 uses the complete shared shaping; revision 1
+    // preserves activation spans and scheduling for existing saved worlds. The
     // per-column span cost - the dominant cold-frame streaming cost on shaped
     // presets - drops ~5x.
     const std::array<float, 5> sample_xs{center_x, base_x, max_x, base_x, max_x};
     const std::array<float, 5> sample_zs{center_z, base_z, base_z, max_z, max_z};
     std::array<float, 5> heights{};
-    ComputeShapedHeightsAtPositions(sample_xs.data(), sample_zs.data(), 5, heights.data());
+    ComputeShapedHeightsAtPositionsImpl<true>(sample_xs.data(),
+                                              sample_zs.data(),
+                                              sample_xs.size(),
+                                              heights.data(),
+                                              m_params.surface_sampling_revision >=
+                                                  kSurfaceSamplingRevision);
+    return column_surface_span_from_heights(chunk_x, chunk_z, heights);
+}
+
+SHIELD_WorldSystem::ColumnSurfaceSpan SHIELD_WorldSystem::column_surface_span_from_heights(
+    int chunk_x, int chunk_z, const std::array<float, 5>& heights) const {
+    const float center_x = static_cast<float>(chunk_x * CHUNK_SIZE_X) + CHUNK_SIZE_X * 0.5f;
+    const float center_z = static_cast<float>(chunk_z * CHUNK_SIZE_Z) + CHUNK_SIZE_Z * 0.5f;
     const float center_height = heights[0];
     float min_height = center_height;
     float max_height = center_height;
@@ -2586,17 +3275,41 @@ SHIELD_WorldSystem::compute_column_surface_span(int chunk_x, int chunk_z) const 
     return span;
 }
 
+void SHIELD_WorldSystem::publish_generated_column_span(const Luminumbra::Chunk& chunk) {
+    const auto coords = chunk.get_coords();
+    m_activation_index.content_changed(coords);
+    // Legacy activation sampling omits these grid/scalar shaping features.
+    // Only that policy needs resampling; complete sampling can reuse generated
+    // heights. Saved/edited maps never replace the procedural activation span.
+    if (m_params.surface_sampling_revision < kSurfaceSamplingRevision &&
+        (m_params.biome_relief_enabled || m_params.cliffs_enabled || m_params.lakes_enabled ||
+         m_params.surface_breaks_enabled))
+        return;
+    constexpr std::size_t kWidth = CHUNK_SIZE_X + 1;
+    constexpr std::size_t kHeight = CHUNK_SIZE_Z + 1;
+    static_assert(CHUNK_SIZE_X % 2 == 0 && CHUNK_SIZE_Z % 2 == 0);
+    constexpr std::size_t kSamples = kWidth * kHeight;
+    if (chunk.heightmap_data.size() != kSamples)
+        return;
+    // For this revision, generated maps use the same shaped samples as the
+    // five-point sampler. The lattice is exactly 289 heights; check before indexing it.
+    // Reuse its center/corners at publication instead of running
+    // noise again on the next activation. Loaded/edited maps never take this path.
+    (void)m_activation_index.surface_span(coords.x, coords.z, [&](int x, int z) {
+        const auto& heights = chunk.heightmap_data;
+        const std::array<float, 5> samples{heights[(CHUNK_SIZE_Z / 2) * kWidth + CHUNK_SIZE_X / 2],
+                                           heights[0],
+                                           heights[kWidth - 1],
+                                           heights[(kHeight - 1) * kWidth],
+                                           heights[kSamples - 1]};
+        return column_surface_span_from_heights(x, z, samples);
+    });
+}
+
 SHIELD_WorldSystem::ColumnSurfaceSpan SHIELD_WorldSystem::column_surface_span(int chunk_x,
                                                                               int chunk_z) {
-    const u64 key = horizontal_chunk_key(chunk_x, chunk_z);
-    const auto it = m_column_surface_span_cache.find(key);
-    if (it != m_column_surface_span_cache.end()) {
-        return it->second;
-    }
-
-    const ColumnSurfaceSpan span = compute_column_surface_span(chunk_x, chunk_z);
-    m_column_surface_span_cache.emplace(key, span);
-    return span;
+    return m_activation_index.surface_span(
+        chunk_x, chunk_z, [this](int x, int z) { return compute_column_surface_span(x, z); });
 }
 
 int SHIELD_WorldSystem::get_lod_level_for_distance(float dist) const {
@@ -2753,15 +3466,21 @@ std::vector<IVec3> SHIELD_WorldSystem::GetInitialChunkLoadList(const Vec3& cente
 
 void SHIELD_WorldSystem::update(entt::registry& registry,
                                 const Vec3& camera_position,
-                                PhysicsSystem* physics_system) {
+                                PhysicsSystem* physics_system,
+                                bool advance_simulation) {
     // Single-anchor convenience overload — forwards to the multi-anchor path with one
     // anchor (byte-identical streaming/world_hash to the historical single-anchor code).
-    update(registry, std::vector<Vec3>{camera_position}, physics_system);
+    update(registry, std::vector<Vec3>{camera_position}, physics_system, advance_simulation);
 }
 
 void SHIELD_WorldSystem::update(entt::registry& registry,
                                 const std::vector<Vec3>& anchor_positions,
-                                PhysicsSystem* physics_system) {
+                                PhysicsSystem* physics_system,
+                                bool advance_simulation) {
+    const MeshingSnapshotPass snapshot_pass(m_last_meshing_snapshot_bytes,
+                                            m_meshing_snapshot_pass_active);
+    if (m_durable_read_failed)
+        return;
     // runtime telemetry ( implementation note): split the 300ms+ streaming spike by sub-phase.
     m_dbg_stream = {};
     auto _dbg_prev = std::chrono::steady_clock::now();
@@ -2787,7 +3506,11 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
         PrefetchHydroRegions(anchor.x, anchor.z, 768.0f);
     }
 
+    // Diagnostic backlog survives between activation passes, even after dispatched
+    // batches drain. Only the next activation pass recomputes these deferrals.
+    const auto deferred_generation = m_last_streaming_budget_stats.deferred_generation;
     m_last_streaming_budget_stats = {};
+    m_last_streaming_budget_stats.deferred_generation = deferred_generation;
     m_last_streaming_budget_stats.update_interval_frames = STREAMING_ACTIVATION_INTERVAL_FRAMES;
     m_last_streaming_budget_stats.requested_render_radius = RENDER_DISTANCE;
     m_last_streaming_budget_stats.max_active_chunks_budget = STREAMING_MAX_ACTIVE_CHUNKS_BUDGET;
@@ -2796,29 +3519,8 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
     m_last_streaming_budget_stats.generation_job_active = generation_batch_outstanding();
     m_last_streaming_budget_stats.meshing_job_active = meshing_batch_outstanding();
     m_last_streaming_budget_stats.active_chunks_before = m_streaming_state.chunks.size();
-    clear_streaming_state_counts(m_last_streaming_budget_stats);
-    for (auto const& [id, chunk_ptr] : m_streaming_state.chunks) {
-        (void)id;
-        if (!chunk_ptr) {
-            continue;
-        }
-
-        const ChunkState state = chunk_ptr->get_state();
-        if (state == ChunkState::Ready) {
-            ++m_last_streaming_budget_stats.ready_chunks;
-            if (!chunk_ptr->mesh_vertices.empty() && !chunk_ptr->mesh_indices.empty()) {
-                ++m_last_streaming_budget_stats.renderable_chunks;
-            }
-        } else if (state == ChunkState::Idle) {
-            ++m_last_streaming_budget_stats.idle_chunks;
-        } else if (state == ChunkState::Loading) {
-            ++m_last_streaming_budget_stats.loading_chunks;
-        } else if (state == ChunkState::Meshing) {
-            ++m_last_streaming_budget_stats.meshing_chunks;
-        }
-    }
-    _dbg_split(
-        m_dbg_stream.telemetry); // runtime telemetry: hydro prefetch + telemetry count loop 1
+    copy_streaming_state_counts(m_last_streaming_budget_stats, streaming_lifecycle_counts());
+    _dbg_split(m_dbg_stream.telemetry); // runtime telemetry: hydro prefetch + lifecycle counters
 
     // Engine streaming stays fully asynchronous: on a camera discontinuity
     // (teleport, or a per-frame jump forced by a slow renderer driving a
@@ -2836,18 +3538,33 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
 
     // Decouple the expensive chunk activation/deactivation logic from the frame rate.
     bool activation_ran_this_tick = false;
+    // An update without anchors restores nothing, so the first-update restoration waits for the
+    // first anchored update instead of falling back to the four-update cadence.
+    const bool initial_durable_activation = m_first_update && m_durable_residency &&
+                                            !m_durable_chunks.empty() && !anchor_positions.empty();
+    if (!anchor_positions.empty()) {
+        m_first_update = false;
+    }
     m_update_tick_counter++;
-    if (m_update_tick_counter >= STREAMING_ACTIVATION_INTERVAL_FRAMES) {
+    const bool interval_activation = m_update_tick_counter >= STREAMING_ACTIVATION_INTERVAL_FRAMES;
+    if (initial_durable_activation || interval_activation) {
         // activation may elide itself (return false) when the residency set is provably unchanged;
         // only count it as "ran" when it actually did work, so the meshing gate stays accurate.
-        activation_ran_this_tick = update_chunk_activation(anchor_positions, physics_system);
+        // The initial pass restores only authority; generation and eviction retain updates 4, 8,
+        // ...
+        activation_ran_this_tick =
+            update_chunk_activation(anchor_positions, physics_system, !interval_activation);
+    }
+    if (interval_activation) {
         m_update_tick_counter = 0;
     }
     _dbg_split(m_dbg_stream.activation); // runtime telemetry
+    if (m_durable_read_failed)
+        return;
 
     // Step 2: Update the water system using the now-current list of active chunks.
     // This MUST happen before meshing jobs are dispatched.
-    if (m_water_system) {
+    if (advance_simulation && m_water_system) {
         m_water_system->update(registry, m_streaming_state.chunks);
     }
     _dbg_split(m_dbg_stream.water); // runtime telemetry
@@ -2872,91 +3589,51 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
     // main-thread-observed (NO job-completion timing — the attempt-#1 trap): a dirty-generation
     // delta (a chunk insert/erase / synchronous rebuild bumped it), an EXACT anchor-vector change
     // (LOD keys on continuous distance, so any sub-chunk anchor motion can flip a band — no
-    // threshold, no quantization), a chunk-count delta, an activation tick, or a previous pass that
-    // did not reach quiescence. On a settled static pose all are false, so the O(N) meshed_columns
-    // build + candidate scan + sort + dispatch are skipped entirely. Step 4 (collision) and the
-    // telemetry scans run unchanged every tick.
+    // threshold, no quantization), a chunk-count delta, an activation tick, or terrain
+    // work that did not reach quiescence. Water invalidations have their own work set;
+    // a stationary flowing world visits only those chunks, including retries until
+    // publication, rather than keeping the full resident scan open every tick.
+    // Step 4 (collision) retains its own dirty gate; lifecycle reads are constant-time.
     const bool anchor_changed = (anchor_positions != m_last_anchor_positions);
     const bool count_changed = (m_streaming_state.chunks.size() != m_last_chunk_count);
     const bool generation_dirty = (m_dirty_generation != m_last_serviced_generation);
-    const bool streaming_dirty = generation_dirty || anchor_changed || count_changed ||
-                                 activation_ran_this_tick || !m_last_pass_drained;
+    const bool full_meshing_scan = generation_dirty || anchor_changed || count_changed ||
+                                   activation_ran_this_tick || !m_last_pass_drained;
+    propagate_column_water_mesh_invalidations();
+    const bool water_mesh_dirty = m_water_system && !m_water_system->mesh_invalidations().empty();
     m_last_anchor_positions = anchor_positions;
     m_last_chunk_count = m_streaming_state.chunks.size();
-    // Hoisted out of the gated block: the queue-depth telemetry below (after the gate) reads it.
-    // Recomputed FRESH inside every non-elided pass (never a stale cross-frame dispatch input).
-    std::size_t terrain_meshing_backlog = 0;
-    if (streaming_dirty) {
-        // Snapshot meshed-chunk LODs per horizontal column so the candidate loop
-        // below can cheaply detect coarse chunks whose transition skirts went
-        // stale because a finer neighbor arrived AFTER this chunk was meshed.
-        // Without this, a seam crack opened by a late-arriving finer neighbor
-        // persists until the coarse chunk happens to remesh for another reason.
-        struct MeshedColumnEntry {
-            int y = 0;
-            int lod = 0;
+    if (full_meshing_scan || water_mesh_dirty || deferred_meshing_pending()) {
+        const auto required_transition_faces = [this](const Chunk& chunk, int lod_level) {
+            return RequiredTransitionFaces(
+                m_activation_index, chunk, lod_level, get_lod_step_for_level(lod_level));
         };
-        std::unordered_map<u64, std::vector<MeshedColumnEntry>> meshed_columns;
-        meshed_columns.reserve(m_streaming_state.chunks.size());
-        for (auto const& [id, chunk_ptr] : m_streaming_state.chunks) {
-            (void)id;
-            if (!chunk_ptr || chunk_ptr->mesh_vertices.empty() || chunk_ptr->mesh_indices.empty()) {
-                continue;
-            }
-            const int lod = chunk_ptr->current_lod.load(std::memory_order_acquire);
-            if (lod < 0) {
-                continue;
-            }
-            const IVec3 coords = chunk_ptr->get_coords();
-            meshed_columns[horizontal_chunk_key(coords.x, coords.z)].push_back({coords.y, lod});
-        }
 
-        // Returns the transition faces this chunk needs against current neighbor
-        // LODs that are NOT yet baked into its mesh. Mirrors the neighbor criteria
-        // used by dispatch_meshing_jobs so a triggered remesh always converges.
-        auto missing_transition_faces = [&](const Luminumbra::Chunk& chunk, int lod_level) -> u8 {
-            const IVec3 coords = chunk.get_coords();
-            u8 required = Luminumbra::World::MarchingCubes::kNoTransitionFaces;
-            auto require_face_if_neighbor_is_finer =
-                [&](int dx, int dz, Luminumbra::World::MarchingCubes::TerrainTransitionFace face) {
-                    const auto column_it =
-                        meshed_columns.find(horizontal_chunk_key(coords.x + dx, coords.z + dz));
-                    if (column_it == meshed_columns.end()) {
-                        return;
-                    }
-                    for (const MeshedColumnEntry& entry : column_it->second) {
-                        if (entry.lod < lod_level ||
-                            (entry.lod != lod_level && entry.y != coords.y)) {
-                            required |= static_cast<
-                                Luminumbra::World::MarchingCubes::TerrainTransitionFaceMask>(face);
-                            return;
-                        }
-                    }
-                };
-            require_face_if_neighbor_is_finer(
-                -1, 0, Luminumbra::World::MarchingCubes::TransitionFaceMinX);
-            require_face_if_neighbor_is_finer(
-                1, 0, Luminumbra::World::MarchingCubes::TransitionFaceMaxX);
-            require_face_if_neighbor_is_finer(
-                0, -1, Luminumbra::World::MarchingCubes::TransitionFaceMinZ);
-            require_face_if_neighbor_is_finer(
-                0, 1, Luminumbra::World::MarchingCubes::TransitionFaceMaxZ);
-            return static_cast<u8>(required & static_cast<u8>(~chunk.applied_transition_faces.load(
-                                                  std::memory_order_acquire)));
-        };
+        // At most one capped scheduler prefix: map only retained descriptors,
+        // then mark membership during the existing candidate scan. Old requests
+        // can remain valid even after anchor motion removes them from candidates.
+        std::unordered_map<ChunkID, std::size_t> deferred_indices;
+        deferred_indices.reserve(m_deferred_meshing.size() - m_deferred_meshing_cursor);
+        for (std::size_t index = m_deferred_meshing_cursor; index < m_deferred_meshing.size();
+             ++index) {
+            m_deferred_meshing[index].current_candidate = false;
+            deferred_indices.emplace(m_deferred_meshing[index].chunk->get_id(), index);
+        }
 
         // Chunk state logging removed from hot path - too expensive
 
-        for (auto const& [id, chunk_ptr] : m_streaming_state.chunks) {
-            (void)id;
+        bool skipped_pending_lod_recheck = false;
+        const auto collect_candidate = [&](const std::shared_ptr<Chunk>& chunk_ptr) {
+            const ChunkID id = chunk_ptr->get_id();
             bool needs_meshing = false;
             bool terrain_mesh_required = true;
             int required_lod = -1;
+            bool water_lod_requested = false;
 
             ChunkState state = chunk_ptr->get_state();
             const int pending_lod = chunk_ptr->pending_lod.load(std::memory_order_acquire);
-            if (pending_lod >= 0) {
-                continue;
+            if (pending_lod >= 0 && !full_meshing_scan) {
+                return;
             }
 
             // Closest anchor to this chunk (multi-anchor LOD: the finest detail any anchor
@@ -2977,9 +3654,9 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                 }
             }
 
-            if (state == Luminumbra::ChunkState::Idle) {
+            if (state == Luminumbra::ChunkState::Idle && pending_lod < 0) {
                 needs_meshing = true;
-            } else if (state == Luminumbra::ChunkState::Ready) {
+            } else if (state == Luminumbra::ChunkState::Ready || pending_lod >= 0) {
                 Vec3 chunk_center = (Vec3(chunk_ptr->get_coords()) + 0.5f) *
                                     Vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
                 // pass the meshed LOD so demotions go through the
@@ -2989,27 +3666,63 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                                                           closest_anchor,
                                                           chunk_ptr->current_lod.load());
 
+                water_lod_requested = required_lod == 0;
+                required_lod = TerrainMeshLod(*chunk_ptr, required_lod);
                 if (required_lod != chunk_ptr->current_lod.load()) {
                     needs_meshing = true;
                     terrain_mesh_required = true;
-                } else if (required_lod == 0 &&
-                           chunk_ptr->has_water_sim.load(std::memory_order_acquire) &&
-                           !chunk_ptr->water_mesh_generated.load(std::memory_order_acquire)) {
-                    needs_meshing = true;
-                    terrain_mesh_required = false;
                 } else if (get_lod_step_for_level(required_lod) > 1 &&
                            !chunk_ptr->mesh_vertices.empty() && !chunk_ptr->mesh_indices.empty() &&
-                           missing_transition_faces(*chunk_ptr, required_lod) !=
+                           (required_transition_faces(*chunk_ptr, required_lod) &
+                            static_cast<u8>(~chunk_ptr->applied_transition_faces.load(
+                                std::memory_order_acquire))) !=
                                Luminumbra::World::MarchingCubes::kNoTransitionFaces) {
                     // A finer neighbor arrived after this coarse chunk was meshed:
                     // remesh so the now-required boundary transition skirts are
                     // baked in, closing the persistent LOD seam crack.
                     needs_meshing = true;
                     terrain_mesh_required = true;
+                } else if (water_lod_requested &&
+                           column_water_mesh_source(*chunk_ptr)
+                               .has_water_sim.load(std::memory_order_acquire) &&
+                           !chunk_ptr->water_mesh_generated.load(std::memory_order_acquire)) {
+                    // Check every terrain obligation before selecting water, even
+                    // when a previous water publication still owns pending_lod.
+                    needs_meshing = true;
+                    terrain_mesh_required = false;
+                    required_lod = 0;
                 }
             }
 
+            if (!water_lod_requested && required_lod >= 0 &&
+                HasAuthoritativeHeightmapOnly(*chunk_ptr) &&
+                (!chunk_ptr->water_mesh_vertices.empty() ||
+                 !chunk_ptr->water_mesh_indices.empty() ||
+                 chunk_ptr->water_mesh_generated.load(std::memory_order_acquire) ||
+                 pending_lod == 0)) {
+                // Heightmap terrain can stay at LOD1 across the water boundary.
+                // Publish its water departure independently of terrain LOD. A pending
+                // worker owns its staging buffers until completion; supersede only
+                // its water version so terrain publication remains eligible.
+                ClearPublishedWaterMesh(*this, *chunk_ptr);
+                ++chunk_ptr->water_mesh_version;
+            }
+
+            if (pending_lod >= 0) {
+                // Retain skipped terrain obligations until publication. Healthy
+                // water-only jobs must still let a full pass reach quiescence.
+                skipped_pending_lod_recheck =
+                    skipped_pending_lod_recheck || (needs_meshing && terrain_mesh_required);
+                return;
+            }
+
             if (needs_meshing) {
+                if (m_water_system &&
+                    column_water_mesh_source(*chunk_ptr)
+                        .has_water_sim.load(std::memory_order_acquire) &&
+                    !chunk_ptr->water_mesh_generated.load(std::memory_order_acquire)) {
+                    m_water_system->retain_mesh_invalidation(id);
+                }
                 const Vec3 chunk_center = (Vec3(chunk_ptr->get_coords()) + 0.5f) *
                                           Vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
                 if (required_lod == -1) {
@@ -3020,6 +3733,10 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                                                               chunk_center,
                                                               closest_anchor,
                                                               chunk_ptr->current_lod.load());
+                    water_lod_requested = required_lod == 0;
+                }
+                if (terrain_mesh_required) {
+                    required_lod = TerrainMeshLod(*chunk_ptr, required_lod);
                 }
                 // The column-surface cache samples the same chunk positions, so
                 // this replaces per-candidate fractal noise evaluations with a
@@ -3054,10 +3771,106 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                                               vertical_surface_distance,
                                               distance_sq});
             }
+
+            if (m_water_system && state == ChunkState::Ready && !water_lod_requested &&
+                HasAuthoritativeHeightmapOnly(*chunk_ptr)) {
+                // The terrain fallback can also be outside the water band.
+                // Anchor changes reopen it; keep only participating water wakes.
+                m_water_system->acknowledge_mesh_invalidation(id);
+            }
+
+            const auto retained = deferred_indices.find(chunk_ptr->get_id());
+            if (retained != deferred_indices.end() &&
+                m_deferred_meshing[retained->second].chunk == chunk_ptr) {
+                auto& item = m_deferred_meshing[retained->second];
+                // Refresh in the existing scan, without changing prefix ownership
+                // or its due tick. Even a satisfied request still owns a remesh,
+                // but must use today's LOD and neighbors rather than undo it.
+                if (required_lod < 0) {
+                    const Vec3 chunk_center = (Vec3(chunk_ptr->get_coords()) + 0.5f) *
+                                              Vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+                    required_lod = get_required_lod_for_chunk(chunk_ptr->get_coords(),
+                                                              chunk_center,
+                                                              closest_anchor,
+                                                              chunk_ptr->current_lod.load());
+                    water_lod_requested = required_lod == 0;
+                }
+                if (needs_meshing) {
+                    item.terrain_mesh_required = terrain_mesh_required;
+                }
+                // A retained water descriptor still uses water LOD0 when its
+                // terrain owner uses the heightmap fallback. Anchor motion out
+                // of the water band turns that retained obligation into terrain.
+                if (!water_lod_requested) {
+                    item.terrain_mesh_required = true;
+                }
+                item.lod_level =
+                    item.terrain_mesh_required ? TerrainMeshLod(*chunk_ptr, required_lod) : 0;
+                const bool has_active_mesh = state == Luminumbra::ChunkState::Ready &&
+                                             !chunk_ptr->mesh_vertices.empty() &&
+                                             !chunk_ptr->mesh_indices.empty();
+                item.high_priority = !has_active_mesh &&
+                                     retained->second < MAX_HIGH_PRIORITY_MESHING_JOBS_PER_DISPATCH;
+                item.transition_faces = required_transition_faces(*chunk_ptr, item.lod_level);
+                item.current_candidate = needs_meshing;
+            }
+        };
+
+        if (full_meshing_scan) {
+            for (const auto& [id, chunk] : m_streaming_state.chunks) {
+                (void)id;
+                collect_candidate(chunk);
+            }
+        } else {
+            // Retained requests own their metadata refresh even if their water
+            // invalidation was retired. This prefix is capped at four dispatch budgets.
+            for (std::size_t index = m_deferred_meshing_cursor; index < m_deferred_meshing.size();
+                 ++index) {
+                const auto& chunk = m_deferred_meshing[index].chunk;
+                const auto resident = m_streaming_state.chunks.find(chunk->get_id());
+                if (resident != m_streaming_state.chunks.end() && resident->second == chunk) {
+                    collect_candidate(chunk);
+                }
+            }
+        }
+        if (m_water_system) {
+            const auto& invalidations = m_water_system->mesh_invalidations();
+            for (auto it = invalidations.begin(); it != invalidations.end();) {
+                const ChunkID id = *it++;
+                const auto resident = m_streaming_state.chunks.find(id);
+                if (resident == m_streaming_state.chunks.end() ||
+                    !column_water_mesh_source(*resident->second)
+                         .has_water_sim.load(std::memory_order_acquire)) {
+                    ClearUnavailableWaterMesh(*this, resident, m_streaming_state.chunks.end());
+                    m_water_system->acknowledge_mesh_invalidation(id);
+                    continue;
+                }
+                const auto& chunk = resident->second;
+                const bool generated = chunk->water_mesh_generated.load(std::memory_order_acquire);
+                const bool pending = chunk->pending_lod.load(std::memory_order_acquire) >= 0;
+                const bool coarse = !pending && chunk->get_state() == ChunkState::Ready &&
+                                    chunk->current_lod.load(std::memory_order_acquire) > 0 &&
+                                    !(chunk->current_lod.load(std::memory_order_acquire) == 1 &&
+                                      HasAuthoritativeHeightmapOnly(*chunk));
+                const auto retained = deferred_indices.find(id);
+                const bool already_collected =
+                    full_meshing_scan || (retained != deferred_indices.end() &&
+                                          m_deferred_meshing[retained->second].chunk == chunk);
+                if (!already_collected && (!coarse || generated)) {
+                    // Publication may satisfy water while a voxel edit still owes
+                    // terrain. Check that obligation before retiring its indexed wake.
+                    collect_candidate(chunk);
+                }
+                if (!pending && (generated || coarse)) {
+                    // Disabled, absent and coarse grids return via residency/LOD
+                    // changes. Pending workers retain ownership until publication.
+                    m_water_system->acknowledge_mesh_invalidation(id);
+                }
+            }
         }
 
         m_last_streaming_budget_stats.meshing_candidates = meshing_candidates.size();
-        terrain_meshing_backlog = 0;
+        std::size_t terrain_meshing_backlog = 0;
         for (const MeshingCandidate& candidate : meshing_candidates) {
             if (candidate.terrain_mesh_required) {
                 ++terrain_meshing_backlog;
@@ -3096,7 +3909,7 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
         }
         m_last_streaming_budget_stats.meshing_budget = meshing_job_active ? 0 : meshing_budget;
 
-        if (!meshing_candidates.empty() && !meshing_job_active) {
+        if (!meshing_candidates.empty() && !meshing_job_active && !deferred_meshing_pending()) {
             std::sort(meshing_candidates.begin(),
                       meshing_candidates.end(),
                       [](const MeshingCandidate& a, const MeshingCandidate& b) {
@@ -3124,10 +3937,13 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                 // exactly the near-field holes.
                 const bool high_priority = !meshing_candidates[i].has_active_mesh &&
                                            i < MAX_HIGH_PRIORITY_MESHING_JOBS_PER_DISPATCH;
-                chunks_to_mesh_jobs.push_back({meshing_candidates[i].chunk,
-                                               meshing_candidates[i].required_lod,
-                                               meshing_candidates[i].terrain_mesh_required,
-                                               high_priority});
+                chunks_to_mesh_jobs.push_back(
+                    {meshing_candidates[i].chunk,
+                     meshing_candidates[i].required_lod,
+                     meshing_candidates[i].terrain_mesh_required,
+                     high_priority,
+                     required_transition_faces(*meshing_candidates[i].chunk,
+                                               meshing_candidates[i].required_lod)});
             }
 
             m_last_streaming_budget_stats.scheduled_meshing = chunks_to_mesh_jobs.size();
@@ -3135,23 +3951,38 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                 meshing_candidates.size() - chunks_to_mesh_jobs.size();
         }
 
-        if (!chunks_to_mesh_jobs.empty() && !meshing_job_active) {
-            dispatch_meshing_jobs(chunks_to_mesh_jobs);
+        if (!chunks_to_mesh_jobs.empty()) {
+            m_deferred_meshing = std::move(chunks_to_mesh_jobs);
+            m_deferred_meshing_cursor = 0;
+            m_deferred_meshing_due_tick =
+                m_current_sim_tick >= 0 ? m_current_sim_tick + kActivationPipelineLatencyTicks : -1;
+        }
+        if (deferred_meshing_pending() && !meshing_job_active) {
+            const auto result = dispatch_deferred_meshing();
+            m_last_streaming_budget_stats.scheduled_meshing = result.admitted;
+            m_last_streaming_budget_stats.submitted_meshing = result.submitted_candidates;
+            m_last_streaming_budget_stats.deferred_meshing =
+                meshing_candidates.size() - result.submitted_candidates;
         }
 
-        // Post-pass QUIESCENCE test (decides whether a FUTURE tick may elide — NOT whether THIS
-        // pass ran). The world is settled iff this pass produced no candidates, left nothing
-        // deferred, and no gen/mesh jobs are in flight. Job-active state is read ONLY here; on the
-        // per-tick-quiesced hashed paths it is deterministic. Advancing m_last_serviced_generation
-        // only at quiescence means a budget-deferred remesh (deferred_meshing>0) or any produced
-        // candidate keeps the gate sticky-open next tick, so chained seam/transition propagation
-        // always converges.
-        const bool produced_work =
-            !meshing_candidates.empty() || m_last_streaming_budget_stats.deferred_meshing > 0;
-        // quiescence keys on the publication-keyed outstanding
-        // signals (main-thread events), not wall-clock job counters — the last
-        // scheduler read to be de-timed ahead of the barrier removal.
-        const bool quiescent = !produced_work && !meshing_batch_outstanding() &&
+        // Only terrain work, including checks skipped for pending chunks, holds
+        // the full resident scan open. Water work remains
+        // indexed above until publication. These checks visit only the capped batch
+        // and retained dispatch prefixes, never the resident world.
+        const bool terrain_batch_pending = std::any_of(
+            m_streaming_state.meshing_batches.begin(),
+            m_streaming_state.meshing_batches.end(),
+            [](const auto& batch) {
+                return std::any_of(batch.chunks.begin(), batch.chunks.end(), [](const auto& item) {
+                    return item.terrain_mesh_required;
+                });
+            });
+        const bool terrain_deferred = std::any_of(
+            m_deferred_meshing.begin() + static_cast<std::ptrdiff_t>(m_deferred_meshing_cursor),
+            m_deferred_meshing.end(),
+            [](const MeshingWorkItem& item) { return item.terrain_mesh_required; });
+        const bool quiescent = !skipped_pending_lod_recheck && terrain_meshing_backlog == 0 &&
+                               !terrain_batch_pending && !terrain_deferred &&
                                !promotion_pipeline_pending() && !generation_batch_outstanding();
         m_last_pass_drained = quiescent;
         if (quiescent) {
@@ -3161,15 +3992,13 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
     _dbg_split(
         m_dbg_stream.meshing_pass); // runtime telemetry: Step 3 meshing-candidate pass + dispatch
 
-    // Step 4. Time-slice the creation of expensive physics colliders on the main thread.
-    //  the eligibility scan is O(N) over every streamed chunk. Gate it on
-    // m_collision_pass_dirty so a SETTLED world skips it entirely. The flag is set at the two
-    // has_collision=false reset sites (remesh/LOD0 promotion + synchronous rebuild) and cleared
-    // here once a scan drains all eligible chunks without hitting the per-frame cap. The scan body
-    // is unchanged, so the set of colliders created (and has_collision, which feeds world_hash) is
-    // identical to before — only redundant settled-tick walks are removed.
+    // Step 4. Time-slice expensive physics collider creation on the main thread.
+    // Gate the O(N) eligibility scan on m_collision_pass_dirty so a settled world skips it.
+    // Remesh/LOD0 promotion and synchronous rebuilds set the flag. Keep it set while
+    // eligible work hits the attempt cap or the body pool refuses creation, so later ticks retry.
     if (physics_system && m_collision_pass_dirty) {
-        int collision_meshes_created_this_frame = 0;
+        int collision_meshes_attempted_this_frame = 0;
+        bool collision_refused = false;
         bool hit_frame_cap = false;
         for (auto const& [id, chunk_ptr] : m_streaming_state.chunks) {
             if (chunk_ptr->get_state() == ChunkState::Ready && !chunk_ptr->has_collision.load()) {
@@ -3178,48 +4007,51 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                 // built from the HEIGHTMAP; sim_available_lod0 is the single
                 // place the availability definition lives).
                 if (sim_available_lod0(*chunk_ptr)) {
-                    replace_chunk_collision(*physics_system, *chunk_ptr);
+                    collision_refused |= !replace_chunk_collision(*physics_system, *chunk_ptr);
 
-                    collision_meshes_created_this_frame++;
-                    if (collision_meshes_created_this_frame >= MAX_COLLISION_MESHES_PER_FRAME) {
+                    collision_meshes_attempted_this_frame++;
+                    if (collision_meshes_attempted_this_frame >= MAX_COLLISION_MESHES_PER_FRAME) {
                         hit_frame_cap = true;
                         break;
                     }
                 }
             }
         }
-        // Hitting the cap means eligible chunks may remain past the break, so stay dirty for the
-        // next tick. Otherwise the loop visited every chunk and created colliders for all eligible
-        // ones, so there is no collision work left until something resets has_collision again.
-        m_collision_pass_dirty = hit_frame_cap;
+        // Both refused attempts and successful creations consume the frame budget.
+        // Only a complete scan without refusals drains all eligible collision work.
+        m_collision_pass_dirty = hit_frame_cap || collision_refused;
     }
     _dbg_split(m_dbg_stream.collision); // runtime telemetry
 
     m_last_streaming_budget_stats.active_chunks_after = m_streaming_state.chunks.size();
-    clear_streaming_state_counts(m_last_streaming_budget_stats);
-    for (auto const& [id, chunk_ptr] : m_streaming_state.chunks) {
-        (void)id;
-        if (!chunk_ptr) {
-            continue;
-        }
+    const auto& lifecycle = streaming_lifecycle_counts();
+    copy_streaming_state_counts(m_last_streaming_budget_stats, lifecycle);
+    m_streaming_telemetry_stats.pending_lod_chunks = lifecycle.pending_lod_chunks;
 
-        const ChunkState state = chunk_ptr->get_state();
-        if (state == ChunkState::Ready) {
-            ++m_last_streaming_budget_stats.ready_chunks;
-            if (!chunk_ptr->mesh_vertices.empty() && !chunk_ptr->mesh_indices.empty()) {
-                ++m_last_streaming_budget_stats.renderable_chunks;
-            }
-        } else if (state == ChunkState::Idle) {
-            ++m_last_streaming_budget_stats.idle_chunks;
-        } else if (state == ChunkState::Loading) {
-            ++m_last_streaming_budget_stats.loading_chunks;
-        } else if (state == ChunkState::Meshing) {
-            ++m_last_streaming_budget_stats.meshing_chunks;
-        }
-    }
-
-    const std::size_t queue_depth =
-        m_last_streaming_budget_stats.loading_chunks + terrain_meshing_backlog;
+    m_streaming_telemetry_stats.generation_batches = m_streaming_state.generation_batches.size();
+    m_streaming_telemetry_stats.meshing_batches = m_streaming_state.meshing_batches.size();
+    m_streaming_telemetry_stats.promotion_pending = promotion_pipeline_pending();
+    // Pending items leave the candidate set at dispatch, even when their
+    // active mesh keeps them Ready. Count them through publication, plus
+    // candidates not submitted this frame (including a backpressured lane).
+    // Retained requests outside this scan still own future work. The suffix is
+    // bounded by the existing scheduler prefix, never by the resident world.
+    const auto retained_non_candidates = static_cast<std::size_t>(std::count_if(
+        m_deferred_meshing.begin() + static_cast<std::ptrdiff_t>(m_deferred_meshing_cursor),
+        m_deferred_meshing.end(),
+        [](const MeshingWorkItem& item) { return !item.current_candidate; }));
+    const auto retained_candidates =
+        m_deferred_meshing.size() - m_deferred_meshing_cursor - retained_non_candidates;
+    m_unadmitted_meshing_candidates = m_last_streaming_budget_stats.meshing_candidates -
+                                      m_last_streaming_budget_stats.submitted_meshing -
+                                      retained_candidates;
+    m_last_streaming_budget_stats.deferred_meshing =
+        m_last_streaming_budget_stats.meshing_candidates -
+        m_last_streaming_budget_stats.submitted_meshing + retained_non_candidates;
+    const std::size_t queue_depth = pending_publication_chunks() + retained_non_candidates +
+                                    m_deferred_generation_candidates +
+                                    (m_last_streaming_budget_stats.meshing_candidates -
+                                     m_last_streaming_budget_stats.submitted_meshing);
     ++m_streaming_telemetry_stats.frames_observed;
     m_streaming_telemetry_stats.last_queue_depth = queue_depth;
     m_streaming_telemetry_stats.peak_queue_depth =
@@ -3257,13 +4089,21 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
     }
     m_streaming_telemetry_stats.max_deferred_age_frames = std::max(
         m_streaming_telemetry_stats.max_deferred_age_frames, m_deferred_backlog_age_frames);
+    // Cache publication-pending work after dispatch. Lane capacity and raw worker
+    // completion do not establish that the streaming pipeline has settled.
+    m_last_streaming_budget_stats.generation_job_active = generation_batch_outstanding();
+    m_last_streaming_budget_stats.meshing_job_active =
+        meshing_batch_outstanding() || promotion_pipeline_pending();
 }
 
 bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchors,
-                                                 PhysicsSystem* physics_system) {
-    if (anchors.empty()) {
+                                                 PhysicsSystem* physics_system,
+                                                 bool restorations_only) {
+    if (anchors.empty() || m_durable_read_failed) {
         return false; // no anchors -> nothing to stream around (caller guarantees >= 1 in practice)
     }
+    // Restorations in one pass share each verified region file.
+    const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
     // Per-anchor chunk coordinates (the wanted-set is the UNION of each anchor's disc;
     // eviction below keeps a chunk if it is in range of ANY anchor). One anchor ->
     // identical to the historical single-anchor path.
@@ -3287,15 +4127,7 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
         m_last_activation_pending == 0 && camera_chunks == m_last_activation_camera_chunks) {
         return false;
     }
-    struct GenerationCandidate {
-        IVec3 coords;
-        bool surface = false;
-        int ring_distance = 0;
-        int horizontal_distance_sq = 0;
-        int vertical_rank = 0;
-        int target_step = 1;
-        bool interior_focus = false;
-    };
+    using GenerationCandidate = World::ActivationResidencyIndex::Candidate;
 
     int target_radius = streaming_radius_for_pressure(
         m_streaming_state.chunks.size(),
@@ -3332,242 +4164,252 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
             ? 0
             : generation_budget;
 
-    std::vector<GenerationCandidate> to_create;
-    to_create.reserve(static_cast<std::size_t>((target_radius * 2 + 1) * (target_radius * 2 + 1)));
-    //  map ChunkID -> its index in to_create (was a plain seen-set). A chunk
-    // reached from multiple anchors is deduped AND its priority metrics are upgraded
-    // to the CLOSEST anchor's (see add_candidate) so per-anchor near-fields are fair.
-    std::unordered_map<ChunkID, std::size_t> candidate_index;
-    candidate_index.reserve(to_create.capacity() * 2u);
+    // Priority depends on anchor chunks, while generation LOD depends on exact
+    // positions. Resolve LOD only for the dispatched prefix below, allowing
+    // sub-chunk motion and residency deltas to reuse the ordered missing set.
+    if (!m_activation_plan_valid || camera_chunks != m_activation_plan_camera_chunks ||
+        target_radius != m_activation_plan_radius) {
+        std::vector<GenerationCandidate> to_create;
+        // Radius is bounded by RENDER_DISTANCE. Check the footprint arithmetic
+        // before reserving; vertical spans and other anchors grow the vector normally.
+        const auto diameter = static_cast<std::size_t>(target_radius) * 2u + 1u;
+        if (diameter > std::numeric_limits<std::size_t>::max() / diameter)
+            throw std::length_error("Activation footprint exceeds addressable storage");
+        const auto footprint = diameter * diameter;
+        to_create.reserve(footprint);
+        //  map ChunkID -> its index in to_create (was a plain seen-set). A chunk
+        // reached from multiple anchors is deduped AND its priority metrics are upgraded
+        // to the CLOSEST anchor's (see add_candidate) so per-anchor near-fields are fair.
+        std::unordered_map<ChunkID, std::size_t> candidate_index;
+        candidate_index.reserve(footprint);
 
-    auto add_candidate = [&](const IVec3& coords,
-                             bool surface,
-                             int ring_distance,
-                             int horizontal_dist2,
-                             int vertical_rank,
-                             const Vec3& anchor_pos,
-                             bool interior_focus = false) {
-        // NOTE: the active-chunk budget is no longer applied here.
-        // Enforcing it during enumeration capped candidates in row-major scan
-        // order, so when the wanted set exceeded the budget (mountains preset
-        // with surface spans) the dropped chunks were a directional bite out
-        // of one side of the disc. The budget is applied after the sort below,
-        // so the trimmed candidates are always the lowest-priority (farthest
-        // ring, deepest vertical rank) ones - a thin rim at the horizon edge.
-        const ChunkID id = Chunk::calculate_id(coords);
-        if (m_streaming_state.chunks.find(id) != m_streaming_state.chunks.end()) {
-            return;
-        }
+        auto add_candidate = [&](const IVec3& coords,
+                                 bool surface,
+                                 int ring_distance,
+                                 int horizontal_dist2,
+                                 int vertical_rank,
+                                 bool interior_focus = false) {
+            // NOTE: the active-chunk budget is no longer applied here.
+            // Enforcing it during enumeration capped candidates in row-major scan
+            // order, so when the wanted set exceeded the budget (mountains preset
+            // with surface spans) the dropped chunks were a directional bite out
+            // of one side of the disc. The budget is applied after the sort below,
+            // so the trimmed candidates are always the lowest-priority (farthest
+            // ring, deepest vertical rank) ones - a thin rim at the horizon edge.
+            const ChunkID id = Chunk::calculate_id(coords);
 
-        // Generation intent: chunks whose required meshing step is
-        // coarse (> 1) generate surface-band data only - no interior SDF, no
-        // 3D cave grid. Promotion to LOD0 backfills the full SDF via the
-        // meshing dispatch, so a conservative step here is only a perf cost.
-        const Vec3 chunk_center =
-            (Vec3(coords) + 0.5f) * Vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
-        const int required_lod = get_required_lod_for_chunk(coords, chunk_center, anchor_pos);
-        const int target_step = get_lod_step_for_level(required_lod);
+            // Preserve first-enumerated surface classification and the minimum
+            // priority metrics across anchors. Generation LOD is resolved only
+            // for the dispatched prefix, using all contributing anchors.
+            auto it = candidate_index.find(id);
+            if (it != candidate_index.end()) {
+                GenerationCandidate& existing = to_create[it->second];
+                existing.ring_distance = std::min(existing.ring_distance, ring_distance);
+                existing.horizontal_distance_sq =
+                    std::min(existing.horizontal_distance_sq, horizontal_dist2);
+                existing.vertical_rank = std::min(existing.vertical_rank, vertical_rank);
+                existing.interior_focus = existing.interior_focus || interior_focus;
+                return;
+            }
+            candidate_index.emplace(id, to_create.size());
+            to_create.push_back(
+                {coords, surface, ring_distance, horizontal_dist2, vertical_rank, interior_focus});
+        };
 
-        //  when a chunk is wanted by more than
-        // one anchor, keep the CLOSEST anchor's priority metrics (smallest ring /
-        // horizontal distance, finest LOD step) instead of the v1 first-anchor-wins.
-        // ring_distance/horizontal_distance_sq/target_step are all monotone in the
-        // distance to the SAME enumerating anchor, so the per-field min picks the
-        // closest anchor consistently. This makes each anchor's near-field sort to the
-        // front of to_create, so the post-sort active-chunk budget truncates only the
-        // shared far rim -- no near anchor can starve a far one under union pressure.
-        // RESIDENCY-ONLY: streaming sets which chunks are resident, never their content,
-        // so world_hash is unaffected; a single anchor never hits the merge path -> the
-        // single-anchor stream/hash stays byte-identical.
-        auto it = candidate_index.find(id);
-        if (it != candidate_index.end()) {
-            GenerationCandidate& existing = to_create[it->second];
-            existing.ring_distance = std::min(existing.ring_distance, ring_distance);
-            existing.horizontal_distance_sq =
-                std::min(existing.horizontal_distance_sq, horizontal_dist2);
-            existing.vertical_rank = std::min(existing.vertical_rank, vertical_rank);
-            existing.target_step = std::min(existing.target_step, target_step);
-            existing.interior_focus = existing.interior_focus || interior_focus;
-            return;
-        }
-        candidate_index.emplace(id, to_create.size());
-        to_create.push_back({coords,
-                             surface,
-                             ring_distance,
-                             horizontal_dist2,
-                             vertical_rank,
-                             target_step,
-                             interior_focus});
-    };
+        // UNION the wanted-set across every anchor. candidate_index (in add_candidate)
+        // dedupes a chunk reached from multiple anchors and upgrades it to the CLOSEST
+        // anchor's priority metrics; a chunk wanted by ANY anchor is enumerated.
+        // One anchor -> the historical single-disc scan, unchanged.
+        for (std::size_t ai = 0; ai < anchors.size(); ++ai) {
+            const IVec3 camera_chunk = camera_chunks[ai];
+            // Surface streaming alone never requests deeper cave chunks. Once the
+            // anchor leaves that band, keep a bounded full-SDF neighbourhood around
+            // its actual Y. Surface travel retains its existing wanted set and order.
+            const auto anchor_surface = column_surface_span(camera_chunk.x, camera_chunk.z);
+            if (camera_chunk.y < anchor_surface.min_y - 1) {
+                // Default caves can expose a wall over 100 m away at the client's
+                // wide FOV. A two-chunk cube left those sightlines open to the sky.
+                // Bound the interior to 128 m horizontally and 64 m vertically;
+                // smaller requested radii retain their existing residency budget.
+                const int interior_radius = std::min(target_radius, 8);
+                const int interior_height = std::min(interior_radius, 4);
+                for (int dz = -interior_radius; dz <= interior_radius; ++dz) {
+                    for (int dx = -interior_radius; dx <= interior_radius; ++dx) {
+                        for (int dy = -interior_height; dy <= interior_height; ++dy) {
+                            add_candidate(camera_chunk + IVec3(dx, dy, dz),
+                                          false,
+                                          horizontal_ring_distance(dx, dz),
+                                          horizontal_distance_sq(dx, dz),
+                                          std::abs(dy),
+                                          true);
+                        }
+                    }
+                }
+            }
+            for (int dz = -target_radius; dz <= target_radius; ++dz) {
+                for (int dx = -target_radius; dx <= target_radius; ++dx) {
+                    const int horizontal_dist2 = horizontal_distance_sq(dx, dz);
+                    if (horizontal_dist2 > target_radius * target_radius) {
+                        continue;
+                    }
 
-    // UNION the wanted-set across every anchor. candidate_index (in add_candidate)
-    // dedupes a chunk reached from multiple anchors and upgrades it to the CLOSEST
-    // anchor's priority metrics; a chunk wanted by ANY anchor is enumerated.
-    // One anchor -> the historical single-disc scan, unchanged.
-    for (std::size_t ai = 0; ai < anchors.size(); ++ai) {
-        const IVec3 camera_chunk = camera_chunks[ai];
-        const Vec3& anchor_pos = anchors[ai];
-        // Surface streaming alone never requests deeper cave chunks. Once the
-        // anchor leaves that band, keep a bounded full-SDF neighbourhood around
-        // its actual Y. Surface travel retains its existing wanted set and order.
-        const auto anchor_surface = column_surface_span(camera_chunk.x, camera_chunk.z);
-        if (camera_chunk.y < anchor_surface.min_y - 1) {
-            // Default caves can expose a wall over 100 m away at the client's
-            // wide FOV. A two-chunk cube left those sightlines open to the sky.
-            // Bound the interior to 128 m horizontally and 64 m vertically;
-            // smaller requested radii retain their existing residency budget.
-            const int interior_radius = std::min(target_radius, 8);
-            const int interior_height = std::min(interior_radius, 4);
-            for (int dz = -interior_radius; dz <= interior_radius; ++dz) {
-                for (int dx = -interior_radius; dx <= interior_radius; ++dx) {
-                    for (int dy = -interior_height; dy <= interior_height; ++dy) {
-                        add_candidate(camera_chunk + IVec3(dx, dy, dz),
+                    const int chunk_x = camera_chunk.x + dx;
+                    const int chunk_z = camera_chunk.z + dz;
+                    m_activation_index.note_column_scan();
+                    const ColumnSurfaceSpan span = column_surface_span(chunk_x, chunk_z);
+                    const int ring_distance = horizontal_ring_distance(dx, dz);
+
+                    ++m_last_streaming_budget_stats.target_surface_columns;
+                    // Activate EVERY chunk-Y the column's isosurface passes through,
+                    // at every ring. Beyond ring 12 the old code streamed exactly one
+                    // chunk per column; any coarse cell whose surface lay in another
+                    // chunk-Y had no owner (the coarse mesher's per-cell ownership
+                    // test drops it) - a permanent horizon hole. Cliff walls between
+                    // columns (>16 m steps) live in the span interior and were never
+                    // streamed at any ring. Flat terrain has span size 1, so this
+                    // costs nothing where the old behavior was already correct.
+                    // When the full wanted set exceeds the active-chunk budget (the
+                    // mountains preset at large radii), the post-sort budget
+                    // truncation below trims the farthest-ring candidates - never
+                    // the near field.
+                    for (int y = span.min_y; y <= span.max_y; ++y) {
+                        add_candidate(IVec3(chunk_x, y, chunk_z),
+                                      true,
+                                      ring_distance,
+                                      horizontal_dist2,
+                                      std::abs(y - span.center_y));
+                    }
+
+                    if (ring_distance <= STREAMING_NEAR_VERTICAL_STACK_RADIUS) {
+                        add_candidate(IVec3(chunk_x, span.min_y - 1, chunk_z),
                                       false,
-                                      horizontal_ring_distance(dx, dz),
-                                      horizontal_distance_sq(dx, dz),
-                                      std::abs(dy),
-                                      anchor_pos,
-                                      true);
+                                      ring_distance,
+                                      horizontal_dist2,
+                                      1);
+                        add_candidate(IVec3(chunk_x, span.max_y + 1, chunk_z),
+                                      false,
+                                      ring_distance,
+                                      horizontal_dist2,
+                                      1);
+                    } else if (ring_distance <= STREAMING_MID_VERTICAL_STACK_RADIUS) {
+                        add_candidate(IVec3(chunk_x, span.min_y - 1, chunk_z),
+                                      false,
+                                      ring_distance,
+                                      horizontal_dist2,
+                                      2);
+                        add_candidate(IVec3(chunk_x, span.max_y + 1, chunk_z),
+                                      false,
+                                      ring_distance,
+                                      horizontal_dist2,
+                                      2);
                     }
                 }
             }
         }
-        for (int dz = -target_radius; dz <= target_radius; ++dz) {
-            for (int dx = -target_radius; dx <= target_radius; ++dx) {
-                const int horizontal_dist2 = horizontal_distance_sq(dx, dz);
-                if (horizontal_dist2 > target_radius * target_radius) {
-                    continue;
-                }
 
-                const int chunk_x = camera_chunk.x + dx;
-                const int chunk_z = camera_chunk.z + dz;
-                // 5-point span sample; the cache persists for the
-                // lifetime of seed/params.
-                const ColumnSurfaceSpan span = column_surface_span(chunk_x, chunk_z);
-                const int ring_distance = horizontal_ring_distance(dx, dz);
-
-                ++m_last_streaming_budget_stats.target_surface_columns;
-                // Activate EVERY chunk-Y the column's isosurface passes through,
-                // at every ring. Beyond ring 12 the old code streamed exactly one
-                // chunk per column; any coarse cell whose surface lay in another
-                // chunk-Y had no owner (the coarse mesher's per-cell ownership
-                // test drops it) - a permanent horizon hole. Cliff walls between
-                // columns (>16 m steps) live in the span interior and were never
-                // streamed at any ring. Flat terrain has span size 1, so this
-                // costs nothing where the old behavior was already correct.
-                // When the full wanted set exceeds the active-chunk budget (the
-                // mountains preset at large radii), the post-sort budget
-                // truncation below trims the farthest-ring candidates - never
-                // the near field.
-                for (int y = span.min_y; y <= span.max_y; ++y) {
-                    add_candidate(IVec3(chunk_x, y, chunk_z),
-                                  true,
-                                  ring_distance,
-                                  horizontal_dist2,
-                                  std::abs(y - span.center_y),
-                                  anchor_pos);
-                }
-
-                if (ring_distance <= STREAMING_NEAR_VERTICAL_STACK_RADIUS) {
-                    add_candidate(IVec3(chunk_x, span.min_y - 1, chunk_z),
-                                  false,
-                                  ring_distance,
-                                  horizontal_dist2,
-                                  1,
-                                  anchor_pos);
-                    add_candidate(IVec3(chunk_x, span.max_y + 1, chunk_z),
-                                  false,
-                                  ring_distance,
-                                  horizontal_dist2,
-                                  1,
-                                  anchor_pos);
-                } else if (ring_distance <= STREAMING_MID_VERTICAL_STACK_RADIUS) {
-                    add_candidate(IVec3(chunk_x, span.min_y - 1, chunk_z),
-                                  false,
-                                  ring_distance,
-                                  horizontal_dist2,
-                                  2,
-                                  anchor_pos);
-                    add_candidate(IVec3(chunk_x, span.max_y + 1, chunk_z),
-                                  false,
-                                  ring_distance,
-                                  horizontal_dist2,
-                                  2,
-                                  anchor_pos);
-                }
-            }
-        }
+        m_activation_index.replace_wanted(to_create);
+        m_activation_plan_camera_chunks = camera_chunks;
+        m_activation_plan_radius = target_radius;
+        m_activation_plan_surface_columns = m_last_streaming_budget_stats.target_surface_columns;
+        m_activation_plan_valid = true;
     }
-
-    std::sort(to_create.begin(),
-              to_create.end(),
-              [](const GenerationCandidate& a, const GenerationCandidate& b) {
-                  if (a.interior_focus != b.interior_focus)
-                      return a.interior_focus; // immediate cave walls precede distant surface fill
-                  if (a.surface != b.surface) {
-                      return a.surface;
-                  }
-                  if (a.ring_distance != b.ring_distance) {
-                      return a.ring_distance < b.ring_distance;
-                  }
-                  if (a.horizontal_distance_sq != b.horizontal_distance_sq) {
-                      return a.horizontal_distance_sq < b.horizontal_distance_sq;
-                  }
-                  if (a.vertical_rank != b.vertical_rank) {
-                      return a.vertical_rank < b.vertical_rank;
-                  }
-                  if (a.coords.y != b.coords.y) {
-                      return a.coords.y < b.coords.y;
-                  }
-                  if (a.coords.x != b.coords.x) {
-                      return a.coords.x < b.coords.x;
-                  }
-                  return a.coords.z < b.coords.z;
-              });
-
+    const auto& to_create = m_activation_index.pending();
+    m_last_streaming_budget_stats.target_surface_columns = m_activation_plan_surface_columns;
     m_last_streaming_budget_stats.generation_candidates = to_create.size();
-    for (const GenerationCandidate& candidate : to_create) {
-        if (candidate.surface) {
-            ++m_last_streaming_budget_stats.surface_generation_candidates;
-        } else {
-            ++m_last_streaming_budget_stats.vertical_generation_candidates;
+    m_last_streaming_budget_stats.surface_generation_candidates =
+        m_activation_index.surface_pending();
+    m_last_streaming_budget_stats.vertical_generation_candidates =
+        to_create.size() - m_activation_index.surface_pending();
+
+    // Membership must match enumeration, including cave cubes and overlapping
+    // anchors. A nearby anchor outside that wanted set must not change the LOD.
+    auto generation_step = [&](const IVec3& coords) {
+        const auto span = column_surface_span(coords.x, coords.z);
+        int step = m_lod_levels.back().step;
+        const Vec3 center = (Vec3(coords) + 0.5f) * Vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+        for (std::size_t ai = 0; ai < anchors.size(); ++ai) {
+            const IVec3 d = coords - camera_chunks[ai];
+            const int ring = horizontal_ring_distance(d.x, d.z);
+            const bool in_surface = coords.y >= span.min_y && coords.y <= span.max_y;
+            const bool in_stack = ring <= STREAMING_MID_VERTICAL_STACK_RADIUS &&
+                                  (coords.y == span.min_y - 1 || coords.y == span.max_y + 1);
+            // Check the bounded footprint before squaring: other anchors may
+            // be separated by the full supported world coordinate range.
+            bool wanted = ring <= target_radius &&
+                          horizontal_distance_sq(d.x, d.z) <= target_radius * target_radius &&
+                          (in_surface || in_stack);
+            if (!wanted) {
+                const auto anchor_span =
+                    column_surface_span(camera_chunks[ai].x, camera_chunks[ai].z);
+                const int radius = std::min(target_radius, 8);
+                wanted = camera_chunks[ai].y < anchor_span.min_y - 1 && ring <= radius &&
+                         std::abs(d.y) <= std::min(radius, 4);
+            }
+            if (wanted)
+                step = std::min(step,
+                                get_lod_step_for_level(
+                                    get_required_lod_for_chunk(coords, center, anchors[ai])));
         }
-    }
+        return step;
+    };
 
     std::vector<ChunkGenerationRequest> generate_now;
-    generate_now.reserve(static_cast<std::size_t>(m_last_streaming_budget_stats.generation_budget));
-    if (m_last_streaming_budget_stats.generation_budget > 0) {
-        // Active-chunk budget, applied to the sorted candidate prefix so the
-        // highest-priority (nearest, surface-first) chunks always win the
-        // remaining slots.
-        const std::size_t budget_headroom =
+    const auto generation_limit =
+        static_cast<std::size_t>(m_last_streaming_budget_stats.generation_budget);
+    generate_now.reserve(generation_limit);
+    std::size_t restored = 0;
+    if (generation_limit > 0) {
+        const auto headroom =
             m_streaming_state.chunks.size() < STREAMING_MAX_ACTIVE_CHUNKS_BUDGET
                 ? STREAMING_MAX_ACTIVE_CHUNKS_BUDGET - m_streaming_state.chunks.size()
                 : 0u;
-        const std::size_t budget =
-            std::min(std::min(to_create.size(), budget_headroom),
-                     static_cast<std::size_t>(m_last_streaming_budget_stats.generation_budget));
-        for (std::size_t i = 0; i < budget; ++i) {
-            generate_now.push_back({to_create[i].coords, to_create[i].target_step});
-            if (to_create[i].surface) {
-                ++m_last_streaming_budget_stats.surface_generation_scheduled;
+        // At most one scheduler prefix per activation; copy coordinates before
+        // adoption mutates the indexed pending set. No whole-world restoration scan.
+        std::vector<GenerationCandidate> prefix;
+        prefix.reserve(std::min(to_create.size(), generation_limit));
+        auto candidate = to_create.begin();
+        for (std::size_t i = 0; i < generation_limit && candidate != to_create.end();
+             ++i, ++candidate)
+            prefix.push_back(*candidate);
+        for (const auto& item : prefix) {
+            if (restored + generate_now.size() >= headroom)
+                break;
+            if (m_durable_residency && restore_authoritative_chunk(item.coords)) {
+                if (m_durable_read_failed)
+                    return false;
+                ++restored;
             } else {
-                ++m_last_streaming_budget_stats.vertical_generation_scheduled;
+                if (restorations_only)
+                    continue;
+                generate_now.push_back({item.coords, generation_step(item.coords)});
             }
+            if (item.surface)
+                ++m_last_streaming_budget_stats.surface_generation_scheduled;
+            else
+                ++m_last_streaming_budget_stats.vertical_generation_scheduled;
         }
     }
 
-    m_last_streaming_budget_stats.scheduled_generation = generate_now.size();
-    m_last_streaming_budget_stats.deferred_generation = to_create.size() - generate_now.size();
+    m_last_streaming_budget_stats.scheduled_generation = restored + generate_now.size();
+    // Restoration removes entries from the pending index during admission.
+    // Use the original candidate count so each admitted chunk is charged once.
+    m_last_streaming_budget_stats.deferred_generation =
+        m_last_streaming_budget_stats.generation_candidates -
+        m_last_streaming_budget_stats.scheduled_generation;
+    m_deferred_generation_candidates = m_last_streaming_budget_stats.deferred_generation;
+    if (restorations_only)
+        return restored != 0;
     if (!generate_now.empty()) {
         dispatch_generation_jobs(generate_now);
+        if (m_durable_read_failed)
+            return false;
         for (const ChunkGenerationRequest& request : generate_now) {
             shadow_note_generation_dispatch(::Luminumbra::Chunk::calculate_id(request.coords));
         }
     }
 
     // 5. Unload chunks that are now out of range.
-    std::vector<ChunkID> to_unload;
+    std::unordered_set<ChunkID> to_unload;
 
     // Add a small buffer (hysteresis) to the render distance to prevent rapid
     // loading/unloading of chunks at the very edge of the view distance.
@@ -3575,56 +4417,203 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
     const int UNLOAD_DISTANCE_UP = RENDER_DISTANCE_UP + 2;
     const int UNLOAD_DISTANCE_DOWN = RENDER_DISTANCE_DOWN + 2;
 
-    for (const auto& [id, chunk_ptr] : m_streaming_state.chunks) {
-        const IVec3 coords = chunk_ptr->get_coords();
-        // Multi-anchor range test: keep the chunk if it is in full range of ANY anchor
-        // (XZ within the hysteresis disc AND vertically within that anchor's band). One
-        // anchor -> identical to the historical camera-relative test.
-        bool xz_in_range_any = false;
-        bool vert_in_band_any = false;
-        for (const IVec3& cc : camera_chunks) {
-            const IVec3 d = coords - cc;
-            if (std::abs(d.x) > UNLOAD_DISTANCE_XZ || std::abs(d.z) > UNLOAD_DISTANCE_XZ) {
-                continue; // outside this anchor's XZ disc
-            }
-            xz_in_range_any = true;
-            if (d.y <= UNLOAD_DISTANCE_UP && d.y >= -UNLOAD_DISTANCE_DOWN) {
-                vert_in_band_any = true;
-                break;
-            }
-        }
-        if (vert_in_band_any) {
-            continue; // in full range of some anchor
-        }
-        if (!xz_in_range_any) {
-            to_unload.push_back(id); // XZ-far from every anchor
+    const bool eviction_policy_changed =
+        camera_chunks != m_last_activation_camera_chunks || target_radius != m_last_eviction_radius;
+    const auto& eviction_columns = eviction_policy_changed ? m_activation_index.resident_columns()
+                                                           : m_activation_index.dirty_columns();
+    for (const u64 key : eviction_columns) {
+        const auto column = m_activation_index.columns().find(key);
+        if (column == m_activation_index.columns().end() || column->second.residents.empty())
             continue;
-        }
-        // XZ in range of some anchor but vertically outside all bands -> surface-band test.
+        m_activation_index.note_column_scan();
+        for (const auto& [id, chunk_ptr] : column->second.residents) {
+            const IVec3 coords = chunk_ptr->get_coords();
+            // Multi-anchor range test: keep the chunk if it is in full range of ANY anchor
+            // (XZ within the hysteresis disc AND vertically within that anchor's band). One
+            // anchor -> identical to the historical camera-relative test.
+            bool xz_in_range_any = false;
+            bool vert_in_band_any = false;
+            for (const IVec3& cc : camera_chunks) {
+                const IVec3 d = coords - cc;
+                if (std::abs(d.x) > UNLOAD_DISTANCE_XZ || std::abs(d.z) > UNLOAD_DISTANCE_XZ) {
+                    continue; // outside this anchor's XZ disc
+                }
+                xz_in_range_any = true;
+                if (d.y <= UNLOAD_DISTANCE_UP && d.y >= -UNLOAD_DISTANCE_DOWN) {
+                    vert_in_band_any = true;
+                    break;
+                }
+            }
+            if (vert_in_band_any) {
+                continue; // in full range of some anchor
+            }
+            if (!xz_in_range_any) {
+                to_unload.insert(id); // XZ-far from every anchor
+                continue;
+            }
+            // XZ in range of some anchor but vertically outside all bands -> surface-band test.
 
-        // Vertical-unload exemption: a chunk inside its column's
-        // surface span (+-1 stack margin) holds the terrain isosurface the
-        // player can see, regardless of how far above/below the CAMERA it
-        // sits. The old camera-relative test evicted mountain summits more
-        // than 160 m above a valley camera every activation pass, then the
-        // surface scan immediately re-added them - a load/unload churn loop
-        // that left permanent holes on tall peaks. Only chunks vertically
-        // outside their column's surface band may be evicted by the Y test;
-        // the XZ test above is unchanged.
-        const ColumnSurfaceSpan span = column_surface_span(coords.x, coords.z);
-        const bool inside_surface_band = coords.y >= span.min_y - 1 && coords.y <= span.max_y + 1;
-        if (!inside_surface_band) {
-            to_unload.push_back(id);
+            // Vertical-unload exemption: a chunk inside its column's
+            // surface span (+-1 stack margin) holds the terrain isosurface the
+            // player can see, regardless of how far above/below the CAMERA it
+            // sits. The old camera-relative test evicted mountain summits more
+            // than 160 m above a valley camera every activation pass, then the
+            // surface scan immediately re-added them - a load/unload churn loop
+            // that left permanent holes on tall peaks. Only chunks vertically
+            // outside their column's surface band may be evicted by the Y test;
+            // the XZ test above is unchanged.
+            const ColumnSurfaceSpan span = column_surface_span(coords.x, coords.z);
+            const bool inside_surface_band =
+                coords.y >= span.min_y - 1 && coords.y <= span.max_y + 1;
+            if (!inside_surface_band) {
+                to_unload.insert(id);
+            }
         }
     }
+    m_activation_index.clear_dirty_columns();
+    m_last_eviction_radius = target_radius;
 
-    m_last_streaming_budget_stats.unloaded_chunks = to_unload.size();
-    for (ChunkID id : to_unload) {
-        if (physics_system) {
-            physics_system->remove_chunk_collision(id);
+    m_parking_deferred = 0;
+    m_parking_blocked_dirty = 0;
+    // Chunks owned by a generation/meshing/promotion job; built lazily, once per pass, and only
+    // when an authoritative eviction candidate exists.
+    std::unordered_set<ChunkID> in_flight_ids;
+    bool in_flight_built = false;
+    const auto build_in_flight = [&]() {
+        in_flight_built = true;
+        for (const auto& batch : m_streaming_state.generation_batches) {
+            for (const auto& c : batch.chunks) {
+                if (c)
+                    in_flight_ids.insert(c->get_id());
+            }
         }
-        m_streaming_state.chunks.erase(id);
-        shadow_note_evicted(id);
+        for (const auto& batch : m_streaming_state.meshing_batches) {
+            for (const auto& job : batch.chunks) {
+                if (job.chunk)
+                    in_flight_ids.insert(job.chunk->get_id());
+            }
+        }
+        for (const auto& job : m_streaming_state.promotion_job_chunks) {
+            if (job.chunk)
+                in_flight_ids.insert(job.chunk->get_id());
+        }
+        for (const auto& job : m_streaming_state.pending_promotion_mesh) {
+            if (job.chunk)
+                in_flight_ids.insert(job.chunk->get_id());
+        }
+    };
+    m_last_streaming_budget_stats.unloaded_chunks = to_unload.size();
+    if (!to_unload.empty()) {
+        m_activation_index.note_column_scan(m_activation_index.resident_columns().size());
+        // Preserve the full-scan removal order: physics stores may swap the
+        // final collider into an erased slot. Only actual eviction work pays
+        // this traversal; unchanged residency never walks the chunk map here.
+        for (auto it = m_streaming_state.chunks.begin(); it != m_streaming_state.chunks.end();) {
+            const auto id = it->first;
+            if (!to_unload.contains(id)) {
+                ++it;
+                continue;
+            }
+            if (m_durable_residency) {
+                const auto found = m_streaming_state.chunks.find(id);
+                if (found != m_streaming_state.chunks.end() && found->second &&
+                    (found->second->needs_authority() ||
+                     found->second->has_pending_water_retirement())) {
+                    const std::shared_ptr<::Luminumbra::Chunk> chunk = found->second;
+                    if (!in_flight_built) {
+                        build_in_flight();
+                    }
+                    const Luminumbra::ChunkState st = chunk->get_state();
+                    const bool quiescent =
+                        (st == Luminumbra::ChunkState::Idle ||
+                         st == Luminumbra::ChunkState::Ready) &&
+                        chunk->pending_lod.load(std::memory_order_acquire) < 0 &&
+                        !chunk->pending_generation_ready.load(std::memory_order_acquire) &&
+                        !chunk->pending_mesh_ready.load(std::memory_order_acquire) &&
+                        !chunk->pending_mesh_failed.load(std::memory_order_acquire) &&
+                        !chunk->pending_promotion_ready.load(std::memory_order_acquire) &&
+                        !chunk->pending_promotion_failed.load(std::memory_order_acquire) &&
+                        in_flight_ids.find(id) == in_flight_ids.end();
+                    if (!quiescent) {
+                        ++m_parking_deferred;
+                        m_activation_index.content_changed(chunk->get_coords());
+                        ++it;
+                        continue;
+                    }
+                    const bool dirty =
+                        chunk->is_voxel_data_dirty() || chunk->is_water_state_dirty();
+                    if (!dirty && m_durable_chunks.contains(id) && m_durable_chunk_loader) {
+                        if (physics_system)
+                            physics_system->remove_chunk_collision(id);
+                        m_activation_index.erase(*chunk);
+                        invalidate_column_water_mesh(*chunk);
+                        note_digest_chunk(it->second, false, false);
+                        invalidate_renderable_chunks();
+                        chunk->invalidate_near_terrain_snapshot();
+                        m_admitted_water_columns.erase(id);
+                        m_water_column_reservations.erase(id);
+                        it = m_streaming_state.chunks.erase(it);
+                        shadow_note_evicted(id);
+                        continue;
+                    }
+                    if (dirty && m_evictions_suspended) {
+                        ++m_parking_deferred;
+                        m_activation_index.content_changed(chunk->get_coords());
+                        ++it;
+                        continue;
+                    }
+                    const std::size_t bytes = chunk->estimated_sim_bytes();
+                    if ((!m_parked.contains(id) && m_parked.size() >= World::kMaxParkedChunks) ||
+                        (m_parked_bytes_limit > 0 &&
+                         (m_parked_bytes > m_parked_bytes_limit ||
+                          bytes > m_parked_bytes_limit - m_parked_bytes))) {
+                        // A refused chunk is released only after a committed save makes it
+                        // durable and the loader can return it. Dirty chunks need that save, and
+                        // so do clean authority chunks the durable inventory does not list yet.
+                        // Requesting it for both keeps the refused set draining, not waiting on
+                        // autosave.
+                        if (dirty || !m_durable_chunks.contains(id)) {
+                            ++m_parking_blocked_dirty;
+                            m_persistence_save_requested = true;
+                        }
+                        // Stays resident. Counted as deferred so activation elision cannot hide a
+                        // later dirty transition (renewed pressure request) from the next pass.
+                        ++m_parking_deferred;
+                        m_activation_index.content_changed(chunk->get_coords());
+                        ++it;
+                        continue;
+                    }
+                    if (physics_system) {
+                        physics_system->remove_chunk_collision(id);
+                    }
+                    chunk->normalize_for_park();
+                    m_parked[id] = ParkedChunk{chunk, bytes, m_persistence_tick};
+                    note_digest_chunk(chunk, true, true);
+                    m_parked_bytes += bytes;
+                    m_activation_index.erase(*chunk);
+                    invalidate_column_water_mesh(*chunk);
+                    note_digest_chunk(it->second, false, false);
+                    invalidate_renderable_chunks();
+                    it = m_streaming_state.chunks.erase(it);
+                    shadow_note_evicted(id);
+                    continue;
+                }
+            }
+            if (physics_system)
+                physics_system->remove_chunk_collision(id);
+            m_activation_index.erase(*it->second);
+            invalidate_column_water_mesh(*it->second);
+            note_digest_chunk(it->second, false, false);
+            invalidate_renderable_chunks();
+            it->second->invalidate_near_terrain_snapshot();
+            m_admitted_water_columns.erase(id);
+            m_water_column_reservations.erase(id);
+            const auto retired_coords = it->second->get_coords();
+            it = m_streaming_state.chunks.erase(it);
+            if (!m_durable_chunks.contains(id))
+                invalidate_collision_samples(retired_coords);
+            shadow_note_evicted(id);
+        }
     }
 
     //  implementation note: record the elision signals for next tick. m_last_activation_pending ==
@@ -3635,7 +4624,8 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
     m_last_activation_camera_chunks = camera_chunks;
     m_last_activation_dirty_generation = m_dirty_generation;
     m_last_activation_pending = m_last_streaming_budget_stats.scheduled_generation +
-                                m_last_streaming_budget_stats.deferred_generation;
+                                m_last_streaming_budget_stats.deferred_generation +
+                                m_parking_deferred;
     return true;
 }
 
@@ -3645,14 +4635,207 @@ bool SHIELD_WorldSystem::EnsureCollisionReadyNear(const Vec3& world_pos,
     return EnsureSurfaceReadyNear(world_pos, physics_system, horizontal_radius, horizontal_radius);
 }
 
+bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_pos,
+                                                             int surface_radius,
+                                                             bool initialize_capture_water) {
+    if (!m_water_system || m_durable_read_failed ||
+        !World::SurfaceRadiiSupported(surface_radius, 0)) {
+        return false;
+    }
+    // Preflight the entire bounded band before publishing any mesh. Never stream here:
+    // the host and client must retain the inventory established by surface admission.
+    for (const float component : {world_pos.x, world_pos.y, world_pos.z}) {
+        if (!std::isfinite(component) ||
+            std::abs(component) >= World::kFarVolumeExactCoordinateLimitMeters - 256) {
+            return false;
+        }
+    }
+    const IVec3 center = world_to_chunk_coords(world_pos);
+    // Fixed storage: the checked surface admission bound includes vertical margins.
+    std::array<Chunk*, World::kMaxSurfaceChunks> chunks{};
+    std::size_t count = 0;
+    std::size_t capacity = 0;
+    for (int dz = -surface_radius; dz <= surface_radius; ++dz) {
+        for (int dx = -surface_radius; dx <= surface_radius; ++dx) {
+            const auto span = column_surface_span(center.x + dx, center.z + dz);
+            if (!World::AddSurfaceColumnChunks(span.min_y, span.max_y, capacity)) {
+                return false;
+            }
+            for (int y = span.min_y - 1; y <= span.max_y + 1; ++y) {
+                const auto it = m_streaming_state.chunks.find(
+                    Chunk::calculate_id(IVec3(center.x + dx, y, center.z + dz)));
+                if (it == m_streaming_state.chunks.end() || !it->second) {
+                    return false;
+                }
+                auto& chunk = *it->second;
+                if (chunk.get_state() != ChunkState::Ready || chunk.pending_lod.load() >= 0 ||
+                    chunk.current_lod.load() < 0 || chunk.current_lod.load() > 2) {
+                    return false;
+                }
+                if (chunk.has_water_sim.load()) {
+                    const int resolution = chunk.current_water_resolution.load();
+                    if (resolution < 4 || resolution > 32) {
+                        return false;
+                    }
+                    const auto cells =
+                        static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
+                    if (chunk.water_level_data.size() != cells ||
+                        chunk.water_depth_mm.size() != cells) {
+                        return false;
+                    }
+                }
+                // At most 8192 pointers, including the surface band's vertical margins.
+                chunks[count++] = &chunk;
+            }
+        }
+    }
+    // Prepare all grids before refreshing borders or capturing any mesh inputs.
+    // Chunks are contiguous by column; retain at most one changed source per column.
+    std::array<Chunk*, World::kMaxSurfaceColumns> initialized_columns{};
+    std::size_t initialized_column_count = 0;
+    std::array<bool, World::kMaxSurfaceChunks> initialized_chunks{};
+    if (initialize_capture_water) {
+        for (std::size_t index = 0; index < count; ++index) {
+            auto* chunk = chunks[index];
+            if (!chunk->has_water_sim.load()) {
+                m_water_system->InitializeGeneratedWater(*chunk);
+                initialized_chunks[index] = true;
+                chunk->mark_water_state_dirty();
+                const auto coords = chunk->get_coords();
+                if (initialized_column_count == 0 ||
+                    initialized_columns[initialized_column_count - 1]->get_coords().x != coords.x ||
+                    initialized_columns[initialized_column_count - 1]->get_coords().z != coords.z) {
+                    initialized_columns[initialized_column_count++] = chunk;
+                }
+            }
+        }
+    }
+    // Also wake owners outside this band that previously captured an absent grid.
+    // Own-column layers are presented below, without an additional self wake.
+    for (std::size_t index = 0; index < initialized_column_count; ++index) {
+        refresh_column_water_mesh_border(*initialized_columns[index]);
+    }
+    // Initializing a layer can move its column's water source, so every in-band owner of
+    // that column captured stale inputs, not only the layers that were just seeded.
+    for (std::size_t first = 0; first < count;) {
+        const auto coords = chunks[first]->get_coords();
+        std::size_t last = first;
+        bool initialized = false;
+        while (last < count && chunks[last]->get_coords().x == coords.x &&
+               chunks[last]->get_coords().z == coords.z) {
+            initialized = initialized || initialized_chunks[last];
+            ++last;
+        }
+        for (std::size_t index = initialized ? first : last; index < last; ++index) {
+            chunks[index]->water_mesh_generated.store(false, std::memory_order_release);
+        }
+        first = last;
+    }
+    for (std::size_t index = 0; index < count; ++index) {
+        auto* chunk = chunks[index];
+        if (chunk->water_mesh_generated.load()) {
+            continue;
+        }
+        // Capture inputs exactly like the asynchronous snapshot: the resident's
+        // vertical ownership interval and the column's selected water source, so
+        // stacked layers never each emit the column's whole surface.
+        Chunk presentation(chunk->get_coords());
+        const auto& water_source = column_water_mesh_source(*chunk);
+        presentation.water_mesh_min_y = chunk->water_mesh_min_y;
+        presentation.water_mesh_max_y = chunk->water_mesh_max_y;
+        if (water_source.has_water_sim.load()) {
+            presentation.current_water_resolution.store(
+                water_source.current_water_resolution.load());
+            presentation.water_level_data = water_source.water_level_data;
+            presentation.water_depth_mm = water_source.water_depth_mm;
+            presentation.has_water_sim.store(true);
+        } else {
+            m_water_system->InitializeGeneratedWater(presentation);
+        }
+        capture_water_mesh_ring(*chunk,
+                                presentation.current_water_resolution.load(),
+                                presentation.water_mesh_ring_level,
+                                presentation.water_mesh_ring_depth_mm);
+        presentation.water_mesh_inputs_captured = true;
+        World::MarchingCubes::GenerateWaterMesh(*m_water_system, *this, presentation);
+        if (!presentation.water_mesh_generated.load()) {
+            return false;
+        }
+        // The scratch chunk is Unloaded, so the mesher did not notify. Water presence
+        // selects water-only owners, so a flip must invalidate the cached view.
+        const bool had_water =
+            !chunk->water_mesh_vertices.empty() && !chunk->water_mesh_indices.empty();
+        const bool has_water =
+            !presentation.water_mesh_vertices.empty() && !presentation.water_mesh_indices.empty();
+        if (had_water != has_water) {
+            notify_renderable_chunks_changed();
+        }
+        chunk->water_mesh_vertices = std::move(presentation.water_mesh_vertices);
+        chunk->water_mesh_indices = std::move(presentation.water_mesh_indices);
+        chunk->water_mesh_version.fetch_add(1);
+        chunk->water_mesh_generated.store(true, std::memory_order_release);
+    }
+    return true;
+}
+
 bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                                                 PhysicsSystem* physics_system,
                                                 int surface_radius,
                                                 int collision_radius,
                                                 int render_lod0_radius) {
-    if (!physics_system) {
+    const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
+    // Preserve the direct API's historical negative-to-zero normalization.
+    const int radius = std::max(0, surface_radius);
+    const int collision_range = std::max(0, collision_radius);
+    const auto column_count = World::SurfaceColumnCount(static_cast<std::uint64_t>(radius));
+    if (m_durable_read_failed)
+        return false;
+    if (!physics_system || !column_count ||
+        !World::SurfaceRadiiSupported(radius, collision_range)) {
         return false;
     }
+
+    const IVec3 center_chunk = world_to_chunk_coords(world_pos);
+    // Preflight the exact vertical work before allocating or changing chunks.
+    // At most 625 columns and 8192 chunks, including both vertical margins.
+    std::array<ColumnSurfaceSpan, World::kMaxSurfaceColumns> surface_spans{};
+    std::size_t surface_capacity = 0;
+    std::size_t surface_index = 0;
+    for (int dz = -radius; dz <= radius; ++dz) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            const auto span = column_surface_span(center_chunk.x + dx, center_chunk.z + dz);
+            if (!World::AddSurfaceColumnChunks(span.min_y, span.max_y, surface_capacity))
+                return false;
+            surface_spans[surface_index++] = span;
+        }
+    }
+    //  radius, decoupled from collision (preview fidelity implementation note).
+    // render_lod0_radius < 0 (the default, every game caller) preserves the
+    // historical behaviour exactly: the full-detail LOD0 ring boundary == the
+    // collision radius, so the game's LOD selection — and world_hash — is
+    // unchanged. A caller (the create-world preview) may opt into a LARGER
+    // full-SDF render slice than its collision radius so the visible near rings
+    // render caves/overhangs instead of coarse heightmap LODs, WITHOUT building
+    // any extra gameplay collision (collision still gates on collision_range
+    // below). Clamped to [0, radius] so it never exceeds the built surface disc.
+    const int lod0_range =
+        (render_lod0_radius < 0) ? collision_range : std::clamp(render_lod0_radius, 0, radius);
+    struct SurfaceHorizonChunk {
+        std::shared_ptr<Luminumbra::Chunk> chunk;
+        IVec2 offset{0};
+        int vertical_rank = 0;
+        int lod = 0;
+        int step = 1;
+        bool requires_generation = false;
+    };
+
+    std::vector<SurfaceHorizonChunk> chunks_to_build;
+    std::vector<SurfaceHorizonChunk> chunks_to_consider_for_collision;
+    std::array<std::size_t, 3> lod_counts{0u, 0u, 0u};
+    if (surface_capacity > chunks_to_build.max_size())
+        return false;
+    if (surface_capacity > chunks_to_consider_for_collision.max_size())
+        return false;
 
     // Diagnostic breadcrumbs ( implementation note): EnsureSurfaceReadyNear blocks on
     // three unbounded job waits during the interactive "CONSTRUCTING WORLD GEOMETRY"
@@ -3678,42 +4861,14 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     // settle the two-stage promotion pipeline too (publish staged
     // sim truth, dispatch + drain the stage-B render meshes) so the surface
     // band below observes fully settled chunks, exactly as before the split.
-    Luminumbra::Core::WaitWithJobWatchdog(
-        job_watchdog, "EnsureSurfaceReadyNear/promotion-drain", [this]() {
-            wait_for_promotion_jobs();
-            wait_for_meshing_jobs();
-        });
+    Luminumbra::Core::WaitWithJobWatchdog(job_watchdog,
+                                          "EnsureSurfaceReadyNear/promotion-drain",
+                                          [this]() { wait_for_streaming_jobs(); });
 
-    const IVec3 center_chunk = world_to_chunk_coords(world_pos);
-    const int radius = std::max(0, surface_radius);
-    const int collision_range = std::max(0, collision_radius);
-    //  radius, decoupled from collision (preview fidelity implementation note).
-    // render_lod0_radius < 0 (the default, every game caller) preserves the
-    // historical behaviour exactly: the full-detail LOD0 ring boundary == the
-    // collision radius, so the game's LOD selection — and world_hash — is
-    // unchanged. A caller (the create-world preview) may opt into a LARGER
-    // full-SDF render slice than its collision radius so the visible near rings
-    // render caves/overhangs instead of coarse heightmap LODs, WITHOUT building
-    // any extra gameplay collision (collision still gates on collision_range
-    // below). Clamped to [0, radius] so it never exceeds the built surface disc.
-    const int lod0_range =
-        (render_lod0_radius < 0) ? collision_range : std::clamp(render_lod0_radius, 0, radius);
-    struct SurfaceHorizonChunk {
-        std::shared_ptr<Luminumbra::Chunk> chunk;
-        IVec2 offset{0};
-        int vertical_rank = 0;
-        int lod = 0;
-        int step = 1;
-    };
-
-    std::vector<SurfaceHorizonChunk> chunks_to_build;
-    std::vector<SurfaceHorizonChunk> chunks_to_consider_for_collision;
-    std::array<std::size_t, 3> lod_counts{0u, 0u, 0u};
-    const std::size_t surface_capacity =
-        static_cast<std::size_t>((radius * 2 + 1) * (radius * 2 + 1) * 5);
     chunks_to_build.reserve(surface_capacity);
     chunks_to_consider_for_collision.reserve(surface_capacity);
 
+    surface_index = 0;
     for (int dz = -radius; dz <= radius; ++dz) {
         for (int dx = -radius; dx <= radius; ++dx) {
             const int chunk_x = center_chunk.x + dx;
@@ -3722,7 +4877,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
             // margin the fixed {-1, 0, 1} band provided on flat terrain;
             // steep columns additionally cover every chunk-Y the isosurface
             // passes through so cliff walls are meshed before world enter.
-            const ColumnSurfaceSpan span = column_surface_span(chunk_x, chunk_z);
+            const ColumnSurfaceSpan& span = surface_spans[surface_index++];
             const int ring_distance = std::max(std::abs(dx), std::abs(dz));
             const int lod = horizon_lod_for_ring(ring_distance, radius, lod0_range);
             const int step = get_lod_step_for_level(lod);
@@ -3733,18 +4888,28 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                 const ChunkID id = Chunk::calculate_id(coords);
 
                 auto it = m_streaming_state.chunks.find(id);
+                if (it == m_streaming_state.chunks.end() && m_durable_residency &&
+                    restore_authoritative_chunk(coords)) {
+                    it = m_streaming_state.chunks.find(id);
+                }
+                if (m_durable_read_failed)
+                    return false;
                 if (it == m_streaming_state.chunks.end()) {
                     auto chunk = std::make_shared<Luminumbra::Chunk>(coords);
+                    invalidate_renderable_chunks();
                     it = m_streaming_state.chunks.emplace(id, std::move(chunk)).first;
+                    m_activation_index.insert(it->second);
+                    invalidate_column_water_mesh(*it->second);
+                    note_digest_chunk(it->second, false, true);
                 }
 
                 auto& chunk = it->second;
                 SurfaceHorizonChunk surface_chunk{
-                    chunk, IVec2(dx, dz), std::abs(chunk_y - span.center_y), lod, step};
+                    chunk, IVec2(dx, dz), std::abs(chunk_y - span.center_y), lod, step, false};
                 chunks_to_consider_for_collision.push_back(surface_chunk);
                 if (chunk->get_state() != ChunkState::Ready || chunk->current_lod.load() != lod ||
                     chunk->mesh_vertices.empty() || chunk->mesh_indices.empty()) {
-                    chunk->set_state(ChunkState::Loading);
+                    set_renderable_chunk_state(*chunk, ChunkState::Loading);
                     chunks_to_build.push_back(surface_chunk);
                 }
             }
@@ -3753,8 +4918,14 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
 
     std::vector<Luminumbra::Job> build_jobs;
     build_jobs.reserve(chunks_to_build.size());
-    for (const SurfaceHorizonChunk& build_chunk : chunks_to_build) {
-        build_jobs.emplace_back([this, build_chunk]() {
+    for (SurfaceHorizonChunk& build_chunk : chunks_to_build) {
+        const auto& source = *build_chunk.chunk;
+        build_chunk.requires_generation =
+            (!source.sdf_data.empty() && source.sdf_data.size() != kFullSdfLattice) ||
+            (build_chunk.step <= 1 ? source.sdf_data.empty()
+                                   : source.sdf_data.empty() && source.heightmap_data.empty());
+        const auto seed_inputs = request_water_seed_inputs(*build_chunk.chunk);
+        build_jobs.emplace_back([this, build_chunk, seed_inputs]() {
             const auto worldgen_scope = acquire_worldgen_sample_scope(); //
             const auto& chunk = build_chunk.chunk;
             const bool needs_full_sdf = build_chunk.step <= 1;
@@ -3766,49 +4937,66 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
             // Detect it and clear the buffer so it REGENERATES a correct lattice below
             // (generation is a pure function of seed/params). Hash-neutral for valid worlds:
             // a well-formed full SDF is always exactly kFullSdfLattice, so this never fires.
-            const bool has_malformed_sdf =
-                !chunk->sdf_data.empty() && chunk->sdf_data.size() != kFullSdfLattice;
-            if (has_malformed_sdf) {
-                const IVec3 cc = chunk->get_coords();
-                LUMINUMBRA_CORE_WARN(
-                    "EnsureSurfaceReadyNear: chunk ({},{},{}) has malformed "
-                    "SDF (size {} != {}); regenerating a full lattice before meshing",
-                    cc.x,
-                    cc.y,
-                    cc.z,
-                    chunk->sdf_data.size(),
-                    kFullSdfLattice);
-                chunk->sdf_data.clear();
+            {
+                const bool has_malformed_sdf =
+                    !chunk->sdf_data.empty() && chunk->sdf_data.size() != kFullSdfLattice;
+                const bool missing_required_data =
+                    needs_full_sdf ? chunk->sdf_data.empty()
+                                   : (chunk->sdf_data.empty() && chunk->heightmap_data.empty());
+                const bool changes_authority =
+                    has_malformed_sdf ||
+                    (missing_required_data &&
+                     chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited);
+                // Fresh Loading generation is private to owner-thread publication;
+                // keep those independent jobs parallel. Replacements own persistence.
+                std::optional<Persistence::WorldSaveService::SaveOwnership> ownership;
+                if (changes_authority) {
+                    ownership.emplace();
+                    // Generation can throw after changing buffers; invalidate first.
+                    bump_far_lod_authority_revision(chunk->get_coords());
+                }
+                if (has_malformed_sdf) {
+                    const IVec3 cc = chunk->get_coords();
+                    LUMINUMBRA_CORE_WARN(
+                        "EnsureSurfaceReadyNear: chunk ({},{},{}) has malformed "
+                        "SDF (size {} != {}); regenerating a full lattice before meshing",
+                        cc.x,
+                        cc.y,
+                        cc.z,
+                        chunk->sdf_data.size(),
+                        kFullSdfLattice);
+                    chunk->sdf_data.clear();
+                }
+                if (has_malformed_sdf) {
+                    // A malformed non-empty lattice must not fall back to the
+                    // coarse heightfield: rebuild exact SDF authority first.
+                    GenerateChunkData(*chunk);
+                } else if (missing_required_data) {
+                    // Chunks restored from a world save arrive with voxel data
+                    // already populated (possibly carrying player edits);
+                    // regeneration would clobber those edits. Generation is a
+                    // pure function of seed/params, so skipping it for any chunk
+                    // that already has the data its step needs is also a no-op
+                    // for fresh chunks that merely need a LOD rebuild. Coarse
+                    // (step > 1) horizon chunks generate the surface band only
+                    // the heightfield mesher and seam fallback never
+                    // read interior SDF.
+                    GenerateChunkData(*chunk, build_chunk.step);
+                }
             }
-            const bool missing_required_data =
-                needs_full_sdf ? chunk->sdf_data.empty()
-                               : (chunk->sdf_data.empty() && chunk->heightmap_data.empty());
-            if (has_malformed_sdf) {
-                // A malformed non-empty lattice must not fall back to the
-                // coarse heightfield: rebuild exact SDF authority first.
-                GenerateChunkData(*chunk);
-            } else if (missing_required_data) {
-                // Chunks restored from a world save arrive with voxel data
-                // already populated (possibly carrying player edits);
-                // regeneration would clobber those edits. Generation is a
-                // pure function of seed/params, so skipping it for any chunk
-                // that already has the data its step needs is also a no-op
-                // for fresh chunks that merely need a LOD rebuild. Coarse
-                // (step > 1) horizon chunks generate the surface band only
-                // the heightfield mesher and seam fallback never
-                // read interior SDF.
-                GenerateChunkData(*chunk, build_chunk.step);
+            if (seed_inputs && seed_inputs->generation.terrain == water_seed_terrain_generation()) {
+                ComputeHighWaterSeedInputs(*seed_inputs, chunk->get_coords(), *this);
             }
-            chunk->set_state(ChunkState::Meshing);
+            set_renderable_chunk_state(*chunk, ChunkState::Meshing);
             Luminumbra::World::MarchingCubes::PolygoniseTerrain(
                 *this, *chunk, 0.0f, build_chunk.step);
             chunk->applied_transition_faces.store(0, std::memory_order_release);
-            chunk->water_mesh_vertices.clear();
-            chunk->water_mesh_indices.clear();
+            ClearPublishedWaterMesh(*this, *chunk);
             chunk->current_lod.store(build_chunk.lod);
+            chunk->near_terrain_snapshot.store({}, std::memory_order_release);
             chunk->mesh_version++;
             chunk->has_collision.store(false);
-            chunk->set_state(ChunkState::Ready);
+            set_renderable_chunk_state(*chunk, ChunkState::Ready);
         });
     }
 
@@ -3853,6 +5041,10 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
         for (auto& job : build_jobs) {
             job();
         }
+    }
+    for (const auto& built : chunks_to_build) {
+        if (built.requires_generation)
+            publish_generated_column_span(*built.chunk);
     }
     LUMINUMBRA_CORE_INFO(
         "EnsureSurfaceReadyNear: surface ready (took {:.0f}ms)",
@@ -3911,15 +5103,34 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
         }
     }
 
+    // All synchronous mesh and skirt writers have drained. Publish evidence on
+    // the owner thread, against the exact version produced by those writers.
+    for (const auto& built : chunks_to_build) {
+        const auto& chunk = built.chunk;
+        if (built.requires_generation)
+            invalidate_collision_samples(chunk->get_coords());
+        const auto evidence = CaptureNearTerrainMeshEvidence(
+            *this, *chunk, built.step, chunk->mesh_version.load(std::memory_order_acquire));
+        std::vector<float> empty_densities;
+        auto& densities = built.step == 1 ? chunk->sdf_data : empty_densities;
+        chunk->near_terrain_snapshot.store(
+            World::CompleteNearTerrainMeshSnapshot(*evidence, densities),
+            std::memory_order_release);
+    }
+
     std::size_t collision_count = 0;
+    bool collision_refused = false;
     for (const SurfaceHorizonChunk& surface_chunk : chunks_to_consider_for_collision) {
         const auto& chunk = surface_chunk.chunk;
         const IVec2& offset = surface_chunk.offset;
         if (surface_chunk.lod == 0 && surface_chunk.vertical_rank == 0 &&
             std::abs(offset.x) <= collision_range && std::abs(offset.y) <= collision_range &&
             !chunk->has_collision.load()) {
-            replace_chunk_collision(*physics_system, *chunk);
-            ++collision_count;
+            if (replace_chunk_collision(*physics_system, *chunk)) {
+                ++collision_count;
+            } else {
+                collision_refused = true;
+            }
         }
     }
 
@@ -3939,10 +5150,10 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     ++m_dirty_generation;
     //  the rebuild reset has_collision=false on its remeshed chunks (some on worker
     // threads, now joined) and synchronously collided only the in-range subset, so re-open the
-    // gated collision scan to backfill colliders for any out-of-range LOD0 chunks. Main-thread
+    // gated collision scan to retry refusals and backfill out-of-range LOD0 chunks. Main-thread
     // store.
     m_collision_pass_dirty = true;
-    return true;
+    return !collision_refused;
 }
 
 float SHIELD_WorldSystem::GetTerrainHeightAt(float world_x, float world_z) const {
@@ -3964,7 +5175,7 @@ SHIELD_WorldSystem::WaterStateHash SHIELD_WorldSystem::debug_water_state_hash() 
     std::sort(ids.begin(), ids.end());
     WaterStateHash out;
     out.water_chunks = ids.size();
-    std::uint64_t h = 1469598103934665603ull;
+    std::uint64_t h = Luminumbra::Core::kFnv1a64HistoricalBasis;
     auto mix = [&h](std::uint64_t v) {
         h ^= v;
         h *= 1099511628211ull;
@@ -4010,18 +5221,21 @@ std::int64_t SHIELD_WorldSystem::debug_water_volume_near(const Vec3& center, flo
         if (!c || !c->has_water_sim.load(std::memory_order_acquire))
             continue;
         const int res = static_cast<int>(c->current_water_resolution.load());
-        if (res <= 1 || static_cast<int>(c->water_depth_mm.size()) != res * res)
+        if (!IsBoundedWaterResolution(res) ||
+            static_cast<int>(c->water_depth_mm.size()) != res * res)
             continue;
         const IVec3 cc = c->get_coords();
         const float cw_x = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(res);
         const float cw_z = static_cast<float>(CHUNK_SIZE_Z) / static_cast<float>(res);
         for (int z = 0; z < res; ++z) {
             for (int x = 0; x < res; ++x) {
-                const float wx = cc.x * CHUNK_SIZE_X + (x + 0.5f) * cw_x;
-                const float wz = cc.z * CHUNK_SIZE_Z + (z + 0.5f) * cw_z;
+                const float wx =
+                    static_cast<float>(cc.x * CHUNK_SIZE_X) + (static_cast<float>(x) + 0.5f) * cw_x;
+                const float wz =
+                    static_cast<float>(cc.z * CHUNK_SIZE_Z) + (static_cast<float>(z) + 0.5f) * cw_z;
                 const float dx = wx - center.x, dz = wz - center.z;
                 if (dx * dx + dz * dz <= r2)
-                    sum += c->water_depth_mm[z * res + x];
+                    sum += c->water_depth_mm[static_cast<std::size_t>(z * res + x)];
             }
         }
     }
@@ -4046,33 +5260,46 @@ std::int64_t SHIELD_WorldSystem::debug_land_water_volume_mm() const {
     return sum;
 }
 
-// Lowest LAND cell (bed above sea) in a carvable chunk — the natural valley floor where rainfall
-// collects. Returns its world pos (surface = bed) + bed height; false if no land chunk is streamed.
+// Lowest LAND cell (bed above sea) with carvable bed terrain — the natural valley floor where
+// rainfall collects. Returns its world pos (surface = bed) + bed height; false if no land chunk is
+// streamed.
+namespace {
+bool HasCarvableTerrainAt(const SHIELD_WorldSystem& world, const Vec3& position) {
+    const auto coords = SHIELD_WorldSystem::world_to_chunk_coords(position);
+    if (coords.y < Chunk::kPackedMinY || coords.y > Chunk::kPackedMaxY)
+        return false;
+    const auto terrain = world.find_streamed_chunk(coords);
+    return terrain && terrain->sdf_data.size() == (static_cast<std::size_t>(CHUNK_SIZE_X + 1) *
+                                                   (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1));
+}
+} // namespace
+
 bool SHIELD_WorldSystem::debug_lowest_land_pos(Vec3& pos_out, float& bed_m_out) const {
-    constexpr std::size_t kFullSdf =
-        static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
     std::int32_t lowest = 0x7fffffff;
     bool found = false;
     for (const auto& [id, c] : m_streaming_state.chunks) {
         if (!c || !c->has_water_sim.load(std::memory_order_acquire))
             continue;
-        if (c->sdf_data.size() != kFullSdf)
-            continue;
         const int res = static_cast<int>(c->current_water_resolution.load());
-        if (res <= 1 || static_cast<int>(c->water_bed_mm.size()) != res * res)
+        if (!IsBoundedWaterResolution(res) || static_cast<int>(c->water_bed_mm.size()) != res * res)
             continue;
         const IVec3 cc = c->get_coords();
         const float cw_x = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(res);
         const float cw_z = static_cast<float>(CHUNK_SIZE_Z) / static_cast<float>(res);
         for (int z = 0; z < res; ++z)
             for (int x = 0; x < res; ++x) {
-                const std::int32_t b = c->water_bed_mm[z * res + x];
+                const std::int32_t b = c->water_bed_mm[static_cast<std::size_t>(z * res + x)];
                 if (b > 2000 &&
                     b < lowest) { // above sea (valley floor, not coast) and the lowest so far
+                    const float wx = static_cast<float>(cc.x * CHUNK_SIZE_X) +
+                                     (static_cast<float>(x) + 0.5f) * cw_x;
+                    const float wz = static_cast<float>(cc.z * CHUNK_SIZE_Z) +
+                                     (static_cast<float>(z) + 0.5f) * cw_z;
+                    const Vec3 bed_position(wx, static_cast<float>(b) / 1000.0f, wz);
+                    if (!HasCarvableTerrainAt(*this, bed_position))
+                        continue;
                     lowest = b;
-                    const float wx = cc.x * CHUNK_SIZE_X + (x + 0.5f) * cw_x;
-                    const float wz = cc.z * CHUNK_SIZE_Z + (z + 0.5f) * cw_z;
-                    pos_out = Vec3(wx, static_cast<float>(b) / 1000.0f, wz);
+                    pos_out = bed_position;
                     bed_m_out = static_cast<float>(b) / 1000.0f;
                     found = true;
                 }
@@ -4081,7 +5308,7 @@ bool SHIELD_WorldSystem::debug_lowest_land_pos(Vec3& pos_out, float& bed_m_out) 
     return found;
 }
 
-// Find a SHORELINE worth filming: a deep-water cell (in a carvable full-sdf chunk) that sits right
+// Find a SHORELINE worth filming: a deep-water cell above carvable terrain that sits right
 // next to genuinely DRY land (terrain well above the water surface). Returns the water cell as the
 // carve start, the unit direction from the water toward the dry bank, the water surface height, and
 // the bank height. Picks the tallest dry bank found (most dramatic dry->flooded contrast). False if
@@ -4092,17 +5319,14 @@ bool SHIELD_WorldSystem::debug_find_shoreline(Vec3& water_pos_out,
                                               float& to_land_z,
                                               float& water_surf_out,
                                               float& bank_height_out) const {
-    constexpr std::size_t kFullSdf =
-        static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
     float best_bank = -1e9f;
     bool found = false;
     for (const auto& [id, c] : m_streaming_state.chunks) {
         if (!c || !c->has_water_sim.load(std::memory_order_acquire))
             continue;
-        if (c->sdf_data.size() != kFullSdf)
-            continue;
         const int res = static_cast<int>(c->current_water_resolution.load());
-        if (res <= 1 || static_cast<int>(c->water_depth_mm.size()) != res * res ||
+        if (!IsBoundedWaterResolution(res) ||
+            static_cast<int>(c->water_depth_mm.size()) != res * res ||
             static_cast<int>(c->water_bed_mm.size()) != res * res)
             continue;
         const IVec3 cc = c->get_coords();
@@ -4110,13 +5334,22 @@ bool SHIELD_WorldSystem::debug_find_shoreline(Vec3& water_pos_out,
         const float cw_z = static_cast<float>(CHUNK_SIZE_Z) / static_cast<float>(res);
         for (int z = 0; z < res; ++z) {
             for (int x = 0; x < res; ++x) {
-                if (c->water_depth_mm[z * res + x] < 2500)
+                if (c->water_depth_mm[static_cast<std::size_t>(z * res + x)] < 2500)
                     continue; // need real depth (>=2.5 m)
-                const float wx = cc.x * CHUNK_SIZE_X + (x + 0.5f) * cw_x;
-                const float wz = cc.z * CHUNK_SIZE_Z + (z + 0.5f) * cw_z;
-                const float surf = static_cast<float>(c->water_bed_mm[z * res + x] +
-                                                      c->water_depth_mm[z * res + x]) /
-                                   1000.0f;
+                const float wx =
+                    static_cast<float>(cc.x * CHUNK_SIZE_X) + (static_cast<float>(x) + 0.5f) * cw_x;
+                const float wz =
+                    static_cast<float>(cc.z * CHUNK_SIZE_Z) + (static_cast<float>(z) + 0.5f) * cw_z;
+                const float bed_height =
+                    static_cast<float>(c->water_bed_mm[static_cast<std::size_t>(z * res + x)]) /
+                    1000.0f;
+                if (!HasCarvableTerrainAt(*this, Vec3(wx, bed_height, wz)))
+                    continue;
+                const float surf =
+                    static_cast<float>(static_cast<std::int64_t>(
+                                           c->water_bed_mm[static_cast<std::size_t>(z * res + x)]) +
+                                       c->water_depth_mm[static_cast<std::size_t>(z * res + x)]) /
+                    1000.0f;
                 for (int a = 0; a < 8; ++a) {
                     const float ang = static_cast<float>(a) * 0.7853981634f;
                     const float ox = std::cos(ang), oz = std::sin(ang);
@@ -4146,6 +5379,7 @@ void SHIELD_WorldSystem::debug_force_water_remesh() {
         if (c && c->has_water_sim.load(std::memory_order_acquire)) {
             c->water_mesh_generated.store(false);
             c->water_mesh_dirty_ticks = 0;
+            m_last_pass_drained = false;
         }
     }
 }
@@ -4156,17 +5390,13 @@ void SHIELD_WorldSystem::debug_force_water_remesh() {
 Vec3 SHIELD_WorldSystem::debug_deepest_water_pos(std::int64_t* depth_mm_out) const {
     std::int64_t best = 0;
     Vec3 best_pos(0.0f, 0.0f, 0.0f);
-    // Only full-res (lod-0) chunks are CARVABLE (EditTerrainVoxel's exact test), so anchoring on
-    // one guarantees the breach lands — coarse far chunks carry water but no editable sdf.
-    constexpr std::size_t kFullSdf =
-        static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
+    // The bed's terrain chunk must be carvable; the Y=0 water owner can carry only air.
     for (const auto& [id, c] : m_streaming_state.chunks) {
         if (!c || !c->has_water_sim.load(std::memory_order_acquire))
             continue;
-        if (c->sdf_data.size() != kFullSdf)
-            continue;
         const int res = static_cast<int>(c->current_water_resolution.load());
-        if (res <= 1 || static_cast<int>(c->water_depth_mm.size()) != res * res ||
+        if (!IsBoundedWaterResolution(res) ||
+            static_cast<int>(c->water_depth_mm.size()) != res * res ||
             static_cast<int>(c->water_bed_mm.size()) != res * res)
             continue;
         const IVec3 cc = c->get_coords();
@@ -4174,13 +5404,24 @@ Vec3 SHIELD_WorldSystem::debug_deepest_water_pos(std::int64_t* depth_mm_out) con
         const float cw_z = static_cast<float>(CHUNK_SIZE_Z) / static_cast<float>(res);
         for (int z = 0; z < res; ++z) {
             for (int x = 0; x < res; ++x) {
-                const std::int32_t d = c->water_depth_mm[z * res + x];
+                const std::int32_t d = c->water_depth_mm[static_cast<std::size_t>(z * res + x)];
                 if (d <= best)
                     continue;
+                const float wx =
+                    static_cast<float>(cc.x * CHUNK_SIZE_X) + (static_cast<float>(x) + 0.5f) * cw_x;
+                const float wz =
+                    static_cast<float>(cc.z * CHUNK_SIZE_Z) + (static_cast<float>(z) + 0.5f) * cw_z;
+                const float bed_height =
+                    static_cast<float>(c->water_bed_mm[static_cast<std::size_t>(z * res + x)]) /
+                    1000.0f;
+                if (!HasCarvableTerrainAt(*this, Vec3(wx, bed_height, wz)))
+                    continue;
                 best = d;
-                const float wx = cc.x * CHUNK_SIZE_X + (x + 0.5f) * cw_x;
-                const float wz = cc.z * CHUNK_SIZE_Z + (z + 0.5f) * cw_z;
-                const float surf_y = static_cast<float>(c->water_bed_mm[z * res + x] + d) / 1000.0f;
+                const float surf_y =
+                    static_cast<float>(static_cast<std::int64_t>(
+                                           c->water_bed_mm[static_cast<std::size_t>(z * res + x)]) +
+                                       d) /
+                    1000.0f;
                 best_pos = Vec3(wx, surf_y, wz);
             }
         }
@@ -4194,7 +5435,9 @@ Vec3 SHIELD_WorldSystem::debug_deepest_water_pos(std::int64_t* depth_mm_out) con
 int SHIELD_WorldSystem::EditTerrainBed(const Vec3& world_pos,
                                        std::int32_t delta_mm,
                                        float radius_m) {
-    return m_water_system ? m_water_system->EditTerrainBed(world_pos, delta_mm, radius_m) : 0;
+    return m_water_system && !m_durable_read_failed
+               ? m_water_system->EditTerrainBed(world_pos, delta_mm, radius_m)
+               : 0;
 }
 
 // configure the finite-hydrology cycle (no perpetual source + rain + evaporation).
@@ -4247,31 +5490,154 @@ float SHIELD_WorldSystem::live_water_surface_at(float world_x, float world_z) co
     if (!c || !c->has_water_sim.load(std::memory_order_relaxed))
         return terrain;
     const int res = c->current_water_resolution.load(std::memory_order_relaxed);
-    if (res <= 1 || static_cast<int>(c->water_level_data.size()) != res * res)
+    if (!IsBoundedWaterResolution(res) ||
+        c->water_level_data.size() < static_cast<std::size_t>(res) * static_cast<std::size_t>(res))
         return terrain;
     const float lx = world_x - static_cast<float>(cc.x * CHUNK_SIZE_X);
     const float lz = world_z - static_cast<float>(cc.z * CHUNK_SIZE_Z);
-    const int sx = std::clamp(static_cast<int>((lx / CHUNK_SIZE_X) * res), 0, res - 1);
-    const int sz = std::clamp(static_cast<int>((lz / CHUNK_SIZE_Z) * res), 0, res - 1);
-    return c->water_level_data[sz * res + sx];
+    const int sx =
+        std::clamp(static_cast<int>((lx / CHUNK_SIZE_X) * static_cast<float>(res)), 0, res - 1);
+    const int sz =
+        std::clamp(static_cast<int>((lz / CHUNK_SIZE_Z) * static_cast<float>(res)), 0, res - 1);
+    return c->water_level_data[static_cast<std::size_t>(sz * res + sx)];
 }
 
 bool SHIELD_WorldSystem::debug_water_grid_at(float world_x, float world_z) const {
-    // Mirrors the injection loop's precondition (has_water_sim + complete FLOAT
-    // grid). EMPIRICAL ground truth (the water-source staging hunt): water grids live on
-    // the 2.5D COLUMN's y=0 chunk regardless of the terrain sign — probe there.
+    // Match source injection: an integer pair plus all three float mirrors.
+    // Probe the 2.5D column's y=0 chunk regardless of terrain sign.
     const IVec3 cc = world_to_chunk_coords(Vec3(world_x, 0.5f, world_z));
     const std::shared_ptr<Chunk> c = find_streamed_chunk(cc);
     if (!c || !c->has_water_sim.load(std::memory_order_relaxed))
         return false;
     const int res = c->current_water_resolution.load(std::memory_order_relaxed);
-    return res > 1 && static_cast<int>(c->water_level_data.size()) == res * res;
+    if (!IsBoundedWaterResolution(res))
+        return false;
+    const auto cells = static_cast<std::size_t>(res) * static_cast<std::size_t>(res);
+    return c->water_bed_mm.size() == cells && c->water_depth_mm.size() == cells &&
+           c->water_level_data.size() >= cells && c->water_flow_data.size() >= cells &&
+           c->water_sim_terrain_height.size() >= cells;
 }
 
 // boot-settle mode passthrough (lifts the live-play water caps during Boot only).
 void SHIELD_WorldSystem::SetWaterBootSettleMode(bool on) {
     if (m_water_system)
         m_water_system->SetBootSettleMode(on);
+}
+
+bool SHIELD_WorldSystem::TryCompleteBootWaterSettle(entt::registry& registry,
+                                                    const std::vector<Vec3>& anchors,
+                                                    PhysicsSystem* physics_system,
+                                                    std::uint64_t skipped) {
+    // Test-only control, deliberately absent from configuration/session identity.
+    // Only the complete value "1" forces the reference path (including a safe "0").
+    const char* force_full = std::getenv("LUMINUMBRA_TEST_FORCE_FULL_BOOT_WATER_SETTLE");
+    if ((force_full && std::strcmp(force_full, "1") == 0) || skipped == 0 || skipped > 240 ||
+        !m_water_system || m_durable_read_failed || anchors != m_last_anchor_positions ||
+        m_dirty_generation != m_last_serviced_generation || !m_last_pass_drained ||
+        m_streaming_state.chunks.size() != m_last_chunk_count ||
+        (physics_system && m_collision_pass_dirty) || generation_batch_outstanding() ||
+        meshing_batch_outstanding() || promotion_pipeline_pending() || deferred_meshing_pending() ||
+        m_deferred_generation_candidates != 0 || m_unadmitted_meshing_candidates != 0 ||
+        !m_water_system->mesh_invalidations().empty())
+        return false;
+    {
+        const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
+        const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
+        if (has_active_job(m_hydro_prefetch_handle) || !m_hydro_prefetch_inflight.empty())
+            return false;
+        if (m_params.hydro_enabled && m_job_system && !anchors.empty()) {
+            const float cell_size = m_params.hydro_cell_size_m;
+            if (!std::isfinite(cell_size))
+                return false;
+            if (cell_size > 0.0f) {
+                const float region_size = static_cast<float>(kHydroRegionCells) * cell_size;
+                if (!std::isfinite(region_size) || region_size <= 0.0f)
+                    return false;
+                const float reach_value = std::ceil(768.0f / region_size) + 1.0f;
+                // At most 45*45 = 2025 lookups per fixed boot anchor, below the
+                // 2048-region cache bound. Larger footprints conservatively run in full.
+                if (!std::isfinite(reach_value) || reach_value > 22.0f)
+                    return false;
+                const auto reach = static_cast<std::int64_t>(reach_value);
+                const std::shared_lock<std::shared_mutex> cache_lock(m_hydro_mutex);
+                for (const auto& anchor : anchors) {
+                    if (!world::ActiveRegionLedger::valid_anchor(anchor))
+                        return false;
+                    const auto center_x =
+                        HydroFloorDiv(static_cast<std::int64_t>(std::floor(anchor.x / cell_size)),
+                                      kHydroRegionCells);
+                    const auto center_z =
+                        HydroFloorDiv(static_cast<std::int64_t>(std::floor(anchor.z / cell_size)),
+                                      kHydroRegionCells);
+                    for (std::int64_t offset_z = -reach; offset_z <= reach; ++offset_z) {
+                        for (std::int64_t offset_x = -reach; offset_x <= reach; ++offset_x) {
+                            if (!m_hydro_cache.contains({center_x + offset_x, center_z + offset_z}))
+                                return false;
+                        }
+                    }
+                }
+                // Every future prefetch is a cache hit: no new jobs or eviction can occur.
+            }
+        }
+    }
+    if (!anchors.empty()) {
+        if (!m_activation_has_run || m_last_activation_pending != 0 ||
+            m_dirty_generation != m_last_activation_dirty_generation ||
+            anchors.size() != m_last_activation_camera_chunks.size())
+            return false;
+        // At most the caller's fixed boot anchor vector; no allocation or snapshot observation.
+        for (std::size_t index = 0; index < anchors.size(); ++index) {
+            if (!world::ActiveRegionLedger::valid_anchor(anchors[index]) ||
+                anchors[index].y < static_cast<float>(Chunk::kPackedMinY) * CHUNK_SIZE_Y ||
+                anchors[index].y >= (static_cast<float>(Chunk::kPackedMaxY) + 1.0f) * CHUNK_SIZE_Y)
+                return false;
+            if (world_to_chunk_coords(anchors[index]) != m_last_activation_camera_chunks[index])
+                return false;
+        }
+    }
+    const auto& latest = m_last_streaming_budget_stats;
+    // A barrier can publish after update's census. Require a pass with no dispatched
+    // or retained work so that census, lifecycle notifications and candidates are drained.
+    if (latest.generation_job_active || latest.meshing_job_active || latest.scheduled_generation ||
+        latest.deferred_generation || latest.meshing_candidates || latest.scheduled_meshing ||
+        latest.submitted_meshing || latest.deferred_meshing || latest.unloaded_chunks ||
+        !m_streaming_telemetry_stats.quiescent())
+        return false;
+    // All checks precede the first write, including signed source-counter representability.
+    if (!m_water_system->TryContinueSleepingBootPasses(registry, m_streaming_state.chunks, skipped))
+        return false;
+
+    const auto& counts = m_activation_index.continue_quiescent_observations(skipped);
+    m_last_streaming_budget_stats = {};
+    m_last_streaming_budget_stats.update_interval_frames = STREAMING_ACTIVATION_INTERVAL_FRAMES;
+    m_last_streaming_budget_stats.requested_render_radius = RENDER_DISTANCE;
+    m_last_streaming_budget_stats.max_active_chunks_budget = STREAMING_MAX_ACTIVE_CHUNKS_BUDGET;
+    m_last_streaming_budget_stats.active_chunks_before = m_streaming_state.chunks.size();
+    m_last_streaming_budget_stats.active_chunks_after = m_streaming_state.chunks.size();
+    copy_streaming_state_counts(m_last_streaming_budget_stats, counts);
+    m_last_meshing_snapshot_bytes = 0;
+    m_streaming_telemetry_stats.frames_observed += skipped;
+    m_streaming_telemetry_stats.last_queue_depth = 0;
+    m_streaming_telemetry_stats.settled_queue_depth = 0;
+    m_deferred_backlog_age_frames = 0;
+    // The ring has exactly eight entries. At most eight writes reproduce any suffix
+    // of zero-depth observations, including partial rings and cursor wraparound.
+    const auto writes = std::min<std::uint64_t>(skipped, m_recent_queue_depths.size());
+    for (std::uint64_t index = 0; index < writes; ++index) {
+        m_recent_queue_depths[(m_recent_queue_depth_cursor + static_cast<std::size_t>(index)) %
+                              m_recent_queue_depths.size()] = 0;
+    }
+    m_recent_queue_depth_cursor =
+        (m_recent_queue_depth_cursor +
+         static_cast<std::size_t>(skipped % m_recent_queue_depths.size())) %
+        m_recent_queue_depths.size();
+    m_recent_queue_depth_count =
+        std::min(m_recent_queue_depths.size(),
+                 m_recent_queue_depth_count + static_cast<std::size_t>(skipped));
+    m_update_tick_counter =
+        (m_update_tick_counter + static_cast<int>(skipped % STREAMING_ACTIVATION_INTERVAL_FRAMES)) %
+        STREAMING_ACTIVATION_INTERVAL_FRAMES;
+    return true;
 }
 
 // loaded-boot water pause passthrough (see WaterSystem::SetBootPaused).
@@ -4321,6 +5687,71 @@ void SHIELD_WorldSystem::SetWaterSimWindowCursor(std::size_t cursor) {
         m_water_system->SetSimWindowCursor(cursor);
 }
 
+bool SHIELD_WorldSystem::PrepareTerrainVoxelEdit(const Vec3& world_pos, float radius_m) {
+    const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
+    if (!std::isfinite(radius_m) || radius_m <= 0.0f || radius_m > 16.0f ||
+        !std::isfinite(world_pos.x) || !std::isfinite(world_pos.y) || !std::isfinite(world_pos.z) ||
+        std::abs(world_pos.x) > 32000.0f || std::abs(world_pos.y) > 32000.0f ||
+        std::abs(world_pos.z) > 32000.0f)
+        return false;
+
+    if (m_durable_read_failed)
+        return false;
+    wait_for_streaming_jobs();
+    if (promotion_pipeline_pending())
+        return false;
+    // Include the preceding shared lattice, matching EditTerrainVoxel.
+    const IVec3 lo = world_to_chunk_coords(world_pos - Vec3(radius_m + 1.0f));
+    const IVec3 hi = world_to_chunk_coords(world_pos + Vec3(radius_m));
+    // Resolve every saved member before generating any procedural replacement.
+    // The validated footprint, including shared lattices, is at most 64 chunks.
+    if (m_durable_residency) {
+        for (int cz = lo.z; cz <= hi.z; ++cz)
+            for (int cy = lo.y; cy <= hi.y; ++cy)
+                for (int cx = lo.x; cx <= hi.x; ++cx) {
+                    restore_authoritative_chunk(IVec3(cx, cy, cz));
+                    if (m_durable_read_failed)
+                        return false;
+                }
+    }
+    const auto worldgen_scope = acquire_worldgen_sample_scope();
+    // The validated bounds above cover at most 64 chunks of 17^3 samples.
+    // Generate synchronously before editing; never replace saved/edited SDFs.
+    for (int cz = lo.z; cz <= hi.z; ++cz)
+        for (int cy = lo.y; cy <= hi.y; ++cy)
+            for (int cx = lo.x; cx <= hi.x; ++cx) {
+                const IVec3 coords(cx, cy, cz);
+                const ChunkID id = Chunk::calculate_id(coords);
+                auto iterator = m_streaming_state.chunks.find(id);
+                if (iterator == m_streaming_state.chunks.end()) {
+                    invalidate_renderable_chunks();
+                    iterator = m_streaming_state.chunks
+                                   .emplace(id, std::make_shared<Luminumbra::Chunk>(coords))
+                                   .first;
+                    m_activation_index.insert(iterator->second);
+                    invalidate_column_water_mesh(*iterator->second);
+                    note_digest_chunk(iterator->second, false, true);
+                    ++m_dirty_generation;
+                }
+                auto& chunk = iterator->second;
+                if (!chunk)
+                    return false;
+                if (chunk->sdf_data.empty()) {
+                    const Persistence::WorldSaveService::SaveOwnership ownership;
+                    bump_far_lod_authority_revision(chunk->get_coords());
+                    GenerateChunkData(*chunk, 1);
+                    publish_generated_column_span(*chunk);
+                    ++m_dirty_generation;
+                    invalidate_collision_samples(chunk->get_coords());
+                    chunk->current_lod.store(-1, std::memory_order_release);
+                    set_renderable_chunk_state(*chunk, ChunkState::Idle);
+                }
+                if (chunk->sdf_data.size() != kFullSdfLattice)
+                    return false;
+            }
+    return true;
+}
+
 // PLAYER-FACING terraform: carve/fill the VOXEL terrain in-world,
 // then couple the water to the new bed. Edits the signed density field (sdf_data) of
 // every streamed chunk the sphere overlaps. Positive density is air (same convention
@@ -4340,8 +5771,26 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                                          float radius_m,
                                          bool fill,
                                          PhysicsSystem* physics_system) {
-    if (radius_m <= 0.0f)
+    const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
+    // The edit must fit its subsequent synchronous remesh before touching SDF.
+    constexpr float max_edit_radius =
+        static_cast<float>((World::kMaxSurfaceRadius - 2) * CHUNK_SIZE_X);
+    if (m_durable_read_failed)
         return 0;
+    if (!std::isfinite(radius_m) || radius_m <= 0.0f || radius_m > max_edit_radius)
+        return 0;
+    const int rings = static_cast<int>(radius_m / static_cast<float>(CHUNK_SIZE_X)) + 2;
+    const IVec3 center = world_to_chunk_coords(world_pos);
+    std::size_t remesh_chunks = 0;
+    // At most 625 columns. Check the exact remesh work before changing any SDF;
+    // the subsequent surface call reuses these cached spans.
+    for (int dz = -rings; dz <= rings; ++dz) {
+        for (int dx = -rings; dx <= rings; ++dx) {
+            const auto span = column_surface_span(center.x + dx, center.z + dz);
+            if (!World::AddSurfaceColumnChunks(span.min_y, span.max_y, remesh_chunks))
+                return 0;
+        }
+    }
     constexpr int size_x = CHUNK_SIZE_X + 1;
     constexpr int size_y = CHUNK_SIZE_Y + 1;
     constexpr int size_z = CHUNK_SIZE_Z + 1;
@@ -4350,8 +5799,32 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                                      static_cast<std::size_t>(size_z);
 
     // Chunk-coord AABB the sphere can touch (carve may span several chunks).
-    const IVec3 lo = world_to_chunk_coords(world_pos - Vec3(radius_m, radius_m, radius_m));
+    // Include the preceding shared lattice at an exact chunk boundary.
+    const IVec3 lo = world_to_chunk_coords(world_pos - Vec3(radius_m + 1.0f));
     const IVec3 hi = world_to_chunk_coords(world_pos + Vec3(radius_m, radius_m, radius_m));
+    // Validate the bounded edit footprint before changing any SDF. A corrupt
+    // later member must not leave earlier chunks partially edited.
+    if (m_durable_residency) {
+        for (int cz = lo.z; cz <= hi.z; ++cz)
+            for (int cy = lo.y; cy <= hi.y; ++cy)
+                for (int cx = lo.x; cx <= hi.x; ++cx) {
+                    restore_authoritative_chunk(IVec3(cx, cy, cz));
+                    if (m_durable_read_failed)
+                        return 0;
+                }
+        // The remesh restores every absent member of its band; admit them all first.
+        for (int dz = -rings; dz <= rings; ++dz)
+            for (int dx = -rings; dx <= rings; ++dx) {
+                const auto span = column_surface_span(center.x + dx, center.z + dz);
+                for (int cy = span.min_y - 1; cy <= span.max_y + 1; ++cy) {
+                    const IVec3 coords(center.x + dx, cy, center.z + dz);
+                    if (!m_streaming_state.chunks.contains(Chunk::calculate_id(coords)))
+                        restore_authoritative_chunk(coords);
+                    if (m_durable_read_failed)
+                        return 0;
+                }
+            }
+    }
     int edited = 0;
     for (int cz = lo.z; cz <= hi.z; ++cz)
         for (int cy = lo.y; cy <= hi.y; ++cy)
@@ -4361,7 +5834,12 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                     continue;
                 const IVec3 base =
                     chunk->get_coords() * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+                // Authority mutation owns persistence from the first byte through
+                // its revision bump. Never dispatch or wait for jobs under ownership;
+                // the lock order is save ownership, then region-revision mutex.
+                const Persistence::WorldSaveService::SaveOwnership ownership;
                 bool changed = false;
+                std::array<bool, kCollisionSamples> changed_samples{};
                 for (int z = 0; z < size_z; ++z)
                     for (int y = 0; y < size_y; ++y)
                         for (int x = 0; x < size_x; ++x) {
@@ -4384,20 +5862,33 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                                     if (!chunk->material_data.empty() &&
                                         idx < chunk->material_data.size())
                                         chunk->material_data[idx] = 0u;
+                                    changed_samples[static_cast<std::size_t>(z * size_x + x)] =
+                                        true;
                                     changed = true;
                                 }
                             } else {
                                 // FILL → pack solid (lower toward -mag).
                                 if (-mag < chunk->sdf_data[idx]) {
                                     chunk->sdf_data[idx] = -mag;
+                                    changed_samples[static_cast<std::size_t>(z * size_x + x)] =
+                                        true;
                                     changed = true;
                                 }
                             }
                         }
                 if (changed) {
                     chunk->mark_voxel_data_dirty();
-                    if (m_voxelEditObserver)
-                        m_voxelEditObserver(chunk->get_coords());
+                    ++m_collision_edit_revision;
+                    invalidate_collision_samples(chunk->get_coords(), changed_samples);
+                    try {
+                        m_activation_index.content_changed(chunk->get_coords());
+                        ++m_dirty_generation;
+                        if (m_voxelEditObserver)
+                            m_voxelEditObserver(chunk->get_coords());
+                    } catch (...) {
+                        bump_far_lod_authority_revision(chunk->get_coords());
+                        throw;
+                    }
                     bump_far_lod_authority_revision(chunk->get_coords());
                     chunk->current_lod.store(-1, std::memory_order_release);
                     ++edited;
@@ -4405,8 +5896,28 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
             }
     if (edited > 0) {
         // Remesh + rebuild colliders for the edited band (rings in chunk units).
-        const int rings = static_cast<int>(radius_m / static_cast<float>(CHUNK_SIZE_X)) + 2;
         EnsureSurfaceReadyNear(world_pos, physics_system, rings, rings);
+        if (m_durable_read_failed)
+            return edited;
+        if (physics_system && !physics_system->simulation_collisions_enabled()) {
+            // A fill can live entirely above the original surface slab. Refresh
+            // that slab's body even when its render mesh needed no rebuild.
+            for (int cz = lo.z; cz <= hi.z; ++cz) {
+                for (int cx = lo.x; cx <= hi.x; ++cx) {
+                    const auto span = column_surface_span(cx, cz);
+                    const auto owner = find_streamed_chunk({cx, span.center_y, cz});
+                    if (owner)
+                        (void)replace_chunk_collision(*physics_system, *owner);
+                }
+            }
+        }
+        if (physics_system && physics_system->simulation_collisions_enabled()) {
+            // Keep the brush queryable even in an anchor-only host. Preparation
+            // retains every participating owner and replaces only changed shapes.
+            (void)physics_system->refresh_simulation_collisions(world_pos);
+        }
+        if (physics_system)
+            physics_system->wake_terrain_bodies(world_pos, radius_m);
         // Couple the water: a dig lowers the bed (drain), a fill raises it (dam). The bed
         // delta tracks the carve depth at the sphere center (~radius below the surface).
         const std::int32_t delta_mm =
@@ -4489,28 +6000,368 @@ float SHIELD_WorldSystem::get_density_at(const Vec3& world_pos) const {
     return SampleWorldGenLayers(world_pos).final_density;
 }
 
+void SHIELD_WorldSystem::invalidate_renderable_chunks() {
+    // Owner-thread residency changes clear borrowed pointers before releasing ownership.
+    m_renderable_chunks.clear();
+    m_renderable_chunks_dirty.store(true, std::memory_order_release);
+}
+
+const World::ActivationResidencyIndex::LifecycleCounts&
+SHIELD_WorldSystem::streaming_lifecycle_counts() {
+    const auto& counts = m_activation_index.lifecycle_counts();
+#ifndef NDEBUG
+    // Independent oracle at both historical census boundaries. Workers only
+    // stage results; these published fields are read on the owner thread.
+    // The full walk is O(resident chunks), so it runs on the first call and
+    // then once per kLifecycleOracleCadence calls. Each update reads two
+    // boundaries, so the checked slot alternates between them per window.
+    const std::uint64_t call = m_lifecycle_oracle_calls++;
+    if (call % kLifecycleOracleCadence != (call / kLifecycleOracleCadence) % 2u) {
+        return counts;
+    }
+    World::ActivationResidencyIndex::LifecycleCounts expected;
+    for (const auto& [id, chunk] : m_streaming_state.chunks) {
+        (void)id;
+        if (!chunk)
+            continue;
+        const auto state = chunk->get_state();
+        if (state == ChunkState::Ready) {
+            ++expected.ready_chunks;
+            if (!chunk->mesh_vertices.empty() && !chunk->mesh_indices.empty())
+                ++expected.renderable_chunks;
+        } else if (state == ChunkState::Idle) {
+            ++expected.idle_chunks;
+        } else if (state == ChunkState::Loading) {
+            ++expected.loading_chunks;
+        } else if (state == ChunkState::Meshing) {
+            ++expected.meshing_chunks;
+        }
+        if (chunk->pending_lod.load(std::memory_order_acquire) >= 0)
+            ++expected.pending_lod_chunks;
+    }
+    assert(counts == expected);
+#endif
+    return counts;
+}
+
+void SHIELD_WorldSystem::set_renderable_chunk_state(Chunk& chunk, ChunkState state) {
+    const bool was_ready = chunk.get_state() == ChunkState::Ready;
+    chunk.set_state(state);
+    if (was_ready != (state == ChunkState::Ready)) {
+        m_renderable_chunks_dirty.store(true, std::memory_order_release);
+    }
+}
+
 std::vector<Luminumbra::Chunk*> SHIELD_WorldSystem::get_renderable_chunks() {
-    // Client render-path observation: publish drained-and-due front batches
-    // (main-thread, idempotent; non-force — see the 5b regime note).
-    publish_completed_generation_jobs(/*force=*/false);
-    process_completed_meshing_jobs(/*force=*/false);
+    const auto& renderable = renderable_chunks_view();
+    std::vector<Luminumbra::Chunk*> snapshot(renderable);
+    m_snapshot_copies.fetch_add(snapshot.size(), std::memory_order_relaxed);
+    if (!snapshot.empty()) {
+        ++m_renderable_view_work.allocations;
+    }
+    return snapshot;
+}
 
-    std::vector<Luminumbra::Chunk*> renderable;
-    renderable.reserve(m_streaming_state.chunks.size());
+namespace {
+// The column's water source: the complete Y=0 grid, else the lowest complete
+// resident grid. Null when no resident holds a usable grid.
+template<typename Column>
+const Chunk* SelectColumnWaterSource(const Column& column) {
+    const auto complete = [](const Chunk& layer) {
+        const int resolution = layer.current_water_resolution.load(std::memory_order_acquire);
+        return resolution > 1 && resolution <= 32 &&
+               layer.has_water_sim.load(std::memory_order_acquire) &&
+               layer.water_level_data.size() >=
+                   static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
+    };
+    // Sources in the column simulation target Y=0. Deep seabeds may never
+    // contain that layer, so use the lowest complete resident as the fallback.
+    const auto zero = column.water_layers.find(0);
+    if (zero != column.water_layers.end() && complete(*zero->second)) {
+        return zero->second.get();
+    }
+    // Bounded by the affected resident stack, in increasing Y order. A partial
+    // or unsupported grid cannot mask a complete layer. No live grid is modified.
+    for (const auto& [y, layer] : column.water_layers) {
+        (void)y;
+        if (complete(*layer)) {
+            return layer.get();
+        }
+    }
+    return nullptr;
+}
+} // namespace
 
-    for (auto const& [id, chunk_ptr] : m_streaming_state.chunks) {
-        if (chunk_ptr->get_state() == Luminumbra::ChunkState::Ready) {
-            if (!chunk_ptr->mesh_vertices.empty()) {
-                renderable.push_back(chunk_ptr.get());
+const Chunk& SHIELD_WorldSystem::column_water_mesh_source(const Chunk& chunk) const {
+    const auto coords = chunk.get_coords();
+    const auto column = m_activation_index.columns().find(horizontal_chunk_key(coords.x, coords.z));
+    if (column == m_activation_index.columns().end()) {
+        return chunk;
+    }
+    const auto resident = column->second.residents.find(chunk.get_id());
+    if (resident == column->second.residents.end() || resident->second.get() != &chunk) {
+        return chunk;
+    }
+    const Chunk* source = SelectColumnWaterSource(column->second);
+    return source != nullptr ? *source : chunk;
+}
 
-                // Debug logging disabled to prevent segfault from static atomics
+SHIELD_WorldSystem::WaterMeshBorder
+SHIELD_WorldSystem::capture_water_mesh_border(const Chunk& source) {
+    // Called only for a source validated by SelectColumnWaterSource: a complete
+    // 2..32 grid. Capture at most 124 perimeter cells, independent of world size.
+    WaterMeshBorder border;
+    border.resolution = source.current_water_resolution.load(std::memory_order_acquire);
+    const auto cells =
+        static_cast<std::size_t>(border.resolution) * static_cast<std::size_t>(border.resolution);
+    const bool have_depth = source.water_depth_mm.size() == cells;
+    std::size_t slot = 0;
+    const auto capture_cell = [&](int x, int z) {
+        const auto index = static_cast<std::size_t>(z * border.resolution + x);
+        const auto depth =
+            have_depth ? source.water_depth_mm[index] : std::numeric_limits<std::int32_t>::max();
+        border.cells[slot++] =
+            static_cast<u64>(std::bit_cast<u32>(source.water_level_data[index])) |
+            (static_cast<u64>(std::bit_cast<u32>(depth)) << 32u);
+    };
+    for (int x = 0; x < border.resolution; ++x) {
+        capture_cell(x, 0);
+        capture_cell(x, border.resolution - 1);
+    }
+    for (int z = 1; z < border.resolution - 1; ++z) {
+        capture_cell(0, z);
+        capture_cell(border.resolution - 1, z);
+    }
+    return border;
+}
+
+void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
+                                                 int resolution,
+                                                 std::vector<float>& ring_level,
+                                                 std::vector<std::int32_t>& ring_depth_mm) const {
+    ring_level.clear();
+    ring_depth_mm.clear();
+    if (resolution <= 1 || resolution > 32) {
+        return;
+    }
+    const auto count = World::MarchingCubes::WaterRingCellCount(resolution);
+    ring_level.assign(count, std::numeric_limits<float>::quiet_NaN());
+    ring_depth_mm.assign(count, 0);
+    const auto coords = owner.get_coords();
+    const auto cells = static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dz == 0) {
+                continue;
+            }
+            const auto key = horizontal_chunk_key(coords.x + dx, coords.z + dz);
+            const auto column = m_activation_index.columns().find(key);
+            if (column == m_activation_index.columns().end()) {
+                continue;
+            }
+            const Chunk* source = SelectColumnWaterSource(column->second);
+            // Only a same-resolution neighbour shares cell boundaries with this grid.
+            if (source == nullptr ||
+                source->current_water_resolution.load(std::memory_order_acquire) != resolution) {
+                continue;
+            }
+            // A direct presentation can be the first consumer after initialization.
+            // A zero-resolution entry records its presence without acknowledging
+            // the first wake owed to other consumers that still hold an absent ring.
+            m_water_mesh_borders.try_emplace(key);
+            const bool have_depth = source->water_depth_mm.size() == cells;
+            // Ring cell (rx, rz) in [-1, resolution]. The neighbour's cell is the
+            // one across the shared border: the last along a negative step, the
+            // first along a positive step.
+            const int x_begin = dx < 0 ? -1 : (dx > 0 ? resolution : 0);
+            const int x_end = dx == 0 ? resolution : x_begin + 1;
+            const int z_begin = dz < 0 ? -1 : (dz > 0 ? resolution : 0);
+            const int z_end = dz == 0 ? resolution : z_begin + 1;
+            for (int rz = z_begin; rz < z_end; ++rz) {
+                for (int rx = x_begin; rx < x_end; ++rx) {
+                    const int source_x = dx < 0 ? resolution - 1 : (dx > 0 ? 0 : rx);
+                    const int source_z = dz < 0 ? resolution - 1 : (dz > 0 ? 0 : rz);
+                    const auto source_index =
+                        static_cast<std::size_t>(source_z) * static_cast<std::size_t>(resolution) +
+                        static_cast<std::size_t>(source_x);
+                    const auto ring_index =
+                        World::MarchingCubes::WaterRingIndex(resolution, rx, rz);
+                    ring_level[ring_index] = source->water_level_data[source_index];
+                    // A neighbour without a depth grid has no wet/dry evidence;
+                    // treat its finite cells as standing water like the mesher does.
+                    ring_depth_mm[ring_index] = have_depth
+                                                    ? source->water_depth_mm[source_index]
+                                                    : std::numeric_limits<std::int32_t>::max();
+                }
             }
         }
     }
+}
 
-    // Performance logging removed from hot path - use profiler instead
+void SHIELD_WorldSystem::propagate_column_water_mesh_invalidations() {
+    if (!m_water_system) {
+        return;
+    }
+    const auto& invalidations = m_water_system->mesh_invalidations();
+    std::unordered_set<u64> columns;
+    std::vector<Chunk*> sources;
+    // Stage only the pending work set, bounded by its distinct resident IDs.
+    // Do not mutate that set until enumeration finishes: inserting owners can rehash it.
+    sources.reserve(invalidations.size());
+    for (const auto id : invalidations) {
+        ++m_water_column_mesh_work.pending_visits;
+        const auto resident = m_streaming_state.chunks.find(id);
+        if (resident == m_streaming_state.chunks.end()) {
+            continue;
+        }
+        const auto coords = resident->second->get_coords();
+        const auto key = horizontal_chunk_key(coords.x, coords.z);
+        if (!columns.insert(key).second) {
+            continue;
+        }
+        const auto column = m_activation_index.columns().find(key);
+        if (column == m_activation_index.columns().end()) {
+            continue;
+        }
+        const auto& selected = column_water_mesh_source(*resident->second);
+        const auto source = m_streaming_state.chunks.find(selected.get_id());
+        if (source == m_streaming_state.chunks.end() || source->second.get() != &selected) {
+            continue;
+        }
+        if (column->second.water_mesh_source_selected &&
+            column->second.water_mesh_source_id == selected.get_id() &&
+            column->second.water_mesh_invalidation_version ==
+                selected.water_mesh_invalidation_version) {
+            continue;
+        }
+        sources.push_back(source->second.get());
+    }
+    // Each affected resident stack is visited once, for both legacy and regional
+    // publication. Retried wakes with unchanged cadence never dirty satisfied owners.
+    for (auto* source : sources) {
+        invalidate_column_water_mesh(*source);
+    }
+}
 
-    return renderable;
+void SHIELD_WorldSystem::refresh_column_water_mesh_border(const Chunk& chunk) {
+    const auto coords = chunk.get_coords();
+    const auto key = horizontal_chunk_key(coords.x, coords.z);
+    const auto column = m_activation_index.columns().find(key);
+    const auto has_water = [](const auto& layers) {
+        return std::any_of(layers.begin(), layers.end(), [](const auto& entry) {
+            return entry.second->has_water_sim.load(std::memory_order_acquire);
+        });
+    };
+    // Initial presentation publishes water for columns that hold no simulation grid.
+    // Their meshes captured this border too, so they must be re-captured as well.
+    const auto has_presented_water = [](const auto& layers) {
+        return std::any_of(layers.begin(), layers.end(), [](const auto& entry) {
+            return !entry.second->water_mesh_vertices.empty() &&
+                   !entry.second->water_mesh_indices.empty();
+        });
+    };
+    const Chunk* border_source = column == m_activation_index.columns().end()
+                                     ? nullptr
+                                     : SelectColumnWaterSource(column->second);
+    const auto previous = m_water_mesh_borders.find(key);
+    bool border_changed = false;
+    if (border_source != nullptr) {
+        const auto border = capture_water_mesh_border(*border_source);
+        border_changed = previous == m_water_mesh_borders.end() || previous->second != border;
+        if (border_changed) {
+            m_water_mesh_borders.insert_or_assign(key, border);
+        }
+    } else if (previous != m_water_mesh_borders.end()) {
+        border_changed = true;
+        m_water_mesh_borders.erase(previous);
+    }
+    // Only changed shared cells wake the eight adjacent resident stacks. Their
+    // selection stays unacknowledged: a neighbour wake never propagates onward.
+    // The retained border detects source loss even with dry residents remaining.
+    if (border_changed) {
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dz == 0) {
+                    continue;
+                }
+                const auto neighbour = m_activation_index.columns().find(
+                    horizontal_chunk_key(coords.x + dx, coords.z + dz));
+                if (neighbour == m_activation_index.columns().end()) {
+                    continue;
+                }
+                const bool simulated = has_water(neighbour->second.water_layers);
+                // A neighbour column with neither a simulation nor a published
+                // presentation mesh has no water mesh to change.
+                if (!simulated && !has_presented_water(neighbour->second.water_layers)) {
+                    continue;
+                }
+                for (const auto& [y, layer] : neighbour->second.water_layers) {
+                    ++m_water_column_mesh_work.owner_visits;
+                    (void)y;
+                    // Publication compares this captured stamp before retiring a wake.
+                    ++layer->water_mesh_ring_version;
+                    layer->water_mesh_generated.store(false, std::memory_order_release);
+                    // A presentation-only owner is re-captured by the next presentation
+                    // pass. The water scheduler would clear its mesh as source-less.
+                    if (simulated && m_water_system) {
+                        m_water_system->retain_mesh_invalidation(layer->get_id());
+                    }
+                }
+            }
+        }
+    }
+}
+
+void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
+    refresh_column_water_mesh_border(chunk);
+    const auto coords = chunk.get_coords();
+    const auto column = m_activation_index.columns().find(horizontal_chunk_key(coords.x, coords.z));
+    if (column == m_activation_index.columns().end()) {
+        return;
+    }
+    // At most this affected column's resident stack, only on residency changes
+    // or simulation mesh-invalidation cadence; never a world scan on a tick.
+    for (const auto& [y, layer] : column->second.water_layers) {
+        ++m_water_column_mesh_work.owner_visits;
+        (void)y;
+        layer->water_mesh_generated.store(false, std::memory_order_release);
+        if (m_water_system) {
+            m_water_system->retain_mesh_invalidation(layer->get_id());
+        }
+    }
+    if (!column->second.water_layers.empty()) {
+        // Residency already queued every owner. A later direct remesh may
+        // satisfy that wake before the scheduler observes the pending IDs.
+        const auto& source = column_water_mesh_source(*column->second.water_layers.begin()->second);
+        m_activation_index.acknowledge_water_mesh_invalidation(source);
+    }
+}
+
+const std::vector<Luminumbra::Chunk*>& SHIELD_WorldSystem::renderable_chunks_view() {
+    // Client render-path observation: retain publication order and non-force semantics.
+    publish_completed_generation_jobs(/*force=*/false);
+    process_completed_meshing_jobs(/*force=*/false);
+
+    if (!m_renderable_chunks_dirty.load(std::memory_order_acquire)) {
+        return m_renderable_chunks;
+    }
+    // Reserve before acknowledging invalidation: allocation failure keeps it dirty.
+    // Capacity is bounded by peak residency; unchanged frames do no allocation or visits.
+    if (m_renderable_chunks.capacity() < m_streaming_state.chunks.size()) {
+        m_renderable_chunks.reserve(m_streaming_state.chunks.size());
+        ++m_renderable_view_work.allocations;
+    }
+    m_renderable_chunks_dirty.exchange(false, std::memory_order_acq_rel);
+    m_renderable_chunks.clear();
+    ++m_renderable_view_work.rebuilds;
+    for (const auto& [id, chunk] : m_streaming_state.chunks) {
+        ++m_renderable_view_work.chunk_visits;
+        if (chunk->get_state() == ChunkState::Ready && HasRenderableGeometry(*chunk)) {
+            m_renderable_chunks.push_back(chunk.get());
+        }
+    }
+    m_snapshot_copies.fetch_add(m_renderable_chunks.size(), std::memory_order_relaxed);
+    return m_renderable_chunks;
 }
 
 SHIELD_WorldSystem::RuntimeChunkStats SHIELD_WorldSystem::get_runtime_chunk_stats() const {
@@ -4863,7 +6714,7 @@ void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_
         ComputeShapedHeightGrid(
             base_pos.x, base_pos.z, size_x, size_z, chunk.heightmap_data.data());
         chunk.mark_sdf_generated_current_params();
-        chunk.clear_voxel_data_dirty();
+        chunk.clear_voxel_data_dirty_after_generation();
         return;
     }
 
@@ -4967,7 +6818,27 @@ void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_
     // Generation produces the canonical voxel data; only post-generation edits
     // count as unsaved dirty state.
     chunk.mark_sdf_generated_current_params();
-    chunk.clear_voxel_data_dirty();
+    chunk.clear_voxel_data_dirty_after_generation();
+}
+
+std::shared_ptr<HighWaterSeedInputs>
+SHIELD_WorldSystem::request_water_seed_inputs(Chunk& chunk) const {
+    if (!m_water_system || !m_params.lakes_enabled ||
+        m_water_system->sim_resolution() != HighWaterSeedInputs::kResolution ||
+        chunk.has_water_sim.load(std::memory_order_acquire)) {
+        return {};
+    }
+    const WaterSeedGeneration generation{water_seed_terrain_generation(),
+                                         chunk.water_seed_edit_generation()};
+    const auto* prepared = chunk.water_seed_inputs();
+    if (prepared && prepared->generation == generation &&
+        prepared->ready_for(HighWaterSeedInputs::kResolution)) {
+        return {}; // A later mesh job must not replace an already prepared payload.
+    }
+    auto inputs = std::make_shared<HighWaterSeedInputs>();
+    inputs->generation = generation;
+    chunk.stage_water_seed_inputs(inputs);
+    return inputs;
 }
 
 JobHandle
@@ -4984,14 +6855,33 @@ SHIELD_WorldSystem::dispatch_generation_jobs(const std::vector<IVec3>& chunks_to
 
 JobHandle SHIELD_WorldSystem::dispatch_generation_jobs(
     const std::vector<ChunkGenerationRequest>& chunks_to_generate) {
+    const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
+    if (m_durable_read_failed)
+        return {};
     // dispatch APPENDS a batch to the lane FIFO (the old
     // refuse-while-active head guard is gone — the scheduler's budget gate
     // already prevents scheduling-path double-dispatch, boot-path callers
     // dispatch-then-wait, and multi-batch flight is the queue's design).
     StreamingState::GenerationBatch batch;
+    batch.due_tick =
+        m_current_sim_tick >= 0 ? m_current_sim_tick + kActivationPipelineLatencyTicks : -1;
     std::vector<Luminumbra::Job> jobs;
     for (const auto& request : chunks_to_generate) {
         const IVec3 coords = request.coords;
+        const auto in_progress = m_streaming_state.chunks.find(Chunk::calculate_id(coords));
+        if (in_progress != m_streaming_state.chunks.end() && in_progress->second &&
+            (in_progress->second->has_water_authority() ||
+             in_progress->second->has_pending_water_retirement()) &&
+            in_progress->second->get_state() == ChunkState::Loading) {
+            continue; // an in-place backfill already owns these terrain buffers
+        }
+        if (m_durable_residency) {
+            restore_authoritative_chunk(coords);
+            if (m_durable_read_failed)
+                break; // publish any earlier admitted jobs instead of stranding Loading chunks
+            // Restored water-only owners and migration retirements still need
+            // terrain. Generate into their existing storage below.
+        }
         // Chunks restored from a world save (or already generated) carry
         // populated voxel data, possibly with player edits; regeneration would
         // clobber those edits. Generation is a pure function of seed/params,
@@ -5005,16 +6895,28 @@ JobHandle SHIELD_WorldSystem::dispatch_generation_jobs(
             continue;
         }
 
-        auto chunk = std::make_shared<Luminumbra::Chunk>(coords);
-        chunk->set_state(Luminumbra::ChunkState::Loading);
+        auto chunk = existing != m_streaming_state.chunks.end() && existing->second &&
+                             (existing->second->has_water_authority() ||
+                              existing->second->has_pending_water_retirement())
+                         ? existing->second
+                         : std::make_shared<Luminumbra::Chunk>(coords);
+        set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Loading);
+        invalidate_renderable_chunks();
         m_streaming_state.chunks[chunk->get_id()] = chunk;
+        m_activation_index.insert(chunk);
+        invalidate_column_water_mesh(*chunk);
+        note_digest_chunk(chunk, false, true);
 
         const int target_step = request.target_step;
         chunk->pending_generation_ready.store(false, std::memory_order_release);
         batch.chunks.push_back(chunk);
-        jobs.emplace_back([this, chunk, target_step]() {
+        const auto seed_inputs = request_water_seed_inputs(*chunk);
+        jobs.emplace_back([this, chunk, target_step, seed_inputs]() {
             const auto worldgen_scope = acquire_worldgen_sample_scope(); //
             GenerateChunkData(*chunk, target_step);
+            if (seed_inputs && seed_inputs->generation.terrain == water_seed_terrain_generation()) {
+                ComputeHighWaterSeedInputs(*seed_inputs, chunk->get_coords(), *this);
+            }
             // stage completion only — the MAIN thread flips
             // Loading→Idle in publish_completed_generation_jobs, so chunk
             // lifecycle is never a worker-timing side effect.
@@ -5022,25 +6924,60 @@ JobHandle SHIELD_WorldSystem::dispatch_generation_jobs(
         });
     }
 
+    // Both execution backends retain the original dispatch tick until publication.
+    batch.due_tick =
+        m_current_sim_tick >= 0 ? m_current_sim_tick + kActivationPipelineLatencyTicks : -1;
     if (m_job_system && !jobs.empty()) {
         batch.handle = m_job_system->dispatch_batch(jobs);
-        // tick-keyed activation stamp (inert until the
-        // barrier swap; -1 with no tick source = publish-when-drained).
-        batch.due_tick =
-            m_current_sim_tick >= 0 ? m_current_sim_tick + kActivationPipelineLatencyTicks : -1;
         const JobHandle handle = batch.handle;
         m_streaming_state.generation_batches.push_back(std::move(batch));
         return handle;
     }
-    return {}; // no batch dispatched (all requests skipped, or no job system)
+    if (!jobs.empty()) {
+        for (auto& job : jobs) {
+            job();
+        }
+        m_streaming_state.generation_batches.push_back(std::move(batch));
+        publish_completed_generation_jobs(/*force=*/false);
+    }
+    return {}; // inline execution, or every request was already generated
 }
 
-void SHIELD_WorldSystem::dispatch_meshing_jobs(const std::vector<MeshingWorkItem>& chunks_to_mesh) {
+bool SHIELD_WorldSystem::deferred_meshing_pending() const {
+    return m_deferred_meshing_cursor < m_deferred_meshing.size();
+}
+
+SHIELD_WorldSystem::MeshingDispatchResult SHIELD_WorldSystem::dispatch_deferred_meshing() {
+    const auto result = dispatch_meshing_jobs(
+        std::span<const MeshingWorkItem>(m_deferred_meshing).subspan(m_deferred_meshing_cursor),
+        m_deferred_meshing_due_tick);
+    m_deferred_meshing_cursor += result.consumed;
+    if (!deferred_meshing_pending()) {
+        m_deferred_meshing.clear();
+        m_deferred_meshing_cursor = 0;
+        m_deferred_meshing_due_tick = -1;
+    }
+    return result;
+}
+
+SHIELD_WorldSystem::MeshingDispatchResult
+SHIELD_WorldSystem::dispatch_meshing_jobs(std::span<const MeshingWorkItem> chunks_to_mesh,
+                                          std::int64_t due_tick) {
+    const MeshingSnapshotPass snapshot_pass(m_last_meshing_snapshot_bytes,
+                                            m_meshing_snapshot_pass_active);
     process_completed_meshing_jobs(/*force=*/false);
     //  5b: refuse by FIFO depth (deterministic), not by raw job
-    // activity. Refused items re-candidate on a later pass, as always.
-    if (m_streaming_state.meshing_batches.size() >= kMaxMeshingBatchesInFlight) {
-        return;
+    // activity. Unconsumed descriptors stay queued for a later bounded pass.
+    const auto batch_depth = m_streaming_state.meshing_batches.size();
+    // If every ordinary batch is due after a pending promotion, retain one
+    // of the nine slots for stage B. Batches due by the promotion tick can
+    // fill the lane: activate_due drains them before completing the handoff.
+    if (batch_depth >= kMaxMeshingBatchesInFlight ||
+        (batch_depth + 1u >= kMaxMeshingBatchesInFlight && promotion_pipeline_pending() &&
+         due_tick > m_streaming_state.promotion_due_tick &&
+         m_streaming_state.meshing_batches.front().due_tick >
+             m_streaming_state.promotion_due_tick)) {
+        return {};
     }
 
     //  ( step 1): LOD0 promotions of chunks without a full
@@ -5060,13 +6997,48 @@ void SHIELD_WorldSystem::dispatch_meshing_jobs(const std::vector<MeshingWorkItem
     std::vector<MeshingWorkItem> promotion_items;
     std::vector<MeshingWorkItem> mesh_items;
     mesh_items.reserve(chunks_to_mesh.size());
+    std::size_t reserved_bytes = m_last_meshing_snapshot_bytes;
+    std::size_t consumed = 0;
+    // The existing candidate-count cap bounds classification; this byte budget
+    // additionally bounds all bulk copies, including inline promotion re-entry.
     for (const MeshingWorkItem& work_item : chunks_to_mesh) {
+        const auto live = m_streaming_state.chunks.find(work_item.chunk->get_id());
+        if (live == m_streaming_state.chunks.end() || live->second != work_item.chunk ||
+            work_item.chunk->pending_lod.load(std::memory_order_acquire) >= 0) {
+            ++consumed;
+            continue;
+        }
         const int step = get_lod_step_for_level(work_item.lod_level);
         const bool has_malformed_sdf = work_item.terrain_mesh_required &&
                                        !work_item.chunk->sdf_data.empty() &&
                                        work_item.chunk->sdf_data.size() != kFullSdfLattice;
         const bool needs_sim_truth = work_item.terrain_mesh_required && step <= 1 &&
                                      work_item.chunk->sdf_data.size() != kFullSdfLattice;
+        const bool terrain_authority = work_item.chunk->has_terrain_authority();
+        if (terrain_authority &&
+            (has_malformed_sdf || needs_sim_truth ||
+             (work_item.terrain_mesh_required && work_item.chunk->sdf_data.empty() &&
+              work_item.chunk->heightmap_data.size() != kHeightmapCells))) {
+            ++consumed;
+            continue;
+        }
+        const bool promotion_required =
+            !terrain_authority && (needs_sim_truth || has_malformed_sdf);
+        if (promotion_required && promotion_pipeline_pending()) {
+            break;
+        }
+        const std::size_t snapshot_bytes =
+            promotion_required ? kMaxMeshingSnapshotBytes
+                               : MeshingSnapshotBytes(*work_item.chunk,
+                                                      work_item.terrain_mesh_required,
+                                                      column_water_mesh_source(*work_item.chunk));
+        if (snapshot_bytes > kMeshingSnapshotByteBudget - reserved_bytes) {
+            // Leave the sorted suffix untouched: no flags, versions or pending-LOD
+            // reservations change. A fresh pass always fits one maximum-sized item.
+            break;
+        }
+        reserved_bytes += snapshot_bytes;
+        ++consumed;
         if (has_malformed_sdf) {
             LUMINUMBRA_CORE_WARN(
                 "Meshing promotion: chunk ({},{},{}) has malformed sdf_data "
@@ -5077,8 +7049,7 @@ void SHIELD_WorldSystem::dispatch_meshing_jobs(const std::vector<MeshingWorkItem
                 work_item.chunk->sdf_data.size(),
                 kFullSdfLattice);
         }
-        ((needs_sim_truth || has_malformed_sdf) ? promotion_items : mesh_items)
-            .push_back(work_item);
+        (promotion_required ? promotion_items : mesh_items).push_back(work_item);
     }
     // Guard: only hand items to the promotion lane when its whole pipeline is
     // idle. This makes the stage-B re-entry into dispatch_meshing_jobs
@@ -5086,39 +7057,20 @@ void SHIELD_WorldSystem::dispatch_meshing_jobs(const std::vector<MeshingWorkItem
     // dispatch_promotion_jobs' head can only ever see empty state from here),
     // rather than relying on the caller-side scheduling gate alone. Refused
     // items re-candidate on a later pass — the meshing lane's semantics.
+    std::size_t admitted_promotions = 0;
     if (!promotion_items.empty() && !promotion_pipeline_pending()) {
-        dispatch_promotion_jobs(promotion_items);
+        admitted_promotions = dispatch_promotion_jobs(promotion_items, due_tick);
     }
     if (mesh_items.empty()) {
-        return;
+        const auto submitted = static_cast<std::size_t>(std::count_if(
+            promotion_items.begin(), promotion_items.end(), [](const MeshingWorkItem& item) {
+                return item.current_candidate;
+            }));
+        return {admitted_promotions, consumed, admitted_promotions == 0 ? 0 : submitted};
     }
 
-    // Snapshot meshed-chunk LODs per horizontal column once so the
-    // transition-face checks below are hash lookups instead of a full
-    // chunk-map scan per face per work item (O(batch * chunks) before,
-    // which dominated the dispatch frame once backlog-scaled batches
-    // landed). Mirrors the candidate-side snapshot built in update.
-    struct DispatchMeshedColumnEntry {
-        const Luminumbra::Chunk* chunk = nullptr;
-        int y = 0;
-        int lod = 0;
-    };
-    std::unordered_map<u64, std::vector<DispatchMeshedColumnEntry>> meshed_columns;
-    meshed_columns.reserve(m_streaming_state.chunks.size());
-    for (const auto& [neighbor_id, neighbor] : m_streaming_state.chunks) {
-        (void)neighbor_id;
-        if (!neighbor || neighbor->mesh_vertices.empty() || neighbor->mesh_indices.empty()) {
-            continue;
-        }
-        const int neighbor_lod = neighbor->current_lod.load(std::memory_order_acquire);
-        if (neighbor_lod < 0) {
-            continue;
-        }
-        const IVec3 neighbor_coords = neighbor->get_coords();
-        meshed_columns[horizontal_chunk_key(neighbor_coords.x, neighbor_coords.z)].push_back(
-            {neighbor.get(), neighbor_coords.y, neighbor_lod});
-    }
-
+    // Transition masks travel with the finite scheduler prefix. Subpasses
+    // never rescan the world; later scheduler passes detect newly arrived seams.
     // Near-field hole-fill candidates (no active mesh yet, capped prefix of
     // the sorted batch) ride the High job lane so visible gaps close ahead of
     // bulk meshing, generation, and LOD/water remeshes; everything else stays
@@ -5126,112 +7078,128 @@ void SHIELD_WorldSystem::dispatch_meshing_jobs(const std::vector<MeshingWorkItem
     // prefix first, so this mirrors the existing priority order.
     std::vector<Luminumbra::Job> high_priority_jobs;
     std::vector<Luminumbra::Job> normal_priority_jobs;
-    // build this dispatch's batch record locally; it is
-    // appended to the lane FIFO at the dispatch below. The due stamp (5a-3)
+    // Build this dispatch's batch record locally; insert it in stable due
+    // order below. Stage B can arrive after ordinary batches due later.
+    // The due stamp (5a-3)
     // is inert until the barrier swap; -1 = publish-when-drained (client).
     StreamingState::MeshingBatch mesh_batch;
-    mesh_batch.due_tick =
-        m_current_sim_tick >= 0 ? m_current_sim_tick + kActivationPipelineLatencyTicks : -1;
+    mesh_batch.due_tick = due_tick;
     mesh_batch.chunks.reserve(mesh_items.size());
     for (const MeshingWorkItem& work_item : mesh_items) {
         auto& chunk = work_item.chunk;
         const int lod_level = work_item.lod_level;
         const bool terrain_mesh_required = work_item.terrain_mesh_required;
         const int step = get_lod_step_for_level(lod_level);
-        const bool has_active_mesh = chunk->get_state() == Luminumbra::ChunkState::Ready &&
-                                     !chunk->mesh_vertices.empty() && !chunk->mesh_indices.empty();
+        const bool has_active_mesh =
+            chunk->get_state() == Luminumbra::ChunkState::Ready && HasRenderableGeometry(*chunk);
 
-        if (!has_active_mesh) {
-            chunk->set_state(Luminumbra::ChunkState::Meshing);
+        // Water-only work preserves terrain readiness even when both published
+        // meshes are empty. Dry remeshes must not churn the renderable view.
+        if (terrain_mesh_required && !has_active_mesh) {
+            set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Meshing);
         }
         chunk->pending_mesh_vertices.clear();
         chunk->pending_mesh_indices.clear();
         chunk->pending_water_mesh_vertices.clear();
         chunk->pending_water_mesh_indices.clear();
         chunk->pending_mesh_ready.store(false, std::memory_order_release);
+        chunk->pending_water_mesh_generated.store(false, std::memory_order_release);
         chunk->pending_mesh_failed.store(false, std::memory_order_release);
         chunk->pending_lod.store(lod_level, std::memory_order_release);
+        m_activation_index.observe_lifecycle(*chunk);
 
-        auto transition_faces = Luminumbra::World::MarchingCubes::kNoTransitionFaces;
-        if (terrain_mesh_required && step > 1) {
-            const IVec3 coords = chunk->get_coords();
-            auto add_face_if_neighbor_is_finer =
-                [&](int dx, int dz, Luminumbra::World::MarchingCubes::TerrainTransitionFace face) {
-                    const auto column_it =
-                        meshed_columns.find(horizontal_chunk_key(coords.x + dx, coords.z + dz));
-                    if (column_it == meshed_columns.end()) {
-                        return;
-                    }
-                    for (const DispatchMeshedColumnEntry& entry : column_it->second) {
-                        if (entry.chunk == chunk.get()) {
-                            continue;
-                        }
-                        if (entry.lod < lod_level ||
-                            (entry.lod != lod_level && entry.y != coords.y)) {
-                            transition_faces |= static_cast<
-                                Luminumbra::World::MarchingCubes::TerrainTransitionFaceMask>(face);
-                            return;
-                        }
-                    }
-                };
-
-            add_face_if_neighbor_is_finer(
-                -1, 0, Luminumbra::World::MarchingCubes::TransitionFaceMinX);
-            add_face_if_neighbor_is_finer(
-                1, 0, Luminumbra::World::MarchingCubes::TransitionFaceMaxX);
-            add_face_if_neighbor_is_finer(
-                0, -1, Luminumbra::World::MarchingCubes::TransitionFaceMinZ);
-            add_face_if_neighbor_is_finer(
-                0, 1, Luminumbra::World::MarchingCubes::TransitionFaceMaxZ);
+        const auto transition_faces = terrain_mesh_required && step > 1
+                                          ? work_item.transition_faces
+                                          : Luminumbra::World::MarchingCubes::kNoTransitionFaces;
+        // Snapshot every mutable chunk input before enqueueing. Water keeps advancing
+        // while batches are pending; workers must never read its live vectors.
+        auto scratch_owner = std::make_shared<Luminumbra::Chunk>(chunk->get_coords());
+        auto& snapshot = *scratch_owner;
+        const auto& water_source = column_water_mesh_source(*chunk);
+        m_last_meshing_snapshot_bytes +=
+            MeshingSnapshotBytes(*chunk, terrain_mesh_required, water_source);
+        snapshot.water_mesh_min_y = chunk->water_mesh_min_y;
+        snapshot.water_mesh_max_y = chunk->water_mesh_max_y;
+        snapshot.water_mesh_inputs_captured = true;
+        snapshot.water_mesh_owner_version = chunk->water_mesh_owner_version;
+        snapshot.water_mesh_ring_version = chunk->water_mesh_ring_version;
+        snapshot.water_mesh_source_id = water_source.get_id();
+        const int resolution =
+            water_source.current_water_resolution.load(std::memory_order_acquire);
+        snapshot.current_water_resolution.store(resolution, std::memory_order_release);
+        // Water snapshots are bounded by the maximum 32*32 simulation grid.
+        // Validate before multiplying or copying, including corrupt saved metadata.
+        if (resolution > 1 && resolution <= 32) {
+            const auto cells =
+                static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
+            const auto copy_mirror = [cells](const auto& source, auto& destination) {
+                destination.assign(source.begin(),
+                                   source.begin() +
+                                       static_cast<std::ptrdiff_t>(std::min(cells, source.size())));
+            };
+            copy_mirror(water_source.water_level_data, snapshot.water_level_data);
+            copy_mirror(water_source.water_flow_data, snapshot.water_flow_data);
+            copy_mirror(water_source.water_sim_terrain_height, snapshot.water_sim_terrain_height);
+            // The mesher uses depth only for an exact grid; missing, partial
+            // and oversized grids all use the procedural-height fallback.
+            if (water_source.water_depth_mm.size() == cells) {
+                snapshot.water_depth_mm = water_source.water_depth_mm;
+            }
+            snapshot.has_water_sim.store(water_source.has_water_sim.load(std::memory_order_acquire),
+                                         std::memory_order_release);
+            capture_water_mesh_ring(*chunk,
+                                    resolution,
+                                    snapshot.water_mesh_ring_level,
+                                    snapshot.water_mesh_ring_depth_mm);
         }
-        mesh_batch.chunks.push_back({chunk, terrain_mesh_required, transition_faces});
+        const u32 voxel_revision = chunk->voxel_revision();
+        if (terrain_mesh_required) {
+            // Classification above guarantees an empty or exact full lattice.
+            // Each terrain channel is bounded by one chunk's padded lattice.
+            snapshot.sdf_data = chunk->sdf_data;
+            if (chunk->heightmap_data.size() == kHeightmapCells) {
+                snapshot.heightmap_data = chunk->heightmap_data;
+            }
+            if (chunk->material_data.size() == kFullSdfLattice) {
+                snapshot.material_data = chunk->material_data;
+            }
+            snapshot.near_terrain_snapshot.store(
+                CaptureNearTerrainMeshEvidence(
+                    *this, *chunk, step, chunk->mesh_version.load(std::memory_order_acquire) + 1u),
+                std::memory_order_release);
+        }
+        mesh_batch.chunks.push_back({chunk,
+                                     terrain_mesh_required,
+                                     transition_faces,
+                                     scratch_owner,
+                                     chunk->mesh_version.load(std::memory_order_acquire),
+                                     chunk->water_mesh_version.load(std::memory_order_acquire),
+                                     chunk->water_seed_edit_generation(),
+                                     voxel_revision});
 
+        // Reuse this admitted job for restored/edited chunks that skipped generation.
+        // Only the owner touches the staged handle. Workers retain private output,
+        // at most two 256-float arrays per already bounded meshing candidate.
+        const auto seed_inputs = request_water_seed_inputs(*chunk);
         auto& lane_jobs = work_item.high_priority ? high_priority_jobs : normal_priority_jobs;
-        lane_jobs.emplace_back([this, chunk, step, transition_faces, terrain_mesh_required]() {
+        lane_jobs.emplace_back([this,
+                                chunk,
+                                seed_inputs,
+                                scratch_owner = std::move(scratch_owner),
+                                step,
+                                transition_faces,
+                                terrain_mesh_required]() {
             try {
-                const auto worldgen_scope = acquire_worldgen_sample_scope(); //
-                Luminumbra::Chunk scratch(chunk->get_coords());
-                scratch.water_level_data = chunk->water_level_data;
-                scratch.water_flow_data = chunk->water_flow_data;
-                scratch.water_sim_terrain_height = chunk->water_sim_terrain_height;
-                scratch.has_water_sim.store(chunk->has_water_sim.load(std::memory_order_acquire),
-                                            std::memory_order_release);
-                scratch.water_mesh_generated.store(false, std::memory_order_release);
-                scratch.current_water_resolution.store(
-                    chunk->current_water_resolution.load(std::memory_order_acquire),
-                    std::memory_order_release);
-
+                // World samplers read seed/params/noise only. Their setters drain the
+                // streaming lanes before mutation; the epoch scope also protects noise.
+                // SetWaterSystem likewise drains meshing before replacing the pointer.
+                const auto worldgen_scope = acquire_worldgen_sample_scope();
+                auto& scratch = *scratch_owner;
+                if (seed_inputs &&
+                    seed_inputs->generation.terrain == water_seed_terrain_generation()) {
+                    ComputeHighWaterSeedInputs(*seed_inputs, scratch.get_coords(), *this);
+                }
                 if (terrain_mesh_required) {
-                    if (step <= 1 && chunk->sdf_data.size() != kFullSdfLattice) {
-                        //  tripwire: meshing NEVER generates sim
-                        // truth. A unit-step item without a full live voxel
-                        // field must have been routed through the promotion
-                        // lane at dispatch — reaching here is a regression of
-                        // the activation queue decoupling, not a recoverable state.
-                        LUMINUMBRA_CORE_ERROR(
-                            "MESHING JOB: chunk ({},{},{}) reached the render-only meshing "
-                            "lane without full sim truth (sdf size {} != {}) — the  "
-                            "promotion routing is broken; failing the mesh",
-                            chunk->get_coords().x,
-                            chunk->get_coords().y,
-                            chunk->get_coords().z,
-                            chunk->sdf_data.size(),
-                            kFullSdfLattice);
-                        chunk->pending_mesh_failed.store(true, std::memory_order_release);
-                        return;
-                    }
-                    scratch.sdf_data = chunk->sdf_data;
-                    scratch.heightmap_data = chunk->heightmap_data;
-                    // carry the live material channel so stage-B
-                    // promotion meshes classify authored structure voxels
-                    // exactly as the old fused backfill+mesh job did (its
-                    // scratch had materials stamped by GenerateChunkData).
-                    // Also fixes the latent authored-material loss on plain
-                    // remeshes, which copied only sdf+heightmap. Mesh bytes
-                    // are world_hash-excluded either way (empty -> empty,
-                    //  lazy alloc preserved).
-                    scratch.material_data = chunk->material_data;
-
                     // 1. Generate the terrain mesh from the SDF data into a scratch chunk.
                     Luminumbra::World::MarchingCubes::PolygoniseTerrain(*this, scratch, 0.0f, step);
                     Luminumbra::World::MarchingCubes::AddBoundaryTransitionSkirts(
@@ -5254,14 +7222,20 @@ void SHIELD_WorldSystem::dispatch_meshing_jobs(const std::vector<MeshingWorkItem
                 }
 
                 if (terrain_mesh_required) {
+                    const auto evidence =
+                        scratch.near_terrain_snapshot.load(std::memory_order_acquire);
+                    if (evidence) {
+                        scratch.near_terrain_snapshot.store(
+                            World::CompleteNearTerrainMeshSnapshot(*evidence, scratch.sdf_data),
+                            std::memory_order_release);
+                    }
                     chunk->pending_mesh_vertices = std::move(scratch.mesh_vertices);
                     chunk->pending_mesh_indices = std::move(scratch.mesh_indices);
                 }
                 chunk->pending_water_mesh_vertices = std::move(scratch.water_mesh_vertices);
                 chunk->pending_water_mesh_indices = std::move(scratch.water_mesh_indices);
-                chunk->water_mesh_generated.store(
-                    scratch.water_mesh_generated.load(std::memory_order_acquire),
-                    std::memory_order_release);
+                chunk->pending_water_mesh_generated.store(scratch.water_mesh_generated.load(),
+                                                          std::memory_order_release);
                 chunk->pending_mesh_ready.store(true, std::memory_order_release);
 
                 // Job completion debug logging removed to prevent segfault
@@ -5290,7 +7264,6 @@ void SHIELD_WorldSystem::dispatch_meshing_jobs(const std::vector<MeshingWorkItem
         if (!normal_priority_jobs.empty()) {
             mesh_batch.handle = m_job_system->dispatch_batch(normal_priority_jobs);
         }
-        m_streaming_state.meshing_batches.push_back(std::move(mesh_batch));
     } else {
         for (auto& job : high_priority_jobs) {
             job();
@@ -5298,9 +7271,32 @@ void SHIELD_WorldSystem::dispatch_meshing_jobs(const std::vector<MeshingWorkItem
         for (auto& job : normal_priority_jobs) {
             job();
         }
-        m_streaming_state.meshing_batches.push_back(std::move(mesh_batch));
-        process_completed_meshing_jobs(/*force=*/true);
     }
+    // At most nine records: insertion moves only bounded batch descriptors,
+    // never chunk buffers. upper_bound preserves dispatch order for equal ticks,
+    // including unticked (-1) client batches.
+    auto& batches = m_streaming_state.meshing_batches;
+    const auto position =
+        std::upper_bound(batches.begin(),
+                         batches.end(),
+                         due_tick,
+                         [](std::int64_t due, const StreamingState::MeshingBatch& batch) {
+                             return due < batch.due_tick;
+                         });
+    batches.insert(position, std::move(mesh_batch));
+    if (!m_job_system) {
+        process_completed_meshing_jobs(/*force=*/false);
+    }
+    const auto candidate_count = [](const std::vector<MeshingWorkItem>& items) {
+        return static_cast<std::size_t>(
+            std::count_if(items.begin(), items.end(), [](const MeshingWorkItem& item) {
+                return item.current_candidate;
+            }));
+    };
+    return {admitted_promotions + mesh_items.size(),
+            consumed,
+            candidate_count(mesh_items) +
+                (admitted_promotions == 0 ? 0 : candidate_count(promotion_items))};
 }
 
 bool SHIELD_WorldSystem::publish_front_meshing_batch(bool force) {
@@ -5332,32 +7328,114 @@ bool SHIELD_WorldSystem::publish_front_meshing_batch(bool force) {
         const bool mesh_ready = chunk->pending_mesh_ready.load(std::memory_order_acquire);
         const bool mesh_failed = chunk->pending_mesh_failed.load(std::memory_order_acquire);
 
-        if (mesh_ready && !mesh_failed) {
-            if (job_chunk.terrain_mesh_required) {
+        const auto resident = m_streaming_state.chunks.find(chunk->get_id());
+        const bool current_owner =
+            resident != m_streaming_state.chunks.end() && resident->second == chunk;
+        const bool terrain_current =
+            chunk->mesh_version.load(std::memory_order_acquire) == job_chunk.mesh_version &&
+            chunk->voxel_revision() == job_chunk.voxel_revision &&
+            chunk->water_seed_edit_generation() == job_chunk.terrain_edit_generation;
+        const bool water_owner_current =
+            chunk->water_mesh_min_y == job_chunk.scratch->water_mesh_min_y &&
+            chunk->water_mesh_max_y == job_chunk.scratch->water_mesh_max_y &&
+            chunk->water_mesh_owner_version == job_chunk.scratch->water_mesh_owner_version &&
+            column_water_mesh_source(*chunk).get_id() == job_chunk.scratch->water_mesh_source_id;
+        const bool water_current = chunk->water_mesh_version.load(std::memory_order_acquire) ==
+                                   job_chunk.water_mesh_version;
+        if (mesh_ready && !mesh_failed && current_owner) {
+            if (job_chunk.terrain_mesh_required && terrain_current) {
                 //  ( step 1): the LOD0-promotion backfill
                 // publish that used to live here moved to
                 // process_completed_promotion_jobs — the meshing lane is
                 // render-only and never writes sim truth.
+                m_renderable_chunks_dirty.store(true, std::memory_order_release);
                 chunk->mesh_vertices = std::move(chunk->pending_mesh_vertices);
                 chunk->mesh_indices = std::move(chunk->pending_mesh_indices);
                 chunk->current_lod.store(completed_lod, std::memory_order_release);
                 chunk->applied_transition_faces.store(job_chunk.transition_faces,
                                                       std::memory_order_release);
                 chunk->mesh_version++;
+                chunk->near_terrain_snapshot.store(
+                    job_chunk.scratch->near_terrain_snapshot.load(std::memory_order_acquire),
+                    std::memory_order_release);
                 chunk->has_collision.store(false, std::memory_order_release);
                 //  a remesh / LOD0 promotion just cleared this chunk's collider, so
                 // re-open the gated collision scan (Step 4) to rebuild it. Main-thread store.
                 m_collision_pass_dirty = true;
             }
-            chunk->water_mesh_vertices = std::move(chunk->pending_water_mesh_vertices);
-            chunk->water_mesh_indices = std::move(chunk->pending_water_mesh_indices);
-            chunk->water_mesh_version++;
-            chunk->water_mesh_dirty_ticks = 0;
-            chunk->set_state(Luminumbra::ChunkState::Ready);
-        } else if (chunk->mesh_vertices.empty() || chunk->mesh_indices.empty()) {
-            chunk->set_state(Luminumbra::ChunkState::Idle);
+            // A terrain request must retain edit invalidation. Water-only work
+            // consumes no voxel input and has its own mesh-version freshness.
+            // Coarse heightmap terrain produces no water replacement. Its water
+            // departure is published by the scheduler when the raw band changes.
+            const bool replaces_water =
+                water_owner_current &&
+                (completed_lod == 0 || !HasAuthoritativeHeightmapOnly(*chunk));
+            if (replaces_water && water_current &&
+                (!job_chunk.terrain_mesh_required || terrain_current)) {
+                if (chunk->water_mesh_vertices.empty() !=
+                        chunk->pending_water_mesh_vertices.empty() ||
+                    chunk->water_mesh_indices.empty() !=
+                        chunk->pending_water_mesh_indices.empty()) {
+                    notify_renderable_chunks_changed();
+                }
+                chunk->water_mesh_vertices = std::move(chunk->pending_water_mesh_vertices);
+                chunk->water_mesh_indices = std::move(chunk->pending_water_mesh_indices);
+                chunk->water_mesh_version++;
+                // Publish the dispatch state, but retain any invalidation caused by
+                // subsequent simulation ticks. Comparison is bounded by 32*32 cells;
+                // malformed/oversized live grids cannot trigger an unbounded copy.
+                const auto& snapshot = *job_chunk.scratch;
+                const int resolution =
+                    snapshot.current_water_resolution.load(std::memory_order_acquire);
+                const auto cells = resolution > 1 && resolution <= 32
+                                       ? static_cast<std::size_t>(resolution) *
+                                             static_cast<std::size_t>(resolution)
+                                       : 0u;
+                const auto& water_source = column_water_mesh_source(*chunk);
+                const bool water_unchanged =
+                    water_source.current_water_resolution.load(std::memory_order_acquire) ==
+                        resolution &&
+                    water_source.has_water_sim.load(std::memory_order_acquire) ==
+                        snapshot.has_water_sim.load(std::memory_order_acquire) &&
+                    cells != 0u && snapshot.water_level_data.size() == cells &&
+                    water_source.water_level_data.size() >= cells &&
+                    std::equal(snapshot.water_level_data.begin(),
+                               snapshot.water_level_data.end(),
+                               water_source.water_level_data.begin()) &&
+                    // Match depth availability as well as values. Unused tails
+                    // and unavailable depth values cannot invalidate the mesh.
+                    (water_source.water_depth_mm.size() == cells) ==
+                        !snapshot.water_depth_mm.empty() &&
+                    std::equal(snapshot.water_depth_mm.begin(),
+                               snapshot.water_depth_mm.end(),
+                               water_source.water_depth_mm.begin());
+                // A neighbour border change after dispatch keeps the wake as well.
+                const bool ring_unchanged =
+                    chunk->water_mesh_ring_version == snapshot.water_mesh_ring_version;
+                chunk->water_mesh_generated.store(
+                    water_unchanged && ring_unchanged &&
+                        chunk->pending_water_mesh_generated.load(std::memory_order_acquire),
+                    std::memory_order_release);
+                if (water_unchanged && ring_unchanged) {
+                    chunk->water_mesh_dirty_ticks = 0;
+                }
+            }
+        }
+        // Water-only publication leaves terrain's invalid LOD untouched. Keep
+        // its retry alive even when the water invalidation has been retired.
+        if (current_owner && chunk->current_lod.load(std::memory_order_acquire) < 0) {
+            m_last_pass_drained = false;
+        }
+        // A changed water owner already published its empty replacement and
+        // advanced the version; the rejected water-only job is still settled.
+        const bool published = mesh_ready && !mesh_failed && current_owner &&
+                               ((job_chunk.terrain_mesh_required && terrain_current) ||
+                                ((water_current || !water_owner_current) &&
+                                 (!job_chunk.terrain_mesh_required || terrain_current)));
+        if (published || HasRenderableGeometry(*chunk)) {
+            set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Ready);
         } else {
-            chunk->set_state(Luminumbra::ChunkState::Ready);
+            set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Idle);
         }
         if (chunk->get_state() == Luminumbra::ChunkState::Ready) {
             shadow_note_ready(chunk->get_id()); //  shadow: first-activation latency
@@ -5370,8 +7448,10 @@ bool SHIELD_WorldSystem::publish_front_meshing_batch(bool force) {
         // pending_sdf/heightmap/material_data are promotion-lane
         // staging now — the meshing lane neither writes nor clears them.
         chunk->pending_mesh_ready.store(false, std::memory_order_release);
+        chunk->pending_water_mesh_generated.store(false, std::memory_order_release);
         chunk->pending_mesh_failed.store(false, std::memory_order_release);
         chunk->pending_lod.store(-1, std::memory_order_release);
+        m_activation_index.observe_lifecycle(*chunk);
     }
 
     m_streaming_state.meshing_batches.pop_front();
@@ -5379,9 +7459,8 @@ bool SHIELD_WorldSystem::publish_front_meshing_batch(bool force) {
 }
 
 void SHIELD_WorldSystem::process_completed_meshing_jobs(bool force) {
-    // Drain every publishable front batch, in FIFO order (publication order
-    // == dispatch order — deterministic; stops at the first still-running or
-    // not-yet-due batch so later batches never publish ahead of an earlier one).
+    // Drain publishable front batches in stable due order. Both job lanes must
+    // finish before publication; explicit force drains ignore tick stamps.
     while (publish_front_meshing_batch(force)) {}
 }
 
@@ -5391,30 +7470,99 @@ void SHIELD_WorldSystem::set_params(const TerrainGenParams& params) {
     // until the whole pipeline (including stage B) has settled.
     wait_for_streaming_jobs();
 
+    {
+        const Persistence::WorldSaveService::SaveOwnership ownership;
+        for (const auto& [id, chunk] : m_streaming_state.chunks) {
+            (void)id;
+            chunk->invalidate_near_terrain_snapshot();
+            bump_far_lod_authority_revision(chunk->get_coords());
+        }
+    }
+    // Owner-thread capture cannot run during this setter. Invalidate first,
+    // releasing save ownership before acquiring the generator's exclusive epoch.
     reinitialize_noise(&params);
 }
 
 void SHIELD_WorldSystem::set_seed(int seed) {
     wait_for_streaming_jobs();
 
+    {
+        const Persistence::WorldSaveService::SaveOwnership ownership;
+        for (const auto& [id, chunk] : m_streaming_state.chunks) {
+            (void)id;
+            chunk->invalidate_near_terrain_snapshot();
+            bump_far_lod_authority_revision(chunk->get_coords());
+        }
+    }
+    // Owner-thread capture cannot run during this setter. Invalidate first,
+    // releasing save ownership before acquiring the generator's exclusive epoch.
     reinitialize_noise(nullptr, seed);
 }
 
 void SHIELD_WorldSystem::clear_world(PhysicsSystem* physics_system) {
     wait_for_streaming_jobs();
+    if (m_far_world_changes) {
+        m_far_world_changes->clear();
+    }
+
+    // Replacement chunks can have the same count and anchors as the settled world.
+    // Invalidate both activation's generation key and meshing's quiescence latch.
+    ++m_dirty_generation;
+    m_last_pass_drained = false;
+
+    for (const auto& [id, chunk] : m_streaming_state.chunks) {
+        (void)id;
+        chunk->invalidate_near_terrain_snapshot();
+        chunk->bind_water_changes(nullptr);
+    }
+    for (const auto& [id, parked] : m_parked) {
+        (void)id;
+        parked.chunk->bind_water_changes(nullptr);
+    }
+    m_water_changes->take(m_pending_water_changes);
+    m_pending_water_changes.clear();
 
     if (physics_system) {
+        physics_system->clear_simulation_collisions();
         for (const auto& [id, chunk] : m_streaming_state.chunks) {
             physics_system->remove_chunk_collision(id);
         }
     }
+    invalidate_renderable_chunks();
     m_streaming_state.chunks.clear();
+    m_parked.clear();
+    m_water_column_reservations.clear();
+    m_admitted_water_columns.clear();
+    m_water_columns_generated = 0;
+    m_parked_columns.clear();
+    m_durable_chunks.clear();
+    m_collision_columns.clear();
+    for (auto& sample : m_collision_samples) {
+        sample.valid = false;
+    }
+    m_digest_members.clear();
+    ++m_digest_membership_revision;
+    m_durable_read_failed = false;
+    m_evictions_suspended = false;
+    m_parked_bytes = 0;
+    m_parking_blocked_dirty = 0;
+    m_parking_deferred = 0;
+    m_persistence_save_requested = false;
+    m_deferred_generation_candidates = 0;
+    m_unadmitted_meshing_candidates = 0;
+    m_activation_index.clear();
+    m_water_mesh_borders.clear();
+    m_activation_plan_valid = false;
+    m_activation_has_run = false;
+    m_last_eviction_radius = -1;
     m_shadow_generation_dispatch_tick.clear();
     m_shadow_promotion_dispatch_tick.clear();
     LUMINUMBRA_CORE_INFO("World cleared.");
 }
 
 void SHIELD_WorldSystem::regenerate_all_chunks(PhysicsSystem* physics_system) {
+    if (m_durable_read_failed)
+        return;
     wait_for_streaming_jobs();
 
     LUMINUMBRA_CORE_INFO("Regenerating all active chunks...");
@@ -5423,12 +7571,17 @@ void SHIELD_WorldSystem::regenerate_all_chunks(PhysicsSystem* physics_system) {
     for (const auto& [id, chunk] : m_streaming_state.chunks) {
         coords_to_regenerate.push_back(chunk->get_coords());
     }
+    {
+        const Persistence::WorldSaveService::SaveOwnership ownership;
+        for (const auto& coords : coords_to_regenerate)
+            bump_far_lod_authority_revision(coords);
+    }
     clear_world(physics_system);
     dispatch_generation_jobs(coords_to_regenerate);
 }
 
 void SHIELD_WorldSystem::SetWaterSystem(WaterSystem* water_system) {
-    wait_for_meshing_jobs();
+    wait_for_admitted_streaming_jobs();
 
     m_water_system = water_system;
 }
@@ -5439,22 +7592,48 @@ IVec3 SHIELD_WorldSystem::world_to_chunk_coords(const Vec3& position) {
                  static_cast<int>(std::floor(position.z / CHUNK_SIZE_Z)));
 }
 
-void SHIELD_WorldSystem::wait_for_streaming_jobs() {
-    //  ( step 1): the SEQUENCED drain. Sim truth for LOD0
-    // promotions is generated on the promotion lane and published before its
-    // render mesh is dispatched (stage B) — and the whole two-stage pipeline
-    // still settles inside ONE call, so every per-tick observation point
-    // (availability digest, collision pass, water init, world_hash) sees
-    // exactly the same settled state per tick as the old fused pipeline.
+void SHIELD_WorldSystem::wait_for_admitted_streaming_jobs() {
+    // Fence every admitted lane and publish both promotion stages before a
+    // dependency can change. Budget-deferred descriptors hold no worker inputs
+    // or dependency pointers; full synchronous observations settle those below.
     wait_for_generation_jobs();
+    wait_for_hydro_prefetch_jobs();
     wait_for_meshing_jobs();   // publish any in-flight render meshes; frees the lanes
     wait_for_promotion_jobs(); // publish staged sim truth + dispatch stage B
     wait_for_meshing_jobs();   // publish stage-B render meshes — same call, same tick
-    if (promotion_pipeline_pending()) {
-        LUMINUMBRA_CORE_ERROR(
-            "wait_for_streaming_jobs: promotion pipeline still pending after the "
-            "sequenced drain — the activation queue same-tick settlement invariant is broken");
+}
+
+void SHIELD_WorldSystem::wait_for_streaming_jobs() {
+    wait_for_admitted_streaming_jobs();
+    // The finite scheduler prefix also owns requests not yet admitted under the
+    // 256 KiB snapshot bound. Each subpass consumes at least one descriptor;
+    // promotion stages settle before the next one. No world rescan or retries.
+    while (deferred_meshing_pending()) {
+        dispatch_deferred_meshing();
+        wait_for_admitted_streaming_jobs();
     }
+    // Observe publication after the fence, without another streaming/water
+    // update or a resident-world scan. Repeated barriers preserve the backlog.
+    m_streaming_telemetry_stats.last_queue_depth =
+        m_deferred_generation_candidates + m_unadmitted_meshing_candidates;
+    m_streaming_telemetry_stats.settled_queue_depth =
+        std::min(m_streaming_telemetry_stats.settled_queue_depth,
+                 m_streaming_telemetry_stats.last_queue_depth);
+    m_streaming_telemetry_stats.generation_batches = m_streaming_state.generation_batches.size();
+    m_streaming_telemetry_stats.meshing_batches = m_streaming_state.meshing_batches.size();
+    m_streaming_telemetry_stats.promotion_pending = promotion_pipeline_pending();
+    m_streaming_telemetry_stats.pending_lod_chunks = 0;
+}
+
+namespace {
+u64& AuthoritySnapshotResidentVisits() {
+    static thread_local u64 visits = 0;
+    return visits;
+}
+} // namespace
+
+u64 SHIELD_WorldSystem::authority_snapshot_resident_visits() const {
+    return AuthoritySnapshotResidentVisits();
 }
 
 std::vector<std::shared_ptr<Luminumbra::Chunk>>
@@ -5462,15 +7641,191 @@ SHIELD_WorldSystem::snapshot_streamed_chunks() const {
     std::vector<std::shared_ptr<Luminumbra::Chunk>> chunks;
     chunks.reserve(m_streaming_state.chunks.size());
     for (const auto& [id, chunk_ptr] : m_streaming_state.chunks) {
+        ++AuthoritySnapshotResidentVisits();
         (void)id;
         if (chunk_ptr) {
             chunks.push_back(chunk_ptr);
         }
     }
+    m_snapshot_copies.fetch_add(chunks.size(), std::memory_order_relaxed);
     return chunks;
 }
 
-void SHIELD_WorldSystem::bump_far_lod_authority_revision(const IVec3& chunk_coords) {
+bool SHIELD_WorldSystem::capture_resident_chunk_ids(std::vector<ChunkID>& ids,
+                                                    std::size_t maximum) const {
+    if (m_streaming_state.chunks.size() > maximum) {
+        return false;
+    }
+    std::vector<ChunkID> candidate;
+    candidate.reserve(m_streaming_state.chunks.size());
+    for (const auto& [id, chunk] : m_streaming_state.chunks) {
+        if (chunk) {
+            candidate.push_back(id);
+        }
+    }
+    std::sort(candidate.begin(), candidate.end());
+    ids = std::move(candidate);
+    return true;
+}
+
+void SHIELD_WorldSystem::update_collision_slab(const IVec3& coords,
+                                               const std::shared_ptr<Chunk>& source,
+                                               std::span<const bool> changed) const {
+    const auto key = World::ActivationResidencyIndex::column_key(coords.x, coords.z);
+    if (source && !source->has_terrain_authority()) {
+        // Generated SDF cannot affect collision. Only revisit a prior authority
+        // slab to retire its aggregate or clear its retryable invalid state.
+        const auto existing = m_collision_columns.find(key);
+        if (existing == m_collision_columns.end())
+            return;
+        const auto previous = existing->second.slabs.find(coords.y);
+        if (previous == existing->second.slabs.end() ||
+            (!previous->second.active && previous->second.valid))
+            return;
+    }
+    auto& column = m_collision_columns[key];
+    auto& slab = column.slabs[coords.y];
+    auto candidate = slab;
+    candidate.revision = ++column.revision;
+    constexpr std::size_t kSide = CHUNK_SIZE_X + 1;
+    constexpr std::size_t kVertical = CHUNK_SIZE_Y + 1;
+    // Generated replacements still retire the slab, but never validate or project SDF.
+    const bool has_sdf = source && source->has_terrain_authority() && !source->sdf_data.empty();
+    if (has_sdf && !column.samples)
+        column.samples = std::make_unique<CollisionColumnSamples>();
+    const bool partial = changed.size() == kCollisionSamples && slab.prepared && slab.valid;
+    candidate.active = source && source->has_terrain_authority() && has_sdf;
+    candidate.valid = !has_sdf || source->sdf_data.size() == kCollisionSamples * kVertical;
+    if (has_sdf && candidate.valid) {
+        // Admission validates the whole fixed 17^3 lattice; edits revisit only
+        // changed vertical sample columns (17 inputs each). Never trust partial SDF.
+        for (std::size_t index = 0; index < kCollisionSamples; ++index) {
+            if (partial && !changed[index])
+                continue;
+            const auto x = index % kSide;
+            const auto z = index / kSide;
+            for (std::size_t y = 0; y < kVertical; ++y) {
+                ++m_collision_sdf_samples;
+                candidate.valid &=
+                    std::isfinite(source->sdf_data[x + y * kSide + z * kSide * kVertical]);
+            }
+            candidate.surfaces[index] =
+                candidate.valid
+                    ? World::TerrainCollisionSurface(*source, x, z, &m_collision_sdf_samples)
+                    : 0;
+        }
+    }
+    // Only authority can seed partial edits. A generated retirement may be
+    // followed by further generated replacements whose projection is skipped.
+    const bool prepared = candidate.active && candidate.valid;
+    if (source && !source->has_terrain_authority())
+        candidate.valid = true;
+    // Malformed authority blocks publication; keep the last aggregate intact
+    // until a complete valid replacement or retirement is supplied.
+    column.invalid -= slab.valid ? 0u : 1u;
+    column.invalid += candidate.valid ? 0u : 1u;
+    if (!candidate.valid) {
+        slab.valid = false;
+        slab.prepared = false;
+        slab.revision = candidate.revision;
+        return;
+    }
+    if (candidate.active != slab.active) {
+        if (candidate.active) {
+            auto successor = column.runs.upper_bound(coords.y);
+            i32 first = coords.y;
+            i32 last = coords.y;
+            if (successor != column.runs.begin()) {
+                const auto predecessor = std::prev(successor);
+                if (predecessor->second + 1 == first) {
+                    first = predecessor->first;
+                    column.runs.erase(predecessor);
+                }
+            }
+            if (successor != column.runs.end() && successor->first == last + 1) {
+                last = successor->second;
+                column.runs.erase(successor);
+            }
+            column.runs.emplace(first, last);
+        } else {
+            auto run = column.runs.upper_bound(coords.y);
+            if (run != column.runs.begin()) {
+                --run;
+                const auto [first, last] = *run;
+                column.runs.erase(run);
+                if (first < coords.y)
+                    column.runs.emplace(first, coords.y - 1);
+                if (coords.y < last)
+                    column.runs.emplace(coords.y + 1, last);
+            }
+        }
+    }
+    const bool activation = candidate.active != slab.active;
+    candidate.prepared = prepared;
+    slab = candidate;
+    const float base = static_cast<float>(coords.y * CHUNK_SIZE_Y);
+    for (std::size_t index = 0; column.samples && index < kCollisionSamples; ++index) {
+        if (partial && !activation && !changed[index])
+            continue;
+        if (slab.active && slab.surfaces[index] > base &&
+            coords.y >= column.samples->owners[index]) {
+            column.samples->highest[index] = slab.surfaces[index];
+            column.samples->owners[index] = coords.y;
+        } else if (column.samples->owners[index] == coords.y) {
+            column.samples->highest[index] = -std::numeric_limits<float>::infinity();
+            column.samples->owners[index] = std::numeric_limits<i32>::min();
+            // Only losing the top solid sample searches downward. These are
+            // cached scalar projections, never SDF reads, bounded by lower slabs.
+            auto lower = column.slabs.lower_bound(coords.y);
+            while (lower != column.slabs.begin()) {
+                --lower;
+                const auto& previous = lower->second;
+                const float lower_base = static_cast<float>(lower->first * CHUNK_SIZE_Y);
+                if (previous.active && previous.surfaces[index] > lower_base) {
+                    column.samples->highest[index] = previous.surfaces[index];
+                    column.samples->owners[index] = lower->first;
+                    break;
+                }
+            }
+        }
+    }
+    if (!source)
+        column.slabs.erase(coords.y);
+}
+
+void SHIELD_WorldSystem::invalidate_collision_samples(const IVec3& coords,
+                                                      std::span<const bool> changed) {
+    // Owner publication only. Generation workers may bump region revisions, but
+    // cannot touch this owner-thread cache or its slab membership.
+    auto source = find_streamed_chunk(coords);
+    if (!source) {
+        const auto parked = m_parked.find(Chunk::calculate_id(coords));
+        if (parked != m_parked.end())
+            source = parked->second.chunk;
+    }
+    if ((source && source->has_terrain_authority()) ||
+        !m_durable_chunks.contains(Chunk::calculate_id(coords))) {
+        update_collision_slab(coords, source, changed);
+        const auto key = World::ActivationResidencyIndex::column_key(coords.x, coords.z);
+        const auto existing = m_collision_columns.find(key);
+        if (existing != m_collision_columns.end()) {
+            auto& column = existing->second;
+            column.pending.erase(coords.y);
+            if (column.slabs.empty() && column.pending.empty())
+                m_collision_columns.erase(existing);
+        }
+    } else {
+        m_collision_columns[World::ActivationResidencyIndex::column_key(coords.x, coords.z)]
+            .pending.insert(coords.y);
+    }
+    for (auto& sample : m_collision_samples) {
+        if (sample.x == coords.x && sample.z == coords.z)
+            sample.valid = false;
+    }
+}
+
+void SHIELD_WorldSystem::bump_far_lod_authority_revision(const IVec3& chunk_coords,
+                                                         bool terrain_changed) {
     const auto floor_div = [](int value, int divisor) {
         const int quotient = value / divisor;
         const int remainder = value % divisor;
@@ -5497,8 +7852,20 @@ void SHIELD_WorldSystem::bump_far_lod_authority_revision(const IVec3& chunk_coor
     else if (local_z == kChunksPerRegion - 1)
         affected_z[z_count++] = home_rz + 1;
 
+    // Serialize authority changes with the entire tile check/merge/publication.
+    // Take ownership before the region mutex, matching the durable-save path.
+    // Recursive ownership permits notification inside an existing session save;
+    // no jobs are dispatched or awaited while these locks are held.
+    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const auto terrain_revision = m_terrain_edit_revision.load(std::memory_order_relaxed);
+    if (terrain_changed && terrain_revision != std::numeric_limits<u64>::max()) {
+        m_terrain_edit_revision.store(terrain_revision + 1u, std::memory_order_release);
+    }
     const u64 revision = m_far_lod_authority_revision.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-    std::lock_guard<std::mutex> lock(m_far_lod_region_revision_mutex);
+    LUMIN_PROFILE_LOCK(std::lock_guard<std::mutex>,
+                       lock,
+                       m_far_lod_region_revision_mutex,
+                       "Far region revision lock wait");
     for (std::size_t z = 0; z < z_count; ++z) {
         for (std::size_t x = 0; x < x_count; ++x) {
             m_far_lod_region_revisions[{affected_x[x], affected_z[z]}] = revision;
@@ -5507,22 +7874,32 @@ void SHIELD_WorldSystem::bump_far_lod_authority_revision(const IVec3& chunk_coor
 }
 
 u64 SHIELD_WorldSystem::far_lod_region_authority_revision(i32 rx, i32 rz) const {
-    std::lock_guard<std::mutex> lock(m_far_lod_region_revision_mutex);
+    LUMIN_PROFILE_LOCK(std::lock_guard<std::mutex>,
+                       lock,
+                       m_far_lod_region_revision_mutex,
+                       "Far region revision lock wait");
     const auto found = m_far_lod_region_revisions.find({rx, rz});
     return found == m_far_lod_region_revisions.end() ? 0u : found->second;
 }
 
+void SHIELD_WorldSystem::notify_far_lod_authority_changed(const IVec3& chunk_coords) {
+    invalidate_collision_samples(chunk_coords);
+    ++m_collision_edit_revision;
+    if (const auto chunk = find_streamed_chunk(chunk_coords)) {
+        chunk->invalidate_near_terrain_snapshot();
+    }
+    bump_far_lod_authority_revision(chunk_coords);
+}
+
 void SHIELD_WorldSystem::notify_far_lod_authority_durable(const IVec3& chunk_coords) {
+    // This notification can run on a persistence thread and changes no SDF.
+    // Owner-thread inventory publication invalidates collision samples separately.
     bump_far_lod_authority_revision(chunk_coords);
 }
 
 std::shared_ptr<const FarLodSdfSnapshot>
 SHIELD_WorldSystem::capture_far_lod_sdf_snapshot(i32 rx, i32 rz) const {
     constexpr int kRegionChunkSpan = World::kFarLodRegionSizeMeters / CHUNK_SIZE_X;
-    constexpr std::size_t kFullSdfLatticeSize = static_cast<std::size_t>(CHUNK_SIZE_X + 1) *
-                                                static_cast<std::size_t>(CHUNK_SIZE_Y + 1) *
-                                                static_cast<std::size_t>(CHUNK_SIZE_Z + 1);
-
     const std::int64_t min_chunk_x64 = static_cast<std::int64_t>(rx) * kRegionChunkSpan - 1;
     const std::int64_t max_chunk_x64 =
         static_cast<std::int64_t>(rx) * kRegionChunkSpan + kRegionChunkSpan;
@@ -5543,31 +7920,53 @@ SHIELD_WorldSystem::capture_far_lod_sdf_snapshot(i32 rx, i32 rz) const {
     snapshot->params_hash = World::ComputeTerrainParamsHash(m_params, m_seed);
     snapshot->authority_revision = m_far_lod_authority_revision.load(std::memory_order_acquire);
     snapshot->region_authority_revision = far_lod_region_authority_revision(rx, rz);
-    snapshot->entries.reserve(m_streaming_state.chunks.size());
+    snapshot->min_chunk_coords = IVec2(min_chunk_x, min_chunk_z);
 
-    // This capture runs after the owner thread's normal streaming publication
-    // point. Copying here is the ownership boundary: workers receive only the
-    // owned value vectors below, never a Chunk or a borrowed vector span.
-    for (const auto& [id, chunk] : m_streaming_state.chunks) {
-        (void)id;
-        if (!chunk || chunk->sdf_data.size() != kFullSdfLatticeSize ||
-            (!chunk->material_data.empty() && chunk->material_data.size() != kFullSdfLatticeSize)) {
-            continue;
+    // Capture after streaming publication. Each chunk retains one immutable
+    // payload; overlapping regions and unchanged captures share those bytes.
+    const auto capture = [&](const std::shared_ptr<Chunk>& chunk) {
+        ++m_far_lod_capture_input_items;
+        // Generation writes live vectors while Loading. Only owner-thread
+        // publication makes those bytes eligible, even if a worker is finished.
+        if (!HasPublishedFarLodSdf(chunk.get())) {
+            return;
         }
-        const IVec3& coords = chunk->get_coords();
-        if (coords.x < min_chunk_x || coords.x > max_chunk_x || coords.z < min_chunk_z ||
-            coords.z > max_chunk_z) {
-            continue;
-        }
-
         FarLodSdfSnapshotEntry entry;
-        entry.coords = coords;
+        entry.coords = chunk->get_coords();
         entry.provenance = chunk->sdf_provenance();
         entry.voxel_revision = chunk->voxel_revision();
+        // Far tiles consume terrain, not the live water grid. Water-only
+        // ownership shares saved provenance, but its generated SDF is already
+        // reproducible. Only edited terrain must wait for a durable voxel save.
         entry.authority_durable = !chunk->is_voxel_data_dirty();
-        entry.sdf_data = chunk->sdf_data;
-        entry.material_data = chunk->material_data;
+        if (!chunk->has_terrain_authority()) {
+            entry.authority_durable = true;
+        }
+        entry.payload = chunk->capture_far_lod_sdf(snapshot->bytes_copied);
         snapshot->entries.push_back(std::move(entry));
+    };
+    // Fixed bound: 34 x 34 columns, with at most the packed-Y range per column.
+    // Visit only this region's participants; never copy or scan the resident maps.
+    // The final z/x/y sort preserves the full-scan output order for both sources.
+    const auto& columns = m_activation_index.columns();
+    for (int z = min_chunk_z; z <= max_chunk_z; ++z) {
+        for (int x = min_chunk_x; x <= max_chunk_x; ++x) {
+            const auto key = World::ActivationResidencyIndex::column_key(x, z);
+            const auto live = columns.find(key);
+            if (live != columns.end()) {
+                for (const auto& [id, chunk] : live->second.residents) {
+                    (void)id;
+                    capture(chunk);
+                }
+            }
+            const auto parked = m_parked_columns.find(key);
+            if (parked != m_parked_columns.end()) {
+                for (const auto& [id, chunk] : parked->second) {
+                    (void)id;
+                    capture(chunk);
+                }
+            }
+        }
     }
 
     std::sort(snapshot->entries.begin(),
@@ -5582,23 +7981,293 @@ SHIELD_WorldSystem::capture_far_lod_sdf_snapshot(i32 rx, i32 rz) const {
     return snapshot;
 }
 
-bool SHIELD_WorldSystem::is_far_lod_sdf_snapshot_current(const FarLodSdfSnapshot& snapshot) const {
+bool SHIELD_WorldSystem::is_far_lod_sdf_snapshot_current(const FarLodSdfSnapshot& snapshot,
+                                                         bool region_scoped) const {
+    if (m_durable_read_failed)
+        return false;
+    constexpr int kFootprintSpan = World::kFarLodRegionSizeMeters / CHUNK_SIZE_X + 2;
     if (snapshot.params_hash != World::ComputeTerrainParamsHash(m_params, m_seed) ||
-        snapshot.authority_revision !=
-            m_far_lod_authority_revision.load(std::memory_order_acquire)) {
+        snapshot.min_chunk_coords.x < Chunk::kPackedMinXz ||
+        snapshot.min_chunk_coords.y < Chunk::kPackedMinXz ||
+        static_cast<std::int64_t>(snapshot.min_chunk_coords.x) + kFootprintSpan - 1 >
+            Chunk::kPackedMaxXz ||
+        static_cast<std::int64_t>(snapshot.min_chunk_coords.y) + kFootprintSpan - 1 >
+            Chunk::kPackedMaxXz) {
+        return false;
+    }
+    if (region_scoped) {
+        constexpr int kRegionSpan = World::kFarLodRegionSizeMeters / CHUNK_SIZE_X;
+        const int home_x = snapshot.min_chunk_coords.x + 1;
+        const int home_z = snapshot.min_chunk_coords.y + 1;
+        if (home_x % kRegionSpan != 0 || home_z % kRegionSpan != 0 ||
+            snapshot.region_authority_revision !=
+                far_lod_region_authority_revision(home_x / kRegionSpan, home_z / kRegionSpan)) {
+            return false;
+        }
+    } else if (snapshot.authority_revision !=
+               m_far_lod_authority_revision.load(std::memory_order_acquire)) {
         return false;
     }
 
     // Eviction is safe because snapshot owns its bytes. A still-resident
     // chunk with a changed local revision/provenance, however, supersedes it.
+    std::size_t captured_resident_sdfs = 0;
     for (const FarLodSdfSnapshotEntry& entry : snapshot.entries) {
-        const auto current = find_streamed_chunk(entry.coords);
-        if (current && (current->voxel_revision() != entry.voxel_revision ||
+        const auto resident = find_streamed_chunk(entry.coords);
+        const auto parked = m_parked.find(Chunk::calculate_id(entry.coords));
+        const auto current =
+            resident ? resident : (parked != m_parked.end() ? parked->second.chunk : nullptr);
+        if (current && (!HasPublishedFarLodSdf(current.get()) ||
+                        current->voxel_revision() != entry.voxel_revision ||
                         current->sdf_provenance() != entry.provenance)) {
             return false;
         }
+        if (resident)
+            ++captured_resident_sdfs;
     }
-    return true;
+
+    // Count the complete footprint, including chunks absent or Loading at capture.
+    // Every captured resident was checked above, so an additional published SDF
+    // makes the counts differ. Evicted captures still own their immutable bytes.
+    // Fixed bound: 34 x 34 columns, each containing only packed-Y resident chunks;
+    // no allocation or whole-world scan, and constant work per resident item.
+    std::size_t published_sdfs = 0;
+    const auto& columns = m_activation_index.columns();
+    for (int dz = 0; dz < kFootprintSpan; ++dz) {
+        for (int dx = 0; dx < kFootprintSpan; ++dx) {
+            const auto column = columns.find(World::ActivationResidencyIndex::column_key(
+                snapshot.min_chunk_coords.x + dx, snapshot.min_chunk_coords.y + dz));
+            if (column == columns.end())
+                continue;
+            for (const auto& [id, chunk] : column->second.residents) {
+                (void)id;
+                if (HasPublishedFarLodSdf(chunk.get()))
+                    ++published_sdfs;
+            }
+        }
+    }
+    return published_sdfs == captured_resident_sdfs;
+}
+
+std::size_t SHIELD_WorldSystem::simulation_collision_projection_bytes() const {
+    std::size_t bytes = 0;
+    for (const auto& [key, column] : m_collision_columns) {
+        (void)key;
+        if (column.samples)
+            bytes += sizeof(CollisionColumnSamples);
+        bytes += column.slabs.size() * sizeof(CollisionSlab::surfaces);
+    }
+    return bytes;
+}
+
+bool SHIELD_WorldSystem::sample_simulation_collision(i32 chunk_x,
+                                                     i32 chunk_z,
+                                                     std::span<float> heights,
+                                                     std::span<const float> baseline) const {
+    constexpr std::size_t kSide = CHUNK_SIZE_X + 1;
+    static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z);
+    if (m_durable_read_failed || heights.size() != kSide * kSide ||
+        (!baseline.empty() && baseline.size() != heights.size()) || chunk_x < Chunk::kPackedMinXz ||
+        chunk_x > Chunk::kPackedMaxXz || chunk_z < Chunk::kPackedMinXz ||
+        chunk_z > Chunk::kPackedMaxXz) {
+        return false;
+    }
+    const auto aggregate =
+        m_collision_columns.find(World::ActivationResidencyIndex::column_key(chunk_x, chunk_z));
+    const u64 column_revision =
+        aggregate == m_collision_columns.end() ? 0 : aggregate->second.revision;
+    const auto generation = m_water_seed_terrain_generation.load(std::memory_order_acquire);
+    const auto slot = (static_cast<u32>(chunk_x) * 31u + static_cast<u32>(chunk_z) * 17u) %
+                      m_collision_samples.size();
+    // Probe the fixed 128 slots: colliding keys coexist while capacity allows.
+    // LRU replacement retains any stationary admitted working set of <=128 columns.
+    auto selected = slot;
+    for (std::size_t probe = 0; probe < m_collision_samples.size(); ++probe) {
+        const auto index = (slot + probe) % m_collision_samples.size();
+        const auto& entry = m_collision_samples[index];
+        if (entry.initialized && entry.x == chunk_x && entry.z == chunk_z) {
+            selected = index;
+            break;
+        }
+        const auto& oldest = m_collision_samples[selected];
+        if ((!entry.valid && oldest.valid) ||
+            (entry.valid == oldest.valid && entry.last_use < oldest.last_use)) {
+            selected = index;
+        }
+    }
+    if (m_collision_sample_clock == std::numeric_limits<u64>::max()) {
+        // Saturation changes replacement preference only, never sample validity.
+        for (auto& entry : m_collision_samples) {
+            entry.last_use = 0;
+        }
+        m_collision_sample_clock = 0;
+    }
+    auto& cached = m_collision_samples[selected];
+    cached.last_use = ++m_collision_sample_clock;
+    const bool reset_baseline = !cached.initialized || cached.x != chunk_x || cached.z != chunk_z ||
+                                cached.generation != generation ||
+                                generation == std::numeric_limits<u64>::max();
+    if (!cached.valid || cached.x != chunk_x || cached.z != chunk_z ||
+        cached.generation != generation || cached.column_revision != column_revision ||
+        generation == std::numeric_limits<u64>::max()) {
+        cached.valid = false;
+        cached.complete = false;
+        cached.saved = false;
+        cached.sdf = false;
+        cached.projected = false;
+        cached.x = chunk_x;
+        cached.z = chunk_z;
+        cached.generation = generation;
+        cached.column_revision = column_revision;
+    }
+    if (reset_baseline) {
+        cached.initialized = true;
+        // Only the centre is needed to locate committed authority's vertical layer.
+        ++m_collision_terrain_evaluations;
+        cached.centre =
+            GetTerrainHeightAt(static_cast<float>(chunk_x * CHUNK_SIZE_X + CHUNK_SIZE_X / 2),
+                               static_cast<float>(chunk_z * CHUNK_SIZE_Z + CHUNK_SIZE_Z / 2));
+    }
+    const float centre = cached.centre;
+    const double layer = std::floor(static_cast<double>(centre) / CHUNK_SIZE_Y);
+    if (!std::isfinite(layer) || layer < Chunk::kPackedMinY || layer > Chunk::kPackedMaxY) {
+        return false;
+    }
+    const IVec3 coords(chunk_x, static_cast<i32>(layer), chunk_z);
+    // Inspect live/parked authority without triggering synchronous saved reads.
+    auto chunk = find_streamed_chunk(coords);
+    if (!chunk) {
+        const auto parked = m_parked.find(Chunk::calculate_id(coords));
+        if (parked != m_parked.end()) {
+            chunk = parked->second.chunk;
+        }
+    }
+    const bool expected = m_durable_chunks.contains(Chunk::calculate_id(coords));
+    const bool resident_terrain = chunk && chunk->has_terrain_authority();
+    if (expected && !resident_terrain) {
+        if (cached.valid && cached.complete && cached.saved) {
+            std::copy(cached.heights.begin(), cached.heights.end(), heights.begin());
+            return true;
+        }
+        // A render or water-only placeholder cannot mask committed terrain.
+        chunk = read_committed_chunk(coords);
+    }
+    if (m_durable_read_failed || (expected && (!chunk || !chunk->has_simulation_authority()))) {
+        // A required committed record needs known authority metadata.
+        return false;
+    }
+    if (chunk && chunk->has_terrain_authority()) {
+        if (chunk->heightmap_data.size() != heights.size()) {
+            return false;
+        }
+        std::copy(chunk->heightmap_data.begin(), chunk->heightmap_data.end(), heights.begin());
+    } else {
+        if (!cached.complete) {
+            // Scalar/grid parity is pinned by terrain tests. A miss visits at most
+            // the 17x17 lattice; the already sampled centre is reused.
+            for (int z = 0; z <= CHUNK_SIZE_Z; ++z) {
+                for (int x = 0; x <= CHUNK_SIZE_X; ++x) {
+                    const auto index =
+                        static_cast<std::size_t>(z) * kSide + static_cast<std::size_t>(x);
+                    if (x == CHUNK_SIZE_X / 2 && z == CHUNK_SIZE_Z / 2) {
+                        cached.heights[index] = centre;
+                    } else {
+                        ++m_collision_terrain_evaluations;
+                        cached.heights[index] =
+                            GetTerrainHeightAt(static_cast<float>(chunk_x * CHUNK_SIZE_X + x),
+                                               static_cast<float>(chunk_z * CHUNK_SIZE_Z + z));
+                    }
+                }
+            }
+        }
+        std::copy(cached.heights.begin(), cached.heights.end(), heights.begin());
+    }
+    if (!baseline.empty())
+        std::copy(baseline.begin(), baseline.end(), heights.begin());
+    if (cached.valid && cached.complete && cached.sdf) {
+        std::copy(cached.heights.begin(), cached.heights.end(), heights.begin());
+    } else if (!cached.projected) {
+        const auto column_key = World::ActivationResidencyIndex::column_key(chunk_x, chunk_z);
+        const auto found_column = m_collision_columns.find(column_key);
+        if (found_column != m_collision_columns.end()) {
+            auto& column = found_column->second;
+            // Only newly inventoried or replaced saved slabs need resolution.
+            // Admission and edits already maintain resident scalar projections.
+            while (!column.pending.empty()) {
+                const i32 slab_y = *column.pending.begin();
+                const IVec3 layer_coords(chunk_x, slab_y, chunk_z);
+                // The baseline read already resolved this slab, including a
+                // validated water-only fallback. Never ask the loader twice.
+                auto authority = slab_y == coords.y ? chunk : find_streamed_chunk(layer_coords);
+                if (!authority) {
+                    const auto parked = m_parked.find(Chunk::calculate_id(layer_coords));
+                    if (parked != m_parked.end())
+                        authority = parked->second.chunk;
+                }
+                const bool layer_expected =
+                    m_durable_chunks.contains(Chunk::calculate_id(layer_coords));
+                if (slab_y != coords.y && layer_expected &&
+                    (!authority || !authority->has_terrain_authority()))
+                    authority = read_committed_chunk(layer_coords);
+                if (m_durable_read_failed ||
+                    (layer_expected && (!authority || !authority->has_simulation_authority())))
+                    return false;
+                update_collision_slab(layer_coords, authority);
+                // A partial/nonfinite SDF is retryable authority. Keep its
+                // membership pending so a corrected record can replace it.
+                const auto projected = column.slabs.find(slab_y);
+                if (projected != column.slabs.end() && !projected->second.valid)
+                    return false;
+                column.pending.erase(slab_y);
+            }
+            if (column.invalid != 0)
+                return false;
+            cached.sdf = !column.runs.empty();
+            // At most 289 samples and one logarithmic run lookup per sample.
+            // Contiguous slabs clear a baseline down to their lowest base; the
+            // highest solid sample then overlays it, exactly as descending slabs.
+            for (std::size_t index = 0; index < heights.size(); ++index) {
+                auto& height = heights[index];
+                if (!std::isfinite(height))
+                    return false;
+                const double baseline_layer =
+                    std::floor(static_cast<double>(height) / CHUNK_SIZE_Y);
+                if (baseline_layer >= Chunk::kPackedMinY &&
+                    baseline_layer <= static_cast<double>(Chunk::kPackedMaxY) + 1) {
+                    auto run = column.runs.upper_bound(static_cast<i32>(baseline_layer));
+                    if (run != column.runs.begin()) {
+                        --run;
+                        if (height <= static_cast<float>((run->second + 1) * CHUNK_SIZE_Y))
+                            height = static_cast<float>(run->first * CHUNK_SIZE_Y);
+                    }
+                }
+                if (column.samples)
+                    height = std::max(height, column.samples->highest[index]);
+            }
+        }
+        if (cached.sdf) {
+            std::copy(heights.begin(), heights.end(), cached.heights.begin());
+            cached.complete = true;
+        }
+        // Water-only and legacy empty-SDF inventories also finish this scan once.
+        cached.projected = true;
+    }
+    const bool valid = std::all_of(heights.begin(), heights.end(), [](float height) {
+        constexpr float kMinHeight = static_cast<float>(Chunk::kPackedMinY) * CHUNK_SIZE_Y;
+        constexpr float kMaxHeight = (static_cast<float>(Chunk::kPackedMaxY) + 1) * CHUNK_SIZE_Y;
+        return std::isfinite(height) && height >= kMinHeight && height < kMaxHeight;
+    });
+    cached.valid = valid;
+    if (aggregate != m_collision_columns.end())
+        cached.column_revision = aggregate->second.revision;
+    if (valid && expected && !resident_terrain) {
+        std::copy(heights.begin(), heights.end(), cached.heights.begin());
+        cached.saved = true;
+        cached.complete = true;
+    } else if (valid && !(chunk && chunk->has_terrain_authority())) {
+        cached.complete = true;
+    }
+    return valid;
 }
 
 std::shared_ptr<Luminumbra::Chunk>
@@ -5607,23 +8276,989 @@ SHIELD_WorldSystem::find_streamed_chunk(const IVec3& coords) const {
     return it != m_streaming_state.chunks.end() ? it->second : nullptr;
 }
 
+SHIELD_WorldSystem::ParkingStatus SHIELD_WorldSystem::parking_status() const {
+    ParkingStatus status;
+    status.parked_count = m_parked.size();
+    status.parked_bytes = m_parked_bytes;
+    status.blocked_dirty = m_parking_blocked_dirty;
+    status.save_requested = m_persistence_save_requested;
+    for (const auto& [id, parked] : m_parked) {
+        (void)id;
+        if (status.oldest_parked_tick < 0 ||
+            (parked.tick >= 0 && parked.tick < status.oldest_parked_tick)) {
+            status.oldest_parked_tick = parked.tick;
+        }
+    }
+    return status;
+}
+
+std::shared_ptr<Luminumbra::Chunk>
+SHIELD_WorldSystem::find_authoritative_chunk(const IVec3& coords) const {
+    const ChunkID id = Chunk::calculate_id(coords);
+    const auto it = m_streaming_state.chunks.find(id);
+    if (it != m_streaming_state.chunks.end()) {
+        return it->second;
+    }
+    const auto parked = m_parked.find(id);
+    return parked != m_parked.end() ? parked->second.chunk : read_committed_chunk(coords);
+}
+
+std::shared_ptr<Chunk> SHIELD_WorldSystem::inspect_water_column(const IVec3& coords) const {
+    if (!m_durable_residency || !m_water_system || coords.y != 0 ||
+        coords.x < Chunk::kPackedMinXz || coords.x > Chunk::kPackedMaxXz ||
+        coords.z < Chunk::kPackedMinXz || coords.z > Chunk::kPackedMaxXz || m_durable_read_failed) {
+        throw std::invalid_argument("Regional water column inspection refused");
+    }
+    const auto id = Chunk::calculate_id(coords);
+    const auto live = m_streaming_state.chunks.find(id);
+    const auto parked = m_parked.find(id);
+    const auto chunk = live != m_streaming_state.chunks.end() ? live->second
+                       : parked != m_parked.end()             ? parked->second.chunk
+                                                              : nullptr;
+    // Loading arrays belong to a worker. An admitted or authority-bearing owner
+    // refuses before its storage is read or replaced. A bare generation
+    // placeholder has no simulation meaning: committed authority, else regional
+    // generation, supersedes it, so streaming readiness never changes the result.
+    if (chunk && chunk->get_state() == ChunkState::Loading) {
+        if (m_admitted_water_columns.contains(id) || chunk->needs_authority()) {
+            throw std::invalid_argument("Regional water column is still loading");
+        }
+    } else if (chunk && (m_admitted_water_columns.contains(id) || chunk->needs_authority())) {
+        return chunk;
+    }
+    auto committed = read_committed_chunk(coords);
+    // The loader has completed and its populated storage belongs to the owner.
+    // Match streamed adoption: saved generation output must not remain Loading.
+    if (committed && committed->get_state() == ChunkState::Loading) {
+        committed->set_state(ChunkState::Idle);
+    }
+    return committed;
+}
+
+void SHIELD_WorldSystem::migrate_restored_water_column(const std::shared_ptr<Chunk>& chunk) {
+    if (m_water_system) {
+        // Owner-thread, exactly one restored column (at most a 32x32 water grid).
+        // Migration preserves sleep and never seeds a column without water sim.
+        const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> restored{
+            {chunk->get_id(), chunk}};
+        m_water_system->MigrateChunksToSimResolution(restored);
+    }
+}
+
+std::size_t SHIELD_WorldSystem::water_column_capacity() const {
+    return m_parked_bytes_limit == 0
+               ? kMaxWaterReservations
+               : std::min(kMaxWaterReservations,
+                          m_parked_bytes_limit / kWaterColumnReservationBytes);
+}
+
+std::size_t
+SHIELD_WorldSystem::water_column_reservation_headroom(std::span<const ChunkID> required) const {
+    if (required.size() > RegionalWater::kMaxSimulationColumns ||
+        !std::is_sorted(required.begin(), required.end()) ||
+        std::adjacent_find(required.begin(), required.end()) != required.end()) {
+        throw std::invalid_argument("Regional water required reservation set refused");
+    }
+    const auto capacity = water_column_capacity();
+    auto remaining = capacity - std::min(capacity, m_water_column_reservations.size());
+    for (const auto id : required) {
+        if (!has_water_column_reservation(id) && remaining > 0) {
+            --remaining;
+        }
+    }
+    return remaining;
+}
+
+bool SHIELD_WorldSystem::has_water_column_reservation(ChunkID id) const {
+    return m_water_column_reservations.contains(id);
+}
+
+bool SHIELD_WorldSystem::reserve_water_columns(std::span<const ChunkID> ids) {
+    static_assert(kMaxWaterReservations >= RegionalWater::kMaxSimulationColumns);
+    if (ids.size() > RegionalWater::kMaxSimulationColumns) {
+        throw std::invalid_argument("Regional water reservation cap exceeded");
+    }
+    if (ids.empty()) {
+        return true;
+    }
+    const auto limit = water_column_capacity();
+    std::set<ChunkID> additions;
+    for (const auto id : ids) {
+        const auto coords = Chunk::decode_id(id);
+        if (coords.y != 0 || Chunk::calculate_id(coords) != id) {
+            throw std::invalid_argument("Invalid regional water reservation identity");
+        }
+        if (!m_water_column_reservations.contains(id)) {
+            additions.insert(id);
+        }
+    }
+    // Lowering the limit cannot revoke existing owners. Only new reservations
+    // compete for capacity, equally on resident and absent paths.
+    if (additions.empty()) {
+        return true;
+    }
+    if (m_water_column_reservations.size() > limit ||
+        additions.size() > limit - m_water_column_reservations.size()) {
+        m_persistence_save_requested = true;
+        return false;
+    }
+    // Nodes are allocated privately before publishing any reservation.
+    m_water_column_reservations.merge(additions);
+    return true;
+}
+
+void SHIELD_WorldSystem::note_persistence_outcome(bool ok) {
+    if (m_evictions_suspended != !ok) {
+        m_evictions_suspended = !ok;
+        ++m_dirty_generation;
+    }
+    if (!ok) {
+        return;
+    }
+    // A save boundary may release only clean, committed reservations. A chunk
+    // modified during serialization retains its reservation on both residency paths.
+    for (auto it = m_water_column_reservations.begin(); it != m_water_column_reservations.end();) {
+        const auto live = m_streaming_state.chunks.find(*it);
+        const auto parked = m_parked.find(*it);
+        const auto chunk = live != m_streaming_state.chunks.end() ? live->second
+                           : parked != m_parked.end()             ? parked->second.chunk
+                                                                  : nullptr;
+        if (m_durable_chunks.contains(*it) &&
+            (!chunk || (chunk->get_state() != ChunkState::Loading &&
+                        !chunk->is_voxel_data_dirty() && !chunk->is_water_state_dirty()))) {
+            it = m_water_column_reservations.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coords) {
+    // Validate identity without inspecting residency or committed payloads.
+    if (coords.y != 0 || coords.x < Chunk::kPackedMinXz || coords.x > Chunk::kPackedMaxXz ||
+        coords.z < Chunk::kPackedMinXz || coords.z > Chunk::kPackedMaxXz) {
+        throw std::invalid_argument("Regional water column identity refused");
+    }
+    const auto id = Chunk::calculate_id(coords);
+    const bool previously_reserved = m_water_column_reservations.contains(id);
+    const std::array ids{id};
+    if (!reserve_water_columns(ids)) {
+        return nullptr;
+    }
+    struct ReservationRollback {
+        std::set<ChunkID>& reservations;
+        ChunkID id;
+        bool keep;
+        ~ReservationRollback() {
+            if (!keep) {
+                reservations.erase(id);
+            }
+        }
+    } reservation{m_water_column_reservations, id, previously_reserved};
+    auto chunk = inspect_water_column(coords);
+    if (m_durable_read_failed) {
+        throw std::invalid_argument("Regional water committed column unavailable");
+    }
+    const auto live = m_streaming_state.chunks.find(id);
+    const auto parked = m_parked.find(id);
+    const auto cached = live != m_streaming_state.chunks.end() ? live->second
+                        : parked != m_parked.end()             ? parked->second.chunk
+                                                               : nullptr;
+    if (!chunk && cached && cached->get_state() != ChunkState::Loading) {
+        chunk = cached;
+    }
+    if (chunk && chunk->has_water_authority()) {
+        if (!Persistence::HasValidWaterColumnState(*chunk)) {
+            throw std::invalid_argument("Incomplete regional water column authority");
+        }
+    }
+    if (chunk && !chunk->has_water_authority() &&
+        (chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited ||
+         chunk->is_water_state_dirty() || chunk->water_revision() != 0)) {
+        throw std::invalid_argument("Regional water column requires legacy migration");
+    }
+    // Revalidate claimed state, but never replace a handle already admitted to
+    // the executor, even before its first simulation step publishes authority.
+    if (chunk && chunk == cached &&
+        (m_admitted_water_columns.contains(id) || chunk->has_water_authority())) {
+        reservation.keep = true;
+        return chunk;
+    }
+    const bool saved_without_water =
+        chunk && m_durable_chunks.contains(id) && !chunk->has_water_sim.load();
+    const bool restored = chunk && (chunk->has_water_authority() || saved_without_water);
+    const bool pristine =
+        chunk && chunk == cached && !chunk->has_water_sim.load() && chunk->water_revision() == 0 &&
+        chunk->current_water_resolution.load() == 8 && !chunk->is_water_sleeping.load() &&
+        chunk->ticks_below_threshold == 0 && chunk->water_mesh_dirty_ticks == 0 &&
+        std::bit_cast<u32>(chunk->max_water_delta_last_tick) == 0 &&
+        chunk->sdf_data.size() == kFullSdfLattice &&
+        chunk->heightmap_data.size() == kHeightmapCells && chunk->water_depth_mm.empty() &&
+        chunk->water_bed_mm.empty() && chunk->water_edge_flux.empty() &&
+        chunk->water_level_data.empty() && chunk->water_flow_data.empty() &&
+        chunk->water_sim_terrain_height.empty() && chunk->water_rest_level.empty() &&
+        chunk->water_src_mm.empty();
+    const bool generate = !restored && !pristine;
+    if (m_admitted_water_columns.size() >= RegionalWater::kMaxSimulationColumns) {
+        throw std::invalid_argument("Regional water admission cap exceeded");
+    }
+
+    const Persistence::WorldSaveService::SaveOwnership ownership;
+    const auto previous_bytes = parked == m_parked.end() ? 0 : parked->second.bytes;
+    const auto retained_bytes = m_parked_bytes - previous_bytes;
+    // Reserve the largest 32x32 grid and source scratch (40 KiB), plus full
+    // terrain including optional structure materials, BEFORE terrain generation.
+    constexpr std::size_t water_bytes =
+        std::size_t{32} * 32 * (5 * sizeof(std::int32_t) + 3 * sizeof(float) + sizeof(Vec2));
+    constexpr std::size_t terrain_bytes =
+        kFullSdfLattice * (sizeof(float) + sizeof(u8)) + kHeightmapCells * sizeof(float);
+    const auto present_bytes = generate ? terrain_bytes : chunk->estimated_sim_bytes();
+    if (present_bytes > std::numeric_limits<std::size_t>::max() - water_bytes) {
+        throw std::length_error("Regional water column storage size overflow");
+    }
+    auto bytes = present_bytes + water_bytes;
+    if (bytes > std::numeric_limits<std::size_t>::max() - retained_bytes) {
+        throw std::length_error("Regional water column storage size overflow");
+    }
+    if (live == m_streaming_state.chunks.end() &&
+        ((parked == m_parked.end() && m_parked.size() >= World::kMaxParkedChunks) ||
+         (m_parked_bytes_limit > 0 && (retained_bytes > m_parked_bytes_limit ||
+                                       bytes > m_parked_bytes_limit - retained_bytes)))) {
+        m_persistence_save_requested = true;
+        return nullptr;
+    }
+    if (generate) {
+        chunk = std::make_shared<Chunk>(coords);
+        const auto scope = acquire_worldgen_sample_scope();
+        GenerateChunkData(*chunk);
+        ++m_water_columns_generated;
+        chunk->set_state(ChunkState::Idle);
+        // The preflight includes optional materials; charge only generated
+        // storage plus the bounded future water grid when parking the result.
+        const auto generated_bytes = chunk->estimated_sim_bytes();
+        if (generated_bytes > std::numeric_limits<std::size_t>::max() - water_bytes) {
+            throw std::length_error("Regional water column storage size overflow");
+        }
+        bytes = generated_bytes + water_bytes;
+        // Admission leaves water unseeded and unclaimed for the regional executor.
+    } else if (restored) {
+        migrate_restored_water_column(chunk);
+    }
+    m_admitted_water_columns.insert(id);
+    if (chunk == cached && live != m_streaming_state.chunks.end()) {
+        reservation.keep = true;
+        return chunk;
+    }
+    if (live != m_streaming_state.chunks.end()) {
+        live->second->invalidate_near_terrain_snapshot();
+        m_activation_index.erase(*live->second);
+        invalidate_column_water_mesh(*live->second);
+        note_digest_chunk(live->second, false, false);
+        live->second = chunk;
+        // The replacement can change the column's water source for every owner.
+        m_activation_index.insert(chunk);
+        invalidate_column_water_mesh(*chunk);
+        m_activation_index.content_changed(coords);
+        note_digest_chunk(chunk, false, true);
+        invalidate_renderable_chunks();
+        ++m_dirty_generation;
+    } else {
+        chunk->normalize_for_park();
+        if (parked != m_parked.end()) {
+            note_digest_chunk(parked->second.chunk, true, false);
+        }
+        m_parked.insert_or_assign(id, ParkedChunk{chunk, bytes, m_persistence_tick});
+        note_digest_chunk(chunk, true, true);
+        m_parked_bytes = retained_bytes + bytes;
+    }
+    invalidate_collision_samples(coords);
+    reservation.keep = true;
+    return chunk;
+}
+
+void SHIELD_WorldSystem::discard_unclaimed_water_columns(
+    std::span<const std::shared_ptr<Chunk>> candidates, std::span<const ChunkID> reservations) {
+    if (candidates.size() > RegionalWater::kMaxSimulationColumns ||
+        reservations.size() > RegionalWater::kMaxSimulationColumns) {
+        throw std::invalid_argument("Regional water candidate cleanup cap exceeded");
+    }
+    const Persistence::WorldSaveService::SaveOwnership ownership;
+    for (const auto& chunk : candidates) {
+        const auto parked = chunk ? m_parked.find(chunk->get_id()) : m_parked.end();
+        const auto live =
+            chunk ? m_streaming_state.chunks.find(chunk->get_id()) : m_streaming_state.chunks.end();
+        // Verify retained identity before touching storage that a worker may own.
+        const bool retained =
+            chunk && ((parked != m_parked.end() && parked->second.chunk == chunk) ||
+                      (live != m_streaming_state.chunks.end() && live->second == chunk));
+        if (!retained || chunk->get_state() == ChunkState::Loading) {
+            continue;
+        }
+        if (chunk->needs_authority()) {
+            // Published authority retains identity without this marker.
+            m_admitted_water_columns.erase(chunk->get_id());
+        }
+        // Never erase a claimed owner. An initialized but not yet published
+        // candidate still needs admission.
+        if (chunk->needs_authority() || chunk->has_water_sim.load() ||
+            chunk->water_revision() != 0) {
+            continue;
+        }
+        // A live unclaimed admission keeps its marker until the chunk leaves
+        // residency, so a later inspection cannot decode a committed record over
+        // the canonical live handle.
+        if (parked == m_parked.end() || parked->second.chunk != chunk) {
+            continue;
+        }
+        m_water_column_reservations.erase(chunk->get_id());
+        m_admitted_water_columns.erase(chunk->get_id());
+        m_parked_bytes -= parked->second.bytes;
+        note_digest_chunk(chunk, true, false);
+        m_parked.erase(parked);
+        invalidate_collision_samples(chunk->get_coords());
+    }
+    // Resolution can fail before returning a handle. Inspect only retained owners,
+    // never worker arrays, disk records or terrain, for at most
+    // RegionalWater::kMaxSimulationColumns reservations.
+    for (const auto id : reservations) {
+        const auto live = m_streaming_state.chunks.find(id);
+        const auto parked = m_parked.find(id);
+        const auto chunk = live != m_streaming_state.chunks.end() ? live->second
+                           : parked != m_parked.end()             ? parked->second.chunk
+                                                                  : nullptr;
+        // A retained live, loading or unclaimed owner still consumes capacity.
+        // Only retirement or a clean committed save may release its reservation.
+        if (!chunk) {
+            m_water_column_reservations.erase(id);
+        }
+    }
+}
+
+std::shared_ptr<Chunk> SHIELD_WorldSystem::read_committed_chunk(const IVec3& coords,
+                                                                bool prepare_water) const {
+    if (!m_durable_residency || !m_durable_chunks.contains(Chunk::calculate_id(coords)) ||
+        m_durable_read_failed)
+        return nullptr;
+    try {
+        if (!m_durable_chunk_loader)
+            throw std::runtime_error("durable chunk loader unavailable");
+        std::shared_ptr<Chunk> chunk;
+        // Admission and fault publication stay on the owner. Loading and derived
+        // preparation share one worker; waiting keeps restoration ahead of simulation edits.
+        RunWorkerBoundary(m_job_system, "committed-chunk-read", [&] {
+            chunk = m_durable_chunk_loader(coords);
+            if (!chunk || chunk->get_id() != Chunk::calculate_id(coords) ||
+                chunk->get_coords() != coords ||
+                (chunk->sdf_data.empty() && chunk->heightmap_data.empty() &&
+                 !(coords.y == 0 && chunk->has_water_authority() &&
+                   Persistence::HasValidWaterColumnState(*chunk))))
+                throw std::runtime_error(
+                    "expected durable chunk is missing, empty or has wrong identity");
+            if (prepare_water) {
+                // The loader's result is private until this boundary returns. Never
+                // trust an external payload, even if world-local generation keys match.
+                chunk->stage_water_seed_inputs({});
+                const auto scope = acquire_worldgen_sample_scope();
+                if (const auto inputs = request_water_seed_inputs(*chunk)) {
+                    ComputeHighWaterSeedInputs(*inputs, coords, *this);
+                }
+            }
+        });
+        return chunk;
+    } catch (const std::exception& error) {
+        m_durable_read_failed = true;
+        if (m_durable_chunk_fault)
+            m_durable_chunk_fault(error.what());
+        return nullptr;
+    }
+}
+
+std::vector<std::shared_ptr<Luminumbra::Chunk>> SHIELD_WorldSystem::snapshot_parked_chunks() const {
+    std::vector<std::pair<ChunkID, std::shared_ptr<Luminumbra::Chunk>>> ordered;
+    ordered.reserve(m_parked.size());
+    for (const auto& [id, parked] : m_parked) {
+        if (parked.chunk) {
+            ordered.emplace_back(id, parked.chunk);
+        }
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.first < rhs.first;
+    });
+    std::vector<std::shared_ptr<Luminumbra::Chunk>> chunks;
+    chunks.reserve(ordered.size());
+    for (auto& entry : ordered) {
+        chunks.push_back(std::move(entry.second));
+    }
+    return chunks;
+}
+
+std::vector<std::shared_ptr<Luminumbra::Chunk>>
+SHIELD_WorldSystem::snapshot_authoritative_chunks() const {
+    std::vector<std::shared_ptr<Luminumbra::Chunk>> chunks = snapshot_streamed_chunks();
+    if (!m_parked.empty()) {
+        std::vector<std::shared_ptr<Luminumbra::Chunk>> parked = snapshot_parked_chunks();
+        chunks.insert(chunks.end(), parked.begin(), parked.end());
+    }
+    return chunks;
+}
+
+void SHIELD_WorldSystem::set_durable_chunk_loader(
+    std::function<std::shared_ptr<Chunk>(const IVec3&)> loader,
+    std::function<void(std::string)> fault) {
+    for (auto& sample : m_collision_samples) {
+        sample.valid = false;
+    }
+    for (const auto& [id, coords] : m_durable_chunks) {
+        auto source = find_streamed_chunk(coords);
+        if (!source) {
+            const auto parked = m_parked.find(id);
+            if (parked != m_parked.end())
+                source = parked->second.chunk;
+        }
+        const auto key = World::ActivationResidencyIndex::column_key(coords.x, coords.z);
+        if (source && source->has_terrain_authority() &&
+            source->get_state() != ChunkState::Loading) {
+            update_collision_slab(coords, source);
+            m_collision_columns.at(key).pending.erase(coords.y);
+        } else {
+            m_collision_columns[key].pending.insert(coords.y);
+        }
+    }
+    m_durable_chunk_loader = std::move(loader);
+    m_durable_chunk_fault = std::move(fault);
+}
+
+u64 SHIELD_WorldSystem::digest_region_id(i32 rx, i32 rz) {
+    return (static_cast<u64>(static_cast<u32>(rx)) << 32u) | static_cast<u32>(rz);
+}
+
+void SHIELD_WorldSystem::set_durable_residency(bool on) {
+    if (m_durable_residency == on)
+        return;
+    wait_for_streaming_jobs();
+    m_durable_residency = on;
+    for (auto& sample : m_collision_samples) {
+        sample.valid = false;
+    }
+    m_digest_members.clear();
+    ++m_digest_membership_revision;
+    // A mode transition inventories each existing item once. Ordinary flag-off
+    // streaming never allocates or maintains the regional membership index.
+    for (const auto& [id, chunk] : m_streaming_state.chunks) {
+        (void)id;
+        chunk->bind_water_changes(m_water_changes);
+        note_digest_chunk(chunk, false, true);
+    }
+    for (const auto& [id, parked] : m_parked) {
+        (void)id;
+        parked.chunk->bind_water_changes(m_water_changes);
+        note_digest_chunk(parked.chunk, true, true);
+    }
+    if (!on)
+        return;
+    for (const auto& [id, coords] : m_durable_chunks) {
+        int rx = 0, rz = 0;
+        Persistence::WorldSaveService::region_coords_for_chunk(coords, rx, rz);
+        m_digest_members[digest_region_id(rx, rz)].durable.emplace(id, coords);
+    }
+}
+
+bool SHIELD_WorldSystem::set_far_world_authority_changes(
+    std::shared_ptr<World::FarWorldAuthorityChanges> changes) {
+    wait_for_streaming_jobs();
+    if (changes == m_far_world_changes) {
+        return true;
+    }
+    if (changes) {
+        const auto limit = changes->record_limit();
+        if (m_streaming_state.chunks.size() > limit ||
+            m_parked.size() > limit - m_streaming_state.chunks.size()) {
+            return false;
+        }
+    }
+    if (m_far_world_changes) {
+        m_far_world_changes->clear();
+    }
+    m_far_world_changes = std::move(changes);
+    if (!m_far_world_changes) {
+        return true;
+    }
+    // One bounded inventory at attachment; ticks consume only typed changes.
+    for (const auto& [id, chunk] : m_streaming_state.chunks) {
+        (void)id;
+        m_far_world_changes->membership(chunk, false, true);
+    }
+    for (const auto& [id, parked] : m_parked) {
+        (void)id;
+        m_far_world_changes->membership(parked.chunk, true, true);
+    }
+    return true;
+}
+
+void SHIELD_WorldSystem::note_digest_chunk(const std::shared_ptr<Chunk>& chunk,
+                                           bool parked,
+                                           bool present) {
+    if (!chunk)
+        return;
+    if (parked) {
+        const auto coords = chunk->get_coords();
+        const auto key = World::ActivationResidencyIndex::column_key(coords.x, coords.z);
+        if (present) {
+            m_parked_columns[key].insert_or_assign(chunk->get_id(), chunk);
+        } else {
+            const auto column = m_parked_columns.find(key);
+            if (column != m_parked_columns.end()) {
+                column->second.erase(chunk->get_id());
+                if (column->second.empty()) {
+                    m_parked_columns.erase(column);
+                }
+            }
+        }
+    }
+    if (m_far_world_changes) {
+        m_far_world_changes->membership(chunk, parked, present);
+    }
+    // Every resident chunk reports water changes, so ownership promotion visits only the chunks
+    // that changed. The regional membership index below stays durable-residency only.
+    if (present)
+        chunk->bind_water_changes(m_water_changes);
+    if (!m_durable_residency)
+        return;
+    int rx = 0, rz = 0;
+    Persistence::WorldSaveService::region_coords_for_chunk(chunk->get_coords(), rx, rz);
+    const auto key = digest_region_id(rx, rz);
+    auto region = m_digest_members.find(key);
+    if (present) {
+        auto& members = m_digest_members[key];
+        auto& chunks = parked ? members.parked : members.live;
+        const auto existing = chunks.find(chunk->get_id());
+        if (existing != chunks.end() && existing->second == chunk)
+            return;
+        chunks.insert_or_assign(chunk->get_id(), chunk);
+    } else if (region != m_digest_members.end()) {
+        auto& chunks = parked ? region->second.parked : region->second.live;
+        if (chunks.erase(chunk->get_id()) == 0)
+            return;
+        const auto live = region->second.live.find(chunk->get_id());
+        const auto parked_chunk = region->second.parked.find(chunk->get_id());
+        if ((live == region->second.live.end() || live->second != chunk) &&
+            (parked_chunk == region->second.parked.end() || parked_chunk->second != chunk))
+            chunk->bind_water_changes(nullptr);
+        if (region->second.live.empty() && region->second.parked.empty() &&
+            region->second.durable.empty())
+            m_digest_members.erase(region);
+    } else {
+        return;
+    }
+    ++m_digest_membership_revision;
+}
+
+Persistence::RegionDigestInputs SHIELD_WorldSystem::region_digest_inputs(i32 rx, i32 rz) const {
+    Persistence::RegionDigestInputs result;
+    const auto region = m_digest_members.find(digest_region_id(rx, rz));
+    if (region == m_digest_members.end())
+        return result;
+    for (const auto& [id, chunk] : region->second.live) {
+        (void)id;
+        result.live.push_back(chunk);
+    }
+    for (const auto& [id, chunk] : region->second.parked) {
+        (void)id;
+        result.parked.push_back(chunk);
+    }
+    for (const auto& [id, coords] : region->second.durable) {
+        (void)id;
+        result.durable.push_back(coords);
+    }
+    m_region_digest_input_items +=
+        result.live.size() + result.parked.size() + result.durable.size();
+    return result;
+}
+
+bool SHIELD_WorldSystem::has_region_members(i32 rx, i32 rz) const {
+    return m_digest_members.contains(digest_region_id(rx, rz));
+}
+
+std::vector<std::pair<i32, i32>> SHIELD_WorldSystem::authority_region_keys() const {
+    std::set<std::pair<i32, i32>> keys;
+    for (const auto& [id, region] : m_digest_members) {
+        (void)id;
+        std::optional<IVec3> coordinates;
+        if (!region.durable.empty()) {
+            coordinates = region.durable.begin()->second;
+        } else {
+            const auto qualifies = [](const auto& member) {
+                const auto& chunk = member.second;
+                return chunk && chunk->needs_authority() &&
+                       (chunk->get_state() != ChunkState::Loading ||
+                        (chunk->has_water_authority() && !chunk->has_terrain_authority()));
+            };
+            const auto live = std::find_if(region.live.begin(), region.live.end(), qualifies);
+            if (live != region.live.end()) {
+                coordinates = live->second->get_coords();
+            } else {
+                const auto parked = std::find_if(
+                    region.parked.begin(), region.parked.end(), [](const auto& member) {
+                        return member.second && member.second->needs_authority();
+                    });
+                if (parked != region.parked.end())
+                    coordinates = parked->second->get_coords();
+            }
+        }
+        if (coordinates.has_value()) {
+            int rx = 0, rz = 0;
+            Persistence::WorldSaveService::region_coords_for_chunk(coordinates.value(), rx, rz);
+            keys.emplace(rx, rz);
+        }
+    }
+    return {keys.begin(), keys.end()};
+}
+
+void SHIELD_WorldSystem::remember_durable_chunks(const std::vector<IVec3>& coords) {
+    // Called after each committed save generation, even for already known ids.
+    for (auto& sample : m_collision_samples) {
+        sample.valid = false;
+    }
+    for (const auto& coord : coords) {
+        const auto id = Chunk::calculate_id(coord);
+        const bool inserted = m_durable_chunks.emplace(id, coord).second;
+        auto source = find_streamed_chunk(coord);
+        if (!source) {
+            const auto parked = m_parked.find(id);
+            if (parked != m_parked.end())
+                source = parked->second.chunk;
+        }
+        const auto key = World::ActivationResidencyIndex::column_key(coord.x, coord.z);
+        if (source && source->has_terrain_authority() &&
+            source->get_state() != ChunkState::Loading) {
+            // Resident inventory publication finishes admission now, so a cold
+            // query after an edit never reprojects the other saved slabs.
+            update_collision_slab(coord, source);
+            m_collision_columns.at(key).pending.erase(coord.y);
+        } else {
+            // Metadata alone has no SDF to project. Resolve each new committed
+            // input once, at its first owner-thread collision admission.
+            m_collision_columns[key].pending.insert(coord.y);
+        }
+        if (!inserted || !m_durable_residency)
+            continue;
+        int rx = 0, rz = 0;
+        Persistence::WorldSaveService::region_coords_for_chunk(coord, rx, rz);
+        m_digest_members[digest_region_id(rx, rz)].durable.insert_or_assign(id, coord);
+        ++m_digest_membership_revision;
+    }
+}
+
+void SHIELD_WorldSystem::forget_durable_chunks(const std::vector<IVec3>& coords) {
+    for (const auto& coord : coords) {
+        const auto id = Chunk::calculate_id(coord);
+        if (m_durable_chunks.erase(id) == 0)
+            continue;
+        if (!m_streaming_state.chunks.contains(id) && !m_parked.contains(id)) {
+            update_collision_slab(coord, nullptr);
+            const auto key = World::ActivationResidencyIndex::column_key(coord.x, coord.z);
+            auto& column = m_collision_columns.at(key);
+            column.pending.erase(coord.y);
+            if (column.slabs.empty() && column.pending.empty())
+                m_collision_columns.erase(key);
+        }
+        for (auto& sample : m_collision_samples) {
+            if (sample.x == coord.x && sample.z == coord.z)
+                sample.valid = false;
+        }
+        if (!m_durable_residency)
+            continue;
+        int rx = 0, rz = 0;
+        Persistence::WorldSaveService::region_coords_for_chunk(coord, rx, rz);
+        const auto region = m_digest_members.find(digest_region_id(rx, rz));
+        if (region != m_digest_members.end()) {
+            region->second.durable.erase(id);
+            if (region->second.live.empty() && region->second.parked.empty() &&
+                region->second.durable.empty())
+                m_digest_members.erase(region);
+        }
+        ++m_digest_membership_revision;
+    }
+}
+
+void SHIELD_WorldSystem::replace_durable_chunks(const std::vector<IVec3>& coords) {
+    if (!m_durable_chunks.empty() && m_durable_residency) {
+        for (auto region = m_digest_members.begin(); region != m_digest_members.end();) {
+            region->second.durable.clear();
+            if (region->second.live.empty() && region->second.parked.empty())
+                region = m_digest_members.erase(region);
+            else
+                ++region;
+        }
+        ++m_digest_membership_revision;
+    }
+    // Inventory replacement is an explicit load boundary, never a tick traversal.
+    for (const auto& [id, coord] : m_durable_chunks) {
+        if (!m_streaming_state.chunks.contains(id) && !m_parked.contains(id)) {
+            update_collision_slab(coord, nullptr);
+            const auto key = World::ActivationResidencyIndex::column_key(coord.x, coord.z);
+            auto& column = m_collision_columns.at(key);
+            column.pending.erase(coord.y);
+            if (column.slabs.empty() && column.pending.empty())
+                m_collision_columns.erase(key);
+        }
+    }
+    m_durable_chunks.clear();
+    remember_durable_chunks(coords);
+    // The inventory now comes from a validated snapshot; a read fault against the
+    // replaced inventory no longer blocks reads, edits or generation.
+    m_durable_read_failed = false;
+}
+
+std::vector<IVec3> SHIELD_WorldSystem::durable_chunk_inventory() const {
+    std::vector<IVec3> result;
+    result.reserve(m_durable_chunks.size());
+    for (const auto& [id, coords] : m_durable_chunks) {
+        (void)id;
+        result.push_back(coords);
+    }
+    return result;
+}
+
+bool SHIELD_WorldSystem::restore_authoritative_chunk(const IVec3& coords) {
+    if (!m_durable_residency)
+        return false;
+    if (m_durable_read_failed)
+        return true; // fail-stop: suppress generation even on subsequent requests
+    const auto id = Chunk::calculate_id(coords);
+    const auto resident = m_streaming_state.chunks.find(id);
+    if (resident != m_streaming_state.chunks.end() && resident->second &&
+        (resident->second->has_water_authority() ||
+         resident->second->has_pending_water_retirement() || !resident->second->sdf_data.empty() ||
+         !resident->second->heightmap_data.empty()))
+        return true;
+    const auto discard_placeholder = [&] {
+        if (resident == m_streaming_state.chunks.end())
+            return;
+        if (resident->second) {
+            resident->second->invalidate_near_terrain_snapshot();
+            m_activation_index.erase(*resident->second);
+            invalidate_column_water_mesh(*resident->second);
+            note_digest_chunk(resident->second, false, false);
+        }
+        invalidate_renderable_chunks();
+        m_streaming_state.chunks.erase(resident);
+    };
+    if (m_parked.contains(id)) {
+        discard_placeholder();
+        return unpark_chunk(id);
+    }
+    if (!m_durable_chunks.contains(id))
+        return false;
+    try {
+        const auto chunk = read_committed_chunk(coords, true);
+        if (!chunk)
+            return true; // the shared loader has already recorded the fail-stop refusal
+        chunk->normalize_for_park();
+        discard_placeholder();
+        // Public adoption retires foreign-world inputs. This exact loader just
+        // prepared the private result in this world, under the sampling epoch.
+        auto seed_inputs = chunk->take_water_seed_inputs();
+        if (!adopt_streamed_chunk(chunk))
+            throw std::runtime_error("duplicate durable chunk adoption");
+        chunk->stage_water_seed_inputs(std::move(seed_inputs));
+        migrate_restored_water_column(chunk);
+        ++m_dirty_generation;
+    } catch (const std::exception& error) {
+        m_durable_read_failed = true;
+        if (m_durable_chunk_fault)
+            m_durable_chunk_fault(error.what());
+    }
+    return true;
+}
+
+void SHIELD_WorldSystem::release_clean_parked_chunks() {
+    if (!m_durable_residency || !m_durable_chunk_loader)
+        return;
+    const auto parked_count = m_parked.size();
+    for (auto it = m_parked.begin(); it != m_parked.end();) {
+        const auto& chunk = it->second.chunk;
+        if (chunk && (m_durable_chunks.contains(it->first) || !chunk->needs_authority()) &&
+            !chunk->is_voxel_data_dirty() && !chunk->is_water_state_dirty()) {
+            m_parked_bytes -= it->second.bytes;
+            note_digest_chunk(it->second.chunk, true, false);
+            m_admitted_water_columns.erase(it->first);
+            m_water_column_reservations.erase(it->first);
+            const auto retired_coords = chunk->get_coords();
+            const bool durable = m_durable_chunks.contains(it->first);
+            it = m_parked.erase(it);
+            if (!durable)
+                invalidate_collision_samples(retired_coords);
+        } else {
+            ++it;
+        }
+    }
+    if (m_parked.size() != parked_count) {
+        ++m_dirty_generation; // freed capacity can unblock deferred evictions
+    }
+}
+
+bool SHIELD_WorldSystem::unpark_chunk(ChunkID id) {
+    const auto it = m_parked.find(id);
+    if (it == m_parked.end()) {
+        return false;
+    }
+    std::shared_ptr<Luminumbra::Chunk> chunk = std::move(it->second.chunk);
+    m_parked_bytes = m_parked_bytes >= it->second.bytes ? m_parked_bytes - it->second.bytes : 0u;
+    if (m_streaming_state.chunks.find(id) != m_streaming_state.chunks.end()) {
+        note_digest_chunk(chunk, true, false);
+        m_parked.erase(it);
+        LUMINUMBRA_CORE_ERROR("unpark_chunk: id {} is both parked and resident; keeping resident",
+                              id);
+        return true;
+    }
+    if (chunk) {
+        chunk->current_lod.store(-1, std::memory_order_release);
+        set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Idle);
+        m_activation_index.insert(chunk);
+        invalidate_column_water_mesh(*chunk);
+        note_digest_chunk(chunk, false, true);
+        invalidate_renderable_chunks();
+        m_streaming_state.chunks.emplace(id, chunk);
+        ++m_dirty_generation;
+    }
+    note_digest_chunk(chunk, true, false);
+    m_parked.erase(it);
+    return true;
+}
+
+SHIELD_WorldSystem::WaterAuthorityPublication
+SHIELD_WorldSystem::prepare_water_authority_publication(std::span<Chunk* const> chunks) {
+    if (chunks.size() > (std::size_t{1} << 20)) {
+        throw std::invalid_argument("Water authority participant cap exceeded");
+    }
+    WaterAuthorityPublication publication;
+    publication.lock = std::unique_lock<std::mutex>(m_far_lod_region_revision_mutex);
+    publication.revision = m_far_lod_authority_revision.load(std::memory_order_acquire);
+    constexpr int per_region = World::kFarLodRegionSizeMeters / CHUNK_SIZE_X;
+    for (const auto* chunk : chunks) {
+        if (!chunk) {
+            throw std::invalid_argument("Missing water authority participant");
+        }
+        if (chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited) {
+            continue;
+        }
+        if (publication.revision == std::numeric_limits<u64>::max()) {
+            throw std::invalid_argument("Water authority revision overflow");
+        }
+        ++publication.revision;
+        const auto coords = chunk->get_coords();
+        const int rx = static_cast<int>(std::floor(static_cast<double>(coords.x) / per_region));
+        const int rz = static_cast<int>(std::floor(static_cast<double>(coords.z) / per_region));
+        const auto local_x =
+            static_cast<std::int64_t>(coords.x) - static_cast<std::int64_t>(rx) * per_region;
+        const auto local_z =
+            static_cast<std::int64_t>(coords.z) - static_cast<std::int64_t>(rz) * per_region;
+        const int adjacent_x = local_x == 0 ? rx - 1 : local_x == per_region - 1 ? rx + 1 : rx;
+        const int adjacent_z = local_z == 0 ? rz - 1 : local_z == per_region - 1 ? rz + 1 : rz;
+        for (const int x : {rx, adjacent_x}) {
+            for (const int z : {rz, adjacent_z}) {
+                publication.revisions[{x, z}] = publication.revision;
+            }
+        }
+    }
+    return publication;
+}
+
+void SHIELD_WorldSystem::publish_water_authority(WaterAuthorityPublication&& publication) noexcept {
+    for (const auto& [key, revision] : publication.revisions) {
+        const auto found = m_far_lod_region_revisions.find(key);
+        if (found != m_far_lod_region_revisions.end()) {
+            found->second = revision;
+        }
+    }
+    m_far_lod_region_revisions.merge(publication.revisions);
+    m_far_lod_authority_revision.store(publication.revision, std::memory_order_release);
+}
+
+void SHIELD_WorldSystem::sync_water_authority() {
+    const auto promote = [this](const std::shared_ptr<Luminumbra::Chunk>& chunk) {
+        if (chunk)
+            chunk->acknowledge_water_change();
+        if (!chunk || !chunk->is_water_state_dirty()) {
+            return;
+        }
+        if (chunk->sdf_provenance() != ChunkSdfProvenance::LoadedOrEdited) {
+            bump_far_lod_authority_revision(chunk->get_coords(), false);
+        }
+        chunk->set_water_authority();
+        chunk->mark_water_data_dirty();
+        chunk->clear_water_state_dirty();
+        if (m_waterAuthorityObserver)
+            m_waterAuthorityObserver(chunk->get_coords());
+    };
+    m_water_changes->take(m_pending_water_changes);
+    for (const auto id : m_pending_water_changes) {
+        ++m_water_authority_input_items;
+        const auto live = m_streaming_state.chunks.find(id);
+        if (live != m_streaming_state.chunks.end()) {
+            promote(live->second);
+            continue;
+        }
+        const auto parked = m_parked.find(id);
+        if (parked != m_parked.end())
+            promote(parked->second.chunk);
+    }
+    m_pending_water_changes.clear();
+}
+
 bool SHIELD_WorldSystem::adopt_streamed_chunk(const std::shared_ptr<Luminumbra::Chunk>& chunk) {
     if (!chunk) {
         return false;
     }
+    const Persistence::WorldSaveService::SaveOwnership ownership;
     //   lifecycle rule (streaming-owned, NOT the persistence
     // codec's business): a save captured between generation-job completion and
     // the main-thread Loading→Idle publish (the save quiesce is deliberately
     // non-publishing) carries Loading WITH populated voxel data. The data is
-    // complete generation output, so the adoptee enters as Idle — a
-    // stuck-Loading adoptee would never re-candidate for anything.
+    // complete generation output, so the adoptee enters as Idle. Water ownership
+    // or retirement alone cannot prove that a Loading chunk is quiescent.
+    // Persisted water-only chunks settle at world adoption or normalize_for_park().
     if (chunk->get_state() == Luminumbra::ChunkState::Loading &&
         (!chunk->sdf_data.empty() || !chunk->heightmap_data.empty())) {
-        chunk->set_state(Luminumbra::ChunkState::Idle);
+        set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Idle);
+    }
+    if (!m_parked.empty()) {
+        const auto parked = m_parked.find(chunk->get_id());
+        if (parked != m_parked.end()) {
+            // The loaded record explicitly retires parked session state for the same id.
+            m_admitted_water_columns.erase(chunk->get_id());
+            m_parked_bytes =
+                m_parked_bytes >= parked->second.bytes ? m_parked_bytes - parked->second.bytes : 0u;
+            note_digest_chunk(parked->second.chunk, true, false);
+            m_parked.erase(parked);
+        }
+    }
+    if (m_durable_residency && chunk->has_water_sim.load(std::memory_order_acquire) &&
+        chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited) {
+        // Saved terrain authority that also carries water remains sticky across backfills.
+        // Water-only records already restore their separate authority from water_state.
+        chunk->set_water_authority();
+    }
+    // Even an insertion that rehashes changes the reference scan's iteration order.
+    if (!m_streaming_state.chunks.contains(chunk->get_id())) {
+        invalidate_renderable_chunks();
     }
     const bool adopted = m_streaming_state.chunks.emplace(chunk->get_id(), chunk).second;
     if (adopted && chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited) {
         bump_far_lod_authority_revision(chunk->get_coords());
+    }
+    if (adopted) {
+        invalidate_collision_samples(chunk->get_coords());
+        chunk->invalidate_near_terrain_snapshot();
+        note_digest_chunk(chunk, false, true);
+        // Derived payloads belong to the producing world, never to a saved or
+        // externally adopted chunk (world-local generation numbers can coincide).
+        chunk->stage_water_seed_inputs({});
+        m_activation_index.insert(chunk);
+        invalidate_column_water_mesh(*chunk);
+        m_activation_index.content_changed(chunk->get_coords());
+        ++m_dirty_generation;
     }
     return adopted;
 }

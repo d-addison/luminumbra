@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
+from fixture_paths import read_text
+
 
 SCHEMA = "luminumbra.perf_run.v2"
 COMPARISON_SCHEMA = "luminumbra.perf_comparison.v1"
@@ -157,7 +159,7 @@ def write_json(path: Path, value: Any) -> None:
 
 
 def load_build_manifest(path: Path) -> dict[str, Any]:
-    document = json.loads(path.read_text(encoding="utf-8"))
+    document = json.loads(read_text(path.parent, path))
     compiler = document.get("compiler") if isinstance(document, dict) else None
     configuration = document.get("configuration") if isinstance(document, dict) else None
     if document.get("schema") != "luminumbra.performance_build.v1" or not isinstance(
@@ -244,7 +246,7 @@ def canonical_identity(document: dict[str, Any]) -> dict[str, Any]:
 
 def validate_server_smoke_evidence(path: Path, parameters: dict[str, Any]) -> None:
     try:
-        evidence = json.loads(path.read_text(encoding="utf-8"))
+        evidence = json.loads(read_text(path.parent, path))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"server smoke evidence is missing or invalid: {exc}") from exc
     expected = {
@@ -278,7 +280,7 @@ def validate_server_smoke_evidence(path: Path, parameters: dict[str, Any]) -> No
 def read_evidence_metric(path: Path, name: str) -> float:
     spec = EVIDENCE_METRICS[name]
     try:
-        evidence = json.loads(path.read_text(encoding="utf-8"))
+        evidence = json.loads(read_text(path.parent, path))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"evidence for metric {name} is missing or invalid: {exc}") from exc
     value: Any = evidence
@@ -294,6 +296,178 @@ def read_evidence_metric(path: Path, name: str) -> float:
     ):
         raise ValueError(f"evidence metric {name} is not a finite non-negative number")
     return float(value)
+
+
+def _far_uint64_identity(value: Any) -> bool:
+    return (isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) is not None
+            and int(value) < 2**64)
+
+
+def _validate_far_authority(row: dict[str, Any], ladder_baseline: bool) -> None:
+    identity = row.get("content_identity")
+    if not _far_uint64_identity(identity):
+        raise ValueError("invalid far-world content identity")
+    metadata = ("world_epoch", "committed_generation", "serving_committed_generation",
+                "serving_serial", "target_serial", "manifest_fingerprint", "latest_target_ready",
+                "source_error", "capture_error", "refresh_work")
+    # Older fixture captures remain valid. Partial new evidence never becomes an old fixture.
+    kind = row.get("authority_kind", "fixture")
+    if kind not in ("fixture", "session"):
+        raise ValueError("invalid far-world authority kind")
+    if "authority_kind" in row or any(key in row for key in metadata):
+        if "authority_kind" not in row or any(key not in row for key in metadata):
+            raise ValueError("missing far-world authority metadata")
+        for key in metadata[:5]:
+            if type(row[key]) is not int or not 0 <= row[key] < 2**64:
+                raise ValueError(f"invalid far-world authority {key}")
+        if (not _far_uint64_identity(row["manifest_fingerprint"])
+                or type(row["latest_target_ready"]) is not bool):
+            raise ValueError("invalid far-world manifest identity or readiness")
+        for key, maximum in (("source_error", 10), ("capture_error", 10)):
+            if type(row[key]) is not int or not 0 <= row[key] <= maximum:
+                raise ValueError(f"invalid far-world {key}")
+        work = row["refresh_work"]
+        if work is not None:
+            counters = ("source_read_bytes", "source_copied_bytes", "source_decode_work",
+                        "capture_work", "admission_work", "admission_height_observations")
+            if (not isinstance(work, dict) or any(type(work.get(key)) is not int
+                    or not 0 <= work[key] < 2**64 for key in counters)):
+                raise ValueError("invalid far-world refresh work")
+            duration = work.get("source_ms")
+            if (type(duration) not in (int, float) or not 0 <= duration <= sys.float_info.max
+                    or not math.isfinite(duration)):
+                raise ValueError("invalid far-world source duration")
+    if kind == "session":
+        if int(identity) != 0:
+            raise ValueError("session authority must preserve unavailable fixture content identity")
+        if ladder_baseline and (int(row["manifest_fingerprint"]) == 0 or row["world_epoch"] == 0
+                or row["target_serial"] == 0 or row["serving_serial"] != row["target_serial"]
+                or row["serving_committed_generation"] != row["committed_generation"]
+                or not row["latest_target_ready"] or row["source_error"] or row["capture_error"]):
+            raise ValueError(f"Ladder baseline refused at measured frame {row['frame']}: "
+                             "session authority is missing, stale or refused")
+    elif ladder_baseline and int(identity) == 0:
+        raise ValueError(f"Ladder baseline refused at measured frame {row['frame']}: "
+                         "far-world content identity is unavailable (zero)")
+
+
+def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -> None:
+    """Validate measured-frame evidence; a Ladder label never waives missing coverage."""
+    if not isinstance(document, dict):
+        raise ValueError("far-world capture must be an object")
+    overrides = document.get("debug_overrides")
+    active = overrides.get("active") if isinstance(overrides, dict) else None
+    block = document.get("far_world")
+    # v2 captures carry no debug_overrides, so the binding outcome, which every schema
+    # records, also marks the request: a default binding has no flag, attempt or error.
+    recorded = block.get("diagnostics_binding") if isinstance(block, dict) else None
+    diagnostics = ((isinstance(active, dict)
+                    and isinstance(active.get("cli:--far-ladder-diagnostics"), str))
+                   or (isinstance(recorded, dict)
+                       and (any(recorded.get(key) is True for key in (
+                           "enabled", "attempted", "attached", "refused"))
+                            or bool(recorded.get("error")))))
+    if block is None and diagnostics:
+        raise ValueError(
+            f"far-ladder diagnostics requested but no Ladder effective mode in "
+            f"{document.get('frames')} measured frames; effective_mode={{}}, refusal={{}}; "
+            "binding outcome not recorded (far_world absent)")
+    if block is None and not ladder_baseline:
+        return  # Older diagnostic captures have no far-world evidence.
+    if not isinstance(block, dict):
+        raise ValueError("Ladder baseline requires far-world frame evidence")
+    binding = block.get("diagnostics_binding")
+    if "diagnostics_binding" in block:
+        keys = {"enabled", "attempted", "attached", "refused", "refusal", "error", "epoch"}
+        if (not isinstance(binding, dict) or set(binding) != keys
+                or any(type(binding[key]) is not bool
+                       for key in ("enabled", "attempted", "attached", "refused"))
+                or any(not isinstance(binding[key], str) for key in ("refusal", "error"))
+                or type(binding["epoch"]) is not int or not 0 <= binding["epoch"] < 2**64
+                or (binding["attached"] and binding["refused"])
+                # Mirror the engine lifecycle: only an enabled binding is attempted, and
+                # only an attempted binding attaches or refuses.
+                or (binding["attempted"] and not binding["enabled"])
+                or ((binding["attached"] or binding["refused"]) and not binding["attempted"])):
+            raise ValueError("invalid far-world diagnostics binding outcome")
+    count, warmup = document.get("frames"), document.get("warmup_frames")
+    if type(count) is not int or not 1 <= count <= 18000 or type(warmup) is not int or warmup < 0:
+        raise ValueError("invalid far-world measured window")
+    rows = block.get("frames")
+    if not isinstance(rows, list) or len(rows) != count:
+        raise ValueError("incomplete far-world frame evidence")
+    summary: dict[str, Any] = {key: {} for key in (
+        "requested_mode", "effective_mode", "refusal", "submission_refusal")}
+    summary.update(suppressed_frames=0, unsettled_frames=0)
+    reasons = {"None", "ImmutableAuthorityUnavailable", "MissingLimits", "BackendUnavailable",
+               "AdmissionFailed", "InvalidRequests", "SpanRejected", "PreviewOverride",
+               "OffscreenSuppressed", "SpanHistoryExhausted", "ShaderProgramUnavailable",
+               "InvalidCavePolicy", "CavePolicyMismatch", "WaterUnavailable", "WaterSpanRefused"}
+    submission_reasons = {"None", "LiveOwnershipIncomplete", "LogicalStoreAdmission",
+                          "BackendUnavailable", "DrawRejected", "IsolationSuppressed"}
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or type(row.get("frame")) is not int or row["frame"] != warmup + index:
+            raise ValueError("far-world frame evidence is not contiguous")
+        for key, allowed in (("requested_mode", {"legacy", "ladder"}),
+                             ("effective_mode", {"legacy", "ladder"}),
+                             ("refusal", reasons), ("submission_refusal", submission_reasons)):
+            value = row.get(key)
+            if not isinstance(value, str) or value not in allowed:
+                raise ValueError(f"invalid far-world {key}")
+            summary[key][value] = summary[key].get(value, 0) + 1
+        if type(row.get("suppressed")) is not bool or type(row.get("coverage_settled")) is not bool:
+            raise ValueError("invalid far-world suppression/coverage evidence")
+        if row["submission_refusal"] != "None" and not row["suppressed"]:
+            raise ValueError("far-world submission refusal must report suppression")
+        summary["suppressed_frames"] += row["suppressed"]
+        streaming = row.get("streaming")
+        if not isinstance(streaming, dict) or any(type(streaming.get(key)) is not int
+                or streaming[key] < 0 for key in ("generation_pending", "meshing_pending", "terrain_uploads_pending")):
+            raise ValueError("missing or invalid measured streaming coverage")
+        if any(type(streaming.get(key)) is not bool
+               for key in ("generation_outstanding", "meshing_outstanding")):
+            raise ValueError("missing or invalid outstanding streaming coverage")
+        unsettled = not row["coverage_settled"] or any(streaming[key] != 0 for key in (
+            "generation_pending", "meshing_pending", "terrain_uploads_pending",
+            "generation_outstanding", "meshing_outstanding"))
+        summary["unsettled_frames"] += unsettled
+        settings = row.get("settings")
+        if not isinstance(settings, dict) or any(type(settings.get(key)) is not bool
+                for key in ("gns_compiled", "active_regions")):
+            raise ValueError("missing resolved far-world settings")
+        water = settings.get("water_cells_per_side")
+        if type(water) is not int or water < 0 or (ladder_baseline and water == 0):
+            raise ValueError("invalid resolved water resolution")
+        if "grass_density_scale" not in settings:
+            raise ValueError("missing resolved grass density")
+        density = settings["grass_density_scale"]
+        if density is not None and (isinstance(density, bool) or not isinstance(density, (int, float))
+                                    or not math.isfinite(density) or density < 0):
+            raise ValueError("invalid resolved grass density")
+        _validate_far_authority(row, ladder_baseline)
+        if ladder_baseline and (row["requested_mode"] != "ladder" or row["effective_mode"] != "ladder"
+                or row["refusal"] != "None" or row["suppressed"]
+                or row["submission_refusal"] != "None" or unsettled):
+            raise ValueError(f"Ladder baseline refused at measured frame {row['frame']}")
+    actual = block.get("summary")
+    if not isinstance(actual, dict) or set(actual) != set(summary):
+        raise ValueError("missing far-world summary counts")
+    for key, expected in summary.items():
+        value = actual[key]
+        if isinstance(expected, dict):
+            valid = (isinstance(value, dict) and set(value) == set(expected)
+                     and all(type(n) is int and n == expected[k] for k, n in value.items()))
+        else:
+            valid = type(value) is int and value == expected
+        if not valid:
+            raise ValueError("inconsistent far-world summary counts")
+    if diagnostics and not summary["effective_mode"].get("ladder", 0):
+        outcome = (f"binding refusal {binding['refusal']}: {binding['error']}"
+                   if binding is not None else "binding outcome not recorded")
+        raise ValueError(
+            f"far-ladder diagnostics requested but no Ladder effective mode in {count} measured "
+            f"frames; effective_mode={summary['effective_mode']}, "
+            f"refusal={summary['refusal']}; {outcome}")
 
 
 def validate_workload_evidence(
@@ -588,7 +762,7 @@ def validate_run(document: Any) -> list[str]:
 
 
 def load_run(path: Path) -> dict[str, Any]:
-    document = json.loads(path.read_text(encoding="utf-8"))
+    document = json.loads(read_text(path.parent, path))
     errors = validate_run(document)
     if errors:
         raise ValueError("; ".join(errors))
@@ -632,7 +806,7 @@ def load_rebaseline(path: Path | None = None) -> dict[str, str] | None:
     """Load the tracked declaration; absence means the strict default applies."""
     path = REBASELINE_PATH if path is None else path
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(read_text(path.parent, path))
     except FileNotFoundError:
         return None
     except (OSError, json.JSONDecodeError) as exc:
@@ -913,11 +1087,19 @@ def compare_command(args: argparse.Namespace) -> int:
 
 def validate_command(args: argparse.Namespace) -> int:
     try:
-        load_run(args.run)
+        if args.ladder_baseline:
+            document = json.loads(args.run.read_text(encoding="utf-8-sig"))
+            if not isinstance(document, dict) or document.get("schema") not in (
+                    "luminumbra.render_benchmark.v2", "luminumbra.render_benchmark.v3"):
+                raise ValueError("Ladder baseline requires a render benchmark capture")
+            validate_far_world_reporting(document, ladder_baseline=True)
+        else:
+            load_run(args.run)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"performance run is invalid: {exc}", file=sys.stderr)
         return 1
-    print(f"valid performance run: {args.run}")
+    label = "valid Ladder frame evidence" if args.ladder_baseline else "valid performance run"
+    print(f"{label}: {args.run}")
     return 0
 
 
@@ -980,6 +1162,8 @@ def parser() -> argparse.ArgumentParser:
 
     validate = commands.add_parser("validate", help="validate a run document")
     validate.add_argument("run", type=Path)
+    validate.add_argument("--ladder-baseline", action="store_true",
+                          help="validate every measured far-mode frame in a render capture")
     validate.set_defaults(handler=validate_command)
     return root
 

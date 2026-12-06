@@ -7,16 +7,27 @@ import contextlib
 import copy
 import io
 import json
+import os
 from pathlib import Path
+import re
+import stat
+import sys
 import tempfile
 from typing import Any
 import unittest
+from unittest import mock
+
+# The registered contract also runs with Python isolated mode.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import capture_sim_budget as capture
 import check_sim_budgets
 import propose_sim_budgets
 import sim_budget_compare
 import sim_budget_io
+from test_fixture_hash import (
+    ROOTED_REFERENCES, ESCAPING_REFERENCES, directory_link, remove_directory_link, symlink_or_skip,
+)
 
 
 PRESETS = capture.PRESETS
@@ -94,6 +105,141 @@ def read_budgets(path: Path) -> dict[str, Any]:
 
 
 class SimBudgetGateTests(unittest.TestCase):
+    def test_work_item_extension_is_validated_by_every_capture_consumer(self):
+        reference = self.capture_dir("work-reference")
+        budgets = self.root / "work-budgets.json"
+        emit_budgets(reference, budgets)
+        valid = {"schema": "luminumbra.sim_work.v1", "counters": [
+            {"name": name, "work_trace": [{"tick": tick, "work": tick}
+                                         for tick in range(1, 5)]}
+            for name in capture.WORK_ITEMS]}
+        invalid = [None, {}, {"schema": "luminumbra.sim_work.v2", "counters": []}]
+        for counters in (None, [], valid["counters"][:-1], valid["counters"][::-1],
+                         valid["counters"] + valid["counters"][:1],
+                         [None] + valid["counters"][1:]):
+            invalid.append(dict(valid, counters=counters))
+        for name in capture.WORK_ITEMS:
+            index = capture.WORK_ITEMS.index(name)
+            for trace in (None, [], [{"tick": 1, "work": 1}], [None] * 4,
+                          [{}] * 4):
+                changed = copy.deepcopy(valid)
+                changed["counters"][index]["work_trace"] = trace
+                invalid.append(changed)
+            changed = copy.deepcopy(valid)
+            changed["counters"][index]["name"] = "unknown"
+            invalid.append(changed)
+            for key, values in (("tick", (0, 2, True, "1", None, -1, 2**64)),
+                                ("work", (True, "1", None, -1, 1.5, 2**64))):
+                for value in values:
+                    changed = copy.deepcopy(valid)
+                    changed["counters"][index]["work_trace"][0][key] = value
+                    invalid.append(changed)
+        for index, extension in enumerate([valid] + invalid):
+            with self.subTest(case=index):
+                directory = self.capture_dir(f"work-extension-{index}")
+                path = directory / "default.json"
+                data = sim_budget_io.read_json(path)
+                data["sim_budget"]["work_items"] = extension
+                path.write_text(json.dumps(data), encoding="utf-8")
+                self.assert_workload_acceptance(directory, reference, budgets,
+                                                "work_items", index == 0)
+        # Older v2 evidence remains readable; valid uint64 boundaries and extra
+        # object metadata remain permitted by the additive artifact contract.
+        self.assert_workload_acceptance(reference, reference, budgets, "", True)
+        for work in (0, 2**64 - 1):
+            valid["counters"][0]["work_trace"][0]["work"] = work
+            valid["metadata"] = "diagnostic"
+            capture.validate_work_items(valid, 4)
+
+    def test_work_counter_names_match_all_native_producers(self):
+        root = Path(__file__).resolve().parents[2]
+        header = (root / "src/luminumbra_common/simulation/SimWorkCounters.h").read_text(encoding="utf-8")
+        names = re.search(r'kSimWorkNames\{(.*?)\};', header, re.S).group(1)
+        self.assertEqual(tuple(re.findall(r'"([a-z_]+)"', names)), capture.WORK_ITEMS)
+        server = (root / "src/luminumbra_server/ServerStreamingBudget.h").read_text(encoding="utf-8")
+        session = (root / "src/luminumbra_common/world/GameSession.cpp").read_text(encoding="utf-8")
+        declared = re.search(r'enum class SimWork[^\{]*\{(.*?)Count', header, re.S).group(1)
+        counters = re.findall(r'\b([A-Z][A-Za-z]+)\s*,', declared)
+        self.assertEqual(len(counters), len(capture.WORK_ITEMS))
+        for counter in counters:
+            self.assertEqual((server + session).count(f"RecordWork(SimWork::{counter},"), 1)
+
+    def test_deterministic_work_fixtures_and_existing_registration_stay_pinned(self):
+        root = Path(__file__).resolve().parents[2]
+        fixture = read_budgets(root / "test/fixtures/deterministic-work-budgets.json")
+        self.assertEqual(fixture["schema"], "luminumbra.deterministic_work_budgets.v1")
+        self.assertEqual(fixture["limits"], {
+            "idle": dict(uploaded_bytes=0, hashed_bytes=0, uploads=0, surface_misses=0,
+                         surface_samples=0, deferred_columns=0),
+            "foliage": dict(surface_misses=4, surface_samples=32768, uploaded_bytes=2700000,
+                            uploads=4, copied_bytes=5400000, hashed_bytes=0, deferred_columns=5,
+                            backlog_growth=5, drain_steps=3),
+            "simulation": dict(water_cells=64, streaming_generation=64, streaming_meshing=64,
+                               physics_bodies=1, physics_characters=2, active_region_records=18,
+                               active_region_due=18, snapshot_copies=128, activation_queries=5,
+                               backlog=128, backlog_growth=64, drain_steps=64),
+            "terrain_upload": dict(uploaded_bytes=4194304, uploads=8, backlog=17,
+                                   backlog_growth=17, drain_steps=3),
+            "water_upload": dict(uploaded_bytes=1048576, uploads=4, backlog=17,
+                                 backlog_growth=17, drain_steps=5),
+        })
+        registration = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        cmake = re.sub(r"#[^\n]*", "", registration)
+        common = cmake.split("add_executable(common_tests", 1)[1].split(")", 1)[0]
+        self.assertIn("common/DeterministicWorkBudget_test.cpp", common)
+        native = (root / "test/common/DeterministicWorkBudget_test.cpp").read_text(encoding="utf-8")
+        for name in ("EveryPinnedLimitRejectsAnInjectedExcess",
+                     "IdleRejectsOneUploadByteAndOneHashByteIndependently",
+                     "TerrainAndWaterUploadWorkAndProgressStayPinned",
+                     "LiveSubsystemMovementEditAndDrainStayBounded"):
+            self.assertIn(f"TEST(DeterministicWorkBudget, {name})", native)
+        self.assertIn('COMMAND "${Python3_EXECUTABLE}" -I -B '
+                      '"${CMAKE_SOURCE_DIR}/tools/perf/test_sim_budget_gate.py"', registration)
+        ci_paths = (root / "tools/ci/ci_paths.py").read_text(encoding="utf-8")
+        tests = ci_paths.split("PYTHON_TESTS = (", 1)[1].split(")", 1)[0]
+        self.assertIn('"tools/perf/test_sim_budget_gate.py"', tests)
+        foliage = (root / "test/rendering/foliage_rebuild_test.cpp").read_text(encoding="utf-8")
+        for name in ("DeterministicWorkBudgetMovementEditDrainAndIdle",
+                     "OutdatedRevisionReadbackIsDiscardedBeforeAdoption"):
+            self.assertIn(f"TEST_F(FoliageRebuildTest, {name})", foliage)
+        passes = cmake.split("add_executable(pass_context_test", 1)[1].split(")", 1)[0]
+        self.assertIn("rendering/foliage_rebuild_test.cpp", passes)
+
+    def test_preset_identity_is_preserved_and_enforced(self):
+        before = self.capture_dir("preset-before", overrides={"preset_hash": FIXTURE_HASH})
+        after = self.capture_dir("preset-after", overrides={"preset_hash": ZERO_HASH})
+        budgets = self.root / "preset-budgets.json"
+        emit_budgets(before, budgets)
+        self.assertEqual(read_budgets(budgets)["identity"]["preset_hash"], FIXTURE_HASH)
+        code, output, error = run_tool(propose_sim_budgets, [str(before)])
+        self.assertEqual(code, 0, error)
+        self.assertEqual(json.loads(output)["identity"]["preset_hash"], FIXTURE_HASH)
+        for module, argv in ((check_sim_budgets, [str(after), str(budgets)]),
+                             (sim_budget_compare, [str(before), str(after)])):
+            code, output, error = run_tool(module, argv)
+            self.assertEqual((code, output), (2, ""))
+            self.assertIn("preset_hash", error)
+        historical = self.capture_dir("historical-preset")
+        code, _, error = run_tool(sim_budget_compare, [str(before), str(historical)])
+        self.assertEqual(code, 2)
+        self.assertIn("preset_hash", error)
+
+    def test_invalid_preset_hash_is_refused(self):
+        budgets = self.root / "preset-format-budgets.json"
+        emit_budgets(self.capture_dir("preset-format-base"), budgets)
+        data = read_budgets(budgets)
+        for index, value in enumerate((None, 3, True, "a" * 63, "A" * 64, "")):
+            directory = self.capture_dir(f"bad-preset-{index}", overrides={"preset_hash": value})
+            with self.assertRaisesRegex(ValueError, "preset_hash"):
+                sim_budget_io.load_capture(directory)
+            data["identity"]["preset_hash"] = value
+            budgets.write_text(json.dumps(data), encoding="utf-8")
+            if value is None:
+                self.assertIsNone(check_sim_budgets.load_budgets(budgets)["identity"]["preset_hash"])
+            else:
+                with self.assertRaisesRegex(ValueError, "preset_hash"):
+                    check_sim_budgets.load_budgets(budgets)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -101,6 +247,114 @@ class SimBudgetGateTests(unittest.TestCase):
 
     def capture_dir(self, name: str, **kwargs: Any) -> Path:
         return write_capture(self.root / name, **kwargs)
+
+    def test_every_budget_tool_refuses_external_artifact_references(self):
+        reference = self.capture_dir("reference")
+        budgets = self.root / "budgets.json"
+        emit_budgets(reference, budgets)
+        directory = self.capture_dir("unsafe")
+        manifest_path = directory / "capture.json"
+        manifest = read_budgets(manifest_path)
+        for artifact in ROOTED_REFERENCES + ESCAPING_REFERENCES:
+            manifest["runs"][0]["artifact"] = artifact
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.subTest(artifact=artifact):
+                with self.assertRaisesRegex(ValueError, "fixture reference"):
+                    sim_budget_io.load_capture(directory)
+                for module, argv in (
+                        (propose_sim_budgets, [str(directory)]),
+                        (check_sim_budgets, [str(directory), str(budgets)]),
+                        (sim_budget_compare, [str(reference), str(directory)])):
+                    code, out, err = run_tool(module, argv)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn("fixture reference", err)
+
+    def test_artifact_links_cannot_leave_capture_directory(self):
+        directory = self.capture_dir("linked")
+        target = self.root / "outside.json"
+        artifact = directory / "default.json"
+        artifact.rename(target)
+        symlink_or_skip(self, artifact, target)
+        with self.assertRaisesRegex(ValueError, "resolves outside root"):
+            sim_budget_io.load_capture(directory)
+
+    def test_manifest_and_run_require_regular_files_before_read(self):
+        directory = self.capture_dir("non-regular")
+        original_stat = Path.stat
+        original_read = Path.read_text
+        for name in ("capture.json", "default.json"):
+            for mode in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR):
+                def status(path, *args, **kwargs):
+                    if path == directory / name:
+                        return os.stat_result((mode,) + (0,) * 9)
+                    return original_stat(path, *args, **kwargs)
+
+                def read(path, *args, **kwargs):
+                    if path == directory / name:
+                        raise AssertionError("unchecked read")
+                    return original_read(path, *args, **kwargs)
+
+                with self.subTest(name=name, mode=mode), \
+                        mock.patch.object(Path, "stat", status), \
+                        mock.patch.object(Path, "read_text", read), \
+                        self.assertRaisesRegex(ValueError, "not a regular file"):
+                    sim_budget_io.load_capture(directory)
+
+    def test_selected_capture_directory_alias_keeps_metadata_checks(self):
+        actual = self.capture_dir("actual")
+        directory = self.root / "alias"
+        directory_link(directory, actual.resolve())
+        original_stat = Path.stat
+        try:
+            sim_budget_io.load_capture(directory)
+            for name in ("capture.json", "default.json"):
+                for mode in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR):
+                    def status(path, *args, **kwargs):
+                        if path == directory / name:
+                            return os.stat_result((mode,) + (0,) * 9)
+                        return original_stat(path, *args, **kwargs)
+
+                    with self.subTest(name=name, mode=mode), \
+                            mock.patch.object(Path, "stat", status), \
+                            self.assertRaisesRegex(ValueError, "not a regular file"):
+                        sim_budget_io.load_capture(directory)
+        finally:
+            remove_directory_link(directory)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "OS has no mkfifo")
+    def test_fifo_manifest_and_run_are_refused_without_reading(self):
+        directory = self.capture_dir("fifo")
+        original_read = Path.read_text
+        for name in ("capture.json", "default.json"):
+            path = directory / name
+            content = path.read_bytes()
+            path.unlink()
+            os.mkfifo(path)
+
+            def read(candidate, *args, **kwargs):
+                if candidate == path:
+                    raise AssertionError("unchecked read")
+                return original_read(candidate, *args, **kwargs)
+
+            try:
+                with self.subTest(name=name), mock.patch.object(Path, "read_text", read), \
+                        self.assertRaisesRegex(ValueError, "not a regular file"):
+                    sim_budget_io.load_capture(directory)
+            finally:
+                path.unlink()
+                path.write_bytes(content)
+
+    def test_normalized_nested_artifact_reference_stays_valid(self):
+        directory = self.capture_dir("nested")
+        (directory / "nested").mkdir()
+        (directory / "default.json").rename(directory / "nested/default.json")
+        (directory / "nested\\default.json").write_bytes((directory / "nested/default.json").read_bytes())
+        manifest_path = directory / "capture.json"
+        manifest = read_budgets(manifest_path)
+        for artifact in ("nested/./unused/../default.json", "nested\\default.json"):
+            manifest["runs"][0]["artifact"] = artifact
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(list(sim_budget_io.load_capture(directory)["presets"]), list(PRESETS))
 
     def assert_workload_acceptance(self, directory: Path, reference: Path, budgets: Path,
                                    key: str, accepted: bool) -> None:

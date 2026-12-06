@@ -1,10 +1,19 @@
 #include "FarLodSystem.h"
+#include "DiagnosticDrawTable.h"
+#include "core/Profiler.h"
+#include "rendering/AttributedGl.h"
 
+#include "FarLodIntegrationBudget.h"
+#include "FarWorldSelection.h"
+#include "GBufferTargets.h"
 #include "Shader.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/Crc32.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/MarchingCubes.h"
 #include "passes/PassGlHelpers.h"
 
@@ -25,15 +34,12 @@ constexpr float kRegionSize = static_cast<float>(Luminumbra::World::kFarLodRegio
 constexpr int kChunksPerFarLodRegion =
     Luminumbra::World::kFarLodRegionSizeMeters / Luminumbra::CHUNK_SIZE_X;
 
-int floor_divide(int value, int divisor) {
-    const int quotient = value / divisor;
-    const int remainder = value % divisor;
-    return remainder < 0 ? quotient - 1 : quotient;
-}
+// The former local division helper required this positive divisor.
+static_assert(kChunksPerFarLodRegion > 0);
 
 bool belongs_to_region(const Luminumbra::Systems::FarLodSdfSnapshotEntry& entry, int rx, int rz) {
-    return floor_divide(entry.coords.x, kChunksPerFarLodRegion) == rx &&
-           floor_divide(entry.coords.z, kChunksPerFarLodRegion) == rz;
+    return Core::FloorDiv(entry.coords.x, kChunksPerFarLodRegion) == rx &&
+           Core::FloorDiv(entry.coords.z, kChunksPerFarLodRegion) == rz;
 }
 
 std::size_t far_lod_tile_bytes(const Luminumbra::World::FarLodTile& tile) {
@@ -132,15 +138,6 @@ void BuildFarLodWaterSheet(const Luminumbra::World::FarLodTile& tile,
     }
 }
 
-bool tile_has_authoritative_bricks(const Luminumbra::World::FarLodTile& tile) {
-    return std::any_of(tile.sdf_bricks.begin(),
-                       tile.sdf_bricks.end(),
-                       [](const Luminumbra::World::FarLodSdfBrickDescriptor& brick) {
-                           return brick.source_kind ==
-                                  Luminumbra::World::FarLodBrickSourceKind::Authoritative;
-                       });
-}
-
 Luminumbra::World::FarLodTile
 rebase_authoritative_tile(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                           Luminumbra::World::FarLodTile&& stale,
@@ -170,271 +167,11 @@ rebase_authoritative_tile(const Luminumbra::Systems::SHIELD_WorldSystem& world,
     return fresh;
 }
 
-bool complete_authoritative_stacks(const Luminumbra::Systems::SHIELD_WorldSystem& world,
-                                   Luminumbra::World::FarLodTile& tile,
-                                   std::string& error,
-                                   bool& changed) {
-    struct AuthorityColumn {
-        int x = 0;
-        int z = 0;
-        int min_y = 0;
-        int max_y = 0;
-    };
-    std::vector<AuthorityColumn> columns;
-    for (const auto& brick : tile.sdf_bricks) {
-        if (brick.source_kind != Luminumbra::World::FarLodBrickSourceKind::Authoritative) {
-            continue;
-        }
-        auto found =
-            std::find_if(columns.begin(), columns.end(), [&](const AuthorityColumn& column) {
-                return column.x == brick.local_chunk_x && column.z == brick.local_chunk_z;
-            });
-        if (found == columns.end()) {
-            columns.push_back(
-                {brick.local_chunk_x, brick.local_chunk_z, brick.chunk_y, brick.chunk_y});
-        } else {
-            found->min_y = std::min(found->min_y, brick.chunk_y);
-            found->max_y = std::max(found->max_y, brick.chunk_y);
-        }
-    }
-    if (columns.empty()) {
-        return true;
-    }
-
-    const int sample_step = Luminumbra::World::FarLodSampleStepMeters(tile.tier);
-    std::set<std::tuple<int, int, int>> required; // (z, x, y), canonical
-    for (const AuthorityColumn& column : columns) {
-        if (column.x <= 0 || column.x >= 31 || column.z <= 0 || column.z >= 31) {
-            error = "authoritative far-SDF column needs a cross-region halo";
-            return false;
-        }
-        int min_y = column.min_y - 1;
-        int max_y = column.max_y + 1;
-        for (int halo_z = column.z - 1; halo_z <= column.z + 1; ++halo_z) {
-            for (int halo_x = column.x - 1; halo_x <= column.x + 1; ++halo_x) {
-                const int base_x = halo_x * Luminumbra::CHUNK_SIZE_X;
-                const int base_z = halo_z * Luminumbra::CHUNK_SIZE_Z;
-                for (int local_z = 0; local_z <= Luminumbra::CHUNK_SIZE_Z; local_z += sample_step) {
-                    for (int local_x = 0; local_x <= Luminumbra::CHUNK_SIZE_X;
-                         local_x += sample_step) {
-                        const std::size_t sx =
-                            static_cast<std::size_t>((base_x + local_x) / sample_step);
-                        const std::size_t sz =
-                            static_cast<std::size_t>((base_z + local_z) / sample_step);
-                        const float height = Luminumbra::World::DequantizeFarLodHeight(
-                            tile.height_q[sx + sz * tile.samples_per_side]);
-                        const int surface_y = static_cast<int>(
-                            std::floor(height / static_cast<float>(Luminumbra::CHUNK_SIZE_Y)));
-                        min_y = std::min(min_y, surface_y - 1);
-                        max_y = std::max(max_y, surface_y + 1);
-                    }
-                }
-            }
-        }
-        for (int halo_z = column.z - 1; halo_z <= column.z + 1; ++halo_z) {
-            for (int halo_x = column.x - 1; halo_x <= column.x + 1; ++halo_x) {
-                for (int chunk_y = min_y; chunk_y <= max_y; ++chunk_y) {
-                    required.emplace(halo_z, halo_x, chunk_y);
-                }
-            }
-        }
-    }
-
-    const auto exists = [&](int x, int y, int z) {
-        return std::any_of(tile.sdf_bricks.begin(), tile.sdf_bricks.end(), [&](const auto& brick) {
-            return brick.local_chunk_x == x && brick.local_chunk_z == z && brick.chunk_y == y;
-        });
-    };
-    const auto worldgen_scope = world.acquire_worldgen_sample_scope();
-    for (const auto& [local_z, local_x, chunk_y] : required) {
-        if (exists(local_x, chunk_y, local_z)) {
-            continue;
-        }
-        const IVec3 coords(tile.rx * kChunksPerFarLodRegion + local_x,
-                           chunk_y,
-                           tile.rz * kChunksPerFarLodRegion + local_z);
-        Luminumbra::Chunk scratch(coords);
-        world.GenerateChunkData(scratch, 1);
-        Luminumbra::World::FarLodSdfSnapshot generated;
-        generated.coords = coords;
-        generated.source_kind = Luminumbra::World::FarLodBrickSourceKind::RegenerableCache;
-        generated.sdf_data = std::move(scratch.sdf_data);
-        generated.material_data = std::move(scratch.material_data);
-        std::string reduction_error;
-        const auto reduced =
-            Luminumbra::World::ReduceChunkSdfIntoFarTile(tile, generated, &reduction_error);
-        if (reduced == Luminumbra::World::FarLodSdfReduceResult::Error) {
-            error = "failed to generate far-SDF halo brick: " + reduction_error;
-            return false;
-        }
-        changed = changed || reduced != Luminumbra::World::FarLodSdfReduceResult::Unchanged;
-    }
-    return true;
-}
-
 u32 far_brick_crc(const i16* density, const u8* material, std::size_t count) {
     Luminumbra::Core::Crc32Accumulator crc;
     crc.Update(density, count * sizeof(i16));
     crc.Update(material, count);
     return crc.Value();
-}
-
-bool synchronize_regenerable_boundaries(Luminumbra::World::FarLodTile& tile,
-                                        std::string& error,
-                                        bool& changed) {
-    using Sample = std::pair<i16, u8>;
-    std::map<std::tuple<int, int, int>, Sample> authority_samples;
-    const u32 side = Luminumbra::World::FarLodSdfBrickSamplesPerSide(tile.tier);
-    const int step = Luminumbra::World::FarLodSampleStepMeters(tile.tier);
-    const std::size_t count = Luminumbra::World::FarLodSdfBrickSampleCount(tile.tier);
-    for (std::size_t brick_index = 0; brick_index < tile.sdf_bricks.size(); ++brick_index) {
-        const auto& brick = tile.sdf_bricks[brick_index];
-        if (brick.source_kind != Luminumbra::World::FarLodBrickSourceKind::Authoritative) {
-            continue;
-        }
-        const std::size_t payload = brick_index * count;
-        for (u32 z = 0; z < side; ++z) {
-            for (u32 y = 0; y < side; ++y) {
-                for (u32 x = 0; x < side; ++x) {
-                    const std::size_t sample = payload + static_cast<std::size_t>(x) +
-                                               static_cast<std::size_t>(y) * side +
-                                               static_cast<std::size_t>(z) * side * side;
-                    const auto key = std::make_tuple(
-                        static_cast<int>(brick.local_chunk_x) * Luminumbra::CHUNK_SIZE_X +
-                            static_cast<int>(x) * step,
-                        brick.chunk_y * Luminumbra::CHUNK_SIZE_Y + static_cast<int>(y) * step,
-                        static_cast<int>(brick.local_chunk_z) * Luminumbra::CHUNK_SIZE_Z +
-                            static_cast<int>(z) * step);
-                    const Sample value(tile.sdf_density_q[sample], tile.sdf_material[sample]);
-                    const auto [found, inserted] = authority_samples.emplace(key, value);
-                    if (!inserted && found->second != value) {
-                        error = "adjacent authoritative far-SDF bricks disagree on a shared sample";
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    for (std::size_t brick_index = 0; brick_index < tile.sdf_bricks.size(); ++brick_index) {
-        auto& brick = tile.sdf_bricks[brick_index];
-        if (brick.source_kind != Luminumbra::World::FarLodBrickSourceKind::RegenerableCache) {
-            continue;
-        }
-        const std::size_t payload = brick_index * count;
-        bool brick_changed = false;
-        for (u32 z = 0; z < side; ++z) {
-            for (u32 y = 0; y < side; ++y) {
-                for (u32 x = 0; x < side; ++x) {
-                    const auto key = std::make_tuple(
-                        static_cast<int>(brick.local_chunk_x) * Luminumbra::CHUNK_SIZE_X +
-                            static_cast<int>(x) * step,
-                        brick.chunk_y * Luminumbra::CHUNK_SIZE_Y + static_cast<int>(y) * step,
-                        static_cast<int>(brick.local_chunk_z) * Luminumbra::CHUNK_SIZE_Z +
-                            static_cast<int>(z) * step);
-                    const auto authoritative = authority_samples.find(key);
-                    if (authoritative == authority_samples.end()) {
-                        continue;
-                    }
-                    const std::size_t sample = payload + static_cast<std::size_t>(x) +
-                                               static_cast<std::size_t>(y) * side +
-                                               static_cast<std::size_t>(z) * side * side;
-                    if (tile.sdf_density_q[sample] != authoritative->second.first ||
-                        tile.sdf_material[sample] != authoritative->second.second) {
-                        tile.sdf_density_q[sample] = authoritative->second.first;
-                        tile.sdf_material[sample] = authoritative->second.second;
-                        brick_changed = true;
-                    }
-                }
-            }
-        }
-        if (brick_changed) {
-            brick.payload_crc32 = far_brick_crc(
-                tile.sdf_density_q.data() + payload, tile.sdf_material.data() + payload, count);
-            changed = true;
-        }
-    }
-    return true;
-}
-
-bool derive_authoritative_surface_water(Luminumbra::World::FarLodTile& tile,
-                                        std::string& error,
-                                        bool& changed) {
-    const u32 side = Luminumbra::World::FarLodSdfBrickSamplesPerSide(tile.tier);
-    const int step = Luminumbra::World::FarLodSampleStepMeters(tile.tier);
-    const std::size_t count = Luminumbra::World::FarLodSdfBrickSampleCount(tile.tier);
-    std::set<std::pair<int, int>> authoritative_columns;
-    for (const auto& brick : tile.sdf_bricks) {
-        if (brick.source_kind == Luminumbra::World::FarLodBrickSourceKind::Authoritative) {
-            authoritative_columns.emplace(brick.local_chunk_x, brick.local_chunk_z);
-        }
-    }
-    for (const auto& [column_x, column_z] : authoritative_columns) {
-        for (u32 local_z = 0; local_z < side; ++local_z) {
-            for (u32 local_x = 0; local_x < side; ++local_x) {
-                std::map<int, i16> vertical;
-                for (std::size_t brick_index = 0; brick_index < tile.sdf_bricks.size();
-                     ++brick_index) {
-                    const auto& brick = tile.sdf_bricks[brick_index];
-                    if (brick.local_chunk_x != column_x || brick.local_chunk_z != column_z) {
-                        continue;
-                    }
-                    const std::size_t payload = brick_index * count;
-                    for (u32 local_y = 0; local_y < side; ++local_y) {
-                        const std::size_t sample = payload + static_cast<std::size_t>(local_x) +
-                                                   static_cast<std::size_t>(local_y) * side +
-                                                   static_cast<std::size_t>(local_z) * side * side;
-                        const int world_y = brick.chunk_y * Luminumbra::CHUNK_SIZE_Y +
-                                            static_cast<int>(local_y) * step;
-                        const auto [found, inserted] =
-                            vertical.emplace(world_y, tile.sdf_density_q[sample]);
-                        if (!inserted && found->second != tile.sdf_density_q[sample]) {
-                            error = "far-SDF water derivation found a mismatched vertical boundary "
-                                    "sample";
-                            return false;
-                        }
-                    }
-                }
-                bool found_surface = false;
-                float top_surface_y = 0.0f;
-                for (auto lower = vertical.begin(); lower != vertical.end(); ++lower) {
-                    auto upper = std::next(lower);
-                    if (upper == vertical.end()) {
-                        break;
-                    }
-                    const float d0 = Luminumbra::World::DequantizeFarLodSdf(lower->second);
-                    const float d1 = Luminumbra::World::DequantizeFarLodSdf(upper->second);
-                    if (d0 <= 0.0f && d1 > 0.0f) {
-                        const float denominator = d1 - d0;
-                        const float t = denominator > 0.0f ? -d0 / denominator : 0.0f;
-                        top_surface_y = static_cast<float>(lower->first) +
-                                        t * static_cast<float>(upper->first - lower->first);
-                        found_surface = true;
-                    }
-                }
-                if (!found_surface) {
-                    error = "far-SDF water derivation found no top solid crossing";
-                    return false;
-                }
-                const std::size_t sample_x = static_cast<std::size_t>(
-                    (column_x * Luminumbra::CHUNK_SIZE_X + static_cast<int>(local_x) * step) /
-                    step);
-                const std::size_t sample_z = static_cast<std::size_t>(
-                    (column_z * Luminumbra::CHUNK_SIZE_Z + static_cast<int>(local_z) * step) /
-                    step);
-                u8& flags = tile.flags[sample_x + sample_z * tile.samples_per_side];
-                const u8 next =
-                    top_surface_y < Luminumbra::SEA_LEVEL
-                        ? static_cast<u8>(flags | Luminumbra::World::kFarLodSampleFlagWater)
-                        : static_cast<u8>(flags & ~Luminumbra::World::kFarLodSampleFlagWater);
-                if (next != flags) {
-                    flags = next;
-                    changed = true;
-                }
-            }
-        }
-    }
-    return true;
 }
 
 using WorldBrick = Luminumbra::World::FarLodWorldSdfBrickDescriptor;
@@ -468,7 +205,7 @@ bool valid_world_brick(const WorldBrick& brick) {
 }
 
 int region_for_chunk(int chunk) {
-    return floor_divide(chunk, kChunksPerFarLodRegion);
+    return Core::FloorDiv(chunk, kChunksPerFarLodRegion);
 }
 
 bool is_home_chunk(int chunk_x, int chunk_z, int rx, int rz) {
@@ -945,6 +682,9 @@ FarLodWorkerBuildOutcome BuildFarLodWorkerTile(const Systems::SHIELD_WorldSystem
         return true;
     };
 
+    // The home tile is stream-validated before its first reduction only; later
+    // reductions keep it valid, and validation CRCs every brick it holds.
+    bool home_tile_validated = false;
     const auto overlay_authority = [&](const World::FarLodSdfSnapshot& reduction,
                                        bool update_home,
                                        const char* source_label) -> bool {
@@ -965,12 +705,15 @@ FarLodWorkerBuildOutcome BuildFarLodWorkerTile(const Systems::SHIELD_WorldSystem
         if (update_home) {
             std::string reduction_error;
             const auto reduced =
-                World::ReduceChunkSdfIntoFarTile(tile, reduction, &reduction_error);
+                home_tile_validated
+                    ? World::ReduceChunkSdfIntoValidatedFarTile(tile, reduction, &reduction_error)
+                    : World::ReduceChunkSdfIntoFarTile(tile, reduction, &reduction_error);
             if (reduced == World::FarLodSdfReduceResult::Error) {
                 outcome.error = std::string("failed to update home ") + source_label +
                                 " far SDF: " + reduction_error;
                 return false;
             }
+            home_tile_validated = true;
             outcome.changed = outcome.changed || reduced != World::FarLodSdfReduceResult::Unchanged;
         }
         return true;
@@ -1035,7 +778,7 @@ FarLodWorkerBuildOutcome BuildFarLodWorkerTile(const Systems::SHIELD_WorldSystem
                         outcome.error = "durable chunk record is outside its LMR1 home region";
                         return outcome;
                     }
-                    if (durable_chunk->sdf_provenance() != ChunkSdfProvenance::LoadedOrEdited ||
+                    if (!durable_chunk->has_terrain_authority() ||
                         !is_halo_chunk(coords.x, coords.z, rx, rz)) {
                         continue;
                     }
@@ -1060,7 +803,15 @@ FarLodWorkerBuildOutcome BuildFarLodWorkerTile(const Systems::SHIELD_WorldSystem
             !is_halo_chunk(entry.coords.x, entry.coords.z, rx, rz)) {
             continue;
         }
-        const World::FarLodSdfSnapshot reduction = entry.as_reduction_snapshot();
+        if (!entry.payload) {
+            outcome.error = "live authoritative far snapshot is missing its immutable payload";
+            return outcome;
+        }
+        const World::FarLodSdfSnapshot& reduction = entry.as_reduction_snapshot();
+        // Water-only ownership uses LoadedOrEdited save provenance too. Its
+        // generated terrain must follow the pristine heightfield path.
+        if (reduction.source_kind == World::FarLodBrickSourceKind::RegenerableCache)
+            continue;
         if (!overlay_authority(reduction, belongs_to_region(entry, rx, rz), "live authoritative")) {
             return outcome;
         }
@@ -1206,6 +957,7 @@ FarLodWorkerBuildOutcome BuildFarLodWorkerTile(const Systems::SHIELD_WorldSystem
         outcome.error = "far-SDF worker produced an empty mesh";
         return outcome;
     }
+    outcome.terrain_has_sdf = !assembly.bricks.empty() || !tile.sdf_bricks.empty();
     outcome.ok = true;
     outcome.tile = std::move(tile);
     return outcome;
@@ -1218,27 +970,48 @@ FarLodSystem::~FarLodSystem() {
     // context was current; here we only make sure no build job can outlive
     // the world pointer it samples.
     wait_for_builds();
+    m_tile_saves.close();
+}
+
+void FarLodSystem::set_save_dir(std::filesystem::path save_dir) {
+    if (m_save_dir == save_dir)
+        return;
+    prepare_world_swap();
+    m_save_dir = std::move(save_dir);
 }
 
 u64 FarLodSystem::region_key(int rx, int rz) {
     return (static_cast<u64>(static_cast<u32>(rx)) << 32) | static_cast<u64>(static_cast<u32>(rz));
 }
 
-void FarLodSystem::wait_for_builds() {
+void FarLodSystem::wait_for_accepted_cache_writes() {
+    m_tile_saves.flush();
+}
+
+void FarLodSystem::wait_for_world_readers() {
     if (m_job_system) {
         for (const JobHandle& handle : m_inflight_handles) {
             m_job_system->wait(handle);
         }
     }
     m_inflight_handles.clear();
+    wait_for_accepted_cache_writes();
+}
+
+void FarLodSystem::wait_for_builds() {
+    wait_for_world_readers();
+    // The reader fence flushed accepted saves to their captured paths.
+    // Discard pending builds and ready uploads; accepted writes are already complete.
     m_pending.clear();
-    std::lock_guard<std::mutex> lock(m_shared->mutex);
+    m_ready_builds.clear();
+    LUMIN_PROFILE_LOCK(std::lock_guard<std::mutex>, lock, m_shared->mutex, "Far build lock wait");
     m_shared->completed.clear();
 }
 
 void FarLodSystem::prepare_world_swap() {
     wait_for_builds();
     m_world = nullptr;
+    m_submitted_live_terrain.clear();
     ++m_epoch;
 }
 
@@ -1274,6 +1047,7 @@ void FarLodSystem::release_region(ResidentRegion& region) {
 
 void FarLodSystem::shutdown() {
     prepare_world_swap();
+    m_resident_live_terrain.clear();
     for (auto& [key, region] : m_residents) {
         (void)key;
         release_region(region);
@@ -1311,66 +1085,89 @@ std::size_t FarLodSystem::total_resident_bytes() const {
     return bytes;
 }
 
-void FarLodSystem::integrate_completed_builds() {
-    std::vector<BuildResult> completed;
-    {
-        std::lock_guard<std::mutex> lock(m_shared->mutex);
-        if (m_shared->completed.empty()) {
-            return;
-        }
-        const std::size_t take = std::min(kMaxUploadsPerFrame, m_shared->completed.size());
-        completed.assign(std::make_move_iterator(m_shared->completed.begin()),
-                         std::make_move_iterator(m_shared->completed.begin() +
-                                                 static_cast<std::ptrdiff_t>(take)));
-        m_shared->completed.erase(m_shared->completed.begin(),
-                                  m_shared->completed.begin() + static_cast<std::ptrdiff_t>(take));
-    }
+bool FarLodSystem::build_result_current(const BuildResult& result) const {
+    return m_world && result.epoch == m_epoch && result.sdf_snapshot &&
+           result.capture_epoch == result.sdf_snapshot->capture_epoch &&
+           result.params_hash == result.sdf_snapshot->params_hash &&
+           result.params_hash == m_params_hash &&
+           result.authority_revision == result.sdf_snapshot->authority_revision &&
+           result.region_authority_revision == result.sdf_snapshot->region_authority_revision &&
+           result.region_authority_revision ==
+               m_world->far_lod_region_authority_revision(result.rx, result.rz) &&
+           m_world->is_far_lod_sdf_snapshot_current(*result.sdf_snapshot, true);
+}
 
-    for (BuildResult& result : completed) {
+void FarLodSystem::queue_completed_saves() {
+    // Persistence admission is independent of the GL upload budget. Both
+    // queues are bounded by the shared pending-build admission limit.
+    for (std::size_t processed = 0; processed < kMaxBuildDispatchesPerFrame; ++processed) {
+        if (m_tile_saves.diagnostics().pending >= World::AsyncFarLodStore::kMaxPendingSaves)
+            break;
+        BuildResult result;
+        {
+            LUMIN_PROFILE_LOCK(
+                std::lock_guard<std::mutex>, lock, m_shared->mutex, "Far build lock wait");
+            if (m_shared->completed.empty())
+                break;
+            result = std::move(m_shared->completed.front());
+            m_shared->completed.pop_front();
+        }
+        if (!build_result_current(result) || result.authority_build_failed ||
+            result.mesh.vertices.empty() || result.mesh.indices.empty()) {
+            if (result.authority_build_failed)
+                ++m_stats.authority_build_failures;
+            else
+                ++m_stats.stale_results_rejected;
+            ++m_stats.builds_integrated_failed;
+            ++m_stats.builds_failed_total;
+            m_pending.erase(region_key(result.rx, result.rz));
+            continue;
+        }
+        if (result.tile_changed && !result.save_dir.empty() && result.persistence_allowed) {
+            // The owner is the sole producer; after the capacity check the
+            // consumer can only free slots. Moving transfers all tile arrays.
+            if (!m_tile_saves.enqueue(
+                    result.save_dir, std::move(result.tile), m_world, result.authority_revision)) {
+                LUMIN_PROFILE_LOCK(
+                    std::lock_guard<std::mutex>, lock, m_shared->mutex, "Far build lock wait");
+                m_shared->completed.push_front(std::move(result));
+                break;
+            }
+        }
+        result.queued_frame = m_frame;
+        m_ready_builds.push_back(std::move(result));
+    }
+}
+
+void FarLodSystem::integrate_completed_builds() {
+    queue_completed_saves();
+    FarLodIntegrationBudget budget;
+    for (std::size_t processed = 0; processed < kMaxUploadsPerFrame && !m_ready_builds.empty();
+         ++processed) {
+        const BuildResult& head = m_ready_builds.front();
+        const bool current = build_result_current(head);
+        if (current &&
+            !budget.admit(head.upload_bytes, m_frame - head.queued_frame, m_pending.size()))
+            break;
+        BuildResult result = std::move(m_ready_builds.front());
+        m_ready_builds.pop_front();
         const u64 key = region_key(result.rx, result.rz);
         m_pending.erase(key);
-        const bool snapshot_stale =
-            !m_world || !result.sdf_snapshot ||
-            result.capture_epoch != result.sdf_snapshot->capture_epoch ||
-            result.params_hash != result.sdf_snapshot->params_hash ||
-            result.params_hash != m_params_hash ||
-            result.authority_revision != result.sdf_snapshot->authority_revision ||
-            result.region_authority_revision != result.sdf_snapshot->region_authority_revision ||
-            result.region_authority_revision !=
-                m_world->far_lod_region_authority_revision(result.rx, result.rz) ||
-            !m_world->is_far_lod_sdf_snapshot_current(*result.sdf_snapshot);
-        if (snapshot_stale) {
+        if (!current) {
             ++m_stats.stale_results_rejected;
-        }
-        if (result.authority_build_failed) {
-            ++m_stats.authority_build_failures;
-        }
-        if (result.epoch != m_epoch || snapshot_stale || result.mesh.vertices.empty() ||
-            result.mesh.indices.empty()) {
-            //  a build that returned an empty mesh (or raced an epoch swap)
-            // never becomes resident — counted so the gate can tell empty-mesh failures
-            // apart from build-throttle starvation on the mountains preset.
             ++m_stats.builds_integrated_failed;
             ++m_stats.builds_failed_total;
             continue;
         }
-        bool persistence_pending = false;
-        if (result.tile_changed && !result.save_dir.empty() && result.persistence_allowed) {
-            std::vector<std::string> errors;
-            if (!World::FarLodStore(result.save_dir).save_tile(result.tile, &errors)) {
-                ++m_stats.authority_build_failures;
-                ++m_stats.builds_integrated_failed;
-                ++m_stats.builds_failed_total;
-                continue;
-            }
-        } else if (result.tile_changed && !result.save_dir.empty()) {
-            // Dirty authoritative chunks are persisted by WorldSaveService
-            // first. Keep the resident visual result, but schedule another CPU
-            // build after the dirty bit clears so derived FSD2 can follow.
-            persistence_pending = true;
-        }
+        const bool persistence_pending =
+            result.tile_changed && !result.save_dir.empty() && !result.persistence_allowed;
 
         ResidentRegion region;
+        region.terrain_has_sdf = result.terrain_has_sdf;
+        region.diagnostic_generation = {result.epoch,
+                                        result.capture_epoch,
+                                        result.params_hash,
+                                        result.region_authority_revision};
         region.tier = result.tier;
         region.rx = result.rx;
         region.rz = result.rz;
@@ -1380,17 +1177,17 @@ void FarLodSystem::integrate_completed_builds() {
         glGenBuffers(1, &region.ebo);
         const std::string label_prefix =
             "farlod.region." + std::to_string(result.rx) + "." + std::to_string(result.rz);
-        PassGl::label_gl_object(GL_VERTEX_ARRAY, region.vao, label_prefix + ".vao");
-        PassGl::label_gl_object(GL_BUFFER, region.vbo, label_prefix + ".vbo");
-        PassGl::label_gl_object(GL_BUFFER, region.ebo, label_prefix + ".ebo");
 
         glBindVertexArray(region.vao);
+        PassGl::label_gl_object(GL_VERTEX_ARRAY, region.vao, label_prefix + ".vao");
         glBindBuffer(GL_ARRAY_BUFFER, region.vbo);
+        PassGl::label_gl_object(GL_BUFFER, region.vbo, label_prefix + ".vbo");
         glBufferData(GL_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(result.mesh.vertices.size() * sizeof(VoxelVertex)),
                      result.mesh.vertices.data(),
                      GL_STATIC_DRAW);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, region.ebo);
+        PassGl::label_gl_object(GL_BUFFER, region.ebo, label_prefix + ".ebo");
         glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(result.mesh.indices.size() * sizeof(u32)),
                      result.mesh.indices.data(),
@@ -1414,17 +1211,18 @@ void FarLodSystem::integrate_completed_builds() {
             glGenVertexArrays(1, &region.water_vao);
             glGenBuffers(1, &region.water_vbo);
             glGenBuffers(1, &region.water_ebo);
-            PassGl::label_gl_object(GL_VERTEX_ARRAY, region.water_vao, label_prefix + ".water.vao");
-            PassGl::label_gl_object(GL_BUFFER, region.water_vbo, label_prefix + ".water.vbo");
-            PassGl::label_gl_object(GL_BUFFER, region.water_ebo, label_prefix + ".water.ebo");
+
             glBindVertexArray(region.water_vao);
+            PassGl::label_gl_object(GL_VERTEX_ARRAY, region.water_vao, label_prefix + ".water.vao");
             glBindBuffer(GL_ARRAY_BUFFER, region.water_vbo);
+            PassGl::label_gl_object(GL_BUFFER, region.water_vbo, label_prefix + ".water.vbo");
             glBufferData(
                 GL_ARRAY_BUFFER,
                 static_cast<GLsizeiptr>(result.water_mesh.vertices.size() * sizeof(VoxelVertex)),
                 result.water_mesh.vertices.data(),
                 GL_STATIC_DRAW);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, region.water_ebo);
+            PassGl::label_gl_object(GL_BUFFER, region.water_ebo, label_prefix + ".water.ebo");
             glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                          static_cast<GLsizeiptr>(result.water_mesh.indices.size() * sizeof(u32)),
                          result.water_mesh.indices.data(),
@@ -1472,10 +1270,7 @@ void FarLodSystem::integrate_completed_builds() {
         region.persistence_pending = persistence_pending;
         if (m_coverage_enabled) {
             region.edited_samples_observed = true;
-            region.has_edited_samples =
-                std::any_of(result.tile.flags.begin(), result.tile.flags.end(), [](u8 flags) {
-                    return (flags & World::kFarLodSampleFlagEdited) != 0;
-                });
+            region.has_edited_samples = result.has_edited_samples;
         }
 
         auto existing = m_residents.find(key);
@@ -1488,6 +1283,7 @@ void FarLodSystem::integrate_completed_builds() {
         ++m_stats.builds_completed_total;
         ++m_stats.builds_integrated_ok; //  completed build became resident this frame
     }
+    m_stats.integration_uploads_deferred = m_ready_builds.size();
 }
 
 void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
@@ -1513,6 +1309,13 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
     m_stats.builds_integrated_ok = 0;
     m_stats.builds_integrated_failed = 0;
     m_stats.evictions_this_frame = 0;
+    m_stats.snapshot_bytes_copied = 0;
+    m_stats.integration_uploads_deferred = m_ready_builds.size();
+    const auto saves = m_tile_saves.diagnostics();
+    m_stats.tiles_saved_async = saves.saved - m_saved_observed;
+    m_saved_observed = saves.saved;
+    m_stats.pending_saves = saves.pending;
+    m_stats.tile_save_failures = saves.failed;
 
     if (!m_enabled || !m_job_system) {
         m_stats.pending_depth = m_pending.size();
@@ -1543,19 +1346,17 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
     std::vector<Wanted> wanted;
     const int camera_rx = static_cast<int>(std::floor(stream_pos.x / kRegionSize));
     const int camera_rz = static_cast<int>(std::floor(stream_pos.z / kRegionSize));
-    const int scan_radius = static_cast<int>(std::ceil(kF2OuterRangeMeters / kRegionSize)) + 1;
+    const int scan_radius = static_cast<int>(std::ceil(m_wanted_radius_m / kRegionSize)) + 1;
     for (int rz = camera_rz - scan_radius; rz <= camera_rz + scan_radius; ++rz) {
         for (int rx = camera_rx - scan_radius; rx <= camera_rx + scan_radius; ++rx) {
-            const float nearest = region_nearest_distance(rx, rz, stream_pos);
-            if (nearest > kF2OuterRangeMeters) {
+            const auto admission = region_admission(rx, rz, stream_pos);
+            if (!admission.wanted) {
                 continue;
             }
             // Retain far coverage beneath the live ring too. A camera above
             // the surface can outlive/cull its live terrain; horizontal ring
             // ownership alone must not leave an unrendered square below it.
-            const World::FarLodTier tier =
-                nearest < kF1OuterRangeMeters ? World::FarLodTier::F1 : World::FarLodTier::F2;
-            wanted.push_back({rx, rz, tier, nearest});
+            wanted.push_back({rx, rz, admission.tier, admission.nearest_m});
         }
     }
     // Nearest-first build order.
@@ -1585,10 +1386,11 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
         if (resident == m_residents.end()) {
             ++missing;
         }
-        if (m_pending.count(key) != 0 && m_pending[key] == want.tier) {
+        if (m_pending.count(key) != 0) {
             continue;
         }
-        if (dispatched >= kMaxBuildDispatchesPerFrame) {
+        if (dispatched >= kMaxBuildDispatchesPerFrame ||
+            m_pending.size() >= FarLodIntegrationBudget::kMaxBacklog) {
             continue;
         }
 
@@ -1614,6 +1416,7 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
         if (!sdf_snapshot) {
             continue;
         }
+        m_stats.snapshot_bytes_copied += sdf_snapshot->bytes_copied;
         const bool persistence_allowed =
             std::none_of(sdf_snapshot->entries.begin(),
                          sdf_snapshot->entries.end(),
@@ -1657,7 +1460,8 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
                 result.rz = rz;
                 result.authority_build_failed = !outcome.ok;
                 if (!outcome.ok) {
-                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    LUMIN_PROFILE_LOCK(
+                        std::lock_guard<std::mutex>, lock, shared->mutex, "Far build lock wait");
                     shared->completed.push_back(std::move(result));
                     return;
                 }
@@ -1675,12 +1479,42 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
                                     static_cast<float>(World::FarLodSampleStepMeters(tier));
                 result.max_height = World::DequantizeFarLodHeight(max_q);
                 result.mesh = std::move(outcome.mesh);
+                result.terrain_has_sdf = outcome.terrain_has_sdf;
                 // build the flat water sheet from the same
                 // tile's water flags (river channels + seabeds beyond the live ring).
                 BuildFarLodWaterSheet(tile, result.water_mesh);
+                result.has_edited_samples =
+                    std::any_of(tile.flags.begin(), tile.flags.end(), [](u8 flags) {
+                        return (flags & World::kFarLodSampleFlagEdited) != 0;
+                    });
+                // Check each exact GL byte size and the combined sum before any
+                // GLsizeiptr/u32 conversion or frame-budget accounting.
+                const auto add_bytes = [&result](std::size_t count, std::size_t stride) {
+                    const auto limit =
+                        static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max());
+                    if (count > limit / stride)
+                        return false;
+                    const std::size_t bytes = count * stride;
+                    if (bytes > std::numeric_limits<std::size_t>::max() - result.upload_bytes)
+                        return false;
+                    result.upload_bytes += bytes;
+                    return true;
+                };
+                result.authority_build_failed =
+                    result.mesh.indices.size() >
+                        static_cast<std::size_t>(std::numeric_limits<GLsizei>::max()) ||
+                    result.water_mesh.indices.size() >
+                        static_cast<std::size_t>(std::numeric_limits<GLsizei>::max()) ||
+                    !add_bytes(result.mesh.vertices.size(), sizeof(VoxelVertex)) ||
+                    !add_bytes(result.mesh.indices.size(), sizeof(u32)) ||
+                    !add_bytes(result.water_mesh.vertices.size(), sizeof(VoxelVertex)) ||
+                    !add_bytes(result.water_mesh.indices.size(), sizeof(u32)) ||
+                    result.tile_bytes >
+                        std::numeric_limits<std::size_t>::max() - result.upload_bytes;
                 result.tile = std::move(tile);
 
-                std::lock_guard<std::mutex> lock(shared->mutex);
+                LUMIN_PROFILE_LOCK(
+                    std::lock_guard<std::mutex>, lock, shared->mutex, "Far build lock wait");
                 shared->completed.push_back(std::move(result));
             }},
             JobPriority::Normal);
@@ -1688,6 +1522,8 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
             m_inflight_handles.push_back(handle);
         }
     }
+
+    m_stats.pending_saves = m_tile_saves.diagnostics().pending;
 
     // Drop completed handles so the wait list stays bounded.
     m_inflight_handles.erase(std::remove_if(m_inflight_handles.begin(),
@@ -1791,11 +1627,160 @@ void FarLodSystem::update(const Systems::SHIELD_WorldSystem& world_system,
     m_stats.pending_depth = m_pending.size();
 }
 
+void FarLodSystem::set_horizon(float radius_m, float outer_clip_m) {
+    // Independently narrowed double inputs can differ by one float ULP when
+    // radius and clip straddle a power of two; retain the resolver's 50 m pair.
+    if (!std::isfinite(radius_m) || radius_m < kF1OuterRangeMeters ||
+        radius_m > kF2OuterRangeMeters || !std::isfinite(outer_clip_m) ||
+        std::abs(outer_clip_m - (radius_m + 50.0f)) > 0.001f)
+        return;
+    m_wanted_radius_m = radius_m;
+    m_outer_clip_m = outer_clip_m;
+    // update() recomputes admission each frame, keeps revisions on retained
+    // tiles and evicts only derived meshes outside the new wanted set. Growing
+    // the horizon uses the same authoritative snapshot/revision checks.
+}
+
+FarLodSystem::RegionAdmission
+FarLodSystem::region_admission(int rx, int rz, const glm::vec3& anchor) const {
+    const float nearest = region_nearest_distance(rx, rz, anchor);
+    return {.nearest_m = nearest,
+            .tier = nearest < kF1OuterRangeMeters ? World::FarLodTier::F1 : World::FarLodTier::F2,
+            .wanted = nearest <= m_wanted_radius_m};
+}
+
+StaticPropSubmission SelectStaticPropSubmission(const FarWorldSelection& selection,
+                                                bool impostor_candidate,
+                                                bool live_terrain_owned,
+                                                bool far_terrain_resident) noexcept {
+    if (!impostor_candidate) {
+        return StaticPropSubmission::Mesh;
+    }
+    if (live_terrain_owned) {
+        return StaticPropSubmission::Impostor;
+    }
+    if (!selection.submit || !far_terrain_resident) {
+        return StaticPropSubmission::Refused;
+    }
+    return StaticPropSubmission::Impostor;
+}
+
+namespace {
+bool live_chunk_key(const glm::vec3& position, u64& key) {
+    if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) {
+        return false;
+    }
+    const double chunk_x = std::floor(static_cast<double>(position.x) / CHUNK_SIZE_X);
+    const double chunk_y = std::floor(static_cast<double>(position.y) / CHUNK_SIZE_Y);
+    const double chunk_z = std::floor(static_cast<double>(position.z) / CHUNK_SIZE_Z);
+    if (chunk_x < Chunk::kPackedMinXz || chunk_x > Chunk::kPackedMaxXz ||
+        chunk_y < Chunk::kPackedMinY || chunk_y > Chunk::kPackedMaxY ||
+        chunk_z < Chunk::kPackedMinXz || chunk_z > Chunk::kPackedMaxXz) {
+        return false;
+    }
+    key = Chunk::calculate_id(
+        {static_cast<int>(chunk_x), static_cast<int>(chunk_y), static_cast<int>(chunk_z)});
+    return true;
+}
+} // namespace
+
+void SubmittedLiveTerrain::clear() {
+    m_chunks.clear();
+    m_submitted_chunks.clear();
+}
+
+void SubmittedLiveTerrain::assign_origins(std::span<const glm::vec4> origins) {
+    m_submitted_chunks.reserve(origins.size());
+    clear();
+    for (const auto& origin : origins) {
+        u64 key = 0;
+        if (live_chunk_key(glm::vec3(origin), key)) {
+            m_submitted_chunks.emplace_back(key, true);
+        }
+    }
+    std::sort(m_submitted_chunks.begin(), m_submitted_chunks.end());
+    m_submitted_chunks.erase(std::unique(m_submitted_chunks.begin(), m_submitted_chunks.end()),
+                             m_submitted_chunks.end());
+}
+
+void SubmittedLiveTerrain::add_origin(const glm::vec3& origin) {
+    u64 key = 0;
+    if (live_chunk_key(origin, key)) {
+        m_chunks.insert(key);
+    }
+}
+
+void SubmittedLiveTerrain::remove_chunk(u64 chunk_id) {
+    m_chunks.erase(chunk_id);
+    const auto index = submitted_index(chunk_id);
+    if (index < m_submitted_chunks.size()) {
+        m_submitted_chunks[index].second = false;
+    }
+}
+
+std::size_t SubmittedLiveTerrain::submitted_index(u64 chunk_id) const {
+    const auto found =
+        std::lower_bound(m_submitted_chunks.begin(),
+                         m_submitted_chunks.end(),
+                         chunk_id,
+                         [](const auto& chunk, u64 key) { return chunk.first < key; });
+    return found != m_submitted_chunks.end() && found->first == chunk_id
+               ? static_cast<std::size_t>(found - m_submitted_chunks.begin())
+               : m_submitted_chunks.size();
+}
+
+bool SubmittedLiveTerrain::covers(const glm::vec3& position) const {
+    const auto contains = [this](u64 chunk_id) {
+        const auto index = submitted_index(chunk_id);
+        return m_chunks.contains(chunk_id) ||
+               (index < m_submitted_chunks.size() && m_submitted_chunks[index].second);
+    };
+    u64 key = 0;
+    if (live_chunk_key(position, key) && contains(key)) {
+        return true;
+    }
+    // A root exactly on a chunk's top face is supported by the chunk below it.
+    if (std::fmod(position.y, static_cast<float>(CHUNK_SIZE_Y)) != 0.0f) {
+        return false;
+    }
+    const glm::vec3 below(position.x,
+                          std::nextafter(position.y, -std::numeric_limits<float>::infinity()),
+                          position.z);
+    return live_chunk_key(below, key) && contains(key);
+}
+
+bool FarLodSystem::terrain_resident_at(const glm::vec3& position) const {
+    if (!m_enabled || !std::isfinite(position.x) || !std::isfinite(position.y) ||
+        !std::isfinite(position.z)) {
+        return false;
+    }
+    const float distance = glm::length(position - m_last_camera_position);
+    const bool inner_clipped =
+        m_preview_mode
+            ? glm::length(glm::vec2(position.x - m_preview_anchor.x,
+                                    position.z - m_preview_anchor.z)) < m_preview_inner_radius
+            : distance < kFarClipInnerRadiusMeters;
+    if ((!m_preview_mode && (!std::isfinite(distance) || distance > m_outer_clip_m)) ||
+        inner_clipped) {
+        return false;
+    }
+    const double region_x = std::floor(static_cast<double>(position.x) / kRegionSize);
+    const double region_z = std::floor(static_cast<double>(position.z) / kRegionSize);
+    if (region_x < std::numeric_limits<int>::min() || region_x > std::numeric_limits<int>::max() ||
+        region_z < std::numeric_limits<int>::min() || region_z > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    const auto found =
+        m_residents.find(region_key(static_cast<int>(region_x), static_cast<int>(region_z)));
+    return found != m_residents.end() && found->second.element_count != 0;
+}
+
 void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
                                 const glm::mat4& view,
                                 const glm::vec4 frustum_planes[6],
                                 std::size_t& draws_out,
                                 std::size_t& indices_out) {
+    Luminumbra::Rendering::PassGl::ScopedDebugGroup group("far_lod");
     draws_out = 0;
     indices_out = 0;
     if (!m_enabled || m_residents.empty()) {
@@ -1820,15 +1805,18 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
     // geometry. Their readiness remains the live streaming path's responsibility.
     glEnable(GL_CLIP_DISTANCE0);
     geometry_shader.setFloat("u_farClipNearRadius", kFarClipInnerRadiusMeters);
-    geometry_shader.setFloat("u_farClipFarRadius", kFarClipOuterRadiusMeters);
+    geometry_shader.setFloat("u_farClipFarRadius", m_outer_clip_m);
     // Worldgen-preview far-field: for the external orbit camera the camera-
     // relative inner discard (u_farClipInnerRadius) + near radial clip would carve
     // a moving void disc around the camera, and the camera-region skip would drop
     // the centre region (where the slice sits). So in preview mode disable those
     // and instead discard far fragments inside the FIXED live slice via the
     // centre-relative world-space radius (u_farPreviewInnerRadius). Live geometry
-    // still wins in the slice via the depth bias + polygon offset above.
+    // still wins in the slice via the depth bias + polygon offset above. The
+    // orbit camera can also lie beyond the resident slice's outer clip, so
+    // preview disables that camera-relative boundary as well.
     if (m_preview_mode) {
+        geometry_shader.setFloat("u_farClipFarRadius", 0.0f);
         geometry_shader.setFloat("u_farClipInnerRadius", 0.0f);
         geometry_shader.setFloat("u_farClipNearRadius", 0.0f);
         geometry_shader.setVec2("u_farPreviewCenterXZ",
@@ -1874,8 +1862,32 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
         geometry_shader.setMat4("model", model);
         geometry_shader.setMat3("normalMatrix", normal_matrix);
         glBindVertexArray(region.vao);
-        glDrawElements(
-            GL_TRIANGLES, static_cast<GLsizei>(region.element_count), GL_UNSIGNED_INT, nullptr);
+        if (auto* capture = GBufferDiagnosticCapture::Current()) {
+            // Fixed-width numeric inputs bound the complete key to 256 bytes.
+            const auto& generation = region.diagnostic_generation;
+            const std::string mesh_key =
+                "legacy/terrain/" + std::to_string(static_cast<unsigned int>(region.tier)) + "/" +
+                std::to_string(region.rx) + "/" + std::to_string(region.rz) + "/epoch/" +
+                std::to_string(generation[0]) + "/capture/" + std::to_string(generation[1]) +
+                "/params/" + std::to_string(generation[2]) + "/revision/" +
+                std::to_string(generation[3]);
+            capture->write(geometry_shader,
+                           {.mesh_path = {},
+                            .shader_variant = "legacy_far_terrain",
+                            .chunk = {},
+                            .lod = static_cast<std::uint32_t>(region.tier),
+                            .ownership = DiagnosticOwnership::LegacyFar,
+                            .pass = DiagnosticPass::GBuffer,
+                            .provenance = region.terrain_has_sdf
+                                              ? DiagnosticProvenance::Unknown
+                                              : DiagnosticProvenance::Heightfield,
+                            .generated_mesh = mesh_key});
+        }
+        Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
+                                                    GLenum{GL_TRIANGLES},
+                                                    static_cast<GLsizei>(region.element_count),
+                                                    GLenum{GL_UNSIGNED_INT},
+                                                    nullptr);
         ++draws_out;
         indices_out += region.element_count;
     }
@@ -1886,32 +1898,56 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
     // terrain keeps the sheet from z-fighting the seabed beneath it while still
     // sitting under the live surface. Material id kFarWaterMaterialId tints them
     // deep water in the G-buffer (no live water.frag reflections far out).
-    for (const auto& [key, region] : m_residents) {
-        (void)key;
-        // The same exact near discard used for terrain protects the live
-        // transparent water blend, including when its live mesh is not ready.
-        // Outside that sphere the camera region has the same water ownership
-        // as every neighboring region; skipping it leaves an unowned band.
-        if (region.water_element_count == 0 ||
-            aabb_outside_frustum(region.aabb_min, region.aabb_max, frustum_planes)) {
-            continue;
+    {
+        PassGl::ScopedDebugGroup water_group("far_water");
+        for (const auto& [key, region] : m_residents) {
+            (void)key;
+            // The same exact near discard used for terrain protects the live
+            // transparent water blend, including when its live mesh is not ready.
+            // Outside that sphere the camera region has the same water ownership
+            // as every neighboring region; skipping it leaves an unowned band.
+            if (region.water_element_count == 0 ||
+                aabb_outside_frustum(region.aabb_min, region.aabb_max, frustum_planes)) {
+                continue;
+            }
+            const glm::vec3 origin(static_cast<float>(region.rx) * kRegionSize,
+                                   -kFarWaterDepthBiasMeters,
+                                   static_cast<float>(region.rz) * kRegionSize);
+            const glm::mat4 model = glm::translate(glm::mat4(1.0f), origin);
+            const glm::mat3 normal_matrix = glm::transpose(glm::inverse(glm::mat3(view * model)));
+            geometry_shader.setMat4("model", model);
+            geometry_shader.setMat3("normalMatrix", normal_matrix);
+            glBindVertexArray(region.water_vao);
+            if (auto* capture = GBufferDiagnosticCapture::Current()) {
+                // Fixed-width numeric inputs bound the complete key to 256 bytes.
+                const auto& generation = region.diagnostic_generation;
+                const std::string mesh_key =
+                    "legacy/water/" + std::to_string(static_cast<unsigned int>(region.tier)) + "/" +
+                    std::to_string(region.rx) + "/" + std::to_string(region.rz) + "/epoch/" +
+                    std::to_string(generation[0]) + "/capture/" + std::to_string(generation[1]) +
+                    "/params/" + std::to_string(generation[2]) + "/revision/" +
+                    std::to_string(generation[3]);
+                capture->write(geometry_shader,
+                               {.mesh_path = {},
+                                .shader_variant = "legacy_far_water",
+                                .chunk = {},
+                                .lod = static_cast<std::uint32_t>(region.tier),
+                                .ownership = DiagnosticOwnership::LegacyFar,
+                                .pass = DiagnosticPass::GBuffer,
+                                .provenance = DiagnosticProvenance::Mesh,
+                                .generated_mesh = mesh_key});
+            }
+            Luminumbra::Rendering::AttributedGl::Submit(
+                glDrawElements,
+                GLenum{GL_TRIANGLES},
+                static_cast<GLsizei>(region.water_element_count),
+                GLenum{GL_UNSIGNED_INT},
+                nullptr);
+            ++draws_out;
+            indices_out += region.water_element_count;
+            ++water_draws;
+            water_indices += region.water_element_count;
         }
-        const glm::vec3 origin(static_cast<float>(region.rx) * kRegionSize,
-                               -kFarWaterDepthBiasMeters,
-                               static_cast<float>(region.rz) * kRegionSize);
-        const glm::mat4 model = glm::translate(glm::mat4(1.0f), origin);
-        const glm::mat3 normal_matrix = glm::transpose(glm::inverse(glm::mat3(view * model)));
-        geometry_shader.setMat4("model", model);
-        geometry_shader.setMat3("normalMatrix", normal_matrix);
-        glBindVertexArray(region.water_vao);
-        glDrawElements(GL_TRIANGLES,
-                       static_cast<GLsizei>(region.water_element_count),
-                       GL_UNSIGNED_INT,
-                       nullptr);
-        ++draws_out;
-        indices_out += region.water_element_count;
-        ++water_draws;
-        water_indices += region.water_element_count;
     }
 
     glBindVertexArray(0);

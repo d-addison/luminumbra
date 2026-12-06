@@ -1,3 +1,5 @@
+#include "rendering/AttributedGl.h"
+#include "rendering/GlObjectLabel.h"
 /*
  * This source file is part of RmlUi, the HTML/CSS Interface Middleware
  *
@@ -26,14 +28,21 @@
  *
  */
 
+#include "app/FrameAttribution.h"
+#include "core/Profiler.h"
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
+#include "../TgaTexture.h"
 #include "RmlUi_Renderer_GL3.h"
+#include "UiFilterCache.h"
 #include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/DecorationTypes.h>
 #include <RmlUi/Core/FileInterface.h>
 #include <RmlUi/Core/Geometry.h>
 #include <RmlUi/Core/Log.h>
+#include <RmlUi/Core/Math.h>
 #include <RmlUi/Core/MeshUtilities.h>
 #include <RmlUi/Core/Platform.h>
 #include <RmlUi/Core/SystemInterface.h>
@@ -76,7 +85,7 @@
     RMLUI_SHADER_HEADER_VERSION "#define MAX_NUM_STOPS " RMLUI_STRINGIFY(                          \
         MAX_NUM_STOPS) "\n#line " RMLUI_STRINGIFY(__LINE__) "\n"
 
-static const char* shader_vert_main = RMLUI_SHADER_HEADER R"(
+static const char* const shader_vert_main = RMLUI_SHADER_HEADER R"(
 uniform vec2 _translate;
 uniform mat4 _transform;
 
@@ -97,7 +106,7 @@ void main() {
     gl_Position = outPos;
 }
 )";
-static const char* shader_frag_texture = RMLUI_SHADER_HEADER R"(
+static const char* const shader_frag_texture = RMLUI_SHADER_HEADER R"(
 uniform sampler2D _tex;
 in vec2 fragTexCoord;
 in vec4 fragColor;
@@ -109,7 +118,7 @@ void main() {
 	finalColor = fragColor * texColor;
 }
 )";
-static const char* shader_frag_color = RMLUI_SHADER_HEADER R"(
+static const char* const shader_frag_color = RMLUI_SHADER_HEADER R"(
 in vec2 fragTexCoord;
 in vec4 fragColor;
 
@@ -129,7 +138,7 @@ enum class ShaderGradientFunction {
     RepeatingConic
 }; // Must match shader definitions below.
 
-static const char* shader_frag_gradient = RMLUI_SHADER_HEADER R"(
+static const char* const shader_frag_gradient = RMLUI_SHADER_HEADER R"(
 #define LINEAR 0
 #define RADIAL 1
 #define CONIC 2
@@ -191,7 +200,7 @@ void main() {
 )";
 
 // "Creation" by Danilo Guanabara, based on: https://www.shadertoy.com/view/XsXXDn
-static const char* shader_frag_creation = RMLUI_SHADER_HEADER R"(
+static const char* const shader_frag_creation = RMLUI_SHADER_HEADER R"(
 uniform float _value;
 uniform vec2 _dimensions;
 
@@ -217,7 +226,7 @@ void main() {
 }
 )";
 
-static const char* shader_vert_passthrough = RMLUI_SHADER_HEADER R"(
+static const char* const shader_vert_passthrough = RMLUI_SHADER_HEADER R"(
 in vec2 inPosition;
 in vec2 inTexCoord0;
 
@@ -228,7 +237,7 @@ void main() {
     gl_Position = vec4(inPosition, 0.0, 1.0);
 }
 )";
-static const char* shader_frag_passthrough = RMLUI_SHADER_HEADER R"(
+static const char* const shader_frag_passthrough = RMLUI_SHADER_HEADER R"(
 uniform sampler2D _tex;
 in vec2 fragTexCoord;
 out vec4 finalColor;
@@ -237,7 +246,7 @@ void main() {
 	finalColor = texture(_tex, fragTexCoord);
 }
 )";
-static const char* shader_frag_color_matrix = RMLUI_SHADER_HEADER R"(
+static const char* const shader_frag_color_matrix = RMLUI_SHADER_HEADER R"(
 uniform sampler2D _tex;
 uniform mat4 _color_matrix;
 
@@ -256,7 +265,7 @@ void main() {
 	finalColor = vec4(transformedColor, texColor.a);
 }
 )";
-static const char* shader_frag_blend_mask = RMLUI_SHADER_HEADER R"(
+static const char* const shader_frag_blend_mask = RMLUI_SHADER_HEADER R"(
 uniform sampler2D _tex;
 uniform sampler2D _texMask;
 
@@ -274,7 +283,7 @@ void main() {
     RMLUI_SHADER_HEADER "\n#define BLUR_SIZE " RMLUI_STRINGIFY(                                    \
         BLUR_SIZE) "\n#define BLUR_NUM_WEIGHTS " RMLUI_STRINGIFY(BLUR_NUM_WEIGHTS)
 
-static const char* shader_vert_blur = RMLUI_SHADER_BLUR_HEADER R"(
+static const char* const shader_vert_blur = RMLUI_SHADER_BLUR_HEADER R"(
 uniform vec2 _texelOffset;
 
 in vec3 inPosition;
@@ -288,7 +297,7 @@ void main() {
     gl_Position = vec4(inPosition, 1.0);
 }
 )";
-static const char* shader_frag_blur = RMLUI_SHADER_BLUR_HEADER R"(
+static const char* const shader_frag_blur = RMLUI_SHADER_BLUR_HEADER R"(
 uniform sampler2D _tex;
 uniform float _weights[BLUR_NUM_WEIGHTS];
 uniform vec2 _texCoordMin;
@@ -307,7 +316,7 @@ void main() {
 	finalColor = color;
 }
 )";
-static const char* shader_frag_drop_shadow = RMLUI_SHADER_HEADER R"(
+static const char* const shader_frag_drop_shadow = RMLUI_SHADER_HEADER R"(
 uniform sampler2D _tex;
 uniform vec2 _texCoordMin;
 uniform vec2 _texCoordMax;
@@ -474,7 +483,7 @@ private:
     Rml::Array<T, (size_t)Enum::Count> ids = {};
 };
 
-using Programs = EnumArray<GLuint, ProgramId>;
+using Programs = EnumArray<Luminumbra::Rendering::AttributedGl::Program, ProgramId>;
 using VertShaders = EnumArray<GLuint, VertShaderId>;
 using FragShaders = EnumArray<GLuint, FragShaderId>;
 
@@ -519,6 +528,10 @@ struct FramebufferData {
     GLuint color_render_buffer;
     GLuint depth_stencil_buffer;
     bool owns_depth_stencil_buffer;
+
+    bool IsValid() const {
+        return framebuffer != 0;
+    }
 };
 
 enum class FramebufferAttachment {
@@ -557,8 +570,11 @@ static bool CreateShader(GLuint& out_shader_id, GLenum shader_type, const char* 
     RMLUI_ASSERT(shader_type == GL_VERTEX_SHADER || shader_type == GL_FRAGMENT_SHADER);
 
     GLuint id = glCreateShader(shader_type);
-    glShaderSource(id, 1, (const GLchar**)&code_string, NULL);
-    glCompileShader(id);
+    glShaderSource(id, 1, (const GLchar**)&code_string, nullptr);
+    {
+        LUMIN_PROFILE_ZONE_N("Shader compile");
+        glCompileShader(id);
+    }
 
     GLint status = 0;
     glGetShaderiv(id, GL_COMPILE_STATUS, &status);
@@ -566,7 +582,7 @@ static bool CreateShader(GLuint& out_shader_id, GLenum shader_type, const char* 
         GLint info_log_length = 0;
         glGetShaderiv(id, GL_INFO_LOG_LENGTH, &info_log_length);
         char* info_log_string = new char[info_log_length + 1];
-        glGetShaderInfoLog(id, info_log_length, NULL, info_log_string);
+        glGetShaderInfoLog(id, info_log_length, nullptr, info_log_string);
 
         Rml::Log::Message(
             Rml::Log::LT_ERROR, "Compile failure in OpenGL shader: %s", info_log_string);
@@ -581,13 +597,17 @@ static bool CreateShader(GLuint& out_shader_id, GLenum shader_type, const char* 
     return true;
 }
 
-static bool CreateProgram(GLuint& out_program,
+static bool CreateProgram(Luminumbra::Rendering::AttributedGl::Program& out_program,
                           Uniforms& inout_uniform_map,
                           ProgramId program_id,
                           GLuint vertex_shader,
                           GLuint fragment_shader) {
-    GLuint id = glCreateProgram();
+    auto id = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
     RMLUI_ASSERT(id);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(
+        Luminumbra::Rendering::GlDebug::kLabelProgram,
+        id,
+        "ui.program." + std::to_string(static_cast<unsigned int>(program_id)));
 
     for (GLuint i = 0; i < (GLuint)VertexAttribute::Count; i++)
         glBindAttribLocation(id, i, vertex_attribute_names[i]);
@@ -597,7 +617,11 @@ static bool CreateProgram(GLuint& out_program,
     glAttachShader(id, vertex_shader);
     glAttachShader(id, fragment_shader);
 
-    glLinkProgram(id);
+    {
+        LUMIN_PROFILE_ZONE_N("Shader link");
+
+        glLinkProgram(id);
+    }
 
     glDetachShader(id, vertex_shader);
     glDetachShader(id, fragment_shader);
@@ -608,12 +632,12 @@ static bool CreateProgram(GLuint& out_program,
         GLint info_log_length = 0;
         glGetProgramiv(id, GL_INFO_LOG_LENGTH, &info_log_length);
         char* info_log_string = new char[info_log_length + 1];
-        glGetProgramInfoLog(id, info_log_length, NULL, info_log_string);
+        glGetProgramInfoLog(id, info_log_length, nullptr, info_log_string);
 
         Rml::Log::Message(
             Rml::Log::LT_ERROR, "OpenGL program linking failure: %s", info_log_string);
         delete[] info_log_string;
-        glDeleteProgram(id);
+        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, id);
         return false;
     }
 
@@ -656,6 +680,8 @@ static bool CreateProgram(GLuint& out_program,
     return true;
 }
 
+static void DestroyFramebuffer(FramebufferData& fb);
+
 static bool CreateFramebuffer(FramebufferData& out_fb,
                               int width,
                               int height,
@@ -673,22 +699,55 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
     const Rml::Colourf border_color(0.f, 0.f);
 
     GLuint framebuffer = 0;
-    glGenFramebuffers(1, &framebuffer);
-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-
     GLuint color_tex_buffer = 0;
     GLuint color_render_buffer = 0;
+    GLuint depth_stencil_buffer = 0;
+    const auto cleanup = [&]() {
+        FramebufferData partial_fb{.width = width,
+                                   .height = height,
+                                   .framebuffer = framebuffer,
+                                   .color_tex_buffer = color_tex_buffer,
+                                   .color_render_buffer = color_render_buffer,
+                                   .depth_stencil_buffer = depth_stencil_buffer,
+                                   .owns_depth_stencil_buffer = !shared_depth_stencil_buffer};
+        DestroyFramebuffer(partial_fb);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        out_fb = {};
+    };
+
+    glGenFramebuffers(1, &framebuffer);
+    if (!framebuffer) {
+        cleanup();
+        return false;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(GL_FRAMEBUFFER, framebuffer, "ui.framebuffer");
+
     if (samples > 0) {
         glGenRenderbuffers(1, &color_render_buffer);
+        if (!color_render_buffer) {
+            cleanup();
+            return false;
+        }
         glBindRenderbuffer(GL_RENDERBUFFER, color_render_buffer);
+        Luminumbra::Rendering::GlDebug::LabelGlObject(
+            GL_RENDERBUFFER, color_render_buffer, "ui.color_render_buffer");
         glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, color_format, width, height);
         glFramebufferRenderbuffer(
             GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color_render_buffer);
     } else {
         glGenTextures(1, &color_tex_buffer);
+        if (!color_tex_buffer) {
+            cleanup();
+            return false;
+        }
         glBindTexture(GL_TEXTURE_2D, color_tex_buffer);
+        Luminumbra::Rendering::GlDebug::LabelGlObject(
+            GL_TEXTURE, color_tex_buffer, "ui.color_tex_buffer");
         glTexImage2D(
-            GL_TEXTURE_2D, 0, color_format, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            GL_TEXTURE_2D, 0, color_format, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_mag_filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, min_mag_filter);
@@ -703,7 +762,6 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
     }
 
     // Create depth/stencil buffer storage attachment.
-    GLuint depth_stencil_buffer = 0;
     if (attachment != FramebufferAttachment::None) {
         if (shared_depth_stencil_buffer) {
             // Share depth/stencil buffer
@@ -711,7 +769,13 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
         } else {
             // Create new depth/stencil buffer
             glGenRenderbuffers(1, &depth_stencil_buffer);
+            if (!depth_stencil_buffer) {
+                cleanup();
+                return false;
+            }
             glBindRenderbuffer(GL_RENDERBUFFER, depth_stencil_buffer);
+            Luminumbra::Rendering::GlDebug::LabelGlObject(
+                GL_RENDERBUFFER, depth_stencil_buffer, "ui.depth_stencil_buffer");
 
             glRenderbufferStorageMultisample(
                 GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width, height);
@@ -726,6 +790,7 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
         Rml::Log::Message(Rml::Log::LT_ERROR,
                           "OpenGL framebuffer could not be generated. Error code %x.",
                           framebuffer_status);
+        cleanup();
         return false;
     }
 
@@ -767,7 +832,10 @@ static GLuint CreateTexture(Rml::Span<const Rml::byte> source_data,
         return 0;
 
     glBindTexture(GL_TEXTURE_2D, texture_id);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(GL_TEXTURE, texture_id, "ui.texture_id");
 
+    // Bound stale-error drain so a lost context cannot spin indefinitely.
+    for (int attempt = 0; attempt < 16 && glGetError() != GL_NO_ERROR; ++attempt) {}
     glTexImage2D(GL_TEXTURE_2D,
                  0,
                  GL_RGBA8,
@@ -777,6 +845,11 @@ static GLuint CreateTexture(Rml::Span<const Rml::byte> source_data,
                  GL_RGBA,
                  GL_UNSIGNED_BYTE,
                  source_data.data());
+    if (glGetError() != GL_NO_ERROR) {
+        glDeleteTextures(1, &texture_id);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return 0;
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
@@ -799,6 +872,8 @@ static void BindTexture(const FramebufferData& fb) {
 }
 
 static bool CreateShaders(ProgramData& data) {
+    const Luminumbra::Client::Attribution::PhaseScope phase_scope(
+        Luminumbra::Client::Attribution::Phase::ShaderLoad);
     RMLUI_ASSERT(std::all_of(data.vert_shaders.begin(), data.vert_shaders.end(), [](auto&& value) {
         return value == 0;
     }));
@@ -831,17 +906,18 @@ static bool CreateShaders(ProgramData& data) {
             return ReportError("program", def.name_str);
     }
 
-    glUseProgram(data.programs[ProgramId::BlendMask]);
+    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram,
+                                                    data.programs[ProgramId::BlendMask]);
     glUniform1i(data.uniforms.Get(ProgramId::BlendMask, UniformId::TexMask), 1);
 
-    glUseProgram(0);
+    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
 
     return true;
 }
 
 static void DestroyShaders(const ProgramData& data) {
-    for (GLuint id : data.programs)
-        glDeleteProgram(id);
+    for (const auto& id : data.programs)
+        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, id);
 
     for (GLuint id : data.vert_shaders)
         glDeleteShader(id);
@@ -864,6 +940,9 @@ RenderInterface_GL3::RenderInterface_GL3() {
 }
 
 RenderInterface_GL3::~RenderInterface_GL3() {
+    for (const auto& entry : filter_quad_cache.entries())
+        if (entry.valid && entry.value)
+            RenderInterface_GL3::ReleaseGeometry(entry.value);
     if (fullscreen_quad_geometry) {
         RenderInterface_GL3::ReleaseGeometry(fullscreen_quad_geometry);
         fullscreen_quad_geometry = {};
@@ -958,8 +1037,11 @@ void RenderInterface_GL3::BeginFrame() {
     SetTransform(nullptr);
 
     render_layers.BeginFrame(viewport_width, viewport_height);
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
-    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+    if (render_layers.IsLayerUsable(render_layers.GetTopLayerHandle())) {
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     UseProgram(ProgramId::None);
     program_transform_dirty.set();
@@ -969,36 +1051,41 @@ void RenderInterface_GL3::BeginFrame() {
 }
 
 void RenderInterface_GL3::EndFrame() {
-    const Gfx::FramebufferData& fb_active = render_layers.GetTopLayer();
-    const Gfx::FramebufferData& fb_postprocess = render_layers.GetPostprocessPrimary();
+    if (render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) &&
+        render_layers.HasPostprocessTargets(1)) {
+        const Gfx::FramebufferData& fb_active = render_layers.GetTopLayer();
+        const Gfx::FramebufferData& fb_postprocess = render_layers.GetPostprocessPrimary();
 
-    // Resolve MSAA to postprocess framebuffer.
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_active.framebuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_postprocess.framebuffer);
+        // Resolve MSAA to postprocess framebuffer.
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_active.framebuffer);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_postprocess.framebuffer);
 
-    glBlitFramebuffer(0,
-                      0,
-                      fb_active.width,
-                      fb_active.height,
-                      0,
-                      0,
-                      fb_postprocess.width,
-                      fb_postprocess.height,
-                      GL_COLOR_BUFFER_BIT,
-                      GL_NEAREST);
+        glBlitFramebuffer(0,
+                          0,
+                          fb_active.width,
+                          fb_active.height,
+                          0,
+                          0,
+                          fb_postprocess.width,
+                          fb_postprocess.height,
+                          GL_COLOR_BUFFER_BIT,
+                          GL_NEAREST);
 
-    // Draw to backbuffer
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(viewport_offset_x, viewport_offset_y, viewport_width, viewport_height);
+        // Draw to backbuffer
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(viewport_offset_x, viewport_offset_y, viewport_width, viewport_height);
 
-    // Assuming we have an opaque background, we can just write to it with the premultiplied alpha
-    // blend mode and we'll get the correct result. Instead, if we had a transparent destination
-    // that didn't use premultiplied alpha, we would need to perform a manual un-premultiplication
-    // step.
-    glActiveTexture(GL_TEXTURE0);
-    Gfx::BindTexture(fb_postprocess);
-    UseProgram(ProgramId::Passthrough);
-    DrawFullscreenQuad();
+        // Assuming we have an opaque background, we can just write to it with the premultiplied
+        // alpha blend mode and we'll get the correct result. Instead, if we had a transparent
+        // destination that didn't use premultiplied alpha, we would need to perform a manual
+        // un-premultiplication step.
+        glActiveTexture(GL_TEXTURE0);
+        Gfx::BindTexture(fb_postprocess);
+        UseProgram(ProgramId::Passthrough);
+        DrawFullscreenQuad();
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
 
     render_layers.EndFrame();
 
@@ -1096,8 +1183,12 @@ RenderInterface_GL3::CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
     glGenBuffers(1, &vbo);
     glGenBuffers(1, &ibo);
     glBindVertexArray(vao);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(
+        Luminumbra::Rendering::GlDebug::kLabelVertexArray, vao, "ui.vao");
 
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(
+        Luminumbra::Rendering::GlDebug::kLabelBuffer, vbo, "ui.vbo");
     glBufferData(GL_ARRAY_BUFFER,
                  sizeof(Rml::Vertex) * vertices.size(),
                  (const void*)vertices.data(),
@@ -1128,6 +1219,8 @@ RenderInterface_GL3::CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
                           (const GLvoid*)(offsetof(Rml::Vertex, tex_coord)));
 
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(
+        Luminumbra::Rendering::GlDebug::kLabelBuffer, ibo, "ui.ibo");
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                  sizeof(int) * indices.size(),
                  (const void*)indices.data(),
@@ -1150,6 +1243,10 @@ RenderInterface_GL3::CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
 void RenderInterface_GL3::RenderGeometry(Rml::CompiledGeometryHandle handle,
                                          Rml::Vector2f translation,
                                          Rml::TextureHandle texture) {
+    // Failed layers must not draw content into their cached fallback target.
+    if (texture != TexturePostprocess && render_layers.HasUnusableTopLayer()) {
+        return;
+    }
     Gfx::CompiledGeometryData* geometry = (Gfx::CompiledGeometryData*)handle;
 
     if (texture == TexturePostprocess) {
@@ -1166,7 +1263,8 @@ void RenderInterface_GL3::RenderGeometry(Rml::CompiledGeometryHandle handle,
     }
 
     glBindVertexArray(geometry->vao);
-    glDrawElements(GL_TRIANGLES, geometry->draw_count, GL_UNSIGNED_INT, (const GLvoid*)0);
+    Luminumbra::Rendering::AttributedGl::Submit(
+        glDrawElements, GL_TRIANGLES, geometry->draw_count, GL_UNSIGNED_INT, nullptr);
 
     glBindVertexArray(0);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -1241,6 +1339,9 @@ void RenderInterface_GL3::EnableClipMask(bool enable) {
 void RenderInterface_GL3::RenderToClipMask(Rml::ClipMaskOperation operation,
                                            Rml::CompiledGeometryHandle geometry,
                                            Rml::Vector2f translation) {
+    if (render_layers.HasUnusableTopLayer()) {
+        return;
+    }
     RMLUI_ASSERT(glIsEnabled(GL_STENCIL_TEST));
     using Rml::ClipMaskOperation;
 
@@ -1281,105 +1382,31 @@ void RenderInterface_GL3::RenderToClipMask(Rml::ClipMaskOperation operation,
     glStencilFunc(GL_EQUAL, stencil_test_value, GLuint(-1));
 }
 
-// Set to byte packing, or the compiler will expand our struct, which means it won't read correctly
-// from file
-#pragma pack(1)
-struct TGAHeader {
-    char idLength;
-    char colourMapType;
-    char dataType;
-    short int colourMapOrigin;
-    short int colourMapLength;
-    char colourMapDepth;
-    short int xOrigin;
-    short int yOrigin;
-    short int width;
-    short int height;
-    char bitsPerPixel;
-    char imageDescriptor;
-};
-// Restore packing
-#pragma pack()
-
 Rml::TextureHandle RenderInterface_GL3::LoadTexture(Rml::Vector2i& texture_dimensions,
                                                     const Rml::String& source) {
-    Rml::FileInterface* file_interface = Rml::GetFileInterface();
-    Rml::FileHandle file_handle = file_interface->Open(source);
-    if (!file_handle) {
-        return false;
+    const Luminumbra::Client::Attribution::PhaseScope phase_scope(
+        Luminumbra::Client::Attribution::Phase::TextureLoad);
+    auto image = Luminumbra::Client::UiTexture::LoadTga(*Rml::GetFileInterface(), source);
+    if (image.pixels.empty()) {
+        Rml::Log::Message(Rml::Log::LT_ERROR, "Invalid or incomplete 24/32-bit TGA texture.");
+        return {};
     }
-
-    file_interface->Seek(file_handle, 0, SEEK_END);
-    size_t buffer_size = file_interface->Tell(file_handle);
-    file_interface->Seek(file_handle, 0, SEEK_SET);
-
-    if (buffer_size <= sizeof(TGAHeader)) {
-        Rml::Log::Message(
-            Rml::Log::LT_ERROR,
-            "Texture file size is smaller than TGAHeader, file is not a valid TGA image.");
-        file_interface->Close(file_handle);
-        return false;
+    const Rml::Vector2i dimensions(image.width, image.height);
+    const auto texture = GenerateTexture({image.pixels.data(), image.pixels.size()}, dimensions);
+    if (texture) {
+        texture_dimensions = dimensions;
     }
-
-    using Rml::byte;
-    Rml::UniquePtr<byte[]> buffer(new byte[buffer_size]);
-    file_interface->Read(buffer.get(), buffer_size, file_handle);
-    file_interface->Close(file_handle);
-
-    TGAHeader header;
-    memcpy(&header, buffer.get(), sizeof(TGAHeader));
-
-    int color_mode = header.bitsPerPixel / 8;
-    const size_t image_size = header.width * header.height * 4; // We always make 32bit textures
-
-    if (header.dataType != 2) {
-        Rml::Log::Message(Rml::Log::LT_ERROR, "Only 24/32bit uncompressed TGAs are supported.");
-        return false;
-    }
-
-    // Ensure we have at least 3 colors
-    if (color_mode < 3) {
-        Rml::Log::Message(Rml::Log::LT_ERROR, "Only 24 and 32bit textures are supported.");
-        return false;
-    }
-
-    const byte* image_src = buffer.get() + sizeof(TGAHeader);
-    Rml::UniquePtr<byte[]> image_dest_buffer(new byte[image_size]);
-    byte* image_dest = image_dest_buffer.get();
-
-    // Targa is BGR, swap to RGB, flip Y axis, and convert to premultiplied alpha.
-    for (long y = 0; y < header.height; y++) {
-        long read_index = y * header.width * color_mode;
-        long write_index = ((header.imageDescriptor & 32) != 0)
-                               ? read_index
-                               : (header.height - y - 1) * header.width * 4;
-        for (long x = 0; x < header.width; x++) {
-            image_dest[write_index] = image_src[read_index + 2];
-            image_dest[write_index + 1] = image_src[read_index + 1];
-            image_dest[write_index + 2] = image_src[read_index];
-            if (color_mode == 4) {
-                const byte alpha = image_src[read_index + 3];
-                for (size_t j = 0; j < 3; j++)
-                    image_dest[write_index + j] = byte((image_dest[write_index + j] * alpha) / 255);
-                image_dest[write_index + 3] = alpha;
-            } else
-                image_dest[write_index + 3] = 255;
-
-            write_index += 4;
-            read_index += color_mode;
-        }
-    }
-
-    texture_dimensions.x = header.width;
-    texture_dimensions.y = header.height;
-
-    return GenerateTexture({image_dest, image_size}, texture_dimensions);
+    return texture;
 }
 
 Rml::TextureHandle RenderInterface_GL3::GenerateTexture(Rml::Span<const Rml::byte> source_data,
                                                         Rml::Vector2i source_dimensions) {
-    RMLUI_ASSERT(source_data.data() &&
-                 source_data.size() == size_t(source_dimensions.x * source_dimensions.y * 4));
+    const Luminumbra::Client::Attribution::PhaseScope texture_phase(
+        Luminumbra::Client::Attribution::Phase::TextureLoad);
+    if (!Luminumbra::Client::UiTexture::ValidRgbaData(
+            source_data.data(), source_data.size(), source_dimensions.x, source_dimensions.y)) {
+        return {};
+    }
 
     GLuint texture_id = Gfx::CreateTexture(source_data, source_dimensions);
     if (texture_id == 0) {
@@ -1394,6 +1421,18 @@ void RenderInterface_GL3::DrawFullscreenQuad() {
 }
 
 void RenderInterface_GL3::DrawFullscreenQuad(Rml::Vector2f uv_offset, Rml::Vector2f uv_scaling) {
+    if (uv_offset == Rml::Vector2f() && uv_scaling == Rml::Vector2f(1.f)) {
+        DrawFullscreenQuad();
+        return;
+    }
+    const Luminumbra::Client::FilterQuadKey key{.offset_x = uv_offset.x,
+                                                .offset_y = uv_offset.y,
+                                                .scale_x = uv_scaling.x,
+                                                .scale_y = uv_scaling.y};
+    if (const auto* cached = filter_quad_cache.find(key)) {
+        RenderGeometry(*cached, {}, RenderInterface_GL3::TexturePostprocess);
+        return;
+    }
     Rml::Mesh mesh;
     Rml::MeshUtilities::GenerateQuad(mesh, Rml::Vector2f(-1), Rml::Vector2f(2), {});
     if (uv_offset != Rml::Vector2f() || uv_scaling != Rml::Vector2f(1.f)) {
@@ -1402,7 +1441,9 @@ void RenderInterface_GL3::DrawFullscreenQuad(Rml::Vector2f uv_offset, Rml::Vecto
     }
     const Rml::CompiledGeometryHandle geometry = CompileGeometry(mesh.vertices, mesh.indices);
     RenderGeometry(geometry, {}, RenderInterface_GL3::TexturePostprocess);
-    ReleaseGeometry(geometry);
+    const auto replaced = filter_quad_cache.store(key, geometry);
+    if (replaced)
+        ReleaseGeometry(replaced);
 }
 
 static Rml::Colourf ConvertToColorf(Rml::ColourbPremultiplied c0) {
@@ -1439,7 +1480,18 @@ static void SetTexCoordLimits(GLint tex_coord_min_location,
 
 static void SetBlurWeights(GLint weights_location, float sigma) {
     constexpr int num_weights = BLUR_NUM_WEIGHTS;
-    float weights[num_weights];
+    // Only sigma determines the normalized kernel. Eight exact entries avoid
+    // repeated exponentials for the shipped blur/shadow radii, with no GL state
+    // assumptions and no change to the shader's uniform upload.
+    using Weights = std::array<float, num_weights>;
+    thread_local Luminumbra::Client::UiFilterCache<Luminumbra::Client::BlurKernelKey, Weights>
+        kernels;
+    const Luminumbra::Client::BlurKernelKey key{.sigma = sigma};
+    if (const auto* cached = kernels.find(key)) {
+        glUniform1fv(weights_location, num_weights, cached->data());
+        return;
+    }
+    Weights weights{};
     float normalization = 0.0f;
     for (int i = 0; i < num_weights; i++) {
         if (Rml::Math::Absolute(sigma) < 0.1f)
@@ -1453,7 +1505,8 @@ static void SetBlurWeights(GLint weights_location, float sigma) {
     for (int i = 0; i < num_weights; i++)
         weights[i] /= normalization;
 
-    glUniform1fv(weights_location, (GLsizei)num_weights, &weights[0]);
+    kernels.store(key, weights);
+    glUniform1fv(weights_location, num_weights, weights.data());
 }
 
 void RenderInterface_GL3::RenderBlur(float sigma,
@@ -1812,6 +1865,9 @@ void RenderInterface_GL3::RenderShader(Rml::CompiledShaderHandle shader_handle,
                                        Rml::Vector2f translation,
                                        Rml::TextureHandle /*texture*/) {
     RMLUI_ASSERT(shader_handle && geometry_handle);
+    if (render_layers.HasUnusableTopLayer()) {
+        return;
+    }
     const CompiledShader& shader = *reinterpret_cast<CompiledShader*>(shader_handle);
     const CompiledShaderType type = shader.type;
     const Gfx::CompiledGeometryData& geometry =
@@ -1836,7 +1892,8 @@ void RenderInterface_GL3::RenderShader(Rml::CompiledShaderHandle shader_handle,
 
             SubmitTransformUniform(translation);
             glBindVertexArray(geometry.vao);
-            glDrawElements(GL_TRIANGLES, geometry.draw_count, GL_UNSIGNED_INT, (const GLvoid*)0);
+            Luminumbra::Rendering::AttributedGl::Submit(
+                glDrawElements, GL_TRIANGLES, geometry.draw_count, GL_UNSIGNED_INT, nullptr);
             glBindVertexArray(0);
         } break;
         case CompiledShaderType::Creation: {
@@ -1850,7 +1907,8 @@ void RenderInterface_GL3::RenderShader(Rml::CompiledShaderHandle shader_handle,
 
             SubmitTransformUniform(translation);
             glBindVertexArray(geometry.vao);
-            glDrawElements(GL_TRIANGLES, geometry.draw_count, GL_UNSIGNED_INT, (const GLvoid*)0);
+            Luminumbra::Rendering::AttributedGl::Submit(
+                glDrawElements, GL_TRIANGLES, geometry.draw_count, GL_UNSIGNED_INT, nullptr);
             glBindVertexArray(0);
         } break;
         case CompiledShaderType::Invalid: {
@@ -1865,7 +1923,10 @@ void RenderInterface_GL3::ReleaseShader(Rml::CompiledShaderHandle shader_handle)
     delete reinterpret_cast<CompiledShader*>(shader_handle);
 }
 
-void RenderInterface_GL3::BlitLayerToPostprocessPrimary(Rml::LayerHandle layer_handle) {
+bool RenderInterface_GL3::BlitLayerToPostprocessPrimary(Rml::LayerHandle layer_handle) {
+    if (!render_layers.IsLayerUsable(layer_handle) || !render_layers.HasPostprocessTargets(1)) {
+        return false;
+    }
     const Gfx::FramebufferData& source = render_layers.GetLayer(layer_handle);
     const Gfx::FramebufferData& destination = render_layers.GetPostprocessPrimary();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, source.framebuffer);
@@ -1882,15 +1943,21 @@ void RenderInterface_GL3::BlitLayerToPostprocessPrimary(Rml::LayerHandle layer_h
                       destination.height,
                       GL_COLOR_BUFFER_BIT,
                       GL_NEAREST);
+    return true;
 }
 
-void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandle> filter_handles) {
+bool RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandle> filter_handles) {
+    const Luminumbra::Client::Attribution::PhaseScope phase_scope(
+        Luminumbra::Client::Attribution::Phase::UiFilters);
     for (const Rml::CompiledFilterHandle filter_handle : filter_handles) {
         const CompiledFilter& filter = *reinterpret_cast<const CompiledFilter*>(filter_handle);
         const FilterType type = filter.type;
 
         switch (type) {
             case FilterType::Passthrough: {
+                if (!render_layers.HasPostprocessTargets(2)) {
+                    return false;
+                }
                 UseProgram(ProgramId::Passthrough);
                 glBlendFunc(GL_CONSTANT_COLOR, GL_ZERO);
                 glBlendColor(filter.blend_factor,
@@ -1909,6 +1976,9 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
                 glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             } break;
             case FilterType::Blur: {
+                if (!render_layers.HasPostprocessTargets(2)) {
+                    return false;
+                }
                 glDisable(GL_BLEND);
 
                 const Gfx::FramebufferData& source_destination =
@@ -1922,6 +1992,9 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
                 glEnable(GL_BLEND);
             } break;
             case FilterType::DropShadow: {
+                if (!render_layers.HasPostprocessTargets(filter.sigma >= 0.5f ? 3 : 2)) {
+                    return false;
+                }
                 UseProgram(ProgramId::DropShadow);
                 glDisable(GL_BLEND);
 
@@ -1957,6 +2030,9 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
                 render_layers.SwapPostprocessPrimarySecondary();
             } break;
             case FilterType::ColorMatrix: {
+                if (!render_layers.HasPostprocessTargets(2)) {
+                    return false;
+                }
                 UseProgram(ProgramId::ColorMatrix);
                 glDisable(GL_BLEND);
 
@@ -1977,6 +2053,9 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
                 glEnable(GL_BLEND);
             } break;
             case FilterType::MaskImage: {
+                if (!render_layers.HasPostprocessTargets(2) || !render_layers.HasBlendMask()) {
+                    return false;
+                }
                 UseProgram(ProgramId::BlendMask);
                 glDisable(GL_BLEND);
 
@@ -2003,13 +2082,16 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
     }
 
     Gfx::CheckGLError("RenderFilter");
+    return true;
 }
 
 Rml::LayerHandle RenderInterface_GL3::PushLayer() {
     const Rml::LayerHandle layer_handle = render_layers.PushLayer();
 
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetLayer(layer_handle).framebuffer);
-    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetLayerFramebuffer(layer_handle));
+    if (render_layers.IsLayerUsable(layer_handle)) {
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     return layer_handle;
 }
@@ -2025,13 +2107,16 @@ void RenderInterface_GL3::CompositeLayers(Rml::LayerHandle source_handle,
     // case.
     // @performance If we have BlendMode::Replace and no filters or mask then we can just blit
     // directly to the destination.
-    BlitLayerToPostprocessPrimary(source_handle);
-
-    // Render the filters, the PostprocessPrimary framebuffer is used for both input and output.
-    RenderFilters(filters);
+    if (!render_layers.IsLayerUsable(source_handle) ||
+        !render_layers.IsLayerUsable(destination_handle) ||
+        !BlitLayerToPostprocessPrimary(source_handle) || !RenderFilters(filters)) {
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+        return;
+    }
 
     // Render to the destination layer.
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetLayer(destination_handle).framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetLayerFramebuffer(destination_handle));
     Gfx::BindTexture(render_layers.GetPostprocessPrimary());
 
     UseProgram(ProgramId::Passthrough);
@@ -2044,28 +2129,45 @@ void RenderInterface_GL3::CompositeLayers(Rml::LayerHandle source_handle,
     if (blend_mode == BlendMode::Replace)
         glEnable(GL_BLEND);
 
-    if (destination_handle != render_layers.GetTopLayerHandle())
-        glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
+    if (destination_handle != render_layers.GetTopLayerHandle()) {
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+    }
 
     Gfx::CheckGLError("CompositeLayers");
 }
 
 void RenderInterface_GL3::PopLayer() {
     render_layers.PopLayer();
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
 }
 
 Rml::TextureHandle RenderInterface_GL3::SaveLayerAsTexture() {
     RMLUI_ASSERT(scissor_state.Valid());
     const Rml::Rectanglei bounds = scissor_state;
 
-    GLuint render_texture = Gfx::CreateTexture({}, bounds.Size());
-    if (render_texture == 0) {
-        Rml::Log::Message(Rml::Log::LT_ERROR, "Failed to create render texture.");
+    if (!render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) ||
+        !render_layers.HasPostprocessTargets(2)) {
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
         return {};
     }
 
-    BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle());
+    GLuint render_texture = Gfx::CreateTexture({}, bounds.Size());
+    if (render_texture == 0) {
+        Rml::Log::Message(Rml::Log::LT_ERROR, "Failed to create render texture.");
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+        return {};
+    }
+
+    if (!BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle())) {
+        glDeleteTextures(1, &render_texture);
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+        return {};
+    }
 
     EnableScissorRegion(false);
 
@@ -2095,14 +2197,21 @@ Rml::TextureHandle RenderInterface_GL3::SaveLayerAsTexture() {
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, bounds.Width(), bounds.Height());
 
     SetScissor(bounds);
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
     Gfx::CheckGLError("SaveLayerAsTexture");
 
     return (Rml::TextureHandle)render_texture;
 }
 
 Rml::CompiledFilterHandle RenderInterface_GL3::SaveLayerAsMaskImage() {
-    BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle());
+    if (!render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) ||
+        !render_layers.HasPostprocessTargets(1) || !render_layers.HasBlendMask() ||
+        !BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle())) {
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+        return {};
+    }
 
     const Gfx::FramebufferData& source = render_layers.GetPostprocessPrimary();
     const Gfx::FramebufferData& destination = render_layers.GetBlendMask();
@@ -2115,7 +2224,8 @@ Rml::CompiledFilterHandle RenderInterface_GL3::SaveLayerAsMaskImage() {
     DrawFullscreenQuad();
 
     glEnable(GL_BLEND);
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
     Gfx::CheckGLError("SaveLayerAsMaskImage");
 
     CompiledFilter filter = {};
@@ -2126,8 +2236,10 @@ Rml::CompiledFilterHandle RenderInterface_GL3::SaveLayerAsMaskImage() {
 void RenderInterface_GL3::UseProgram(ProgramId program_id) {
     RMLUI_ASSERT(program_data);
     if (active_program != program_id) {
-        if (program_id != ProgramId::None)
-            glUseProgram(program_data->programs[program_id]);
+        if (program_id != ProgramId::None) {
+            Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram,
+                                                            program_data->programs[program_id]);
+        }
         active_program = program_id;
     }
 }
@@ -2163,18 +2275,26 @@ Rml::LayerHandle RenderInterface_GL3::RenderLayerStack::PushLayer() {
     RMLUI_ASSERT(layers_size <= (int)fb_layers.size());
 
     if (layers_size == (int)fb_layers.size()) {
-        // All framebuffers should share a single stencil buffer.
-        GLuint shared_depth_stencil =
-            (fb_layers.empty() ? 0 : fb_layers.front().depth_stencil_buffer);
-
         fb_layers.push_back(Gfx::FramebufferData{});
-        Gfx::CreateFramebuffer(fb_layers.back(),
-                               width,
-                               height,
-                               RMLUI_NUM_MSAA_SAMPLES,
-                               Gfx::FramebufferAttachment::DepthStencil,
-                               shared_depth_stencil);
+        layer_framebuffers.push_back(0);
     }
+
+    Gfx::FramebufferData& fb = fb_layers[layers_size];
+    if (!fb.IsValid()) {
+        if (Gfx::CreateFramebuffer(fb,
+                                   width,
+                                   height,
+                                   RMLUI_NUM_MSAA_SAMPLES,
+                                   Gfx::FramebufferAttachment::DepthStencil,
+                                   shared_depth_stencil)) {
+            // Cache the first valid layer's attachment, including when earlier slots failed.
+            shared_depth_stencil = fb.depth_stencil_buffer;
+        }
+    }
+
+    // Cache the nearest lower usable target so binding a failed layer stays constant time.
+    layer_framebuffers[layers_size] =
+        fb.IsValid() ? fb.framebuffer : (layers_size > 0 ? layer_framebuffers[layers_size - 1] : 0);
 
     layers_size += 1;
     return GetTopLayerHandle();
@@ -2198,6 +2318,35 @@ const Gfx::FramebufferData& RenderInterface_GL3::RenderLayerStack::GetTopLayer()
 Rml::LayerHandle RenderInterface_GL3::RenderLayerStack::GetTopLayerHandle() const {
     RMLUI_ASSERT(layers_size > 0);
     return static_cast<Rml::LayerHandle>(layers_size - 1);
+}
+
+bool RenderInterface_GL3::RenderLayerStack::IsLayerUsable(Rml::LayerHandle layer) const {
+    return GetLayer(layer).IsValid();
+}
+
+bool RenderInterface_GL3::RenderLayerStack::HasUnusableTopLayer() const {
+    return layers_size > 0 && !fb_layers[layers_size - 1].IsValid();
+}
+
+unsigned int
+RenderInterface_GL3::RenderLayerStack::GetLayerFramebuffer(Rml::LayerHandle layer) const {
+    RMLUI_ASSERT((size_t)layer < (size_t)layers_size);
+    return layer_framebuffers[layer];
+}
+
+bool RenderInterface_GL3::RenderLayerStack::HasPostprocessTargets(int count) {
+    RMLUI_ASSERT(count >= 1 && count <= 3);
+    // At most the three color targets; the blend mask is allocated separately.
+    for (int index = 0; index < count; ++index) {
+        if (!EnsureFramebufferPostprocess(index).IsValid()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RenderInterface_GL3::RenderLayerStack::HasBlendMask() {
+    return EnsureFramebufferPostprocess(3).IsValid();
 }
 
 void RenderInterface_GL3::RenderLayerStack::SwapPostprocessPrimarySecondary() {
@@ -2231,6 +2380,8 @@ void RenderInterface_GL3::RenderLayerStack::DestroyFramebuffers() {
         Gfx::DestroyFramebuffer(fb);
 
     fb_layers.clear();
+    layer_framebuffers.clear();
+    shared_depth_stencil = 0;
 
     for (Gfx::FramebufferData& fb : fb_postprocess)
         Gfx::DestroyFramebuffer(fb);
@@ -2240,8 +2391,10 @@ const Gfx::FramebufferData&
 RenderInterface_GL3::RenderLayerStack::EnsureFramebufferPostprocess(int index) {
     RMLUI_ASSERT(index < (int)fb_postprocess.size())
     Gfx::FramebufferData& fb = fb_postprocess[index];
-    if (!fb.framebuffer)
-        Gfx::CreateFramebuffer(fb, width, height, 0, Gfx::FramebufferAttachment::None, 0);
+    if (!fb.IsValid() &&
+        !Gfx::CreateFramebuffer(fb, width, height, 0, Gfx::FramebufferAttachment::None, 0)) {
+        return fb;
+    }
     return fb;
 }
 
@@ -2253,7 +2406,13 @@ void RenderInterface_GL3::ResetProgram() {
     UseProgram(ProgramId::None);
 }
 
-bool RmlGL3::Initialize(Rml::String* out_message) {
+bool RmlGL3::Initialize(
+#if defined RMLUI_PLATFORM_EMSCRIPTEN || !defined RMLUI_GL3_CUSTOM_LOADER
+    Rml::String* out_message
+#else
+    Rml::String*
+#endif
+) {
 #if defined RMLUI_PLATFORM_EMSCRIPTEN
     if (out_message)
         *out_message = "Started Emscripten WebGL renderer.";

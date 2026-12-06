@@ -6,6 +6,9 @@
 # the comparison and the commit happen on normalised bytes, so the churn can
 # neither be seen nor be committed. Binary files are detected and left alone.
 * text=auto
+# Attestations cover exact release record bytes, including native Windows newlines.
+docs/release-gates/*.json -text
+docs/release-gates/verdicts/**/*.json -text
 # Upstream schema pin and embedded traversal identity use exact file bytes.
 tools/release/spdx/spdx-2.3.schema.json -text
 tools/perf/fixtures/*.traversal -text
@@ -16,9 +19,27 @@ test/fixtures/active-regions/devel-off-plant-edit/* -text
 # Fixed serializer baseline bytes; the test handles native Windows stream newlines.
 test/fixtures/smoke_artifact/devel-*.json -text
 
+# Frozen revision-6 terrain presets are checked against sha256.json byte hashes.
+worlds/atlas/presets-rev6/*.json -text
+
 # Original acceptance receipts retain byte identity across platforms.
 docs/evidence/blender-presentation-20260913/*.json -text
 
 # Catalog and historical receipt identities must survive native Windows checkout.
 docs/visual-catalog*.json text eol=lf
 docs/assets/visual-baselines/20260908/*.json text eol=lf
+
+# Reviewed dependency inputs and delivery code have byte-bound identities.
+cmake/patches/rmlui-* text eol=lf
+vendor/rmlui/rmlui-6.1-source.json text eol=lf
+tools/ci/rmlui_source.py text eol=lf
+# Jolt overlay identities hash materialized bytes on every checkout.
+cmake/patches/jolt-startup.json text eol=lf
+cmake/patches/jolt-startup.patch text eol=lf
+tools/ci/jolt_startup.py text eol=lf
+tools/ci/path_safety.py text eol=lf
+cmake/jolt_startup.cmake text eol=lf
+vendor/CMakeLists.txt text eol=lf
+
+# Linear image reference bytes are identical on every checkout.
+test/rendering/shader_scenes/references/*.ppm -text

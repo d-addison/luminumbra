@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "luminumbra_common/persistence/SavedInputLimits.h"
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/SyntheticSaveFixture.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
@@ -100,9 +101,9 @@ TEST_F(SyntheticSaveFixture, CoordinateSpiralMatchesDocumentedPrefix) {
     for (int j = 0; j < 13; ++j) {
         for (int half = 0; half < 2; ++half) {
             const auto& c = coords[static_cast<std::size_t>(2 * j + half)];
-            EXPECT_EQ(c.x, columns[j].first) << "column " << j;
+            EXPECT_EQ(c.x, columns[static_cast<std::size_t>(j)].first) << "column " << j;
             EXPECT_EQ(c.y, half) << "column " << j;
-            EXPECT_EQ(c.z, columns[j].second) << "column " << j;
+            EXPECT_EQ(c.z, columns[static_cast<std::size_t>(j)].second) << "column " << j;
         }
     }
 }
@@ -131,7 +132,8 @@ TEST_F(SyntheticSaveFixture, WritesCatalogValidWorld) {
                   nlohmann::json::parse(Read(report.save_dir / "preset.json")).dump()));
     EXPECT_EQ(Read(report.save_dir / "preset.json"), Read(spec.preset_source));
 
-    const auto inspected = Persistence::InspectSavedWorld(root, spec.world_id);
+    const auto inspected =
+        Persistence::InspectSavedWorld(root, fs::path(LUMINUMBRA_SOURCE_ROOT), spec.world_id);
     EXPECT_EQ(inspected.error, "");
     EXPECT_TRUE(WorldSaveService::validate_save(report.save_dir));
     EXPECT_TRUE(fs::exists(WorldSaveService::world_manifest_path(report.save_dir)));
@@ -302,3 +304,23 @@ TEST_F(SyntheticSaveFixture, FailedWriteRemovesPartialSaveAndAllowsRetry) {
 }
 
 } // namespace
+
+TEST_F(SyntheticSaveFixture, PresetAdmissionPrecedesEveryDestinationWrite) {
+    const auto root = NewRoot("preset_admission");
+    fs::create_directories(root);
+    const auto source = root / "preset.json";
+    auto spec = Spec("refused", 1);
+    spec.preset_source = source;
+    const auto depth = Persistence::SavedInputLimits::kJsonNestingDepth;
+    for (const auto& bytes : {std::string("{"),
+                              std::string(depth + 1, '[') + "0" + std::string(depth + 1, ']'),
+                              std::string(Persistence::SavedInputLimits::kPresetBytes + 1, ' ')}) {
+        ASSERT_TRUE(WorldSaveService::write_file_durably(source, bytes));
+        const auto before = DiskBytes(root);
+        const auto report = WriteSyntheticSave(spec, root);
+        EXPECT_FALSE(report.ok);
+        EXPECT_FALSE(report.error.empty());
+        EXPECT_EQ(DiskBytes(root), before);
+        EXPECT_FALSE(fs::exists(root / "worlds"));
+    }
+}

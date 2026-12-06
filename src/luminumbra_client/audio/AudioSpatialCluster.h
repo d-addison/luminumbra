@@ -1,9 +1,12 @@
 #pragma once
 
 #include "../../../include/luminumbra/core/Types.h"
+#include "luminumbra_common/components/audio/AudioTypes.h"
+#include <cstddef>
 #include <functional>
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -22,7 +25,9 @@ struct AudioSource {
     float min_distance;
     float max_distance;
     bool is_active;
-    u32 event_handle; // Reference to MiniaudioManager handle
+    // Full MiniaudioManager handle. Keep it 64-bit: narrowing it to 32 bits would let two
+    // live voices whose handles differ only in the high word share one slot.
+    Luminumbra::Common::AudioEventHandle event_handle;
     float last_calculated_attenuation;
     int cluster_id = -1; // Which cluster this source belongs to
 };
@@ -33,9 +38,9 @@ struct ClusterNode {
         glm::vec3 max;
 
         AABB() = default;
-        AABB(const glm::vec3& min, const glm::vec3& max)
-            : min(min)
-            , max(max) {}
+        AABB(const glm::vec3& min_point, const glm::vec3& max_point)
+            : min(min_point)
+            , max(max_point) {}
 
         bool contains(const glm::vec3& point) const {
             return point.x >= min.x && point.x <= max.x && point.y >= min.y && point.y <= max.y &&
@@ -59,8 +64,8 @@ struct ClusterNode {
     int cluster_id = -1;
 
     ClusterNode() = default;
-    ClusterNode(const AABB& bounds)
-        : bounds(bounds) {}
+    ClusterNode(const AABB& node_bounds)
+        : bounds(node_bounds) {}
 };
 
 enum class AudioDetailLevel {
@@ -80,14 +85,15 @@ public:
     void Update(const glm::vec3& listener_pos, float delta_time);
 
     // Source management
-    void AddAudioSource(u32 event_handle,
+    void AddAudioSource(Luminumbra::Common::AudioEventHandle event_handle,
                         const glm::vec3& position,
                         float volume,
                         float min_distance,
                         float max_distance);
-    void RemoveAudioSource(u32 event_handle);
-    void UpdateSourcePosition(u32 event_handle, const glm::vec3& position);
-    void UpdateSourceVolume(u32 event_handle, float volume);
+    void RemoveAudioSource(Luminumbra::Common::AudioEventHandle event_handle);
+    void UpdateSourcePosition(Luminumbra::Common::AudioEventHandle event_handle,
+                              const glm::vec3& position);
+    void UpdateSourceVolume(Luminumbra::Common::AudioEventHandle event_handle, float volume);
 
     // Clustering system
     void BuildClusters();
@@ -124,16 +130,23 @@ public:
     }
 
     // Debug information
-    int GetActiveSourceCount() const {
+    std::size_t GetActiveSourceCount() const {
         return m_active_sources.size();
     }
+    // Stored attenuation, including inactive sources until the next update retires them.
+    // Returns no value after retirement or for an unknown handle.
+    std::optional<float>
+    GetSourceAttenuation(Luminumbra::Common::AudioEventHandle event_handle) const;
     int GetClusterCount() const {
         return m_cluster_count;
     }
 
 private:
     // Audio source storage
-    std::unordered_map<u32, std::unique_ptr<AudioSource>> m_active_sources;
+    // Source changes and physics batch callbacks run on the main thread. Only this
+    // map owns sources between calls; queued callbacks retain weak identities.
+    std::unordered_map<Luminumbra::Common::AudioEventHandle, std::shared_ptr<AudioSource>>
+        m_active_sources;
     std::vector<AudioSource*> m_sources_to_process; // Cached for performance
 
     // Clustering system
@@ -162,14 +175,6 @@ private:
     float CalculateAttenuation(const AudioSource& source,
                                const glm::vec3& listener_pos,
                                bool include_occlusion);
-
-    // Batched occlusion state
-    struct PendingOcclusionQuery {
-        AudioSource* source;
-        int query_id;
-        float fallback_occlusion;
-    };
-    std::vector<PendingOcclusionQuery> m_pending_occlusion_queries;
 
     // Performance settings
     int m_max_audio_sources = 128;

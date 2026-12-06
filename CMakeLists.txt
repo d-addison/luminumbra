@@ -1,8 +1,13 @@
 # CMakeLists.txt
 cmake_minimum_required(VERSION 3.20)
-project(Luminumbra VERSION 0.3.0 LANGUAGES C CXX)
+include(cmake/engine_version.cmake)
+luminumbra_read_version()
+project(Luminumbra VERSION "${LUMINUMBRA_VERSION_NUMERIC}" LANGUAGES C CXX)
 
 include(CTest)
+
+# Header contracts have no game, content or third-party dependencies.
+add_subdirectory(tools/sdk)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,7 +30,72 @@ option(LUMINUMBRA_ENABLE_COVERAGE "Instrument first-party targets with gcov cove
 option(LUMINUMBRA_ENABLE_FRAME_POINTERS "Preserve frame pointers in first-party targets" OFF)
 option(ENABLE_BINARY_RELEASES "Enable Windows/Linux runtime package generation" OFF)
 
+if(ENABLE_BINARY_RELEASES)
+  # Verify before dependency setup so a clean checkout fails with repair guidance.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/config/game-asset-packs.json")
+  file(READ "${CMAKE_SOURCE_DIR}/config/game-asset-packs.json" _binary_asset_manifest)
+  string(JSON _binary_asset_schema GET "${_binary_asset_manifest}" schema)
+  if(NOT _binary_asset_schema STREQUAL "luminumbra.game.asset-packs.v1")
+    message(FATAL_ERROR "Unsupported game asset manifest; run python3 tools/assets/acquire.py --repair")
+  endif()
+  string(JSON _binary_asset_pack_count LENGTH "${_binary_asset_manifest}" packs)
+  set(_binary_asset_files)
+  if(_binary_asset_pack_count GREATER 0)
+    math(EXPR _binary_asset_last_pack "${_binary_asset_pack_count} - 1")
+    foreach(_binary_asset_index RANGE ${_binary_asset_last_pack})
+      string(JSON _binary_asset_pack MEMBER "${_binary_asset_manifest}" packs ${_binary_asset_index})
+      if(NOT _binary_asset_pack MATCHES "-runtime$")
+        continue()
+      endif()
+      string(JSON _binary_asset_dir GET "${_binary_asset_manifest}" packs "${_binary_asset_pack}" install_dir)
+      string(JSON _binary_asset_file_count LENGTH "${_binary_asset_manifest}" packs "${_binary_asset_pack}" files)
+      if(_binary_asset_file_count EQUAL 0)
+        message(FATAL_ERROR "Empty runtime pack; run python3 tools/assets/acquire.py --repair")
+      endif()
+      math(EXPR _binary_asset_last_file "${_binary_asset_file_count} - 1")
+      foreach(_binary_asset_file_index RANGE ${_binary_asset_last_file})
+        string(JSON _binary_asset_file GET "${_binary_asset_manifest}" packs "${_binary_asset_pack}" files ${_binary_asset_file_index})
+        string(JSON _binary_asset_path GET "${_binary_asset_file}" path)
+        string(JSON _binary_asset_size GET "${_binary_asset_file}" size)
+        string(JSON _binary_asset_sha GET "${_binary_asset_file}" sha256)
+        foreach(_binary_asset_relative IN ITEMS "${_binary_asset_dir}" "${_binary_asset_path}")
+          if(NOT _binary_asset_relative MATCHES "^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$"
+             OR _binary_asset_relative MATCHES "(^|/)\\.\\.?(/|$)")
+            message(FATAL_ERROR "Invalid runtime asset path; run python3 tools/assets/acquire.py --repair")
+          endif()
+        endforeach()
+        set(_binary_asset_relative "${_binary_asset_dir}/${_binary_asset_path}")
+        set(_binary_asset_absolute "${CMAKE_SOURCE_DIR}")
+        string(REPLACE "/" ";" _binary_asset_parts "${_binary_asset_relative}")
+        foreach(_binary_asset_part IN LISTS _binary_asset_parts)
+          string(APPEND _binary_asset_absolute "/${_binary_asset_part}")
+          if(IS_SYMLINK "${_binary_asset_absolute}")
+            message(FATAL_ERROR "Redirected game asset: ${_binary_asset_relative}; run python3 tools/assets/acquire.py --repair")
+          endif()
+        endforeach()
+        if(NOT EXISTS "${_binary_asset_absolute}" OR IS_DIRECTORY "${_binary_asset_absolute}")
+          message(FATAL_ERROR "Missing game asset: ${_binary_asset_relative}; run python3 tools/assets/acquire.py --repair")
+        endif()
+        file(SIZE "${_binary_asset_absolute}" _binary_asset_actual_size)
+        if(NOT _binary_asset_actual_size EQUAL _binary_asset_size)
+          message(FATAL_ERROR "Wrong game asset size: ${_binary_asset_relative}; run python3 tools/assets/acquire.py --repair")
+        endif()
+        file(SHA256 "${_binary_asset_absolute}" _binary_asset_actual_sha)
+        if(NOT _binary_asset_actual_sha STREQUAL _binary_asset_sha)
+          message(FATAL_ERROR "Corrupt game asset: ${_binary_asset_relative}; run python3 tools/assets/acquire.py --repair")
+        endif()
+        list(APPEND _binary_asset_files "${_binary_asset_relative}")
+      endforeach()
+    endforeach()
+  endif()
+  if(NOT _binary_asset_files)
+    message(FATAL_ERROR "No runtime asset packs; run python3 tools/assets/acquire.py --repair")
+  endif()
+endif()
+
 include(cmake/performance_manifest.cmake)
+include(cmake/runtime_isa.cmake)
 
 function(luminumbra_enable_frame_pointers TARGET_NAME)
   if(NOT LUMINUMBRA_ENABLE_FRAME_POINTERS OR NOT TARGET ${TARGET_NAME})
@@ -87,6 +157,8 @@ function(luminumbra_configure_first_party_target TARGET_NAME)
   endif()
 
   target_compile_definitions(${TARGET_NAME} PRIVATE
+    # Compile-database consumers distinguish target policy from source ownership.
+    LUMINUMBRA_FIRST_PARTY_WARNING_POLICY=1
     $<$<CONFIG:Debug>:LUMINUMBRA_DEBUG>
   )
 
@@ -116,7 +188,15 @@ function(luminumbra_configure_first_party_target TARGET_NAME)
       target_compile_options(${TARGET_NAME} PRIVATE $<$<CONFIG:Debug>:/fsanitize=address>)
       target_link_options(${TARGET_NAME} ${_lea_link_scope} $<$<CONFIG:Debug>:/INCREMENTAL:NO>)
     else()
-      target_compile_options(${TARGET_NAME} PRIVATE $<$<CONFIG:Debug>:-fsanitize=address>)
+      # Debug ASan code builds at -O1 so trivial helpers inline instead of each
+      # paying a fake-stack frame (15-19% of the render runners at -O0, #617).
+      # Detection and Debug assertions are unchanged; FP pinning still applies.
+      # GCC 13 reports a false maybe-uninitialized inside libstdc++'s std::regex
+      # compiler at -O1 under ASan. The one translation unit that compiles
+      # std::regex under the strict warning policy demotes it to a warning in
+      # test/CMakeLists.txt; every other first-party unit keeps it fatal.
+      target_compile_options(${TARGET_NAME} PRIVATE
+        $<$<CONFIG:Debug>:-fsanitize=address> $<$<CONFIG:Debug>:-O1>)
       target_link_options(${TARGET_NAME} ${_lea_link_scope} $<$<CONFIG:Debug>:-fsanitize=address>)
     endif()
   endif()
@@ -162,7 +242,7 @@ function(luminumbra_pin_fp_determinism TARGET_NAME)
   endif()
 endfunction()
 
-include(cmake/engine_version.cmake)
+luminumbra_configure_engine_version()
 
 # Fetch all third-party dependencies from a central file
 # This makes our project self-contained and portable.
@@ -261,7 +341,7 @@ add_dependencies(process_assets copy_data)
 # Add the main game source code subdirectory
 add_subdirectory(src)
 
-foreach(CLIENT_EXE_TARGET IN ITEMS luminumbra_client_app luminumbra_client_qa_app)
+foreach(CLIENT_EXE_TARGET IN ITEMS luminumbra_client_app luminumbra_client_qa_app luminumbra_client_main)
   target_compile_definitions(${CLIENT_EXE_TARGET} PRIVATE
       LUMINUMBRA_BUILD_DATA_DIR="${DATA_OUTPUT_DIR}"
       LUMINUMBRA_SOURCE_DATA_DIR="${DATA_SOURCE_DIR}"
@@ -289,11 +369,44 @@ add_dependencies(luminumbra_client_qa_app process_assets)
 # packaging-only builds with -DBUILD_TESTING=OFF.
 if(BUILD_TESTING)
   add_subdirectory(test)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME ServerVersionJson
+    COMMAND "${Python3_EXECUTABLE}" -I -B -c [=[
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import unittest
+
+executable, header, config = sys.argv[1:]
+constants = dict(re.findall(r'kEngine(\w+)\s*=\s*"([^"\n]*)";', Path(header).read_text(encoding="utf-8")))
+revision = int(re.search(r'kAuthorityRulesRevision = ([0-9]+);', Path(config).read_text(encoding="utf-8"))[1])
+expected = {"version": constants["VersionString"], "numeric": constants["VersionNumeric"],
+            "prerelease": constants["VersionPrerelease"], "git_sha": constants["GitSha"],
+            "authority_rules_revision": revision}
+case = unittest.TestCase()
+for flags in (("--version-json",), ("--root", "--version-json"), ("--version-json", "--version")):
+    result = subprocess.run([executable, *flags], capture_output=True, text=True, timeout=5)
+    case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    case.assertEqual(len(result.stdout.splitlines()), 1)
+    case.assertEqual(result.stderr, "")
+    case.assertEqual(json.loads(result.stdout), expected)
+    case.assertIs(type(json.loads(result.stdout)["authority_rules_revision"]), int)
+result = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=5)
+case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+case.assertEqual(result.stdout, f'{expected["version"]} git_sha={expected["git_sha"]} authority_rules_revision={revision}\n')
+case.assertEqual(result.stderr, "")
+]=] "$<TARGET_FILE:luminumbra_server_app>" "${LUMINUMBRA_ENGINE_VERSION_HEADER}"
+      "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/SystemConfig.h")
+  set_tests_properties(ServerVersionJson PROPERTIES TIMEOUT 30)
 endif()
 
 foreach(FIRST_PARTY_TARGET IN ITEMS
   asset_processor
   luminumbra_common
+  luminumbra_client_main
+  luminumbra_client_shipping
   luminumbra_client_app
   luminumbra_client_qa_app
   world_generation_test
@@ -315,6 +428,10 @@ luminumbra_pin_fp_determinism(asset_processor)
 # `coverage` preset set LUMINUMBRA_ENABLE_COVERAGE.
 luminumbra_enable_coverage(luminumbra_client)
 luminumbra_enable_frame_pointers(luminumbra_client)
+# Avoid unoptimized upload-queue scans in the GCC ASan test lane.
+if(LUMINUMBRA_ENABLE_ASAN AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(luminumbra_client PRIVATE $<$<CONFIG:Debug>:-O1>)
+endif()
 # The QA harness library carries the RuntimeScenarioHarness TU that used to
 # compile inside luminumbra_client, so it keeps the same coverage-only
 # treatment (same pre-existing-warnings rationale as above).
@@ -331,16 +448,27 @@ foreach(PROFILING_TARGET IN ITEMS
   luminumbra_enable_frame_pointers(${PROFILING_TARGET})
 endforeach()
 
+# Apply after every first-party target/variant has been declared, including
+# object libraries, shared tools and tests outside the warning-helper roster.
+include(cmake/first_party_exceptions.cmake)
+
 # Binary packaging is implemented for release dry runs but is dormant by
 # default. Source releases are produced directly from Git and never traverse
 # this install graph.
 if(ENABLE_BINARY_RELEASES)
   install(TARGETS luminumbra_client_app luminumbra_server_app
           RUNTIME DESTINATION bin)
+  install(FILES config/game-asset-packs.json DESTINATION config)
+  install(FILES tools/assets/acquire.py DESTINATION tools/assets)
+  # Install only manifest-listed files, with no OPTIONAL rules for partial packs.
+  foreach(_binary_asset_file IN LISTS _binary_asset_files)
+    get_filename_component(_binary_asset_destination "${_binary_asset_file}" DIRECTORY)
+    install(FILES "${_binary_asset_file}" DESTINATION "${_binary_asset_destination}")
+  endforeach()
   install(DIRECTORY data res worlds
-          DESTINATION share/luminumbra
-          PATTERN "audio" EXCLUDE
-          PATTERN "captures" EXCLUDE)
+          DESTINATION .
+          REGEX "/res/audio(/|$)" EXCLUDE
+          REGEX "/captures(/|$)" EXCLUDE)
   install(FILES README.md LICENSE THIRD_PARTY_LICENSES.md SECURITY.md
           DESTINATION share/doc/luminumbra)
   set(CPACK_PACKAGE_NAME "luminumbra")

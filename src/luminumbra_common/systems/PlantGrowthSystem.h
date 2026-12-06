@@ -16,11 +16,16 @@
 #include "../components/DiseaseComponents.h" // blight saps growth (opt-in PlantHealthComponent)
 #include "../components/PlantComponents.h"
 #include "../core/DeterministicRng.h"
+#include "../simulation/SimulationIdentity.h"
+#include "RegionConsumerGate.h"
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace luminumbra::foliage {
@@ -28,6 +33,81 @@ namespace luminumbra::foliage {
 // The component types live in the capital-L `Luminumbra::Components` namespace
 // (the engine mixes `luminumbra::` for ai/core and `Luminumbra::` for components).
 namespace Comp = ::Luminumbra::Components;
+
+// Candidate identity path. Missing/invalid identity is an admission failure, never a handle.
+inline std::uint64_t RequirePlantSimulationId(const entt::registry& registry, entt::entity entity) {
+    if (!registry.valid(entity))
+        throw std::runtime_error("Invalid plant simulation participant");
+    const auto* identity = registry.try_get<const Comp::SimulationIdentityComponent>(entity);
+    if (!identity || !::Luminumbra::simulation::IsValidSimulationId(identity->id))
+        throw std::runtime_error("Missing or invalid plant simulation identity");
+    return identity->id;
+}
+
+// Eight fixed passes, O(participants), with caller-owned reusable scratch. Both vectors
+// are bounded by EnTT's entity mask; no unrelated resident is visited.
+inline void OrderPlantsBySimulationIdentity(const entt::registry& registry,
+                                            std::vector<entt::entity>& entities,
+                                            std::vector<entt::entity>& scratch,
+                                            std::uint64_t* visits = nullptr) {
+    if (&entities == &scratch)
+        throw std::invalid_argument("Plant identity scratch must be distinct");
+    if (entities.size() > entt::entt_traits<entt::entity>::entity_mask)
+        throw std::length_error("Plant identity roster too large");
+    if (entities.empty())
+        return;
+    const auto id = [&](entt::entity entity) {
+        if (visits)
+            ++*visits;
+        return RequirePlantSimulationId(registry, entity);
+    };
+    for (const auto entity : entities)
+        (void)id(entity);
+    scratch.resize(entities.size());
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+        std::array<std::size_t, 256> offsets{};
+        for (const auto entity : entities)
+            ++offsets[static_cast<std::size_t>((id(entity) >> shift) & 255u)];
+        std::size_t offset = 0;
+        for (auto& count : offsets) {
+            const auto size = count;
+            count = offset;
+            offset += size;
+        }
+        for (const auto entity : entities)
+            scratch[offsets[static_cast<std::size_t>((id(entity) >> shift) & 255u)]++] = entity;
+        entities.swap(scratch);
+    }
+    for (std::size_t index = 1; index < entities.size(); ++index) {
+        if (id(entities[index - 1]) == id(entities[index]))
+            throw std::runtime_error("Duplicate plant simulation identity");
+    }
+}
+
+inline std::uint64_t PlantPersistentId(const entt::registry& registry, entt::entity entity) {
+    const auto* identity = registry.try_get<const Comp::PlantRegionComponent>(entity);
+    return identity ? identity->persistent_id : 0;
+}
+
+// The shared allocator stops before this bit; persistence rejects IDs at or above it.
+inline constexpr std::uint64_t kLegacyPlantIdTag = std::uint64_t{1} << 63;
+static_assert(::Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit == kLegacyPlantIdTag);
+static_assert(sizeof(entt::entity) < sizeof(std::uint64_t));
+
+inline std::uint64_t PlantSimulationId(const entt::registry& registry, entt::entity entity) {
+    const auto id = PlantPersistentId(registry, entity);
+    return id != 0 ? id : kLegacyPlantIdTag | static_cast<std::uint64_t>(entt::to_integral(entity));
+}
+
+// Persistent plants precede legacy plants; handles break duplicate/absent identity ties.
+inline bool PlantIdentityLess(const entt::registry& registry, entt::entity a, entt::entity b) {
+    const auto id_a = PlantPersistentId(registry, a);
+    const auto id_b = PlantPersistentId(registry, b);
+    if ((id_a != 0) != (id_b != 0)) {
+        return id_a != 0;
+    }
+    return id_a != id_b ? id_a < id_b : entt::to_integral(a) < entt::to_integral(b);
+}
 
 // Seed-stream offset for plant genomes/mutation (wind+11, weather+12/13, aether+14
 // taken; plants claim +15 in the stable subsystem allocation.
@@ -115,21 +195,33 @@ struct PlantGrowthStats {
 
 using EnvSampler = std::function<PlantEnvSample(const Comp::TransformComponent&)>;
 
-// Advance every PlantTag plant by ONE fixed tick. Deterministic: entities are
+// Advance every admitted PlantTag plant by ONE fixed tick. Deterministic: entities are
 // visited in ascending-id order, all accumulation is integer, env is a pure
 // function of position. Returns telemetry (also useful for the world sub-hash).
-inline PlantGrowthStats RunPlantGrowthSystemOnTick(entt::registry& reg,
-                                                   std::uint64_t current_tick,
-                                                   const EnvSampler& sample_env) {
+template<typename Sampler>
+    requires std::is_invocable_r_v<PlantEnvSample, const Sampler&, const Comp::TransformComponent&>
+inline PlantGrowthStats
+RunPlantGrowthSystemOnTick(entt::registry& reg,
+                           std::uint64_t current_tick,
+                           const Sampler& sample_env,
+                           const ::Luminumbra::world::RegionConsumerGate& gate = {}) {
     PlantGrowthStats stats;
     auto view = reg.view<Comp::PlantTag,
                          Comp::PlantGrowthComponent,
                          const Comp::PlantGenomeComponent,
                          const Comp::TransformComponent>();
     std::vector<entt::entity> ents;
-    for (auto e : view)
-        ents.push_back(e);
-    std::sort(ents.begin(), ents.end());
+    ents.reserve(view.size_hint()); // Bounded by the smallest participating component pool.
+    for (auto e : view) {
+        if (gate.Allows(e)) {
+            ents.push_back(e);
+        }
+    }
+    if (gate.UsesSimulationPlantIdentity()) {
+        OrderPlantsBySimulationIdentity(reg, ents, gate.PlantIdentityScratch());
+    } else {
+        std::sort(ents.begin(), ents.end());
+    }
 
     for (auto e : ents) {
         auto& growth = view.get<Comp::PlantGrowthComponent>(e);
@@ -137,7 +229,12 @@ inline PlantGrowthStats RunPlantGrowthSystemOnTick(entt::registry& reg,
         const auto& tf = view.get<const Comp::TransformComponent>(e);
 
         const PlantPhenotype ph = ExpressGenome(genome);
-        const PlantEnvSample env = sample_env(tf);
+        if constexpr (std::is_pointer_v<Sampler> || std::is_member_pointer_v<Sampler>) {
+            if (sample_env == nullptr) {
+                throw std::bad_function_call();
+            }
+        }
+        const PlantEnvSample env = std::invoke(sample_env, tf);
         // FARMING husbandry: tending (water/fertilize) lifts the cell's suitability
         // and is consumed slowly, so the player must keep tending (DST-style).
         const float tendBonus = static_cast<float>(growth.tended) * (1.0f / 255.0f) * 0.45f;
@@ -173,9 +270,20 @@ inline PlantGrowthStats RunPlantGrowthSystemOnTick(entt::registry& reg,
         const int q = 100 - static_cast<int>(growth.stress_points / 50u);
         growth.quality = static_cast<std::uint8_t>(q < 0 ? 0 : q);
         growth.last_tick = current_tick;
+        if (auto* identity = reg.try_get<Comp::PlantRegionComponent>(e)) {
+            identity->region_stamp = current_tick;
+        }
         ++stats.updated;
     }
     return stats;
+}
+
+inline PlantGrowthStats
+RunPlantGrowthSystemOnTick(entt::registry& reg,
+                           std::uint64_t current_tick,
+                           const EnvSampler& sample_env,
+                           const ::Luminumbra::world::RegionConsumerGate& gate = {}) {
+    return RunPlantGrowthSystemOnTick<EnvSampler>(reg, current_tick, sample_env, gate);
 }
 
 // --- Breeding & seeding (reuse the creature GA operators) ---

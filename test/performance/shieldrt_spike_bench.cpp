@@ -145,7 +145,6 @@ MarchResult MarchHeightfield(const HeightField& hf,
     MarchResult r;
     double t = 0.0;
     const double base_cell = hf.step; // finest cell size in meters
-    double prev_diff = origin.y - hf.sample(origin.x, origin.z);
     while (t < t_max && r.steps < kMaxMarchSteps) {
         ++r.steps;
         const double px = origin.x + dir.x * t;
@@ -165,12 +164,15 @@ MarchResult MarchHeightfield(const HeightField& hf,
         double cell_max = py + 1.0;
         for (int L = mip.levels - 1; L >= 0; --L) {
             const double lvl_cell = base_cell * static_cast<double>(1 << L);
-            const int dim = mip.dims[L];
+            const int dim = mip.dims[static_cast<std::size_t>(L)];
             int cx = static_cast<int>(std::floor((px - hf.ox) / lvl_cell));
             int cz = static_cast<int>(std::floor((pz - hf.oz) / lvl_cell));
             cx = std::clamp(cx, 0, dim - 1);
             cz = std::clamp(cz, 0, dim - 1);
-            const float mx = mip.max_h[L][static_cast<std::size_t>(cz) * dim + cx];
+            const float mx =
+                mip.max_h[static_cast<std::size_t>(L)]
+                         [static_cast<std::size_t>(cz) * static_cast<std::size_t>(dim) +
+                          static_cast<std::size_t>(cx)];
             if (py > mx) { // safely above this whole cell
                 level = L;
                 cell_max = mx;
@@ -198,7 +200,6 @@ MarchResult MarchHeightfield(const HeightField& hf,
             r.t = hi;
             return r;
         }
-        prev_diff = diff;
 
         // Advance: safe skip = the horizontal span of the chosen mip cell along
         // the ray, clamped so we never overshoot the vertical clearance margin.
@@ -222,12 +223,15 @@ float SampleMip(const SdfMipChain& c, int L, double wx, double wy, double wz) {
     int x = static_cast<int>(std::floor((wx - c.ox) / s));
     int y = static_cast<int>(std::floor((wy - c.oy) / s));
     int z = static_cast<int>(std::floor((wz - c.oz) / s));
-    x = std::clamp(x, 0, c.nx[L] - 1);
-    y = std::clamp(y, 0, c.ny[L] - 1);
-    z = std::clamp(z, 0, c.nz[L] - 1);
-    return c
-        .levels[L][static_cast<std::size_t>(x) +
-                   c.nx[L] * (static_cast<std::size_t>(y) + c.ny[L] * static_cast<std::size_t>(z))];
+    x = std::clamp(x, 0, c.nx[static_cast<std::size_t>(L)] - 1);
+    y = std::clamp(y, 0, c.ny[static_cast<std::size_t>(L)] - 1);
+    z = std::clamp(z, 0, c.nz[static_cast<std::size_t>(L)] - 1);
+    return c.levels[static_cast<std::size_t>(L)]
+                   [static_cast<std::size_t>(x) +
+                    static_cast<std::size_t>(c.nx[static_cast<std::size_t>(L)]) *
+                        (static_cast<std::size_t>(y) +
+                         static_cast<std::size_t>(c.ny[static_cast<std::size_t>(L)]) *
+                             static_cast<std::size_t>(z))];
 }
 
 // Sphere trace a mip SDF (coarse-mip-first: pick a mip level by distance so far
@@ -313,7 +317,6 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
     // This probe uses a 3-region block (1536 m wide) at F1 (4 m) spacing.
     // The legacy runtime streams F2 to 3000 m; FarTierTable.h declares future
     // far ranges. Offset the probe away from spawn to sample far terrain.
-    constexpr i32 kRx0 = 4, kRz0 = 4, kRegions = 3;
     constexpr double kBlockSpan = kRegions * 512.0;
     const double cx = (kRx0 + kRegions * 0.5) * 512.0;
     const double cz = (kRz0 + kRegions * 0.5) * 512.0;
@@ -388,7 +391,7 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
                 if (m.hit)
                     ++hits;
             }
-            a_ms[run] = t.elapsed_ms();
+            a_ms[static_cast<std::size_t>(run)] = t.elapsed_ms();
             a_steps_total = steps;
             a_hits = hits;
         }
@@ -409,7 +412,7 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
                 if (s.base_overshot)
                     ++base;
             }
-            bc_ms[run] = t.elapsed_ms();
+            bc_ms[static_cast<std::size_t>(run)] = t.elapsed_ms();
             bc_steps_total = steps;
             bc_hits = hits;
             bc_mip_miss = mip;
@@ -432,7 +435,7 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
                 if (s.base_overshot)
                     ++base;
             }
-            bn_ms[run] = t.elapsed_ms();
+            bn_ms[static_cast<std::size_t>(run)] = t.elapsed_ms();
             bn_steps_total = steps;
             bn_hits = hits;
             bn_mip_miss = mip;
@@ -483,7 +486,8 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
                  {"total_bytes", hf.bytes() + hmip.bytes()},
                  {"ms_runs", {a_ms[0], a_ms[1], a_ms[2]}},
                  {"ms_median", a_med},
-                 {"mean_steps_per_ray", static_cast<double>(a_steps_total) / total_rays},
+                 {"mean_steps_per_ray",
+                  static_cast<double>(a_steps_total) / static_cast<double>(total_rays)},
                  {"hits", a_hits},
                  {"variance_pct", variance_pct(a_ms)},
              }},
@@ -498,7 +502,8 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
                       {"total_bytes", sdf_cons.bytes()},
                       {"ms_runs", {bc_ms[0], bc_ms[1], bc_ms[2]}},
                       {"ms_median", bc_med},
-                      {"mean_steps_per_ray", static_cast<double>(bc_steps_total) / total_rays},
+                      {"mean_steps_per_ray",
+                       static_cast<double>(bc_steps_total) / static_cast<double>(total_rays)},
                       {"hits", bc_hits},
                       {"surface_misses_mip", bc_mip_miss},
                       {"surface_misses_base_grid", bc_base_miss},
@@ -510,7 +515,8 @@ TEST(ShieldRtSpike, HeightfieldMarchVsSdfSphereTrace) {
                       {"total_bytes", sdf_naive.bytes()},
                       {"ms_runs", {bn_ms[0], bn_ms[1], bn_ms[2]}},
                       {"ms_median", bn_med},
-                      {"mean_steps_per_ray", static_cast<double>(bn_steps_total) / total_rays},
+                      {"mean_steps_per_ray",
+                       static_cast<double>(bn_steps_total) / static_cast<double>(total_rays)},
                       {"hits", bn_hits},
                       {"surface_misses_mip", bn_mip_miss},
                       {"surface_misses_base_grid", bn_base_miss},
