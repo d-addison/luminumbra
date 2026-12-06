@@ -1023,8 +1023,15 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     run: |
                       [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
                       git fetch --no-tags --depth=1 origin "+${HEAD_SHA}:refs/pr-head"
-                      mkdir -p "$RUNNER_TEMP/pr-tree"
-                      git archive refs/pr-head .github/workflows | tar -x -C "$RUNNER_TEMP/pr-tree"
+                      mkdir -p "$RUNNER_TEMP/pr-tree/.github/workflows"
+                      git ls-tree -z "refs/pr-head:.github/workflows" > "$RUNNER_TEMP/pr-workflows.list"
+                      while IFS= read -r -d '' entry; do
+                        name="${entry#*$'\\t'}"
+                        [[ "$name" == *.yml || "$name" == *.yaml ]] || continue
+                        read -r mode type object <<< "${entry%%$'\\t'*}"
+                        [[ "$mode" =~ ^100(644|755)$ && "$type" == blob && "$object" =~ ^[0-9a-f]{40}$ ]]
+                        git cat-file blob "$object" > "$RUNNER_TEMP/pr-tree/.github/workflows/$name"
+                      done < "$RUNNER_TEMP/pr-workflows.list"
                       python3 -I -B "$GITHUB_WORKSPACE/tools/ci/check_workflow_trusted_checkout.py" --root "$RUNNER_TEMP/pr-tree"
             '''))
 
@@ -1032,6 +1039,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         workflow = (ROOT / ".github/workflows/workflow-trust-check.yml").read_text(encoding="utf-8")
         step = steps(jobs(workflow)["workflow-trust"])[1]
         script = value(step, "run", 8)
+        object_id = "a" * 40
         stub = textwrap.dedent('''\
             git() {
               case "$1" in
@@ -1039,46 +1047,110 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                   [ "$#" = 5 ] && [ "$2" = --no-tags ] && [ "$3" = --depth=1 ] &&
                     [ "$4" = origin ] && [ "$5" = "+${HEAD_SHA}:refs/pr-head" ] || return 20
                   [ "$MODE" != fetch-error ] || return 21 ;;
-                archive)
-                  [ "$#" = 3 ] && [ "$2" = refs/pr-head ] && [ "$3" = .github/workflows ] || return 22
+                ls-tree)
+                  [ "$#" = 3 ] && [ "$2" = -z ] && [ "$3" = "refs/pr-head:.github/workflows" ] || return 22
+                  entry() { printf '%s %s %s\\t%s\\0' "$1" "$2" "$3" "$4"; }
+                  case "$MODE" in
+                    symlink) entry 120000 blob "$OBJECT" ci.yml ;;
+                    submodule) entry 160000 commit "$OBJECT" ci.yml ;;
+                    directory) entry 040000 tree "$OBJECT" ci.yml ;;
+                    bad-object) entry 100644 blob not-an-object ci.yml ;;
+                    bad-mode) entry 100664 blob "$OBJECT" ci.yml ;;
+                    ignored) entry 120000 blob "$OBJECT" README; entry 040000 tree "$OBJECT" notes
+                             entry 100644 blob "$OBJECT" ci.yml ;;
+                    *) entry 100644 blob "$OBJECT" ci.yml; entry 100755 blob "$OBJECT" "my flow.yaml" ;;
+                  esac
+                  [ "$MODE" != ls-tree-error ] || return 23 ;;
+                cat-file)
+                  [ "$#" = 3 ] && [ "$2" = blob ] && [ "$3" = "$OBJECT" ] || return 24
                   printf workflow-data
-                  [ "$MODE" != archive-error ] || return 23 ;;
-                *) return 24 ;;
+                  [ "$MODE" != cat-file-error ] || return 25 ;;
+                *) return 29 ;;
               esac
-            }
-            tar() {
-              [ "$#" = 3 ] && [ "$1" = -x ] && [ "$2" = -C ] &&
-                [ "$3" = "$RUNNER_TEMP/pr-tree" ] || return 25
-              cat > /dev/null
-              [ "$MODE" != tar-error ] || return 26
             }
             python3() {
               [ "$#" = 5 ] && [ "$1" = -I ] && [ "$2" = -B ] &&
                 [ "$3" = "$GITHUB_WORKSPACE/tools/ci/check_workflow_trusted_checkout.py" ] &&
                 [ "$4" = --root ] && [ "$5" = "$RUNNER_TEMP/pr-tree" ] || return 27
+              [ "$(cat "$5/.github/workflows/ci.yml")" = workflow-data ] || return 30
+              [ "$MODE" != ignored ] || { [ ! -e "$5/.github/workflows/README" ] || return 31; }
+              [ "$MODE" = ignored ] || [ "$(cat "$5/.github/workflows/my flow.yaml")" = workflow-data ] || return 32
               printf checked
               [ "$MODE" != checker-error ] || return 28
             }
             ''')
         with tempfile.TemporaryDirectory(prefix="workflow data ") as directory:
-            for mode, expected in (("ok", 0), ("fetch-error", 21), ("archive-error", 23),
-                                   ("tar-error", 26), ("checker-error", 28), ("bad-destination", 1)):
+            for mode, expected in (("ok", 0), ("ignored", 0), ("fetch-error", 21), ("ls-tree-error", 23),
+                                   ("cat-file-error", 25), ("checker-error", 28), ("bad-destination", 1),
+                                   ("symlink", 1), ("submodule", 1), ("directory", 1), ("bad-object", 1),
+                                   ("bad-mode", 1)):
                 root = Path(directory) / mode
                 root.mkdir()
                 if mode == "bad-destination":
                     (root / "pr-tree").touch()
                 with self.subTest(mode=mode):
-                    result = run_bash_script(stub + script, env=dict(os.environ, MODE=mode,
+                    result = run_bash_script(stub + script, env=dict(os.environ, MODE=mode, OBJECT=object_id,
                         HEAD_SHA="a" * 40, RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(ROOT)),
                         capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, expected, result.stderr)
-                    self.assertEqual(result.stdout, "checked" if mode in ("ok", "checker-error") else "")
+                    self.assertEqual(result.stdout, "checked" if mode in ("ok", "ignored", "checker-error") else "")
             for sha in ("", "main", "a" * 39, "a" * 41, "g" * 40, "$(exit 0)", "a" * 40 + "\n"):
                 with self.subTest(sha=sha):
-                    result = run_bash_script(stub + script, env=dict(os.environ, MODE="ok", HEAD_SHA=sha,
-                        RUNNER_TEMP=directory, GITHUB_WORKSPACE=str(ROOT)), capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
+                    result = run_bash_script(stub + script, env=dict(os.environ, MODE="ok", OBJECT=object_id,
+                        HEAD_SHA=sha, RUNNER_TEMP=directory, GITHUB_WORKSPACE=str(ROOT)),
+                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
+
+    def test_base_controlled_workflow_trust_scans_attribute_hidden_workflows(self):
+        # #1856: git archive honors the candidate's .gitattributes, so `export-ignore` removed an
+        # unsafe workflow from the tree the base-controlled checker scanned.
+        workflow = (ROOT / ".github/workflows/workflow-trust-check.yml").read_text(encoding="utf-8")
+        script = value(steps(jobs(workflow)["workflow-trust"])[1], "run", 8)
+        unsafe = textwrap.dedent('''\
+            on: workflow_dispatch
+            permissions:
+              contents: read
+            jobs:
+              build:
+                runs-on: [self-hosted, windows]
+                steps:
+                  - uses: actions/checkout@v4
+                    with:
+                      ref: ${{ inputs.commit }}
+            ''')
+        identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+        env = dict(os.environ, **identity)
+
+        def git(*arguments, cwd):
+            return subprocess.run(["git", *arguments], cwd=cwd, env=env, check=True, capture_output=True,
+                                  text=True).stdout.strip()
+
+        with tempfile.TemporaryDirectory(prefix="workflow attributes ") as directory:
+            origin = Path(directory) / "origin"
+            workflows = origin / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            git("init", "-q", "-b", "main", cwd=origin)
+            (workflows / "safe.yml").write_text("on: workflow_dispatch\njobs: {}\n", encoding="utf-8")
+            git("add", "-A", cwd=origin)
+            git("commit", "-q", "-m", "base", cwd=origin)
+            git("checkout", "-q", "-b", "candidate", cwd=origin)
+            (workflows / "unsafe.yml").write_text(unsafe, encoding="utf-8")
+            (origin / ".gitattributes").write_text(".github/workflows/unsafe.yml export-ignore\n", encoding="utf-8")
+            git("add", "-A", cwd=origin)
+            git("commit", "-q", "-m", "candidate", cwd=origin)
+            head = git("rev-parse", "HEAD", cwd=origin)
+            work = Path(directory) / "work"
+            git("clone", "-q", "--branch", "main", origin.as_uri(), str(work), cwd=directory)
+            temp = Path(directory) / "runner temp"
+            temp.mkdir()
+            result = run_bash_script(script, env=dict(env, HEAD_SHA=head, RUNNER_TEMP=str(temp),
+                GITHUB_WORKSPACE=str(ROOT)), cwd=work, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("unsafe.yml", result.stdout)
+            self.assertTrue((temp / "pr-tree/.github/workflows/unsafe.yml").is_file())
 
     def test_xvfb_workflow_servers_do_not_reset_between_clients(self):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
@@ -1966,7 +2038,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "625571491049c6ecaf1cd96d9e6673488f23957c7935891999c44daaee40313f",
+            # The ccache report runs its setup-python call as its own single-command step.
+            "windows-msvc": "8e0fb1ca8cab86ee90e78ae8d6bdac929d67dc01da406cfcaa25626b0ccf04ce",
             "windows-ucrt64": "0331d341ce4437220c318a8a6defe25609a3bc6e24ce6bab6f88cff6a91cb5d9",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
@@ -4674,7 +4747,8 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         step = workflow.split("- name: Validate SPDX schema, semantics, and source archive bytes", 1)[1]
         step = step.split("- name: Attest source artifacts", 1)[0]
         self.assertIn("tools/release/validate_sbom.py", step)
-        self.assertIn('--source-date-epoch "$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"', step)
+        self.assertIn('source_date_epoch="$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"', step)
+        self.assertIn('--source-date-epoch "$source_date_epoch"', step)
         # The package identity is derived from the tag, matching the generate step, never from the inventory.
         self.assertIn("--package-name luminumbra-source", step)
         self.assertIn('--package-version "${GITHUB_REF_NAME#v}"', step)

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -1278,6 +1279,24 @@ class TaintWorkBudgetTests(unittest.TestCase):
             result = findings(text)
         self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result))
 
+    def test_identity_chain_writing_each_predecessor_twice_is_linear(self):
+        # Every step writes its predecessor's output twice; an unmemoized identity check
+        # would need 2**35 evaluations for this chain.
+        head = "${{ github.event.pull_request.head.sha }}"
+        text = f'- id: s0\n  run: echo "a={head}" >> "$GITHUB_OUTPUT"\n'
+        for index in range(1, 36):
+            previous = "${{ steps.s%d.outputs.a }}" % (index - 1)
+            text += (f'- id: s{index}\n  run: |\n    echo "a={previous}" >> "$GITHUB_OUTPUT"\n'
+                     f'    echo "a={previous}" >> "$GITHUB_OUTPUT"\n')
+        document = checker.load_yaml(workflow(privileged_job("${{ steps.s35.outputs.a }}", before=text)))
+        taint = checker._Taint(document)
+        self.assertTrue(taint.exact_head_sha("${{ steps.s35.outputs.a }}", "build", None))
+        self.assertFalse(taint.exceeded)
+        self.assertLessEqual(taint.visits, 4 * 36)
+        limited = checker._Taint(document, budget=10)
+        self.assertFalse(limited.exact_head_sha("${{ steps.s35.outputs.a }}", "build", None))
+        self.assertTrue(limited.exceeded)
+
     def test_memoized_results_do_not_leak_between_scopes(self):
         text = workflow(
             """\
@@ -1333,7 +1352,8 @@ class UnprovenStepOutputTests(unittest.TestCase):
         for script in ('SHA=$(jq -r .pull_request.head.sha "$GITHUB_EVENT_PATH")\necho "sha=$SHA" >> "$GITHUB_OUTPUT"\n',
                        'eval "$PICK"\necho "sha=$SHA" >> "$GITHUB_OUTPUT"\n'):
             with self.subTest(script=script):
-                self.assertEqual(len(self.checkout_of(script, env=env)), 1)
+                expected = [("unresolved steps.pick.outputs.sha",)]
+                self.assertEqual([item.atoms for item in self.checkout_of(script, env=env)], expected)
 
     def test_unresolved_output_propagates_through_job_outputs(self):
         producer = """\
@@ -1570,6 +1590,1188 @@ class ReleaseCutGuardShapeTests(unittest.TestCase):
         after = after.replace(marker, guard + marker, 1)
         self.assertEqual(len([item for item in checker.check_text(after, "release-cut.yml").findings
                               if item.job == "cut"]), 1)
+
+
+class OutputScriptCommandTests(unittest.TestCase):
+    """#1856: an unmodelled command in an output-producing script can rewrite the output file."""
+
+    def checkout_of(self, script, *, shell="bash"):
+        before = f"- id: pick\n  shell: {shell}\n  run: |\n" + textwrap.indent(script, "    ")
+        return findings(workflow(privileged_job("${{ steps.pick.outputs.sha }}", before=before)))
+
+    def test_commands_beside_a_trusted_write_leave_the_output_unresolved(self):
+        for script in (
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\npython3 choose.py\n',
+            'python3 choose.py\necho "sha=main" >> "$GITHUB_OUTPUT"\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\n./choose.sh "${{ inputs.commit }}"\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\nmake pick\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\nbash -c \'echo "sha=$X" >> "$0"\' "${GITHUB_OUTPUT}"\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\nif true; then\n  python3 choose.py\nfi\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\necho "$(python3 choose.py)"\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\nchoose() {\n  python3 choose.py\n}\n',
+            'echo () { python3 choose.py; }\necho "sha=main" >> "$GITHUB_OUTPUT"\n',
+        ):
+            with self.subTest(script=script):
+                result = self.checkout_of(script)
+                expected = [("unresolved steps.pick.outputs.sha",)]
+                self.assertEqual([item.atoms for item in result], expected)
+
+    def test_powershell_commands_beside_a_trusted_write_are_unresolved(self):
+        script = "'sha=main' >> $env:GITHUB_OUTPUT\n.\\choose.ps1\n"
+        self.assertEqual([item.atoms for item in self.checkout_of(script, shell="pwsh")],
+                         [("unresolved steps.pick.outputs.sha",)])
+
+    def test_inert_lines_around_a_trusted_write_stay_quiet(self):
+        for script, shell in (
+            ('set -euo pipefail\necho "building"\nsha=main\necho "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"\n', "bash"),
+            ('printf \'a=1\\nsha=${{ github.sha }}\\n\' >> "$GITHUB_OUTPUT"\n', "bash"),
+            ("$ErrorActionPreference = 'Stop'\n'sha=${{ github.sha }}' >> $env:GITHUB_OUTPUT\n", "pwsh"),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.checkout_of(script, shell=shell), [])
+
+
+class WorkspaceProducerStepTests(unittest.TestCase):
+    """#1856: the producing step's own commands can move HEAD before it reads the revision."""
+
+    DEVEL = "    - uses: actions/checkout@v4\n      with:\n        ref: devel\n"
+
+    def producer(self, script):
+        document = checker.load_yaml(workflow(prepare_job(script, checkout=self.DEVEL), on=DISPATCH))
+        taint = checker._Taint(document)
+        source = next(step for step in document["jobs"]["prep"]["steps"] if step.get("id") == "rev")
+        return taint._workspace_atoms("steps.rev.outputs.sha", "prep", source)
+
+    def test_a_checkout_inside_the_producing_step_makes_the_revision_unresolved(self):
+        for script in (
+            'git checkout "$REQUESTED"\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n',
+            'git -c advice.detachedHead=false checkout "$REQUESTED"\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n',
+            'git switch --detach "$REQUESTED"\nrev=$(git rev-parse HEAD)\necho "sha=$rev" >> "$GITHUB_OUTPUT"\n',
+            'gh pr checkout 5\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n',
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.producer(script), {"unresolved steps.rev.outputs.sha"})
+
+    def test_global_options_with_separate_values_still_move_head(self):
+        for command in (
+            'git -c core.quotePath=false checkout "$REQUESTED"',
+            'git --work-tree "$GITHUB_WORKSPACE" checkout "$REQUESTED"',
+            'git -C "/path with spaces" reset --hard "$REQUESTED"',
+            'git --git-dir=.git --no-pager switch --detach "$REQUESTED"',
+            'git --bogus-option checkout "$REQUESTED"',
+        ):
+            with self.subTest(command=command):
+                script = command + '\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'
+                self.assertEqual(self.producer(script), {"unresolved steps.rev.outputs.sha"})
+        quiet = 'git -C "/path with spaces" log -1\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'
+        self.assertEqual(self.producer(quiet), set())
+
+    def test_a_revision_read_without_moving_head_keeps_the_checkout_taint(self):
+        self.assertEqual(self.producer('echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'), set())
+
+    def test_the_moved_revision_cannot_feed_a_privileged_checkout(self):
+        script = 'git checkout "$REQUESTED"\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'
+        result = findings(workflow(prepare_job(script, checkout=self.DEVEL), on=DISPATCH) + consumer_of_prepared())
+        self.assertEqual([item.atoms for item in result], [("unresolved steps.rev.outputs.sha",)])
+
+
+class HeadShaIdentityTests(unittest.TestCase):
+    """#1856: the trust label credits a proven, unchanged head SHA, not a value that merely carries its taint."""
+
+    HEAD = "github.event.pull_request.head.sha"
+
+    def consumer(self, producer_job_outputs, producer_steps="", *, job_if=WINDOWS_PROOF_IF, producer_env=""):
+        producer = (
+            "prep:\n  runs-on: ubuntu-24.04\n" + producer_env + "  outputs:\n    sha: " + producer_job_outputs
+            + "\n  steps:\n" + textwrap.indent(producer_steps or "- run: echo hello\n", "    ")
+        )
+        return findings(workflow(producer, on=PULL_REQUEST) + consumer_of_prepared(job_if))
+
+    def test_an_expression_that_only_carries_the_head_sha_taint_is_not_the_head_sha(self):
+        for output in (
+            "${{ " + self.HEAD + " && 'other-branch' }}",
+            "${{ " + self.HEAD + " || 'other-branch' }}",
+            "${{ format('{0}-x', " + self.HEAD + ") }}",
+            "${{ github.event.pull_request.head.sha }}-suffix",
+            "${{ fromJSON(toJSON(" + self.HEAD + ")) }}",
+        ):
+            with self.subTest(output=output):
+                result = self.consumer(output.replace("prep.outputs.sha", "x"))
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].expression, "${{ needs.prep.outputs.sha }}")
+
+    def test_aliases_that_rewrite_the_head_sha_are_not_credited(self):
+        for outputs, steps, env in (
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  run: |\n    echo \"sha=${{ " + self.HEAD + " && 'other-branch' }}\" >> \"$GITHUB_OUTPUT\"\n", ""),
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  env:\n    SHA: ${{ " + self.HEAD + " || 'other-branch' }}\n  run: |\n"
+             "    echo \"sha=$SHA\" >> \"$GITHUB_OUTPUT\"\n", ""),
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  env:\n    SHA: ${{ " + self.HEAD + " }}\n  run: |\n"
+             "    echo \"sha=${SHA}-other\" >> \"$GITHUB_OUTPUT\"\n", ""),
+            ("${{ env.SHA }}", "", "  env:\n    SHA: ${{ " + self.HEAD + " && 'other-branch' }}\n"),
+        ):
+            with self.subTest(outputs=outputs, steps=steps, env=env):
+                self.assertEqual(len(self.consumer(outputs, steps, producer_env=env)), 1)
+
+    def test_an_unchanged_head_sha_through_every_alias_keeps_the_label_credit(self):
+        for outputs, steps, env in (
+            ("${{ " + self.HEAD + " }}", "", ""),
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  run: |\n    echo \"sha=${{ " + self.HEAD + " }}\" >> \"$GITHUB_OUTPUT\"\n", ""),
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  env:\n    SHA: ${{ " + self.HEAD + " }}\n  run: |\n    echo \"sha=$SHA\" >> \"$GITHUB_OUTPUT\"\n", ""),
+        ):
+            with self.subTest(outputs=outputs, steps=steps, env=env):
+                self.assertEqual(self.consumer(outputs, steps, producer_env=env), [])
+
+    def test_direct_consumer_expressions_that_only_carry_the_taint_are_not_credited(self):
+        for ref in ("${{ " + self.HEAD + " && 'other-branch' }}", "${{ " + self.HEAD + " }}-x"):
+            with self.subTest(ref=ref):
+                self.assertEqual(len(findings(workflow(privileged_job(ref, job_if=WINDOWS_PROOF_IF), on=PULL_REQUEST))), 1)
+        self.assertEqual(findings(workflow(privileged_job("${{ " + self.HEAD + " }}", job_if=WINDOWS_PROOF_IF),
+                                           on=PULL_REQUEST)), [])
+
+    def test_a_workspace_revision_is_the_head_sha_only_when_the_last_checkout_is(self):
+        guarded = prepare_job(condition=WINDOWS_PROOF_IF)
+        self.assertEqual(findings(workflow(guarded, on=PULL_REQUEST) + consumer_of_prepared(WINDOWS_PROOF_IF)), [])
+        other = HEAD_CHECKOUT + "    - uses: actions/checkout@v4\n      with:\n        ref: other-branch\n"
+        result = findings(workflow(prepare_job(condition=WINDOWS_PROOF_IF, checkout=other), on=PULL_REQUEST)
+                          + consumer_of_prepared(WINDOWS_PROOF_IF))
+        self.assertEqual(len(result), 1)
+        skipped = HEAD_CHECKOUT.replace("    - uses", "    - if: ${{ always() }}\n      uses")
+        result = findings(workflow(prepare_job(condition=WINDOWS_PROOF_IF, checkout=skipped), on=PULL_REQUEST)
+                          + consumer_of_prepared(WINDOWS_PROOF_IF))
+        self.assertEqual(len(result), 1)
+
+
+class InterveningActionHeadShaTests(unittest.TestCase):
+    """#1856: an action between the head checkout and `git rev-parse HEAD` can move HEAD."""
+
+    def result(self, between):
+        guarded = prepare_job(condition=WINDOWS_PROOF_IF, between=between)
+        return findings(workflow(guarded, on=PULL_REQUEST) + consumer_of_prepared(WINDOWS_PROOF_IF))
+
+    def test_the_label_credit_survives_without_an_intervening_action(self):
+        self.assertEqual(self.result(""), [])
+        self.assertEqual(self.result("    - run: echo between\n"), [])
+
+    def test_any_intervening_action_invalidates_the_identity_proof(self):
+        for between in (
+            "    - uses: actions/github-script@v7\n      with:\n        script: core.info('x')\n",
+            "    - uses: ./.github/actions/prepare\n",
+            "    - uses: actions/setup-python@v5\n",
+            "    - uses: docker://alpine:3\n",
+            "    - run: echo before\n    - uses: some-owner/some-action@v1\n",
+        ):
+            with self.subTest(between=between):
+                result = self.result(between)
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].expression, "${{ needs.prep.outputs.sha }}")
+
+    def test_an_action_that_cannot_run_on_the_pull_request_event_is_ignored(self):
+        skipped = "    - if: github.event_name == 'push'\n      uses: some-owner/some-action@v1\n"
+        self.assertEqual(self.result(skipped), [])
+
+    def test_an_action_before_the_last_checkout_does_not_matter(self):
+        checkout = "    - uses: some-owner/some-action@v1\n" + HEAD_CHECKOUT
+        guarded = prepare_job(condition=WINDOWS_PROOF_IF, checkout=checkout)
+        self.assertEqual(findings(workflow(guarded, on=PULL_REQUEST) + consumer_of_prepared(WINDOWS_PROOF_IF)), [])
+
+
+class InterveningActionWorkspaceAtomsTests(unittest.TestCase):
+    """#1856: an action between the last checkout and `git rev-parse HEAD` leaves the revision unresolved."""
+
+    DEVEL = "    - uses: actions/checkout@v4\n      with:\n        ref: devel\n"
+
+    def result(self, between="", checkout=DEVEL):
+        return findings(workflow(prepare_job(checkout=checkout, between=between), on=DISPATCH) + consumer_of_prepared())
+
+    def test_a_trusted_checkout_with_no_action_after_it_stays_trusted(self):
+        self.assertEqual(self.result(), [])
+        self.assertEqual(self.result("    - run: echo between\n"), [])
+
+    def test_an_intervening_action_makes_the_revision_unresolved(self):
+        for between in (
+            "    - uses: actions/github-script@v7\n      with:\n        script: core.info('x')\n",
+            "    - uses: ./.github/actions/prepare\n",
+            "    - uses: actions/setup-python@v5\n",
+            "    - run: echo before\n    - uses: some-owner/some-action@v1\n",
+        ):
+            with self.subTest(between=between):
+                result = self.result(between)
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].atoms, ("unresolved steps.rev.outputs.sha",))
+
+    def test_an_action_that_cannot_run_on_a_pull_request_event_or_precedes_the_checkout_is_ignored(self):
+        skipped = "    - if: github.event_name == 'push'\n      uses: some-owner/some-action@v1\n"
+        self.assertEqual(self.result(skipped), [])
+        self.assertEqual(self.result(checkout="    - uses: some-owner/some-action@v1\n" + self.DEVEL), [])
+
+    def test_the_workspace_atoms_of_the_producer_are_unresolved_directly(self):
+        document = checker.load_yaml(workflow(prepare_job(between="    - uses: some-owner/some-action@v1\n"), on=DISPATCH))
+        source = next(step for step in document["jobs"]["prep"]["steps"] if step.get("id") == "rev")
+        self.assertEqual(checker._Taint(document)._workspace_atoms("steps.rev.outputs.sha", "prep", source),
+                         {"unresolved steps.rev.outputs.sha"})
+
+
+class RunnerLabelPrivilegeTests(unittest.TestCase):
+    """#1856: a label that is not provably GitHub-hosted can select the repository's persistent runner."""
+
+    def run_job(self, header: str) -> list:
+        text = workflow(
+            f"build:\n{textwrap.indent(header, '  ')}\n  steps:\n    - uses: actions/checkout@v4\n      with:\n"
+            "        ref: ${{ inputs.commit }}\n"
+        )
+        return findings(text)
+
+    def test_custom_labels_are_privileged(self):
+        for header in (
+            "runs-on: lum-windows",
+            "runs-on: [lum-windows]",
+            "runs-on:\n  - ubuntu-24.04\n  - lum-gpu",
+            "runs-on:\n  labels: lum-windows",
+            "runs-on: ubuntu-24.04-lum",
+            "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    os: [ubuntu-24.04, lum-windows]",
+            "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    include:\n      - os: ubuntu-24.04\n      - os: lum-windows",
+            "runs-on: ''",
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(len(self.run_job(header)), 1)
+
+    def test_a_job_without_runs_on_is_privileged(self):
+        self.assertEqual(len(self.run_job("timeout-minutes: 5")), 1)
+
+    def test_github_hosted_labels_stay_unprivileged(self):
+        for label in ("ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-22.04", "windows-latest",
+                      "windows-2025", "windows-11-arm", "macos-latest", "macos-14", "macos-15-intel"):
+            with self.subTest(label=label):
+                self.assertEqual(self.run_job(f"runs-on: {label}"), [])
+        hosted = "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    os: [ubuntu-24.04, windows-2025]"
+        self.assertEqual(self.run_job(hosted), [])
+
+
+class GitRunStepCheckoutTests(unittest.TestCase):
+    """#1856: a privileged run step must not check out an untrusted ref with Git commands."""
+
+    ENV = "env:\n  REQUESTED: ${{ inputs.commit }}\n"
+
+    def run_step(self, script, env="", *, shell="bash", before="", job_if="", on=None, header=SELF_HOSTED):
+        step = f"- name: Move\n  shell: {shell}\n" + textwrap.indent(env, "  ") + "  run: |\n" + textwrap.indent(script, "    ")
+        job = privileged_job("devel", extra_steps=step, before=before, job_if=job_if).replace(SELF_HOSTED, header, 1)
+        return findings(workflow(job, **({"on": on} if on else {})))
+
+    def test_git_checkouts_of_untrusted_refs_are_rejected(self):
+        for script, env, shell in (
+            ('git checkout "$REQUESTED"\n', self.ENV, "bash"),
+            ('git checkout ${{ inputs.commit }}\n', "", "bash"),
+            ('git -c advice.detachedHead=false checkout --detach "$REQUESTED"\n', self.ENV, "bash"),
+            ('git switch --detach "${REQUESTED}"\n', self.ENV, "bash"),
+            ('git reset --hard "$REQUESTED"\n', self.ENV, "bash"),
+            ('git merge --ff-only "$REQUESTED"\n', self.ENV, "bash"),
+            ('git cherry-pick "$REQUESTED"\n', self.ENV, "bash"),
+            ('git worktree add ../work "$REQUESTED"\n', self.ENV, "bash"),
+            ('git fetch --depth=1 origin "$REQUESTED"\ngit checkout FETCH_HEAD\n', self.ENV, "bash"),
+            ('git fetch origin "+${{ inputs.commit }}:refs/pr"\ngit checkout refs/pr\n', "", "bash"),
+            ('ref="$REQUESTED"\ngit checkout "$ref"\n', self.ENV, "bash"),
+            ('git checkout "$(cat requested.txt)"\n', "", "bash"),
+            ('git checkout "$PICK"\n', "", "bash"),
+            ('git checkout $env:REQUESTED\n', self.ENV, "pwsh"),
+            ('git checkout $env:UNBOUND\n', "", "pwsh"),
+            ('gh pr checkout ${{ github.event.pull_request.number }}\n', "", "bash"),
+        ):
+            with self.subTest(script=script, env=env):
+                result = self.run_step(script, env, shell=shell, on="on:\n  pull_request:\n")
+                self.assertGreaterEqual(len(result), 1)
+                self.assertEqual({item.field for item in result}, {"run"})
+                self.assertIn("run command", result[0].render())
+
+    def test_dispatch_input_checkout_atoms_are_reported(self):
+        result = self.run_step('git checkout "$REQUESTED"\n', self.ENV)
+        self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+    def test_trusted_literals_and_fetches_without_a_checkout_are_quiet(self):
+        for script, env in (
+            ('git checkout main\n', ""),
+            ('git fetch --no-tags origin main devel\ngit checkout devel\n', ""),
+            ('git fetch origin "$REQUESTED"\n', self.ENV),
+            ('git checkout "$BASE"\n', "env:\n  BASE: ${{ github.sha }}\n"),
+            ('ref=devel\ngit checkout "$ref"\n', ""),
+            ('git checkout -- "$GITHUB_WORKSPACE/file"\n', ""),
+            ('git ls-files -z | git checkout-index --force -z --stdin\n', ""),
+            ('echo "$REQUESTED"\ngit log --oneline -n 1\n', self.ENV),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script, env), [])
+
+    def test_unprivileged_jobs_are_quiet(self):
+        self.assertEqual(self.run_step('git checkout "$REQUESTED"\n', self.ENV, header="ubuntu-24.04"), [])
+
+    def test_a_trusted_history_guard_credits_the_exact_value(self):
+        script = 'git checkout "$REQUESTED"\n'
+        self.assertEqual(self.run_step(script, self.ENV, before=PROOF_STEP), [])
+        other = self.ENV.replace("inputs.commit", "inputs.other")
+        self.assertEqual(len(self.run_step(script, other, before=PROOF_STEP)), 1)
+
+    def test_the_trust_label_credits_only_an_unchanged_head_sha(self):
+        on = "on:\n  pull_request:\n"
+        head = "env:\n  PR_HEAD: ${{ github.event.pull_request.head.sha }}\n"
+        self.assertEqual(self.run_step('git checkout "$PR_HEAD"\n', head, job_if=WINDOWS_PROOF_IF, on=on), [])
+        self.assertEqual(len(self.run_step('git checkout "$PR_HEAD"\n', head)), 1)
+        branch = "env:\n  PR_HEAD: ${{ github.event.pull_request.head.ref }}\n"
+        self.assertEqual(len(self.run_step('git checkout "$PR_HEAD"\n', branch, job_if=WINDOWS_PROOF_IF, on=on)), 1)
+        rewritten = "env:\n  PR_HEAD: ${{ github.event.pull_request.head.sha && 'other' }}\n"
+        self.assertEqual(len(self.run_step('git checkout "$PR_HEAD"\n', rewritten, job_if=WINDOWS_PROOF_IF, on=on)), 1)
+
+
+class GitSubstitutionAndLocalRefTests(unittest.TestCase):
+    """Issue #1856: substitutions and local refs cannot hide an untrusted revision."""
+
+    ENV = GitRunStepCheckoutTests.ENV
+    run_step = GitRunStepCheckoutTests.run_step
+
+    def test_backticks_invalidate_a_later_workspace_revision(self):
+        for script in ('ignored=`git checkout "$REQUESTED"`',
+                       'ignored="`git checkout "$REQUESTED"`"',
+                       r'ignored=`echo \`git checkout "$REQUESTED"\``',
+                       'ignored=`git checkout "$REQUESTED"',
+                       'ignored=`\ngit checkout "$REQUESTED"\n`'):
+            with self.subTest(script=script):
+                between = ('    - shell: bash\n      env:\n        REQUESTED: ${{ inputs.commit }}\n'
+                           '      run: |\n' + textwrap.indent(script + '\n', '        '))
+                producer = prepare_job(checkout=WorkspaceProducerStepTests.DEVEL, between=between)
+                result = findings(workflow(producer, on=DISPATCH) + consumer_of_prepared())
+                self.assertEqual([item.atoms for item in result], [("unresolved steps.rev.outputs.sha",)])
+
+    def test_substitutions_and_inline_shells_never_silently_pass(self):
+        for script in ('ignored=`git checkout "$REQUESTED"`',
+                       r'ignored=`echo \`git checkout "$REQUESTED"\``',
+                       'ignored=`echo trusted', 'echo "`echo trusted`"',
+                       'ignored=`&tail',
+                       'ignored=$(git checkout "$REQUESTED")',
+                       'eval \'git checkout "$REQUESTED"\'',
+                       'sh -c \'git checkout "$REQUESTED"\'',
+                       'bash -c \'git checkout "$REQUESTED"\''):
+            with self.subTest(script=script):
+                self.assertTrue(self.run_step(script + '\n', self.ENV))
+                self.assertTrue(checker._moves_head(script))
+
+    def test_literal_and_escaped_backticks_are_inert(self):
+        for script, shell in (("echo '`git checkout main`'", 'bash'),
+                              (r'echo \`git checkout main\`', 'bash'),
+                              (r'echo "\`git checkout main\`"', 'bash'),
+                              ('echo "literal`&text"', 'pwsh'),
+                              ('# `git checkout main`', 'bash')):
+            with self.subTest(script=script, shell=shell):
+                self.assertEqual(self.run_step(script + '\n', shell=shell), [])
+
+    def test_implicit_fetch_and_branch_then_literal_checkout(self):
+        before = ('- run: git fetch origin\n'
+                  '- run: git branch review "origin/${{ github.event.pull_request.head.ref }}"\n')
+        result = self.run_step('git checkout review\n', before=before)
+        self.assertTrue(result)
+        self.assertIn('github.event.pull_request.head.ref', result[-1].atoms)
+
+    def test_local_ref_writers_propagate_across_steps(self):
+        for writer in ('branch review', 'branch -f review', 'branch --force review',
+                       'update-ref refs/heads/review', 'tag review', 'tag -f review',
+                       'tag -m --list review', 'tag --trailer --list review',
+                       'switch -c review', 'switch -C review', 'checkout -b review',
+                       'checkout -B review', 'worktree add -b review ../review'):
+            for consumer in ('checkout review', 'switch review', 'worktree add ../other review'):
+                with self.subTest(writer=writer, consumer=consumer):
+                    before = '- run: git ' + writer + ' "${{ inputs.commit }}"\n'
+                    result = self.run_step('git ' + consumer + '\n', before=before)
+                    self.assertTrue(any('inputs.commit' in item.atoms and consumer in item.expression
+                                        for item in result), result)
+
+    def test_ref_aliases_remote_fetches_and_revision_suffixes(self):
+        for script in ('git fetch origin\ngit checkout origin/review',
+                       'git fetch\ngit checkout FETCH_HEAD',
+                       'git fetch --all\ngit switch review',
+                       'git fetch origin\ngit branch review origin/feature\ngit checkout review~1',
+                       'git fetch origin\nbase=origin/feature\ngit branch review "$base"\ngit checkout review',
+                       'git branch review "${{ inputs.commit }}"\ngit tag candidate review\ngit checkout candidate',
+                       'git update-ref refs/heads/review "${{ inputs.commit }}"\ngit checkout refs/heads/review',
+                       'git symbolic-ref refs/heads/review refs/remotes/origin/feature\ngit fetch origin\ngit checkout review',
+                       'git fetch origin feature:refs/heads/review\ngit checkout review',
+                       'git fetch origin\ngit branch -m origin/feature review\ngit checkout review'):
+            with self.subTest(script=script):
+                self.assertTrue(self.run_step(script + '\n'))
+
+    def test_trusted_ref_writers_and_unrelated_refs_stay_clean(self):
+        for script in ('git branch review main\ngit checkout review',
+                       'git branch -f review devel\ngit switch review',
+                       'git update-ref refs/heads/review ' + 'a' * 40 + '\ngit checkout review',
+                       'git tag candidate devel\ngit worktree add ../review candidate',
+                       'git fetch origin main:refs/heads/review\ngit checkout review',
+                       'git fetch origin\ngit checkout main',
+                       'git branch review "${{ inputs.commit }}"\ngit checkout devel',
+                       'git fetch origin main devel\ngit branch review origin/devel\ngit checkout review'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n'), [])
+
+    def test_literal_ref_aliases_and_opaque_consumers_cannot_launder_a_local_ref(self):
+        before = '- run: git branch review "${{ inputs.commit }}"\n'
+        for consumer, env in (
+            ('git checkout refs/heads/review^0', ''),
+            ('prefix=rev\ngit checkout "${prefix}iew"', ''),
+            ('name=reviewx\ngit checkout "${name%x}"', ''),
+            ('git checkout "$PICK"', 'env:\n  PICK: review\n'),
+            ('git checkout "${{ env.PICK }}"', 'env:\n  PICK: review\n'),
+            ("git checkout \"${{ 'review' }}\"", ''),
+            (r'git checkout r\eview', ''),
+            ("git checkout $'review'", ''),
+            ("eval 'git checkout review'", ''),
+            ("bash -c 'git checkout review'", ''),
+            ("sh -c 'git checkout review'", ''),
+            ('git checkout "$GITHUB_REF_NAME"', ''),
+        ):
+            with self.subTest(consumer=consumer):
+                result = self.run_step(consumer + '\n', env, before=before)
+                self.assertTrue(result)
+
+    def test_unmodeled_ref_mutations_and_partial_arguments_fail_closed(self):
+        for script in ('git update-ref --stdin', 'git branch -f', 'git tag -m',
+                       'git fetch --depth', 'git switch -c', 'git checkout -B',
+                       'git remote rename origin review', 'git remote -v rename origin review',
+                       'git notes add -m message',
+                       'git reflog expire --updateref refs/heads/review',
+                       'git fetch --tags origin main',
+                       'git fetch --multiple origin other',
+                       'git fetch --refmap=refs/heads/*:refs/heads/* origin',
+                       'git fetch https://example.invalid/repo',
+                       'git config remote.origin.fetch +refs/heads/*:refs/heads/*\ngit fetch origin',
+                       'git -c remote.origin.fetch=+refs/heads/*:refs/heads/* fetch origin'):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\ngit checkout review\n')
+                self.assertTrue(result)
+
+    def test_remote_patterns_renames_copies_and_default_head_sources(self):
+        for script in (
+            'git fetch origin +refs/heads/*:refs/heads/incoming/*\ngit checkout incoming/feature',
+            'git fetch --depth 1 origin\ngit branch review refs/remotes/origin/feature\ngit switch review',
+            'git branch original "${{ inputs.commit }}"\ngit branch -m original review\ngit checkout review',
+            'git branch original "${{ inputs.commit }}"\ngit branch -c original review\ngit checkout review',
+            'git checkout "${{ inputs.commit }}"\ngit branch review\ngit checkout review',
+            'git checkout "${{ inputs.commit }}"\ngit worktree add ../review\ngit checkout review',
+            'git fetch origin\ngit symbolic-ref refs/heads/review refs/remotes/origin/feature\ngit checkout review',
+        ):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\n')
+                self.assertTrue(result)
+                self.assertTrue(any('checkout review' in item.expression or 'switch review' in item.expression
+                                    or 'checkout incoming/feature' in item.expression for item in result), result)
+
+    def test_trusted_options_read_only_modes_and_shell_aliases(self):
+        for script in ('git branch --list\ngit tag --list\ngit remote -v\ngit notes list\ngit checkout devel',
+                       'git config user.name "$UNKNOWN"\ngit checkout main',
+                       'git switch --create=review devel\ngit checkout review',
+                       'git checkout -breview devel\ngit switch review',
+                       'git tag -m message -a candidate main\ngit checkout candidate',
+                       'prefix=rev\ngit branch review main\ngit checkout "${prefix}iew"',
+                       'git branch review main\ngit checkout "${{ env.PICK }}"'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n', 'env:\n  PICK: review\n'), [])
+
+    def test_substitution_memoization_keeps_shell_context_and_refusal(self):
+        script = 'echo "`git checkout main`"\n'
+        for shells in (('bash', 'pwsh', 'bash'), ('pwsh', 'bash', 'pwsh')):
+            taint = checker._Taint({})
+            for shell in shells:
+                with self.subTest(shells=shells, shell=shell):
+                    self.assertEqual(checker._moves_head(script, taint, shell=shell), shell == 'bash')
+        for limit in (0, 1, 4, 10, 25):
+            with self.subTest(limit=limit), mock.patch.object(checker, 'MAX_TAINT_VISITS', limit):
+                result = self.run_step('git fetch origin\ngit branch review origin/feature\ngit checkout review\n')
+                self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+    def test_backticks_invalidate_head_identity_but_literals_preserve_it(self):
+        for script, exact in (('ignored=`git checkout main`', False),
+                              ("echo '`git checkout main`'", True),
+                              (r'echo \`git checkout main\`', True)):
+            with self.subTest(script=script):
+                between = '    - shell: bash\n      run: |\n' + textwrap.indent(script + '\n', '        ')
+                producer = prepare_job(condition=WINDOWS_PROOF_IF, between=between)
+                document = checker.load_yaml(workflow(producer, on=PULL_REQUEST) + consumer_of_prepared())
+                self.assertEqual(checker._Taint(document).exact_head_sha(
+                    '${{ needs.prep.outputs.sha }}', 'build', None), exact)
+
+    def test_ref_tracking_exhaustion_is_always_a_finding(self):
+        script = ('git fetch origin +refs/heads/*:refs/heads/incoming/*\n'
+                  'git symbolic-ref refs/heads/review refs/heads/incoming/feature\n'
+                  'git checkout review\n')
+        step = '- shell: bash\n  run: |\n' + textwrap.indent(script, '    ')
+        document = checker.load_yaml(workflow(privileged_job('devel', extra_steps=step)))
+        for budget in (*range(0, 250, 5), 2000):
+            taint = checker._Taint(document, budget=budget)
+            with self.subTest(budget=budget), mock.patch.object(checker, '_Taint', return_value=taint):
+                result = checker.analyze('wf.yml', document).findings
+            self.assertTrue(result)
+            if taint.exceeded:
+                self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+    def test_ref_provenance_is_monotone_and_confined_to_one_job(self):
+        before = ('- run: git branch review "${{ inputs.commit }}"\n'
+                  '- if: inputs.replace\n  run: git branch -f review devel\n')
+        self.assertTrue(self.run_step('git checkout review\n', before=before))
+        text = workflow(privileged_job('devel', extra_steps='- run: git branch review "${{ inputs.commit }}"\n',
+                                       name='first') + privileged_job('devel', extra_steps='- run: git checkout review\n'))
+        self.assertEqual(findings(text), [])
+
+    def test_ambiguous_aliases_and_unknown_metadata_fail_closed(self):
+        for script, env in (
+            ('target=other\ntarget=review\ngit branch "$target" "${{ inputs.commit }}"\ngit checkout review', ''),
+            ('target="$target"\ngit branch "$target" main\ngit checkout review', ''),
+            ('target="$missing"\ngit branch "$target" main\ngit checkout review', ''),
+            ('git branch "$TARGET" main\ngit checkout review', 'env:\n  TARGET: null\n'),
+            ('git branch review "unterminated\ngit checkout review', ''),
+            ('git fetch origin\ngit symbolic-ref refs/heads/a refs/heads/b\n'
+             'git symbolic-ref refs/heads/b refs/heads/a\ngit checkout origin/feature', ''),
+        ):
+            with self.subTest(script=script, env=env):
+                self.assertTrue(self.run_step(script + '\n', env))
+
+    def test_pull_and_clone_share_fetch_ref_provenance(self):
+        for script in ('git pull origin', 'git pull origin feature',
+                       'git clone https://example.invalid/repo target',
+                       'git clone --branch feature https://example.invalid/repo target',
+                       'git clone --branch main https://example.invalid/repo target\ngit checkout origin/feature',
+                       'git clone --branch', 'git clone --branch main', 'git pull --depth',
+                       'git clone --reference --branch main target',
+                       'git clone --branch ' + 'a' * 40 + ' https://example.invalid/repo target',
+                       'git clone --unknown --branch main https://example.invalid/repo target',
+                       'git clone -- --branch main https://example.invalid/repo target'):
+            with self.subTest(script=script):
+                self.assertTrue(self.run_step(script + '\n'))
+        for script in ('git pull origin main', 'git pull --no-tags origin devel',
+                       'git clone --branch main https://example.invalid/repo target',
+                       'git clone -bdevel https://example.invalid/repo target',
+                       'git clone --branch=main https://example.invalid/repo target',
+                       'git clone --revision=' + 'a' * 40 + ' https://example.invalid/repo target'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n'), [])
+
+
+class GitCommandBoundaryTests(unittest.TestCase):
+    """Issue #1856: bound parsing and reject hidden executables and subcommands."""
+
+    ENV = GitRunStepCheckoutTests.ENV
+    run_step = GitRunStepCheckoutTests.run_step
+
+    def test_repeated_commands_have_bounded_arguments_and_still_report_checkout(self):
+        # The small case fails before an old parser can allocate quadratic storage for the large one.
+        for count in (100, 10_000):
+            script = 'git checkout ${{ inputs.commit }}; ' + 'git checkout main; ' * count
+            started = time.monotonic()
+            commands = checker._git_commands(script)
+            self.assertLessEqual(sum(len(command[3]) for command in commands), len(script))
+            self.assertTrue(any(command[2] == "checkout" for command in commands))
+            result = self.run_step(script, self.ENV)
+            self.assertTrue(any("inputs.commit" in item.atoms for item in result), result)
+            self.assertLess(time.monotonic() - started, 10)
+
+    def test_only_the_simple_commands_arguments_reach_git_or_gh(self):
+        for tool in ("git checkout", "gh pr checkout"):
+            for separator in (";", "&&", "||", "|", "&", "\n"):
+                with self.subTest(tool=tool, separator=separator):
+                    self.assertEqual(self.run_step(f'{tool} main {separator} echo "$REQUESTED"\n', self.ENV), [])
+                    result = self.run_step(f'{tool} "$REQUESTED" {separator} {tool} main\n', self.ENV)
+                    self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+                    self.assertNotIn(separator.strip() or "\n", result[0].expression)
+
+    def test_parsing_spends_the_budget_before_normalizing_or_allocating_results(self):
+        with mock.patch.object(checker, "MAX_TAINT_VISITS", 0):
+            with mock.patch.object(checker, "_script_body", side_effect=AssertionError("parsed before charging")):
+                commands = checker._git_commands('git checkout main\n')
+            self.assertEqual(commands[0][2], checker.UNPARSED_GIT)
+        with mock.patch.object(checker, "MAX_TAINT_VISITS", 2):
+            result = self.run_step('git checkout main; ' * 20)
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+        taint = checker._Taint({}, budget=10)
+        commands = checker._git_commands('git status\n', taint)
+        spent = taint.visits
+        self.assertIs(checker._git_commands('git status\n', taint), commands)
+        self.assertEqual(taint.visits, spent)
+        taint.charge(10)
+        self.assertEqual(checker._git_commands('git status\n', taint)[0][2], checker.UNPARSED_GIT)
+
+    def test_executable_case_suffix_and_paths_are_recognized_in_every_shell(self):
+        for shell in ("bash", "pwsh", "cmd"):
+            for name in ("Git", "git.exe", "GIT.exe", "/usr/bin/git", "/usr/bin/Git", "./git.exe",
+                         r'C:\Git\bin\GIT.exe', '& git', '& git.exe',
+                         '& "C:\\Program Files\\Git\\bin\\Git.exe"', 'sudo -u builder GIT.exe',
+                         'env FLAG=value GIT.exe'):
+                with self.subTest(shell=shell, name=name):
+                    result = self.run_step(f'{name} checkout "$REQUESTED"\n', self.ENV, shell=shell)
+                    self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+            for name in ("GH", "Gh.exe", "/usr/bin/GH.exe", r'C:\bin\GH.exe', '& gh.exe'):
+                with self.subTest(shell=shell, name=name):
+                    result = self.run_step(f'{name} pr checkout "$REQUESTED"\n', self.ENV, shell=shell)
+                    self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+    def test_dynamic_command_names_fail_closed(self):
+        for shell in ("bash", "pwsh", "cmd"):
+            for name in ('$GIT', '${GIT}', '$env:GIT', '& $tool', '& "$tool"',
+                         '${{ inputs.tool }}', '%GIT%', '${env:GIT}', '$GIT.exe',
+                         '& "${tool}suffix"', '& $tools[0]', '. $tool', 'call %GIT%',
+                         'sudo -u builder $GIT', 'env -- $GIT', 'command -- $GIT', 'exec -- $GIT',
+                         'sudo -u builder "$GIT"', 'env -- "$GIT"'):
+                with self.subTest(shell=shell, name=name):
+                    result = self.run_step(f'{name} checkout "$REQUESTED"\n', self.ENV, shell=shell)
+                    self.assertTrue(any("unparsable git command" in item.atoms for item in result), result)
+        for script in ('eval \'Git checkout "$REQUESTED"\'', 'bash -c \'Git checkout "$REQUESTED"\'',
+                       'pwsh -Command \'GIT.exe checkout "$REQUESTED"\'', 'cmd.exe /c \'GIT.exe checkout %REQUESTED%\'',
+                       'bash -c \'"/usr/bin/git" checkout "$REQUESTED"\'',
+                       'bash -c \'$tool checkout "$REQUESTED"\'', 'eval \'$tool checkout "$REQUESTED"\''):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\n', self.ENV)
+                self.assertTrue(any("unparsable git command" in item.atoms for item in result), result)
+        self.assertEqual(self.run_step('bash helper.sh "$REQUESTED"\n', self.ENV), [])
+        self.assertTrue(self.run_step('case "$mode" in *) $GIT checkout "$REQUESTED";; esac\n', self.ENV))
+        self.assertEqual(self.run_step('sudo -u builder printf hi; echo "$REQUESTED" --flag\n', self.ENV), [])
+
+    def test_alias_definitions_and_unknown_subcommands_fail_closed(self):
+        for prefix in ("", "--global ", "--add "):
+            with self.subTest(prefix=prefix):
+                result = self.run_step(f"git config {prefix}alias.go '!git checkout'\ngit go \"$REQUESTED\"\n", self.ENV)
+                self.assertTrue(any("unparsable git command" in item.atoms and "inputs.commit" in item.atoms
+                                    for item in result), result)
+        for arguments in ('"$REQUESTED"', 'main', ''):
+            with self.subTest(arguments=arguments):
+                result = self.run_step(f'git unknown-command {arguments}\n', self.ENV)
+                self.assertTrue(any("unparsable git command" in item.atoms for item in result), result)
+
+    def test_all_hidden_command_forms_invalidate_workspace_proofs(self):
+        for script in ('Git checkout main', 'GIT.exe reset --hard main', 'GH.exe pr checkout 1',
+                       '$GIT checkout main', '& $tool main', '${{ inputs.tool }} checkout main',
+                       'git go main', 'git unknown-command'):
+            with self.subTest(script=script):
+                self.assertTrue(checker._moves_head(script))
+
+    def test_quoted_and_escaped_operators_are_preserved_without_copying_the_next_command(self):
+        for value in ('"main;&&||&|"', "'main;&&||&|'", r'main\;tail', r'main`&tail',
+                      '${{ inputs.commit || \'main\' }}'):
+            with self.subTest(value=value):
+                commands = checker._git_commands(f'git checkout {value}; GH.exe pr checkout main',
+                                                 shell="pwsh" if value == r'main`&tail' else "bash")
+                self.assertEqual([(tool, sub, args) for _, tool, sub, args in commands],
+                                 [("git", "checkout", " " + value), ("gh", "pr checkout", " main")])
+
+    def test_windows_environment_arguments_are_tainted_too(self):
+        for shell in ("bash", "pwsh"):
+            self.assertEqual(self.run_step('git checkout "literal%REF%"\n', self.ENV, shell=shell), [])
+        for script in ('GIT.exe checkout %REQUESTED%', '& $tool checkout %REQUESTED%',
+                       'GIT.exe checkout %UNBOUND%'):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\r\n', self.ENV, shell="cmd")
+                self.assertTrue(result)
+                self.assertTrue(any("inputs.commit" in item.atoms or
+                                    "unresolved environment variable UNBOUND" in item.atoms for item in result), result)
+
+    def test_partial_and_oversized_inputs_are_refused_within_the_budget(self):
+        with mock.patch.object(checker, "MAX_TAINT_VISITS", 2):
+            result = self.run_step(' ' * 513 + 'Git checkout "$REQUESTED"', self.ENV)
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+        for script in ('Git -C "unfinished', 'GIT.exe --git-dir', 'git unknown-command',
+                       '& "$tool checkout main', 'bash -c "unfinished'):
+            with self.subTest(script=script):
+                self.assertTrue(self.run_step(script, self.ENV))
+        self.assertEqual(checker._git_commands(''), ())
+        self.assertEqual(checker._git_commands('# Git checkout "$REQUESTED"\n'), ())
+
+    def test_overlapping_command_scans_spend_the_work_budget(self):
+        taint = checker._Taint({}, budget=10)
+        script = 'bash $(' * 100 + 'echo done' + ')' * 100
+        with mock.patch.object(checker, "_Taint", return_value=taint):
+            commands = checker._git_commands(script)
+        self.assertTrue(any(command[2] == checker.UNPARSED_GIT for command in commands), commands)
+        self.assertTrue(taint.exceeded)
+        self.assertLessEqual(taint.visits, taint.budget + 1)
+
+    def test_workspace_taint_and_identity_refuse_unknown_commands_and_spent_budgets(self):
+        for script in ('GIT.exe checkout main', 'git go main', '& $tool main'):
+            with self.subTest(script=script):
+                document = checker.load_yaml(workflow(prepare_job(
+                    condition=WINDOWS_PROOF_IF, between=f'    - run: |\n        {script}\n'), on=PULL_REQUEST))
+                source = document["jobs"]["prep"]["steps"][-1]
+                taint = checker._Taint(document)
+                self.assertEqual(taint._workspace_atoms("steps.rev.outputs.sha", "prep", source),
+                                 {"unresolved steps.rev.outputs.sha"})
+                self.assertFalse(taint._workspace_is_head_sha("prep", source, frozenset()))
+        taint = checker._Taint({}, budget=0)
+        with mock.patch.object(checker, "_Taint", return_value=taint):
+            self.assertTrue(checker._moves_head('git log main'))
+        self.assertTrue(taint.exceeded)
+
+    def test_only_a_proven_setup_python_executable_is_exempt_from_dynamic_refusal(self):
+        for name in ('${{ steps.python.outputs.python-path }}', '$env:PYTHON'):
+            with self.subTest(name=name):
+                command = f'& "{name}" "$REQUESTED"\n'
+                step = {"run": command, "shell": "pwsh", "env": {
+                    "PYTHON": "${{ steps.python.outputs.python-path }}", "REQUESTED": "${{ inputs.commit }}"}}
+                producer = {"id": "python", "uses": "actions/setup-python@v6"}
+                document = {"on": "workflow_dispatch", "jobs": {"build": {
+                    "runs-on": ["self-hosted"], "steps": [producer, step]}}}
+                self.assertEqual(checker.analyze("wf.yml", document).findings, [])
+                with mock.patch.object(checker, "MAX_TAINT_VISITS", 2):
+                    limited = checker.analyze("wf.yml", document).findings
+                self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in limited), limited)
+                for producers, run, env in (
+                    ([], command, step["env"]),
+                    ([{"id": "python", "uses": "other/action@v1"}], command, step["env"]),
+                    ([producer, producer], command, step["env"]),
+                    ([producer], 'echo hello\n' + command, step["env"]),
+                    ([producer], '$env:PYTHON = "git"\n' + command, step["env"]),
+                    ([producer], command.replace("python-path", "unknown"), {"REQUESTED": "${{ inputs.commit }}"}),
+                    ([producer], command.replace(name, "$env:PYTHON"), {
+                        "PYTHON": "${{ steps.python.outputs.python-path }}",
+                        "python": "git", "REQUESTED": "${{ inputs.commit }}"}),
+                ):
+                    document["jobs"]["build"]["steps"] = producers + [dict(step, run=run, env=env)]
+                    result = checker.analyze("wf.yml", document).findings
+                    self.assertTrue(any("unparsable git command" in item.atoms for item in result), result)
+
+
+class ExecutableExpansionTests(unittest.TestCase):
+    """Issue #1856: expansion output in command position is an opaque executable."""
+
+    ENV = GitRunStepCheckoutTests.ENV
+    run_step = GitRunStepCheckoutTests.run_step
+
+    def test_command_position_substitution(self):
+        script = '$(printf git) checkout "$REQUESTED"\n'
+        self.assertTrue(self.run_step(script, self.ENV))
+        self.assertTrue(checker._moves_head(script))
+
+    def assert_opaque(self, script, *, shell="bash"):
+        result = self.run_step(script + '\n', self.ENV, shell=shell)
+        self.assertTrue(any("unparsable git command" in item.atoms for item in result), result)
+        self.assertTrue(checker._moves_head(script, shell=shell))
+
+    def assert_untainted_opaque(self, script, *, shell="bash", env=""):
+        self.assertEqual(self.run_step(script + '\n', env, shell=shell), [])
+        self.assertTrue(checker._moves_head(script, shell=shell))
+        between = f'    - shell: {shell}\n      run: |\n' + textwrap.indent(script + '\n', '        ')
+        for checkout, condition, on in ((HEAD_CHECKOUT, WINDOWS_PROOF_IF, PULL_REQUEST),
+                                         (InterveningActionWorkspaceAtomsTests.DEVEL, "", DISPATCH)):
+            with self.subTest(checkout=checkout):
+                producer = prepare_job(checkout=checkout, condition=condition, between=between)
+                document = checker.load_yaml(workflow(producer, on=on) + consumer_of_prepared(condition))
+                taint = checker._Taint(document)
+                source = document["jobs"]["prep"]["steps"][-1]
+                self.assertFalse(taint.exact_head_sha('${{ needs.prep.outputs.sha }}', 'build', None))
+                self.assertEqual(taint._workspace_atoms("steps.rev.outputs.sha", "prep", source),
+                                 {"unresolved steps.rev.outputs.sha"})
+                result = checker.analyze('wf.yml', document).findings
+                self.assertEqual([item.expression for item in result], ['${{ needs.prep.outputs.sha }}'])
+
+    def test_tainted_executable_words_are_findings_in_every_shell(self):
+        for shell, name in (("bash", '"$TOOL"'), ("pwsh", '& "$env:TOOL"'),
+                            ("cmd", '%TOOL%'), ("bash", '${{ inputs.tool }}'),
+                            ("bash", '$(printf "$TOOL")')):
+            for args in ('', ' checkout main'):
+                with self.subTest(shell=shell, name=name, args=args):
+                    result = self.run_step(name + args + '\n',
+                                           'env:\n  TOOL: ${{ inputs.tool }}\n', shell=shell)
+                    self.assertTrue(any("inputs.tool" in item.atoms for item in result), result)
+        for script in ('TOOL="$REQUESTED"\n"$TOOL" checkout main',
+                       '$(printf "${{ inputs.tool }}") checkout main',
+                       '"${{ github.event.pull_request.head.ref }}" checkout main'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+
+    def test_dynamic_checkout_of_a_tainted_literal_local_ref(self):
+        before = '- run: git branch review "${{ inputs.commit }}"\n'
+        for script, env in (('$(printf git) checkout review', ''),
+                            ('$(printf git) checkout refs/heads/review^0', ''),
+                            ('$(printf git) checkout "$PICK"', 'env:\n  PICK: review\n'),
+                            ('"$PICK" main', 'env:\n  PICK: review\n'),
+                            ('$(printf git) checkout review > output', ''),
+                            ('$(printf git) > output checkout review', ''),
+                            ('$(printf git) checkout "$(printf review)"', ''),
+                            ('`printf git` checkout review', ''),
+                            ('g`git checkout review; printf it` checkout main', ''),
+                            ("eval 'git checkout review'", '')):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\n', env, before=before)
+                self.assertTrue(any("inputs.commit" in item.atoms for item in result), result)
+        self.assertTrue(self.run_step('git branch review "${{ inputs.commit }}"\n'
+                                      '$(printf git) checkout review\n'))
+        self.assertTrue(self.run_step('& "$env:TOOL`_suffix" checkout review\n',
+                                      'env:\n  TOOL: /opt/tool\n', shell="pwsh", before=before))
+
+    def test_runner_path_with_untainted_arguments_is_clean(self):
+        self.assert_untainted_opaque('"${RUNNER_TEMP}/tool/bin/python" -m x')
+
+    def test_untainted_substitution_invalidates_a_later_trusted_workspace_revision(self):
+        self.assert_untainted_opaque('$(printf git) checkout main')
+
+    def test_unrelated_tainted_refs_do_not_taint_dynamic_calls(self):
+        before = '- run: git branch review "${{ inputs.commit }}"\n'
+        self.assertEqual(self.run_step('$(printf git) checkout main\n', before=before), [])
+        before = '- run: git fetch origin "${{ inputs.commit }}:refs/heads/review"\n'
+        self.assertEqual(self.run_step('$(printf git) checkout main\n', before=before), [])
+        result = self.run_step('$(printf git) checkout FETCH_HEAD\n', before=before)
+        self.assertTrue(any("inputs.commit" in item.atoms for item in result), result)
+
+    def test_literal_bindings_and_unknown_values_do_not_create_source_taint(self):
+        for script, env in (('"${{ runner.temp }}/tool" -m x', ''),
+                            ('"${{ env.TOOL }}" -m x', 'env:\n  TOOL: /opt/tool\n'),
+                            ('"$TOOL" -m x', 'env:\n  TOOL: /opt/tool\n'),
+                            ('TOOL=/opt/tool\n"$TOOL" -m x', ''),
+                            ('"${{ steps.unknown.outputs.tool }}" -m x', ''),
+                            ('$(printf git) checkout "$UNKNOWN"', '')):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script, env=env)
+
+    def test_dynamic_expansion_and_alias_scans_refuse_exhausted_bounds(self):
+        script = 'A=$B\nB=$C\nC=$D\nD=$E\nE=$F\nF="$REQUESTED"\n"$A" checkout main\n'
+        result = self.run_step(script, self.ENV)
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+        for script in ('alias pick=git\n' * 10, '$(printf git) checkout review'):
+            with self.subTest(script=script):
+                with mock.patch.object(checker, "MAX_TAINT_VISITS", 2):
+                    result = self.run_step(script)
+                self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+        nested = 'printf git'
+        for _ in range(4):
+            nested = 'printf $(' + nested + ')'
+        result = self.run_step('$(' + nested + ') checkout main\n')
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+    def test_unknown_executable_variable_scans_spend_the_shared_budget(self):
+        script = ''.join(f'$missing{i}' for i in range(200))
+        taint = checker._Taint({}, budget=10)
+        with mock.patch.object(checker, "_shell_assignments", wraps=checker._shell_assignments) as assignments:
+            _, hard = checker._argument_items(taint, script, script, "build", {})
+        self.assertTrue(taint.exceeded)
+        self.assertIn(checker.BUDGET_ATOM, hard)
+        self.assertLessEqual(assignments.call_count, taint.budget)
+
+    def test_substitution_variable_and_expansion_executables(self):
+        for name in ('`printf git`', '$GIT', '"$GIT"', '${GIT:-git}', '"${GIT:-git}"',
+                     '$(printf git)', '"$(printf git)"', 'g$(printf it)', '$(printf g)it',
+                     '"$DIR/git"', '${DIR}/git', "$'git'", '$"git"', '$((1 + 2))',
+                     'g{it,h}', '{git,gh}', 'g*', 'g?t', '[g]it', '~/bin/git', '@(git)', '+(git)', '!(gh)'):
+            with self.subTest(name=name):
+                self.assert_opaque(name + ' checkout "$REQUESTED"')
+
+    def test_opaque_executables_refuse_literal_refs_and_no_arguments(self):
+        for name in ('$(printf git)', '`printf git`', '"`printf git`"', 'g`printf it`', '$GIT', '"$GIT"', '${GIT:-git}',
+                     'g{it,h}', 'g*', "$'git'", 'g$(printf i)`printf t`',
+                     '"$(printf g)`printf it`"', '{gi,gh}`printf t`'):
+            for args in (' checkout main', ''):
+                with self.subTest(name=name, args=args):
+                    self.assert_untainted_opaque(name + args)
+        self.assertEqual(self.run_step('$(printf git) checkout "$REQUESTED"\n', self.ENV,
+                                       header="ubuntu-24.04"), [])
+
+    def test_literal_quoted_concatenated_and_escaped_executables(self):
+        for name in ('"git"', "'git'", "'g'it", 'g"i"t', r'g\it', r'\git', r'g\i\t',
+                     '"/usr/bin/"g"it"'):
+            with self.subTest(name=name):
+                result = self.run_step(name + ' checkout "$REQUESTED"\n', self.ENV)
+                self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+                self.assertEqual(self.run_step(name + ' checkout main\n'), [])
+                self.assertTrue(checker._moves_head(name + ' checkout main'))
+        self.assertEqual(self.run_step('g`it checkout "$REQUESTED"\n', self.ENV, shell="pwsh")[0].atoms,
+                         ("inputs.commit",))
+        self.assertEqual(self.run_step('git -C "C:/a`"b" checkout main\n', shell="pwsh"), [])
+
+    def test_comments_and_continuations_cannot_hide_an_executable(self):
+        for script in ('g\\\nit checkout "$REQUESTED"',
+                       '# comment\\\n$GIT checkout "$REQUESTED"',
+                       "echo '\n# '\n$GIT checkout \"$REQUESTED\"",
+                       'echo $(printf hi)#$(git checkout "$REQUESTED")'):
+            with self.subTest(script=script):
+                self.assertTrue(self.run_step(script + '\n', self.ENV))
+                self.assertTrue(checker._moves_head(script, shell="bash"))
+        for script in ('# $GIT checkout "$REQUESTED"', 'printf done # $(git checkout "$REQUESTED")',
+                       'git checkout main # $REQUESTED', '# `printf git` checkout main'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n', self.ENV), [])
+        self.assertTrue(self.run_step('g`\nit checkout "$REQUESTED"\r\n', self.ENV, shell="pwsh"))
+        for shell, escape in (("bash", "\\"), ("pwsh", "`")):
+            for script in (f'git {escape}\n checkout main', f'git checkout {escape}\n main'):
+                with self.subTest(shell=shell, script=script):
+                    self.assertEqual(self.run_step(script + '\n', shell=shell), [])
+
+    def test_expansion_executables_after_prefixes_wrappers_and_case_arms(self):
+        for template in ('{}', 'sudo {}', 'sudo -u builder {}', 'env {}', 'env -i FLAG=value {}',
+                         'env -u OMIT {}', 'command -p {}', 'command -- {}', 'exec {}', 'exec -a git {}',
+                         'time -p {}', 'FLAG=value {}', 'A=one B=two {}', '! {}', '{{ {}; }}', '({})',
+                         'if true; then {}; fi', 'while false; do {}; done',
+                         'case "$mode" in *) {};; esac', 'case "$mode" in\n  a|b) {};;\nesac',
+                         'A=$(value=x; printf value) {}', 's"ud"o {}', r'co\mmand -p {}',
+                         "'exec' {}", 'builtin command {}', '< input {}', '2>/dev/null {}',
+                         'A=value > output {}', 'command \\\n -p {}', 'command "-p" {}',
+                         'sudo "-u" builder {}', 'env "FLAG=value" {}', '/usr/bin/env {}',
+                         '/usr/bin/sudo -u builder {}'):
+            for name in ('$(printf git)', '"$GIT"'):
+                with self.subTest(template=template, name=name):
+                    self.assert_opaque(template.format(name + ' checkout "$REQUESTED"'))
+
+    def test_substitution_bodies_are_still_scanned(self):
+        for script in ('$(git checkout "$REQUESTED"; printf git) checkout main',
+                       'echo "$(git checkout "$REQUESTED")"',
+                       'A=$(git checkout "$REQUESTED") printf done',
+                       'sudo -u "$(git checkout "$REQUESTED")" printf done'):
+            with self.subTest(script=script):
+                commands = checker._git_commands(script, shell="bash")
+                self.assertTrue(any(tool == "git" and sub == "checkout" and '$REQUESTED' in args
+                                    for _, tool, sub, args in commands), commands)
+                self.assertTrue(self.run_step(script + '\n', self.ENV))
+
+    def test_opaque_calls_invalidate_workspace_taint_and_head_identity(self):
+        for script in ('$(printf git) checkout main', '$GIT checkout main', 'eval "git checkout main"'):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script)
+
+    def test_powershell_values_and_invocation_operator_are_distinct(self):
+        for script in ('$value -eq "main"', '$value', '"$value"',
+                       '$files[$_.Name] = (Get-FileHash $_.FullName)',
+                       '[System.IO.Path]::GetFileName($_.Path)', '$_.Hash.ToLower()'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n', shell="pwsh"), [])
+        for script in ('& ($GIT) checkout main', '& "$GIT" -eq "$REQUESTED"'):
+            with self.subTest(script=script):
+                self.assert_opaque(script, shell="pwsh")
+        for script in ('& "$GIT"', '& "$DIR/git" checkout main', '& "$GIT" > output'):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script, shell="pwsh")
+
+    def test_literal_non_git_arguments_and_shell_values_stay_clean(self):
+        for script in ('echo "$(printf git) checkout $REQUESTED"', 'printf "%s" "$(printf git)"',
+                       'value=$(printf git)\nprintf "%s" "$value"',
+                       'sudo printf "%s" "$(printf git)" "$REQUESTED"',
+                       "echo '$GIT checkout main'", "'g*' checkout main", r"'g\it' checkout main",
+                       'command -v "$GIT"', 'env FLAG=value printf "%s" "$REQUESTED"',
+                       'env FLAG="$(printf git)" printf done',
+                       'bash /opt/helper.sh "$REQUESTED"',
+                       'case "$mode" in\n  *) printf done;;\nesac'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n', self.ENV), [])
+                self.assertFalse(checker._moves_head(script, shell="bash"))
+
+    def test_inline_evaluation_aliases_and_function_bodies(self):
+        for script in ('eval "git checkout $REQUESTED"',
+                       r'e\val "git checkout $REQUESTED"', "'e'val \"git checkout $REQUESTED\"",
+                       'alias pick=\'git checkout "$REQUESTED"\'\npick',
+                       'alias pick=\'git checkout\'\npick "$REQUESTED"',
+                       'pick() { "$GIT" "$@"; }; pick "$REQUESTED"'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+        for script in ('eval "$CODE"', 'eval "git checkout main"', 'sh -c "$CODE"',
+                       'bash -c "$CODE"', 'bash -ec "$CODE"', 'bash --noprofile -c "$CODE"'):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script)
+                self.assert_opaque(script.replace('$CODE', '$REQUESTED').replace('checkout main', 'checkout $REQUESTED'))
+        self.assertTrue(self.run_step('eval "git checkout $REQUESTED"\n', self.ENV, before=PROOF_STEP))
+        self.assertEqual(self.run_step('pick() { printf done; }; pick\n'), [])
+        for script in ('pick() { git checkout "$@"; }; pick "$REQUESTED"',
+                       'function pick { git checkout "$@"; }; pick "$REQUESTED"'):
+            with self.subTest(script=script):
+                result = self.run_step(script + '\n', self.ENV)
+                self.assertTrue(any("unresolved shell variable @" in item.atoms for item in result), result)
+                self.assertTrue(checker._moves_head(script, shell="bash"))
+
+    def test_xargs_command_operand_and_env_split_strings(self):
+        for script in ('xargs -0 git checkout "$REQUESTED"', 'xargs "unfinished',
+                       'env -S \'git checkout "$REQUESTED"\'', 'env --split-string="$CODE"', 'env -S'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+        for script in ('xargs git', 'xargs -n 1 git', r'xargs g\it', "xargs 'g'it", 'xargs "$GIT"',
+                       'xargs bash -c "$CODE"', 'xargs -I {} {}', 'xargs --unknown git', 'xargs -n',
+                       "env FLAG=$(printf 'value git checkout main') printf done", 'sudo FLAG=$FLAGS printf done'):
+            with self.subTest(script=script):
+                self.assert_untainted_opaque(script)
+        for shell in ('bash', 'pwsh', 'cmd'):
+            with self.subTest(shell=shell):
+                self.assert_untainted_opaque(r'xargs C:\Git\bin\git.exe', shell=shell)
+        for script in ('xargs', 'xargs -0 rm -f --', 'xargs -n 1 printf "%s"', 'xargs -- printf done'):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script + '\n'), [])
+
+    def test_unknown_wrapper_options_and_partial_command_words(self):
+        for script in ('sudo --unknown "$GIT"', 'env --unknown "$GIT"', 'command -z "$GIT"',
+                       'exec -z "$GIT"', 'time -z "$GIT"', 'sudo -u', 'env -u', 'exec -a',
+                       '$(printf git', '@(git', '+(git', '!(git', '"$GIT', '${{ inputs.tool', '`printf git',
+                       '$GIT -eq "$REQUESTED"'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+        self.assert_untainted_opaque('$GIT > output')
+        for script in ('<', '2>', '< "unfinished'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+        self.assertEqual(checker._git_commands(' \n', shell="bash"), ())
+
+    def test_here_documents_are_data_and_resume_command_detection(self):
+        for script in ("cat <<'EOF'\n$GIT checkout $REQUESTED\nEOF\n",
+                       'cat <<EOF\nliteral data\nEOF\n',
+                       "cat <<-'EOF'\n\t$GIT\n\tEOF\n", "cat <<'ONE' <<'TWO'\n$GIT\nONE\n$GIT\nTWO\n"):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script, self.ENV), [])
+                self.assert_opaque(script + '$(printf git) checkout "$REQUESTED"')
+        for script in ('cat <<EOF\n$(git checkout "$REQUESTED")\nEOF',
+                       "cat <<'EOF'\nunclosed", 'cat <<', 'cat <<"bad delimiter"\n',
+                       'cat <<EOF\n$REQUESTED\nEOF'):
+            with self.subTest(script=script):
+                self.assert_opaque(script)
+
+    def test_substitution_depth_and_scan_work_share_the_existing_budget(self):
+        for budget in (0, 1, 2, 5, 10, 25):
+            taint = checker._Taint({}, budget=budget)
+            script = '$(printf ' * 20 + 'git' + ')' * 20 + ' checkout main'
+            with self.subTest(budget=budget):
+                commands = checker._git_commands(script, taint, shell="bash")
+                self.assertTrue(any(sub == checker.UNPARSED_GIT for _, _, sub, _ in commands))
+                self.assertTrue(taint.exceeded)
+                self.assertLessEqual(taint.visits, budget + 1)
+        for script in ('$(printf git) checkout main', 'echo "$(printf git)"'):
+            taint = checker._Taint({})
+            commands = checker._git_commands(script, taint, shell="bash")
+            visits = taint.visits
+            self.assertIs(checker._git_commands(script, taint, shell="bash"), commands)
+            self.assertEqual(taint.visits, visits)
+
+    def test_unknown_shell_and_bash_do_not_share_expression_classification(self):
+        script = '$result.status -eq main'
+        for shells in ((None, 'bash', 'pwsh'), ('pwsh', 'bash', None), ('bash', None, 'bash')):
+            taint = checker._Taint({})
+            for shell in shells:
+                with self.subTest(shells=shells, shell=shell):
+                    self.assertEqual(checker._moves_head(script, taint, shell=shell), shell == 'bash')
+
+
+class GitGlobalOptionTests(unittest.TestCase):
+    """#1856: git global options that take a separate (possibly quoted) value must not hide a subcommand."""
+
+    ENV = GitRunStepCheckoutTests.ENV
+    run_step = GitRunStepCheckoutTests.run_step
+
+    def flagged(self, script, env=None, **kwargs):
+        return self.run_step(script, self.ENV if env is None else env, on="on:\n  pull_request:\n", **kwargs)
+
+    def test_global_options_with_values_do_not_hide_an_untrusted_checkout(self):
+        for script in (
+            'git -c core.quotePath=false checkout "$REQUESTED"\n',
+            'git -c core.quotePath=false -c advice.detachedHead=false switch --detach "$REQUESTED"\n',
+            'git --work-tree "$GITHUB_WORKSPACE" checkout "$REQUESTED"\n',
+            'git --work-tree="$GITHUB_WORKSPACE" checkout "$REQUESTED"\n',
+            'git -C "/path with spaces" checkout "$REQUESTED"\n',
+            "git -C '/path with spaces' reset --hard \"$REQUESTED\"\n",
+            'git -C /path\\ with\\ spaces checkout "$REQUESTED"\n',
+            'git --git-dir .git --namespace ns checkout "$REQUESTED"\n',
+            'git --git-dir=/x/.git --super-prefix=sub/ checkout "$REQUESTED"\n',
+            'git --config-env core.editor=EDITOR checkout "$REQUESTED"\n',
+            'git --no-pager -C "a b" -c "user.name=A B" cherry-pick "$REQUESTED"\n',
+            'git -c "core.sshCommand=ssh -i key" merge "$REQUESTED"\n',
+            'git -C "a b" checkout ${{ inputs.commit }}\n',
+            'git -c core.quotePath=false \\\n  checkout "$REQUESTED"\n',
+        ):
+            with self.subTest(script=script):
+                result = self.flagged(script, env=self.ENV)
+                self.assertGreaterEqual(len(result), 1)
+                self.assertIn("inputs.commit", result[0].atoms)
+
+    def test_global_options_with_values_in_powershell_are_parsed_too(self):
+        result = self.flagged("git -C 'a b' -c core.quotePath=false checkout $env:REQUESTED\n", shell="pwsh")
+        self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+    def test_global_options_do_not_flag_trusted_or_read_only_commands(self):
+        for script in (
+            'git -C "/path with spaces" checkout main\n',
+            'git -c core.quotePath=false status --short\n',
+            'git --no-pager -C "a b" log --oneline -n 1 "$REQUESTED"\n',
+            'git --version\n',
+            'git --work-tree "$GITHUB_WORKSPACE" diff --stat\n',
+            'echo "see git for details"\n',
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.flagged(script), [])
+
+    def test_an_invocation_that_cannot_be_parsed_fails_closed(self):
+        for script in (
+            'git --not-a-real-option checkout main\n',
+            'git -Cpath checkout main\n',
+            'git -c alias.go=checkout go "$REQUESTED"\n',
+            'git --config-env=alias.go=ALIAS go main\n',
+            'git -C "unterminated checkout main\n',
+            'git "$GIT_SUBCOMMAND" main\n',
+            'git -C\n',
+        ):
+            with self.subTest(script=script):
+                result = self.flagged(script, env="")
+                self.assertEqual(len(result), 1)
+                self.assertIn("unparsable git command", result[0].atoms)
+
+    def test_a_fetched_untrusted_ref_still_reaches_a_checkout_behind_global_options(self):
+        script = 'git -c protocol.version=2 fetch origin "$REQUESTED"\ngit -C "a b" checkout FETCH_HEAD\n'
+        result = self.flagged(script)
+        self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+
+def alias_chain_script(repeats: int) -> str:
+    """`a -> b -> c -> d` assignments repeated `repeats` times; `d` carries a dispatch input."""
+    lines = []
+    for target, source in (("a", "$b"), ("b", "$c"), ("c", "$d"), ("d", "${{ inputs.commit }}")):
+        lines += [f"{target}={source}"] * repeats
+    return "\n".join(lines) + '\ngit checkout "$a"\n'
+
+
+class ShellAliasWorkBudgetTests(unittest.TestCase):
+    """#1856: shell-alias expansion is memoized, deduplicated and charged to the shared work budget."""
+
+    def document(self, repeats):
+        step = "- name: Move\n  shell: bash\n  run: |\n" + textwrap.indent(alias_chain_script(repeats), "    ")
+        return checker.load_yaml(workflow(privileged_job("devel", extra_steps=step)))
+
+    def argument_items(self, document, taint):
+        job = document["jobs"]["build"]
+        step = job["steps"][-1]
+        _, _, _, args = next(command for command in checker._git_commands(step["run"]) if command[2] == "checkout")
+        return checker._argument_items(taint, args, step["run"], "build", step)
+
+    def test_repeated_assignments_resolve_to_one_item_within_the_budget(self):
+        document = self.document(20)
+        taint = checker._Taint(document)
+        items, hard = self.argument_items(document, taint)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(hard, set())
+        self.assertFalse(taint.exceeded)
+        self.assertLessEqual(taint.visits, 6 * 20)
+        result = checker.analyze("wf.yml", document).findings
+        self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+    def test_expansion_work_is_charged_to_the_shared_budget(self):
+        document = self.document(20)
+        with mock.patch.object(checker, "MAX_TAINT_VISITS", 50):
+            result = checker.analyze("wf.yml", document).findings
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+        taint = checker._Taint(document, budget=50)
+        _, hard = self.argument_items(document, taint)
+        self.assertTrue(taint.exceeded)
+        self.assertIn(checker.BUDGET_ATOM, hard)
+
+    def test_an_oversized_alias_chain_is_refused_quickly_and_without_a_result_blowup(self):
+        document = self.document(800)
+        started = time.monotonic()
+        taint = checker._Taint(document)
+        items, hard = self.argument_items(document, taint)
+        result = checker.analyze("wf.yml", document).findings
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertLessEqual(len(items), 4)
+        self.assertTrue(taint.exceeded)
+        self.assertIn(checker.BUDGET_ATOM, hard)
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+    def test_a_trusted_alias_chain_is_quiet(self):
+        text = alias_chain_script(10).replace("${{ inputs.commit }}", "devel")
+        step = "- name: Move\n  shell: bash\n  run: |\n" + textwrap.indent(text, "    ")
+        self.assertEqual(findings(workflow(privileged_job("devel", extra_steps=step))), [])
 
 
 class CommandLineTests(unittest.TestCase):
