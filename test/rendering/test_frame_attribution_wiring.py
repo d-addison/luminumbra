@@ -4854,17 +4854,22 @@ class WorldVisualSweepWiring(unittest.TestCase):
                      "static_cast<double>(capture_observation.forward[1])", "MeasureHorizonGlow(px, vw, vh, horizon_row)",
                      "MeasureHorizonRowStep(px, vw, vh, horizon_row)",
                      "health.sky_band_mean_luminance * 255.0",
-                     "metrics.horizon_band_unsupported = "
-                     "!Luminumbra::Rendering::SkyBandDimensionsSupported(vw, vh);",
-                     "if (glow.judged)", "metrics.horizon_glow = glow;",
-                     "if (row_step.judged)",
-                     "metrics.horizon_row_step_excess = row_step.worst_step_excess;",
-                     "metrics.horizon_bright_band_excess = row_step.bright_band_excess;",
+                     "metrics.set_horizon_band(vw, vh, glow, row_step);",
                      "renderPipeline.measure_water_horizon(eye)", "capture_observation.position[1]",
                      "metrics.water_mesh_horizon = water;", "if (water.unaudited_chunks != 0)",
                      'mark_unmeasured("water mesh audit incomplete")',
                      "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr)"):
             self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", main))
+        verdict_header = re.sub(r"\s+", "", read(CLIENT / "rendering/CaptureVerdict.h"))
+        self.assertIn("voidset_horizon_band(intwidth,intheight,constHorizonGlowFrame&glow,"
+                      "constHorizonRowStepMetrics&row_step);", verdict_header)
+        verdict_source = read(CLIENT / "rendering/CaptureVerdict.cpp")
+        setter = block(verdict_source, "void CaptureVerdictFrame::set_horizon_band(")
+        for text in ("!SkyBandDimensionsSupported(width, height)",
+                     "sun_elevation_degrees < kSkyBandNightSunElevationDegrees",
+                     "(!glow.judged || !row_step.judged)", "horizon_band_unjudged =",
+                     "glow.judged ?", "row_step.judged ?"):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", setter))
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         upload = block(pipeline, "void RenderPipeline::upload_water_mesh(")
         header = read(CLIENT / "rendering/RenderPipeline.h")
@@ -6150,7 +6155,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0xca0e7a67a2020815)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x959ce4853d492938)
+                         0xd23b10efca96ebdf)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")

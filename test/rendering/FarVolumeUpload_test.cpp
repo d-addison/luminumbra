@@ -59,7 +59,8 @@ Build(FarVolumeBuildQueue& queue,
     return std::nullopt;
 }
 std::uint64_t Bytes(const FarVolumeRenderMesh& mesh) {
-    return mesh.vertices.size() * sizeof(VoxelVertex) + mesh.indices.size() * sizeof(std::uint32_t);
+    return mesh.vertices.size() * sizeof(FarTileVertex) +
+           mesh.indices.size() * sizeof(std::uint32_t);
 }
 struct FakeGpu final : FarVolumeGpuAllocation {
     std::uint64_t allocated;
@@ -94,10 +95,13 @@ TEST(FarVolumeUpload, CombinedWetAllocationByteDebitAndWaterFailurePreserveOldPa
     if (result) {
         ASSERT_EQ(result->status(), FarVolumeBuildStatus::Ready);
         const auto bytes = Bytes(result->mesh());
+        EXPECT_EQ(bytes, result->mesh().vertices.size() * 12u + result->mesh().indices.size() * 4u);
+        EXPECT_EQ(FarVolumeRenderRetainedBytes(result->mesh()), bytes);
+        EXPECT_LT(bytes, result->mesh().vertices.size() * 28u + result->mesh().indices.size() * 4u);
         EXPECT_GT(result->mesh().terrain_indices, 0u);
         EXPECT_EQ(result->mesh().indices.size(),
                   result->mesh().terrain_indices + result->mesh().water_indices);
-        EXPECT_GT(bytes, 65536u * sizeof(VoxelVertex) + 98304u * sizeof(std::uint32_t));
+        EXPECT_GT(bytes, 65536u * sizeof(FarTileVertex) + 98304u * sizeof(std::uint32_t));
         FarVolumeUploadedTile output;
         std::size_t calls = 0;
         const auto backend = [&calls](const FarVolumeRenderMesh& mesh) {

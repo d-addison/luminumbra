@@ -33,6 +33,16 @@ the frame records with the engine's math, including the twilight passages,
 weather eligibility and ground-band diagnostics. Reports require `weather_pin`
 (`clear` or `none`), matching the twilight check's pin in timelapse mode, and each
 frame requires `ground_band_luma` (null or a finite number in [0, 255]).
+Frames also require boolean `horizon_band_unsupported` and `horizon_band_unjudged`;
+the flags are mutually exclusive. The first marks unsupported capture dimensions;
+the second marks a supported night frame where at least one horizon helper could
+not judge. Judged measurements are retained. In time-lapse mode, either flag owes
+all three horizon checks. Row-step and bright-band measurements share an input family, so either
+non-null measurement owes both checks, while each check uses its own measurements.
+Missing applicable samples leave a check unmeasured unless a measured excess fails
+it. The schema remains `luminumbra.verdict.v1`; missing coverage flags require
+recapture with the release engine. See the release tooling README's schema
+compatibility contract.
 Reported values and twilight passage fields must match the recomputed values;
 floating measurements use relative and absolute `math.isclose` tolerance `1e-9`
 to allow decimal rounding. Integers, booleans, strings and nulls match exactly by
