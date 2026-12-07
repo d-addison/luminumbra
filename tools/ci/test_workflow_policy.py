@@ -5217,13 +5217,15 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         plan = self.jobs["plan"]
         line = next(text.strip() for text in plan.splitlines() if "git ls-remote" in text)
         main, archived = "a" * 40, "c" * 40
+        env = os.environ.copy()
         with tempfile.TemporaryDirectory() as directory:
+            env["PATH"] = f"{directory}:{env['PATH']}"
             fake = Path(directory) / "git"
             fake.write_text(f"#!{BASH}\nprintf '%s\\t%s\\n' {archived} refs/archive/2026-06/refs/heads/main "
                             f"{main} refs/heads/main\n", encoding="utf-8")
             fake.chmod(0o755)
             result = subprocess.run([BASH, "-c", f"set -euo pipefail\n{line}\nprintf '%s' \"${{remote%%[[:space:]]*}}\""],
-                                    env={**os.environ, "PATH": f"{directory}:{os.environ['PATH']}"},
+                                    env=env,
                                     capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout, main)
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """First-party sources read the process environment only through core/Environment.h.
 
-MSVC deprecates getenv (C4996), and release builds treat first-party warnings as
+MSVC deprecates getenv with warning C4996, and release builds treat first-party warnings as
 errors, so a direct call compiles on the Linux CI lanes but stops the Windows
 release records build (v0.3.2-rc.1). Core::ReadEnvironment is the portable path.
 """
@@ -33,7 +33,7 @@ def direct_reads(root):
 class EnvironmentReadTests(unittest.TestCase):
     def test_first_party_sources_use_the_portable_environment_reader(self):
         self.assertEqual(direct_reads(ROOT), [],
-                         "use Luminumbra::Core::ReadEnvironment; MSVC rejects getenv under /WX (C4996)")
+                         "use Luminumbra::Core::ReadEnvironment; MSVC rejects getenv under /WX as warning C4996")
 
     def test_detector_sees_qualified_and_unqualified_calls(self):
         for text in ('const char* v = std::getenv("X");', 'auto v = getenv ("X");', 'auto v = ::getenv("X");'):
