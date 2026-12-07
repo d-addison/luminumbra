@@ -151,11 +151,11 @@ def main():
                     actual = record['runtime_sample_at_0_5']['translations'][0][1]
                     record.update(expected_root_y=expected, observed_root_y=actual, interpolation_preserved=abs(expected-actual)<1e-6)
         report['cases'].append(record)
-        (run / 'report.json').write_text(json.dumps(report, indent=2))
+        (run / 'report.json').write_text(json.dumps(report, indent=2), encoding="utf-8")
     report['binary_hashes_after'] = {p.name: file_digest(p) for p in (processor, animation)}
     report['binaries_unchanged'] = report['binary_hashes_before'] == report['binary_hashes_after']
     report['probe_completed'] = True
-    (run / 'report.json').write_text(json.dumps(report, indent=2))
+    (run / 'report.json').write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps({'report': str(run / 'report.json'), 'cases': len(report['cases']),
                       'binaries_unchanged': report['binaries_unchanged'],
                       'findings': [{k:v for k,v in item.items() if k in ('case','world_bounds_preserved','index_connected_components','connected_surfaces_after_exact_position_weld',

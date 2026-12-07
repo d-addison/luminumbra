@@ -21,7 +21,7 @@ def run(archive, toolchain, output, fixtures, exporter_id, exporter_sha256):
     output.mkdir(parents=True, exist_ok=False)
     project = output / "project"
     project.mkdir()
-    manifest = json.loads(toolchain.read_text())
+    manifest = json.loads(toolchain.read_text(encoding="utf-8"))
     before = {name: sha(toolchain.parent / name) for name in manifest["files"]}
     command = [sys.executable, str(archive), "--project", str(project), "--toolchain", str(toolchain)]
     report = {"mode": "NATIVE", "service_sha256": sha(archive), "toolchain_before": before,
@@ -42,7 +42,7 @@ def run(archive, toolchain, output, fixtures, exporter_id, exporter_sha256):
                  "asset_id": "acceptance.geometry", "revision": index,
                  "source": "source.glb", "dependencies": [],
                  "exporter": {"id": exporter_id, "sha256": exporter_sha256}}
-        (project / "asset.json").write_text(json.dumps(asset))
+        (project / "asset.json").write_text(json.dumps(asset), encoding="utf-8")
         first, elapsed = invoke(["build", "asset.json", "--revision", str(index)])
         second, _ = invoke(["build", "asset.json", "--revision", str(index)])
         one, two = first["result"], second["result"]
@@ -55,7 +55,7 @@ def run(archive, toolchain, output, fixtures, exporter_id, exporter_sha256):
         current = (project / ".luminumbra-author/current.json").read_bytes()
         # A changed required contract cannot replace the completed generation.
         invalid = {**asset, "required_schemas": ["luminumbra.unknown.required.v999"]}
-        (project / "asset.json").write_text(json.dumps(invalid))
+        (project / "asset.json").write_text(json.dumps(invalid), encoding="utf-8")
         refused, _ = invoke(["build", "asset.json", "--revision", str(index)], False)
         assert refused["result"]["status"] == "failed"
         assert not refused["result"]["engine_executed"]
@@ -63,10 +63,10 @@ def run(archive, toolchain, output, fixtures, exporter_id, exporter_sha256):
         report["cases"].append({"source": str(fixture), "source_sha256": sha(fixture),
                                 "first": one, "repeat": two, "refusal": refused["result"],
                                 "cli_to_published_seconds": elapsed, "retained_generation_verified": True})
-        (output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
+        (output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     report["toolchain_after"] = {name: sha(toolchain.parent / name) for name in manifest["files"]}
     assert before == report["toolchain_after"]
-    (output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
+    (output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"passed": len(fixtures), "receipt": str(output / "receipt.json")}))
 
 
