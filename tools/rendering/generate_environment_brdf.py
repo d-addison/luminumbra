@@ -73,9 +73,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     result = generate()
     if args.check:
-        if OUTPUT.read_text() != result:
+        if OUTPUT.read_text(encoding="utf-8") != result:
             raise SystemExit(f"Generated environment BRDF is stale: {OUTPUT}")
         print("Environment BRDF table matches its generator")
     else:
-        OUTPUT.write_text(result)
+        OUTPUT.write_text(result, encoding="utf-8")
         print(f"Wrote {OUTPUT}")
