@@ -108,7 +108,7 @@ gltf = {
 }
 
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
-with open(OUT, "w", newline="\n") as f:
+with open(OUT, "w", newline="\n", encoding="utf-8") as f:
     json.dump(gltf, f, indent=1)
     f.write("\n")
 print("wrote %s (%d vertices, %d indices)" % (OUT, vertex_count, len(indices)))

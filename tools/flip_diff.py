@@ -639,7 +639,7 @@ def main(argv):
     result["pass"] = passed
 
     if args.json:
-        with open(args.json, "w") as f:
+        with open(args.json, "w", encoding="utf-8") as f:
             json.dump(result, f, indent=2)
 
     verdict = "PASS" if passed else "FAIL"
