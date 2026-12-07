@@ -1928,11 +1928,18 @@ add_executable(frontier_gates_test
 # The save service and world-open refusal regressions also exceed the default COFF
 # section count on both Windows toolchains.
 if(MSVC)
-    set_source_files_properties(persistence/world_save_service_test.cpp persistence/world_open_refusal_test.cpp
-        PROPERTIES COMPILE_OPTIONS "/bigobj")
+    set_source_files_properties(persistence/world_save_service_test.cpp PROPERTIES
+        COMPILE_OPTIONS "/bigobj")
 elseif(MINGW)
-    set_source_files_properties(persistence/world_save_service_test.cpp persistence/world_open_refusal_test.cpp
-        PROPERTIES COMPILE_OPTIONS "-Wa,-mbig-obj")
+    set_source_files_properties(persistence/world_save_service_test.cpp PROPERTIES
+        COMPILE_OPTIONS "-Wa,-mbig-obj")
+endif()
+if(MSVC)
+    set_source_files_properties(persistence/world_open_refusal_test.cpp PROPERTIES
+        COMPILE_OPTIONS "/bigobj")
+elseif(MINGW)
+    set_source_files_properties(persistence/world_open_refusal_test.cpp PROPERTIES
+        COMPILE_OPTIONS "-Wa,-mbig-obj")
 endif()
 
 # The region consumer regressions also exceed the default COFF section count.
