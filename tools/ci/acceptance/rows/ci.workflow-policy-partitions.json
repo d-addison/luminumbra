@@ -1,7 +1,7 @@
 {
   "id": "ci.workflow-policy-partitions",
   "source": "tools/ci/test_workflow_policy.py",
-  "statement": "Disjoint workflow policy partitions retain every unittest case and subtest, unchanged ci/tools labels and 30-second deadlines. WorkflowPolicyContractPart8 isolates bootstrap classification coverage; WorkflowPolicyContractPart9 isolates the native aggregate route grid with two bounded case workers. WorkflowPolicyContractPart10 isolates required-aggregate behaviour; WorkflowPolicyContractPart11 isolates reusable Windows routing and standalone Python contract placement; WorkflowPolicyContractPart12 isolates the aggregate refusal of uncertain classification. Selection refuses unregistered classes and invalid class or case partition targets. The worker option follows the route-grid partition and is refused for other partitions. Windows reserves four CTest slots for every partition and seeds costs for the launch-heavy entries. Direct Python invocation, the public-tree workflow and unittest discovery retain the complete suite; roster, CLI and scheduling regressions cover both platform branches. Windows deadline qualification remains pending.",
+  "statement": "Disjoint workflow policy partitions retain every unittest case and subtest, unchanged ci/tools labels and 30-second deadlines. WorkflowPolicyContractPart8 isolates bootstrap classification coverage; WorkflowPolicyContractPart9 isolates the native aggregate route grid with two bounded case workers. WorkflowPolicyContractPart10 isolates required-aggregate behaviour; WorkflowPolicyContractPart11 isolates reusable Windows routing and standalone Python contract placement; WorkflowPolicyContractPart12 isolates the aggregate refusal of uncertain classification. Additional partitions isolate release recovery executions, release-record retry and evidence checks, base-edit fixtures, selection checks and the remaining behavioural classes. The Ubuntu helper fixture uses the selected isolated interpreter with LF text streams on every host. Selection refuses unregistered classes and invalid class or case partition targets. The worker option follows the route-grid partition and is refused for other partitions. Windows reserves four CTest slots for every partition and seeds costs for the launch-heavy entries. Direct Python invocation, the public-tree workflow and unittest discovery retain the complete suite; roster, CLI and scheduling regressions cover both platform branches. Windows deadline qualification remains pending.",
   "status": "covered",
   "evidence": [
     {
@@ -55,6 +55,130 @@
     {
       "kind": "ctest",
       "ref": "WorkflowPolicyContractPart12"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart13"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart14"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart15"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart16"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart17"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart18"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart19"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart20"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart21"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart22"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart23"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart24"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart25"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart26"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart27"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart28"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart29"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart30"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart31"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart32"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart33"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart34"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart35"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart36"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart37"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart38"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart39"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart40"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart41"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart42"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorkflowPolicyContractPart43"
     }
   ]
 }

@@ -8,6 +8,7 @@ import copy
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -99,8 +100,8 @@ class FakeRunner:
 
 class RegionalCadenceCaptureContract(unittest.TestCase):
     def setUp(self):
-        gates = mock.patch.object(capture.budget, "shipping_simulation_gates",
-                                  return_value=capture.budget.shipping_simulation_gates())
+        shipping_gates = capture.budget.shipping_simulation_gates()
+        gates = mock.patch.object(capture.budget, "shipping_simulation_gates", new=lambda: shipping_gates)
         gates.start()
         self.addCleanup(gates.stop)
         temporary = tempfile.TemporaryDirectory()
@@ -230,20 +231,31 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
             workload = capture.matrix(["default"], ["1337"], 2, 2, 1, 1, [count])
             def validate(data):
                 return capture.validate_artifact(data, workload, "default", "1337", count)
-            validate(artifact(anchors=count))
+            # One complete fixture per count; each refusal changes one field
+            # and restores it, instead of rebuilding every owner for every field.
+            data = artifact(anchors=count)
+            validate(data)
+            original = capture.canonical(data)
+            owners = data["regional_cadence"]["run"]["owners"]
             for index in range(count):
                 for field in ("plant_services", "elapsed_steps", "water_services", "water_interior_windows"):
-                    data = artifact(anchors=count)
-                    data["regional_cadence"]["run"]["owners"][index][field] = 0
-                    with self.subTest(count=count, index=index, field=field), self.assertRaises(ValueError):
-                        validate(data)
+                    saved = owners[index][field]
+                    owners[index][field] = 0
+                    try:
+                        with self.subTest(count=count, index=index, field=field), self.assertRaises(ValueError):
+                            validate(data)
+                    finally:
+                        owners[index][field] = saved
             for field in ("plant_services", "elapsed_steps", "water_services", "water_interior_windows",
                           "frozen_services", "frozen_water_windows"):
-                data = artifact(anchors=count)
-                data["regional_cadence"]["run"]["owners"][-1][field] = 1
-                with self.subTest(count=count, field=field), self.assertRaises(ValueError):
-                    validate(data)
-            data = artifact(anchors=count)
+                saved = owners[-1][field]
+                owners[-1][field] = 1
+                try:
+                    with self.subTest(count=count, field=field), self.assertRaises(ValueError):
+                        validate(data)
+                finally:
+                    owners[-1][field] = saved
+            self.assertEqual(capture.canonical(data), original)
             data["regional_cadence"]["run"]["water_total_cells_max"] = 4097
             with self.assertRaisesRegex(ValueError, "cap"):
                 validate(data)
@@ -990,11 +1002,29 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
     def test_registration_and_isolated_entrypoint(self):
         repository = Path(__file__).resolve().parents[2]
         cmake = (repository / "test/CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('add_test(NAME RegionalCadenceCaptureContract\n'
-                      '    COMMAND "${Python3_EXECUTABLE}" -I -B '
-                      '"${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py")', cmake)
-        self.assertIn('set_tests_properties(RegionalCadenceCaptureContract PROPERTIES '
-                      'LABELS "simulation;tools" TIMEOUT 30)', cmake)
+        self.assertEqual({name for name, obj in vars(sys.modules[__name__]).items()
+                          if isinstance(obj, type) and issubclass(obj, unittest.TestCase)},
+                         {"RegionalCadenceCaptureContract"})
+        methods = unittest.TestLoader().getTestCaseNames(RegionalCadenceCaptureContract)
+        expected = [("RegionalCadenceCaptureContract" +
+                     ("" if method == "test_registration_and_isolated_entrypoint" else "_" + method[5:]), method)
+                    for method in methods]
+        def check(text):
+            actual = re.findall(r'add_test\(NAME (RegionalCadenceCaptureContract\w*)\s+'
+                r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
+                r'"\$\{CMAKE_SOURCE_DIR\}/tools/perf/test_capture_regional_cadence.py"\s+'
+                r'RegionalCadenceCaptureContract\.(test_\w+)\)', text)
+            self.assertCountEqual(actual, expected)
+            self.assertEqual(text.count('/tools/perf/test_capture_regional_cadence.py"'), len(expected))
+            for name, _ in expected:
+                self.assertEqual(re.findall(r'set_tests_properties\(' + name + r' PROPERTIES ([^)]*)\)', text),
+                                 ['LABELS "simulation;tools" TIMEOUT 30'])
+        check(cmake)
+        _, method = expected[0]
+        for changed in (cmake.replace("RegionalCadenceCaptureContract." + method, "RegionalCadenceCaptureContract.absent", 1),
+                        cmake + cmake, cmake.replace('TIMEOUT 30)', 'TIMEOUT 31)')):
+            with self.subTest(registration=method), self.assertRaises(AssertionError):
+                check(changed)
         sys.path.insert(0, str(repository / "tools/ci"))
         import ci_paths
         self.assertIn("tools/perf/test_capture_regional_cadence.py", ci_paths.PYTHON_TESTS)
