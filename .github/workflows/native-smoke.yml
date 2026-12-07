@@ -122,6 +122,10 @@ jobs:
           Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           Set-Alias -Name python -Value $pythonExecutable
           python -I -B tools/ci/windows_runner_preflight.py --lane native
+          # The client refuses to open a world without the runtime asset pack, and the clean
+          # checkout has none.
+          python -I -B tools/assets/acquire.py
+          if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }
           $env:CCACHE_DIR = Join-Path $env:LOCALAPPDATA 'Luminumbra/ccache-msvc'
           $compilerLaunchers = @()
           # This job does not stage ccache; use it only when the runner already provides it.

@@ -5184,6 +5184,24 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.workflow = (ROOT / ".github/workflows/release-records.yml").read_text(encoding="utf-8")
         self.jobs = jobs(self.workflow)
 
+    def test_every_job_that_launches_the_client_acquires_game_assets_first(self):
+        # The client refuses to open a world without the acquired runtime asset pack, and
+        # a clean self-hosted checkout has none: a job that launches it must acquire first.
+        launch = re.compile(r"release_records\.py capture\b|--client\b")
+        launches = 0
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for name, job in jobs(path.read_text(encoding="utf-8")).items():
+                acquired = False
+                for script in workflow_run_scripts(job):
+                    for line in script.splitlines():
+                        if "tools/assets/acquire.py" in line:
+                            acquired = True
+                        elif launch.search(line):
+                            launches += 1
+                            with self.subTest(workflow=path.name, job=name):
+                                self.assertTrue(acquired, "client launched before game asset acquisition: " + line.strip())
+        self.assertGreater(launches, 0)
+
     def test_exact_triggers_and_concurrency(self):
         top = self.workflow.split("\njobs:\n", 1)[0]
         triggers = top.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
