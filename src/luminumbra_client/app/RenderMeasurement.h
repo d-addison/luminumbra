@@ -131,6 +131,9 @@ struct FrameSample {
     std::optional<double> passSum;
     std::array<std::optional<double>, kPassCount> passes{};
     std::array<bool, kPassCount> issued{};
+    // Static diagnostic literals only; no allocation during measured frames.
+    const char* gpu_unavailable = "unsupported_or_unresolved";
+    std::array<const char*, kPassCount> pass_unavailable{};
     FarFrameSample far_world;
 };
 
@@ -235,6 +238,41 @@ gpu_timestamp_backend_pair_ms(std::uint64_t begin, std::uint64_t end, unsigned c
         return gpu_timestamp_pair_ms(begin, end);
 }
 
+// A resolution-limited equal pass pair needs independent proof from its own frame.
+// Keep whole-frame and legacy widthless classification strict; zero/zero is never a sample.
+template<class Backend>
+inline const char*
+gpu_timestamp_unavailable_reason(std::uint64_t begin, std::uint64_t end, unsigned counter_bits) {
+    if constexpr (kGpuBackendReportsCounterBits<Backend>) {
+        if (counter_bits == 0 || counter_bits > 64)
+            return "invalid_counter_width";
+        const auto mask =
+            counter_bits == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << counter_bits) - 1;
+        if ((begin & ~mask) != 0 || (end & ~mask) != 0)
+            return "timestamp_out_of_width";
+    }
+    if (begin == 0 && end == 0)
+        return "zero_pair";
+    if (begin == end)
+        return "equal_pair_without_advancing_frame";
+    return "reversed_pair";
+}
+
+template<class Backend>
+inline std::optional<double> gpu_timestamp_backend_pass_ms(std::uint64_t begin,
+                                                           std::uint64_t end,
+                                                           unsigned counter_bits,
+                                                           bool frame_advances) {
+    const auto duration = gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits);
+    if (duration)
+        return duration;
+    if (frame_advances && begin != 0 && begin == end &&
+        std::string_view(gpu_timestamp_unavailable_reason<Backend>(begin, end, counter_bits)) ==
+            "equal_pair_without_advancing_frame")
+        return 0.0;
+    return std::nullopt;
+}
+
 // Separate opt-in queries leave the legacy timer ring and v2 reporting untouched.
 // A full ring drains its oldest frame before reuse; it never replaces a pending id.
 template<class Backend>
@@ -265,20 +303,23 @@ public:
         slot.accumulated = {};
         slot.accumulated_issued = {};
         slot.invalid = {};
+        slot.equal_pair = {};
         active_ = &slot;
         if (supported_)
             backend_.stamp(slot.queries[0]);
     }
     void begin_pass(std::size_t pass) {
         if (supported_ && active_) {
-            active_->repeated.at(pass) = active_->repeated.at(pass) || active_->begun.at(pass);
+            active_->repeated.at(pass) =
+                active_->repeated.at(pass) || active_->begun.at(pass) || active_->ended.at(pass);
             active_->begun.at(pass) = true;
             backend_.stamp(active_->queries.at(2 + pass * 2));
         }
     }
     void end_pass(std::size_t pass) {
         if (supported_ && active_) {
-            active_->repeated.at(pass) = active_->repeated.at(pass) || active_->ended.at(pass);
+            active_->repeated.at(pass) =
+                active_->repeated.at(pass) || active_->ended.at(pass) || !active_->begun.at(pass);
             active_->ended.at(pass) = true;
             backend_.stamp(active_->queries.at(3 + pass * 2));
         }
@@ -316,7 +357,8 @@ private:
         std::array<bool, kPassCount> repeated{};
         std::array<double, kPassCount> accumulated{};
         std::array<bool, kPassCount> accumulated_issued{};
-        std::array<bool, kPassCount> invalid{};
+        std::array<const char*, kPassCount> invalid{};
+        std::array<bool, kPassCount> equal_pair{};
         std::uint64_t frame = 0;
         bool pending = false;
     };
@@ -326,7 +368,13 @@ private:
         if (!wait && !backend_.available(slot.queries[1]))
             return;
         auto& sample = samples_.at(slot.frame);
-        sample.gpu = read_interval(slot, 0);
+        const auto frame_begin = backend_.result(slot.queries[0]);
+        const auto frame_end = backend_.result(slot.queries[1]);
+        sample.gpu = gpu_timestamp_backend_pair_ms<Backend>(frame_begin, frame_end, counter_bits_);
+        sample.gpu_unavailable =
+            sample.gpu
+                ? nullptr
+                : gpu_timestamp_unavailable_reason<Backend>(frame_begin, frame_end, counter_bits_);
         accumulate_passes(slot);
         double sum = 0.0;
         bool complete = sample.gpu.has_value();
@@ -334,6 +382,9 @@ private:
             sample.issued[pass] = slot.accumulated_issued[pass];
             if (!sample.issued[pass])
                 continue;
+            if (!slot.invalid[pass] && slot.equal_pair[pass] && !sample.gpu)
+                slot.invalid[pass] = "equal_pair_without_advancing_frame";
+            sample.pass_unavailable[pass] = slot.invalid[pass];
             if (!slot.invalid[pass])
                 sample.passes[pass] = slot.accumulated[pass];
             const auto& pass_sample = sample.passes[pass];
@@ -345,26 +396,28 @@ private:
             sample.passSum = sum;
         slot.pending = false;
     }
-    std::optional<double> read_interval(const Slot& slot, std::size_t offset) {
-        const auto begin = backend_.result(slot.queries[offset]);
-        const auto end = backend_.result(slot.queries[offset + 1]);
-        return gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_);
-    }
     void accumulate_passes(Slot& slot) {
         for (std::size_t pass = 0; pass < slot.begun.size(); ++pass) {
             if (!slot.begun[pass] && !slot.ended[pass])
                 continue;
             slot.accumulated_issued[pass] = true;
             if (slot.begun[pass] && slot.ended[pass] && !slot.repeated[pass]) {
-                const auto duration = read_interval(slot, 2 + pass * 2);
+                const auto begin = backend_.result(slot.queries[2 + pass * 2]);
+                const auto end = backend_.result(slot.queries[3 + pass * 2]);
+                // Checkpoints precede frame completion. Defer equal-pair approval until resolve.
+                const auto duration =
+                    gpu_timestamp_backend_pass_ms<Backend>(begin, end, counter_bits_, true);
+                slot.equal_pair[pass] = slot.equal_pair[pass] || (duration && begin == end);
                 if (duration) {
                     slot.accumulated[pass] += *duration;
+                    if (!std::isfinite(slot.accumulated[pass]))
+                        slot.invalid[pass] = "accumulated_non_finite";
+                } else if (!slot.invalid[pass])
                     slot.invalid[pass] =
-                        slot.invalid[pass] || !std::isfinite(slot.accumulated[pass]);
-                } else
-                    slot.invalid[pass] = true;
-            } else
-                slot.invalid[pass] = true;
+                        gpu_timestamp_unavailable_reason<Backend>(begin, end, counter_bits_);
+            } else if (!slot.invalid[pass])
+                slot.invalid[pass] = !slot.begun[pass] || !slot.ended[pass] ? "missing_endpoint"
+                                                                            : "repeated_endpoint";
         }
         slot.begun = {};
         slot.ended = {};
