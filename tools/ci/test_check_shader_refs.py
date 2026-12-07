@@ -480,6 +480,30 @@ class ReadTextTests(unittest.TestCase):
         with mock.patch.object(MODULE.os, "open", side_effect=PermissionError(errno.EACCES, "Access is denied")):
             self.assertIsNone(MODULE.read_text(self.root, "docs"))
 
+    def test_windows_invalid_argument_requires_proof_of_a_symlink_loop(self):
+        path = self.root / "docs/a.md"
+        loop = OSError(errno.EINVAL, "Cannot resolve filename")
+        loop.winerror = 1921  # ERROR_CANT_RESOLVE_FILENAME from strict Windows realpath.
+        resolution_errors = (loop, OSError(errno.ELOOP, "loop"), RuntimeError("symlink loop"))
+        for error in resolution_errors:
+            with self.subTest(error=error):
+                with (mock.patch.object(MODULE, "contained_path", return_value=path),
+                      mock.patch.object(MODULE.os, "open", side_effect=OSError(errno.EINVAL, "Invalid argument")),
+                      mock.patch.object(Path, "resolve", side_effect=error) as resolve):
+                    self.assertIsNone(MODULE.read_text(self.root, "docs/a.md"))
+                    resolve.assert_called_once_with(strict=True)
+
+    def test_invalid_argument_and_failed_loop_probes_stay_read_failures(self):
+        path = self.root / "docs/a.md"
+        for error in (None, OSError(errno.EINVAL, "Invalid argument"),
+                      PermissionError(errno.EACCES, "denied"), OSError(errno.EIO, "I/O failure")):
+            with self.subTest(error=error):
+                with (mock.patch.object(MODULE, "contained_path", return_value=path),
+                      mock.patch.object(MODULE.os, "open", side_effect=OSError(errno.EINVAL, "Invalid argument")),
+                      mock.patch.object(Path, "resolve", return_value=path, side_effect=error)):
+                    with self.assertRaises(MODULE.ReadFailureError):
+                        MODULE.read_text(self.root, "docs/a.md")
+
     def test_directory_replacing_a_shader_is_not_in_the_inventory(self):
         directory, root = repository({"res/shaders/old.frag": "", "docs/a.md": "old.frag\n"})
         self.addCleanup(directory.cleanup)

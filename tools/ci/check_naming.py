@@ -111,6 +111,14 @@ def read_text(root: Path, path: str) -> str | None:
     except OSError as error:
         if error.errno == errno.ELOOP:
             return None  # Links are named, never followed.
+        if error.errno == errno.EINVAL:
+            # Windows reports a looping final link as EINVAL. Metadata only
+            # classifies the failed open; it never authorizes another read.
+            try:
+                if stat.S_ISLNK(os.lstat(root / path).st_mode):
+                    return None
+            except OSError:
+                pass  # Unknown metadata must preserve the original read failure.
         raise
     with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -439,7 +447,8 @@ def parse_baseline(text: str) -> Counter:
 
 def target_baseline(root: Path, ref: str, explicit: bool) -> Counter | None:
     """Return the baseline committed at ref, or None when ref predates the baseline."""
-    resolved = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"],
+    # ^0 peels to a commit without braces that MSYS2 can expand in argv.
+    resolved = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref + "^0"],
                               cwd=root, capture_output=True, text=True, check=False)
     if resolved.returncode != 0:
         if explicit:

@@ -2,6 +2,7 @@
 """Client-process regression tests for the opt-in render measurement runner."""
 import argparse
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -343,6 +344,7 @@ class RenderRunnerTests(unittest.TestCase):
         artifact = self.root / (name + '.json')
         log = self.log_path(name)
         command = [str(OPTIONS.client), *([] if audio else ['--no-audio']), '--no-menu-backdrop',
+                   '--hidden-window', '--window-mode', 'windowed',
                    '--render-benchmark', str(artifact), '--render-benchmark-schema', schema,
                    '--capture-size', '160x90', '--perf-profile', 'quality',
                    '--render-benchmark-warmup', '2', *extra]
@@ -367,6 +369,25 @@ class RenderRunnerTests(unittest.TestCase):
         _require_evidence(evidence_errors)
         return data
 
+    def validate_contract_fixture(self, data, **arguments):
+        # These small synthetic-content runs exercise runner/report plumbing,
+        # not native rendering qualification. Keep the retained capture hidden
+        # and prove its refusal before checking the remaining contract with an
+        # explicitly visible in-memory fixture. Never publish this fixture.
+        render = data['settings']['effective_render']
+        self.assertEqual(render['window_mode'], 'windowed')
+        self.assertIs(render['window_visible'], False)
+        with self.assertRaisesRegex(ValueError, 'hidden-window'):
+            contract.validate_window_visibility(data)
+        if data['schema'] == contract.WORKLOAD_SCHEMA:
+            # Verify the captured identity before deriving the fixture identity.
+            contract.validate_render_identity(data)
+        fixture = copy.deepcopy(data)
+        fixture['settings']['effective_render']['window_visible'] = True
+        if fixture['schema'] == contract.WORKLOAD_SCHEMA:
+            fixture['render_identity'] = contract.render_identity(fixture['settings'])
+        return contract.validate(fixture, fixture['adapter']['renderer'], **arguments)
+
     def test_traversal_twice(self):
         first = self.run_client('first', ['--traversal', str(self.script)])
         second = self.run_client('second', ['--traversal', str(self.script)])
@@ -377,7 +398,7 @@ class RenderRunnerTests(unittest.TestCase):
                               ('refusal', 'ImmutableAuthorityUnavailable')):
                 self.assertEqual(data['far_world']['summary'][key], {mode: data['frames']})
             self.assertEqual(data['world_content_identity'], data['workload']['content_identity'])
-            contract.validate(data, data['adapter']['renderer'], traversal=self.script)
+            self.validate_contract_fixture(data, traversal=self.script)
             self.assertEqual(data['workload']['actual_ticks'], 4)
             self.assertEqual([row['tick'] for row in data['workload']['camera_samples']], [1, 2, 3, 4])
         self.assertEqual(first['workload']['camera_samples'], second['workload']['camera_samples'])
@@ -474,7 +495,7 @@ class RenderRunnerTests(unittest.TestCase):
             '--traversal', str(script), '--horizon-radius', '4', '--collision-radius', '4',
             '--render-benchmark-stream-radius', '4', '--declare-render-overrides', str(declaration)],
             schema='v4', audio=audio)
-        contract.validate(data, data['adapter']['renderer'], traversal=script)
+        self.validate_contract_fixture(data, traversal=script)
         self.assertEqual(data['debug_overrides']['active'], overrides)
         self.assertEqual(data['schema'], contract.WORKLOAD_SCHEMA)
         self.assertEqual(data['workload']['actual_ticks'],
@@ -611,7 +632,7 @@ class RenderRunnerTests(unittest.TestCase):
         data = self.run_client('isolated', ['--render-benchmark-frames', '4',
                                           '--isolation-layers', 'foliage',
                                           '--declare-render-overrides', str(declaration)])
-        contract.validate(data, data['adapter']['renderer'])
+        self.validate_contract_fixture(data)
         self.assertEqual(data['far_world']['summary']['suppressed_frames'], 4)
         self.assertEqual(data['far_world']['summary']['submission_refusal'],
                          {'IsolationSuppressed': 4})
@@ -627,12 +648,12 @@ class RenderRunnerTests(unittest.TestCase):
         data = self.run_client('undeclared', ['--render-benchmark-frames', '4'], environment)
         self.assertEqual(data['debug_overrides']['active']['env:LUMIN_GL_DEBUG'], '1')
         with self.assertRaisesRegex(ValueError, 'undeclared'):
-            contract.validate(data, data['adapter']['renderer'])
+            self.validate_contract_fixture(data)
         declaration = self.root / 'overrides.json'
         declaration.write_text(json.dumps({'env:LUMIN_GL_DEBUG': '1'}), encoding="utf-8")
         data = self.run_client('declared', ['--render-benchmark-frames', '4',
                                           '--declare-render-overrides', str(declaration)], environment)
-        contract.validate(data, data['adapter']['renderer'])
+        self.validate_contract_fixture(data)
 
     def test_embedded_preset_refusal(self):
         original = self.run_client('original', ['--render-benchmark-frames', '4'])
@@ -644,7 +665,7 @@ class RenderRunnerTests(unittest.TestCase):
         loaded = self.run_client('loaded', ['--load-world', saved.name,
                                             '--render-benchmark-frames', '4'])
         for data in (original, loaded):
-            contract.validate(data, data['adapter']['renderer'])
+            self.validate_contract_fixture(data)
         for key in ('preset', 'preset_revision', 'preset_identity', 'content_identity'):
             self.assertEqual(loaded['workload'][key], original['workload'][key])
 
@@ -653,8 +674,7 @@ class RenderRunnerTests(unittest.TestCase):
         manifest['content_identity'] = str(int(manifest['content_identity']) ^ 1)
         for key in ('preset_identity', 'content_identity'):
             with self.assertRaisesRegex(ValueError, f'workload manifest does not match: {key}'):
-                contract.validate(original, original['adapter']['renderer'],
-                                  workload={key: manifest[key]})
+                self.validate_contract_fixture(original, workload={key: manifest[key]})
 
         preset = json.loads((saved / 'preset.json').read_text(encoding="utf-8"))
         preset['generation_params']['terrain']['height_offset'] += 1

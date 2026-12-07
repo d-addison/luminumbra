@@ -166,6 +166,14 @@ class BaselineFormatTests(unittest.TestCase):
             (root / "readme").write_text("x", encoding="utf-8")
             run("add", "readme")
             run("commit", "--quiet", "-m", "base")
+            run_git = subprocess.run
+
+            def msys_run(argv, **kwargs):
+                return run_git([arg.replace("^{commit}", "^commit") for arg in argv], **kwargs)
+
+            expansion = mock.patch.object(sr.subprocess, "run", side_effect=msys_run)
+            expansion.start()
+            self.addCleanup(expansion.stop)
             self.assertIsNone(sr.target_baseline(root, "HEAD", sr.BASELINE))
             (root / sr.BASELINE).parent.mkdir(parents=True)
             (root / sr.BASELINE).write_text(sr.serialize(self.ALLOWED), encoding="utf-8")

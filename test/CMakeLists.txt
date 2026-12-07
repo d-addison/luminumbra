@@ -2947,9 +2947,179 @@ add_test(NAME ActiveRegionRecordEvidenceContract
 set_tests_properties(ActiveRegionCaptureContract ActiveRegionEvidenceContract
     ActiveRegionRecordEvidenceContract PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 
+# Keep every unittest method in one registration; the roster test pins this list.
+add_test(NAME RegionalCadenceCaptureContract_anchor_matrix_identities_commands_and_bound
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_anchor_matrix_identities_commands_and_bound)
+set_tests_properties(RegionalCadenceCaptureContract_anchor_matrix_identities_commands_and_bound PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_archive_paths_require_safe_labels_or_legacy_absolute_bindings
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_archive_paths_require_safe_labels_or_legacy_absolute_bindings)
+set_tests_properties(RegionalCadenceCaptureContract_archive_paths_require_safe_labels_or_legacy_absolute_bindings PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_capture_and_comparison_publish_only_safe_paths
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_capture_and_comparison_publish_only_safe_paths)
+set_tests_properties(RegionalCadenceCaptureContract_capture_and_comparison_publish_only_safe_paths PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_capture_bounds_logs_and_records_truncation_on_all_outcomes
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_capture_bounds_logs_and_records_truncation_on_all_outcomes)
+set_tests_properties(RegionalCadenceCaptureContract_capture_bounds_logs_and_records_truncation_on_all_outcomes PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_cell_timeout_is_bounded_and_reaches_every_cell
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_cell_timeout_is_bounded_and_reaches_every_cell)
+set_tests_properties(RegionalCadenceCaptureContract_cell_timeout_is_bounded_and_reaches_every_cell PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_cli_anchor_list_default_and_refusals
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_cli_anchor_list_default_and_refusals)
+set_tests_properties(RegionalCadenceCaptureContract_cli_anchor_list_default_and_refusals PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_cli_capture_and_compare_success
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_cli_capture_and_compare_success)
+set_tests_properties(RegionalCadenceCaptureContract_cli_capture_and_compare_success PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_cli_refusal_writes_no_json
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_cli_refusal_writes_no_json)
+set_tests_properties(RegionalCadenceCaptureContract_cli_refusal_writes_no_json PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_combined_and_separate_wind_weather_coverage
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_combined_and_separate_wind_weather_coverage)
+set_tests_properties(RegionalCadenceCaptureContract_combined_and_separate_wind_weather_coverage PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_compare_refuses_count_and_legacy_identity_mismatch
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_compare_refuses_count_and_legacy_identity_mismatch)
+set_tests_properties(RegionalCadenceCaptureContract_compare_refuses_count_and_legacy_identity_mismatch PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_compare_requires_same_workload_content_and_gates
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_compare_requires_same_workload_content_and_gates)
+set_tests_properties(RegionalCadenceCaptureContract_compare_requires_same_workload_content_and_gates PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_compare_retains_different_revisions_and_executables
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_compare_retains_different_revisions_and_executables)
+set_tests_properties(RegionalCadenceCaptureContract_compare_retains_different_revisions_and_executables PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_complete_traces_gates_durations_and_unknown_metadata
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_complete_traces_gates_durations_and_unknown_metadata)
+set_tests_properties(RegionalCadenceCaptureContract_complete_traces_gates_durations_and_unknown_metadata PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_count_cell_metadata_is_revalidated
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_count_cell_metadata_is_revalidated)
+set_tests_properties(RegionalCadenceCaptureContract_count_cell_metadata_is_revalidated PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_each_count_requires_all_services_and_frozen_control
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_each_count_requires_all_services_and_frozen_control)
+set_tests_properties(RegionalCadenceCaptureContract_each_count_requires_all_services_and_frozen_control PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_every_required_diagnostic_counter_is_checked
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_every_required_diagnostic_counter_is_checked)
+set_tests_properties(RegionalCadenceCaptureContract_every_required_diagnostic_counter_is_checked PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_failed_manifest_write_or_rename_never_publishes_capture
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_failed_manifest_write_or_rename_never_publishes_capture)
+set_tests_properties(RegionalCadenceCaptureContract_failed_manifest_write_or_rename_never_publishes_capture PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_invalid_anchor_matrices_refuse_before_writes
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_invalid_anchor_matrices_refuse_before_writes)
+set_tests_properties(RegionalCadenceCaptureContract_invalid_anchor_matrices_refuse_before_writes PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_invalid_matrices_refuse_before_evidence_or_launch
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_invalid_matrices_refuse_before_evidence_or_launch)
+set_tests_properties(RegionalCadenceCaptureContract_invalid_matrices_refuse_before_evidence_or_launch PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_legacy_comparison_redacts_bindings_commands_and_unknown_metadata
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_legacy_comparison_redacts_bindings_commands_and_unknown_metadata)
+set_tests_properties(RegionalCadenceCaptureContract_legacy_comparison_redacts_bindings_commands_and_unknown_metadata PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_log_io_failures_refuse_publication_and_record_incomplete_log
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_log_io_failures_refuse_publication_and_record_incomplete_log)
+set_tests_properties(RegionalCadenceCaptureContract_log_io_failures_refuse_publication_and_record_incomplete_log PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_log_setup_failure_records_unknown_status_without_launch
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_log_setup_failure_records_unknown_status_without_launch)
+set_tests_properties(RegionalCadenceCaptureContract_log_setup_failure_records_unknown_status_without_launch PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_log_status_write_failure_refuses_publication
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_log_status_write_failure_refuses_publication)
+set_tests_properties(RegionalCadenceCaptureContract_log_status_write_failure_refuses_publication PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_new_captures_need_two_repetitions_but_single_run_evidence_loads_unchecked
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_new_captures_need_two_repetitions_but_single_run_evidence_loads_unchecked)
+set_tests_properties(RegionalCadenceCaptureContract_new_captures_need_two_repetitions_but_single_run_evidence_loads_unchecked PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_only_current_schema_accepts_single_run_workloads
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_only_current_schema_accepts_single_run_workloads)
+set_tests_properties(RegionalCadenceCaptureContract_only_current_schema_accepts_single_run_workloads PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_packet_matrix_commands_and_digests_are_revalidated
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_packet_matrix_commands_and_digests_are_revalidated)
+set_tests_properties(RegionalCadenceCaptureContract_packet_matrix_commands_and_digests_are_revalidated PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_parser_size_duplicate_keys_and_special_files
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_parser_size_duplicate_keys_and_special_files)
+set_tests_properties(RegionalCadenceCaptureContract_parser_size_duplicate_keys_and_special_files PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_prelaunch_invalid_executable_content_and_source
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_prelaunch_invalid_executable_content_and_source)
+set_tests_properties(RegionalCadenceCaptureContract_prelaunch_invalid_executable_content_and_source PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_process_failure_timeout_missing_partial_and_unreadable_packets
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_process_failure_timeout_missing_partial_and_unreadable_packets)
+set_tests_properties(RegionalCadenceCaptureContract_process_failure_timeout_missing_partial_and_unreadable_packets PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_real_python_stdout_and_stderr_use_bounded_pipe
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_real_python_stdout_and_stderr_use_bounded_pipe)
+set_tests_properties(RegionalCadenceCaptureContract_real_python_stdout_and_stderr_use_bounded_pipe PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_rechecks_source_binary_and_content_before_publication
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_rechecks_source_binary_and_content_before_publication)
+set_tests_properties(RegionalCadenceCaptureContract_rechecks_source_binary_and_content_before_publication PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_refuses_divergent_deterministic_traces_even_with_passing_flags
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_refuses_divergent_deterministic_traces_even_with_passing_flags)
+set_tests_properties(RegionalCadenceCaptureContract_refuses_divergent_deterministic_traces_even_with_passing_flags PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_refuses_exceeded_cell_caps
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_refuses_exceeded_cell_caps)
+set_tests_properties(RegionalCadenceCaptureContract_refuses_exceeded_cell_caps PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_refuses_existing_evidence_and_root_overlap
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_refuses_existing_evidence_and_root_overlap)
+set_tests_properties(RegionalCadenceCaptureContract_refuses_existing_evidence_and_root_overlap PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_refuses_frozen_advancement_missing_and_incomplete_observations
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_refuses_frozen_advancement_missing_and_incomplete_observations)
+set_tests_properties(RegionalCadenceCaptureContract_refuses_frozen_advancement_missing_and_incomplete_observations PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_refuses_mismatched_workload_identity
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_refuses_mismatched_workload_identity)
+set_tests_properties(RegionalCadenceCaptureContract_refuses_mismatched_workload_identity PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_refuses_vacuous_remote_work
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_refuses_vacuous_remote_work)
+set_tests_properties(RegionalCadenceCaptureContract_refuses_vacuous_remote_work PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 add_test(NAME RegionalCadenceCaptureContract
-    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py")
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_registration_and_isolated_entrypoint)
 set_tests_properties(RegionalCadenceCaptureContract PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_replay_comparison_ignores_durations
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_replay_comparison_ignores_durations)
+set_tests_properties(RegionalCadenceCaptureContract_replay_comparison_ignores_durations PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_single_run_capture_never_compares_against_a_checked_one
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_single_run_capture_never_compares_against_a_checked_one)
+set_tests_properties(RegionalCadenceCaptureContract_single_run_capture_never_compares_against_a_checked_one PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_stub_capture_smoke
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_stub_capture_smoke)
+set_tests_properties(RegionalCadenceCaptureContract_stub_capture_smoke PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_total_artifact_bound_refuses_capture_and_load
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_total_artifact_bound_refuses_capture_and_load)
+set_tests_properties(RegionalCadenceCaptureContract_total_artifact_bound_refuses_capture_and_load PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME RegionalCadenceCaptureContract_windows_command_paths_are_single_arguments
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_regional_cadence.py"
+        RegionalCadenceCaptureContract.test_windows_command_paths_are_single_arguments)
+set_tests_properties(RegionalCadenceCaptureContract_windows_command_paths_are_single_arguments PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 
 add_test(NAME SimBudgetCaptureContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py")
@@ -2976,9 +3146,59 @@ add_test(NAME SimBudgetNeutralityContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
         SimBudgetNeutralityTests)
 set_tests_properties(SimBudgetNeutralityContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+# Keep every unittest method in one registration; the roster test pins this list.
+add_test(NAME SimBudgetReportContract_duration_changes_do_not_change_integer_proposal
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_duration_changes_do_not_change_integer_proposal)
+set_tests_properties(SimBudgetReportContract_duration_changes_do_not_change_integer_proposal PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_bounds_manifest_and_both_artifact_paths
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_bounds_manifest_and_both_artifact_paths)
+set_tests_properties(SimBudgetReportContract_report_bounds_manifest_and_both_artifact_paths PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_bounds_ticks_before_validating_any_artifact
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_bounds_ticks_before_validating_any_artifact)
+set_tests_properties(SimBudgetReportContract_report_bounds_ticks_before_validating_any_artifact PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_cli_supports_isolation_and_output_failure
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_cli_supports_isolation_and_output_failure)
+set_tests_properties(SimBudgetReportContract_report_cli_supports_isolation_and_output_failure PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
 add_test(NAME SimBudgetReportContract
-    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py")
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_covers_three_presets_and_every_stage)
 set_tests_properties(SimBudgetReportContract PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_keeps_cross_platform_command_paths_and_ignores_additive_metadata
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_keeps_cross_platform_command_paths_and_ignores_additive_metadata)
+set_tests_properties(SimBudgetReportContract_report_keeps_cross_platform_command_paths_and_ignores_additive_metadata PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_preserves_all_duration_percentiles
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_preserves_all_duration_percentiles)
+set_tests_properties(SimBudgetReportContract_report_preserves_all_duration_percentiles PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_refuses_corrupt_or_escaping_artifacts
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_refuses_corrupt_or_escaping_artifacts)
+set_tests_properties(SimBudgetReportContract_report_refuses_corrupt_or_escaping_artifacts PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_refuses_incompatible_workload_identity
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_refuses_incompatible_workload_identity)
+set_tests_properties(SimBudgetReportContract_report_refuses_incompatible_workload_identity PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_refuses_incomplete_presets_and_workloads
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_refuses_incomplete_presets_and_workloads)
+set_tests_properties(SimBudgetReportContract_report_refuses_incomplete_presets_and_workloads PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_refuses_invalid_trace_duration_and_cross_revision_gates
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_refuses_invalid_trace_duration_and_cross_revision_gates)
+set_tests_properties(SimBudgetReportContract_report_refuses_invalid_trace_duration_and_cross_revision_gates PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_report_refuses_missing_neutrality_evidence
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_report_refuses_missing_neutrality_evidence)
+set_tests_properties(SimBudgetReportContract_report_refuses_missing_neutrality_evidence PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetReportContract_unrepresentable_or_zero_duration_ratios_are_null
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
+        SimBudgetReportTests.test_unrepresentable_or_zero_duration_ratios_are_null)
+set_tests_properties(SimBudgetReportContract_unrepresentable_or_zero_duration_ratios_are_null PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
 add_test(NAME SimBudgetGateContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_sim_budget_gate.py")
 set_tests_properties(SimBudgetGateContract PROPERTIES LABELS "simulation;tools" TIMEOUT 60)
