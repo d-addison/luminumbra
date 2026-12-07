@@ -5,8 +5,10 @@
 #include "luminumbra_common/persistence/SavedInputFile.h"
 #include "support/UniqueTempPath.h"
 
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -230,16 +232,24 @@ void operator delete[](void* storage, std::align_val_t alignment, const std::not
 namespace {
 using Luminumbra::Persistence::SavedInputFile;
 
-// At most 256 allocation positions per cold operation. No worker threads run
-// while the fault is armed; OS probes do not allocate or open persistent files.
+// At most 256 allocation positions, with two attempts per position. No worker
+// threads run while armed; OS probes do not allocate or open persistent files.
 template<typename Operation>
 void ExpectAllocationFailureClosesFiles(const Operation& operation) {
     // MinGW's synchronization primitives can lazily retain process-lifetime
-    // event/semaphore handles. Initialize the operation's gates before counting
-    // handles; faulted calls must still return to this exact warmed baseline.
+    // event/semaphore handles. Initialize the operation's successful path first.
     ASSERT_TRUE(operation());
     bool saw_open_failure = false;
     for (std::size_t ordinal = 0; ordinal < 256; ++ordinal) {
+        // A successful call need not initialize resources used only on failure
+        // or unwinding. Exercise this ordinal before taking its measured baseline.
+        // Repeat the same fault below: a per-call file leak still fails equality.
+        {
+            const FaultScope scope(ordinal);
+            try {
+                (void)operation();
+            } catch (const std::bad_alloc&) {}
+        }
         bool succeeded = false;
         {
             const FaultScope scope(ordinal);
@@ -274,6 +284,7 @@ TEST(NativeFileOwnership, AllocationProbeSeparatesLazyResourcesFromOwnedFiles) {
     // Model a runtime's lazy synchronization resource on every platform. It
     // outlives each operation, while the operation's own file must always close.
     std::optional<Luminumbra::Filesystem::NativeFileOwner> lazy_resource;
+    std::array<std::optional<Luminumbra::Filesystem::NativeFileOwner>, 2> failure_resources;
     const auto open_file = [&path] {
 #if defined(_WIN32)
         return ::CreateFileW(path.c_str(),
@@ -290,10 +301,52 @@ TEST(NativeFileOwnership, AllocationProbeSeparatesLazyResourcesFromOwnedFiles) {
     ExpectAllocationFailureClosesFiles([&] {
         if (!lazy_resource)
             lazy_resource.emplace(open_file());
-        Luminumbra::Filesystem::NativeFileOwner owned(open_file());
-        return static_cast<bool>(
-            std::make_shared<Luminumbra::Filesystem::NativeFileOwner>(std::move(owned)));
+        // Each allocation failure initializes a different runtime resource.
+        // The successful warm-up cannot reach either catch path. On POSIX the
+        // retained resource occupies the just-closed first free descriptor too.
+        std::size_t phase = 0;
+        try {
+            Luminumbra::Filesystem::NativeFileOwner first(open_file());
+            const auto retained_first =
+                std::make_shared<Luminumbra::Filesystem::NativeFileOwner>(std::move(first));
+            phase = 1;
+            Luminumbra::Filesystem::NativeFileOwner second(open_file());
+            const auto retained_second =
+                std::make_shared<Luminumbra::Filesystem::NativeFileOwner>(std::move(second));
+            return retained_first && retained_second;
+        } catch (const std::bad_alloc&) {
+            if (!failure_resources[phase])
+                failure_resources[phase].emplace(open_file());
+            throw;
+        }
     });
+}
+
+TEST(NativeFileOwnership, AllocationProbeRejectsRepeatedLeaks) {
+    const Luminumbra::TestSupport::ScopedTempFile temporary("repeated_leak", ".bin");
+    ASSERT_TRUE(static_cast<bool>(std::ofstream(temporary.Path()) << "unchanged"));
+    const SavedInputFile input(temporary.Path());
+    // Hold both deliberately leaked duplicates until after inspecting the
+    // assertion, then close them. Storage is bounded to these two attempts.
+    std::array<std::shared_ptr<const void>, 2> leaks;
+    ::testing::TestPartResultArray failures;
+    {
+        const ::testing::ScopedFakeTestPartResultReporter reporter(
+            ::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD, &failures);
+        ExpectAllocationFailureClosesFiles([&] {
+            try {
+                return static_cast<bool>(input.retain_identity());
+            } catch (const std::bad_alloc&) {
+                auto& retained = leaks[leaks[0] ? 1 : 0];
+                retained = input.retain_identity();
+                throw;
+            }
+        });
+    }
+    ASSERT_EQ(failures.size(), 1);
+    const auto& failure = failures.GetTestPartResult(0);
+    EXPECT_TRUE(failure.fatally_failed());
+    EXPECT_NE(std::string(failure.message()).find("allocation 0"), std::string::npos);
 }
 
 TEST(NativeFileOwnership, RetainedIdentityClosesOnAllocationFailure) {
