@@ -551,9 +551,15 @@ TEST(TemporalAuditSequence, CompletionManifestPreservesPlanOrderExactByteHashesA
         EXPECT_TRUE(failed.completionManifest().empty());
         EXPECT_EQ(failed.next(plan.end_tick).action, Action::Refused);
         if (target == directory.path / "absent" / "sequence.json") {
-            EXPECT_TRUE(failed.refusal().starts_with("sequence manifest publication failed: "));
-            EXPECT_GT(failed.refusal().size(),
-                      std::string_view("sequence manifest publication failed: ").size());
+            // A missing parent is refused either by the capture-directory check or by the
+            // publication journal; a journal refusal must carry its underlying detail.
+            constexpr std::string_view kPublicationFailed =
+                "sequence manifest publication failed: ";
+            const auto& refusal = failed.refusal();
+            EXPECT_TRUE(refusal == "sequence manifest is outside the capture directory" ||
+                        (refusal.starts_with(kPublicationFailed) &&
+                         refusal.size() > kPublicationFailed.size()))
+                << refusal;
         }
     }
     EXPECT_FALSE(std::filesystem::exists(directory.path / "absent"));
