@@ -146,7 +146,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Promotion runs cannot restore devel-scoped caches. The cold build hit the
+    # 60-minute cap at 6.5% cache hits; reserve twice that budget on main PRs.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}
     strategy:
       fail-fast: false
       matrix:

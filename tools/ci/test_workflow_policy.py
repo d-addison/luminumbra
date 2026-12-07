@@ -1957,7 +1957,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Standalone Python contracts run separately from the GCC shards.
-            "linux": "a3987ccd0d2ac66a7f3e0a60d6f76fe3422300f9f0b5624c268b2b21900545b0",
+            "linux": "72ad559a5f1791fccb2c608080a784f315e77bdbab6ee2ca7a9524a1c1c2f4a7",
             "gns-compile-probe": "526ac5338e887912d62da8f29aea39ff6869e9d313a9cf00cdc5b4c64d452d40",
             "diligent-rhi": "2701e961c96d0ed1334fd2c90062af8d636bc3f827cdfa1e95b9dc5a6fa4e13c",
             "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
@@ -2414,11 +2414,25 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             self.assertEqual(len(result.failures), 1)
             self.assertFalse(result.errors)
 
+    def test_main_promotion_has_a_cold_cache_budget_without_changing_other_events(self):
+        linux = jobs(self.workflows["ci.yml"])["linux"]
+        timeout = value(linux, "timeout-minutes", 4)
+        self.assertEqual(timeout,
+                         "${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}")
+        for event, base, shard in product(
+                ("pull_request", "push", "workflow_dispatch", "schedule"),
+                ("main", "devel", "", "release/v0.3.2-rc.3"), (0, 1, 2)):
+            with self.subTest(event=event, base=base, shard=shard):
+                actual = WorkflowBaseEditPolicyTests.expression(timeout, {
+                    "github.event_name": event, "github.base_ref": base, "matrix.shard": shard})
+                self.assertEqual(actual, 120 if event == "pull_request" and base == "main" else 60)
+
     def test_native_matrices_aggregates_limits_and_full_qualification_route(self):
         ci = native_jobs(self.workflows)
         matrix = "${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}"
         for job_id, profile, title, runner, limit, floor in (
-                ("linux", "gcc", "Linux / GCC", "ubuntu-24.04", "60", "2340"),
+                ("linux", "gcc", "Linux / GCC", "ubuntu-24.04",
+                 "${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}", "2340"),
                 ("windows-msvc", "msvc", "Windows / MSVC", "${{ fromJSON(inputs.runner) }}", "90", "2320"),
                 ("windows-ucrt64", "ucrt64", "Windows / MSYS2 UCRT64", "${{ fromJSON(inputs.runner) }}", "360", "2320")):
             with self.subTest(job=job_id):
@@ -5659,7 +5673,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "ec59d87e6eff464bfaa6e6fafb90dc59b0502e4c1a043356200ce5f948692674")
+                         "c2fc3ab24b60083ea70f25d7cc7c3c2012d22d076c11745d2f222ac2d78baee9")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -5987,6 +6001,73 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+
+    def test_dry_run_checks_credentials_in_the_release_environment(self):
+        blocks = jobs(self.workflow)
+        self.assertIn("dry-run-credentials", set(blocks))
+        job = blocks["dry-run-credentials"]
+        self.assertEqual(value(job, "environment", 4), "release-cut")
+        self.assertEqual(value(job, "runs-on", 4), "ubuntu-24.04")
+        self.assertEqual(value(job, "contents", 6), "read")
+        self.assertIsNone(value(job, "needs", 4))
+        self.assertIsNone(value(job, "continue-on-error", 4))
+        condition = value(job, "if", 4)
+        self.assertEqual(condition, "github.event_name == 'workflow_dispatch' && inputs.dry_run")
+        for event, dry_run in product(("workflow_dispatch", "schedule", "push", "pull_request"), (True, False)):
+            with self.subTest(event=event, dry_run=dry_run):
+                self.assertEqual(bool(WorkflowBaseEditPolicyTests.expression(condition, {
+                    "github.event_name": event, "inputs.dry_run": dry_run})),
+                    event == "workflow_dispatch" and dry_run)
+        items = steps(job)
+        self.assertEqual(len(items), 1)
+        step = items[0]
+        self.assertEqual(value(step, "shell", 8), "bash")
+        self.assertIsNone(value(step, "if", 8))
+        self.assertIsNone(value(step, "continue-on-error", 8))
+        self.assertNotIn("uses:", job)
+        expected = {"RELEASE_PR_TOKEN", "RELEASE_SIGNING_KEY", "RELEASE_SIGNER_NAME", "RELEASE_SIGNER_EMAIL"}
+        # Sweep all credential consumers, including the later release-record signing job.
+        consumers = blocks["promote"] + blocks["cut"] + (
+            ROOT / ".github/workflows/release-records.yml").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r"(?:secrets|vars)\.(RELEASE_\w+)", consumers)), expected)
+        self.assertEqual(set(re.findall(r"^          (\w+):", step, re.MULTILINE)), expected)
+        for name in sorted(expected):
+            source = "vars" if name.startswith("RELEASE_SIGNER_") else "secrets"
+            self.assertEqual(value(step, name, 10), "${{ " + source + "." + name + " }}")
+        script = value(step, "run", 8)
+        # Only builtins inspect presence; no checkout, external calls, writes or secret output.
+        self.assertEqual(script, textwrap.dedent('''\
+            set -euo pipefail
+            missing=false
+            for name in RELEASE_PR_TOKEN RELEASE_SIGNING_KEY RELEASE_SIGNER_NAME RELEASE_SIGNER_EMAIL; do
+              if test -z "${!name:-}"; then
+                echo "::error::$name must be configured in the release-cut environment." >&2
+                missing=true
+              fi
+            done
+            test "$missing" = false'''))
+
+    def test_dry_run_refuses_each_empty_or_unset_credential_without_disclosing_values(self):
+        blocks = jobs(self.workflow)
+        self.assertIn("dry-run-credentials", set(blocks))
+        script = value(steps(blocks["dry-run-credentials"])[0], "run", 8)
+        names = ("RELEASE_PR_TOKEN", "RELEASE_SIGNING_KEY", "RELEASE_SIGNER_NAME", "RELEASE_SIGNER_EMAIL")
+        # Sixteen presence combinations plus four unset cases bound the subprocess work.
+        cases = [dict(zip(names, present)) for present in product((False, True), repeat=4)]
+        cases += [{name: None if name == unset else True for name in names} for unset in names]
+        for present in cases:
+            with self.subTest(present=present):
+                env = {key: val for key, val in os.environ.items() if key not in names}
+                for name, state in present.items():
+                    if state is not None:
+                        env[name] = "opaque-'\"-$()-`value`\nsecond line" if state else ""
+                result = run_bash_script(script, env=env, capture_output=True, text=True,
+                                         timeout=HANG_GUARD_SECONDS)
+                missing = [name for name in names if not present[name]]
+                self.assertEqual(result.returncode, 1 if missing else 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "".join(
+                    f"::error::{name} must be configured in the release-cut environment.\n" for name in missing))
 
     def exercise(self, existing="101\tcompleted\tfailure", published=False, dispatched="303",
                  dispatch_error=False, list_error=False, watch_error=False, resume=True, publish_id=None,
