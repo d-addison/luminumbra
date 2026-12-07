@@ -929,7 +929,7 @@ store.append_attestation(job, 'metrics', '20261013T123456000001Z', {'score': 1})
                     entry['payload']['observation'] = {'score': 'replacement'}
                     data = canonical(entry['payload'])+b'\n'; entry['sha256'] = digest(data)
                     (candidate/'attestations'/entry['name']).write_bytes(data)
-                    (candidate/'attestations'/(entry['name']+'.sha256')).write_text(entry['sha256']+'\n')
+                    (candidate/'attestations'/(entry['name']+'.sha256')).write_text(entry['sha256']+'\n', encoding="utf-8")
                     (area/'attestation-history'/'0001.json').write_bytes(canonical(entry)+b'\n')
                     (area/'attestations.json').write_bytes(canonical(state)+b'\n')
                 fresh = CandidateStore(self.project, store.root.name)

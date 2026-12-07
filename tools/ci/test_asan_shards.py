@@ -197,9 +197,9 @@ class AsanShardTests(unittest.TestCase):
         # Reuse only this call's encoding when both fixture inputs are the same object.
         # Both files and the real planner remain independent consumers.
         all_text = json.dumps({"tests": all_tests})
-        (self.root / "ctest.all.json").write_text(all_text)
+        (self.root / "ctest.all.json").write_text(all_text, encoding="utf-8")
         eligible_text = all_text if eligible is all_tests else json.dumps({"tests": eligible})
-        (self.root / "ctest.inventory.json").write_text(eligible_text)
+        (self.root / "ctest.inventory.json").write_text(eligible_text, encoding="utf-8")
         selected = []
         # Model CTest 3.28: apply -LE manual first, then interpret -I against
         # that filtered roster, preserving registration order.
@@ -209,7 +209,7 @@ class AsanShardTests(unittest.TestCase):
                                for prop in row.get("properties", []))]
         for shard in (1, 2, 3):
             shards.plan(self.root, shard)
-            start, end, stride, *extra = map(int, (self.root / "ctest.shard-index.txt").read_text().split(","))
+            start, end, stride, *extra = map(int, (self.root / "ctest.shard-index.txt").read_text(encoding="utf-8").split(","))
             indices = [*range(start, end + 1, stride), *extra]
             self.assertEqual(len(indices), len(set(indices)))
             selected.append([name for index, name in enumerate(filtered, 1) if index in indices])
@@ -284,10 +284,10 @@ class AsanShardTests(unittest.TestCase):
 
     def test_mismatched_filtered_roster_or_order_refuses(self):
         manual = test("manual-first", LABELS=["manual"])
-        (self.root / "ctest.all.json").write_text(json.dumps({"tests": [manual, *self.tests]}))
+        (self.root / "ctest.all.json").write_text(json.dumps({"tests": [manual, *self.tests]}), encoding="utf-8")
         for inventory in (self.tests[:-1], [*self.tests, manual], list(reversed(self.tests))):
             with self.subTest(inventory=inventory):
-                (self.root / "ctest.inventory.json").write_text(json.dumps({"tests": inventory}))
+                (self.root / "ctest.inventory.json").write_text(json.dumps({"tests": inventory}), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "filtered CTest roster or ordering"):
                     shards.plan(self.root, 1)
 
@@ -390,7 +390,7 @@ class AsanShardTests(unittest.TestCase):
         for shard, names in enumerate(parts, 1):
             source = self.root / f"shard-{shard}"
             source.mkdir(exist_ok=True)
-            (source / "ctest.inventory.json").write_text(json.dumps({"tests": self.tests}))
+            (source / "ctest.inventory.json").write_text(json.dumps({"tests": self.tests}), encoding="utf-8")
             root = ET.Element("testsuite")
             for name in names:
                 case = ET.SubElement(root, "testcase", name=name)
@@ -577,11 +577,11 @@ class AsanShardTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "unevaluated"):
                 shards.merge(self.root, self.root / "merged.xml")
         self.reports()
-        (self.root / "shard-2/ctest.inventory.json").write_text(json.dumps({"tests": self.tests[:-1]}))
+        (self.root / "shard-2/ctest.inventory.json").write_text(json.dumps({"tests": self.tests[:-1]}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "different CTest inventories"):
             shards.merge(self.root, self.root / "merged.xml")
         self.reports()
-        (self.root / "shard-2/ctest.junit.xml").write_text("broken")
+        (self.root / "shard-2/ctest.junit.xml").write_text("broken", encoding="utf-8")
         with self.assertRaises(ET.ParseError):
             shards.merge(self.root, self.root / "merged.xml")
 

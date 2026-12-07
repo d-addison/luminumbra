@@ -263,7 +263,7 @@ class BackendTests(RuleAssertions, unittest.TestCase):
         with patch.dict(os.environ, {"FIXTURE_TOKEN": TOKEN}):
             self.assertEqual(token_from_source(self.root, {"env": "FIXTURE_TOKEN"}), TOKEN)
         self.assertNotIn(TOKEN.encode(), canonical(self.wire()))
-        (self.root / "token").write_text(TOKEN)
+        (self.root / "token").write_text(TOKEN, encoding="utf-8")
         self.assertEqual(token_from_source(self.root, {"file": "token"}), TOKEN)
 
 
