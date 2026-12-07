@@ -50,14 +50,27 @@ def reference_parts(reference: str) -> tuple[str, ...]:
 def contain_path(root: Path, path: Path) -> Path:
     """Check an enumerated native path without reinterpreting its spelling.
 
-    The caller supplies a path lexically below root. In particular, backslashes
+    Accept the selected root's spelling or its canonical spelling. Preserve the
+    child's components until the link walk: resolving the entire child here
+    would hide a link that leaves the root and then re-enters it. Backslashes
     in POSIX directory entries are literal characters, not reference separators.
     """
-    relative = path.relative_to(root)
-    if ".." in relative.parts:
-        raise ValueError(f"fixture reference escapes root: {relative}")
     selected_root = root.absolute()
     root = root.resolve()
+    supplied = path.absolute()
+    if supplied.is_relative_to(selected_root):
+        relative = supplied.relative_to(selected_root)
+    else:
+        # GetLongPathName expands DOS aliases without following reparse points.
+        # Expand only the existing root prefix, so missing children stay valid.
+        if os.name == "nt" and not supplied.is_relative_to(root):
+            prefix = Path(*supplied.parts[:len(root.parts)])
+            supplied = _windows_long_path(prefix).joinpath(*supplied.parts[len(root.parts):])
+        if not supplied.is_relative_to(root):
+            raise ValueError(f"fixture reference escapes root: {path}")
+        relative = supplied.relative_to(root)
+    if ".." in relative.parts:
+        raise ValueError(f"fixture reference escapes root: {relative}")
     contained = root / relative
     # A final target outside the root refuses without walking its ancestors.
     try:

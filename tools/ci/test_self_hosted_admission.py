@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socket
 import stat
@@ -29,7 +30,9 @@ SPEC.loader.exec_module(ADMISSION)
 
 
 class Channel:
-    family = socket.AF_UNIX
+    # Model the Linux-only supervisor transport even on hosts without AF_UNIX.
+    # launch() separately verifies that unsupported hosts refuse before spawn.
+    family = getattr(socket, "AF_UNIX", 1)
     type = socket.SOCK_STREAM
 
     def __init__(self, data, credentials=(123, 0, 0), chunk=65536):
@@ -51,6 +54,12 @@ class Channel:
 
 
 class AdmissionTests(unittest.TestCase):
+    def test_module_loads_without_unix_socket_support(self):
+        with patch.dict(sys.modules), patch.dict(vars(socket)):
+            vars(socket).pop("AF_UNIX", None)
+            loaded = runpy.run_path(__file__, run_name="admission_transport_probe")
+        self.assertEqual(loaded["Channel"].family, 1)
+
     def setUp(self):
         self.plan = ADMISSION.LaunchPlan(("/host/worker",), 123, 0, 2001, 2001,
                                         "12345678-1234-1234-1234-123456789abc", 7, 2, "true")
@@ -61,6 +70,7 @@ class AdmissionTests(unittest.TestCase):
                                head_revision="b" * 40, ref=f"refs/pull/{self.number}/merge", pull_request=self.number, cancelled=False)
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(ADMISSION.socket, "AF_UNIX", Channel.family, create=True))
         self.stack.enter_context(patch.object(ADMISSION.socket, "SO_PEERCRED", 17, create=True))
 
     def data(self):

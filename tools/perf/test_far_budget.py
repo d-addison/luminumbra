@@ -16,6 +16,7 @@ import render_contract
 import test_render_contract as controls
 from test_perf import far_capture, update_far_summary
 from test_render_contract import budget_artifact
+from test_fixture_hash import directory_link, remove_directory_link
 
 
 def receipt_evidence(root):
@@ -106,6 +107,14 @@ class FarBudgetReceiptTests(unittest.TestCase):
         self.write_index()
         with self.assertRaisesRegex(ValueError, 'source identity'):
             self.qualify()
+
+    def test_source_root_accepts_canonical_spelling_under_selected_alias(self):
+        alias = self.root / 'selected-alias'
+        directory_link(alias, self.root)
+        try:
+            budget.qualify_receipt(self.section, alias, self.approval, self.approval['revision'])
+        finally:
+            remove_directory_link(alias)
 
     def test_missing_budget_evidence_cannot_pass(self):
         for key in ('evidence', 'baseline', 'approval_sha256', 'profile_id', 'limits_sha256', 'baseline_sha256'):
