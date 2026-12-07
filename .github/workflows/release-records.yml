@@ -187,6 +187,10 @@ jobs:
           Set-Alias -Name python -Value $pythonExecutable
           python -I -B tools/ci/windows_runner_preflight.py --lane native
           if ($LASTEXITCODE -ne 0) { throw 'Native prerequisites failed' }
+          # The client refuses to open a world without the runtime asset pack, and the clean
+          # checkout has none.
+          python -I -B tools/assets/acquire.py
+          if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }
           # Use a separate build tree and the real GPU driver on this runner; do not stage Mesa.
           python -I -B tools/ci/rmlui_source.py init --root build/release-records
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
