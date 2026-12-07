@@ -238,7 +238,7 @@ class PathGateTests(unittest.TestCase):
                 "--head-repository", "owner/repo", "--output", str(output),
             ]):
                 self.assertEqual(gate.main(), 0)
-            self.assertEqual(output.read_text(), "needs_server_perf=false\n")
+            self.assertEqual(output.read_text(encoding="utf-8"), "needs_server_perf=false\n")
 
     def test_server_performance_moves_and_deletions_keep_measurements_enabled(self):
         for paths in (["docs/new.md", "src/luminumbra_common/world/deleted.cpp"],
@@ -251,7 +251,7 @@ class PathGateTests(unittest.TestCase):
                     ROOT, "pull_request", "base", "head", "owner/repo", "owner/repo", "devel"))
 
     def test_server_performance_workflow_bootstrap_uses_base_and_validates_outputs(self):
-        workflow = (ROOT / ".github/workflows/performance.yml").read_text()
+        workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         script = run_block(workflow, "Classify server performance paths")
         for content, failed, missing, sensitive, expected in (
                 ("needs_server_perf=false\n", False, False, False, "false"),
@@ -270,12 +270,12 @@ class PathGateTests(unittest.TestCase):
                     "import os, sys\nfrom pathlib import Path\n"
                     "assert sys.argv[1:] == ['classify-performance', '--root', os.environ['GITHUB_WORKSPACE']]\n"
                     + ("raise SystemExit(1)\n" if failed else
-                       "Path(os.environ['GITHUB_OUTPUT']).write_text(" + repr(content) + ")\n"))
+                       "Path(os.environ['GITHUB_OUTPUT']).write_text(" + repr(content) + ", encoding='utf-8')\n"), encoding="utf-8")
                 head = root / "tools/ci/ci_paths.py"
                 head.parent.mkdir(parents=True)
                 marker = root / "head-executed"
-                head.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
-                (root / "classified-perf-paths.txt").write_text("needs_server_perf=false\n")
+                head.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n", encoding="utf-8")
+                (root / "classified-perf-paths.txt").write_text("needs_server_perf=false\n", encoding="utf-8")
                 output = root / "output"
                 fixtures = (
                     'git() { case "$1" in\n'
@@ -294,10 +294,10 @@ class PathGateTests(unittest.TestCase):
                                         env=env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(marker.exists())
-                self.assertEqual(output.read_text(), f"needs_server_perf={expected}\n")
+                self.assertEqual(output.read_text(encoding="utf-8"), f"needs_server_perf={expected}\n")
 
     def test_paired_performance_job_routes_prs_and_preserves_pushes_and_caps(self):
-        workflow = (ROOT / ".github/workflows/performance.yml").read_text()
+        workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         job = workflow.split("  server-smoke-comparison:\n", 1)[1].split("\n  qualification-capture:", 1)[0]
         expression = " ".join(job.split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0].split())
         self.assertIn("name: Server smoke observation / base versus head\n", job)
@@ -466,11 +466,12 @@ class PathGateTests(unittest.TestCase):
                     )
                     base = root / "base.py"
                     base.write_text(
-                        "import os, sys\n"
-                        "assert sys.argv[1:] == ['classify', '--root', os.environ['GITHUB_WORKSPACE']]\n"
-                        "if os.environ['FAKE_FAILED'] == 'true': raise SystemExit(1)\n"
-                        "with open(os.environ['GITHUB_OUTPUT'], 'a') as f:\n"
-                        "    f.write('needs_cpp=false\\nneeds_python=true\\n')\n", encoding="utf-8"
+                        """import os, sys
+assert sys.argv[1:] == ['classify', '--root', os.environ['GITHUB_WORKSPACE']]
+if os.environ['FAKE_FAILED'] == 'true': raise SystemExit(1)
+with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
+    f.write('needs_cpp=false\\nneeds_python=true\\n')
+""", encoding="utf-8"
                     )
                     # A PR tries to exempt itself; executing it would leave a marker.
                     head = root / "tools/ci/ci_paths.py"
@@ -803,7 +804,7 @@ class PathGateTests(unittest.TestCase):
                 "--repository", "owner/repo", "--head-repository", "owner/repo", "--output", str(output),
             ]):
                 self.assertEqual(gate.main(), 0)
-            self.assertIn("needs_heavy=false\n", output.read_text())
+            self.assertIn("needs_heavy=false\n", output.read_text(encoding="utf-8"))
 
     def test_unavailable_or_empty_diff_fails_open(self):
         for error in (OSError("missing git"), subprocess.CalledProcessError(1, "git")):
@@ -1140,15 +1141,16 @@ class PythonTestsRunnerTests(unittest.TestCase):
         # Each script creates its own marker, then waits for the other's. Both can
         # only finish when the two run at the same time.
         template = (
-            "import pathlib, sys, time\n"
-            "root = pathlib.Path(__file__).parent\n"
-            "(root / '{me}.up').write_text('x')\n"
-            "deadline = time.monotonic() + 30\n"
-            "while not (root / '{other}.up').exists():\n"
-            "    if time.monotonic() > deadline:\n"
-            "        print('{me} never saw {other}'); sys.exit(1)\n"
-            "    time.sleep(0.02)\n"
-            "print('{me} saw {other}')\n"
+            """import pathlib, sys, time
+root = pathlib.Path(__file__).parent
+(root / '{me}.up').write_text('x', encoding="utf-8")
+deadline = time.monotonic() + 30
+while not (root / '{other}.up').exists():
+    if time.monotonic() > deadline:
+        print('{me} never saw {other}'); sys.exit(1)
+    time.sleep(0.02)
+print('{me} saw {other}')
+"""
         )
         return [self.script("test_a.py", template.format(me="a", other="b")),
                 self.script("test_b.py", template.format(me="b", other="a"))]
@@ -1249,7 +1251,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
 
     def test_jobs_one_keeps_serial_order(self):
         log = self.root / "order.log"
-        body = "import pathlib\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        body = 'import pathlib\npathlib.Path(r\'{log}\').open(\'a\', encoding="utf-8").write(\'{name}\\n\')\n'
         names = ["test_c.py", "test_a.py", "test_b.py"]
         commands = [self.script(name, body.format(log=log, name=name)) for name in names]
         for extra in ((), ("--jobs", "1")):
@@ -1257,13 +1259,13 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 log.unlink(missing_ok=True)
                 code, out, err = self.run_lane(commands, *extra)
                 self.assertEqual(code, 0, out + err)
-                self.assertEqual(log.read_text().split(), names)
+                self.assertEqual(log.read_text(encoding="utf-8").split(), names)
                 running = [line for line in out.splitlines() if line.startswith("Running:")]
                 self.assertEqual(running, [f"Running: {name}" for name in names])
 
     def test_serial_only_commands_run_after_parallel_batch(self):
         log = self.root / "order.log"
-        body = "import pathlib, time\ntime.sleep({delay})\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        body = 'import pathlib, time\ntime.sleep({delay})\npathlib.Path(r\'{log}\').open(\'a\', encoding="utf-8").write(\'{name}\\n\')\n'
         commands = [self.script("test_first.py", body.format(log=log, name="first", delay=0.3)),
                     self.script("test_solo.py", body.format(log=log, name="solo", delay=0.0)),
                     self.script("test_last.py", body.format(log=log, name="last", delay=0.0))]
@@ -1272,7 +1274,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = gate.run_python_tests(self.root, commands, 3, serial_only=gate.PYTHON_TESTS_SERIAL_ONLY)
         self.assertEqual(code, 0, out.getvalue() + err.getvalue())
-        self.assertEqual(log.read_text().split()[-1], "solo")
+        self.assertEqual(log.read_text(encoding="utf-8").split()[-1], "solo")
 
     def run_interrupted_lane(self, names, serial_only=(), stubborn=(), jobs=2):
         """Run a fake lane whose first batch is interrupted once the first `jobs` tests are active."""

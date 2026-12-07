@@ -184,6 +184,29 @@ jobs:
             build/local-check-contracts/Testing/Temporary
           if-no-files-found: warn
           retention-days: 14
+      - name: Stage jq
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '1.8.1'
+          $asset = 'jq-windows-amd64.exe'
+          $release = "https://github.com/jqlang/jq/releases/download/jq-$version"
+          $jqRoot = Join-Path $env:RUNNER_TEMP 'jq-bin'
+          New-Item -ItemType Directory -Force -Path $jqRoot | Out-Null
+          $pending = Join-Path $jqRoot 'jq.pending'
+          $checksums = Join-Path $jqRoot 'sha256sum.txt'
+          Invoke-WebRequest -Uri "$release/$asset" -OutFile $pending
+          Invoke-WebRequest -Uri "$release/sha256sum.txt" -OutFile $checksums
+          # Match exactly one entry from this pinned release's published manifest.
+          $entries = @(Get-Content -Encoding utf8 $checksums | Where-Object { $_ -match '^[0-9a-f]{64}  jq-windows-amd64\.exe$' })
+          if ($entries.Count -ne 1) { throw 'jq checksum manifest has no unique Windows asset' }
+          $expected = $entries[0].Substring(0, 64)
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $pending).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "jq sha256 mismatch: expected $expected, got $actual" }
+          Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
+          & (Join-Path $jqRoot 'jq.exe') --version
+          $jqRoot >> $env:GITHUB_PATH
       # One Windows shard is enough: the contracts do not depend on the shard's test partition.
       # Shard 2 carries them: with a warm compiler cache its build and test partition is the shorter one.
       - name: Run standalone Python contracts (including CTest-registered suites)
@@ -541,6 +564,7 @@ jobs:
           update: true
           install: >-
             git
+            jq
             mingw-w64-ucrt-x86_64-ccache
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-gcc
