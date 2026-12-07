@@ -17,6 +17,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import refusal_fixtures as fixtures
 import save_receipt
 
@@ -432,10 +434,26 @@ class RefusalFixtureContract(unittest.TestCase):
         with mock.patch.object(fixtures.subprocess, "run", return_value=result) as command:
             self.assertEqual(fixtures.source_revision(self.engine), "b" * 40)
             self.assertEqual(command.call_args.args[0],
-                             ["git", "-C", str(self.engine), "rev-parse", "--verify", "HEAD^{commit}"])
+                             ["git", "-C", str(self.engine), "rev-parse", "--verify", "HEAD^0"])
             result.stdout = b"abbreviated\n"
             with self.assertRaises(fixtures.FixtureError):
                 fixtures.source_revision(self.engine)
+
+    def test_source_revision_survives_msys_commit_peel_expansion(self):
+        self.revision.stop()
+        run_git = fixtures.subprocess.run
+        run_git(["git", "init", "-q", str(self.engine)], check=True, capture_output=True)
+        run_git(["git", "-C", str(self.engine), "-c", "user.name=Fixture",
+                 "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "--allow-empty", "-qm", "fixture"], check=True, capture_output=True)
+        expected = run_git(["git", "-C", str(self.engine), "rev-parse", "HEAD"],
+                           check=True, capture_output=True).stdout.decode("ascii").strip()
+
+        def msys_run(argv, **kwargs):
+            return run_git([arg.replace("^{commit}", "^commit") for arg in argv], **kwargs)
+
+        with mock.patch.object(fixtures.subprocess, "run", side_effect=msys_run):
+            self.assertEqual(fixtures.source_revision(self.engine), expected)
 
 
 class PublicSourceContract(unittest.TestCase):

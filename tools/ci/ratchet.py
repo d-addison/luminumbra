@@ -99,7 +99,8 @@ class Tree:
         if ref is not None:
             if not isinstance(ref, str) or not ref:
                 raise AnalysisError("empty or invalid target reference")
-            self.ref = self.git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
+            # ^0 peels to a commit without braces that MSYS2 can expand in argv.
+            self.ref = self.git("rev-parse", "--verify", "--end-of-options", ref + "^0").strip()
         if self.ref:
             for record in self.git("ls-tree", "-r", "-z", self.ref).split("\0"):
                 if record:

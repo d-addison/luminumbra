@@ -263,7 +263,8 @@ def load_baseline(root: Path, relative: str) -> Counter:
 
 def target_baseline(root: Path, ref: str, relative: str) -> Counter | None:
     """Return the baseline committed at ref, or None when ref predates it."""
-    resolved = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"],
+    # ^0 peels to a commit without braces that MSYS2 can expand in argv.
+    resolved = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref + "^0"],
                               cwd=root, capture_output=True, text=True, check=False)
     if resolved.returncode != 0:
         raise RatchetError(f"unknown target revision: {ref}")
