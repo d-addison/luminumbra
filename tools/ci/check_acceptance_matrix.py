@@ -427,14 +427,27 @@ def _discovery_files(
         base = root / sub
         if not base.is_dir():
             continue
-        for path in base.rglob("*"):
-            is_cmake = cmake and (path.name == "CMakeLists.txt" or path.suffix == ".cmake")
-            is_gtest = gtest and sub == "test" and path.suffix in {".cpp", ".h"}
-            if (is_cmake or is_gtest) and path.is_file():
-                if is_cmake:
-                    cmake_files.add(path)
-                if is_gtest:
-                    gtest_files.append(path)
+        pending = [base]
+        while pending:
+            directory = pending.pop()
+            # Reuse scandir's type data instead of globbing and then statting
+            # every candidate again. Storage is bounded by source-tree entries;
+            # only one directory iterator is open at a time. No identity fields
+            # from DirEntry.stat() are used (they are zero on Windows).
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                        continue
+                    suffix = Path(entry.name).suffix
+                    is_cmake = cmake and (entry.name == "CMakeLists.txt" or suffix == ".cmake")
+                    is_gtest = gtest and sub == "test" and suffix in {".cpp", ".h"}
+                    if (is_cmake or is_gtest) and entry.is_file():
+                        path = Path(entry.path)
+                        if is_cmake:
+                            cmake_files.add(path)
+                        if is_gtest:
+                            gtest_files.append(path)
     return sorted(cmake_files), sorted(gtest_files)
 
 

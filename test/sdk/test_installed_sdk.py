@@ -136,6 +136,18 @@ endif()
                         main_cmake.index("include(cmake/dependencies.cmake)"))
         test_cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("add_test(NAME InstalledSdkPackageContract", test_cmake)
+        expected = [case.id() for case in contract_cases()]
+        selected = [case.id() for partition in range(16) for case in contract_suite(partition)]
+        self.assertCountEqual(selected, expected)
+        self.assertEqual(len(selected), len(set(selected)))
+        for partition in (-1, 16):
+            with self.assertRaises(ValueError):
+                contract_suite(partition)
+        for partition in range(16):
+            name = "InstalledSdkPackageContract" + (str(partition + 1) if partition else "")
+            self.assertIn(f"add_test(NAME {name} COMMAND", test_cmake)
+            self.assertIn(f'"${{CMAKE_SOURCE_DIR}}/test/sdk/test_installed_sdk.py" --contract-partition {partition})', test_cmake)
+
         for target, source, capability in (("abi", "abi.c", "ABI"),
                                             ("modules", "main.cpp", "ModuleContracts")):
             self.assertIn(f"add_library(installed_sdk_{target}_compile OBJECT EXCLUDE_FROM_ALL "
@@ -162,7 +174,7 @@ class EngineVersionContract(unittest.TestCase):
         return dict(re.findall(r'kEngine(\w+)\s*=\s*"([^"\n]*)";',
                                header.read_text(encoding="utf-8")))
 
-    def test_malformed_semver_rejected_before_dependency_configuration(self):
+    def malformed_semver_rejected_before_dependency_configuration(self, batch):
         invalid_versions = ("", "0", "1.2", "1.2.3.4", "v1.2.3", "01.2.3", "1.02.3",
                             "1.2.03", "1.2.3-01", "1.2.3-rc.01", "1.2.3-", "1.2.3+",
                             "1.2.3-rc..1", "1.2.3+build..1", "1.2.3_rc", "1.2.3;other",
@@ -173,6 +185,8 @@ class EngineVersionContract(unittest.TestCase):
             root = Path(temporary)
             source = copy_fixture_source(root)
             for index, version in enumerate(invalid_versions):
+                if index % 16 != batch:
+                    continue
                 (source / "VERSION").write_text(version, encoding="utf-8")
                 for entry in (".", "tools/sdk"):
                     with self.subTest(version=version, entry=entry):
@@ -231,13 +245,18 @@ class EngineVersionContract(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="engine-version-git-") as temporary:
             root = Path(temporary)
             source = root / "producer source"
-            # Reuse local objects only; create no commits and perform no network access.
-            # A shared clone of the whole repository takes longer than one configure
-            # step on a Windows runner.
-            run("git", "clone", "--shared", "--no-checkout", "--no-tags", "--single-branch",
-                "--", str(ROOT), str(source), cwd=root, timeout=300)
+            # Borrow only the object database; no ref enumeration, checkout or
+            # copy of the repository is needed to exercise real tag resolution.
+            source.mkdir()
+            run("git", "init", str(source), cwd=root)
+            objects = Path(run("git", "rev-parse", "--git-path", "objects", cwd=ROOT).stdout.strip())
+            if not objects.is_absolute():
+                objects = ROOT / objects
+            (source / ".git/objects/info/alternates").write_text(objects.resolve().as_posix() + "\n", encoding="utf-8")
+            commit = run("git", "rev-parse", "HEAD", cwd=ROOT).stdout.strip()
+            run("git", "update-ref", "HEAD", commit, cwd=source)
             copy_fixture_source(root)
-            sha = run("git", "rev-parse", "HEAD", cwd=source).stdout.strip()[:12]
+            sha = commit[:12]
             run("git", "-c", "tag.gpgSign=false", "tag", "v9.9.9", cwd=source)
             cases = (("1.2.3", False, "dev", f"1.2.3-dev+{sha}"),
                      ("1.2.3", True, "", "1.2.3"),
@@ -293,8 +312,38 @@ def consume():
         print(result.stdout, end="")
 
 
+# Bound malformed-version work to four configure processes per case, on both
+# the engine and standalone SDK entry points, without dropping any input.
+for _batch in range(16):
+    def _malformed_case(self, batch=_batch):
+        self.malformed_semver_rejected_before_dependency_configuration(batch)
+    setattr(EngineVersionContract, f"test_malformed_semver_batch_{_batch:02d}", _malformed_case)
+
+
+def contract_cases():
+    loader = unittest.TestLoader()
+    return [case for owner in (InstalledSdkPackage, EngineVersionContract)
+            for case in loader.loadTestsFromTestCase(owner)]
+
+
+def contract_suite(partition):
+    if not 0 <= partition < 16:
+        raise ValueError("SDK contract partition must be in [0, 16)")
+    # Git-backed and no-Git version sweeps own entries; never combine their
+    # process startup costs with another configure sweep on a loaded runner.
+    heavy = ("test_tagged_rc_tagged_and_untagged_git_version_strings",
+             "test_untagged_and_no_git_version_strings")
+    cases = contract_cases()
+    if partition >= 14:
+        return unittest.TestSuite(case for case in cases if case._testMethodName == heavy[partition - 14])
+    local = [case for case in cases if case._testMethodName not in heavy]
+    return unittest.TestSuite(local[partition::14])
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--consume"]:
         consume()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--contract-partition":
+        raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(contract_suite(int(sys.argv[2]))).wasSuccessful())
     else:
-        unittest.main()
+        unittest.main(verbosity=2)

@@ -129,7 +129,10 @@ def canonical_file_digest(path: Path, *, reference_root: Path | None = None,
 def fixture_entry_status(root: Path, path: Path):
     """Inspect a contained entry, allowing only missing native placement defaults."""
     contained = contain_path(root, path)
-    parts = path.relative_to(root).parts
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = contained.relative_to(root.resolve()).parts
     # Callers hash either data/common or data. Only the direct per-type
     # placement file is optional; pieces and other tree entries remain required.
     if parts and Path(parts[0]) == Path("common"):
