@@ -1396,7 +1396,8 @@ TEST(CaptureVerdict, IncompleteRunHasNoRecordsAndNamesTheReason) {
             const auto& check = report.at("checks").back();
             EXPECT_EQ(check.at("id"), "run_complete");
             EXPECT_EQ(check.at("status"), "unmeasured");
-            EXPECT_EQ(check.at("detail"), reason.empty() ? "capture metrics unavailable" : reason);
+            EXPECT_EQ(check.at("detail").get<std::string>(),
+                      reason.empty() ? "capture metrics unavailable" : reason);
         }
     }
 }
