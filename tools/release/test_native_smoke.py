@@ -228,7 +228,7 @@ def smoke_record(version=VERSION, commit=COMMIT):
     return report
 
 
-FAKE = r'''
+FAKE = """
 import json, os, signal, sys, time
 from pathlib import Path
 args = sys.argv[1:]
@@ -237,7 +237,7 @@ def arg(key):
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
-config = json.loads(Path(CONFIG_PATH).read_text())
+config = json.loads(Path(CONFIG_PATH).read_text(encoding="utf-8"))
 mode = config.get("mode", "pass")
 if "--version-json" in args:
     if mode == "identity-hang":
@@ -277,7 +277,7 @@ if mode == "partial-shutdown":
 if "--ui-screenshot" in args and mode != "missing-menu":
     dest = Path(arg("--ui-screenshot-dir")) / "ui-main_menu.ppm"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(b"P6\n1 1\n255\nabc")
+    dest.write_bytes(b"P6\\n1 1\\n255\\nabc")
 if "--verdict-out" in args:
     verdict = config["verdict"]
     if mode == "unhealthy-frames":
@@ -312,7 +312,7 @@ if "--persistence-phase" in args:
     elif not (session / "marker.json").is_file():
         sys.exit(8)
     if phase == "load":
-        saved = json.loads((artifact / "persistence-runtime-roundtrip-phase-save.json").read_text())
+        saved = json.loads((artifact / "persistence-runtime-roundtrip-phase-save.json").read_text(encoding="utf-8"))
         assert saved["edited_chunk_ids"] == ["123"]
     data = {"schema": "luminumbra.persistence_runtime_roundtrip_phase.v1", "phase": phase,
             "world_hash": "b" * 16 if mode == "world-mismatch" and phase == "load" else "a" * 16}
@@ -326,7 +326,7 @@ if "--persistence-phase" in args:
     write(dest, data)
     if mode == "partial-phase":
         dest.write_text('{', encoding="utf-8")
-'''
+"""
 
 
 class NativeSmokeTests(unittest.TestCase):
@@ -356,7 +356,7 @@ class NativeSmokeTests(unittest.TestCase):
         self.assertEqual(report["platform"], WINDOWS_PLATFORM)
         self.assertEqual(report["client"]["version"], VERSION)
         for name in gates.SMOKE_STEP_IDS:
-            observation = json.loads((self.out / name / "artifacts" / "argv.json").read_text())
+            observation = json.loads((self.out / name / "artifacts" / "argv.json").read_text(encoding="utf-8"))
             args = observation["argv"]
             for flag in ("--hidden-window", "--no-audio", "--hang-watchdog-seconds",
                          "--runtime-root", "--save-root", "--crash-dir"):
@@ -365,7 +365,7 @@ class NativeSmokeTests(unittest.TestCase):
             self.assertEqual(observation["moon"], "1")
             self.assertIsNone(observation["diagnostics"])
             self.assertIsNone(observation["visual"])
-        args = json.loads((self.out / gates.SMOKE_STEP_IDS[1] / "artifacts/argv.json").read_text())["argv"]
+        args = json.loads((self.out / gates.SMOKE_STEP_IDS[1] / "artifacts/argv.json").read_text(encoding="utf-8"))["argv"]
         for key, expected in (("--timelapse-frames", "97"), ("--timelapse-daystep", str(1 / 96)),
                               ("--timelapse-tod", "0"), ("--timelapse-ticks", "60"),
                               ("--timelapse-weather", "clear"), ("--readiness-timeout", "120")):
