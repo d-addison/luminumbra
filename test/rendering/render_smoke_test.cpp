@@ -11773,6 +11773,8 @@ private:
             *value = state.count;
         } else if (name == GL_PROGRAM_BINARY_FORMATS) {
             ADD_FAILURE() << "Unavailable binary formats must not be queried";
+        } else if (state.original == nullptr) {
+            ADD_FAILURE() << "GLAD glGetIntegerv was not loaded before the capability override";
         } else {
             state.original(name, value);
         }
