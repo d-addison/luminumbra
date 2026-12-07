@@ -117,7 +117,7 @@ def qualify_receipt(section, root, approval, revision):
     if not source_root.is_absolute():
         raise ValueError('far budget source root must identify the original runner directory')
     try:
-        relative = source_root.relative_to(root)
+        relative = fixture_paths.contain_path(root, source_root).relative_to(root.resolve())
     except ValueError as error:
         raise ValueError('far budget source root outside receipt evidence root') from error
     # Preserve lexical spelling for custody and use the shared contained reader

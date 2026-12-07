@@ -470,6 +470,54 @@ class FixtureHashTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_canonical_child_under_selected_root_alias(self):
+        actual, alias = self.root / "actual", self.root / "alias"
+        actual.mkdir()
+        (actual / "table.json").write_bytes(b"{}")
+        directory_link(alias, actual)
+        try:
+            path = (alias / "table.json").resolve()
+            self.assertEqual(fixture_paths.read_bytes(alias, path), b"{}")
+            self.assertIsNotNone(module.fixture_entry_status(alias, path)[1])
+            self.assertEqual(resolve_reference(alias, "missing.json"), actual.resolve() / "missing.json")
+            optional = actual.resolve() / "structures/cabin/placement.json"
+            self.assertEqual(module.fixture_entry_status(alias, optional), (optional, None))
+            with self.assertRaises(FileNotFoundError):
+                module.fixture_entry_status(alias, actual.resolve() / "missing.json")
+            optional.mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                module.fixture_entry_status(alias, optional)
+            outside = self.root / "outside"
+            outside.mkdir()
+            directory_link(actual / "exit", outside)
+            directory_link(outside / "back", actual)
+            try:
+                for path in (actual / "exit/back/table.json", outside / "missing.json"):
+                    with self.subTest(path=path), self.assertRaisesRegex(ValueError, "outside root|escapes root"):
+                        fixture_paths.contain_path(alias, path)
+            finally:
+                remove_directory_link(outside / "back")
+                remove_directory_link(actual / "exit")
+        finally:
+            remove_directory_link(alias)
+
+    def test_windows_child_alias_expands_only_root_prefix(self):
+        actual, alias = self.root / "actual", self.root / "alias"
+        actual.mkdir()
+        actual = actual.resolve()
+        alias = actual.with_name("alias")
+        # Model DOS aliases without Windows drives or symlink privileges.
+        windows_os = types.SimpleNamespace(**(vars(os) | {"name": "nt"}))
+        with mock.patch.object(fixture_paths, "os", windows_os), \
+                mock.patch.object(fixture_paths, "_windows_long_path", return_value=actual) as expand:
+            self.assertEqual(fixture_paths.contain_path(actual, alias / "missing.json"), actual / "missing.json")
+            expand.assert_called_once_with(alias)
+        for prefix in (alias, self.root / "outside"):
+            with self.subTest(prefix=prefix), mock.patch.object(fixture_paths, "os", windows_os), \
+                    mock.patch.object(fixture_paths, "_windows_long_path", return_value=prefix), \
+                    self.assertRaisesRegex(ValueError, "escapes root"):
+                fixture_paths.contain_path(actual, alias / "missing.json")
+
     def test_oversized_hash_inputs_are_admitted_before_any_read(self):
         original = fixture_paths.open_regular
         reads = []

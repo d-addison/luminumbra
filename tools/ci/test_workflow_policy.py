@@ -1966,8 +1966,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "625571491049c6ecaf1cd96d9e6673488f23957c7935891999c44daaee40313f",
-            "windows-ucrt64": "0331d341ce4437220c318a8a6defe25609a3bc6e24ce6bab6f88cff6a91cb5d9",
+            "windows-msvc": "ba611285bd3890229a7c58962cdc833d6223581c3f2a959c2c4e00fd1705d2b1",
+            "windows-ucrt64": "258005b849a2e13a236c058e8add2ff5fb5059b2852fde01c47c2c69ed24df30",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -2410,7 +2410,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         for job_id, profile, title, runner, limit, floor in (
                 ("linux", "gcc", "Linux / GCC", "ubuntu-24.04", "60", "2340"),
                 ("windows-msvc", "msvc", "Windows / MSVC", "${{ fromJSON(inputs.runner) }}", "90", "2320"),
-                ("windows-ucrt64", "ucrt64", "Windows / MSYS2 UCRT64", "${{ fromJSON(inputs.runner) }}", "85", "2320")):
+                ("windows-ucrt64", "ucrt64", "Windows / MSYS2 UCRT64", "${{ fromJSON(inputs.runner) }}", "360", "2320")):
             with self.subTest(job=job_id):
                 producer, aggregate = ci[job_id], ci[job_id + "-result"]
                 self.assertEqual(value(producer, "shard", 8), matrix)
@@ -2576,7 +2576,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         aggregate = next(step for step in steps(blocks["windows-ucrt64-result"])
                          if "name: Require expected producers and route" in step)
         self.assertIn("(" + UCRT_ROUTE + ")", value(aggregate, "CI_ENABLED", 10))
-        self.assertEqual(value(blocks["windows-ucrt64"], "timeout-minutes", 4), "85")
+        self.assertEqual(value(blocks["windows-ucrt64"], "timeout-minutes", 4), "360")
 
     def test_windows_python_selection_is_exact_and_precedes_every_consumer(self):
         ci = native_jobs(self.workflows)
@@ -2605,6 +2605,86 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertEqual(value(producer, "shard", 8),
                                  "${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture "
                                  "&& fromJSON('[0]') || fromJSON('[1,2]') }}")
+
+    def test_windows_test_temp_policy_matches_before_every_test_consumer(self):
+        ci = native_jobs(self.workflows)
+        policies = []
+        for job_id in ("windows-msvc", "windows-ucrt64"):
+            producer = ci[job_id]
+            ordered = steps(producer)
+            policy = next((step for step in ordered
+                           if step.startswith("      - name: Select test temporary directory\n")), None)
+            self.assertIsNotNone(policy, job_id)
+            self.assertEqual(value(policy, "shell", 8), "pwsh")
+            self.assertIsNone(value(policy, "if", 8))
+            self.assertIsNone(value(policy, "continue-on-error", 8))
+            script = value(policy, "run", 8)
+            self.assertIn("$ErrorActionPreference = 'Stop'", script)
+            self.assertIn("[Environment]::GetFolderPath('LocalApplicationData')", script)
+            self.assertIn("Join-Path $localData 'Temp/Luminumbra-tests'", script)
+            self.assertIn("New-Item -ItemType Directory -Force -Path $testTemp", script)
+            self.assertIn("foreach ($variable in 'WINDOWS_TEST_TEMP', 'TMPDIR', 'TMP', 'TEMP')", script)
+            self.assertIn('"$variable=$testTemp" >> $env:GITHUB_ENV', script)
+            policies.append(script)
+            # Set the policy before Bash/MSYS2 starts or any tests execute.
+            consumers = [step for step in ordered if any(fragment in (value(step, "run", 8) or "")
+                         for fragment in ("ctest ", "ci_paths.py python-tests"))
+                         or "uses: msys2/setup-msys2@" in step]
+            self.assertTrue(consumers)
+            for consumer in consumers:
+                self.assertLess(ordered.index(policy), ordered.index(consumer))
+        self.assertEqual(*policies)
+        ucrt_test = next(step for step in steps(ci["windows-ucrt64"])
+                         if step.startswith("      - name: Test\n"))
+        script = value(ucrt_test, "run", 8)
+        rebind = 'export TMPDIR="$WINDOWS_TEST_TEMP" TMP="$WINDOWS_TEST_TEMP" TEMP="$WINDOWS_TEST_TEMP"'
+        guard = ': "${WINDOWS_TEST_TEMP:?missing test temporary directory}"'
+        self.assertIn(guard, script)
+        self.assertIn(rebind, script)
+        self.assertLess(script.index(guard), script.index(rebind))
+        self.assertLess(script.index(rebind), script.index("ctest "))
+        prefix = script.split("# Deploy the staged Mesa3D", 1)[0]
+        for temporary in ("C:/Users/RUNNER~1/AppData/Local/Temp/Luminumbra-tests",
+                          "C:/Users/Runner Account/AppData/Local/Temp/Luminumbra-tests", "", None):
+            with self.subTest(temporary=temporary):
+                environment = dict(os.environ, TMPDIR="D:/msys64/tmp", TMP="D:/msys64/tmp",
+                                   TEMP="D:/msys64/tmp")
+                environment.pop("WINDOWS_TEST_TEMP", None)
+                if temporary is not None:
+                    environment["WINDOWS_TEST_TEMP"] = temporary
+                process = run_bash_script(prefix + 'printf "%s\\n" "$TMPDIR" "$TMP" "$TEMP"',
+                                          env=environment, capture_output=True, text=True,
+                                          timeout=HANG_GUARD_SECONDS)
+                if temporary:
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    self.assertEqual(process.stdout.splitlines(), [
+                        "CTest temporary directory: " + temporary, temporary, temporary, temporary])
+                else:
+                    self.assertNotEqual(process.returncode, 0)
+                    self.assertEqual(process.stdout, "")
+
+    def test_windows_job_caps_cover_measured_shards_without_assuming_temp_speedup(self):
+        ci = native_jobs(self.workflows)
+        # Full MSVC shard: 4151 entries, including serial/slot-reserving tools.
+        msvc_work = 4159.03
+        msvc_elapsed = 1742.69
+        # UCRT ended after 3019 entries. Match names, not compiler-specific indices.
+        matched_msvc, matched_ucrt = 1446.93, 13891.88
+        ratio = matched_ucrt / matched_msvc
+        # Suite ratios for observed suites, aggregate ratio for unseen suites,
+        # project the remaining MSVC entries to 26088.21 seconds of UCRT work.
+        ucrt_work = matched_ucrt + 26088.21
+        for profile, work, serial_reserve, setup in (
+                ("msvc", msvc_work, msvc_elapsed - msvc_work / 4, 18 * 60),
+                ("ucrt64", ucrt_work, (msvc_elapsed - msvc_work / 4) * ratio, 26 * 60)):
+            with self.subTest(profile=profile):
+                # These budgets cover the measured two-shard plan at four workers;
+                # changing either requires new timing evidence and a new budget.
+                self.assertEqual(shards.SHARD_COUNTS[profile], 2)
+                self.assertEqual(shards.PROFILES[profile][1], 4)
+                planned_minutes = (work / 4 + serial_reserve + setup) / 60
+                limit = int(value(ci["windows-" + profile], "timeout-minutes", 4))
+                self.assertGreaterEqual(limit, planned_minutes * 1.15)
 
     def test_windows_cmake_discovery_binds_the_selected_python_on_every_route(self):
         ci = native_jobs(self.workflows)
@@ -5183,6 +5263,24 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
     def setUp(self):
         self.workflow = (ROOT / ".github/workflows/release-records.yml").read_text(encoding="utf-8")
         self.jobs = jobs(self.workflow)
+
+    def test_every_job_that_launches_the_client_acquires_game_assets_first(self):
+        # The client refuses to open a world without the acquired runtime asset pack, and
+        # a clean self-hosted checkout has none: a job that launches it must acquire first.
+        launch = re.compile(r"release_records\.py capture\b|--client\b")
+        launches = 0
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for name, job in jobs(path.read_text(encoding="utf-8")).items():
+                acquired = False
+                for script in workflow_run_scripts(job):
+                    for line in script.splitlines():
+                        if "tools/assets/acquire.py" in line:
+                            acquired = True
+                        elif launch.search(line):
+                            launches += 1
+                            with self.subTest(workflow=path.name, job=name):
+                                self.assertTrue(acquired, "client launched before game asset acquisition: " + line.strip())
+        self.assertGreater(launches, 0)
 
     def test_exact_triggers_and_concurrency(self):
         top = self.workflow.split("\njobs:\n", 1)[0]

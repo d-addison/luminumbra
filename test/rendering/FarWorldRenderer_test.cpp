@@ -3566,15 +3566,18 @@ TEST_F(HandoffAdmissionTest, MetadataAndLateRefusalsRemainAtomicAndRestartable) 
 }
 
 TEST(FarWorldRenderer, BoundedAdmissionIsTypedNotApplicableWithoutSessionOrInLegacy) {
+    // Together these fixed-capacity owners exceed the Windows default thread stack.
     for (const auto mode : {FarWorldMode::Legacy, FarWorldMode::Ladder}) {
-        FarWorldRenderer renderer(mode);
+        const auto renderer_owner = std::make_unique<FarWorldRenderer>(mode);
+        auto& renderer = *renderer_owner;
         EXPECT_EQ(renderer.StartSessionTarget({}, {}, {}, {}, {}, {}),
                   FarHandoffAdmissionStatus::NotApplicable);
         EXPECT_EQ(renderer.PumpAdmission(1).status, FarHandoffAdmissionStatus::NotApplicable);
         EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::NotApplicable);
         EXPECT_EQ(renderer.AdmissionStatus(), FarHandoffAdmissionStatus::NotApplicable);
     }
-    FarWorldHandoffRenderer renderer;
+    const auto handoff_owner = std::make_unique<FarWorldHandoffRenderer>();
+    auto& renderer = *handoff_owner;
     EXPECT_EQ(renderer.StartTarget({}), FarHandoffAdmissionStatus::NotApplicable);
     EXPECT_EQ(renderer.StartSessionTarget({}, {}, {}, {}, {}, {}),
               FarHandoffAdmissionStatus::NotApplicable);
@@ -3933,8 +3936,11 @@ TEST_F(HandoffAdmissionTest, AllocationRefusalOversizeAndReplacementReleasePendi
 }
 
 TEST(FarWorldRenderer, BoundedAdmissionOperationsRequireOwnerThreadWhenUnbound) {
-    FarWorldRenderer renderer;
-    FarWorldHandoffRenderer direct;
+    // Together these fixed-capacity owners exceed the Windows default thread stack.
+    const auto renderer_owner = std::make_unique<FarWorldRenderer>();
+    auto& renderer = *renderer_owner;
+    const auto handoff_owner = std::make_unique<FarWorldHandoffRenderer>();
+    auto& direct = *handoff_owner;
     std::size_t refusals = 0;
     std::thread worker([&] {
         const auto check = [&refusals](const auto& operation) {

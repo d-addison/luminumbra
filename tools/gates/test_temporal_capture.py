@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic manifest-bound temporal measurements; no renderer or dependencies."""
+import ast
 import hashlib
 import copy
 import json
@@ -38,7 +39,7 @@ def synthetic_baseline(seq, kind, evidence=True):
 
 
 class Sequence:
-    def __init__(self, root, count=3, hold=False, width=16, height=8):
+    def __init__(self, root, count=3, hold=False, width=16, height=8, *, write=True):
         self.root, self.count, self.hold = root, count, hold
         self.width, self.height = width, height
         self.path = root / 'sequence.json'
@@ -56,7 +57,8 @@ class Sequence:
                     labels=dict(horizon_crossing=False, cascade_change=False, cloud=False, strike=False),
                     classes={'1': 'static', '2': 'static'},
                     seams={'terrain': dict(id='world-x-0', mask_version='v1', openings_excluded=True)})))
-        self.write()
+        if write:
+            self.write()
 
     def write(self):
         # Fixtures replace only closed files. Completion metadata is always last.
@@ -238,67 +240,74 @@ class TemporalCapture(unittest.TestCase):
         self.seq.write()
         self.assertEqual(self.metric('seam_persistence')['events'][0]['consecutive_affected'], 1)
 
-    def test_flicker_positive_negative_and_recorded_trend(self):
-        seq = Sequence(self.new_root(), 120, True)
-        self.seq = seq
-        for frame in seq.frames:
-            frame['light'] = [.375, .375]
+    def flicker_positive_negative_and_recorded_trend(self, mode):
+        seq = Sequence(self.new_root(), 120, True, write=False)
+        for i, frame in enumerate(seq.frames):
+            if mode == 'alternating':
+                frame['light'] = [.375 + .125 * (i % 2), .375]
+            elif mode == 'trend':
+                frame['light'] = [.375 + i / 128, .375 + i / 128]
+                frame['temporal']['smooth_luminance'] = .375 + i / 128
+            else:
+                frame['light'] = [.375, .375]
         seq.write()
-        record = self.metric('flicker')
+        record = self.metric('flicker', seq.measure())
         self.assertEqual(record['status'], 'advisory')
-        self.assertEqual(record['events'][0]['peak_to_peak'], 0.)
-        for i, frame in enumerate(seq.frames):
-            frame['light'] = [.375 + .125 * (i % 2), .375]
-        seq.write()
-        event = self.metric('flicker')['events'][0]
-        self.assertEqual(event['peak_to_peak'], .125)
-        self.assertEqual(event['alternating_sign_differences'], 118)
-        self.assertEqual(event['p95_amplitude_upper'], .125)
-        for i, frame in enumerate(seq.frames):
-            frame['light'] = [.375 + i / 128, .375 + i / 128]
-            frame['temporal']['smooth_luminance'] = .375 + i / 128
-        seq.write()
-        self.assertAlmostEqual(self.metric('flicker')['events'][0]['peak_to_peak'], 0.)
+        event = record['events'][0]
+        if mode == 'alternating':
+            self.assertEqual(event['peak_to_peak'], .125)
+            self.assertEqual(event['alternating_sign_differences'], 118)
+            self.assertEqual(event['p95_amplitude_upper'], .125)
+        elif mode == 'steady':
+            self.assertEqual(event['peak_to_peak'], 0.)
+        else:
+            self.assertAlmostEqual(event['peak_to_peak'], 0.)
 
     def new_root(self):
         path = self.root / ('sequence-' + str(len(list(self.root.iterdir()))))
         path.mkdir()
         return path
 
-    def test_flicker_insufficient_samples_pixels_coverage_and_steady_window(self):
-        for count, width, height in ((29, 16, 8), (120, 8, 4)):
-            with self.subTest(count=count, width=width):
-                seq = Sequence(self.new_root(), count, True, width, height)
-                self.assertEqual(self.metric('flicker', seq.measure())['status'], 'ineligible')
-        seq = Sequence(self.new_root(), 120, True)
+    def test_flicker_insufficient_samples(self):
+        seq = Sequence(self.new_root(), 29, True)
+        self.assertEqual(self.metric('flicker', seq.measure())['status'], 'ineligible')
+
+    def test_flicker_insufficient_pixels(self):
+        seq = Sequence(self.new_root(), 120, True, 8, 4)
+        self.assertEqual(self.metric('flicker', seq.measure())['status'], 'ineligible')
+
+    def test_flicker_nonsteady_window(self):
+        seq = Sequence(self.new_root(), 120, True, write=False)
         seq.frames[60]['temporal']['steady_light'] = False
         seq.write()
         self.assertEqual(self.metric('flicker', seq.measure())['status'], 'ineligible')
+
+    def test_flicker_coverage_and_retained_preview_bound(self):
         # Isolate the 1% condition from the 64-pixel condition without allocating
         # large full-resolution fixtures: feed bounded decoded summaries publicly.
         fn = C['flicker']
         key = ((0, 0, 0), 'res/a.glb', 1, 1, 'terrain')
-        current = dict(channel='lighting', temporal=seq.frames[0]['temporal'],
+        current = dict(channel='lighting', temporal=self.seq.frames[0]['temporal'],
             rects=[(0, 0, 100, 100)], groups=[{key: dict(classification='static', count=64,
             rgb=[.25]*3, lod=0, ownership=3)}])
-        state, record = {}, C['result']('flicker', seq.regions[0])
+        state, record = {}, C['result']('flicker', self.seq.regions[0])
         for i in range(120):
             fn(state, current, dict(kind=1, tick=100, control=1, hold_frame=i, index=i),
-               seq.regions[0], 0, record)
+               self.seq.regions[0], 0, record)
         self.assertEqual(record['status'], 'ineligible')
         current['rects'] = [(0, 0, 80, 80)]
         current['preview_payloads'] = [dict(current=dict(pixels='unselected-image-payload'))]
-        state, record = {}, C['result']('flicker', seq.regions[0])
+        state, record = {}, C['result']('flicker', self.seq.regions[0])
         for i in range(120):
             fn(state, current, dict(kind=1, tick=100, control=1, hold_frame=i, index=i),
-               seq.regions[0], 0, record)
+               self.seq.regions[0], 0, record)
             if i == 118:
                 self.assertNotIn('unselected-image-payload', repr(state))
         self.assertEqual(record['status'], 'advisory')
         self.assertEqual(record['coverage'], .01)
 
     def test_flicker_thirty_usable_samples_and_missing_final_surface(self):
-        seq = Sequence(self.new_root(), 120, True)
+        seq = Sequence(self.new_root(), 120, True, write=False)
         for frame in seq.frames[30:]:
             frame['mask'] = False
         seq.write()
@@ -374,7 +383,7 @@ class TemporalCapture(unittest.TestCase):
                 frame['temporal']['seams']['terrain'] = value
             seq.write()
             self.assertEqual(self.metric('seam_persistence', seq.measure())['status'], 'ineligible')
-        seq = Sequence(self.new_root(), 120, True)
+        seq = Sequence(self.new_root(), 120, True, write=False)
         for frame in seq.frames:
             frame['temporal'].pop('smooth_exposure')
         seq.write()
@@ -472,7 +481,7 @@ class TemporalCapture(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.seq.measure()
 
-    def test_budget_checks_and_ambiguous_producer_refusal(self):
+    def test_staging_and_producer_roi_budgets(self):
         meta = dict(width=16384, height=1024)
         with self.assertRaisesRegex(ValueError, 'staging budget'):
             C['frame_data'](meta, {}, {}, {}, {}, self.seq.regions)
@@ -482,12 +491,15 @@ class TemporalCapture(unittest.TestCase):
         hist = C['Histogram']()
         hist.add(2.)
         self.assertEqual(hist.values()['p99_upper'], 2.)
+
+    def test_flicker_window_sample_budget(self):
         with mock.patch.dict(C['flicker'].__globals__, MAX_WINDOW_SAMPLES=1):
             seq = Sequence(self.new_root(), 120, True)
             with self.assertRaisesRegex(ValueError, 'window producer sample budget'):
                 seq.measure()
 
-        seq = Sequence(self.new_root(), 120, True)
+    def test_flicker_steady_window_track_budget(self):
+        seq = Sequence(self.new_root(), 120, True, write=False)
         seq.frames[1]['producer_offset'] = 1
         seq.write()
         with mock.patch.dict(C['frame_data'].__globals__, MAX_GROUPS=2):
@@ -602,6 +614,23 @@ class TemporalCapture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'plan strike'):
             seq.measure()
 
+    def test_temporal_cli_calls_have_deadlines(self):
+        for path in (Path(__file__), PATH.with_name('test_temporal_montages.py')):
+            tree = ast.parse(path.read_text(encoding='utf-8'))
+            for call in ast.walk(tree):
+                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and isinstance(call.func.value, ast.Name)
+                        and call.func.value.id == 'subprocess' and call.func.attr == 'run'):
+                    with self.subTest(file=path.name, line=call.lineno):
+                        self.assertTrue(any(key.arg == 'timeout' for key in call.keywords))
+
+    def test_fixture_can_defer_payload_writes(self):
+        root = self.new_root()
+        seq = Sequence(root, write=False)
+        self.assertEqual(list(root.iterdir()), [])
+        seq.write()
+        self.assertEqual(seq.measure()['status'], 'advisory')
+
     def test_registered_in_all_consumers(self):
         root = PATH.resolve().parents[2]
         paths = runpy.run_path(str(root / 'tools/ci/ci_paths.py'))
@@ -610,38 +639,55 @@ class TemporalCapture(unittest.TestCase):
             self.assertTrue(paths['needs_python'](path))
         self.assertIn('tools/gates/check-temporal-capture.py', paths['CI_ENTRYPOINTS'])
         self.assertIn('tools/gates/test_temporal_capture.py', (root / 'test/CMakeLists.txt').read_text(encoding='utf-8'))
+        expected = [case.id() for case in contract_cases()]
+        selected = [case.id() for partition in range(40) for case in contract_suite(partition)]
+        self.assertCountEqual(selected, expected)
+        self.assertEqual(len(selected), len(set(selected)))
+        for partition in (-1, 40):
+            with self.assertRaises(ValueError):
+                contract_suite(partition)
+        test_cmake = (root / 'test/CMakeLists.txt').read_text(encoding='utf-8')
+        for partition in range(40):
+            name = "TemporalCapturePython" + (str(partition + 1) if partition else "")
+            self.assertIn(f"add_test(NAME {name} COMMAND", test_cmake)
+            self.assertIn(f'"${{CMAKE_SOURCE_DIR}}/tools/gates/test_temporal_capture.py" --contract-partition {partition})', test_cmake)
 
-    def test_qualified_synthetic_one_frame_defects_and_repeat_determinism(self):
-        for kind in C['METRICS']:
-            with self.subTest(metric=kind):
-                seq = Sequence(self.new_root(), 120 if kind == 'flicker' else 3, kind == 'flicker')
-                synthetic_baseline(seq, kind)
-                good = self.metric(kind, seq.measure())
-                self.assertEqual((good['status'], good['qualification'], good['outcome']),
-                                 ('qualified', 'qualified', 'pass'))
-                index = 60 if seq.hold else 1
-                seq.frames[index]['color' if kind == 'seam_persistence' else 'light'][0] = 1.
-                seq.write()
-                first = seq.measure()
-                self.assertEqual(first, seq.measure())
-                record = self.metric(kind, first)
-                self.assertEqual((record['status'], record['qualification'], record['outcome']),
-                                 ('qualified', 'qualified', 'fail'))
-                self.assertEqual(first['status'], 'fail')
-                self.assertEqual(record['baseline_version'], 'fixture-v1')
-                if kind == 'flicker':
-                    self.assertEqual(record['events'][0]['frame_index'], 60)
-                    original_validate, calls = D['validate'], []
-                    def change_before_selected_read(*args, **kwargs):
-                        calls.append(args[0])
-                        if len(calls) == seq.count + 1:
-                            path = Path(str(args[0])[:-len(D['SUFFIX'])] + '.lighting.pfm')
-                            path.write_bytes(b'partial selected frame')
-                        return original_validate(*args, **kwargs)
-                    with mock.patch.dict(D, validate=change_before_selected_read):
-                        with self.assertRaises(ValueError):
-                            seq.measure()
-                    self.assertEqual(len(calls), seq.count + 1)
+    def qualified_synthetic_one_frame_defects_and_repeat_determinism(self, kind):
+        seq = Sequence(self.new_root(), 120 if kind == 'flicker' else 3, kind == 'flicker', write=False)
+        synthetic_baseline(seq, kind)
+        good = self.metric(kind, seq.measure())
+        self.assertEqual((good['status'], good['qualification'], good['outcome']),
+                         ('qualified', 'qualified', 'pass'))
+        index = 60 if seq.hold else 1
+        seq.frames[index]['color' if kind == 'seam_persistence' else 'light'][0] = 1.
+        seq.write()
+        first = seq.measure()
+        self.assertEqual(first, seq.measure())
+        record = self.metric(kind, first)
+        self.assertEqual((record['status'], record['qualification'], record['outcome']),
+                         ('qualified', 'qualified', 'fail'))
+        self.assertEqual(first['status'], 'fail')
+        self.assertEqual(record['baseline_version'], 'fixture-v1')
+        if kind == 'flicker':
+            self.assertEqual(record['events'][0]['frame_index'], 60)
+
+    def test_changed_selected_flicker_preview_refuses(self):
+        seq = Sequence(self.new_root(), 120, True, write=False)
+        for frame in seq.frames:
+            frame['temporal']['backend'] = 'fixture'
+        seq.frames[60]['light'][0] = 1.
+        synthetic_baseline(seq, 'flicker')
+        original_validate, calls = D['validate'], []
+        def change_before_selected_read(*args, **kwargs):
+            calls.append(args[0])
+            if len(calls) == seq.count + 1:
+                path = Path(str(args[0])[:-len(D['SUFFIX'])] + '.lighting.pfm')
+                path.write_bytes(b'partial selected frame')
+            return original_validate(*args, **kwargs)
+        with mock.patch.dict(D, validate=change_before_selected_read):
+            with self.assertRaises(ValueError):
+                seq.measure()
+        self.assertEqual(len(calls), seq.count + 1)
 
     def test_qualification_context_and_advisory_transitions(self):
         entry = synthetic_baseline(self.seq, 'delta', False)
@@ -684,7 +730,7 @@ class TemporalCapture(unittest.TestCase):
         self.assertIsNone(record['values'])
         self.assertEqual(record['events'], [])
         process = subprocess.run([sys.executable, '-I', '-B', str(PATH), str(self.seq.path),
-                                  '--rois', str(self.seq.rois)], capture_output=True, text=True)
+                                  '--rois', str(self.seq.rois)], capture_output=True, text=True, timeout=20)
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertEqual(json.loads(process.stdout)['status'], 'fail')
         seq = Sequence(self.new_root(), 4)
@@ -820,5 +866,28 @@ class TemporalCapture(unittest.TestCase):
             self.seq.measure()
 
 
+for _mode in ('steady', 'alternating', 'trend'):
+    def _flicker_case(self, mode=_mode):
+        self.flicker_positive_negative_and_recorded_trend(mode)
+    setattr(TemporalCapture, 'test_flicker_' + _mode, _flicker_case)
+
+for _kind in C['METRICS']:
+    def _qualified_case(self, kind=_kind):
+        self.qualified_synthetic_one_frame_defects_and_repeat_determinism(kind)
+    setattr(TemporalCapture, 'test_qualified_repeat_' + _kind, _qualified_case)
+
+
+def contract_cases():
+    return list(unittest.TestLoader().loadTestsFromTestCase(TemporalCapture))
+
+
+def contract_suite(partition):
+    if not 0 <= partition < 40:
+        raise ValueError("temporal contract partition must be in [0, 40)")
+    return unittest.TestSuite(contract_cases()[partition::40])
+
+
 if __name__ == '__main__':
-    unittest.main()
+    if len(sys.argv) == 3 and sys.argv[1] == '--contract-partition':
+        raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(contract_suite(int(sys.argv[2]))).wasSuccessful())
+    unittest.main(verbosity=2)

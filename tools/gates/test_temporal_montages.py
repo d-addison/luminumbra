@@ -120,7 +120,7 @@ class TemporalMontages(unittest.TestCase):
             self.build()
         self.output.unlink()
         process = subprocess.run([sys.executable, '-I', '-B', str(HERE / 'build-visual-sweep-montages.py'),
-            '--temporal', str(self.seq.path), '--output', str(self.output)], capture_output=True, text=True)
+            '--temporal', str(self.seq.path), '--output', str(self.output)], capture_output=True, text=True, timeout=20)
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertIn('full / delta / advisory', self.output.read_text(encoding='utf-8'))
         self.output.unlink()
@@ -129,7 +129,7 @@ class TemporalMontages(unittest.TestCase):
         self.seq.write()
         process = subprocess.run([sys.executable, '-I', '-B', str(HERE / 'build-visual-sweep-montages.py'),
             '--temporal', str(self.seq.path), '--rois', str(self.seq.rois), '--output', str(self.output)],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=20)
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertTrue(self.output.exists())
         self.output.unlink()
