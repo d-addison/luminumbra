@@ -2,6 +2,7 @@
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/persistence/RecoveryDurability.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
+#include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -3261,6 +3262,130 @@ TEST(SaveTransaction, TornJournalTailsRestoreCompletedOwnershipAndAllowTheNextSa
     }
 }
 
+TEST(SaveTransaction, RecoveryDetachesInitialControlWithoutChangingNeutralAliases) {
+    for (const unsigned aliases : {1u, 2u}) {
+        SCOPED_TRACE(aliases);
+        const TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        const auto control = journal_directory(save.path()) / "txn.json";
+        if (aliases == 2)
+            Put(control, Get(control) + "{\"record\":"); // An unpublished, partial record tail.
+        const auto original = Get(control);
+        // Model interruption after linking the initial header, before its
+        // unrecorded root staging name is retired. Extra neutral links must
+        // remain untouched too; none belongs to the journal inventory.
+        for (unsigned alias = 0; alias < aliases; ++alias)
+            fs::create_hard_link(control, save.path() / ("neutral.tmp." + std::to_string(alias)));
+        std::vector<std::string> errors;
+        ASSERT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::RolledBack)
+            << (errors.empty() ? "" : errors.front());
+        for (unsigned alias = 0; alias < aliases; ++alias) {
+            const auto neutral = save.path() / ("neutral.tmp." + std::to_string(alias));
+            EXPECT_EQ(Get(neutral), original);
+            EXPECT_EQ(fs::hard_link_count(neutral), aliases - alias);
+            ASSERT_TRUE(fs::remove(neutral));
+            // Removing one name changes the count of the remaining aliases.
+            if (alias + 1 < aliases) {
+                EXPECT_EQ(
+                    fs::hard_link_count(save.path() / ("neutral.tmp." + std::to_string(alias + 1))),
+                    aliases - alias - 1);
+            }
+        }
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+        transaction.abort(nullptr);
+        ASSERT_TRUE(CommitOnce(save.path(), 3, {{"world_info.json", "next"}}));
+    }
+}
+
+TEST(SaveTransaction, InitialControlDetachmentRefusesAChangedOrMissingJournalName) {
+    for (const bool replaced : {false, true}) {
+        SCOPED_TRACE(replaced);
+        const TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        static fs::path control, displaced;
+        static bool replace = false;
+        static bool fired = false;
+        control = journal_directory(save.path()) / "txn.json";
+        displaced = save.path() / "displaced-control";
+        replace = replaced;
+        fired = false;
+        const auto original = Get(control);
+        const auto neutral = save.path() / "neutral.tmp.header";
+        fs::create_hard_link(control, neutral);
+        std::vector<std::string> errors;
+        {
+            HookGuard hook(+[](const char* step, const fs::path&) {
+                if (fired || std::string_view(step) != "crash-staging-written")
+                    return;
+                fired = true;
+                fs::rename(control, displaced);
+                if (replace)
+                    Put(control, "foreign control");
+            });
+            EXPECT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::Failed);
+        }
+        ASSERT_TRUE(fired);
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(Get(neutral), original);
+        EXPECT_EQ(Get(displaced), original);
+        if (replaced) {
+            EXPECT_EQ(Get(control), "foreign control");
+        } else {
+            EXPECT_FALSE(fs::exists(control));
+        }
+        EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+        transaction.abort(nullptr);
+    }
+}
+
+TEST(SaveTransaction, InitialControlDetachmentCanRetryEveryPortableDiskBoundary) {
+    for (const std::string_view boundary :
+         {"crash-staging-written", "crash-artifact-removed", "before-replace", "after-replace"}) {
+        SCOPED_TRACE(boundary);
+        const TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        const auto control = journal_directory(save.path()) / "txn.json";
+        const auto original = Get(control);
+        const auto neutral = save.path() / "neutral.tmp.header";
+        fs::create_hard_link(control, neutral);
+        static std::string_view selected;
+        static bool fired = false;
+        selected = boundary;
+        fired = false;
+        std::vector<std::string> errors;
+        {
+            HookGuard hook(+[](const char* step, const fs::path&) {
+                if (!fired && std::string_view(step) == selected) {
+                    fired = true;
+                    throw std::runtime_error("interrupted initial control detachment");
+                }
+            });
+            EXPECT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::Failed);
+        }
+        ASSERT_TRUE(fired);
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(Get(neutral), original);
+        const auto retained = UnregisteredStaging(save.path());
+        errors.clear();
+        const auto expected = boundary == "crash-artifact-removed" || boundary == "before-replace"
+                                  ? RecoveryOutcome::DiscardedStale
+                                  : RecoveryOutcome::RolledBack;
+        ASSERT_EQ(recover_pending_journal(save.path(), &errors), expected)
+            << (errors.empty() ? "" : errors.front());
+        EXPECT_EQ(RecoveredCommittedTree(save.path(), retained), baseline);
+        transaction.abort(nullptr);
+    }
+}
+
 TEST(SaveTransaction, RecoveryRetiresTheRecordedPublicationAliasAndRefusesForeignLinks) {
     for (const bool foreign : {false, true}) {
         SCOPED_TRACE(foreign);
@@ -6476,7 +6601,15 @@ TEST(SaveTransaction, SnapshotInputsDistinguishMissingInvalidAndOversized) {
     std::vector<std::string> errors;
     ASSERT_TRUE(read_snapshot_index(save.path(), index, &errors));
     EXPECT_FALSE(snapshot_index_exists(save.path()));
+    {
+        std::uint64_t links = 0;
+        EXPECT_FALSE(SavedInputFile(path).link_count(links));
+    }
     fs::create_directory(path);
+    {
+        std::uint64_t links = 0;
+        EXPECT_FALSE(SavedInputFile(path).link_count(links));
+    }
     EXPECT_TRUE(snapshot_index_exists(save.path()));
     EXPECT_FALSE(read_snapshot_index(save.path(), index, &errors));
     std::uint64_t bytes = 0;

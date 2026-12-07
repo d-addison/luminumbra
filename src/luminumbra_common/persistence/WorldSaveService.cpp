@@ -324,8 +324,12 @@ SavedInputFile::SavedInputFile(const std::filesystem::path& path, LeafSymlinks l
     const DWORD flags = leaf_symlinks == LeafSymlinks::Refuse
                             ? FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
                             : FILE_FLAG_BACKUP_SEMANTICS;
+    std::error_code path_error;
+    const auto native = Filesystem::NativeFilePath(path, path_error);
+    if (path_error)
+        return;
     m_handle = ::CreateFileW(
-        path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
+        native.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
     if (m_handle == INVALID_HANDLE_VALUE) {
         const DWORD error = ::GetLastError();
         m_missing = error == ERROR_FILE_NOT_FOUND ||
@@ -600,7 +604,7 @@ struct FileIdentity {
 bool ReadFileIdentity(const std::filesystem::path& path, FileIdentity& identity) {
     // Inspect the leaf entry itself; parent symlinks still resolve normally.
 #if defined(_WIN32)
-    const HANDLE handle = ::CreateFileW(path.c_str(),
+    const HANDLE handle = ::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
                                         FILE_READ_ATTRIBUTES,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                         nullptr,
@@ -912,6 +916,9 @@ public:
 
     void open(Mode mode) {
 #if defined(_WIN32)
+        const auto native = Filesystem::NativeFilePath(m_path, m_open_error);
+        if (m_open_error)
+            return;
         const DWORD access = mode == Mode::Directory ? FILE_READ_ATTRIBUTES
                              : mode == Mode::Create || mode == Mode::Complete
                                  ? GENERIC_READ | GENERIC_WRITE
@@ -922,7 +929,7 @@ public:
                               : mode == Mode::Create || mode == Mode::Directory
                                   ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
                                   : FILE_SHARE_READ | FILE_SHARE_DELETE;
-        m_handle = ::CreateFileW(m_path.c_str(),
+        m_handle = ::CreateFileW(native.c_str(),
                                  access,
                                  sharing,
                                  nullptr,
@@ -931,12 +938,18 @@ public:
                                      (mode == Mode::Create ? FILE_FLAG_WRITE_THROUGH : 0) |
                                      FILE_FLAG_BACKUP_SEMANTICS,
                                  nullptr);
+        m_open_error =
+            m_handle == INVALID_HANDLE_VALUE
+                ? std::error_code(static_cast<int>(::GetLastError()), std::system_category())
+                : std::error_code{};
 #else
         const int flags = mode == Mode::Create ? O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC
                           : mode == Mode::Directory
                               ? O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
                               : O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
         m_descriptor = ::open(m_path.c_str(), flags, 0666);
+        m_open_error =
+            m_descriptor < 0 ? std::error_code(errno, std::generic_category()) : std::error_code{};
 #endif
     }
     StagingFile(const StagingFile&) = delete;
@@ -1077,7 +1090,9 @@ public:
         if (!matches_name())
             return refuse("staging reservation name no longer matches retained identity", errors);
 #if defined(_WIN32)
-        if (!::MoveFileExW(m_path.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        if (!::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),
+                           Filesystem::NativeFilePath(destination).c_str(),
+                           MOVEFILE_WRITE_THROUGH)) {
             const DWORD error = ::GetLastError();
             occupied = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
             return refuse("cannot exclusively promote staging reservation", errors);
@@ -1146,7 +1161,7 @@ public:
         // conflicts even when that handle itself grants FILE_SHARE_DELETE.
         // Sidecars need read access but are never replacement payloads.
         m_handle =
-            ::CreateFileW(m_path.c_str(),
+            ::CreateFileW(Filesystem::NativeFilePath(m_path).c_str(),
                           access == RetainedAccess::Read ? GENERIC_READ : FILE_READ_ATTRIBUTES,
                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           nullptr,
@@ -1273,7 +1288,7 @@ public:
         // Reopen only for delete access, verify against the retained identity,
         // then disposition targets that handle even if the name is substituted.
         const HANDLE retiring =
-            ::CreateFileW(m_path.c_str(),
+            ::CreateFileW(Filesystem::NativeFilePath(m_path).c_str(),
                           DELETE | FILE_READ_ATTRIBUTES,
                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           nullptr,
@@ -1306,7 +1321,8 @@ public:
     }
 
     bool publish_bound(const std::filesystem::path& destination,
-                       const BoundPublicationStage* stage = nullptr) {
+                       const BoundPublicationStage* stage = nullptr,
+                       std::string* failure = nullptr) {
         try {
 #if defined(_WIN32)
             // Exclusive publication reopens the named source without delete sharing.
@@ -1318,7 +1334,9 @@ public:
             CreatedWorldArtifacts::publish_bound_file(m_path, destination, m_descriptor, stage);
 #endif
             return true;
-        } catch (const std::exception&) {
+        } catch (const std::exception& error) {
+            if (failure)
+                *failure = error.what();
             return false;
         }
     }
@@ -1337,7 +1355,7 @@ public:
                     !identity(held, directory, std::numeric_limits<unsigned>::max()))
                     return false;
                 const HANDLE retiring =
-                    ::CreateFileW(m_path.c_str(),
+                    ::CreateFileW(Filesystem::NativeFilePath(m_path).c_str(),
                                   FILE_READ_ATTRIBUTES | DELETE,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   nullptr,
@@ -1376,7 +1394,9 @@ public:
     }
 
     bool refuse(const char* reason, std::vector<std::string>* errors) const {
-        AddError(errors, std::string(reason) + ": " + Filesystem::GenericUtf8PathString(m_path));
+        AddError(errors,
+                 std::string(reason) + ": " + Filesystem::GenericUtf8PathString(m_path) +
+                     (m_open_error ? ": " + m_open_error.message() : ""));
         return false;
     }
 
@@ -1398,6 +1418,7 @@ private:
     }
 
     std::filesystem::path m_path;
+    std::error_code m_open_error;
     CreatedWorldArtifacts* m_artifacts = nullptr;
 #if defined(_WIN32)
     HANDLE m_handle = INVALID_HANDLE_VALUE;
@@ -1556,7 +1577,7 @@ bool StagingPathMissing(const std::filesystem::path& staging) {
         return false;
     };
 #if defined(_WIN32)
-    const HANDLE leaf = ::CreateFileW(staging.c_str(),
+    const HANDLE leaf = ::CreateFileW(Filesystem::NativeFilePath(staging).c_str(),
                                       FILE_READ_ATTRIBUTES,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                       nullptr,
@@ -1932,8 +1953,11 @@ bool PublishProtectedMember(const std::filesystem::path& temp,
         }
         report_snapshot_step("after-retire", destination);
     }
-    if (!source.publish_bound(destination, source_stage)) {
-        AddError(errors, "cannot exclusively publish protected snapshot member");
+    std::string failure;
+    if (!source.publish_bound(destination, source_stage, &failure)) {
+        AddError(errors,
+                 "cannot exclusively publish protected snapshot member: " +
+                     Filesystem::GenericUtf8PathString(destination) + ": " + failure);
         return false;
     }
     return !source_stage ||
@@ -1963,7 +1987,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         out_temp = NextRegionTempPath(staging);
         if (artifacts)
             artifacts->reserve_file(out_temp);
-        file = ::CreateFileW(out_temp.c_str(),
+        file = ::CreateFileW(Filesystem::NativeFilePath(out_temp).c_str(),
                              GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                              artifacts ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE : 0,
                              nullptr,
@@ -2100,14 +2124,16 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
             retained_payload->retain_publication_identity();
         return PublishProtectedMember(temp, destination, expected, incoming, errors);
     }
-    const DWORD attributes = ::GetFileAttributesW(destination.c_str());
+    const DWORD attributes = ::GetFileAttributesW(Filesystem::NativeFilePath(destination).c_str());
     if (attributes != INVALID_FILE_ATTRIBUTES || !durable_namespace) {
         if (retained_payload && durable_namespace)
             retained_payload->retain_publication_identity();
         // Payload and transaction undo bytes are flushed before publication.
         // ReplaceFileW does not support write-through; use the supported same-volume move.
         const DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-        if (::MoveFileExW(temp.c_str(), destination.c_str(), flags))
+        if (::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),
+                          Filesystem::NativeFilePath(destination).c_str(),
+                          flags))
             return true;
         const DWORD error = ::GetLastError();
         AddError(errors,
@@ -2129,7 +2155,7 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
     // while keeping the retained publication identity.
     if (retained_payload)
         retained_payload->retain_publication_identity();
-    auto file = ::CreateFileW(temp.c_str(),
+    auto file = ::CreateFileW(Filesystem::NativeFilePath(temp).c_str(),
                               GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
                               FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr,
@@ -2736,7 +2762,7 @@ public:
 #if defined(_WIN32)
         // Keep the created destination link bound; rollback targets its handle, never a
         // replacement file found by looking up the destination a second time.
-        m_handle = ::CreateFileW(m_temp.c_str(),
+        m_handle = ::CreateFileW(Filesystem::NativeFilePath(m_temp).c_str(),
                                  GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  nullptr,
@@ -7548,7 +7574,7 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
     // Fixed 64 KiB tail buffer; both existing bytes and appends share the 16 MiB bound.
     std::array<char, 65536> tail{};
 #if defined(_WIN32)
-    const HANDLE file = ::CreateFileW(path.c_str(),
+    const HANDLE file = ::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
                                       GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                                       FILE_SHARE_READ,
                                       nullptr,
@@ -7847,7 +7873,7 @@ bool WorldSaveService::retain_owned_directory(const std::filesystem::path& sourc
         return false;
 #if defined(_WIN32)
     const auto open_directory = [](const std::filesystem::path& path, DWORD access) {
-        return ::CreateFileW(path.c_str(),
+        return ::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
                              access | FILE_READ_ATTRIBUTES,
                              FILE_SHARE_READ | FILE_SHARE_WRITE,
                              nullptr,
@@ -8685,7 +8711,7 @@ struct ReplayPairReadGuard::State {
         directory = Filesystem::AbsolutePath(replay).parent_path();
 #if defined(_WIN32)
         const Detail::WindowsPublicationHandle parent(
-            ::CreateFileW(directory.c_str(),
+            ::CreateFileW(Filesystem::NativeFilePath(directory).c_str(),
                           FILE_READ_ATTRIBUTES,
                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           nullptr,
@@ -9336,7 +9362,7 @@ void RequireCommittedAuthority(const std::filesystem::path& root, AuthorityReadB
 std::array<std::uint64_t, 3> AuthorityRootIdentity(const std::filesystem::path& path) {
     std::array<std::uint64_t, 3> identity{};
 #if defined(_WIN32)
-    const auto file = ::CreateFileW(path.c_str(),
+    const auto file = ::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
                                     FILE_READ_ATTRIBUTES,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     nullptr,

@@ -54,7 +54,11 @@ ReplacementSafeInputFile::operator=(ReplacementSafeInputFile&& other) noexcept {
 bool ReplacementSafeInputFile::open(const std::filesystem::path& path) {
     close();
 #if defined(_WIN32) && !defined(__CYGWIN__)
-    const HANDLE handle = CreateFileW(path.c_str(),
+    std::error_code path_error;
+    const auto native = NativeFilePath(path, path_error);
+    if (path_error)
+        return false;
+    const HANDLE handle = CreateFileW(native.c_str(),
                                       GENERIC_READ,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                       nullptr,
@@ -181,6 +185,11 @@ std::filesystem::path NormalizeUncPath(const std::filesystem::path& path, std::e
     }
     std::wstring normalized;
     for (;;) {
+        // Native path buffers include a terminator and never exceed 32768 units.
+        if (capacity > 32768) {
+            error = std::make_error_code(std::errc::filename_too_long);
+            return {};
+        }
         normalized.resize(capacity);
         const DWORD length = GetFullPathNameW(path.c_str(), capacity, normalized.data(), nullptr);
         if (length == 0) {
@@ -260,8 +269,11 @@ std::filesystem::path LongNamePath(const std::filesystem::path& path, std::error
     std::array<wchar_t, 32768> buffer{};
     while (!ancestor.empty()) {
         ++LongNameExpansionCountStorage();
+        const auto native = NativeFilePath(ancestor, error);
+        if (error)
+            return {};
         const DWORD length =
-            GetLongPathNameW(ancestor.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()));
+            GetLongPathNameW(native.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()));
         if (length > 0 && length < buffer.size()) {
             const auto expanded = OrdinaryWindowsPath(std::wstring(buffer.data(), length));
             if (!suffix.empty()) {
@@ -320,22 +332,9 @@ bool PathSpellingEqual(const std::filesystem::path& left, const std::filesystem:
 
 std::filesystem::path CanonicalPath(const std::filesystem::path& path, std::error_code& error) {
 #if defined(_WIN32) && !defined(__CYGWIN__)
-    if (path.empty()) {
-        error = std::make_error_code(std::errc::no_such_file_or_directory);
-        return {};
-    }
-    if (path.native().size() > 32767) {
-        error = std::make_error_code(std::errc::filename_too_long);
-        return {};
-    }
-    auto absolute = AbsolutePath(path, error);
+    const auto absolute = NativeFilePath(path, error);
     if (error)
         return {};
-    absolute.make_preferred();
-    if (absolute.native().size() > 32767) {
-        error = std::make_error_code(std::errc::filename_too_long);
-        return {};
-    }
     const auto handle = CreateFileW(absolute.c_str(),
                                     FILE_READ_ATTRIBUTES,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -353,6 +352,59 @@ std::filesystem::path CanonicalPath(const std::filesystem::path& path, std::erro
 #else
     return std::filesystem::canonical(path, error);
 #endif
+}
+
+std::filesystem::path NativeFilePath(const std::filesystem::path& path, std::error_code& error) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    if (path.empty()) {
+        error = std::make_error_code(std::errc::no_such_file_or_directory);
+        return {};
+    }
+    if (path.native().find(L'\0') != std::wstring::npos) {
+        error = std::make_error_code(std::errc::invalid_argument);
+        return {};
+    }
+    // Extended Win32 names, including the terminating null, fit in 32768 units.
+    if (path.native().size() > 32767) {
+        error = std::make_error_code(std::errc::filename_too_long);
+        return {};
+    }
+    // Handle-resolved names and volume device names already have native syntax;
+    // in particular a volume handle name intentionally lacks its trailing slash.
+    error.clear();
+    auto absolute = path.native().starts_with(LR"(\\?\)") || path.native().starts_with(LR"(\\.\)")
+                        ? path
+                        : NormalizeUncPath(path, error);
+    if (error)
+        return {};
+    absolute.make_preferred();
+    auto name = absolute.native();
+    const bool native_prefix = name.starts_with(LR"(\\?\)") || name.starts_with(LR"(\\.\)");
+    const std::size_t prefix = native_prefix ? 0u : name.starts_with(LR"(\\)") ? 6u : 4u;
+    if (name.size() > 32767 - prefix) {
+        error = std::make_error_code(std::errc::filename_too_long);
+        return {};
+    }
+    if (!native_prefix) {
+        if (name.starts_with(LR"(\\)"))
+            name = LR"(\\?\UNC\)" + name.substr(2);
+        else
+            name = LR"(\\?\)" + name;
+    }
+    error.clear();
+    return std::filesystem::path(std::move(name));
+#else
+    error.clear();
+    return path;
+#endif
+}
+
+std::filesystem::path NativeFilePath(const std::filesystem::path& path) {
+    std::error_code error;
+    auto native = NativeFilePath(path, error);
+    if (error)
+        throw std::filesystem::filesystem_error("prepare native file path", path, error);
+    return native;
 }
 
 std::filesystem::path CanonicalPath(const std::filesystem::path& path) {
@@ -382,7 +434,10 @@ std::filesystem::path WeaklyCanonicalPath(const std::filesystem::path& path,
     std::filesystem::path suffix;
     // Each failed lookup removes one component. Win32 paths are bounded to 32767 characters.
     while (!ancestor.empty()) {
-        const auto handle = CreateFileW(ancestor.c_str(),
+        const auto native = NativeFilePath(ancestor, error);
+        if (error)
+            return {};
+        const auto handle = CreateFileW(native.c_str(),
                                         FILE_READ_ATTRIBUTES,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                         nullptr,
@@ -620,7 +675,7 @@ struct VerifiedFileInput::State {
         if (path.native().size() > 32767)
             throw std::runtime_error("workload path exceeds bounds");
 #if defined(_WIN32) && !defined(__CYGWIN__)
-        handle_ = CreateFileW(path.c_str(),
+        handle_ = CreateFileW(NativeFilePath(path).c_str(),
                               GENERIC_READ,
                               FILE_SHARE_READ,
                               nullptr,

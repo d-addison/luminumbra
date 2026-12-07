@@ -95,6 +95,68 @@ void CreateDirectoryAlias(const fs::path& alias, const fs::path& target) {
 }
 } // namespace
 
+TEST(FilesystemPath, NativeFilePathsPreserveLocationsAndBoundInvalidWindowsNames) {
+    const InputFileRoot root;
+    const auto file = root.path / "file";
+    std::ofstream(file, std::ios::binary) << "content";
+    for (const fs::path& input : {file, root.path / "." / "file", fs::path(".")}) {
+        auto error = std::make_error_code(std::errc::permission_denied);
+        const auto native = paths::NativeFilePath(input, error);
+        ASSERT_FALSE(error);
+        EXPECT_TRUE(fs::equivalent(native, input));
+        EXPECT_EQ(paths::NativeFilePath(native), native);
+        error = std::make_error_code(std::errc::permission_denied);
+        EXPECT_EQ(paths::NativeFilePath(native, error), native);
+        EXPECT_FALSE(error);
+    }
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    for (const fs::path& input : {fs::path{},
+                                  fs::path(std::wstring(32768, L'x')),
+                                  fs::path(L"C:\\" + std::wstring(32761, L'x')),
+                                  fs::path(LR"(\\server\share\)" + std::wstring(32750, L'x')),
+                                  fs::path(std::wstring(L"file\0suffix", 11))}) {
+        std::error_code error;
+        EXPECT_TRUE(paths::NativeFilePath(input, error).empty());
+        EXPECT_TRUE(error);
+        EXPECT_THROW(paths::NativeFilePath(input), fs::filesystem_error);
+    }
+    for (const auto* input : {LR"(C:\missing\file)",
+                              LR"(\\server\share\missing)",
+                              LR"(\\?\C:\missing\file)",
+                              LR"(\\.\C:\missing\file)"}) {
+        const auto native = paths::NativeFilePath(input).native();
+        EXPECT_TRUE(native.starts_with(LR"(\\?\)") || native.starts_with(LR"(\\.\)"));
+        EXPECT_EQ(paths::NativeFilePath(native).native(), native);
+    }
+#endif
+}
+
+TEST(FilesystemPath, NativeReadersAndCanonicalizationAcceptLongPaths) {
+    const InputFileRoot root;
+    auto directory = paths::CanonicalPath(root.path) / "literal~directory";
+    for (unsigned component = 0; component < 3; ++component)
+        directory /= std::string(96, static_cast<char>('a' + component));
+    ASSERT_TRUE(fs::create_directories(paths::NativeFilePath(directory)));
+    const auto file = directory / "file";
+    {
+        std::ofstream output(paths::NativeFilePath(file), std::ios::binary);
+        output << "content";
+        output.close();
+        ASSERT_TRUE(output.good());
+    }
+    paths::ReplacementSafeInputFile input;
+    ASSERT_TRUE(input.open(file));
+    char bytes[7]{};
+    ASSERT_TRUE(input.read(bytes, sizeof(bytes)));
+    EXPECT_EQ(std::string(bytes, sizeof(bytes)), "content");
+    const paths::VerifiedFileInput verified(file);
+    EXPECT_TRUE(paths::PathSpellingEqual(verified.resolved_path(), paths::CanonicalPath(file)));
+    std::error_code error;
+    const auto expanded = paths::LongNamePath(file, error);
+    EXPECT_FALSE(error);
+    EXPECT_TRUE(paths::PathSpellingEqual(expanded, paths::CanonicalPath(file)));
+}
+
 TEST(FilesystemPath, CanonicalPathRequiresExistingComponentsAndReportsFilesystemErrors) {
     const InputFileRoot root;
     const auto file = root.path / "file";
@@ -104,9 +166,7 @@ TEST(FilesystemPath, CanonicalPathRequiresExistingComponentsAndReportsFilesystem
                                   root.path / "missing/child",
                                   file / "child",
                                   root.path / std::string(32768, 'x')}) {
-        std::error_code standard_error;
-        EXPECT_TRUE(fs::canonical(input, standard_error).empty());
-        EXPECT_TRUE(standard_error);
+        SCOPED_TRACE(input);
         std::error_code error;
         EXPECT_TRUE(paths::CanonicalPath(input, error).empty());
         EXPECT_TRUE(error);
@@ -125,7 +185,8 @@ TEST(FilesystemPath, CanonicalPathRequiresExistingComponentsAndReportsFilesystem
 TEST(FilesystemPath, CanonicalPathResolvesDirectoryAliasesAndRefusesTheirMissingSuffixes) {
     const InputFileRoot root;
     const auto target = root.path / "long directory name";
-    const auto alias = root.path / "LONGDI~1";
+    // LONGDI~1 may already name the target on volumes with 8.3 generation.
+    const auto alias = root.path / "directory-alias";
     ASSERT_TRUE(fs::create_directory(target));
     ASSERT_NO_FATAL_FAILURE(CreateDirectoryAlias(alias, target));
     std::ofstream(target / "file", std::ios::binary) << "content";

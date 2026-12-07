@@ -604,7 +604,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("::FlushFileBuffers(m_handle)", publish)
         journal = compact_cpp((ROOT / "src/luminumbra_common/persistence/CreatedWorldArtifacts.h")
                               .read_text(encoding="utf-8"))
-        self.assertIn("::CreateHardLinkW(bound_destination.c_str(),original_name.c_str(),nullptr)",
+        self.assertIn("::CreateHardLinkW(Filesystem::NativeFilePath(bound_destination).c_str(),Filesystem::NativeFilePath(original_name).c_str(),nullptr)",
                       journal)
         self.assertIn("link->ReplaceIfExists=FALSE", journal)
         self.assertIn("WindowsVacantPublicationNameError(bound_destination)", journal)
@@ -908,7 +908,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         missing = service[service.index("boolStagingPathMissing("):
                           service.index("boolReclaimOrphanedLedgerStaging(")]
         windows, posix = missing.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
-        self.assertIn('constHANDLEleaf=::CreateFileW(staging.c_str(),FILE_READ_ATTRIBUTES,'
+        self.assertIn('constHANDLEleaf=::CreateFileW(Filesystem::NativeFilePath(staging).c_str(),FILE_READ_ATTRIBUTES,'
                       'FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,'
                       'FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);', windows)
         ordered = ('if(leaf!=INVALID_HANDLE_VALUE){', 'if(!::CloseHandle(leaf))',
@@ -975,7 +975,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                               .read_text(encoding="utf-8"))
         finish = service[service.index("boolfinish_write("):service.index("boolread_record(")]
         ordered = ("identity(before)", "::CloseHandle(m_handle)",
-                   "m_handle=INVALID_HANDLE_VALUE", "::CreateFileW(m_path.c_str(),",
+                   "m_handle=INVALID_HANDLE_VALUE", "::CreateFileW(Filesystem::NativeFilePath(m_path).c_str(),",
                    "access==RetainedAccess::Read?GENERIC_READ:FILE_READ_ATTRIBUTES",
                    "FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE", "identity(after)")
         positions = [finish.index(value) for value in ordered]
@@ -997,9 +997,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         publication = service.split("boolReplaceRegionFileAtomically(", 2)[1]
         self.assertIn("constDWORDflags=MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH;", publication)
         ordered = ("if(artifacts){artifacts->publish_file(temp,destination);returntrue;}",
-                   "::MoveFileExW(temp.c_str(),destination.c_str(),flags)", "constDWORDattributes_error=::GetLastError()",
+                   "::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),flags)", "constDWORDattributes_error=::GetLastError()",
                    "if(retained_payload)retained_payload->retain_publication_identity();",
-                   "autofile=::CreateFileW(temp.c_str(),",
+                   "autofile=::CreateFileW(Filesystem::NativeFilePath(temp).c_str(),",
                    "Detail::WindowsPublishWithoutReplacement(")
         positions = []
         offset = 0
@@ -1007,7 +1007,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             position = publication.index(value, offset)
             positions.append(position)
             offset = position + len(value)
-        replacement = publication.index("::MoveFileExW(temp.c_str(),destination.c_str(),flags)")
+        replacement = publication.index("::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),flags)")
         self.assertIn("if(retained_payload)retained_payload->retain_publication_identity();",
                       publication[:replacement])
         self.assertEqual(positions, sorted(positions))
@@ -1056,7 +1056,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         promotion = service[service.index("boolpromote_seed("):
                             service.index("booltruncate_payload(")]
         windows, posix = promotion.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
-        self.assertIn("::MoveFileExW(m_path.c_str(),destination.c_str(),MOVEFILE_WRITE_THROUGH)", windows)
+        self.assertIn("::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),Filesystem::NativeFilePath(destination).c_str(),MOVEFILE_WRITE_THROUGH)", windows)
         self.assertNotIn("MOVEFILE_REPLACE_EXISTING", windows)
         self.assertIn("occupied=error==ERROR_FILE_EXISTS||error==ERROR_ALREADY_EXISTS;", windows)
         self.assertEqual(posix.count("occupied=errno==EEXIST;"), 3)

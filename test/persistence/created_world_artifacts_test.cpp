@@ -16,6 +16,7 @@
 #include <system_error>
 #include <vector>
 
+#include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/persistence/ExclusiveRename.h"
 
@@ -313,21 +314,28 @@ void ReplacePublicationParent() {
         throw std::runtime_error("Could not create publication parent replacement.");
 }
 
+bool SameDirectory(const std::filesystem::path& left, const std::filesystem::path& right) {
+    std::error_code error;
+    const auto first = Luminumbra::Filesystem::CanonicalPath(left, error);
+    if (error)
+        return false;
+    const auto second = Luminumbra::Filesystem::CanonicalPath(right, error);
+    return !error && Luminumbra::Filesystem::PathSpellingEqual(first, second);
+}
+
+bool SameLocation(const std::filesystem::path& left, const std::filesystem::path& right) {
+    // Resolve only the parents: the leaf is deliberately absent at several
+    // publication boundaries. Native handle paths can have an extended prefix,
+    // backslashes and long ancestors even when the armed path uses 8.3 names.
+    return Luminumbra::Filesystem::PathSpellingEqual(left.filename(), right.filename()) &&
+           SameDirectory(left.has_parent_path() ? left.parent_path() : ".",
+                         right.has_parent_path() ? right.parent_path() : ".");
+}
+
 bool BeforePublish(const std::filesystem::path& source, const std::filesystem::path& destination) {
     auto* active = Active();
-    if (!active || active->fired)
+    if (!active || active->fired || !SameLocation(active->target, destination))
         return true;
-    if (active->target != destination) {
-        // Normalized handle paths use long names and the extended prefix;
-        // fixtures also exercise 8.3 ancestors. Compare the containing object,
-        // while keeping the destination leaf comparison exact.
-        std::error_code error;
-        if (active->target.filename() != destination.filename() ||
-            !std::filesystem::equivalent(
-                active->target.parent_path(), destination.parent_path(), error) ||
-            error)
-            return true;
-    }
     if (active->boundary == Boundary::BeforePublication)
         Replace(*active);
     if (active->boundary == Boundary::PublicationLinkedOccupant ||
@@ -587,13 +595,14 @@ bool IsTarget(HANDLE file) {
         return false;
     // Scope handle-only faults to the armed object, including long/8.3 aliases.
     // Parent validation must not consume a fault intended for a new file.
-    const auto target = ::CreateFileW(active->target.c_str(),
-                                      FILE_READ_ATTRIBUTES,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                      nullptr,
-                                      OPEN_EXISTING,
-                                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                                      nullptr);
+    const auto target =
+        ::CreateFileW(Luminumbra::Filesystem::NativeFilePath(active->target).c_str(),
+                      FILE_READ_ATTRIBUTES,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr,
+                      OPEN_EXISTING,
+                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                      nullptr);
     if (target == INVALID_HANDLE_VALUE)
         return false;
     BY_HANDLE_FILE_INFORMATION expected{};
@@ -655,12 +664,7 @@ HANDLE WINAPI Open(LPCWSTR path,
         return INVALID_HANDLE_VALUE;
     }
     const std::filesystem::path opened(path);
-    std::error_code parent_error;
-    const bool destination = active && active->target.filename() == opened.filename() &&
-                             std::filesystem::equivalent(active->target.parent_path(),
-                                                         opened.parent_path(),
-                                                         parent_error) &&
-                             !parent_error;
+    const bool destination = active && SameLocation(active->target, opened);
     if (destination && access == FILE_READ_ATTRIBUTES &&
         flags == (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)) {
         if (Fail(Boundary::PublicationDestinationDenied)) {
@@ -702,12 +706,12 @@ HANDLE WINAPI Open(LPCWSTR path,
         ::SetLastError(ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
     }
-    if (active && active->target.parent_path() == path && (share & FILE_SHARE_DELETE) == 0 &&
-        Fail(Boundary::PublicationParentDenied)) {
+    if (active && SameDirectory(active->target.parent_path(), opened) &&
+        (share & FILE_SHARE_DELETE) == 0 && Fail(Boundary::PublicationParentDenied)) {
         ::SetLastError(ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
     }
-    if (active && !active->fired && (access & DELETE) != 0 && active->target != path) {
+    if (active && !active->fired && (access & DELETE) != 0 && !destination) {
         // Exercise an alias already present when the source is bound as well
         // as the separate late alias created immediately before publication.
         if (active->boundary == Boundary::PublicationSourceMissing ||
@@ -720,16 +724,16 @@ HANDLE WINAPI Open(LPCWSTR path,
             return INVALID_HANDLE_VALUE;
         }
     }
-    if (active && active->target == path && disposition == CREATE_NEW &&
-        Fail(Boundary::FileCreationDenied)) {
+    if (destination && disposition == CREATE_NEW && Fail(Boundary::FileCreationDenied)) {
         ::SetLastError(ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
     }
     if (active && !active->fired && active->boundary == Boundary::BeforeIdentification &&
-        active->target == path)
+        destination)
         Replace(*active);
     if (active && !active->fired && active->boundary == Boundary::BeforePublication &&
-        (access & FILE_ADD_SUBDIRECTORY) != 0 && active->target.parent_path() == path)
+        (access & FILE_ADD_SUBDIRECTORY) != 0 &&
+        SameDirectory(active->target.parent_path(), opened))
         Replace(*active);
     return ::CreateFileW(path, access, share, security, disposition, flags, template_file);
 }
@@ -839,11 +843,11 @@ int Retain(int file, int command, int minimum) {
 
 int Inspect(const char* path, struct stat* info) {
     auto* active = Active();
-    if (active && !active->fired && active->target == path &&
+    if (active && !active->fired && SameLocation(active->target, path) &&
         active->boundary == Boundary::BeforeIdentification)
         Replace(*active);
     const int result = ::lstat(path, info);
-    if (result == 0 && active && !active->fired && active->target == path &&
+    if (result == 0 && active && !active->fired && SameLocation(active->target, path) &&
         active->boundary == Boundary::AfterValidation && ++active->inspections == 2)
         Replace(*active);
     return result;
@@ -933,7 +937,7 @@ int Restore(int from, const char* source, int to, const char* destination) {
     const auto result =
         Luminumbra::Persistence::Detail::RenameWithoutReplacement(from, source, to, destination);
     if (result == 0 && active && !active->fired && active->boundary == Boundary::AfterCreation &&
-        active->target == resolved_destination) {
+        SameLocation(active->target, resolved_destination)) {
         active->fired = true;
         std::filesystem::rename(active->target, active->moved);
     }
@@ -1011,7 +1015,7 @@ protected:
         if (boundary == NativeRace::Boundary::AfterValidation ||
             boundary == NativeRace::Boundary::AfterBinding) {
             const auto file =
-                ::CreateFileW(target.c_str(),
+                ::CreateFileW(Luminumbra::Filesystem::NativeFilePath(target).c_str(),
                               FILE_READ_ATTRIBUTES,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr,
