@@ -109,7 +109,7 @@ class PrefabPublication(unittest.TestCase):
         self.asset["profile"] = PROFILE
         atomic_json(self.project / "asset.json", self.asset)
         (self.project / "triangle.glb").write_bytes(encode_glb(document, binary))
-        return self.open(encoding="utf-8")
+        return self.open()
 
     def compile_part(self, job_id, source, output, arguments):
         if output.suffix == ".lmesh":
