@@ -1,0 +1,2 @@
+# Hosted Python-contract check only; the job is cancelled after the contracts step.
+^GitArgvBraceContract$
