@@ -38,7 +38,7 @@ def main():
     sys.path.insert(0, str(args.service))
     from luminumbra_author.prefab import encode_glb
 
-    toolchain = json.loads(args.toolchain.read_text())
+    toolchain = json.loads(args.toolchain.read_text(encoding="utf-8"))
     inputs = {"consumer": sha(args.consumer), "service": sha(args.service),
               "toolchain_manifest": sha(args.toolchain), "fixture": sha(fixture_dir / "prefab_fixture.py")}
     for name, digest in toolchain["files"].items():
@@ -49,7 +49,7 @@ def main():
               "engine_rendered": False, "checks": [], "commands": [], "passed": False}
 
     def save():
-        (args.output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
+        (args.output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def check(name, condition):
         report["checks"].append({"name": name, "passed": bool(condition)})
@@ -64,7 +64,7 @@ def main():
                                 capture_output=True, text=True, timeout=120)
         index = len(report["commands"])
         log = args.output / f"command-{index}.log"
-        log.write_text(result.stdout + result.stderr)
+        log.write_text(result.stdout + result.stderr, encoding="utf-8")
         report["commands"].append({"argv": [str(x) for x in command],
                                    "exit_code": result.returncode, "log_sha256": sha(log),
                                    "windows_command_line": windows_command_line})
@@ -79,10 +79,10 @@ def main():
         sidecar = {"schema": "luminumbra.authoring.asset.v1", "profile": "glb-static-prefab-v1",
                    "asset_id": "fixture.prefab", "revision": revision, "source": "prefab.glb",
                    "dependencies": [], "exporter": {"id": "fixture.prefab.v1", "sha256": inputs["fixture"]}}
-        (project / "asset.json").write_text(json.dumps(sidecar))
+        (project / "asset.json").write_text(json.dumps(sidecar), encoding="utf-8")
         run([sys.executable, args.service, "--project", project, "--toolchain", args.toolchain,
              "build", "asset.json", "--revision", str(revision)])
-        pointer = json.loads((project / ".luminumbra-author/current.json").read_text())
+        pointer = json.loads((project / ".luminumbra-author/current.json").read_text(encoding="utf-8"))
         directory = project / ".luminumbra-author/generations" / pointer["job_id"]
         return directory
 
@@ -95,7 +95,7 @@ def main():
     first = build(1)
     first_pin = sha(first / "manifest.json")
     initial = json.loads(inspect(first).stdout)
-    (args.output / "first-instance.json").write_text(json.dumps(initial, indent=2) + "\n")
+    (args.output / "first-instance.json").write_text(json.dumps(initial, indent=2) + "\n", encoding="utf-8")
     nodes = {node["id"]: node for node in initial["nodes"]}
     check("actual registry preserves node IDs and hierarchy", set(nodes) ==
           {"fixture.root", "fixture.first", "fixture.second"} and
@@ -107,7 +107,7 @@ def main():
     check("instances share two compiled primitive bindings", nodes["fixture.first"]["mesh"] ==
           nodes["fixture.second"]["mesh"] == "fixture.mesh" and len(initial["meshes"]) == 2 and
           len(nodes["fixture.first"]["draws"]) == len(nodes["fixture.second"]["draws"]) == 2)
-    descriptor = json.loads((first / "prefab.json").read_text())
+    descriptor = json.loads((first / "prefab.json").read_text(encoding="utf-8"))
     check("all exact authored material and texture bindings survive", initial["materials"] == descriptor["materials"])
     check("headless inspection refuses to claim renderer qualification", initial["renderer_qualified"] is False)
     if args.windows_junction:
@@ -144,7 +144,7 @@ def main():
           updated_nodes["fixture.first"]["world_matrix"][12:15] == [115, 202, 303])
     retained = json.loads(inspect(first, manifest_pin=first_pin).stdout)
     check("explicit original generation ignores changed current pointer", retained == initial)
-    manifest = json.loads((second / "manifest.json").read_text())
+    manifest = json.loads((second / "manifest.json").read_text(encoding="utf-8"))
     mesh_name = next(name for name in manifest["outputs"] if name.endswith(".lmesh"))
     with (second / mesh_name).open("r+b") as stream:
         stream.seek(28)

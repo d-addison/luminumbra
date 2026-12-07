@@ -43,16 +43,16 @@ def main():
                 assert result.returncode == 0, command
 
         systems["sim"]["active_regions"] = {"enabled": True}
-        systems_path.write_text(json.dumps(systems))
+        systems_path.write_text(json.dumps(systems), encoding="utf-8")
         # Playback requires a final checkpoint (one every 30 ticks).
         run("--record", recording, "--ticks", "30")
         assert companion.is_file()
-        assert len(json.loads(companion.read_text())["ticks"]) == 30
+        assert len(json.loads(companion.read_text(encoding="utf-8"))["ticks"]) == 30
         enabled_bytes = recording.read_bytes()
         run("--replay", recording)
 
         systems["sim"]["active_regions"] = {"enabled": False}
-        systems_path.write_text(json.dumps(systems))
+        systems_path.write_text(json.dumps(systems), encoding="utf-8")
         run("--record", recording, "--ticks", "30")
         assert recording.read_bytes() != enabled_bytes
         assert not companion.exists(), "disabled recording retained enabled companion"
@@ -61,9 +61,9 @@ def main():
         # A nonempty directory fails removal even when run as root; no chmod or
         # filesystem timing assumptions are needed to exercise the error path.
         companion.mkdir()
-        (companion / "keep").write_text("unrelated file")
+        (companion / "keep").write_text("unrelated file", encoding="utf-8")
         run("--record", recording, "--ticks", "1", failure=True)
-        assert (companion / "keep").read_text() == "unrelated file"
+        assert (companion / "keep").read_text(encoding="utf-8") == "unrelated file"
     print("Enabled/disabled replay overwrite and failed removal: PASS")
 
 
