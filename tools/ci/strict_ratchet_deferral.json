@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "90fbb6461666f43e937beb4a45a3be83a98463a99dda483327ba35b447a3f260",
+  "reason": "TemporalAudit.h changes only the type of one private member (TemporalAuditSequence::refusal_ from std::string_view to an owned std::string), and only TemporalAudit.cpp reads or writes it. Every translation unit that transitively includes TemporalAudit.h is selected, which is 132 compiler-unit pairs; their code is unchanged. Remove this file once the change has landed."
+}
