@@ -46,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           echo 'proceed=false' >> "$GITHUB_OUTPUT"
-          remote=$(git ls-remote origin refs/heads/main)
+          remote=$(git ls-remote origin refs/heads/main | awk '$2 == "refs/heads/main" {print $1}')
           if test "${remote%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
             echo 'Main moved beyond the qualified commit; a newer promotion restarts release records.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -367,7 +367,7 @@ jobs:
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]] || { echo 'Unexpected release version.' >&2; exit 1; }
           BRANCH="release-records/v$VERSION"
-          remote=$(git ls-remote origin refs/heads/main)
+          remote=$(git ls-remote origin refs/heads/main | awk '$2 == "refs/heads/main" {print $1}')
           if test "${remote%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
             echo 'Main moved beyond the qualified commit; no records pull request will be opened.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -375,7 +375,7 @@ jobs:
           open_records_pr() {
             # Recheck immediately before opening; a later promotion starts its own run.
             local latest
-            latest=$(git ls-remote origin refs/heads/main)
+            latest=$(git ls-remote origin refs/heads/main | awk '$2 == "refs/heads/main" {print $1}')
             if test "${latest%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
               echo 'Main moved before opening the pull request; stopping.' >> "$GITHUB_STEP_SUMMARY"
               exit 0
@@ -433,7 +433,7 @@ jobs:
           git commit -m "Record native release gates for v$VERSION"
           python3 -I -B tools/release/release_records.py guard --repo-root . --version "$VERSION" --base "$QUALIFIED_COMMIT" --head "$(git rev-parse HEAD)"
           # Recheck immediately before publishing; a later promotion starts its own run.
-          remote=$(git ls-remote origin refs/heads/main)
+          remote=$(git ls-remote origin refs/heads/main | awk '$2 == "refs/heads/main" {print $1}')
           if test "${remote%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
             echo 'Main moved before publication; no records pull request will be opened.' >> "$GITHUB_STEP_SUMMARY"
             exit 0

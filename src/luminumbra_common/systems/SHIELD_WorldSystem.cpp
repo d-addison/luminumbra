@@ -1,4 +1,5 @@
 #include "SHIELD_WorldSystem.h"
+#include "../core/Environment.h"
 #include "../core/FilesystemPath.h"
 #include "../core/IntegerPrimitives.h"
 #include "../core/JobWatchdog.h" // opt-in named-phase wedge reporter for unbounded waits
@@ -5530,9 +5531,10 @@ bool SHIELD_WorldSystem::TryCompleteBootWaterSettle(entt::registry& registry,
                                                     std::uint64_t skipped) {
     // Test-only control, deliberately absent from configuration/session identity.
     // Only the complete value "1" forces the reference path (including a safe "0").
-    const char* force_full = std::getenv("LUMINUMBRA_TEST_FORCE_FULL_BOOT_WATER_SETTLE");
-    if ((force_full && std::strcmp(force_full, "1") == 0) || skipped == 0 || skipped > 240 ||
-        !m_water_system || m_durable_read_failed || anchors != m_last_anchor_positions ||
+    const std::optional<std::string> force_full =
+        Core::ReadEnvironment("LUMINUMBRA_TEST_FORCE_FULL_BOOT_WATER_SETTLE");
+    if ((force_full && *force_full == "1") || skipped == 0 || skipped > 240 || !m_water_system ||
+        m_durable_read_failed || anchors != m_last_anchor_positions ||
         m_dirty_generation != m_last_serviced_generation || !m_last_pass_drained ||
         m_streaming_state.chunks.size() != m_last_chunk_count ||
         (physics_system && m_collision_pass_dirty) || generation_batch_outstanding() ||
