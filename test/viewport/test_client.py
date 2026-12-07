@@ -67,7 +67,7 @@ def running(pid):
         finally:
             kernel.CloseHandle(handle)
     proc = Path('/proc') / str(pid) / 'stat'
-    if proc.exists() and proc.read_text().split(') ')[1].startswith('Z '):
+    if proc.exists() and proc.read_text(encoding="utf-8").split(') ')[1].startswith('Z '):
         return False
     try:
         os.kill(pid, 0)
@@ -208,11 +208,11 @@ class ClientTests(unittest.TestCase):
             'source_commit': 'a'*40, 'source_dirty': False, 'source_input_sha256': self.files[installation.SOURCE_INPUTS],
             'executable_sha256': sha(self.host), 'module_sha256': sha(self.module),
             'resources': {Path(name).name: self.files[name] for name in installation.SHADERS}}
-        self.native_receipt.write_text(json.dumps(native))
+        self.native_receipt.write_text(json.dumps(native), encoding="utf-8")
         qualification = {key: native[key] for key in ('source_commit', 'source_dirty', 'source_input_sha256')}
         qualification.update(passed=True, session_sha256=sha(self.native_receipt),
             inputs_before={'sdk': self.files}, inputs_after={'sdk': self.files})
-        self.qualification.write_text(json.dumps(qualification))
+        self.qualification.write_text(json.dumps(qualification), encoding="utf-8")
         installation.seal_installation(self.host, self.qualification, self.native_receipt, self.manifest)
         self.broker_root = self.root / 'broker'
         self.broker_root.mkdir()
@@ -221,14 +221,14 @@ class ClientTests(unittest.TestCase):
         shutil.copyfile(AUTHORING / 'service/luminumbra_author/file_io.py', self.broker_root / 'file_io.py')
         # This trusted test wrapper uses the real Broker and real fixture child;
         # the dummy SDK is solely an installation-identity contract fixture.
-        self.broker.write_text('''import hashlib,json,os,subprocess,sys,threading,time
+        self.broker.write_text("""import hashlib,json,os,subprocess,sys,threading,time
 from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0, WIRE_PATH)
 import broker as broker_module
 from broker import Broker
 from protocol import atomic_write,canonical,read_record_file
-config=json.loads(Path(sys.argv[2]).read_text())
+config=json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 project=Path(config['project_root'])
 clock=project/'deadline-clock.json'
 if clock.exists():
@@ -249,7 +249,7 @@ mode=os.environ.pop('CLIENT_FIXTURE_MODE')
 os.environ['CLIENT_FIXTURE_EVIDENCE']=str(Path(config['root'])/'host-evidence')
 os.environ['CLIENT_FIXTURE_IDENTITY']=str(project/'fixture-identity.json')
 starts=project/'starts.json'
-rows=json.loads(starts.read_text()) if starts.exists() else []
+rows=json.loads(starts.read_text(encoding="utf-8")) if starts.exists() else []
 rows.append({'session':config['session'],'root':config['root'],'pid':os.getpid()})
 atomic_write(starts,canonical(rows))
 if mode=='broker-hang': threading.Event().wait()
@@ -270,13 +270,13 @@ except BaseException as error:
     value={'session':config['session'],'broker_pid':os.getpid(),
         'child_pid':instance.child.pid if instance.child else None,
         'type':type(error).__name__,'error':str(error)}
-    (project/('broker-exception-'+config['session']+'.json')).write_text(json.dumps(value))
-    (project/'broker-exception.json').write_text(json.dumps(value))
+    (project/('broker-exception-'+config['session']+'.json')).write_text(json.dumps(value), encoding="utf-8")
+    (project/'broker-exception.json').write_text(json.dumps(value), encoding="utf-8")
     raise
-'''.replace('WIRE_PATH', repr(str(AUTHORING / 'viewport')))
-           .replace('FIXTURE_PATH', repr(str(ROOT / 'test/viewport/client_fixture.py'))))
+""".replace('WIRE_PATH', repr(str(AUTHORING / 'viewport')))
+           .replace('FIXTURE_PATH', repr(str(ROOT / 'test/viewport/client_fixture.py'))), encoding="utf-8")
         native['visual_approved'] = False
-        (self.project / 'fixture-identity.json').write_text(json.dumps(native))
+        (self.project / 'fixture-identity.json').write_text(json.dumps(native), encoding="utf-8")
 
     def close_client(self, client):
         # Cleanup is registered before the worker can launch a broker. Every
@@ -638,7 +638,7 @@ except BaseException as error:
         client = self.client('crash-once', max_restarts=1)
         client.submit(state(3))
         header, _ = self.wait(client.poll)
-        rows = json.loads((self.project / 'starts.json').read_text())
+        rows = json.loads((self.project / 'starts.json').read_text(encoding="utf-8"))
         self.assertEqual(len(rows), 2)
         self.assertNotEqual(rows[0]['session'], rows[1]['session'])
         self.assertEqual(header['session'], rows[1]['session'])
@@ -695,7 +695,7 @@ except BaseException as error:
             # Any broker-side failure must carry deadline evidence; an
             # unrelated disconnect/parse failure must not pass as timeout.
             self.assertEqual(error, 'Viewport broker exited: 1')
-            exception = json.loads((self.project / 'broker-exception.json').read_text())
+            exception = json.loads((self.project / 'broker-exception.json').read_text(encoding="utf-8"))
             self.assertEqual(exception['session'], client.status['session'])
             self.assertEqual(exception['broker_pid'], broker_pid)
             self.assertEqual(exception['child_pid'], child['pid'])
@@ -743,13 +743,13 @@ except BaseException as error:
         client = self.client()
         client.submit(state())
         self.wait(client.poll)
-        value = json.loads(self.manifest.read_text())
+        value = json.loads(self.manifest.read_text(encoding="utf-8"))
         value['identity_receipt_sha256'] = 'f'*64
-        self.manifest.write_text(json.dumps(value))
+        self.manifest.write_text(json.dumps(value), encoding="utf-8")
         client.restart()
         self.wait(lambda: client.status['state'] == 'failed')
         self.assertIn('Installation manifest changed', client.status['error'])
-        self.assertEqual(len(json.loads((self.project / 'starts.json').read_text())), 1)
+        self.assertEqual(len(json.loads((self.project / 'starts.json').read_text(encoding="utf-8"))), 1)
 
     def test_two_clients_have_independent_sessions_and_lifecycles(self):
         first = self.client()
@@ -785,9 +785,9 @@ except BaseException as error:
 
     def test_manifest_and_source_relabelling_are_refused(self):
         self.manifest.unlink()
-        qualification = json.loads(self.qualification.read_text())
+        qualification = json.loads(self.qualification.read_text(encoding="utf-8"))
         qualification['source_commit'] = 'f'*40
-        self.qualification.write_text(json.dumps(qualification))
+        self.qualification.write_text(json.dumps(qualification), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, 'source identity mismatch'):
             installation.seal_installation(self.host, self.qualification, self.native_receipt, self.manifest)
         self.assertFalse(self.manifest.exists())
@@ -806,7 +806,7 @@ except BaseException as error:
                     digest = real_hash(path, *args, **kwargs)
                     calls.append(True)
                     self.host.write_bytes(alternate_host)
-                    self.manifest.write_text(json.dumps(alternate))
+                    self.manifest.write_text(json.dumps(alternate), encoding="utf-8")
                     return digest
                 self.manifest.write_bytes(original_bytes)
             return real_hash(path, *args, **kwargs)
@@ -826,9 +826,9 @@ except BaseException as error:
         alternate = json.loads(native_bytes)
         alternate['source_commit'] = 'f'*40
         alternate_bytes = json.dumps(alternate).encode()
-        qualification = json.loads(self.qualification.read_text())
+        qualification = json.loads(self.qualification.read_text(encoding="utf-8"))
         qualification['session_sha256'] = hashlib.sha256(alternate_bytes).hexdigest()
-        self.qualification.write_text(json.dumps(qualification))
+        self.qualification.write_text(json.dumps(qualification), encoding="utf-8")
         real_read = Path.read_bytes
         def swap(path):
             raw = real_read(path)
@@ -848,9 +848,9 @@ except BaseException as error:
         self.assertFalse(self.manifest.exists())
 
     def test_manifest_escape_and_linked_sdk_inputs_are_refused(self):
-        value = json.loads(self.manifest.read_text())
+        value = json.loads(self.manifest.read_text(encoding="utf-8"))
         value['files']['../outside'] = 'a'*64
-        self.manifest.write_text(json.dumps(value))
+        self.manifest.write_text(json.dumps(value), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, 'relative path'):
             installation.verify_installation(self.manifest, self.host, 2)
         self.manifest.unlink()
