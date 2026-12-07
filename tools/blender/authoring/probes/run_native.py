@@ -31,20 +31,20 @@ def main():
     evidence = ROOT / 'evidence' / ('native-' + args.suite + '-' + stamp)
     evidence.mkdir(parents=True)
     (evidence / 'launch.json').write_text(json.dumps({'command': command, 'cwd': str(ROOT),
-        'scope': 'owned Windows Blender qualification process; no release source/build modifications'}, indent=2))
+        'scope': 'owned Windows Blender qualification process; no release source/build modifications'}, indent=2), encoding="utf-8")
     # Windows launcher owns and bounds Blender lifetime. Outer timeout is longer
     # so ordinary failure/timeout receipts can be flushed through native Python.
     try:
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=240)
-        (evidence / 'stdout.log').write_text(result.stdout)
-        (evidence / 'stderr.log').write_text(result.stderr)
+        (evidence / 'stdout.log').write_text(result.stdout, encoding="utf-8")
+        (evidence / 'stderr.log').write_text(result.stderr, encoding="utf-8")
         print(result.stdout)
         if result.stderr:
             print(result.stderr, file=sys.stderr)
         print('Native launch evidence:', evidence)
         return result.returncode
     except subprocess.TimeoutExpired as error:
-        (evidence / 'timeout.json').write_text(json.dumps({'status': 'TIMEOUT', 'seconds': 240}))
+        (evidence / 'timeout.json').write_text(json.dumps({'status': 'TIMEOUT', 'seconds': 240}), encoding="utf-8")
         print(str(error), file=sys.stderr)
         return 124
 

@@ -309,7 +309,7 @@ class Contracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             source = Path(root) / "bad.json"
             for text in ('{"x":1,"x":2}', '{"x":NaN}'):
-                source.write_text(text)
+                source.write_text(text, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     read_json(source)
                 with self.assertRaises(ValueError):
