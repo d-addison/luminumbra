@@ -35,7 +35,7 @@ def main():
     args.receipt.parent.mkdir(parents=True, exist_ok=True)
     # A fresh output starts failed, before hashing/importing or launching tests.
     # Aborts cannot leave an earlier successful qualification at this run's path.
-    with args.receipt.open('x') as stream:
+    with args.receipt.open('x', encoding="utf-8") as stream:
         json.dump({'schema': 'luminumbra.viewport.client.windows.v1',
                    'passed': False, 'state': 'started'}, stream)
     before, started = inputs(), time.monotonic()
@@ -55,7 +55,7 @@ def main():
             and all(test.id().endswith('test_manifest_escape_and_linked_sdk_inputs_are_refused')
                     and reason == 'Symlink creation unavailable' for test, reason in result.skipped)}
     args.receipt.parent.mkdir(parents=True, exist_ok=True)
-    args.receipt.write_text(json.dumps(receipt, indent=2) + '\n')
+    args.receipt.write_text(json.dumps(receipt, indent=2) + '\n', encoding="utf-8")
     return 0 if receipt['passed'] else 1
 
 

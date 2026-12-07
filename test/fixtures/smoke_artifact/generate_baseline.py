@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     }
 }
 '''
-    commands = json.loads((build / "compile_commands.json").read_text())
+    commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
     entry = next(c for c in commands if c["file"].endswith("/modes/Smoke.cpp"))
     link_line = subprocess.check_output(
         ["ninja", "-C", str(build), "-t", "commands", "luminumbra_server_app"], text=True
@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
     with tempfile.TemporaryDirectory(prefix="smoke-baseline-") as temp:
         temp = Path(temp)
         cpp, obj, binary = temp / "baseline.cpp", temp / "baseline.o", temp / "baseline"
-        cpp.write_text(source)
+        cpp.write_text(source, encoding="utf-8")
         compile_cmd = shlex.split(entry["command"])
         compile_cmd[compile_cmd.index("-o") + 1] = str(obj)
         compile_cmd[compile_cmd.index("-c") + 1] = str(cpp)
@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
                       for p in sorted(output.glob("devel-*.json"))},
         "method": "Pinned devel Smoke.cpp with only RunSmokeOnce replaced by FixedSmokeInputs; complete production serializer and text-mode writer unchanged; Linux LF output.",
     }
-    (output / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+    (output / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

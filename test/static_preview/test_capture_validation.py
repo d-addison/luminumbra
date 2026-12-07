@@ -128,7 +128,7 @@ class CaptureValidationTest(unittest.TestCase):
         self.frames[1]['mesh_uploads']=1;self.pin();self.refuse('rebuilt geometry')
 
     def test_hang_or_partial_output_refuses(self):
-        (self.output/'hang.json').write_text('{}');self.refuse('failure/hang')
+        (self.output/'hang.json').write_text('{}', encoding="utf-8");self.refuse('failure/hang')
 
     def test_symlink_and_traversal_refuse(self):
         path=self.output/'frame-1/color.rgba8';original=path.read_bytes();outside=self.root/'outside';outside.write_bytes(original)
