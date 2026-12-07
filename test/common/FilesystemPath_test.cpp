@@ -1,3 +1,4 @@
+#include "../support/NativeFileIdentity.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/app/RuntimeRoot.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
@@ -39,6 +40,24 @@ struct InputFileRoot {
     ~InputFileRoot() {
         std::error_code error;
         fs::remove_all(path, error);
+    }
+};
+
+struct LongInputFileTree {
+    fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("long-input-file-");
+    std::array<fs::path, 4> directories{};
+    fs::path file;
+    ~LongInputFileTree() {
+        std::error_code error;
+        if (!file.empty())
+            fs::remove(file, error);
+        // Exactly four fixture directories, removed deepest first. Avoid CRT
+        // recursive traversal of names beyond MAX_PATH, including on failure.
+        for (auto directory = directories.rbegin(); directory != directories.rend(); ++directory) {
+            if (!directory->empty())
+                fs::remove(*directory, error);
+        }
+        fs::remove(path, error);
     }
 };
 
@@ -103,7 +122,7 @@ TEST(FilesystemPath, NativeFilePathsPreserveLocationsAndBoundInvalidWindowsNames
         auto error = std::make_error_code(std::errc::permission_denied);
         const auto native = paths::NativeFilePath(input, error);
         ASSERT_FALSE(error);
-        EXPECT_TRUE(fs::equivalent(native, input));
+        EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(native, input));
         EXPECT_EQ(paths::NativeFilePath(native), native);
         error = std::make_error_code(std::errc::permission_denied);
         EXPECT_EQ(paths::NativeFilePath(native, error), native);
@@ -132,12 +151,17 @@ TEST(FilesystemPath, NativeFilePathsPreserveLocationsAndBoundInvalidWindowsNames
 }
 
 TEST(FilesystemPath, NativeReadersAndCanonicalizationAcceptLongPaths) {
-    const InputFileRoot root;
-    auto directory = paths::CanonicalPath(root.path) / "literal~directory";
-    for (unsigned component = 0; component < 3; ++component)
+    LongInputFileTree tree;
+    auto directory = paths::CanonicalPath(tree.path) / "literal~directory";
+    tree.directories[0] = paths::NativeFilePath(directory);
+    ASSERT_TRUE(fs::create_directory(paths::NativeFilePath(directory)));
+    for (unsigned component = 0; component < 3; ++component) {
         directory /= std::string(96, static_cast<char>('a' + component));
-    ASSERT_TRUE(fs::create_directories(paths::NativeFilePath(directory)));
+        tree.directories[component + 1] = paths::NativeFilePath(directory);
+        ASSERT_TRUE(fs::create_directory(paths::NativeFilePath(directory)));
+    }
     const auto file = directory / "file";
+    tree.file = paths::NativeFilePath(file);
     {
         std::ofstream output(paths::NativeFilePath(file), std::ios::binary);
         output << "content";
@@ -155,6 +179,35 @@ TEST(FilesystemPath, NativeReadersAndCanonicalizationAcceptLongPaths) {
     const auto expanded = paths::LongNamePath(file, error);
     EXPECT_FALSE(error);
     EXPECT_TRUE(paths::PathSpellingEqual(expanded, paths::CanonicalPath(file)));
+    EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(paths::NativeFilePath(expanded),
+                                                          paths::NativeFilePath(file)));
+}
+
+TEST(FilesystemPath, NativeIdentityDistinguishesObjectsAndRefusesMissingInputs) {
+    const InputFileRoot root;
+    const auto file = root.path / "file";
+    const auto other = root.path / "other";
+    const auto link = root.path / "link";
+    ASSERT_TRUE(static_cast<bool>(std::ofstream(file) << "identical bytes"));
+    ASSERT_TRUE(static_cast<bool>(std::ofstream(other) << "identical bytes"));
+    fs::create_hard_link(file, link);
+    const paths::VerifiedFileInput held(file);
+    EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(paths::NativeFilePath(file), link));
+    EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(root.path / "." / "file", file));
+    EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(root.path, root.path / "."));
+    EXPECT_FALSE(Luminumbra::TestSupport::SameFileIdentity(file, other));
+    EXPECT_FALSE(Luminumbra::TestSupport::SameFileIdentity(file, root.path));
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(file, root.path / "missing"),
+                 std::system_error);
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(root.path / "missing", file),
+                 std::system_error);
+    EXPECT_THROW(
+        Luminumbra::TestSupport::SameFileIdentity(root.path / "missing", root.path / "missing"),
+        std::system_error);
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(file, fs::path{}), std::system_error);
+    const auto invalid = root.path / std::string("file\0suffix", 11);
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(file, invalid), std::system_error);
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(invalid, file), std::system_error);
 }
 
 TEST(FilesystemPath, CanonicalPathRequiresExistingComponentsAndReportsFilesystemErrors) {
@@ -177,7 +230,7 @@ TEST(FilesystemPath, CanonicalPathRequiresExistingComponentsAndReportsFilesystem
         const auto resolved = paths::CanonicalPath(input, error);
         EXPECT_FALSE(error);
         EXPECT_TRUE(paths::IsAbsolutePath(resolved));
-        EXPECT_TRUE(fs::equivalent(resolved, fs::canonical(input)));
+        EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(resolved, fs::canonical(input)));
         EXPECT_EQ(paths::CanonicalPath(input), resolved);
     }
 }

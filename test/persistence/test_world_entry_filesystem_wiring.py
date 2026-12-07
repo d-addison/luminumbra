@@ -27,6 +27,53 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
     def setUp(self):
         self.journal = (PERSISTENCE / "CreatedWorldArtifacts.h").read_text(encoding="utf-8")
 
+    def test_native_path_identity_assertions_use_the_shared_handle_helper(self):
+        for path in ("test/common/FilesystemPath_test.cpp",
+                     "test/persistence/created_world_artifacts_test.cpp"):
+            with self.subTest(path=path):
+                source = (ROOT / path).read_text(encoding="utf-8")
+                self.assertIsNone(re.search(r"\b(?:fs|std::filesystem)::equivalent\s*\(", source))
+                self.assertIn('support/NativeFileIdentity.h"', source)
+                self.assertIn("SameFileIdentity(", source)
+
+    def test_verified_directory_readers_share_child_writes_but_keep_names_bound(self):
+        source = (ROOT / "src/luminumbra_common/core/FilesystemPath.cpp").read_text(encoding="utf-8")
+        reader = body(source, "explicit State(const std::filesystem::path& path, Kind kind")
+        windows = reader.split("#else", 1)[0]
+        self.assertIn("kind == Kind::Directory ? FILE_SHARE_WRITE : 0u", windows)
+        self.assertNotIn("FILE_SHARE_DELETE", windows)
+        native = (ROOT / "test/persistence/created_world_artifacts_test.cpp").read_text(encoding="utf-8")
+        regression = body(native, "TEST_F(CreatedWorldCleanup, VerifiedDirectoryReaderAllowsChildPublication)")
+        self.assertLess(regression.index("VerifiedFileInput parent("),
+                        regression.index("artifacts.publish_file("))
+
+    def test_shared_identity_helper_pins_both_objects_and_checks_metadata(self):
+        source = (ROOT / "test/support/NativeFileIdentity.h").read_text(encoding="utf-8")
+        helper = body(source, "inline bool SameFileIdentity(")
+        self.assertIn("::CreateFileW(path.c_str()", helper)
+        self.assertNotIn("NativeFilePath(", helper)
+        self.assertIn("FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE", helper)
+        self.assertIn("FILE_FLAG_BACKUP_SEMANTICS", helper)
+        self.assertIn("file.get() == INVALID_HANDLE_VALUE", helper)
+        self.assertIn("!::GetFileInformationByHandle(file.get(), &info)", helper)
+        self.assertIn("info.nFileIndexHigh == 0 && info.nFileIndexLow == 0", helper)
+        self.assertIn("::fstat(file.get(), &info) != 0", helper)
+        self.assertIn("const auto first = inspect(left)", helper)
+        self.assertIn("const auto second = inspect(right)", helper)
+        self.assertIn("return std::pair(std::move(file), info)", helper)
+        for field in ("dwVolumeSerialNumber", "nFileIndexHigh", "nFileIndexLow", "st_dev", "st_ino"):
+            self.assertIn(f"first.second.{field} == second.second.{field}", helper)
+
+    def test_long_path_fixture_uses_bounded_native_directory_operations(self):
+        source = (ROOT / "test/common/FilesystemPath_test.cpp").read_text(encoding="utf-8")
+        fixture = body(source, "TEST(FilesystemPath, NativeReadersAndCanonicalizationAcceptLongPaths)")
+        self.assertNotIn("InputFileRoot root", fixture)
+        self.assertNotIn("create_directories(", fixture)
+        self.assertIn("create_directory(paths::NativeFilePath(", fixture)
+        cleanup = body(source, "struct LongInputFileTree")
+        self.assertNotIn("remove_all(", cleanup)
+        self.assertIn("std::array<fs::path, 4>", cleanup)
+
     def test_conflicting_legacy_water_uses_validated_surface_before_copy_budget(self):
         service = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
             encoding="utf-8")
@@ -213,15 +260,15 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertLess(collision, opening.index("return ::CreateFileW("))
         hook = body(native, "bool BeforePublish(")
         self.assertIn("std::filesystem::create_hard_link(source, destination)", hook)
-        self.assertIn("EXPECT_TRUE(std::filesystem::equivalent(source, destination))", hook)
+        self.assertIn("EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(source, destination))", hook)
         regression = body(native, "TEST_F(CreatedWorldCleanup, "
                           "RefusedPublicationNeverClaimsARacingHardLinkToTheSource)")
-        self.assertLess(regression.index("std::filesystem::equivalent(temp, destination)"),
+        self.assertLess(regression.index("Luminumbra::TestSupport::SameFileIdentity(temp, destination)"),
                         regression.index("artifacts.rollback()"))
         late = body(native, "TEST_F(CreatedWorldCleanup, "
                     "LinkCreationAfterTheVacancyCheckIsNeverOverwrittenOrClaimed)")
         for token in ("ERROR_ALREADY_EXISTS", "EXPECT_FALSE(Race().publication_completed)",
-                      "std::filesystem::equivalent(temp, destination)",
+                      "Luminumbra::TestSupport::SameFileIdentity(temp, destination)",
                       'EXPECT_EQ(Read(temp), "owned bytes\\n")', "artifacts.rollback()"):
             self.assertIn(token, late)
         self.assertIn("#define CreateHardLinkW NativeRace::Link", native)
