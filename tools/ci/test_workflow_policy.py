@@ -5217,16 +5217,13 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         plan = self.jobs["plan"]
         line = next(text.strip() for text in plan.splitlines() if "git ls-remote" in text)
         main, archived = "a" * 40, "c" * 40
-        env = os.environ.copy()
-        with tempfile.TemporaryDirectory() as directory:
-            env["PATH"] = f"{directory}:{env['PATH']}"
-            fake = Path(directory) / "git"
-            fake.write_text(f"#!{BASH}\nprintf '%s\\t%s\\n' {archived} refs/archive/2026-06/refs/heads/main "
-                            f"{main} refs/heads/main\n", encoding="utf-8")
-            fake.chmod(0o755)
-            result = subprocess.run([BASH, "-c", f"set -euo pipefail\n{line}\nprintf '%s' \"${{remote%%[[:space:]]*}}\""],
-                                    env=env,
-                                    capture_output=True, text=True, check=True)
+        # A shell function stands in for git, so no fake executable, shebang or PATH
+        # entry is needed on any host.
+        fake_git = (f"git() {{ printf '%s\\t%s\\n' {archived} refs/archive/2026-06/refs/heads/main "
+                    f"{main} refs/heads/main; }}")
+        result = subprocess.run([BASH, "-c", f"set -euo pipefail\n{fake_git}\n{line}\n"
+                                 f"printf '%s' \"${{remote%%[[:space:]]*}}\""],
+                                capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout, main)
 
     def test_plan_qualifies_trigger_and_skips_complete_records(self):
