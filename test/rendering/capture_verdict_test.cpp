@@ -1326,7 +1326,7 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
                              frame.wind_direction_degrees);
             EXPECT_DOUBLE_EQ(record.at("weather_intensity").get<double>(), frame.weather_intensity);
             EXPECT_DOUBLE_EQ(record.at("mean_display_luma").get<double>(), frame.mean_display_luma);
-            EXPECT_EQ(record.at("frame_health"), frame.frame_health.reason);
+            EXPECT_EQ(record.at("frame_health").get<std::string>(), frame.frame_health.reason);
             const auto& flags = record.at("frame_health_flags");
             ASSERT_TRUE(flags.is_object());
             EXPECT_EQ(flags.size(), 6);
@@ -1356,7 +1356,7 @@ TEST(CaptureVerdict, FrameRecordsCarryEveryVerdictFlagNextToReason) {
     ASSERT_EQ(records.size(), 2);
     for (std::size_t index = 0; index < records.size(); ++index) {
         const auto& record = records.at(index);
-        EXPECT_EQ(record.at("frame_health"),
+        EXPECT_EQ(record.at("frame_health").get<std::string>(),
                   index == 0 ? black_frame.frame_health.reason : clean_frame.frame_health.reason);
         const auto& flags = record.at("frame_health_flags");
         ASSERT_TRUE(flags.is_object());
@@ -1790,8 +1790,8 @@ TEST(CaptureVerdict, FirstAnomalyAndRollupPrecedenceAndSchema) {
     EXPECT_EQ(result.exit_code(), 0);
     const auto report = Json::parse(result.json);
     EXPECT_EQ(report.at("schema"), "luminumbra.verdict.v1");
-    EXPECT_EQ(report.at("engine_version"), luminumbra::core::kEngineVersion);
-    EXPECT_EQ(report.at("git_sha"), luminumbra::core::kEngineGitSha);
+    EXPECT_EQ(report.at("engine_version").get<std::string>(), luminumbra::core::kEngineVersion);
+    EXPECT_EQ(report.at("git_sha").get<std::string>(), luminumbra::core::kEngineGitSha);
     EXPECT_EQ(report.at("rules_revision"),
               luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision);
     EXPECT_EQ(report.at("mode"), "timelapse");
