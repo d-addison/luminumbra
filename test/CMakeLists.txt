@@ -2446,9 +2446,55 @@ set_target_properties(installed_sdk_abi_compile PROPERTIES C_STANDARD 11 C_STAND
 add_library(installed_sdk_modules_compile OBJECT EXCLUDE_FROM_ALL sdk/installed_consumer/main.cpp)
 target_link_libraries(installed_sdk_modules_compile PRIVATE Luminumbra::ModuleContracts)
 luminumbra_configure_first_party_target(installed_sdk_modules_compile)
+# Keep independent Python cases below the existing loaded-runner deadline.
 add_test(NAME InstalledSdkPackageContract COMMAND "${Python3_EXECUTABLE}" -I -B
-    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py")
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 0)
 set_tests_properties(InstalledSdkPackageContract PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract2 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 1)
+set_tests_properties(InstalledSdkPackageContract2 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract3 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 2)
+set_tests_properties(InstalledSdkPackageContract3 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract4 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 3)
+set_tests_properties(InstalledSdkPackageContract4 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract5 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 4)
+set_tests_properties(InstalledSdkPackageContract5 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract6 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 5)
+set_tests_properties(InstalledSdkPackageContract6 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract7 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 6)
+set_tests_properties(InstalledSdkPackageContract7 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract8 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 7)
+set_tests_properties(InstalledSdkPackageContract8 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract9 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 8)
+set_tests_properties(InstalledSdkPackageContract9 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract10 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 9)
+set_tests_properties(InstalledSdkPackageContract10 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract11 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 10)
+set_tests_properties(InstalledSdkPackageContract11 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract12 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 11)
+set_tests_properties(InstalledSdkPackageContract12 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract13 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 12)
+set_tests_properties(InstalledSdkPackageContract13 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract14 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 13)
+set_tests_properties(InstalledSdkPackageContract14 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract15 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 14)
+set_tests_properties(InstalledSdkPackageContract15 PROPERTIES TIMEOUT 30)
+add_test(NAME InstalledSdkPackageContract16 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 15)
+set_tests_properties(InstalledSdkPackageContract16 PROPERTIES TIMEOUT 30)
 # Nested compiler startup has little margin on loaded Windows runners. Keep the
 # build/run fixture on Linux; configure/install contracts run on every platform.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -2465,9 +2511,127 @@ set_tests_properties(DiagnosticRoisPython PROPERTIES LABELS "tools" TIMEOUT 60)
 add_test(NAME DiagnosticChecksPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_diagnostic_checks.py")
 set_tests_properties(DiagnosticChecksPython PROPERTIES LABELS "tools" TIMEOUT 60)
+# Keep independent Python cases below the existing loaded-runner deadline.
 add_test(NAME TemporalCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
-    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py")
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 0)
 set_tests_properties(TemporalCapturePython PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython2 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 1)
+set_tests_properties(TemporalCapturePython2 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython3 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 2)
+set_tests_properties(TemporalCapturePython3 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython4 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 3)
+set_tests_properties(TemporalCapturePython4 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython5 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 4)
+set_tests_properties(TemporalCapturePython5 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython6 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 5)
+set_tests_properties(TemporalCapturePython6 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython7 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 6)
+set_tests_properties(TemporalCapturePython7 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython8 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 7)
+set_tests_properties(TemporalCapturePython8 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython9 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 8)
+set_tests_properties(TemporalCapturePython9 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython10 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 9)
+set_tests_properties(TemporalCapturePython10 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython11 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 10)
+set_tests_properties(TemporalCapturePython11 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython12 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 11)
+set_tests_properties(TemporalCapturePython12 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython13 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 12)
+set_tests_properties(TemporalCapturePython13 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython14 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 13)
+set_tests_properties(TemporalCapturePython14 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython15 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 14)
+set_tests_properties(TemporalCapturePython15 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython16 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 15)
+set_tests_properties(TemporalCapturePython16 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython17 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 16)
+set_tests_properties(TemporalCapturePython17 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython18 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 17)
+set_tests_properties(TemporalCapturePython18 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython19 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 18)
+set_tests_properties(TemporalCapturePython19 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython20 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 19)
+set_tests_properties(TemporalCapturePython20 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython21 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 20)
+set_tests_properties(TemporalCapturePython21 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython22 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 21)
+set_tests_properties(TemporalCapturePython22 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython23 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 22)
+set_tests_properties(TemporalCapturePython23 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython24 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 23)
+set_tests_properties(TemporalCapturePython24 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython25 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 24)
+set_tests_properties(TemporalCapturePython25 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython26 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 25)
+set_tests_properties(TemporalCapturePython26 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython27 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 26)
+set_tests_properties(TemporalCapturePython27 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython28 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 27)
+set_tests_properties(TemporalCapturePython28 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython29 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 28)
+set_tests_properties(TemporalCapturePython29 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython30 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 29)
+set_tests_properties(TemporalCapturePython30 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython31 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 30)
+set_tests_properties(TemporalCapturePython31 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython32 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 31)
+set_tests_properties(TemporalCapturePython32 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython33 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 32)
+set_tests_properties(TemporalCapturePython33 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython34 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 33)
+set_tests_properties(TemporalCapturePython34 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython35 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 34)
+set_tests_properties(TemporalCapturePython35 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython36 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 35)
+set_tests_properties(TemporalCapturePython36 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython37 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 36)
+set_tests_properties(TemporalCapturePython37 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython38 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 37)
+set_tests_properties(TemporalCapturePython38 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython39 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 38)
+set_tests_properties(TemporalCapturePython39 PROPERTIES LABELS "tools" TIMEOUT 60)
+add_test(NAME TemporalCapturePython40 COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_capture.py" --contract-partition 39)
+set_tests_properties(TemporalCapturePython40 PROPERTIES LABELS "tools" TIMEOUT 60)
 add_test(NAME TemporalMontagesPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/gates/test_temporal_montages.py")
 set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60)

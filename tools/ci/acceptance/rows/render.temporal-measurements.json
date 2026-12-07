@@ -13,6 +13,162 @@
       "ref": "TemporalCapturePython"
     },
     {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython2"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython3"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython4"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython5"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython6"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython7"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython8"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython9"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython10"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython11"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython12"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython13"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython14"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython15"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython16"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython17"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython18"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython19"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython20"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython21"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython22"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython23"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython24"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython25"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython26"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython27"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython28"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython29"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython30"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython31"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython32"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython33"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython34"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython35"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython36"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython37"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython38"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython39"
+    },
+    {
+      "kind": "ctest",
+      "ref": "TemporalCapturePython40"
+    },
+    {
       "kind": "script",
       "ref": "tools/gates/test_temporal_montages.py"
     },

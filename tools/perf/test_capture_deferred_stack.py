@@ -382,8 +382,16 @@ class DeferredStackEvidenceTests(unittest.TestCase):
         profile['runs'][0]['samples'].reverse()
         path.write_bytes(capture.encode(profile))
         self.assertEqual(first, capture.encode(capture.report(self.evidence, path)))
-        self.assertEqual(first, capture.encode(capture.report(
-            Path(os.path.relpath(self.evidence)), Path(os.path.relpath(path)))))
+        # The checkout and TEMP can be on different drives. Relative inputs
+        # are relative to the caller's working directory, chosen on TEMP here.
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with mock.patch.object(os.path, 'relpath', side_effect=ValueError('path and start are on different drives')):
+                self.assertEqual(first, capture.encode(capture.report(
+                    self.evidence.relative_to(self.root), path.relative_to(self.root))))
+        finally:
+            os.chdir(previous)
         result = json.loads(first)
         self.assertEqual(result['runs'][0]['profile']['inclusive_samples'][capture.TARGETS[0]], 7)
         self.assertEqual(result['runs'][0]['profile']['inclusive_samples'][capture.TARGETS[3]], 0)
