@@ -11985,6 +11985,8 @@ TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
     // A damaged entry is rejected by its checksum, discarded, and rebuilt from source.
     {
         auto damaged = original;
+        // GCC's array-bounds analysis needs the non-empty entry proven before back().
+        ASSERT_FALSE(damaged.empty());
         damaged.back() ^= 0x5a;
         ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
         Luminumbra::Rendering::Shader fallback(vertex.c_str(), fragment.c_str());
@@ -12168,6 +12170,8 @@ TEST(RenderSmokeTest, ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabl
     // A damaged entry is rejected by its checksum and rebuilt from source.
     {
         auto damaged = original;
+        // GCC's array-bounds analysis needs the non-empty entry proven before back().
+        ASSERT_FALSE(damaged.empty());
         damaged.back() ^= 0x5a;
         ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
         EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
