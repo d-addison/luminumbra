@@ -160,10 +160,12 @@ def unique_object(pairs):
 
 
 def measurement_identity(root, binary):
+    # Generated reports from concurrent tests are not measurement inputs. Bind
+    # tracked source state, executable bytes and resolved runtime content instead.
     return {"revision": subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
             "source_dirty": bool(subprocess.check_output(
-                ["git", "status", "--porcelain"], cwd=root, text=True)),
+                ["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, text=True)),
             "binary_sha256": file_digest(binary),
             "fixture_hash": resolved_fixture_hash(root), "recipe": RECIPE}
 
@@ -195,8 +197,10 @@ def capture(binary, root, evidence, sizes, chunks, repeats):
             with (evidence / f"sample-{size}-{repeat}.json").open("x", encoding="utf-8") as output:
                 json.dump(run, output, sort_keys=True, allow_nan=False)
                 output.write("\n")
-    if measurement_identity(root, binary) != identity:
-        raise ValueError("measurement identity changed during capture")
+    final_identity = measurement_identity(root, binary)
+    changed = [key for key in IDENTITY_KEYS if final_identity[key] != identity[key]]
+    if changed:
+        raise ValueError("measurement identity changed during capture: " + ", ".join(changed))
     report = build_report(runs, sizes, chunks, repeats)
     pending_report = evidence / ".report.pending"
     with pending_report.open("x", encoding="utf-8") as output:
