@@ -2495,7 +2495,11 @@ concept HasPublicControllerRestore =
     requires(Physics& physics, const ControllerOwner& state, std::size_t& index) {
         physics.restore_avatar_owner(state, index);
     };
+// MSVC does not apply member access checks inside this requires-expression, so the
+// private-overload check is enforced by the GCC and Clang builds.
+#if !defined(_MSC_VER) || defined(__clang__)
 static_assert(!HasPublicControllerRestore<ApplicationPhysics>);
+#endif
 
 void ControllerFloor(ApplicationPhysics& physics) {
     Luminumbra::Chunk floor(Luminumbra::IVec3(0));
