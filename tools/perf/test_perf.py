@@ -735,7 +735,7 @@ class PerfContractTest(unittest.TestCase):
             script = (
                 "import json,sys;"
                 "json.dump({'water_phase_ms':{'total':{'p95':3.5}}},"
-                f"open({str(evidence)!r},'w'))"
+                f"open({str(evidence)!r},'w',encoding='utf-8'))"
             )
             status = perf.main(
                 [
@@ -782,7 +782,7 @@ class PerfContractTest(unittest.TestCase):
             manifest = Path(directory) / "build.json"
             evidence = Path(directory) / "evidence.json"
             write_build_manifest(manifest)
-            script = f"import json;json.dump({{}},open({str(evidence)!r},'w'))"
+            script = f"import json;json.dump({{}},open({str(evidence)!r},'w',encoding='utf-8'))"
             status = perf.main(
                 [
                     "run",
