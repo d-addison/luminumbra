@@ -1,3 +1,4 @@
+# DIAG-FOCUSED-RUN (diag branch only; never merge)
 name: Daily Windows
 
 on:
@@ -32,7 +33,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) }}
     uses: ./.github/workflows/windows-build.yml
     with:
-      runner: '["self-hosted", "windows", "x64", "lum-windows"]'
+      runner: '["windows-2025"]'
       qualification_capture: ${{ inputs.qualification_capture == true }}
       expected_sha: ${{ inputs.expected_sha || '' }}
 
