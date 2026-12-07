@@ -30,7 +30,7 @@ COMMANDS = (
 # Slow filesystem operations share one Python dispatcher for the whole run.
 # Hot queries, filters and call recording use Bash builtins below; no mock
 # forwards to a host executable.
-STUB = r'''
+STUB = """
 import hashlib
 import json
 import os
@@ -98,7 +98,7 @@ elif name == "pacman":
                 sys.exit(1)
         state_file.write_text(json.dumps(proposed), encoding="utf-8")
         (root / "package-snapshot.txt").write_text(
-            "".join(package + " " + version + "\n"
+            "".join(package + " " + version + "\\n"
                     for package, version in sorted(proposed.items())), encoding="utf-8")
         sys.exit(0)
     if args[0] != "-Q":
@@ -128,7 +128,7 @@ elif name == "cmake":
         if (root / "cmake/rmlui_source.cmake").is_file():
             enrollment = build / "source-enrolled.json"
             expected_init = ["-I", "-B", "tools/ci/rmlui_source.py", "init", "--root", args[-1]]
-            if not enrollment.is_file() or json.loads(enrollment.read_text()) != expected_init:
+            if not enrollment.is_file() or json.loads(enrollment.read_text(encoding="utf-8")) != expected_init:
                 raise AssertionError("configure preceded source enrollment")
         build.mkdir(parents=True, exist_ok=True)
         (build / "configured.txt").write_text("configured", encoding="utf-8")
@@ -187,7 +187,7 @@ elif name == "python":
     runpy.run_path(str(local(args[0])), run_name="__main__")
 else:
     raise AssertionError("unstubbed command: " + name)
-'''
+"""
 
 # NUL-framed requests/responses preserve spaces, quotes, newlines and Windows
 # paths without eval or shell escaping. One interpreter serves the entire run,
@@ -734,7 +734,7 @@ class MockTests(unittest.TestCase):
                 self.dispatch_fixture(root, "source-init", init)
             self.assertEqual(len(observed), 1)
             self.assertEqual(os.getcwdb(), previous)
-            self.assertEqual(json.loads((root / "build/cell-0/source-enrolled.json").read_text()), init)
+            self.assertEqual(json.loads((root / "build/cell-0/source-enrolled.json").read_text(encoding="utf-8")), init)
             self.assertFalse((root / "build/cell-0/configured.txt").exists())
 
     def test_dispatch_fixture_restores_native_cwd_after_containment_refusal(self):
