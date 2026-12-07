@@ -15,9 +15,11 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <span>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1715,38 +1717,67 @@ TEST_F(FarWorldSourceCaptureTest, IndexedDerivedOnlyRegionScansReleaseScratchPer
         tile.rx = rx;
         tile.rz = 10;
         tile.samples_per_side = World::FarLodSamplesPerSide(tile.tier);
-        // Incompressible heights make each container's scan charge dominate the peak.
-        std::uint32_t state = 12345u;
-        tile.height_q.resize(tile.sample_count());
-        for (auto& height : tile.height_q) {
-            state = state * 1664525u + 1013904223u;
-            height = static_cast<std::uint16_t>(state >> 16);
-        }
+        tile.height_q.assign(tile.sample_count(), 0);
         tile.material.assign(tile.sample_count(), 0);
         tile.flags.assign(tile.sample_count(), 0);
-        return World::FarLodStore(root).save_tile(tile);
+        ASSERT_TRUE(World::FarLodStore(root).save_tile(tile));
+        const auto path = Save::region_file_path(root, rx, 10);
+        std::vector<Save::ContainerRecord> records;
+        ASSERT_TRUE(Save::read_container_records(path, records));
+        ASSERT_EQ(records.size(), 1u);
+        const auto& payload = records.front().payload;
+        // One F2 tile without SDF bricks: the encoded container is below 17 KiB.
+        ASSERT_EQ(payload.size(), 72u + tile.sample_count() * 4u);
+        // Coordinates are part of the payload. A literal-only LZ4 block makes
+        // every container the same size regardless of coordinates or compressor.
+        std::string compressed(1, std::bit_cast<char>(static_cast<unsigned char>(0xf0)));
+        const auto extra_literals = payload.size() - 15u;
+        compressed.append(extra_literals / 255u,
+                          std::bit_cast<char>(static_cast<unsigned char>(0xff)));
+        compressed.push_back(static_cast<char>(extra_literals % 255u));
+        compressed.append(payload);
+        // Preserve the generated LMR1 control and single record header, changing
+        // only its little-endian compressed-size field (the final four bytes).
+        std::array<char, 26> header{};
+        {
+            std::ifstream input(path, std::ios::binary);
+            ASSERT_TRUE(input.read(header.data(), static_cast<std::streamsize>(header.size())));
+        }
+        for (std::size_t byte = 0; byte < 4; ++byte)
+            header[22 + byte] = std::bit_cast<char>(
+                static_cast<unsigned char>((compressed.size() >> (byte * 8u)) & 0xffu));
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output.write(header.data(), static_cast<std::streamsize>(header.size()));
+        output.write(compressed.data(), static_cast<std::streamsize>(compressed.size()));
+        output.close();
+        ASSERT_TRUE(output);
     };
     const auto admission_peak = [this] {
         const auto memory = std::make_shared<World::FarVolumeMemoryPool>(64u * 1024u * 1024u);
         Save::AuthorityWindowReader reader(memory);
         std::string error;
+        EXPECT_EQ(reader.admission_scan_scratch_peak_bytes(), 0u);
         EXPECT_TRUE(reader.admit(root, reads, error)) << error;
-        return memory->peak();
+        const auto peak = reader.admission_scan_scratch_peak_bytes();
+        auto invalid_reads = reads;
+        invalid_reads.members = 0;
+        EXPECT_FALSE(reader.admit(root, invalid_reads, error));
+        EXPECT_EQ(reader.admission_scan_scratch_peak_bytes(), peak);
+        return peak;
     };
     const auto base_peak = admission_peak();
-    ASSERT_TRUE(save_derived(10));
+    ASSERT_NO_FATAL_FAILURE(save_derived(10));
     ASSERT_TRUE(Save::validate_save(root));
     const auto one_region_peak = admission_peak();
-    ASSERT_GT(one_region_peak, base_peak);
+    EXPECT_EQ(base_peak, 0u);
+    ASSERT_GT(one_region_peak, 0u);
     for (int rx = 11; rx < 18; ++rx)
-        ASSERT_TRUE(save_derived(rx));
+        ASSERT_NO_FATAL_FAILURE(save_derived(rx));
     ASSERT_TRUE(Save::validate_save(root));
     const auto eight_region_peak = admission_peak();
-    ASSERT_GE(eight_region_peak, one_region_peak);
-    // Identical derived-only containers are scanned one at a time. The per-region
-    // inventory bookkeeping that stays charged is much smaller than a scan, so seven
-    // more regions must add under half of seven retained scans (7x one region's cost).
-    EXPECT_LT(2 * (eight_region_peak - one_region_peak), 7 * (one_region_peak - base_peak));
+    // Count only scan reservations, excluding the inventory's platform-dependent
+    // path storage. Retaining even one earlier scan increases this exact peak.
+    EXPECT_EQ(eight_region_peak, one_region_peak);
 }
 
 TEST_F(FarWorldSourceCaptureTest, CopiesAllWindowsAtOneBoundaryAndCoalescesSuccessorEdits) {
