@@ -45,6 +45,15 @@ bool IsAbsolutePath(const std::filesystem::path& path) noexcept;
 std::filesystem::path AbsolutePath(const std::filesystem::path& path, std::error_code& error);
 /// Throwing counterpart of AbsolutePath(path, error).
 std::filesystem::path AbsolutePath(const std::filesystem::path& path);
+/// Spelling for native file APIs: bounded, absolute and extended on Windows;
+/// unchanged on POSIX. Does not require the leaf or its parents to exist.
+std::filesystem::path NativeFilePath(const std::filesystem::path& path, std::error_code& error);
+std::filesystem::path NativeFilePath(const std::filesystem::path& path);
+/// Resolves an existing path, including Windows short names and junctions.
+/// Missing paths fail as in std::filesystem::canonical; an empty input is not CWD.
+std::filesystem::path CanonicalPath(const std::filesystem::path& path, std::error_code& error);
+/// Throwing counterpart of CanonicalPath(path, error).
+std::filesystem::path CanonicalPath(const std::filesystem::path& path);
 /// Normalizes dot/separator components without resolving filesystem links.
 std::filesystem::path LexicallyNormalPath(const std::filesystem::path& path);
 /// Produces generic separators while retaining both leading UNC separators.
