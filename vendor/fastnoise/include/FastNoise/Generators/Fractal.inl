@@ -32,7 +32,8 @@ class FS_T<FastNoise::FractalFBm, FS> : public virtual FastNoise::FractalFBm, pu
             amp *= gain;
 
             noise = this->GetSourceValue( mSource, seed, (pos *= lacunarity)... );
-            sum += noise * amp;
+            // Keep octave accumulation fused on every FMA-capable backend.
+            sum = FS_FMulAdd_f32( noise, amp, sum );
         }
 
         return sum;
@@ -54,7 +55,7 @@ class FS_T<FastNoise::FractalRidged, FS> : public virtual FastNoise::FractalRidg
         float32v amp( mFractalBounding );
         float32v noise = FS_Abs_f32( this->GetSourceValue( mSource, seed, pos... ) );
 
-        float32v sum = (noise * float32v( -2 ) + float32v( 1 )) * amp;
+        float32v sum = FS_FMulAdd_f32( noise, float32v( -2 ), float32v( 1 ) ) * amp;
 
         for( int i = 1; i < mOctaves; i++ )
         {
@@ -63,7 +64,7 @@ class FS_T<FastNoise::FractalRidged, FS> : public virtual FastNoise::FractalRidg
             amp *= gain;
 
             noise = FS_Abs_f32( this->GetSourceValue( mSource, seed, (pos *= lacunarity)... ) );
-            sum += (noise * float32v( -2 ) + float32v( 1 )) * amp;
+            sum = FS_FMulAdd_f32( FS_FMulAdd_f32( noise, float32v( -2 ), float32v( 1 ) ), amp, sum );
         }
 
         return sum;
@@ -101,7 +102,8 @@ class FS_T<FastNoise::FractalPingPong, FS> : public virtual FastNoise::FractalPi
             amp *= gain;
 
             noise = PingPong( (this->GetSourceValue( mSource, seed, (pos *= lacunarity)... ) + float32v( 1 )) * pingPongStrength );
-            sum += noise * amp;
+            // Keep octave accumulation fused on every FMA-capable backend.
+            sum = FS_FMulAdd_f32( noise, amp, sum );
         }
 
         return sum;

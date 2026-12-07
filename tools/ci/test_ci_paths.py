@@ -560,7 +560,8 @@ class PathGateTests(unittest.TestCase):
         self.assertIn("python3-numpy python3-pil python3-jsonschema", lane)
         self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests\n", lane)
         self.assertNotIn("standalone Python", jobs["linux"])
-        self.assertIn("    timeout-minutes: 60\n", jobs["linux"])
+        self.assertIn("    timeout-minutes: ${{ github.event_name == 'pull_request' && "
+                      "github.base_ref == 'main' && 120 || 60 }}\n", jobs["linux"])
         aggregate = jobs["linux-result"]
         self.assertIn("    needs: [changes, linux, python-contracts]\n", aggregate)
         refusal = aggregate.split("      - name: Reject invalid dependencies\n", 1)[1].split(

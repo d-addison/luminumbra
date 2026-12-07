@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "1b2c192fe4361564893c512b86dd45536d23b323a4f190736b4c5bac52cd35c1",
+  "reason": "The vendored FastNoise arithmetic change and the SystemConfig.h authority revision bump are included by every client translation unit, so the selection is all 740 compiler-unit pairs. No first-party client translation unit changes in this PR."
+}
