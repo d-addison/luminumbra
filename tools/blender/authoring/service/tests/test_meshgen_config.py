@@ -341,11 +341,11 @@ class ProjectFiles(unittest.TestCase):
     def test_check_config_launcher_never_executes_project_or_cwd_startup_hooks(self):
         self.prepare_source_cli()
         sentinel = self.root / "startup-executed"
-        source = f"open({str(sentinel)!r}, 'w').write('ran')\n"
+        source = f"open({str(sentinel)!r}, 'w', encoding='utf-8').write('ran')\n"
         for location in (self.root, self.root / "game"):
             for name in ("ast.py", "sitecustomize.py", "usercustomize.py"):
-                (location / name).write_text(source)
-            (location / "startup.pth").write_text("import builtins; " + source)
+                (location / name).write_text(source, encoding="utf-8")
+            (location / "startup.pth").write_text("import builtins; " + source, encoding="utf-8")
         before = self.snapshot()
         result = self.source_cli()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -461,7 +461,7 @@ class Packaging(unittest.TestCase):
         validate_schema(defaults(), config_schema())
         resources = {**packaged_schemas(), "meshgen.defaults.v1.json": defaults()}
         for name, value in resources.items():
-            self.assertEqual(json.loads((SERVICE/"luminumbra_author"/"schemas"/name).read_text()), value)
+            self.assertEqual(json.loads((SERVICE/"luminumbra_author"/"schemas"/name).read_text(encoding="utf-8")), value)
         self.assertIn("workers.finisher.memory_mib", FIELDS)
         self.assertIn("workers.finisher.cpu_threads", FIELDS)
 
@@ -474,8 +474,8 @@ class Packaging(unittest.TestCase):
             source = root/"source"; source.mkdir()
             for name in package.SERVICE_MODULES:
                 shutil.copyfile(SERVICE/"luminumbra_author"/name, source/name)
-            (source/"finish_candidate.py").write_text("import bpy\n")
-            (source/"provenance.json").write_text('{}')
+            (source/"finish_candidate.py").write_text("import bpy\n", encoding="utf-8")
+            (source/"provenance.json").write_text('{}', encoding="utf-8")
             (source/"candidates").mkdir()
             (source/"candidates/candidate.glb").write_bytes(b"excluded")
             with patch.object(package, "SOURCE_DIRECTORY", source):
@@ -497,7 +497,7 @@ class Packaging(unittest.TestCase):
         import ast
         for name in ("meshgen_registry", "meshgen_config", "meshgen_contracts", "meshgen_scripts",
                      "meshgen_licence", "meshgen_backend", "meshgen_jobs"):
-            tree = ast.parse((SERVICE/"luminumbra_author"/(name+".py")).read_text())
+            tree = ast.parse((SERVICE/"luminumbra_author"/(name+".py")).read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 names = [item.name for item in node.names] if isinstance(node, ast.Import) else (
                     [node.module] if isinstance(node, ast.ImportFrom) and not node.level else [])
@@ -521,10 +521,10 @@ class Packaging(unittest.TestCase):
         files = list((SERVICE/"luminumbra_author").glob("meshgen_*.py")) + list((SERVICE/"tests").glob("test_meshgen*.py"))
         for path in files:
             relative = path.relative_to(repo).as_posix()
-            self.assertEqual(module.inspect_path(relative) + module.inspect_text(relative, path.read_text()), [], relative)
+            self.assertEqual(module.inspect_path(relative) + module.inspect_text(relative, path.read_text(encoding="utf-8")), [], relative)
 
     def test_existing_ci_discovers_new_service_tests(self):
-        workflow = (SERVICE.parents[3]/".github/workflows/blender-authoring.yml").read_text()
+        workflow = (SERVICE.parents[3]/".github/workflows/blender-authoring.yml").read_text(encoding="utf-8")
         self.assertIn("unittest discover -s tools/blender/authoring/service/tests", workflow)
         self.assertIn("ubuntu-24.04", workflow)
         self.assertIn("windows-2025", workflow)
