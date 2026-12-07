@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from itertools import product
+from concurrent.futures import Future
 import contextlib
 import io
 import json
@@ -1373,6 +1374,73 @@ class PythonTestsRunnerTests(unittest.TestCase):
         self.assertIn("Finished: a: ok", out.getvalue())
         self.assertNotIn("Slowest python test files", out.getvalue())
 
+    def test_interrupt_reports_unreported_results_once_and_omits_cancelled_tests(self):
+        completed = [Future(), Future(), Future(), Future()]
+        completed[0].set_result((0, "already reported\n", 0.1))
+        completed[1].set_exception(OSError("reader failed"))
+        completed[2].set_result((130, "cleanup output\n", 0.2))
+        completed[3].cancel()
+
+        def interrupt_after_first(futures):
+            yield completed[0]
+            raise KeyboardInterrupt
+
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                patch.object(gate, "as_completed", interrupt_after_first), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            executor.return_value.submit.side_effect = completed
+            code = gate.run_python_tests(self.root, [("done",), ("broken",), ("active",), ("queued",)], 2)
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue().count("already reported"), 1)
+        self.assertEqual(out.getvalue().count("cleanup output"), 1)
+        self.assertIn("OSError: reader failed", out.getvalue())
+        self.assertNotIn("queued", out.getvalue())
+
+    def test_second_interrupt_during_stop_still_reports_pending_output(self):
+        future = Future()
+        future.set_result((130, "cleanup output\n", 0.1))
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                patch.object(gate, "as_completed", side_effect=KeyboardInterrupt), \
+                patch.object(gate.ActiveProcesses, "stop", side_effect=[KeyboardInterrupt, None]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            executor.return_value.submit.return_value = future
+            gate.run_python_tests(self.root, [("active",)], 2)
+        self.assertIn("cleanup output", out.getvalue())
+
+    def test_interrupt_during_submission_retains_already_submitted_output(self):
+        future = Future()
+        future.set_result((0, "submitted output\n", 0.1))
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            executor.return_value.submit.side_effect = [future, KeyboardInterrupt]
+            code = gate.run_python_tests(self.root, [("submitted",), ("unsubmitted",)], 2)
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue().count("submitted output"), 1)
+        self.assertNotIn("unsubmitted", out.getvalue())
+
+    def test_interrupt_while_retrieving_result_retains_its_output(self):
+        future = Mock()
+        future.cancelled.return_value = False
+        future.result.side_effect = [KeyboardInterrupt, (0, "completed output\n", 0.1)]
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                patch.object(gate, "as_completed", return_value=[future]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            executor.return_value.submit.return_value = future
+            code = gate.run_python_tests(self.root, [("completed",)], 2)
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue().count("completed output"), 1)
+
+    def test_empty_parallel_lane_has_no_output_blocks(self):
+        code, out, err = self.run_lane([], "--jobs", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("Running:", out)
+        self.assertIn("0 files", out)
+
     def test_process_registered_after_interrupt_is_terminated_and_refused(self):
         processes = gate.ActiveProcesses()
         processes.stop()
@@ -1579,13 +1647,140 @@ class PythonTestsRunnerTests(unittest.TestCase):
             yield  # pragma: no cover - makes this a generator like as_completed
         return interrupting_as_completed
 
-    def run_real_interrupted_lane(self, commands, markers, jobs=2):
+    def run_real_interrupted_lane(self, commands, markers, jobs=2, serial_only=()):
         out, err = io.StringIO(), io.StringIO()
         begin = time.monotonic()
-        with patch.object(gate, "as_completed", self.interrupt_once_started(markers)), \
+        interrupt = self.interrupt_once_started(markers)
+        interrupted = False
+        original_wait = subprocess.Popen.wait
+
+        def completions(futures):
+            nonlocal interrupted
+            if futures and not interrupted:
+                interrupted = True
+                yield from interrupt(futures)
+
+        def wait(process, *args, **kwargs):
+            # Also interrupt the old main-thread tail path, so the detector fails
+            # on that implementation rather than waiting for the child to time out.
+            if serial_only and threading.current_thread() is threading.main_thread() and not interrupted:
+                next(completions([process]))
+            return original_wait(process, *args, **kwargs)
+
+        with patch.object(gate, "as_completed", completions), \
+                patch.object(subprocess.Popen, "wait", wait), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = gate.run_python_tests(self.root, commands, jobs)
+            code = gate.run_python_tests(self.root, commands, jobs, serial_only)
         return code, time.monotonic() - begin, out.getvalue(), err.getvalue()
+
+    def test_interrupted_lane_reports_real_child_cleanup_output(self):
+        # Both buffered entry points must report the bytes written during graceful
+        # shutdown, including an unflushed final fragment and merged stderr.
+        for tail in (False, True):
+            with self.subTest(tail=tail):
+                marker = f"cleanup-{tail}.ready"
+                command = self.script(f"test_cleanup_{tail}.py", (
+                    "import pathlib, sys, time\n"
+                    "try:\n"
+                    "    print('before interrupt', flush=True)\n"
+                    f"    pathlib.Path({marker!r}).write_text('ready', encoding='utf-8')\n"
+                    "    time.sleep(30)\n"
+                    "finally:\n"
+                    "    print('finally ran', file=sys.stderr, flush=True)\n"
+                    "    sys.stdout.write('final fragment')\n"
+                ))
+                code, elapsed, out, err = self.run_real_interrupted_lane(
+                    [command], [marker], serial_only=(command,) if tail else ())
+                self.assertEqual(code, 130, out + err)
+                self.assertEqual(out.count("finally ran"), 1, out + err)
+                self.assertEqual(out.count("before interrupt"), 1, out + err)
+                self.assertEqual(out.count("final fragment"), 1, out + err)
+                self.assertEqual(out.count(f"Finished: {command[0]}:"), 1, out + err)
+                self.assertLess(elapsed, 15.0, "output draining hung the interrupted lane")
+
+    def test_late_registration_preserves_real_child_output(self):
+        for payload in (b"", b"startup\xff\xe2\x82"):
+            with self.subTest(payload=payload):
+                command = self.script("test_late_output.py", f"import os\nos.write(1, {payload!r})\n")
+                processes = gate.ActiveProcesses()
+                processes.stop()
+                start = gate._start_python_test
+
+                def finished_child(root, command):
+                    child = start(root, command)
+                    self.addCleanup(self.reap_child, child)
+                    child.wait(timeout=10)
+                    return child
+
+                with patch.object(gate, "_start_python_test", finished_child):
+                    code, output, _ = gate._run_python_test_buffered(self.root, command, processes)
+                self.assertEqual(code, 0)
+                self.assertEqual(output, payload.decode("utf-8", errors="replace"))
+
+    def test_interrupted_stubborn_child_reports_output_within_deadline(self):
+        command = self.script("test_stubborn_output.py", (
+            "import os, pathlib, signal, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "if hasattr(signal, 'SIGBREAK'): signal.signal(signal.SIGBREAK, signal.SIG_IGN)\n"
+            "os.write(1, b'output before forced stop\\xff' + b'x' * 100)\n"
+            "pathlib.Path('stubborn.ready').write_text('ready', encoding='utf-8')\n"
+            "time.sleep(30)\n"
+        ))
+        stop = gate.ActiveProcesses.stop
+
+        def immediate_stop(processes):
+            stop(processes, grace=0.0)
+
+        with patch.object(gate.ActiveProcesses, "stop", immediate_stop), \
+                patch.object(gate, "MAX_BUFFERED_OUTPUT_BYTES", 64):
+            code, elapsed, out, err = self.run_real_interrupted_lane([command], ["stubborn.ready"])
+        self.assertEqual(code, 130, out + err)
+        self.assertIn("output before forced stop\ufffd", out)
+        self.assertIn("buffer limit reached", out)
+        self.assertLess(elapsed, 15.0, "a child ignoring interrupts hung output collection")
+
+    def test_wait_deadlines_preserve_output_and_running_process_ownership(self):
+        for stopping, refused, expires in ((False, False, False), (True, False, False),
+                                           (True, False, True), (True, True, True)):
+            with self.subTest(stopping=stopping, refused=refused, expires=expires):
+                code = None if expires else 0
+                child = Mock(returncode=code, stdout=io.BytesIO(b"retained output"), _ci_start_error="")
+                child.poll.return_value = code
+                timeout = subprocess.TimeoutExpired("test.py", gate.REAP_SECONDS)
+                child.wait.side_effect = [timeout, timeout if expires else 0]
+                processes = Mock(spec=gate.ActiveProcesses, stopping=stopping)
+                if refused:
+                    processes.register.side_effect = gate.LaneInterrupted
+                with patch.object(gate, "_start_python_test", return_value=child), \
+                        patch.object(gate, "_stop_tree"):
+                    result, output, _ = gate._run_python_test_buffered(self.root, ("test.py",), processes)
+                self.assertEqual(result, 130 if expires else 0)
+                self.assertEqual(output, "retained output")
+                if refused:
+                    child.wait.assert_not_called()
+                else:
+                    waits = [call.kwargs["timeout"] for call in child.wait.call_args_list]
+                    self.assertEqual(waits, [0.1, gate.INTERRUPT_GRACE_SECONDS +
+                                            gate.TERMINATE_GRACE_SECONDS + gate.REAP_SECONDS
+                                            if stopping else 0.1])
+                if expires:
+                    processes.release.assert_not_called()
+                else:
+                    processes.release.assert_called_once_with(child)
+
+    def test_windows_taskkill_fallback_has_a_deadline(self):
+        for force in (False, True):
+            for error in (None, OSError("denied"), ValueError("closed"),
+                          subprocess.TimeoutExpired("taskkill", gate.REAP_SECONDS)):
+                with self.subTest(force=force, error=error), \
+                        patch.object(gate.os, "name", "nt"), \
+                        patch.object(gate.subprocess, "run", side_effect=error) as run:
+                    child = Mock(pid=123, _ci_job=None)
+                    gate._stop_tree(child, force)
+                self.assertEqual(run.call_args.kwargs["timeout"], gate.REAP_SECONDS)
+                self.assertEqual(run.call_args.args[0], ["taskkill", "/PID", "123", "/T"] +
+                                 (["/F"] if force else []))
 
     def kill_leftovers(self, *names):
         """Clean up after a broken run, so a red test does not leave writers behind."""
@@ -1707,8 +1902,11 @@ class PythonTestsRunnerTests(unittest.TestCase):
     @POSIX_ONLY
     def test_abandoned_pipe_reports_both_truncation_reasons(self):
         self.assert_abandoned_buffer(64)
+        self.assert_abandoned_buffer(64, interrupted=True)
 
-    def assert_abandoned_buffer(self, limit):
+    def assert_abandoned_buffer(self, limit, interrupted=False):
+        (self.root / "writer.ready").unlink(missing_ok=True)
+        (self.root / "leader.ready").unlink(missing_ok=True)
         command = self.script("test_writing_escapee.py", (
             "import pathlib, subprocess, sys, time\n"
             "body = ('import os,pathlib,time\\nos.write(1, b\"x\" * 128)\\n'\n"
@@ -1720,25 +1918,39 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "deadline = time.monotonic() + 5\n"
             "while not pathlib.Path('writer.ready').exists():\n"
             "    if time.monotonic() >= deadline: raise RuntimeError('writer never ready')\n"
-            "    time.sleep(.01)\n"))
+            "    time.sleep(.01)\n"
+            "pathlib.Path('leader.ready').write_text('ready', encoding='utf-8')\n" +
+            ("time.sleep(30)\n" if interrupted else "")))
         self.addCleanup(self.kill_leftovers, "writer.pid")
         captured = []
+        drained = threading.Event()
         original = gate._drain
 
         def spy(*args, **kwargs):
             captured.append(args[1])
-            return original(*args, **kwargs)
+            try:
+                return original(*args, **kwargs)
+            finally:
+                drained.set()
 
         with patch.object(gate, "_drain", spy), patch.object(gate, "PIPE_DRAIN_SECONDS", 0.1), \
+                patch.object(gate, "INTERRUPT_DRAIN_SECONDS", 0.1), \
                 patch.object(gate, "PIPE_ABANDON_SECONDS", 0.1), \
                 patch.object(gate, "MAX_BUFFERED_OUTPUT_BYTES", limit, create=True):
-            code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
-        self.assertEqual(code, 0, out)
+            if interrupted:
+                code, elapsed, out, err = self.run_real_interrupted_lane([command], ["leader.ready"])
+                self.assertEqual(code, 130, out + err)
+                self.assertLess(elapsed, 15.0)
+            else:
+                code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
+                self.assertEqual(code, 0, out)
         self.assertIn("kept the pipe open", out)
         self.assertEqual("buffer limit reached" in out, limit == 64)
         size = sum(map(len, captured[0]))
         time.sleep(0.5)
         self.assertEqual(sum(map(len, captured[0])), size)
+        self.kill_leftovers("writer.pid")
+        self.assertTrue(drained.wait(10), "fixture reader survived its final writer")
 
     def test_buffer_limit_preserves_exit_code(self):
         command = self.script("test_large_output.py", "print('x' * 20000)\nraise SystemExit(3)\n")
