@@ -1076,7 +1076,7 @@ class DeliveryRefusals(unittest.TestCase):
                 M.verify_git(source, spec)
             self.assertEqual(git.call_count, 3)
             self.assertEqual([call.args[1:] for call in git.call_args_list], [
-                ("rev-parse", "HEAD", "HEAD:"), ("ls-files", "--stage", "-v", "-z"),
+                ("show", "--no-patch", "--format=%H%n%T", "HEAD"), ("ls-files", "--stage", "-v", "-z"),
                 ("ls-tree", "-rz", M.REVISION)])
             original = (source / ".git/index").read_bytes()
             for flag in ("--assume-unchanged", "--skip-worktree", "--chmod=+x"):
@@ -1124,8 +1124,11 @@ class DeliveryRefusals(unittest.TestCase):
         with self.small_git_source() as (source, spec, nested):
             for directory in (source, source / "nested"):
                 with self.subTest(directory=directory.name):
-                    old = M.git(directory, "show", "--no-patch", "--format=%T", "HEAD").strip().decode()
-                    current = M.git(directory, "rev-parse", "HEAD:").strip().decode()
+                    # Oracle: the raw commit object's own tree line.
+                    old = M.git(directory, "cat-file", "commit", "HEAD").split(b"\n", 1)[0].decode()
+                    self.assertTrue(old.startswith("tree "))
+                    old = old[len("tree "):]
+                    current = M.git(directory, "show", "--no-patch", "--format=%H%n%T", "HEAD").splitlines()[1].decode()
                     self.assertEqual(old, spec.data["tree"])
                     self.assertEqual(current, old)
                     self.assertNotEqual(current, nested)
@@ -1137,7 +1140,7 @@ class DeliveryRefusals(unittest.TestCase):
         def native_parent_glob(directory, argv, environment, input_bytes=None, *, cancellation=None):
             converted = [re.sub(r"\{([^,{}]*)\}", r"\1", arg)
                          if '"' not in subprocess.list2cmdline([arg]) else arg for arg in argv]
-            if "--format=%T" in argv:
+            if "cat-file" in argv:
                 queries.append(directory)
             return original(directory, converted, environment, input_bytes, cancellation=cancellation)
         with mock.patch.object(M, "run_command", side_effect=native_parent_glob):
@@ -1162,7 +1165,7 @@ class DeliveryRefusals(unittest.TestCase):
                     M.git(source, "rev-parse", "HEAD^{tree}")
                 M.verify_git(source, spec)
             self.assertIn(("HEAD^{tree}", "HEAD^tree"), queries)
-            self.assertIn(("HEAD:", "HEAD:"), queries)
+            self.assertIn(("HEAD", "HEAD"), queries)
 
     def test_root_tree_verification_retains_pin_and_tree_mismatch_refusals(self):
         with self.small_git_source() as (source, spec, nested):
