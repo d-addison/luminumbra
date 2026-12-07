@@ -22256,6 +22256,10 @@ TEST(GameSessionHeadlessWorldTest, OpenPlantPayloadRemovalUsesPlatformFileSemant
 #if defined(_WIN32) && !defined(__CYGWIN__)
         EXPECT_FALSE(session.SaveWorldState());
         EXPECT_EQ(SavedPresetTestDiskBytes(save), before);
+        EXPECT_FALSE(P::journal_pending(save));
+        // A sharing refusal must remain retryable while the reader is still open.
+        EXPECT_FALSE(session.SaveWorldState());
+        EXPECT_EQ(SavedPresetTestDiskBytes(save), before);
 #else
         EXPECT_TRUE(session.SaveWorldState());
         EXPECT_FALSE(fs::exists(payload));
@@ -22266,6 +22270,120 @@ TEST(GameSessionHeadlessWorldTest, OpenPlantPayloadRemovalUsesPlatformFileSemant
         opened.close();
         ASSERT_TRUE(session.SaveWorldState());
         EXPECT_FALSE(fs::exists(payload));
+    }
+}
+
+TEST(GameSessionHeadlessWorldTest, OpenEnergyPayloadRemovalUsesPlatformFileSemantics) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    for (const bool active_regions : {false, true}) {
+        SCOPED_TRACE(active_regions);
+        GameSession session;
+        session.SetRootPath(root.root_string());
+        session.SetJobSystem(&jobs);
+        session.SetActiveRegionsEnabled(active_regions);
+        session.SetAetherStateEnabled(true);
+        ASSERT_TRUE(session.CreateWorld("Opened energy removal", "1337", "default"));
+        auto* energy = session.GetEnergyFieldState();
+        ASSERT_NE(energy, nullptr);
+        energy->SetAnchorCell(0, 0);
+        energy->QueueDeposit(1, 0, 0, 0, 60000);
+        ASSERT_NO_FATAL_FAILURE(ApplySnapshotTestEnergy(session, 0));
+        ASSERT_TRUE(session.SaveWorldState());
+        const auto save = session.GetWorldSaveDir();
+        const auto payload = save / "aether_state.efs";
+        energy->ResetEmptyAtTick(session.GetSimulationTickCount());
+        std::ifstream opened(payload, std::ios::binary);
+        ASSERT_TRUE(opened.is_open());
+        const auto before = SavedPresetTestDiskBytes(save);
+#if defined(_WIN32) && !defined(__CYGWIN__)
+        EXPECT_FALSE(session.SaveWorldState());
+        EXPECT_EQ(SavedPresetTestDiskBytes(save), before);
+        EXPECT_FALSE(P::journal_pending(save));
+#else
+        EXPECT_TRUE(session.SaveWorldState());
+        EXPECT_FALSE(fs::exists(payload));
+#endif
+        std::ostringstream retained;
+        retained << opened.rdbuf();
+        EXPECT_EQ(retained.str(), before.at("aether_state.efs"));
+        opened.close();
+        ASSERT_TRUE(session.SaveWorldState());
+        EXPECT_FALSE(fs::exists(payload));
+    }
+}
+
+TEST(GameSessionHeadlessWorldTest, OpenIndexedPayloadRemovalsUsePlatformFileSemantics) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    for (const auto* member : {"chunks/region/plant-identities.json",
+                               FieldPageState::kRelativePath,
+                               Luminumbra::world::GroundObjectStore::kRelativePath}) {
+        SCOPED_TRACE(member);
+        GameSession session;
+        EnableSnapshotSession(session, root, jobs);
+        ASSERT_TRUE(session.CreateWorld("Opened indexed removal", "1337", "default"));
+        ASSERT_TRUE(session.GetFieldPages().empty());
+        ASSERT_TRUE(session.GetGroundObjects().empty());
+        ASSERT_EQ(session.GetSimulationEventBus().next_sequence(), 0u);
+        const auto save = session.GetWorldSaveDir();
+        // Seed committed siblings through the public writers while the live session stays empty.
+        // Its next save must remove them, without changing any sibling if one reader refuses.
+        auto ledger = session.GetActiveRegionLedger();
+        ledger.pin(kFieldOwner, true, session.GetWorldClock());
+        std::uint64_t ground_id = 0;
+        std::uint64_t plant_id = 0;
+        ASSERT_TRUE(ledger.allocate_persistent_id(ground_id));
+        ASSERT_TRUE(ledger.allocate_persistent_id(plant_id));
+        Luminumbra::world::GroundObjectStore ground;
+        ASSERT_TRUE(ground.insert({.id = ground_id, .type = 1, .x_mm = 8000, .z_mm = 8000}));
+        entt::registry plants;
+        const auto plant = ClockTestPlant(plants, {8, 0, 8});
+        plants.emplace<C::PlantRegionComponent>(
+            plant, plant_id, kFieldOwner.x, kFieldOwner.z, session.GetWorldClock().tick());
+        const auto snapshot = luminumbra::foliage::BuildPlantEntitySnapshot(plants, true);
+        std::string plant_error;
+        ASSERT_TRUE(
+            luminumbra::foliage::ValidatePlantEntitySnapshot(snapshot, ledger, ground, plant_error))
+            << plant_error;
+        FieldPageState fields;
+        ASSERT_NO_FATAL_FAILURE(PopulateSessionFieldFixture(fields, 1337));
+        {
+            P::WorldSaveService::SaveFactsScope facts(save);
+            P::SaveTransaction transaction(
+                save, session.GetWorldClock().tick(), {}, &P::WorldSaveService::member_digest);
+            std::vector<std::string> errors;
+            ASSERT_TRUE(transaction.begin(&errors));
+            ASSERT_TRUE(P::WorldSaveService::save_plant_entities(snapshot, save, &errors));
+            ASSERT_TRUE(P::WorldSaveService::save_field_pages(fields, save, &errors));
+            ASSERT_TRUE(P::WorldSaveService::save_ground_objects(ground, save, &errors));
+            ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
+                ReadClockTestFile(save / "world_info.json"), ledger, save, &errors));
+            ASSERT_TRUE(P::WorldSaveService::finalize_indexed_envelope(save, &errors));
+            ASSERT_TRUE(transaction.commit(&errors));
+        }
+        ASSERT_TRUE(P::WorldSaveService::validate_save(save));
+        const auto payload = save / member;
+        std::ifstream opened(payload, std::ios::binary);
+        ASSERT_TRUE(opened.is_open());
+        const auto before = SavedPresetTestDiskBytes(save);
+#if defined(_WIN32) && !defined(__CYGWIN__)
+        EXPECT_FALSE(session.SaveWorldState());
+        EXPECT_EQ(SavedPresetTestDiskBytes(save), before);
+        EXPECT_FALSE(P::journal_pending(save));
+#else
+        EXPECT_TRUE(session.SaveWorldState());
+        EXPECT_FALSE(fs::exists(payload));
+#endif
+        std::ostringstream retained;
+        retained << opened.rdbuf();
+        EXPECT_EQ(retained.str(), before.at(member));
+        opened.close();
+        ASSERT_TRUE(session.SaveWorldState());
+        EXPECT_FALSE(fs::exists(payload));
+        EXPECT_TRUE(P::WorldSaveService::validate_save(save));
     }
 }
 

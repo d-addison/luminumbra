@@ -2581,8 +2581,12 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         session = read_source("src/luminumbra_common/world/GameSession.cpp")
         save = self.function(session, "SaveWorldStateToImpl")
         for admission in ("PrepareWorldMetadataTo(", "prepared_plants.prepare(",
-                          "prepared_chunks.prepare(", "energy_snapshot.SerializeRecord(" ):
+                          "prepared_chunks.prepare(", "PrepareSessionEnergy(" ):
             self.assertLess(save.index(admission), save.index("prepared_chunks.publish("))
+        energy_preparation = self.function(session, "PrepareSessionEnergy", "")
+        for serialization in ("SerializeRegionalRecord(", "SerializeRecord("):
+            self.assertLess(energy_preparation.index(serialization),
+                            energy_preparation.index("prepared.state ="))
         self.assertRegex(save, r"write_chunks\s*&&\s*!prepared_chunks\.prepare\(")
         self.assertIn("!full_snapshot && has_snapshot", save)
         self.assertNotIn("admit_world_write(", save)
@@ -2723,8 +2727,11 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                                 "SaveWorldStateToImpl")
         self.assertIn("prepared_plants.publish(save_dir, &errors)", session)
         self.assertNotIn("save_plant_entities(", session)
-        self.assertEqual(session.count("SerializeRecord("), 1)
-        self.assertIn("write_file_durably(energy_path, energy_bytes)", session)
+        self.assertEqual(session.count("PrepareSessionEnergy("), 1)
+        energy_preparation = self.function(
+            read_source("src/luminumbra_common/world/GameSession.cpp"), "PrepareSessionEnergy", "")
+        self.assertEqual(energy_preparation.count("SerializeRecord("), 1)
+        self.assertRegex(session, r"write_file_durably\(\s*energy_path,\s*prepared_energy\.bytes\)")
         self.assertLess(session.index("prepared_plants.prepare("),
                         session.index("prepared_chunks.publish("))
 
