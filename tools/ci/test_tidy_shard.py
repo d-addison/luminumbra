@@ -211,12 +211,12 @@ class ShardShellTests(unittest.TestCase):
 
     def test_files0_preserves_unusual_names_relative_db_paths_and_tracked_config(self):
         unusual = "test/hash # dollar $ newline\nname.cpp"
-        (self.root / unusual).write_text("fixture")
+        (self.root / unusual).write_text("fixture", encoding="utf-8")
         build = self.root / "build/tidy"
         database = build / "compile_commands.json"
-        entries = json.loads(database.read_text())
+        entries = json.loads(database.read_text(encoding="utf-8"))
         entries.append({"file": "../../" + unusual, "directory": str(build)})
-        database.write_text(json.dumps(entries))
+        database.write_text(json.dumps(entries), encoding="utf-8")
         chosen = [self.files[0], unusual]
         manifest = self.selection_file(b"\0".join(os.fsencode(p) for p in chosen + chosen) + b"\0")
         result, calls = self.run_gate("--files0-from", manifest)
@@ -243,7 +243,7 @@ class ShardShellTests(unittest.TestCase):
         manifest = self.selection_file(os.fsencode(self.root / "src/regular.cpp") + b"\0")
         db = self.root / "build/tidy/compile_commands.json"
         for data in ("[]", "not json", '[{"directory": null}]'):
-            db.write_text(data)
+            db.write_text(data, encoding="utf-8")
             result, calls = self.run_gate("--files0-from", manifest)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(calls, [])
@@ -356,7 +356,7 @@ class ShardWorkflowTests(unittest.TestCase):
                                              result.stderr)
                             self.assertEqual(summary.exists(), routed)
                             if routed:
-                                self.assertEqual(summary.read_text(), result.stdout)
+                                self.assertEqual(summary.read_text(encoding="utf-8"), result.stdout)
                                 self.assertIn("route: skipped", result.stdout)
 
     def test_public_tree_runs_shard_regressions(self):

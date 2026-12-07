@@ -52,7 +52,7 @@ class PatchIntegrationTests(unittest.TestCase):
         self.save()
 
     def save(self):
-        (self.root / MODULE.MANIFEST).write_text(json.dumps(self.manifest))
+        (self.root / MODULE.MANIFEST).write_text(json.dumps(self.manifest), encoding="utf-8")
         (self.root / MODULE.MANIFEST.parent / "jolt-startup.patch").write_bytes(self.patch)
 
     def prepare(self):
@@ -127,7 +127,7 @@ class PatchIntegrationTests(unittest.TestCase):
         (self.root / "vendor").mkdir()
         (self.root / "vendor/CMakeLists.txt").write_text(
             "FetchContent_Declare(JoltPhysics GIT_REPOSITORY "
-            "https://github.com/jrouwe/JoltPhysics.git GIT_TAG v5.3.0 SOURCE_SUBDIR Build)\n")
+            "https://github.com/jrouwe/JoltPhysics.git GIT_TAG v5.3.0 SOURCE_SUBDIR Build)\n", encoding="utf-8")
         # Exercise the real overlay declaration with its real manifest and code.
         for name in ("tools/ci/jolt_startup.py", "tools/ci/path_safety.py", "cmake/jolt_startup.cmake",
                      "cmake/patches/jolt-startup.json", "cmake/patches/jolt-startup.patch"):
@@ -147,7 +147,7 @@ class PatchIntegrationTests(unittest.TestCase):
         self.assertNotEqual(offline.declarations(self.root)["joltphysics"]["overlay"], original)
         lock["status"] = "resolved"
         lock_path = self.base / "lock.json"
-        lock_path.write_text(json.dumps(lock))
+        lock_path.write_text(json.dumps(lock), encoding="utf-8")
         with self.assertRaisesRegex(offline.DependencyError, "wrong declared dependency"):
             offline.verify(self.root, self.base / "absent-cache", lock_path)
         (self.root / "tools/ci/jolt_startup.py").unlink()
@@ -228,7 +228,7 @@ class PatchIntegrationTests(unittest.TestCase):
         command = subprocess.list2cmdline([sys.executable, "-I", "-B", str(driver)])
         unsupported.write_text(
             "@echo off\n" + command + " %*\n" if os.name == "nt" else
-            "#!/bin/sh\nexec " + shlex.join([sys.executable, "-I", "-B", str(driver)]) + ' "$@"\n')
+            "#!/bin/sh\nexec " + shlex.join([sys.executable, "-I", "-B", str(driver)]) + ' "$@"\n', encoding="utf-8")
         unsupported.chmod(0o755)
         # This executable supplies only old interpreter version metadata to the
         # real FindPython3 probe; no substitute verifier or package finder runs.
@@ -243,7 +243,7 @@ class PatchIntegrationTests(unittest.TestCase):
                 if label == "supported":
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((self.output / self.name).read_bytes(), self.after)
-                    self.assertEqual((build / "sources.txt").read_text(), (self.output / self.name).as_posix())
+                    self.assertEqual((build / "sources.txt").read_text(encoding="utf-8"), (self.output / self.name).as_posix())
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("Python3", result.stdout + result.stderr)
@@ -252,7 +252,7 @@ class PatchIntegrationTests(unittest.TestCase):
                         self.assertIn("unsuitable version", result.stdout + result.stderr)
                     self.assertFalse(self.output.exists())
                 self.assertEqual((self.source / self.name).read_bytes(), self.before)
-                self.assertNotRegex((build / "CMakeCache.txt").read_text(), r"(?m)^CMAKE_(?:C|CXX)_COMPILER:")
+                self.assertNotRegex((build / "CMakeCache.txt").read_text(encoding="utf-8"), r"(?m)^CMAKE_(?:C|CXX)_COMPILER:")
 
     def test_fixture_aliases_bind_injections_to_accessed_paths(self):
         temporary_directory = tempfile.TemporaryDirectory
@@ -320,13 +320,13 @@ class PatchIntegrationTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=10)
                 if refusal is None:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual((build / "sources.txt").read_text(), (output / self.name).as_posix())
+                    self.assertEqual((build / "sources.txt").read_text(encoding="utf-8"), (output / self.name).as_posix())
                     self.assertEqual((output / self.name).read_bytes(), self.after)
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(refusal, result.stdout + result.stderr)
                 self.assertEqual(target.read_bytes(), self.before)
-                self.assertNotRegex((build / "CMakeCache.txt").read_text(), r"(?m)^CMAKE_(?:C|CXX)_COMPILER:")
+                self.assertNotRegex((build / "CMakeCache.txt").read_text(encoding="utf-8"), r"(?m)^CMAKE_(?:C|CXX)_COMPILER:")
 
     def test_uniform_crlf_preimages_preserve_source_and_produce_exact_lf(self):
         before = b"\tfirst \t\n\nold\nlast \t\n"
@@ -383,8 +383,8 @@ class PatchIntegrationTests(unittest.TestCase):
                     current = target.lstat()
                     for field in ("st_mode", "st_size", "st_mtime_ns", "st_ctime_ns", "st_ino", "st_dev", "st_nlink"):
                         self.assertEqual(getattr(current, field), getattr(metadata, field), field)
-        self.assertEqual((build / "sources.txt").read_text(), (self.output / self.name).as_posix())
-        self.assertNotRegex((build / "CMakeCache.txt").read_text(), r"(?m)^CMAKE_(?:C|CXX)_COMPILER:")
+        self.assertEqual((build / "sources.txt").read_text(encoding="utf-8"), (self.output / self.name).as_posix())
+        self.assertNotRegex((build / "CMakeCache.txt").read_text(encoding="utf-8"), r"(?m)^CMAKE_(?:C|CXX)_COMPILER:")
         corrupted = encoded.replace(b"old", b"bad")
         target.write_bytes(corrupted)
         output_metadata = (self.output / self.name).lstat()
@@ -758,7 +758,7 @@ class PatchIntegrationTests(unittest.TestCase):
         for value in ([], {**self.manifest, "files": [None]},
                       {**self.manifest, "files": [{"path": 7}]}):
             with self.subTest(value=value):
-                (self.root / MODULE.MANIFEST).write_text(json.dumps(value))
+                (self.root / MODULE.MANIFEST).write_text(json.dumps(value), encoding="utf-8")
                 with self.assertRaises(MODULE.PatchError):
                     self.prepare()
                 self.assertFalse(self.output.exists())
