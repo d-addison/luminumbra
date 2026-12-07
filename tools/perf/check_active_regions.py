@@ -97,11 +97,16 @@ def parse(raw):
         raise ValueError("invalid JSON encoding or nesting") from error
 
 
-def relative(root, name):
+def reference_name(name):
     require(isinstance(name, str) and len(name) <= 1024 and "\\" not in name
             and ":" not in name and all(p not in ("", ".", "..") for p in name.split("/")),
             "invalid evidence reference")
-    return resolve_reference(root, name, max_depth=16)
+    require(len(name.split("/")) <= 16, "fixture traversal depth budget exceeded")
+    return name
+
+
+def relative(root, name):
+    return resolve_reference(root, reference_name(name), max_depth=16)
 
 
 def location(value):
@@ -111,7 +116,9 @@ def location(value):
 
 
 def read(root, name, *, limit=MAX_FILE):
-    return read_bytes(root, relative(root, name), limit=limit)
+    # open_regular performs containment and identity checks through the owning
+    # reader. Do not repeat that filesystem walk while validating the name.
+    return read_bytes(root, root / reference_name(name), limit=limit)
 
 
 def digest_file(path, *, limit=None):
@@ -307,7 +314,7 @@ class Evidence:
         require(isinstance(files, dict) and 0 < len(files) <= MAX_FILES, "invalid artifact inventory")
         total = 0
         for name, item in files.items():
-            relative(root, name)
+            reference_name(name)
             require(isinstance(item, dict) and set(item) == {"size", "sha256"}
                     and uint(item["size"], MAX_FILE) and hex_string(item["sha256"]),
                     "invalid artifact receipt")
@@ -407,8 +414,9 @@ def validate(root, manifest):
     require(isinstance(effective, dict) and effective and effective.get("active_regions") is True
             and all(type(v) is bool for v in effective.values()), "missing effective simulation")
     evidence = Evidence(root, manifest.get("files"))
-    systems = evidence.json(manifest.get("systems"))
-    require(hashlib.sha256(evidence.raw(manifest["systems"])).hexdigest() == identity["systems_sha256"],
+    systems_raw = evidence.raw(manifest.get("systems"))
+    systems = parse(systems_raw)
+    require(hashlib.sha256(systems_raw).hexdigest() == identity["systems_sha256"],
             "systems identity mismatch")
     require(hashlib.sha256(evidence.raw(manifest.get("preset"))).hexdigest() == identity["preset_sha256"],
             "preset identity mismatch")
@@ -434,17 +442,19 @@ def validate(root, manifest):
             require(cell.get(key) == prefix + "/" + suffix, "worker artifact binding mismatch")
         directory = manifest["capture_root"] + f"/w{worker}"
         expected_commands = commands(manifest["binary"], manifest["runtime_root"], directory, config)
+        record_log = ""
         for mode in ("record", "replay", "moving"):
             receipt = cell.get(mode)
             process(receipt, worker)
             require(receipt["command"] == expected_commands[mode], "capture command mismatch")
             require(receipt.get("log") == prefix + "/" + mode + ".log", "worker log binding mismatch")
             log = evidence.raw(receipt.get("log")).decode("utf-8", errors="replace")
+            if mode == "record":
+                record_log = log
             starts = re.findall(r"JobSystem started with ([0-9]+) threads", log)
             require(starts and all(int(count) == worker for count in starts), "effective worker mismatch")
         trace = schedule(evidence.json(cell.get("trace")), ticks)
         require(evidence.raw(cell.get("recording")).startswith(b"LREC1"), "missing replay stream")
-        record_log = evidence.raw(cell["record"]["log"]).decode("utf-8", errors="replace")
         ends = re.findall(r"record: wrote .* \(([0-9]+) ticks, [0-9]+ input records, "
                           r"[0-9]+ checkpoints, end_hash=([0-9a-f]{16})\)", record_log)
         require(len(ends) == 1 and int(ends[0][0]) == ticks, "incomplete recorder completion")
