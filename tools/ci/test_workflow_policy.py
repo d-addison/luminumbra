@@ -1966,8 +1966,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "ba611285bd3890229a7c58962cdc833d6223581c3f2a959c2c4e00fd1705d2b1",
-            "windows-ucrt64": "258005b849a2e13a236c058e8add2ff5fb5059b2852fde01c47c2c69ed24df30",
+            "windows-msvc": "4e55720b700b48f170f89ffc60de78484ecffd5155a3f07999e26199d6d101bf",
+            "windows-ucrt64": "c09dde474eb7a6ab17f3cc1980d76e61381489ccfb34943ae10dc0388fe65293",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -2041,7 +2041,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 for command in configure:
                     self.assertIn('"-DPython3_EXECUTABLE=' + executable + '"', command)
                     self.assertEqual(command.count("-DPython3_EXECUTABLE="), 1)
-            self.assertEqual(consumers, 8)
+            self.assertEqual(consumers, 9)
             self.assertEqual(configures, 4)
 
         producer = jobs(self.workflows["windows-build.yml"])["windows-msvc"]
@@ -6821,6 +6821,87 @@ def windows_python_boundary_violations(workflow):
     return found
 
 
+
+def headroom_policy_violations(workflow):
+    errors = []
+    for profile, producer, shell_name, capture in (
+            ("msvc", "native", "pwsh", "Tee-Object -FilePath"),
+            ("ucrt64", "tests", "msys2 {0}", "tee")):
+        lane = steps(jobs(workflow)["windows-" + profile])
+        source_index = next(index for index, step in enumerate(lane) if value(step, "id", 8) == producer)
+        checks = [step for step in lane if "tools/ci/ctest_headroom.py" in step]
+        if len(checks) != 1:
+            errors.append(profile + ": one headroom check required")
+            continue
+        check = checks[0]
+        condition = value(check, "if", 8) or ""
+        expected_condition = ("${{ always() && needs.changes.outputs.needs_cpp != 'false' && (steps."
+                              + producer + ".outcome == 'success' || steps." + producer + ".outcome == 'failure') }}")
+        if condition != expected_condition:
+            errors.append(profile + ": check must run after CTest failure on the native route")
+        if lane.index(check) != source_index + 1 or value(check, "shell", 8) != shell_name:
+            errors.append(profile + ": check must immediately follow CTest in the lane shell")
+        run = value(check, "run", 8)
+        for argument in ("-I -B tools/ci/ctest_headroom.py", "--profile " + profile,
+                         "--inventory build/release/ctest.inventory.json", "--log build/release/ctest-output.log"):
+            if argument not in run:
+                errors.append(profile + ": missing " + argument)
+        producer_run = value(lane[source_index], "run", 8)
+        expected = ("tools/ci/ctest_shards.py run --profile " + profile +
+                    " --directory build/release | " + capture + " build/release/ctest-output.log")
+        guard = ("if ($LASTEXITCODE -ne 0) { throw 'CTest execution failed' }" if profile == "msvc"
+                 else "set -o pipefail")
+        if expected not in producer_run or guard not in producer_run:
+            errors.append(profile + ": retain CTest output and its failing exit status")
+    return errors
+
+
+class WorkflowCTestHeadroomPolicyTests(unittest.TestCase):
+    def test_ucrt_capture_retains_results_and_failure_status(self):
+        workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        producer = next(step for step in steps(jobs(workflow)["windows-ucrt64"])
+                        if value(step, "id", 8) == "tests")
+        run = value(producer, "run", 8)
+        pipeline = next(line.strip() for line in run.splitlines() if "ctest_shards.py run" in line)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "build/release").mkdir(parents=True)
+            for status in (0, 7):
+                with self.subTest(status=status):
+                    script = ('python() { printf "%s\\n" "Test #1: fixture ... Passed 1 sec"; return '
+                              + str(status) + '; }\nset -o pipefail\n' + pipeline)
+                    result = run_bash_script(script, cwd=root, capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertEqual((root / "build/release/ctest-output.log").read_text(encoding="utf-8"),
+                                     "Test #1: fixture ... Passed 1 sec\n")
+
+    def test_both_windows_lanes_check_headroom_after_success_and_failure(self):
+        workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        self.assertEqual(headroom_policy_violations(workflow), [])
+        mutations = (
+            ("always() && needs.changes.outputs.needs_cpp != 'false' && (steps.native.outcome", "success() && needs.changes.outputs.needs_cpp != 'false' && (steps.native.outcome"),
+            ("steps.tests.outcome == 'failure'", "steps.tests.outcome == 'success'"),
+            ("--profile msvc --inventory", "--profile ucrt64 --inventory"),
+            ("--profile ucrt64 --inventory", "--profile msvc --inventory"),
+            (" | Tee-Object -FilePath build/release/ctest-output.log", ""),
+            (" | tee build/release/ctest-output.log", ""),
+            ("set -o pipefail", "set +o pipefail"),
+            ("if ($LASTEXITCODE -ne 0) { throw 'CTest execution failed' }", ""),
+            ("steps.native.outcome == 'success' ||", "steps.native.outcome == 'success' &&"),
+            ("--log build/release/ctest-output.log", "--log different.log"),
+        )
+        for before, after in mutations:
+            with self.subTest(before=before):
+                mutated = workflow.replace(before, after, 1)
+                self.assertNotEqual(mutated, workflow)
+                self.assertTrue(headroom_policy_violations(mutated))
+        for profile in ("msvc", "ucrt64"):
+            lane = jobs(workflow)["windows-" + profile]
+            check = next(step for step in steps(lane) if "tools/ci/ctest_headroom.py" in step)
+            self.assertTrue(headroom_policy_violations(workflow.replace(check, "", 1)))
+        self.assertIn('"tools/ci/test_ctest_headroom.py"', (ROOT / "tools/ci/ci_paths.py").read_text(encoding="utf-8"))
+        self.assertIn('NAME CTestHeadroomContract', (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8"))
+
 class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -6842,7 +6923,7 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
                 if shell in WINDOWS_PYTHON_BASH_SHELLS]
         self.assertEqual(sorted(step for _, step in bash), sorted([
             "Run registered local-check deadlines", "Prepare fresh RmlUi build root", "Configure",
-            "Expose selected Python to Bash", "Expose selected Python to Bash"]))
+            "Expose selected Python to Bash", "Expose selected Python to Bash", "Check CTest timeout headroom"]))
         self.assertEqual({name for name, _ in bash}, {"windows-build.yml"})
         configures = sum(1 for workflow in self.workflows.values() for job in jobs(workflow).values()
                          if PYTHON_PATH_OUTPUT.search(job)
@@ -6970,7 +7051,7 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
                      if value(step, "shell", 8) == "bash" and "CI_PYTHON_BASH" in (value(step, "run", 8) or "")]
         consumers += [step for step in steps(jobs(self.windows)["windows-ucrt64"])
                       if value(step, "shell", 8) == "msys2 {0}" and "CI_PYTHON_BASH" in (value(step, "run", 8) or "")]
-        self.assertEqual(len(consumers), 2)
+        self.assertEqual(len(consumers), 3)
         for step in consumers:
             with self.subTest(step=value(step, "name", 6)), tempfile.TemporaryDirectory(prefix="selected python ") as directory:
                 root = Path(directory)
@@ -7032,6 +7113,7 @@ POLICY_CASE_PARTITIONS = {
 }
 POLICY_CLASS_PARTITIONS = {
     "WorkflowNativeSmokePolicyTests": "0",
+    "WorkflowCTestHeadroomPolicyTests": "0",
     "WorkflowPublishedReleasePolicyTests": "0",
     "WorkflowBaseEditPolicyTests": "0",
     "WorkflowDraftPolicyTests": "0",

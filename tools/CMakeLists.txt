@@ -2125,6 +2125,11 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" ProtectionTests)
     set_tests_properties(ReleaseGatesProtectionContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME CTestHeadroomContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_headroom.py")
+    set_tests_properties(CTestHeadroomContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     # Every borrowed-input consumer shares custody; recovery cases have separate
     # entries so real Git publication stays inside the existing deadlines.
     add_test(
@@ -2157,19 +2162,77 @@ if(BUILD_TESTING)
         set_tests_properties(RmlUiSourceInterruption_${boundary}
             PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
     endforeach()
+    # Explicit names keep every exhaustive, disjoint partition in acceptance evidence.
     add_test(
         NAME RmlUiSourceCommandContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
-                DeliveryRefusals PairedWorkflowInitialization HostedConfigurationContracts BootstrapInterpreterBinding
-                OwnedCommandLifetime CommandCancellationContract WindowsContainmentRefusal OwnershipFieldDiagnostics RootMismatchObservations
-                ConfigureCallerBoundaries Utf8SourceReads FixtureCleanupCustody SymlinkCapabilityGate)
-    set_tests_properties(RmlUiSourceCommandContract
+                --command-partition 0)
+    add_test(
+        NAME RmlUiSourceCommandContractPart1
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 1)
+    add_test(
+        NAME RmlUiSourceCommandContractPart2
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 2)
+    add_test(
+        NAME RmlUiSourceCommandContractPart3
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 3)
+    add_test(
+        NAME RmlUiSourceCommandContractPart4
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 4)
+    add_test(
+        NAME RmlUiSourceCommandContractPart5
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 5)
+    add_test(
+        NAME RmlUiSourceCommandContractPart6
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 6)
+    add_test(
+        NAME RmlUiSourceCommandContractPart7
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 7)
+    add_test(
+        NAME RmlUiSourceCommandContractPart8
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 8)
+    add_test(
+        NAME RmlUiSourceCommandContractPart9
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 9)
+    add_test(
+        NAME RmlUiSourceCommandContractPart10
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 10)
+    add_test(
+        NAME RmlUiSourceCommandContractPart11
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 11)
+    set_tests_properties(
+        RmlUiSourceCommandContract
+        RmlUiSourceCommandContractPart1
+        RmlUiSourceCommandContractPart2
+        RmlUiSourceCommandContractPart3
+        RmlUiSourceCommandContractPart4
+        RmlUiSourceCommandContractPart5
+        RmlUiSourceCommandContractPart6
+        RmlUiSourceCommandContractPart7
+        RmlUiSourceCommandContractPart8
+        RmlUiSourceCommandContractPart9
+        RmlUiSourceCommandContractPart10
+        RmlUiSourceCommandContractPart11
         PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
     foreach(recovery IN ITEMS
             borrowed_archive_without_git_returns_its_original_metadata
+            borrowed_archive_without_git_returns_its_original_metadata_unprepared
+            borrowed_archive_without_git_returns_its_original_metadata_partial
             borrowed_recovery_refuses_unknown_partial_and_changed_metadata
             setup_final_verification_failure_returns_the_complete_input
-            teardown_refusal_preserves_ancestor_and_can_retry_both_locations)
+            teardown_refusal_preserves_ancestor_and_can_retry_both_locations
+            teardown_refusal_preserves_ancestor_and_can_retry_both_locations_unpublished)
         add_test(
             NAME RmlUiSourceRecovery_${recovery}
             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
@@ -2180,10 +2243,15 @@ if(BUILD_TESTING)
     add_test(
         NAME LocalRmlUiRecipeContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_local_rmlui_recipe.py"
-                LocalSourceRecipe.test_documented_local_recipe_requires_both_owned_disconnected_sources)
+                LocalSourceRecipe.test_documented_local_recipe_requires_both_owned_disconnected_sources RecipePartitions)
     set_tests_properties(LocalRmlUiRecipeContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
     foreach(recipe IN ITEMS
+            documented_local_recipe_provisions_both_owned_sources
+            worker_refuses_partial_gcc_receipts
+            worker_refuses_mismatched_gcc_receipts
+            worker_refuses_partial_tidy_receipts
+            worker_refuses_mismatched_tidy_receipts
             worker_configures_both_owned_disconnected_sources
             worker_refuses_invalid_gcc_receipts
             worker_refuses_invalid_tidy_receipts)
