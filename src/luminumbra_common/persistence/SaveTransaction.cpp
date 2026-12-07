@@ -1444,7 +1444,7 @@ bool PrepareReceipt(const fs::path& save_dir,
 // Rebind, flush and obtain the observation through one writable control-file handle.
 detail::NamespaceFlushObservation FlushReceiptCarrier(const fs::path& path,
                                                       const ArtifactIdentity& expected) {
-    const HANDLE file = ::CreateFileW(path.c_str(),
+    const HANDLE file = ::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
                                       GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                                       FILE_SHARE_READ,
                                       nullptr,
@@ -1841,6 +1841,50 @@ bool ReadUndo(const fs::path& save_dir,
     return input->identity(identity) && identity == entry.undo_identity &&
            input->read(bytes, kMaxUndoBytes) && bytes.size() == entry.prev_bytes &&
            fnv1a64_bytes(bytes.data(), bytes.size()) == entry.prev_fnv64;
+}
+
+bool DetachInitialControl(const fs::path& save_dir,
+                          JournalDocument& document,
+                          const std::string& bytes,
+                          ArtifactIdentity& control,
+                          std::vector<std::string>* errors) {
+    if (!document.current_schema || document.cleanup || !document.entries.empty() ||
+        !document.receipts.empty())
+        return true;
+    const auto path = journal_directory(save_dir) / "txn.json";
+    std::uint64_t links = 0;
+    {
+        const SavedInputFile input(path);
+        ArtifactIdentity actual{};
+        std::string checked;
+        if (!input.identity(actual) || actual != control || !input.link_count(links) ||
+            !input.read(checked, kMaxSnapshotIndexBytes) || checked != bytes) {
+            AddError(errors, "initial snapshot control changed before recovery");
+            return false;
+        }
+    }
+    if (links == 1)
+        return true;
+    // The first header has no ownership record for its root staging name. A
+    // crash between link and source retirement leaves that name neutral: never
+    // append cleanup records through its inode or claim its removal. Stage one
+    // independent copy (bounded by the admitted 16 MiB control stream), retire
+    // only the verified journal link, then exclusively install the copy.
+    fs::path temporary;
+    ArtifactIdentity incoming{};
+    if (!WorldSaveService::prepare_restoration(
+            save_dir / "txn.json", bytes, temporary, incoming, errors))
+        return false;
+    const auto slot = CleanupStage(save_dir, document.undo_directory_identity, path);
+    if (!WorldSaveService::remove_owned_entry(path, control, errors, false, &slot)) {
+        WorldSaveService::remove_owned_entry(temporary, incoming, nullptr);
+        return false;
+    }
+    if (!WorldSaveService::publish_restoration(temporary, path, {}, incoming, errors))
+        return false;
+    control = incoming;
+    document.version = {};
+    return true;
 }
 
 bool VerifyRetiredIndexUndo(const fs::path& save_dir,
@@ -3276,6 +3320,8 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
         std::map<fs::path, ArtifactIdentity> inventory;
         if (!JournalInventory(save_dir, document, control, inventory, errors))
             return fail();
+        if (!DetachInitialControl(save_dir, document, bytes, control, errors))
+            return fail();
         if (!RollbackEntries(save_dir, document, control, errors)) {
             return fail();
         }
@@ -3383,6 +3429,9 @@ bool SaveTransaction::begin(std::vector<std::string>* errors) {
         return false;
     }
     try {
+        // Registry inventories and journal-relative names must use one spelling,
+        // including relative roots and Windows short-name ancestors.
+        m_save_dir = Filesystem::WeaklyCanonicalPath(m_save_dir);
         auto ownership = std::make_unique<TransactionOwnership>();
         const auto recovery = recover_pending_journal(m_save_dir, errors);
         if (recovery == RecoveryOutcome::Failed ||
