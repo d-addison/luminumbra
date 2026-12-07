@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def compact_cpp(source):
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
                         re.DOTALL)
     source = tokens.sub(lambda match: "" if match[0].startswith(("//", "/*"))
@@ -29,6 +30,22 @@ def cpp_block(source, anchor):
             if depth == 0:
                 return source[start:start + token.end()]
     raise AssertionError("unclosed C++ block: " + anchor)
+
+
+class CppExtractionTests(unittest.TestCase):
+    def test_block_boundaries_are_independent_of_source_newlines(self):
+        source = ('bool ready() {\n'
+                  '  // An unmatched brace } in a comment must not end the block.\n'
+                  '  auto work = []() { use("} and { are text"); };\n'
+                  '  work();\n'
+                  '}\n'
+                  'void following() { observe_lifecycle(); }\n')
+        for newline in ("\n", "\r\n", "\r"):
+            with self.subTest(newline=newline):
+                compact = compact_cpp(source.replace("\n", newline))
+                ready = cpp_block(compact, "boolready()")
+                self.assertEqual(ready, '{autowork=[](){use("}and{aretext");};work();}')
+                self.assertNotIn("observe_lifecycle", ready)
 
 
 class RuntimeConfigSourceContract(unittest.TestCase):

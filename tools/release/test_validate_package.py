@@ -540,7 +540,11 @@ class PackageTests(unittest.TestCase):
         if path.suffix == ".zip":
             with zipfile.ZipFile(path, "w") as archive:
                 for name, payload in payloads:
-                    archive.writestr(name, payload)
+                    # ZipInfo's constructor replaces os.sep on Windows. Preserve
+                    # the exact metadata spelling, including hostile backslashes.
+                    member = zipfile.ZipInfo()
+                    member.filename = name
+                    archive.writestr(member, payload)
         else:
             with tarfile.open(path, "w:gz") as archive:
                 for name, payload in payloads:
@@ -553,6 +557,17 @@ class PackageTests(unittest.TestCase):
         with patch.object(sys, "argv", [validator.__file__, *map(str, paths)]), contextlib.redirect_stdout(output):
             result = validator.main()
         return result, output.getvalue()
+
+    def test_fixture_preserves_archive_member_spelling(self):
+        members = ["pkg/sound.WAV", "pkg\\sound.WAV"]
+        with tempfile.TemporaryDirectory() as temp:
+            for separator in ("/", "\\"):
+                for suffix in (".tar.gz", ".zip"):
+                    with self.subTest(separator=separator, suffix=suffix):
+                        path = Path(temp) / ("package" + suffix)
+                        with patch.object(zipfile.os, "sep", separator):
+                            self.make_archive(path, members)
+                        self.assertEqual(validator.names(path), members)
 
     def test_main_and_cli_real_archives_and_multiple_inputs(self):
         with tempfile.TemporaryDirectory() as temp:
