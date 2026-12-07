@@ -5223,7 +5223,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                             f"{main} refs/heads/main\n", encoding="utf-8")
             fake.chmod(0o755)
             result = subprocess.run([BASH, "-c", f"set -euo pipefail\n{line}\nprintf '%s' \"${{remote%%[[:space:]]*}}\""],
-                                    env={"PATH": f"{directory}:{os.environ['PATH']}"},
+                                    env={**os.environ, "PATH": f"{directory}:{os.environ['PATH']}"},
                                     capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout, main)
 
