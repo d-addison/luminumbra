@@ -219,7 +219,8 @@ class DeferredStackEvidenceTests(unittest.TestCase):
         self.assertFalse(receipt['evidence_errors'])
         # A continuously writing descendant cannot extend shutdown indefinitely.
         receipt = {'evidence_errors': []}
-        with mock.patch.object(capture.runner.os, 'read', return_value=b'x' * 64), \
+        with mock.patch.object(capture.runner, '_log_pipe_reader',
+                               return_value=lambda: b'x' * 64), \
                 mock.patch.object(capture.runner, 'MAX_LOG_DRAIN_BYTES', 128), \
                 mock.patch.object(capture.runner, 'MAX_LOG_BYTES', 256):
             with capture.runner.bounded_log(path, receipt):
@@ -237,7 +238,8 @@ class DeferredStackEvidenceTests(unittest.TestCase):
             self.assertTrue(any('full' in error for error in receipt['evidence_errors']))
             self.assertTrue(receipt['log_truncated'])
         receipt = {'evidence_errors': []}
-        with mock.patch.object(capture.runner.os, 'read', side_effect=OSError('pipe read failed')):
+        with mock.patch.object(capture.runner, '_log_pipe_reader',
+                               return_value=mock.Mock(side_effect=OSError('pipe read failed'))):
             with capture.runner.bounded_log(path, receipt):
                 pass
         self.assertTrue(any('pipe read failed' in error for error in receipt['evidence_errors']))

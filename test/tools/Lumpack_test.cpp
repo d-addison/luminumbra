@@ -317,7 +317,8 @@ void CreateJunction(const fs::path& link, const fs::path& target) {
         WORD print_length;
         std::array<wchar_t, 2048> names; // Bounded junction target, including terminators.
     } data{};
-    const auto substitute = std::wstring(L"\\??\\") + target.native();
+    const auto substitute =
+        std::wstring(L"\\??\\") + fs::absolute(target).make_preferred().native();
     if (substitute.size() + 2 > data.names.size()) {
         CloseHandle(handle);
         FAIL() << "junction target exceeds fixture bound";
@@ -339,13 +340,15 @@ void CreateJunction(const fs::path& link, const fs::path& target) {
     const DWORD failure = GetLastError();
     CloseHandle(handle);
     ASSERT_NE(result, 0) << failure;
+    ASSERT_TRUE(fs::equivalent(link, target));
 }
 
 TEST(LumpackTest, WindowsJunctionsRefuseWithoutSymlinkPrivilege) {
     const Tree tree, outside;
     tree.Manifest(Manifest());
     outside.Manifest(Manifest());
-    ASSERT_NO_FATAL_FAILURE(CreateJunction(tree.root / "redirect", outside.root));
+    ASSERT_NO_FATAL_FAILURE(
+        CreateJunction(tree.root / "redirect", fs::path(outside.root.generic_wstring())));
     ExpectRefusal(Invoke({"validate", tree.root}), "content");
     ExpectRefusal(Invoke({"validate", tree.root / "redirect"}), "content");
 }

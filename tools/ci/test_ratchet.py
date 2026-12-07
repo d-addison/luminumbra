@@ -324,6 +324,16 @@ class GitAndCliTests(unittest.TestCase):
         self.assertEqual(self.run_cli("check", "--target", "missing-target")[0], 2)
         self.assertEqual(self.run_cli("check", "--target", "")[0], 2)
 
+    def test_target_survives_msys_commit_peel_expansion(self):
+        popen_git = subprocess.Popen
+
+        def msys_popen(argv, **kwargs):
+            return popen_git([arg.replace("^{commit}", "^commit") for arg in argv], **kwargs)
+
+        with patch.object(ratchet.subprocess, "Popen", side_effect=msys_popen):
+            self.assertEqual(ratchet.Tree(self.root, self.target).ref, self.target)
+            self.assertEqual(self.run_cli("check", "--target", self.target)[0], 0)
+
     def test_target_registry_controls_seed_eligibility(self):
         self.install(fixture(rule_id="second"))
         # Removing the existing rule is forbidden even when a new rule seeds.

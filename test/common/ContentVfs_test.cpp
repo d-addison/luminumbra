@@ -94,7 +94,8 @@ void CreateJunction(const fs::path& link, const fs::path& target) {
         WORD print_length;
         std::array<wchar_t, 2048> names;
     } data{};
-    const auto substitute = std::wstring(L"\\??\\") + fs::absolute(target).native();
+    const auto substitute =
+        std::wstring(L"\\??\\") + fs::absolute(target).make_preferred().native();
     if (substitute.size() + 2 > data.names.size()) {
         CloseHandle(handle);
         FAIL() << "junction fixture exceeds name buffer";
@@ -116,8 +117,29 @@ void CreateJunction(const fs::path& link, const fs::path& target) {
     const DWORD failure = GetLastError();
     CloseHandle(handle);
     ASSERT_NE(result, 0) << failure;
+    if (fs::exists(target)) {
+        ASSERT_TRUE(fs::equivalent(link, target));
+    }
 }
 #endif
+
+void CreateDirectoryLink(const fs::path& link, const fs::path& target) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    ASSERT_NO_FATAL_FAILURE(CreateJunction(link, target));
+#else
+    fs::create_directory_symlink(target, link);
+#endif
+}
+
+void CreateLeafLink(const fs::path& link, const fs::path& target_directory) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    // A junction at the indexed file's name exercises leaf reparse refusal without
+    // requiring symbolic-link privilege. Intermediate links use the same native API.
+    ASSERT_NO_FATAL_FAILURE(CreateJunction(link, target_directory));
+#else
+    fs::create_symlink(target_directory / "file", link);
+#endif
+}
 } // namespace
 
 TEST(ContentVfsTest, ThreeMountsMergeInUtf8ByteOrderAndLastProviderWins) {
@@ -343,41 +365,42 @@ TEST(ContentVfsTest, LeafAndIntermediateLinksAreRefusedAtMountAndOpen) {
     outside.File("file", "outside");
     ContentVfs vfs;
     vfs.AddMount(base.root, ContentResidency::ClientCosmetic);
-    std::error_code error;
     const auto leaf = base.root / "client/link";
-    fs::create_symlink(outside.root / "file", leaf, error);
-#if defined(_WIN32) && !defined(__CYGWIN__)
-    if (error) {
-        GTEST_SKIP() << "symbolic link creation unavailable: " << error.message();
-    }
-#else
-    ASSERT_FALSE(error) << error.message();
-#endif
+    ASSERT_NO_FATAL_FAILURE(CreateLeafLink(leaf, outside.root));
     EXPECT_THROW(vfs.AddMount(base.root, ContentResidency::ClientCosmetic), std::runtime_error);
     ASSERT_TRUE(fs::remove(leaf));
     const auto original = base.root / "client/file";
     ASSERT_TRUE(fs::remove(original));
-    fs::create_symlink(outside.root / "file", original);
-    EXPECT_THROW(static_cast<void>(vfs.Open("client/file")), std::runtime_error);
+    ASSERT_NO_FATAL_FAILURE(CreateLeafLink(original, outside.root));
+    try {
+        static_cast<void>(vfs.Open("client/file"));
+        FAIL() << "opened a linked content leaf";
+    } catch (const std::runtime_error& error) {
+        // A junction is also a directory; require link refusal before the file-type check.
+        const std::string_view reason(error.what());
+        EXPECT_TRUE(reason == "unsupported content path component" ||
+                    reason == "redirected or unreadable content path component")
+            << reason;
+    }
     ASSERT_TRUE(fs::remove(original));
     base.File("client/file");
     fs::rename(base.root / "client", base.root / "saved");
     // A redirect to an in-root directory must also refuse, regardless of containment.
-    fs::create_directory_symlink(base.root / "saved", base.root / "client");
+    ASSERT_NO_FATAL_FAILURE(CreateDirectoryLink(base.root / "client", base.root / "saved"));
     EXPECT_THROW(static_cast<void>(vfs.Open("client/file")), std::runtime_error);
     EXPECT_THROW(vfs.AddMount(base.root, ContentResidency::ClientCosmetic), std::runtime_error);
     ASSERT_TRUE(fs::remove(base.root / "client"));
-    fs::create_directory_symlink(outside.root, base.root / "client");
+    ASSERT_NO_FATAL_FAILURE(CreateDirectoryLink(base.root / "client", outside.root));
     EXPECT_THROW(static_cast<void>(vfs.Open("client/file")), std::runtime_error);
     EXPECT_THROW(vfs.AddMount(base.root / "client", ContentResidency::SimData), std::runtime_error);
     EXPECT_EQ(vfs.MountCount(), 1u);
     ASSERT_TRUE(fs::remove(base.root / "client"));
-    fs::create_directory_symlink(base.root / "saved", base.root / "client");
+    ASSERT_NO_FATAL_FAILURE(CreateDirectoryLink(base.root / "client", base.root / "saved"));
     fs::create_directory(base.root / "saved/nested");
     EXPECT_THROW(vfs.AddMount(base.root / "client/nested", ContentResidency::SimData),
                  std::runtime_error);
     ASSERT_TRUE(fs::remove(base.root / "client"));
-    fs::create_symlink(outside.root / "absent", base.root / "dangling");
+    ASSERT_NO_FATAL_FAILURE(CreateLeafLink(base.root / "dangling", outside.root / "absent"));
     EXPECT_THROW(vfs.AddMount(base.root, ContentResidency::SimData), std::runtime_error);
 }
 
@@ -404,7 +427,8 @@ TEST(ContentVfsTest, IntermediateJunctionRefusesWithoutSymlinkPrivilege) {
     ContentVfs vfs;
     vfs.AddMount(base.root, ContentResidency::ClientCosmetic);
     fs::rename(base.root / "client", base.root / "saved");
-    ASSERT_NO_FATAL_FAILURE(CreateJunction(base.root / "client", outside.root));
+    ASSERT_NO_FATAL_FAILURE(
+        CreateJunction(base.root / "client", fs::path(outside.root.generic_wstring())));
     EXPECT_THROW(static_cast<void>(vfs.Open("client/file")), std::runtime_error);
     EXPECT_THROW(vfs.AddMount(base.root, ContentResidency::ClientCosmetic), std::runtime_error);
     EXPECT_EQ(vfs.MountCount(), 1u);

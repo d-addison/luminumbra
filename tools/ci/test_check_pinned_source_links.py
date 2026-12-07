@@ -5,6 +5,7 @@ from contextlib import contextmanager, redirect_stdout, redirect_stderr
 import errno
 import io
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -149,6 +150,25 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.object(Path, "symlink_to", side_effect=PermissionError(errno.EACCES, "denied")):
             self.test_ignored_urls_and_files()
 
+    def test_invalid_argument_is_ignored_only_for_a_final_symlink(self):
+        path = self.root / "src/old_name.txt"
+        for mode in (stat.S_IFLNK, stat.S_IFREG, stat.S_IFDIR, 0):
+            with self.subTest(mode=mode):
+                info = os.stat_result((mode, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+                with (mock.patch.object(gate.os, "open", side_effect=OSError(errno.EINVAL, "invalid read")),
+                      mock.patch.object(gate.os, "lstat", return_value=info)):
+                    if mode == stat.S_IFLNK:
+                        self.assertIsNone(gate.read_text(path))
+                    else:
+                        with self.assertRaisesRegex(OSError, "invalid read"):
+                            gate.read_text(path)
+        for code in (errno.ENOENT, errno.EIO, errno.EACCES):
+            with self.subTest(code=code):
+                with (mock.patch.object(gate.os, "open", side_effect=OSError(errno.EINVAL, "invalid read")),
+                      mock.patch.object(gate.os, "lstat", side_effect=OSError(code, "metadata unavailable"))):
+                    with self.assertRaisesRegex(OSError, "invalid read"):
+                        gate.read_text(path)
+
     def test_input_cap_decode_and_special_file(self):
         broken = url(self.first, "missing")
         self.track_doc(b"\xff\n" + broken.encode(), "invalid_utf8.md")
@@ -177,6 +197,16 @@ class RepositoryTests(unittest.TestCase):
         self.assertNotIn("BROKEN-PIN", output)
         self.track_doc(url(absent, "src/old_name.txt") + "\n" + url(self.first, "missing"))
         self.assertEqual(self.run_main()[0], 1)
+
+    def test_commit_probes_survive_msys_commit_peel_expansion(self):
+        self.track_doc(url(self.first, "src/old_name.txt"))
+        run_git = subprocess.run
+
+        def msys_run(argv, **kwargs):
+            return run_git([arg.replace("^{commit}", "^commit") for arg in argv], **kwargs)
+
+        with mock.patch.object(gate.subprocess, "run", side_effect=msys_run):
+            self.assertEqual(gate.check(self.root), [])
 
     def test_encoded_nul_path_is_broken_without_crashing(self):
         self.track_doc(url(self.first, "src/%00.txt"))
@@ -363,7 +393,7 @@ class RepositoryTests(unittest.TestCase):
     def test_partial_clone_missing_descendant_trees_are_unavailable_not_broken(self):
         clone, nested = self.nested_partial_clone()
         # Keep the root tree but not the trees below it, as a root-only lazy fetch would.
-        root_tree = self.git("rev-parse", nested + "^{tree}")
+        root_tree = self.git("show", "-s", "--format=%T", nested)
         directory = self.git("rev-parse", nested + ":src")
         self.git("fetch", "-q", "--no-tags", "--filter=tree:0", "origin", root_tree, root=clone)
         self.assertEqual(gate.git(clone, "cat-file", "-e", root_tree).returncode, 0)
@@ -391,7 +421,7 @@ class RepositoryTests(unittest.TestCase):
     def test_commit_based_fetch_serves_a_remote_that_refuses_tree_ids(self):
         clone, nested = self.nested_partial_clone()
         self.git("config", "protocol.version", "0", root=clone)
-        root_tree = self.git("rev-parse", nested + "^{tree}")
+        root_tree = self.git("show", "-s", "--format=%T", nested)
         # The premise: this remote refuses a bare tree ID but serves the pinned commit.
         with self.assertRaises(subprocess.CalledProcessError):
             self.git("fetch", "--no-tags", "--filter=blob:none", "origin", root_tree, root=clone)
@@ -407,7 +437,7 @@ class RepositoryTests(unittest.TestCase):
 
     def test_pathless_tree_link_requires_the_commit_root_tree(self):
         clone, nested = self.nested_partial_clone()
-        root_tree = self.git("rev-parse", nested + "^{tree}")
+        root_tree = self.git("show", "-s", "--format=%T", nested)
         self.assertNotEqual(gate.git(clone, "cat-file", "-e", root_tree).returncode, 0)
         link = url(nested, kind="tree")
         (clone / "docs/links.md").write_text(link + "\n" + url(nested, kind="tree") + "/", encoding="utf-8")
@@ -530,7 +560,7 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(before["is_shallow"], "false")
                 self.assertIsNone(before["shallow_file"])
                 self.assertEqual(ancestry, "2")
-                self.assertEqual((gate.git(clone, "cat-file", "-e", middle + "^{tree}").returncode == 0),
+                self.assertEqual((gate.git(clone, "cat-file", "-e", middle + ":").returncode == 0),
                                  kind == "blob:none")
                 scratch = []
                 real_mkdtemp = tempfile.mkdtemp
@@ -1024,7 +1054,7 @@ class RepositoryTests(unittest.TestCase):
 
     def test_directory_walk_treats_path_components_as_literal_names(self):
         clone, nested = self.nested_partial_clone()
-        root_tree = self.git("rev-parse", nested + "^{tree}")
+        root_tree = self.git("show", "-s", "--format=%T", nested)
         directory = self.git("rev-parse", nested + ":src")
         self.git("fetch", "-q", "--no-tags", "--filter=tree:0", "origin", root_tree, root=clone)
         self.assertNotEqual(gate.git(clone, "cat-file", "-e", directory).returncode, 0)

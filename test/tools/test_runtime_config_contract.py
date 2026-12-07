@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def compact_cpp(source):
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
                         re.DOTALL)
     source = tokens.sub(lambda match: "" if match[0].startswith(("//", "/*"))
@@ -29,6 +30,22 @@ def cpp_block(source, anchor):
             if depth == 0:
                 return source[start:start + token.end()]
     raise AssertionError("unclosed C++ block: " + anchor)
+
+
+class CppExtractionTests(unittest.TestCase):
+    def test_block_boundaries_are_independent_of_source_newlines(self):
+        source = ('bool ready() {\n'
+                  '  // An unmatched brace } in a comment must not end the block.\n'
+                  '  auto work = []() { use("} and { are text"); };\n'
+                  '  work();\n'
+                  '}\n'
+                  'void following() { observe_lifecycle(); }\n')
+        for newline in ("\n", "\r\n", "\r"):
+            with self.subTest(newline=newline):
+                compact = compact_cpp(source.replace("\n", newline))
+                ready = cpp_block(compact, "boolready()")
+                self.assertEqual(ready, '{autowork=[](){use("}and{aretext");};work();}')
+                self.assertNotIn("observe_lifecycle", ready)
 
 
 class RuntimeConfigSourceContract(unittest.TestCase):
@@ -1375,7 +1392,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         for operation in ("ClockConfigurationCompatible(save_dir)",
                           "validate_save(save_dir)",
                           "SavedPresetCompatible(save_dir)", "prepared_chunks.prepare(",
-                          "prepared_chunks.publish(", "prepared_plants.publish(", "write_file_durably(energy_path,energy_bytes)",
+                          "PrepareSessionEnergy(", "prepared_chunks.publish(",
+                          "prepared_plants.publish(",
+                          "write_file_durably(energy_path,prepared_energy.bytes)",
                           "SaveWorldMetadataTo(", "ReconcileWorldStateMetadataTo(",
                           "saved_ledger.mark_saved(",
                           "transaction->defer_until_commit(acknowledge)"):
@@ -1432,7 +1451,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         energy = session[start:end]
         self.assertIn('WorldSaveService::remove_file_and_staging(energy_path)',
                       energy)
-        self.assertIn('WorldSaveService::write_file_durably(energy_path,energy_bytes)',
+        self.assertIn('WorldSaveService::write_file_durably(energy_path,prepared_energy.bytes)',
                       energy)
         self.assertNotIn("fs::remove(", energy)
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")

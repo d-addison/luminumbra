@@ -443,7 +443,13 @@ void RunUnsavedRefusal(UnsavedRefusalTrace& trace) {
     // Settling at the distant anchor also admits authority that is still dirty and requests its own
     // save. Commit everything, then leave only the clean chunk outside the durable inventory so
     // that nothing but its refusal can ask for the next save.
+    // Frame-water bookkeeping can dirty the edited chunk again while exploring. Freeze it
+    // before the save: forty streaming updates do not guarantee the 120 calm steps to sleep.
+    auto* water = fx.session->GetWaterSystem();
+    ASSERT_NE(water, nullptr);
+    water->SetBootPaused(true);
     ASSERT_TRUE(fx.session->SaveWorldState());
+    ASSERT_FALSE(edited->is_voxel_data_dirty());
     fx.world->forget_durable_chunks({coords});
     fx.world->clear_persistence_save_request();
     ASSERT_FALSE(fx.world->persistence_save_requested());

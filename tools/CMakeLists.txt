@@ -2066,6 +2066,161 @@ if(BUILD_TESTING)
     set_tests_properties(WorkflowPolicyContractPart12
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
+        NAME WorkflowPolicyContractPart13
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 13)
+    set_tests_properties(WorkflowPolicyContractPart13
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart14
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 14)
+    set_tests_properties(WorkflowPolicyContractPart14
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart15
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 15)
+    set_tests_properties(WorkflowPolicyContractPart15
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart16
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 16)
+    set_tests_properties(WorkflowPolicyContractPart16
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart17
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 17)
+    set_tests_properties(WorkflowPolicyContractPart17
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart18
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 18)
+    set_tests_properties(WorkflowPolicyContractPart18
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart19
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 19)
+    set_tests_properties(WorkflowPolicyContractPart19
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart20
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 20)
+    set_tests_properties(WorkflowPolicyContractPart20
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart21
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 21)
+    set_tests_properties(WorkflowPolicyContractPart21
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart22
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 22)
+    set_tests_properties(WorkflowPolicyContractPart22
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart23
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 23)
+    set_tests_properties(WorkflowPolicyContractPart23
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart24
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 24)
+    set_tests_properties(WorkflowPolicyContractPart24
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart25
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 25)
+    set_tests_properties(WorkflowPolicyContractPart25
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart26
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 26)
+    set_tests_properties(WorkflowPolicyContractPart26
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart27
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 27)
+    set_tests_properties(WorkflowPolicyContractPart27
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart28
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 28)
+    set_tests_properties(WorkflowPolicyContractPart28
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart29
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 29)
+    set_tests_properties(WorkflowPolicyContractPart29
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart30
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 30)
+    set_tests_properties(WorkflowPolicyContractPart30
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart31
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 31)
+    set_tests_properties(WorkflowPolicyContractPart31
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart32
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 32)
+    set_tests_properties(WorkflowPolicyContractPart32
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart33
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 33)
+    set_tests_properties(WorkflowPolicyContractPart33
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart34
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 34)
+    set_tests_properties(WorkflowPolicyContractPart34
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart35
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 35)
+    set_tests_properties(WorkflowPolicyContractPart35
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart36
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 36)
+    set_tests_properties(WorkflowPolicyContractPart36
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart37
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 37)
+    set_tests_properties(WorkflowPolicyContractPart37
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart38
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 38)
+    set_tests_properties(WorkflowPolicyContractPart38
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart39
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 39)
+    set_tests_properties(WorkflowPolicyContractPart39
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart40
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 40)
+    set_tests_properties(WorkflowPolicyContractPart40
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart41
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 41)
+    set_tests_properties(WorkflowPolicyContractPart41
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart42
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 42)
+    set_tests_properties(WorkflowPolicyContractPart42
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME WorkflowPolicyContractPart43
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_workflow_policy.py" --partition 43)
+    set_tests_properties(WorkflowPolicyContractPart43
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
         NAME SoftwareGlEvidenceContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/static_preview/test_run_software_gl.py")
@@ -2125,6 +2280,11 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" ProtectionTests)
     set_tests_properties(ReleaseGatesProtectionContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME CTestHeadroomContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_headroom.py")
+    set_tests_properties(CTestHeadroomContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     # Every borrowed-input consumer shares custody; recovery cases have separate
     # entries so real Git publication stays inside the existing deadlines.
     add_test(
@@ -2157,19 +2317,77 @@ if(BUILD_TESTING)
         set_tests_properties(RmlUiSourceInterruption_${boundary}
             PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
     endforeach()
+    # Explicit names keep every exhaustive, disjoint partition in acceptance evidence.
     add_test(
         NAME RmlUiSourceCommandContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
-                DeliveryRefusals PairedWorkflowInitialization HostedConfigurationContracts BootstrapInterpreterBinding
-                OwnedCommandLifetime CommandCancellationContract WindowsContainmentRefusal OwnershipFieldDiagnostics RootMismatchObservations
-                ConfigureCallerBoundaries Utf8SourceReads FixtureCleanupCustody SymlinkCapabilityGate)
-    set_tests_properties(RmlUiSourceCommandContract
+                --command-partition 0)
+    add_test(
+        NAME RmlUiSourceCommandContractPart1
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 1)
+    add_test(
+        NAME RmlUiSourceCommandContractPart2
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 2)
+    add_test(
+        NAME RmlUiSourceCommandContractPart3
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 3)
+    add_test(
+        NAME RmlUiSourceCommandContractPart4
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 4)
+    add_test(
+        NAME RmlUiSourceCommandContractPart5
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 5)
+    add_test(
+        NAME RmlUiSourceCommandContractPart6
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 6)
+    add_test(
+        NAME RmlUiSourceCommandContractPart7
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 7)
+    add_test(
+        NAME RmlUiSourceCommandContractPart8
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 8)
+    add_test(
+        NAME RmlUiSourceCommandContractPart9
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 9)
+    add_test(
+        NAME RmlUiSourceCommandContractPart10
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 10)
+    add_test(
+        NAME RmlUiSourceCommandContractPart11
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
+                --command-partition 11)
+    set_tests_properties(
+        RmlUiSourceCommandContract
+        RmlUiSourceCommandContractPart1
+        RmlUiSourceCommandContractPart2
+        RmlUiSourceCommandContractPart3
+        RmlUiSourceCommandContractPart4
+        RmlUiSourceCommandContractPart5
+        RmlUiSourceCommandContractPart6
+        RmlUiSourceCommandContractPart7
+        RmlUiSourceCommandContractPart8
+        RmlUiSourceCommandContractPart9
+        RmlUiSourceCommandContractPart10
+        RmlUiSourceCommandContractPart11
         PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
     foreach(recovery IN ITEMS
             borrowed_archive_without_git_returns_its_original_metadata
+            borrowed_archive_without_git_returns_its_original_metadata_unprepared
+            borrowed_archive_without_git_returns_its_original_metadata_partial
             borrowed_recovery_refuses_unknown_partial_and_changed_metadata
             setup_final_verification_failure_returns_the_complete_input
-            teardown_refusal_preserves_ancestor_and_can_retry_both_locations)
+            teardown_refusal_preserves_ancestor_and_can_retry_both_locations
+            teardown_refusal_preserves_ancestor_and_can_retry_both_locations_unpublished)
         add_test(
             NAME RmlUiSourceRecovery_${recovery}
             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
@@ -2180,10 +2398,15 @@ if(BUILD_TESTING)
     add_test(
         NAME LocalRmlUiRecipeContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_local_rmlui_recipe.py"
-                LocalSourceRecipe.test_documented_local_recipe_requires_both_owned_disconnected_sources)
+                LocalSourceRecipe.test_documented_local_recipe_requires_both_owned_disconnected_sources RecipePartitions)
     set_tests_properties(LocalRmlUiRecipeContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
     foreach(recipe IN ITEMS
+            documented_local_recipe_provisions_both_owned_sources
+            worker_refuses_partial_gcc_receipts
+            worker_refuses_mismatched_gcc_receipts
+            worker_refuses_partial_tidy_receipts
+            worker_refuses_mismatched_tidy_receipts
             worker_configures_both_owned_disconnected_sources
             worker_refuses_invalid_gcc_receipts
             worker_refuses_invalid_tidy_receipts)

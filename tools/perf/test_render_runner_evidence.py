@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Device-free run_client controls with real and injected process timeouts."""
 import argparse
+import copy
 from contextlib import redirect_stderr
 import hashlib
 import importlib.util
@@ -113,6 +114,8 @@ class RenderRunnerRefusalInputsTests(unittest.TestCase):
 
 class RenderRunnerLogPathsTests(unittest.TestCase):
     def check_case(self, method, data, script=None):
+        # Reproduce a native capture on a runner without a visible desktop.
+        data['settings']['effective_render'].update(window_mode='windowed', window_visible=False)
         with tempfile.TemporaryDirectory() as directory:
             artifacts = Path(directory)
             # Two instances of the same entry share an artifact directory.
@@ -126,6 +129,8 @@ class RenderRunnerLogPathsTests(unittest.TestCase):
                 case.script = script
                 calls = []
                 def process(command, *, log, artifact, expected_exit, **kwargs):
+                    self.assertIn('--hidden-window', command)
+                    self.assertEqual(command[command.index('--window-mode') + 1], 'windowed')
                     name = artifact.stem
                     calls.append(name)
                     self.assertEqual(log, artifacts / f'{method}-{runtime_name}-{name}.log')
@@ -183,6 +188,100 @@ class RenderRunnerLogPathsTests(unittest.TestCase):
         self.check_case('test_isolation_submission_reporting', data)
 
 
+class RenderRunnerVisibilityTests(unittest.TestCase):
+    def hidden_capture(self, schema):
+        data = (contract_fixtures.workload_artifact(
+                    'save_load', contract_fixtures.FIXTURES / 'save-load.traversal')
+                if schema == runner.contract.WORKLOAD_SCHEMA else contract_fixtures.artifact())
+        data['settings']['effective_render']['window_visible'] = False
+        if schema == runner.contract.WORKLOAD_SCHEMA:
+            data['render_identity'] = runner.contract.render_identity(data['settings'])
+        return data
+
+    def test_hidden_fixture_checks_contract_without_changing_capture(self):
+        case = runner.RenderRunnerTests('test_traversal_twice')
+        for schema in runner.contract.SCHEMAS:
+            data = self.hidden_capture(schema)
+            original = copy.deepcopy(data)
+            arguments = ({'traversal': contract_fixtures.FIXTURES / 'save-load.traversal'}
+                         if schema == runner.contract.WORKLOAD_SCHEMA else {})
+            with self.subTest(schema=schema):
+                self.assertEqual(case.validate_contract_fixture(data, **arguments)['verdict'], 'PASS')
+                self.assertEqual(data, original)
+                with self.assertRaisesRegex(ValueError, 'hidden-window'):
+                    runner.contract.validate(data, data['adapter']['renderer'])
+
+    def test_invalid_visibility_is_not_repaired(self):
+        case = runner.RenderRunnerTests('test_traversal_twice')
+        for mode, visible in (('headless', False), ('unknown', False), ('windowed', True),
+                              ('windowed', None), ('windowed', 0), ('windowed', 'false')):
+            data = self.hidden_capture(runner.contract.SCHEMA)
+            data['settings']['effective_render'].update(window_mode=mode, window_visible=visible)
+            with self.subTest(mode=mode, visible=visible), self.assertRaises(AssertionError):
+                case.validate_contract_fixture(data)
+        for key in ('settings', 'window_visible'):
+            data = self.hidden_capture(runner.contract.SCHEMA)
+            del (data if key == 'settings' else data['settings']['effective_render'])[key]
+            with self.subTest(missing=key), self.assertRaises(KeyError):
+                case.validate_contract_fixture(data)
+
+    def test_invalid_captured_identity_is_not_repaired(self):
+        data = self.hidden_capture(runner.contract.WORKLOAD_SCHEMA)
+        data['render_identity'] = 'invalid'
+        case = runner.RenderRunnerTests('test_v4_save_load_success')
+        with self.assertRaisesRegex(ValueError, 'render identity does not match'):
+            case.validate_contract_fixture(data)
+
+    def test_override_case_reaches_undeclared_refusal_and_declared_success(self):
+        case = runner.RenderRunnerTests('test_gl_debug_override_collection')
+        case.environment = {}
+        captures = []
+        with tempfile.TemporaryDirectory() as directory:
+            case.root = Path(directory)
+            def capture(name, extra, environment):
+                data = self.hidden_capture(runner.contract.SCHEMA)
+                override = {'env:LUMIN_GL_DEBUG': '1'}
+                self.assertEqual(environment['LUMIN_GL_DEBUG'], '1')
+                declared = (json.loads(Path(extra[-1]).read_bytes()) if name == 'declared' else {})
+                data['debug_overrides'] = dict(active=override, declared=declared)
+                captures.append(data)
+                return data
+            with mock.patch.object(case, 'run_client', side_effect=capture) as process:
+                case.test_gl_debug_override_collection()
+            self.assertEqual(process.call_count, 2)
+            self.assertTrue(all(data['settings']['effective_render']['window_visible'] is False
+                                for data in captures))
+
+    def test_embedded_preset_case_reaches_manifest_and_saved_preset_refusals(self):
+        case = runner.RenderRunnerTests('test_embedded_preset_refusal')
+        with tempfile.TemporaryDirectory() as directory:
+            case.root = Path(directory)
+            case.script = case.root / 'short.traversal'
+            saved = case.root / 'worlds/saves/example'
+            saved.mkdir(parents=True)
+            (saved / 'world_info.json').write_text(json.dumps({'worldType': 'default'}),
+                                                 encoding='utf-8')
+            preset = saved / 'preset.json'
+            preset.write_text(json.dumps({'generation_params': {'terrain': {'height_offset': 1}}}),
+                              encoding='utf-8')
+            captures = []
+            def capture(name, extra, expected_exit=0):
+                if expected_exit:
+                    self.assertEqual(json.loads(preset.read_bytes())['generation_params']
+                                     ['terrain']['height_offset'], 2)
+                    return ('World open refused: Incompatible world preset: '
+                            'saved preset identity does not match.')
+                data = self.hidden_capture(runner.contract.SCHEMA)
+                captures.append(data)
+                return data
+            with mock.patch.object(case, 'run_client', side_effect=capture) as process:
+                case.test_embedded_preset_refusal()
+            self.assertEqual([call.args[0] for call in process.call_args_list],
+                             ['original', 'loaded', 'altered', 'refused'])
+            self.assertTrue(all(data['settings']['effective_render']['window_visible'] is False
+                                for data in captures))
+
+
 class RenderRunnerEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -218,6 +317,8 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
 
     def run_child(self, command, **kwargs):
         self.calls.append((command, kwargs.copy()))
+        self.assertIn('--hidden-window', command)
+        self.assertEqual(command[command.index('--window-mode') + 1], 'windowed')
         self.assertEqual(kwargs['timeout'], 180)
         self.assertFalse(kwargs['check'])
         artifact = command[command.index('--render-benchmark') + 1]
@@ -370,6 +471,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
     def delayed_reload_capture(self):
         script = self.case.save_load_script()
         data = contract_fixtures.workload_artifact('save_load', script)
+        data['settings']['effective_render']['window_visible'] = False
         manifest = runner.contract.traversal_manifest(script.read_text(encoding='utf-8'))
         reload = data['workload']['reload']
         request = reload['request_frame']

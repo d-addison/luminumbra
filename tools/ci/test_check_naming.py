@@ -3,6 +3,7 @@
 
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import importlib.util
 import io
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 import random
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -567,6 +569,25 @@ class RatchetTests(unittest.TestCase):
         lexists.assert_called_once_with(root / path)
         self.assertEqual(observed, Counter({("path-qualifier", path, "enhanced_link"): 1}))
 
+    def test_invalid_argument_is_ignored_only_for_a_final_symlink(self):
+        root = self.repository({"src/a.cpp": "int x;"})
+        for mode in (stat.S_IFLNK, stat.S_IFREG, stat.S_IFDIR, 0):
+            with self.subTest(mode=mode):
+                info = os.stat_result((mode, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+                with (patch.object(MODULE.os, "open", side_effect=OSError(errno.EINVAL, "invalid read")),
+                      patch.object(MODULE.os, "lstat", return_value=info)):
+                    if mode == stat.S_IFLNK:
+                        self.assertIsNone(MODULE.read_text(root, "src/a.cpp"))
+                    else:
+                        with self.assertRaisesRegex(OSError, "invalid read"):
+                            MODULE.read_text(root, "src/a.cpp")
+        for code in (errno.ENOENT, errno.EIO, errno.EACCES):
+            with self.subTest(code=code):
+                with (patch.object(MODULE.os, "open", side_effect=OSError(errno.EINVAL, "invalid read")),
+                      patch.object(MODULE.os, "lstat", side_effect=OSError(code, "metadata unavailable"))):
+                    with self.assertRaisesRegex(OSError, "invalid read"):
+                        MODULE.read_text(root, "src/a.cpp")
+
     def test_shader_extensions_are_checked_before_content_filtering(self):
         root = self.repository({}, baseline=Counter())
         for filename in ("sky.fs", "sky", "sky.hlsl"):
@@ -624,6 +645,20 @@ class RatchetTests(unittest.TestCase):
         absent = self.commit(root)
         self.assertIsNone(MODULE.target_baseline(root, absent, True))
         self.assertEqual(MODULE.target_baseline(root, present, True), expected)
+
+    def test_target_baseline_survives_msys_commit_peel_expansion(self):
+        root = self.repository({})
+        commit = self.commit(root)
+        run_git = subprocess.run
+
+        def msys_run(argv, **kwargs):
+            return run_git([arg.replace("^{commit}", "^commit") for arg in argv], **kwargs)
+
+        with patch.object(MODULE.subprocess, "run", side_effect=msys_run):
+            self.assertEqual(MODULE.target_baseline(root, commit, True), Counter())
+            self.assertEqual(MODULE.target_baseline(root, "HEAD", False), Counter())
+            with self.assertRaisesRegex(MODULE.NamingError, "unknown target revision"):
+                MODULE.target_baseline(root, "no-such-ref", True)
 
     def test_target_baseline_git_failures_are_not_absence(self):
         root = self.repository({})

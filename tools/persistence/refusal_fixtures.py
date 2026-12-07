@@ -188,8 +188,9 @@ def engine_version(engine_root):
 
 
 def source_revision(engine_root):
+    # ^0 peels to a commit without braces that MSYS2 can expand in argv.
     result = subprocess.run(
-        ["git", "-C", str(engine_root), "rev-parse", "--verify", "HEAD^{commit}"],
+        ["git", "-C", str(engine_root), "rev-parse", "--verify", "HEAD^0"],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
     )
     revision = result.stdout.decode("ascii").strip()
