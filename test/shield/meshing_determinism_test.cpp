@@ -11,6 +11,7 @@
 
 #include "gtest/gtest.h"
 
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cstddef>
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <string_view>
 #include <vector>
 
 #include <FastNoise/FastNoise.h>
@@ -41,6 +43,17 @@ static_assert(sizeof(VoxelVertex) == 28,
 
 constexpr std::uint64_t kFnvOffsetBasis = 14695981039346656037ull;
 constexpr std::uint64_t kFnvPrime = 1099511628211ull;
+
+::testing::AssertionResult UsesCanonicalWorldBackend(FastSIMD::eLevel selected) {
+    // NewWorldNoise caps dispatch at AVX2. These bit goldens require that exact
+    // backend, rather than FastSIMD's supported fallback on a less capable host.
+    const auto host = FastSIMD::CPUMaxSIMDLevel();
+    return ::testing::AssertionResult(selected == FastSIMD::Level_AVX2)
+           << "Canonical terrain goldens require AVX2 (level " << FastSIMD::Level_AVX2
+           << "); selected level=" << selected << ", host maximum FastSIMD level=" << host
+           << ", host AVX2 capability="
+           << (host >= FastSIMD::Level_AVX2 && host != FastSIMD::Level_NEON);
+}
 
 std::uint64_t Fnv1a64(const void* data, std::size_t size) {
     std::uint64_t hash = kFnvOffsetBasis;
@@ -67,7 +80,9 @@ void WriteMeshEvidence(const TerrainGenParams& params, int seed, const Chunk& ch
         return std::bit_cast<std::uint32_t>(value);
     };
     auto perlin = FastNoise::New<FastNoise::Perlin>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(perlin->GetSIMDLevel()));
     auto worley = FastNoise::New<FastNoise::CellularDistance>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(worley->GetSIMDLevel()));
     worley->SetDistanceIndex0(0);
     worley->SetDistanceIndex1(2);
     worley->SetReturnType(FastNoise::CellularDistance::ReturnType::Index0Div1);
@@ -157,16 +172,6 @@ struct ExpectedMeshHashes {
     std::uint64_t index_hash;
 };
 
-constexpr std::uint64_t ToolchainVertexHash(std::uint64_t msvc, std::uint64_t gcc_clang) {
-#ifdef _MSC_VER
-    (void)gcc_clang;
-    return msvc;
-#else
-    (void)msvc;
-    return gcc_clang;
-#endif
-}
-
 void VerifyCombo(const char* combo,
                  const TerrainGenParams& params,
                  int seed,
@@ -241,25 +246,116 @@ TerrainGenParams MakeFlatSurfaceParams() {
 // DETERMINISM HASH GATES
 // =====================================================================================
 
-// Index topology is toolchain-independent; vertex baselines cover each compiler
-// family, with additional independent-world determinism checks.
+// Vertex bytes and index topology share one baseline across toolchains, with
+// additional independent-world determinism checks.
 TEST(MeshingDeterminism, ArchipelagoChunkHashesAreStable) {
     // Re-pinned for cave_style/shaping_enabled retirement, then for #867's per-vertex
     // density-gradient normals (#1047). Index hashes are unchanged: table winding was
-    // already outward on these chunks. MSVC values are provisional until a Windows run.
+    // already outward on these chunks.
     const ExpectedMeshHashes expected[3] = {
-        {1,
-         ToolchainVertexHash(0x49a0a9efecf9febaull, 0x49a0a9efecf9febaull),
-         0x7a014cd2e589b3a1ull},
-        {2,
-         ToolchainVertexHash(0x35eeff6dd38bb83dull, 0x35eeff6dd38bb83dull),
-         0x9177a54dc6654457ull},
-        {4,
-         ToolchainVertexHash(0xbcb5985a162b22edull, 0xbcb5985a162b22edull),
-         0x7257517ea6a6be50ull},
+        {1, 0x49a0a9efecf9febaull, 0x7a014cd2e589b3a1ull},
+        {2, 0x35eeff6dd38bb83dull, 0x9177a54dc6654457ull},
+        {4, 0xbcb5985a162b22edull, 0x7257517ea6a6be50ull},
     };
     VerifyCurrentCombo(
         "archipelago seed=42 chunk=(0,0,0)", MakeArchipelagoParams(), 42, IVec3(0, 0, 0), expected);
+}
+
+TEST(MeshingDeterminism, CanonicalWorldBackendRequiresExactAvx2) {
+    EXPECT_TRUE(UsesCanonicalWorldBackend(FastSIMD::Level_AVX2));
+    for (const auto fallback : {FastSIMD::Level_Null,
+                                FastSIMD::Level_Scalar,
+                                FastSIMD::Level_SSE,
+                                FastSIMD::Level_SSE2,
+                                FastSIMD::Level_SSE3,
+                                FastSIMD::Level_SSSE3,
+                                FastSIMD::Level_SSE41,
+                                FastSIMD::Level_SSE42,
+                                FastSIMD::Level_AVX,
+                                FastSIMD::Level_AVX512,
+                                FastSIMD::Level_NEON}) {
+        const auto result = UsesCanonicalWorldBackend(fallback);
+        EXPECT_FALSE(result) << fallback;
+        EXPECT_NE(std::string_view(result.message()).find("host maximum FastSIMD level="),
+                  std::string_view::npos);
+        EXPECT_NE(std::string_view(result.message()).find("host AVX2 capability="),
+                  std::string_view::npos);
+    }
+}
+
+TEST(MeshingDeterminism, SimplexTwoDimensionalSamplesUseCanonicalUnskew) {
+    auto simplex = FastNoise::New<FastNoise::Simplex>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(simplex->GetSIMDLevel()));
+    struct Sample {
+        float x, z;
+        std::uint32_t expected;
+    };
+    // Binary32 reference: fuse G2 * (cell_x + cell_z) + (position - cell).
+    // Fusing cell - G2 * sum first changes the last two samples' low bits.
+    constexpr std::array<Sample, 8> samples{{{0.004f, 0.0f, 0xbc1cca38u},
+                                             {0.016f, 0.0f, 0xbd1c7d35u},
+                                             {0.004f, 0.008f, 0xbd6457bdu},
+                                             {0.2f, 0.1f, 0xbf35c2d1u},
+                                             {-0.004f, 0.008f, 0xbd15fce2u},
+                                             {1.125f, -0.875f, 0xbea8246du},
+                                             {3.25f, 7.5f, 0x3ed6ef9cu},
+                                             {-12.25f, -3.5f, 0xbf07d248u}}};
+    // Sixteen lanes bound every supported SIMD tail load, even though this
+    // generator is asserted to use AVX2. Only the first eight are consumed.
+    std::array<float, 16> xs{}, zs{}, output{};
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        xs[i] = samples[i].x;
+        zs[i] = samples[i].z;
+    }
+    simplex->GenPositionArray2D(
+        output.data(), static_cast<int>(samples.size()), xs.data(), zs.data(), 0.0f, 0.0f, 42);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(output[i]), samples[i].expected);
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(simplex->GenSingle2D(xs[i], zs[i], 42)),
+                  samples[i].expected);
+    }
+}
+
+TEST(MeshingDeterminism, FractalOctavesUseFusedAccumulation) {
+    auto source = FastNoise::New<FastNoise::Constant>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(source->GetSIMDLevel()));
+    source->SetValue(0.1f);
+    auto fbm = FastNoise::New<FastNoise::FractalFBm>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(fbm->GetSIMDLevel()));
+    auto ridged = FastNoise::New<FastNoise::FractalRidged>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(ridged->GetSIMDLevel()));
+    auto ping_pong = FastNoise::New<FastNoise::FractalPingPong>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(ping_pong->GetSIMDLevel()));
+    fbm->SetSource(source);
+    ridged->SetSource(source);
+    ping_pong->SetSource(source);
+    ping_pong->SetPingPongStrength(0.5f);
+    const auto verify = [](const auto& node, std::uint32_t expected) {
+        // Constant input isolates octave accumulation from the source kernel.
+        // Three octaves use amplitudes (4/7, 2/7, 1/7), rounded to binary32.
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(node->GenSingle2D(0.0f, 0.0f, 42)), expected);
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(node->GenSingle3D(0.0f, 0.0f, 0.0f, 42)), expected);
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(node->GenSingle4D(0.0f, 0.0f, 0.0f, 0.0f, 42)),
+                  expected);
+    };
+    // Separate multiply/add gives 0x3dccccce and 0x3f4cccce respectively.
+    verify(fbm, 0x3dcccccdu);
+    verify(ridged, 0x3f4ccccdu);
+    source->SetValue(0.525f);
+    // Separate multiply/add gives 0x3f433334 for this folded source.
+    verify(ping_pong, 0x3f433333u);
+    fbm->SetOctaveCount(1);
+    verify(fbm, std::bit_cast<std::uint32_t>(0.525f));
+    fbm->SetOctaveCount(3);
+    fbm->SetGain(0.0f);
+    verify(fbm, std::bit_cast<std::uint32_t>(0.525f));
+    source->SetValue(-0.1f);
+    fbm->SetGain(-0.5f);
+    verify(fbm, 0xbd2f8af9u);
+    fbm->SetGain(0.5f);
+    fbm->SetOctaveCount(16);
+    verify(fbm, 0xbdcccccdu);
 }
 
 TEST(MeshingDeterminism, CaveChunkHashesAreStable) {
@@ -269,15 +365,9 @@ TEST(MeshingDeterminism, CaveChunkHashesAreStable) {
     // below follow the corrected field; all three index hashes remain unchanged.
     // #1047 re-pinned vertex bytes for per-vertex gradient normals; indices unchanged.
     const ExpectedMeshHashes expected[3] = {
-        {1,
-         ToolchainVertexHash(0x51effc905e71d99cull, 0x51effc905e71d99cull),
-         0x501667b909047bbcull},
-        {2,
-         ToolchainVertexHash(0xb9d140230f2fcaeeull, 0xb9d140230f2fcaeeull),
-         0xc026220b072ee6ddull},
-        {4,
-         ToolchainVertexHash(0xf2e6efce8f867a5full, 0xf2e6efce8f867a5full),
-         0x7298410a91b6706full},
+        {1, 0x51effc905e71d99cull, 0x501667b909047bbcull},
+        {2, 0xb9d140230f2fcaeeull, 0xc026220b072ee6ddull},
+        {4, 0xf2e6efce8f867a5full, 0x7298410a91b6706full},
     };
     VerifyCurrentCombo(
         "caves seed=12345 chunk=(0,0,0)", MakeCaveParams(), 12345, IVec3(0, 0, 0), expected);
@@ -285,6 +375,7 @@ TEST(MeshingDeterminism, CaveChunkHashesAreStable) {
 
 TEST(MeshingDeterminism, WorleyCarveThresholdUsesPreciseNoise) {
     auto worley = FastNoise::New<FastNoise::CellularDistance>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(worley->GetSIMDLevel()));
     worley->SetDistanceIndex0(0);
     worley->SetDistanceIndex1(2);
     worley->SetReturnType(FastNoise::CellularDistance::ReturnType::Index0Div1);
