@@ -57,7 +57,7 @@ class PathGateTests(unittest.TestCase):
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn('add_test(NAME PythonTextEncodingContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
                       '    ${CMAKE_SOURCE_DIR}/' + suite + ')', cmake)
-        self.assertIn('set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 60)', cmake)
+        self.assertIn('set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 120)', cmake)
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn('python3 -B tools/ci/ci_paths.py python-tests', workflow)
 
