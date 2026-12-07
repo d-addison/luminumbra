@@ -65,6 +65,14 @@
     {
       "kind": "ctest",
       "ref": "ReplayStreamTest.EffectiveConfigIdentityRefusesDifferentRulesBeforePlayback"
+    },
+    {
+      "kind": "ctest",
+      "ref": "SimulationIdentityContract.AuthorityRulesChangeAdmissionInBothRegionModes"
+    },
+    {
+      "kind": "ctest",
+      "ref": "ReplayStreamTest.AuthorityRulesRevisionAdmission"
     }
   ]
 }
