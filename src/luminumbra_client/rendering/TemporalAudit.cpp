@@ -646,8 +646,8 @@ bool TemporalAuditSequence::publishCompletionManifest(const std::filesystem::pat
     publication.release();
     acknowledge(current_tick_, true, true, text.size());
     return complete();
-} catch (const std::exception&) {
-    fail("sequence manifest publication failed");
+} catch (const std::exception& error) {
+    fail(std::string("sequence manifest publication failed: ") + error.what());
     return false;
 }
 } // namespace Luminumbra::Rendering

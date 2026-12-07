@@ -235,7 +235,10 @@ TEST(ProgramBinaryCache, DirectoryPrecedenceEmptyValuesAndSwitch) {
 
 TEST_F(ProgramBinaryCacheFiles, AtomicWriteCreatesOverwritesAndLeavesNoTemporaryFiles) {
     const auto key = Cache::Sha256("key");
-    const auto nested = directory / "nested" / "shaders";
+    // Win32 publication also accepts UTF-8 input with generic separators.
+    const auto nested =
+        Luminumbra::Filesystem::PathFromUtf8(Luminumbra::Filesystem::GenericUtf8PathString(
+            directory / "nested" / fs::path(u8"shad\u00e9rs")));
     const auto path = Cache::EntryPath(nested, key);
     EXPECT_EQ(path.filename(), Cache::KeyToHex(key) + ".lpb");
     for (const std::uint32_t format : {7u, 9u}) {
@@ -396,6 +399,9 @@ TEST_F(ProgramBinaryCacheFiles, BudgetEvictsOldestAndCleansOnlyStaleTemporaryFil
         const auto bytes = Cache::EncodeEntry(key, 7, kPayload);
         ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, bytes));
         entries[index] = Cache::EntryPath(directory, key);
+        std::vector<std::uint8_t> published;
+        ASSERT_EQ(Cache::ReadEntryFile(entries[index], published), Cache::ReadStatus::Ok);
+        ASSERT_EQ(published, bytes);
         fs::last_write_time(entries[index],
                             now - std::chrono::minutes(30 - static_cast<int>(index)));
         entry_size = bytes.size();
@@ -445,6 +451,10 @@ TEST_F(ProgramBinaryCacheFiles, BudgetEnforcerKeepsEveryStoreWithinBudgetOldestF
         ASSERT_EQ(bytes.size(), entry_size);
         ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, bytes));
         entries[static_cast<std::size_t>(index)] = Cache::EntryPath(directory, key);
+        std::vector<std::uint8_t> published;
+        ASSERT_EQ(Cache::ReadEntryFile(entries[static_cast<std::size_t>(index)], published),
+                  Cache::ReadStatus::Ok);
+        ASSERT_EQ(published, bytes);
         // A strictly increasing age makes "oldest" independent of timestamp resolution.
         fs::last_write_time(entries[static_cast<std::size_t>(index)],
                             now - std::chrono::hours(1) + std::chrono::seconds(index));

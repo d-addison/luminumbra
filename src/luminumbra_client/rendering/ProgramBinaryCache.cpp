@@ -253,11 +253,12 @@ public:
 
     bool Publish(const std::filesystem::path& destination) {
 #if defined(_WIN32)
-        const auto absolute = Filesystem::AbsolutePath(destination);
+        auto absolute = Filesystem::AbsolutePath(destination);
+        absolute.make_preferred();
         const auto& name = absolute.native();
         // Windows paths are bounded by 32,767 UTF-16 code units. Check before
         // multiplication/allocation; the rename buffer is at most 64 KiB + header.
-        if (name.empty() || name.size() > 32767) {
+        if (name.empty() || name.size() >= 32767) {
             return false;
         }
         // FileRenameInfoEx has the FILE_RENAME_INFO layout with a DWORD flags
@@ -271,8 +272,11 @@ public:
         static_assert(offsetof(RenameInformation, file_name) ==
                       offsetof(FILE_RENAME_INFO, FileName));
         const auto name_bytes = name.size() * sizeof(wchar_t);
-        const auto buffer_bytes = std::max(sizeof(RenameInformation),
-                                           offsetof(RenameInformation, file_name) + name_bytes);
+        // FileNameLength excludes the NUL, but the Win32 path conversion also
+        // requires that terminator to be present within the supplied buffer.
+        const auto buffer_bytes =
+            std::max(sizeof(RenameInformation),
+                     offsetof(RenameInformation, file_name) + name_bytes + sizeof(wchar_t));
         auto storage = std::make_unique<std::byte[]>(buffer_bytes);
         auto* information = std::construct_at(reinterpret_cast<RenameInformation*>(storage.get()));
         // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS.
@@ -281,6 +285,7 @@ public:
         information->flags = 0x1 | 0x2;
         information->file_name_length = static_cast<DWORD>(name_bytes);
         std::memcpy(information->file_name, name.data(), name_bytes);
+        information->file_name[name.size()] = L'\0';
         // FILE_INFO_BY_HANDLE_CLASS FileRenameInfoEx (22).
         const bool published =
             SetFileInformationByHandle(m_handle,
