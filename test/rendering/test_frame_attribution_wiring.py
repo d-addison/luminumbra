@@ -7760,5 +7760,23 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertLess(writer.index("if (!WritePixelBufferPpm("), writer.index("*out_lod_hole_stats = hole_stats"))
 
 
+class PortableRecorderAndCacheTests(unittest.TestCase):
+    def test_artifact_errors_and_optional_program_cache_never_skip(self):
+        for filename, suite, names in (
+            ("RuntimeRecorderArtifactWrite_test.cpp", "RuntimeRecorderArtifactWrite", (
+                "BootMetricsReportJsonWriteFailure", "BootMetricsReportCsvWriteFailure",
+                "FrameRecorderReportsJsonWriteFailure", "FrameRecorderReportsCsvWriteFailure")),
+            ("render_smoke_test.cpp", "RenderSmokeTest", (
+                "ProgramBinaryCacheColdStoreWarmHitFallbackAndParity",
+                "ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabled",
+                "ShaderProgramsCarryCentralLabelsIncludingCachePath")),
+        ):
+            source = read(ROOT / "test/rendering" / filename)
+            for name in names:
+                with self.subTest(test=name):
+                    body = block(source, f"TEST({suite}, {name})")
+                    self.assertNotIn("GTEST_SKIP", mask_cpp(body))
+
+
 if __name__ == "__main__":
     unittest.main()
