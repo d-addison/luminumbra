@@ -771,7 +771,7 @@ class RenderContractTests(unittest.TestCase):
             contract.validate(artifact(), QUALIFIED, workload={'seed': 1})
 
     def test_current_and_legacy_preset_revisions(self):
-        text = (FIXTURES / 'surface-flight.traversal').read_text()
+        text = (FIXTURES / 'surface-flight.traversal').read_text(encoding="utf-8")
         for revision in (6, 7, 8):
             parsed = contract.traversal_manifest(text.replace('preset_revision 8', f'preset_revision {revision}'))
             self.assertEqual(parsed['preset_revision'], revision)
