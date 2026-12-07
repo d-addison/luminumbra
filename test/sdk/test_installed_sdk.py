@@ -23,8 +23,12 @@ PACKAGE_FILES = {
 
 
 def run(*args, cwd, timeout=15):
-    return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True,
-                          timeout=timeout)
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        # Report the tool's own diagnosis; CalledProcessError alone hides stderr.
+        raise AssertionError(f"{args!r} exited {result.returncode}:\n"
+                             f"{(result.stderr or result.stdout).strip()[-2000:]}")
+    return result
 
 
 def portable_dir(root, name):
@@ -245,18 +249,17 @@ class EngineVersionContract(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="engine-version-git-") as temporary:
             root = Path(temporary)
             source = root / "producer source"
-            # Borrow only the object database; no ref enumeration, checkout or
-            # copy of the repository is needed to exercise real tag resolution.
-            source.mkdir()
-            run("git", "init", str(source), cwd=root)
-            objects = Path(run("git", "rev-parse", "--git-path", "objects", cwd=ROOT).stdout.strip())
-            if not objects.is_absolute():
-                objects = ROOT / objects
-            (source / ".git/objects/info/alternates").write_text(objects.resolve().as_posix() + "\n", encoding="utf-8")
-            commit = run("git", "rev-parse", "HEAD", cwd=ROOT).stdout.strip()
-            run("git", "update-ref", "HEAD", commit, cwd=source)
+            # Tag resolution needs a real commit, not this checkout's history:
+            # commit the copied fixture inputs into a private repository. CI
+            # checkouts are shallow and may borrow objects themselves, so
+            # neither cloning nor borrowing from them is portable or cheap.
             copy_fixture_source(root)
-            sha = commit[:12]
+            run("git", "init", "-q", str(source), cwd=root)
+            run("git", "add", "-A", cwd=source)
+            run("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgSign=false", "-c", "core.hooksPath=", "commit", "-q",
+                "--no-verify", "-m", "Version fixture", cwd=source)
+            sha = run("git", "rev-parse", "HEAD", cwd=source).stdout.strip()[:12]
             run("git", "-c", "tag.gpgSign=false", "tag", "v9.9.9", cwd=source)
             cases = (("1.2.3", False, "dev", f"1.2.3-dev+{sha}"),
                      ("1.2.3", True, "", "1.2.3"),
