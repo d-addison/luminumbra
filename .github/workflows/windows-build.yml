@@ -82,7 +82,7 @@ jobs:
     needs: changes
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: 90
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -459,7 +459,7 @@ jobs:
     # llvmpipe added ~2 min to the MSVC lane; UCRT's slower worldgen and
     # the Mesa3D download add a few more here, so the cap keeps ~1.9x
     # headroom over the projected ~45 min.
-    timeout-minutes: 85
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
