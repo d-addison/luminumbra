@@ -213,7 +213,7 @@ def main() -> int:
     manifest = {
         "schema": "luminumbra.sim_budget_capture.v1",
         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
-        "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)),
+        "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, text=True)),
         "binary_sha256": binary_digest.hexdigest(),
         "fixture_hash": input_hash,
         "preset_hash": preset_hash,

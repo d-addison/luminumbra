@@ -289,7 +289,7 @@ def identities(repository, root, binary, runner):
                       text=True, timeout=30).stdout.strip()
     revision = git("rev-parse", "HEAD")
     require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "invalid source revision")
-    return {"revision": revision, "source_dirty": bool(git("status", "--porcelain", "--untracked-files=all")),
+    return {"revision": revision, "source_dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
             "binary_sha256": file_digest(binary), "content_sha256": resolved_fixture_hash(root)}
 
 

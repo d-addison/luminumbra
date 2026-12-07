@@ -62,6 +62,19 @@ class EvidenceFixture(unittest.TestCase):
 
 
 class ActiveRegionEvidenceContract(EvidenceFixture):
+    def test_artifact_read_checks_containment_once_through_the_owning_reader(self):
+        import fixture_paths
+        with mock.patch.object(fixture_paths, "contain_path", wraps=fixture_paths.contain_path) as contain:
+            self.assertEqual(check.read(self.root, "capture.json"), (self.root / "capture.json").read_bytes())
+        self.assertEqual(contain.call_count, 1)
+        for name in ("../escape", "", "w1/../capture.json", "C:/escape", "w1\\escape",
+                     "a" * 1025, "/".join(["a"] * 17), None, 1):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                check.read(self.root, name)
+        for name in ("a" * 1024, "/".join(["a"] * 16)):
+            with self.subTest(name=name):
+                self.assertEqual(check.reference_name(name), name)
+
     def test_valid_deterministic_output_and_convergent_availability(self):
         self.assertEqual(self.validate(), self.expected)
         first = io.StringIO()
