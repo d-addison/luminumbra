@@ -1710,43 +1710,46 @@ TEST_F(FarWorldSourceCaptureTest, IndexedDerivedOnlyRegionScansReleaseScratchPer
         ASSERT_TRUE(transaction.commit(nullptr));
     }
     const auto save_derived = [this](int rx) {
-        World::FarLodTile tile;
-        tile.tier = World::FarLodTier::F2;
-        tile.rx = rx;
-        tile.rz = 10;
-        tile.samples_per_side = World::FarLodSamplesPerSide(tile.tier);
-        // Incompressible heights make each container's scan charge dominate the peak.
+        // Authority admission treats derived payloads as opaque container bytes.
+        // Keep the compressed bytes identical; only fixed-width record ids vary.
+        Save::ContainerRecord record{
+            .id = World::FarLodStore::tile_record_id(World::FarLodTier::F2, rx, 10),
+            .lod_level = 2,
+            .flags = 0,
+            .payload = std::string(16384, '\0')};
         std::uint32_t state = 12345u;
-        tile.height_q.resize(tile.sample_count());
-        for (auto& height : tile.height_q) {
+        for (auto& byte : record.payload) {
             state = state * 1664525u + 1013904223u;
-            height = static_cast<std::uint16_t>(state >> 16);
+            byte = std::bit_cast<char>(static_cast<unsigned char>(state >> 24));
         }
-        tile.material.assign(tile.sample_count(), 0);
-        tile.flags.assign(tile.sample_count(), 0);
-        return World::FarLodStore(root).save_tile(tile);
+        return Save::upsert_container_records(Save::region_file_path(root, rx, 10), {record});
     };
     const auto admission_peak = [this] {
         const auto memory = std::make_shared<World::FarVolumeMemoryPool>(64u * 1024u * 1024u);
         Save::AuthorityWindowReader reader(memory);
         std::string error;
+        EXPECT_EQ(reader.admission_scan_scratch_peak_bytes(), 0u);
         EXPECT_TRUE(reader.admit(root, reads, error)) << error;
-        return memory->peak();
+        const auto peak = reader.admission_scan_scratch_peak_bytes();
+        auto invalid_reads = reads;
+        invalid_reads.members = 0;
+        EXPECT_FALSE(reader.admit(root, invalid_reads, error));
+        EXPECT_EQ(reader.admission_scan_scratch_peak_bytes(), peak);
+        return peak;
     };
     const auto base_peak = admission_peak();
     ASSERT_TRUE(save_derived(10));
     ASSERT_TRUE(Save::validate_save(root));
     const auto one_region_peak = admission_peak();
-    ASSERT_GT(one_region_peak, base_peak);
+    EXPECT_EQ(base_peak, 0u);
+    ASSERT_GT(one_region_peak, 0u);
     for (int rx = 11; rx < 18; ++rx)
         ASSERT_TRUE(save_derived(rx));
     ASSERT_TRUE(Save::validate_save(root));
     const auto eight_region_peak = admission_peak();
-    ASSERT_GE(eight_region_peak, one_region_peak);
-    // Identical derived-only containers are scanned one at a time. The per-region
-    // inventory bookkeeping that stays charged is much smaller than a scan, so seven
-    // more regions must add under half of seven retained scans (7x one region's cost).
-    EXPECT_LT(2 * (eight_region_peak - one_region_peak), 7 * (one_region_peak - base_peak));
+    // Count only scan reservations, excluding the inventory's platform-dependent
+    // path storage. Retaining even one earlier scan increases this exact peak.
+    EXPECT_EQ(eight_region_peak, one_region_peak);
 }
 
 TEST_F(FarWorldSourceCaptureTest, CopiesAllWindowsAtOneBoundaryAndCoalescesSuccessorEdits) {
