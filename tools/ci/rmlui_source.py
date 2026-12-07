@@ -753,9 +753,10 @@ def verify_git(source: Path, spec: Specification) -> None:
                "logallrefupdates": {"true"}, "ignorecase": {"true", "false"}, "symlinks": {"true", "false"}}
     require(all(k in allowed and v.lower() in allowed[k] for k, v in config["core"].items()), "unsafe local Git configuration")
     require(read_file(admin / "HEAD", 128) == (REVISION + "\n").encode(), "HEAD is not the detached pin")
-    # An empty path selects the root tree without brace metacharacters.
-    # Resolve both identities in one process; neither query mutates the index.
-    identities = git(source, "rev-parse", "HEAD", "HEAD:").splitlines()
+    # The commit record names its root tree, so one read of HEAD yields both
+    # identities without braces (MSYS2 rewrites them) or an empty-path lookup
+    # ("HEAD:", which Git 2.56.1 for Windows refused here). Nothing mutates the index.
+    identities = git(source, "show", "--no-patch", "--format=%H%n%T", "HEAD").splitlines()
     require(len(identities) == 2 and identities[0] == REVISION.encode(), "wrong Git revision")
     require(identities[1] == spec.data["tree"].encode(), "wrong Git tree")
     expected = {name: (e["mode"], e["blob"]) for name, e in spec.files.items()}

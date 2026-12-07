@@ -1,10 +1,13 @@
-"""Reject braces in Git arguments that Python passes to a Git process.
+"""Reject Git arguments that Windows Git rewrites or refuses.
 
 The MSYS2 runtime behind the UCRT64 Git brace-expands a native parent's argv
 before Git parses it, so "HEAD^{tree}" arrives as "HEAD^tree" and Git exits
 128 with no useful message. This failure appears on Windows only; Linux CI
-passes. Use a brace-free form instead: "HEAD:" or `show -s --format=%T` for a
-tree, and "<rev>^0" or `rev-parse --verify <rev>` after a peel for a commit.
+passes. The empty-path root-tree form "HEAD:" is no substitute: hosted
+Git 2.56.1 for Windows refused it ("path '' does not exist in 'HEAD'") where
+Git 2.49 accepted it. For a tree use `show --no-patch --format=%T <rev>` (or
+read the "tree" line of `cat-file commit <rev>`); for a commit use "<rev>^0"
+or `rev-parse --verify <rev>` after a peel.
 
 The scan reads every tracked Python file. A Git argument here is a string in a
 list or tuple literal whose first element is "git", or a positional string
@@ -13,6 +16,7 @@ argument to a callable whose name contains "git" (git, run_git, self.git, ...).
 
 import ast
 from pathlib import Path
+import re
 import subprocess
 import unittest
 
@@ -51,8 +55,16 @@ def _braced(node):
     return next((part for part in parts if "{" in part or "}" in part), None)
 
 
+def _empty_path_revision(node):
+    """Return a "<rev>:" argument (a revision with an empty path), else None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+            and re.fullmatch(r"[^-:=\s{}][^:=\s]*:", node.value):
+        return node.value
+    return None
+
+
 def braced_git_arguments(source, filename="<source>"):
-    """Yield (line, enclosing function, argument) for each braced Git argument."""
+    """Return (line, enclosing function, argument) for each rejected Git argument."""
     tree = ast.parse(source, filename)
     found = []
 
@@ -66,6 +78,8 @@ def braced_git_arguments(source, filename="<source>"):
             candidates = node.args
         for argument in candidates:
             text = _braced(argument)
+            if text is None:
+                text = _empty_path_revision(argument)
             if text is not None:
                 found.append((argument.lineno, function, text))
         for child in ast.iter_child_nodes(node):
@@ -90,15 +104,22 @@ class GitArgvBraces(unittest.TestCase):
             '    subprocess.run(["git", "rev-parse", f"{tag}^{{commit}}"])\n'
             'def reflog(self):\n'
             '    self.run_git("rev-parse", "HEAD@{1}")\n'
+            'def root(work):\n'
+            '    return git("rev-parse", "HEAD", "HEAD:", cwd=work)\n'
+            'def fixture(rev):\n'
+            '    subprocess.run(["git", "ls-tree", "origin/devel:"])\n'
         )
         self.assertEqual(braced_git_arguments(sample), [
-            (2, "tree", "HEAD^{tree}"), (4, "peel", "^{commit}"), (6, "reflog", "HEAD@{1}")])
+            (2, "tree", "HEAD^{tree}"), (4, "peel", "^{commit}"), (6, "reflog", "HEAD@{1}"),
+            (8, "root", "HEAD:"), (10, "fixture", "origin/devel:")])
 
     def test_scanner_ignores_brace_free_and_non_git_strings(self):
         sample = (
             'def ok(work, tag):\n'
-            '    git("rev-parse", "HEAD:", cwd=work)\n'
+            '    git("show", "--no-patch", "--format=%H%n%T", "HEAD", cwd=work)\n'
             '    git("show", "-s", "--format=%T", "HEAD")\n'
+            '    git("show", "HEAD:tools/ci/a.py")\n'
+            '    git("-c", "core.hooksPath=:", "status")\n'
             '    subprocess.run(["git", "rev-parse", f"{tag}^0"])\n'
             '    subprocess.run(["bash", "-c", "git rev-parse \\"$TAG^{commit}\\""])\n'
             '    arg.replace("^{commit}", "^commit")\n'
@@ -115,8 +136,8 @@ class GitArgvBraces(unittest.TestCase):
             for line, function, text in braced_git_arguments(source, name):
                 if (name, function) not in ALLOWED:
                     offenders.append(f"{name}:{line} in {function}: {text!r}")
-        self.assertEqual(offenders, [], "MSYS2 brace-expands these Git arguments on Windows; "
-                                        "use a brace-free form (see this module's docstring)")
+        self.assertEqual(offenders, [], "Windows Git rewrites (braces) or refuses (empty path) these "
+                                        "arguments; use a form from this module's docstring")
 
     def test_allowed_fixtures_still_exist(self):
         # A stale allowance would silently widen the exemption to a renamed function.
