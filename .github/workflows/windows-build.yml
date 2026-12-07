@@ -121,6 +121,17 @@ jobs:
           allow-prereleases: false
           freethreaded: false
           update-environment: true
+      - name: Select test temporary directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $localData = [Environment]::GetFolderPath('LocalApplicationData')
+          $testTemp = (Join-Path $localData 'Temp/Luminumbra-tests').Replace('\', '/')
+          New-Item -ItemType Directory -Force -Path $testTemp | Out-Null
+          foreach ($variable in 'WINDOWS_TEST_TEMP', 'TMPDIR', 'TMP', 'TEMP') {
+            "$variable=$testTemp" >> $env:GITHUB_ENV
+          }
+          Write-Host "Test temporary directory: $testTemp"
       # Keep the cache outside the cleaned worktree and per-job temp.
       - name: Verify runner prerequisites
         shell: pwsh
@@ -453,13 +464,13 @@ jobs:
     needs: changes
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
-    # Measured 40.6 min end to end on the first post-release promotion run
-    # (previously two 135-minute cap kills, before the test streaming caps
-    # and parallel common_tests landed). Running the GL suites under
-    # llvmpipe added ~2 min to the MSVC lane; UCRT's slower worldgen and
-    # the Mesa3D download add a few more here, so the cap keeps ~1.9x
-    # headroom over the projected ~45 min.
-    timeout-minutes: 85
+    # At the measured slow-temp speed, the two-shard plan projects 166.6 min
+    # of four-worker test work per shard. Scale MSVC's serial scheduling
+    # overhead by the matched-test ratio too: 279.1 min tests + 26 min setup,
+    # with 15% margin fits 360 min. Do not assume a temp-volume speedup yet.
+    # Retain two shards: this runner executes jobs serially, so more shards
+    # repeat setup/builds. Individual CTest deadlines remain unchanged.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -492,6 +503,17 @@ jobs:
           allow-prereleases: false
           freethreaded: false
           update-environment: true
+      - name: Select test temporary directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $localData = [Environment]::GetFolderPath('LocalApplicationData')
+          $testTemp = (Join-Path $localData 'Temp/Luminumbra-tests').Replace('\', '/')
+          New-Item -ItemType Directory -Force -Path $testTemp | Out-Null
+          foreach ($variable in 'WINDOWS_TEST_TEMP', 'TMPDIR', 'TMP', 'TEMP') {
+            "$variable=$testTemp" >> $env:GITHUB_ENV
+          }
+          Write-Host "Test temporary directory: $testTemp"
       # Keep the native UCRT64 cache outside the cleaned worktree and per-job temp.
       - name: Verify runner prerequisites
         shell: pwsh
@@ -607,6 +629,11 @@ jobs:
         id: tests
         shell: msys2 {0}
         run: |
+          # Match MSVC's local user-temp volume. MSYS2 shell startup can
+          # replace inherited temp variables with its installation's /tmp.
+          : "${WINDOWS_TEST_TEMP:?missing test temporary directory}"
+          export TMPDIR="$WINDOWS_TEST_TEMP" TMP="$WINDOWS_TEST_TEMP" TEMP="$WINDOWS_TEST_TEMP"
+          printf 'CTest temporary directory: %s\n' "$TMP"
           # Deploy the staged Mesa3D llvmpipe runtime next to the test
           # executables so glfwCreateWindow gets a GL 4.5 core context.
           mesa_root="$(cygpath -u "$RUNNER_TEMP")/mesa3d/x64"
