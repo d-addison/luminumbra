@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/CaptureContentPaths.h"
 #include "../core/FilesystemPath.h"
 #include "ExclusiveRename.h"
 
