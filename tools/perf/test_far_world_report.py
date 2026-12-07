@@ -140,7 +140,7 @@ class FarWorldReportTests(unittest.TestCase):
             root = Path(directory)
             data = inputs('default')
             script = Path(__file__).with_name('fixtures') / 'surface-flight.traversal'
-            text = script.read_text().replace('duration_seconds 60', 'duration_seconds 0.13333333333333333')
+            text = script.read_text(encoding="utf-8").replace('duration_seconds 60', 'duration_seconds 0.13333333333333333')
             text = text.replace('expected_ticks 1800', 'expected_ticks 4')
             payload = text.replace('\n', '\r\n').encode()
             manifest = report.render_contract.traversal_manifest(payload.decode())

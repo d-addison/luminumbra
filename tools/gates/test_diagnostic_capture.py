@@ -370,7 +370,7 @@ class DiagnosticCaptureTests(unittest.TestCase):
         Bundle(child)
         for path in list(child.iterdir()):
             path.rename(child / path.name.replace('view.png', 'view.ppm'))
-        metadata = json.loads((child / 'view.ppm.diagnostics.json').read_text())
+        metadata = json.loads((child / 'view.ppm.diagnostics.json').read_text(encoding="utf-8"))
         metadata['files'] = [name.replace('view.png', 'view.ppm') for name in metadata['files']]
         (child / 'view.ppm.diagnostics.json').write_text(json.dumps(metadata), encoding='utf-8')
         found = checker.discover(self.root)
