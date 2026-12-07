@@ -782,7 +782,7 @@ class BrokerReviewTests(RuleAssertions, unittest.TestCase):
                         self.assertFalse(list(broker.ledger.root.rglob("raw_backend.glb")))
                         self.assertFalse(list(broker.ledger.root.rglob("backend.log")))
                         for path in broker.ledger.root.rglob("*.json"):
-                            self.assertNotIn(token, path.read_text())
+                            self.assertNotIn(token, path.read_text(encoding="utf-8"))
 
     def test_real_mock_slow_mode_reaches_deadline_and_confirms_cancellation(self):
         with owned_server(("127.0.0.1", 0), TOKEN, mode="slow") as server:
