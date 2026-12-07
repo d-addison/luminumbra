@@ -368,5 +368,16 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(disabled), identity(changed))
 
 
+    def test_terrain_goldens_share_one_value_across_toolchains(self):
+        # Authority revision 14 made MSVC terrain arithmetic match GCC/Clang. A
+        # per-toolchain golden let the stale MSVC values keep failing on Windows
+        # after that fix, and would let one toolchain drift unnoticed.
+        pattern = re.compile(rb"\bToolchain\w*Hash\b|#if(?:def)?\s+_MSC_VER\b[^#]*?\breturn\s+msvc\b")
+        offenders = [path.relative_to(ROOT).as_posix()
+                     for path in sorted((ROOT / "test").rglob("*"))
+                     if path.suffix in {".cpp", ".h", ".hpp"} and pattern.search(path.read_bytes())]
+        self.assertEqual(offenders, [], "terrain and mesh goldens must be one value for every toolchain")
+
+
 if __name__ == "__main__":
     unittest.main()
