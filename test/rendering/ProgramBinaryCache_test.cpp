@@ -1,5 +1,6 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/rendering/ProgramBinaryCache.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -309,6 +310,39 @@ TEST_F(ProgramBinaryCacheFiles, RefusesSpecialFilesAndTreatsDanglingLinksAsExist
     EXPECT_TRUE(fs::is_symlink(dangling));
 }
 #endif
+
+TEST_F(ProgramBinaryCacheFiles, ReplacementsPreserveEveryHeldReaderImage) {
+    const auto key = Cache::Sha256("held reader");
+    const auto path = Cache::EntryPath(directory, key);
+    const auto original = Cache::EncodeEntry(key, 7, kPayload);
+    ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, original));
+    Luminumbra::Filesystem::ReplacementSafeInputFile first;
+    ASSERT_TRUE(first.open(path));
+    // Replace twice with both generations still open. A reader always consumes
+    // its own complete image, while new opens see the most recent publication.
+    const std::vector<std::uint8_t> payload(2048, 42);
+    const auto replacement = Cache::EncodeEntry(key, 9, payload);
+    ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, replacement));
+    Luminumbra::Filesystem::ReplacementSafeInputFile second;
+    ASSERT_TRUE(second.open(path));
+    ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, original));
+    std::error_code error;
+    EXPECT_EQ(first.size(error), original.size());
+    ASSERT_FALSE(error);
+    std::vector<std::uint8_t> bytes(original.size());
+    ASSERT_TRUE(first.read(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+    EXPECT_EQ(bytes, original);
+    EXPECT_EQ(second.size(error), replacement.size());
+    ASSERT_FALSE(error);
+    bytes.resize(replacement.size());
+    ASSERT_TRUE(second.read(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+    EXPECT_EQ(bytes, replacement);
+    ASSERT_EQ(Cache::ReadEntryFile(path, bytes), Cache::ReadStatus::Ok);
+    EXPECT_EQ(bytes, original);
+    for (const auto& item : fs::directory_iterator(directory)) {
+        EXPECT_EQ(item.path().extension(), ".lpb");
+    }
+}
 
 TEST_F(ProgramBinaryCacheFiles, ConcurrentWritersPublishOnlyCompleteImages) {
     const auto key = Cache::Sha256("key");
