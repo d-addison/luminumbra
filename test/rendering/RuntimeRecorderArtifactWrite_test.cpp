@@ -37,15 +37,29 @@ private:
     std::filesystem::path m_path;
 };
 
-// Opening the artifact succeeds but every flush to it fails with ENOSPC, so a writer that does
-// not check its stream after writing and closing reports success for a truncated file.
-bool LinkArtifactToFullDevice(const std::filesystem::path& artifact) {
+template<typename WriteArtifacts>
+void ExpectArtifactWriteFailure(const std::filesystem::path& artifact,
+                                const WriteArtifacts& write_artifacts) {
+    // A directory at the file path refuses output on Windows and POSIX, without
+    // permissions or symlink privileges. The writer must leave the blocker intact.
+    ASSERT_TRUE(std::filesystem::create_directory(artifact));
+    EXPECT_FALSE(write_artifacts());
+    EXPECT_TRUE(std::filesystem::is_directory(artifact));
+    EXPECT_TRUE(std::filesystem::is_empty(artifact));
+    ASSERT_TRUE(std::filesystem::remove(artifact));
+
+    // Also retain the late-write regression wherever the full device is available:
+    // opening succeeds, but flushing fails with ENOSPC. The portable fault above
+    // always runs, including when this supplemental device does not exist.
     std::error_code error;
-    if (!std::filesystem::exists(kFullDevice, error)) {
-        return false;
+    const bool full_device_available = std::filesystem::exists(kFullDevice, error);
+    ASSERT_FALSE(error) << error.message();
+    if (!full_device_available) {
+        return;
     }
     std::filesystem::create_symlink(kFullDevice, artifact, error);
-    return !error;
+    ASSERT_FALSE(error) << error.message();
+    EXPECT_FALSE(write_artifacts());
 }
 
 std::string ReadAll(const std::filesystem::path& path) {
@@ -67,20 +81,16 @@ TEST(RuntimeRecorderArtifactWrite, BootMetricsReportSuccessWithCompleteFiles) {
 
 TEST(RuntimeRecorderArtifactWrite, BootMetricsReportJsonWriteFailure) {
     const ScopedDirectory directory;
-    if (!LinkArtifactToFullDevice(directory.path() / "runtime_boot.json")) {
-        GTEST_SKIP() << "A full-device symlink is unavailable on this platform";
-    }
     const RuntimeBootMetricsRecorder recorder(true, 1, directory.path());
-    EXPECT_FALSE(recorder.write_artifacts());
+    ExpectArtifactWriteFailure(directory.path() / "runtime_boot.json",
+                               [&recorder] { return recorder.write_artifacts(); });
 }
 
 TEST(RuntimeRecorderArtifactWrite, BootMetricsReportCsvWriteFailure) {
     const ScopedDirectory directory;
-    if (!LinkArtifactToFullDevice(directory.path() / "runtime_boot.csv")) {
-        GTEST_SKIP() << "A full-device symlink is unavailable on this platform";
-    }
     const RuntimeBootMetricsRecorder recorder(true, 1, directory.path());
-    EXPECT_FALSE(recorder.write_artifacts());
+    ExpectArtifactWriteFailure(directory.path() / "runtime_boot.csv",
+                               [&recorder] { return recorder.write_artifacts(); });
 }
 
 TEST(RuntimeRecorderArtifactWrite, FrameRecorderReportsSuccessWithCompleteFiles) {
@@ -98,22 +108,18 @@ TEST(RuntimeRecorderArtifactWrite, FrameRecorderReportsSuccessWithCompleteFiles)
 
 TEST(RuntimeRecorderArtifactWrite, FrameRecorderReportsJsonWriteFailure) {
     const ScopedDirectory directory;
-    if (!LinkArtifactToFullDevice(directory.path() / "runtime-frames.json")) {
-        GTEST_SKIP() << "A full-device symlink is unavailable on this platform";
-    }
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     const RuntimeScenarioFrameRecorder recorder(true, 1, directory.path(), camera);
-    EXPECT_FALSE(recorder.write_artifacts());
+    ExpectArtifactWriteFailure(directory.path() / "runtime-frames.json",
+                               [&recorder] { return recorder.write_artifacts(); });
 }
 
 TEST(RuntimeRecorderArtifactWrite, FrameRecorderReportsCsvWriteFailure) {
     const ScopedDirectory directory;
-    if (!LinkArtifactToFullDevice(directory.path() / "runtime-frames.csv")) {
-        GTEST_SKIP() << "A full-device symlink is unavailable on this platform";
-    }
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     const RuntimeScenarioFrameRecorder recorder(true, 1, directory.path(), camera);
-    EXPECT_FALSE(recorder.write_artifacts());
+    ExpectArtifactWriteFailure(directory.path() / "runtime-frames.csv",
+                               [&recorder] { return recorder.write_artifacts(); });
 }
 
 } // namespace
