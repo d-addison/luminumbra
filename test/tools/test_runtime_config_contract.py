@@ -1375,7 +1375,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         for operation in ("ClockConfigurationCompatible(save_dir)",
                           "validate_save(save_dir)",
                           "SavedPresetCompatible(save_dir)", "prepared_chunks.prepare(",
-                          "prepared_chunks.publish(", "prepared_plants.publish(", "write_file_durably(energy_path,energy_bytes)",
+                          "PrepareSessionEnergy(", "prepared_chunks.publish(",
+                          "prepared_plants.publish(",
+                          "write_file_durably(energy_path,prepared_energy.bytes)",
                           "SaveWorldMetadataTo(", "ReconcileWorldStateMetadataTo(",
                           "saved_ledger.mark_saved(",
                           "transaction->defer_until_commit(acknowledge)"):
@@ -1432,7 +1434,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         energy = session[start:end]
         self.assertIn('WorldSaveService::remove_file_and_staging(energy_path)',
                       energy)
-        self.assertIn('WorldSaveService::write_file_durably(energy_path,energy_bytes)',
+        self.assertIn('WorldSaveService::write_file_durably(energy_path,prepared_energy.bytes)',
                       energy)
         self.assertNotIn("fs::remove(", energy)
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
