@@ -67,7 +67,7 @@ class TerrainAovPathTests(unittest.TestCase):
         names = ('manifest.json', 'color.ppm', 'depth.pfm', 'position.pfm',
                  'normal.pfm', 'albedo.pfm', 'material.pgm')
         for name in names:
-            (root / name).write_text('{}')
+            (root / name).write_text('{}', encoding="utf-8")
         original_stat = Path.stat
         for name in names:
             for mode in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR):
@@ -91,7 +91,7 @@ class TerrainAovPathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for name in names:
-                (root / name).write_text('{}')
+                (root / name).write_text('{}', encoding="utf-8")
             for name in names:
                 path = root / name
                 path.unlink()
@@ -103,7 +103,7 @@ class TerrainAovPathTests(unittest.TestCase):
                         aovs.inspect(root)
                 finally:
                     path.unlink()
-                    path.write_text('{}')
+                    path.write_text('{}', encoding="utf-8")
 
 
 if __name__ == "__main__":

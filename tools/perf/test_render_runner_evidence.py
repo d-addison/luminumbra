@@ -903,7 +903,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
                                     artifact=artifact, retained=retained,
                                     receipt_path=receipt_path)
         self.assertIs(caught.exception, error)
-        receipt = json.loads(receipt_path.read_text())
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         self.assert_timeout_diagnostics(receipt, stderr.getvalue())
 
     def test_ready_child_timeout_reports_log_tail_and_last_observed_phase(self):
