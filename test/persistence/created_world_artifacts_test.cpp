@@ -953,6 +953,24 @@ int InterceptRename(int from, const char* source, int to, const char* destinatio
 namespace {
 using Luminumbra::Persistence::CreatedWorldArtifacts;
 
+class ScopedWorkingDirectory {
+public:
+    explicit ScopedWorkingDirectory(const std::filesystem::path& path)
+        : m_original(std::filesystem::current_path()) {
+        std::filesystem::current_path(path);
+    }
+    ~ScopedWorkingDirectory() {
+        std::error_code error;
+        std::filesystem::current_path(m_original, error);
+        EXPECT_FALSE(error);
+    }
+    ScopedWorkingDirectory(const ScopedWorkingDirectory&) = delete;
+    ScopedWorkingDirectory& operator=(const ScopedWorkingDirectory&) = delete;
+
+private:
+    std::filesystem::path m_original;
+};
+
 class CreatedWorldCleanup : public testing::Test {
 protected:
     void SetUp() override {
@@ -2227,6 +2245,69 @@ TEST_F(CreatedWorldCleanup, BorrowedRootRefusesMissingAndNonDirectoryInputs) {
     EXPECT_THROW(artifacts.bind_existing_root(path), std::runtime_error);
     EXPECT_TRUE(artifacts.rollback().empty());
     EXPECT_EQ(Read(path), "file bytes");
+}
+
+TEST_F(CreatedWorldCleanup, RelativeRootCreationPublicationAndRollbackUseTheSameDirectory) {
+    const ScopedWorkingDirectory working_directory(Root());
+    CreatedWorldArtifacts artifacts;
+    EXPECT_THROW(artifacts.create_root(""), std::filesystem::filesystem_error);
+    EXPECT_THROW(artifacts.create_root("missing/save"), std::filesystem::filesystem_error);
+    Write("file", "unowned");
+    EXPECT_THROW(artifacts.create_root("file/save"), std::filesystem::filesystem_error);
+    EXPECT_TRUE(artifacts.rollback().empty());
+    EXPECT_FALSE(std::filesystem::exists("missing"));
+    EXPECT_EQ(Read("file"), "unowned");
+    artifacts.create_root("save");
+    artifacts.write_file("save/source", "owned");
+    artifacts.reserve_file("save/destination");
+    artifacts.publish_file("save/source", "save/destination");
+    EXPECT_EQ(Read("save/destination"), "owned");
+    EXPECT_TRUE(artifacts.rollback().empty());
+    EXPECT_FALSE(std::filesystem::exists("save"));
+}
+
+TEST_F(CreatedWorldCleanup, BoundPublicationAndRemovalAcceptMixedRelativeAndAbsolutePaths) {
+    const ScopedWorkingDirectory working_directory(Root());
+    ASSERT_TRUE(std::filesystem::create_directory("save"));
+    for (const auto& destination :
+         {std::filesystem::path("destination"), std::filesystem::path("save/destination")}) {
+        SCOPED_TRACE(destination.string());
+        Write("source", "owned");
+#if defined(_WIN32)
+        const auto opened = ::CreateFileW(L"source",
+                                          FILE_READ_ATTRIBUTES,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr,
+                                          OPEN_EXISTING,
+                                          FILE_ATTRIBUTE_NORMAL,
+                                          nullptr);
+        ASSERT_NE(opened, INVALID_HANDLE_VALUE);
+        const auto file = CreatedWorldArtifacts::retain_file_identity(opened);
+        EXPECT_NE(::CloseHandle(opened), 0);
+#else
+        const auto file = ::open("source", O_RDONLY | O_CLOEXEC);
+        ASSERT_GE(file, 0);
+#endif
+        // A refused destination must leave the source and existing occupant intact.
+        Write(destination, "unowned");
+        EXPECT_THROW(CreatedWorldArtifacts::publish_bound_file(
+                         std::filesystem::absolute("source"), destination, file),
+                     std::runtime_error);
+        EXPECT_EQ(Read("source"), "owned");
+        EXPECT_EQ(Read(destination), "unowned");
+        EXPECT_TRUE(std::filesystem::remove(destination));
+        EXPECT_NO_THROW(CreatedWorldArtifacts::publish_bound_file(
+            "source", std::filesystem::absolute(destination), file));
+        EXPECT_EQ(Read(destination), "owned");
+        EXPECT_FALSE(std::filesystem::exists("source"));
+        EXPECT_NO_THROW(CreatedWorldArtifacts::remove_bound_entry(destination, file, false));
+        EXPECT_FALSE(std::filesystem::exists(destination));
+#if defined(_WIN32)
+        EXPECT_NE(::CloseHandle(file), 0);
+#else
+        EXPECT_EQ(::close(file), 0);
+#endif
+    }
 }
 
 } // namespace

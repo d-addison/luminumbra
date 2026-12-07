@@ -1776,7 +1776,15 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         ready = cpp_block(self.world, "boolSHIELD_WorldSystem::EnsureSurfaceReadyNear(")
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Meshing)", ready)
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Ready)", ready)
-        self.assertNotIn("observe_lifecycle", ready)
+        worker = cpp_block(ready, "build_jobs.emplace_back([this,build_chunk,seed_inputs]()")
+        self.assertNotIn("observe_lifecycle", worker)
+        # Collision publication refreshes the candidate index on the host thread,
+        # after the workers finish; workers must still only enqueue state changes.
+        self.assertEqual(ready.count("m_activation_index.observe_lifecycle(*chunk);"), 1)
+        self.assertLess(ready.index("for(auto&job:build_jobs){job();}"),
+                        ready.index("m_activation_index.observe_lifecycle(*chunk);"))
+        collision = ready[ready.index("std::size_tcollision_count=0;"):]
+        self.assertIn("m_activation_index.observe_lifecycle(*chunk);", collision)
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("common/ActivationResidencyIndex_test.cpp", cmake)
 

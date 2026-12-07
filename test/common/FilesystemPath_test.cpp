@@ -5,6 +5,8 @@
 #include "luminumbra_common/core/FilesystemPathDiagnostics.h"
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -15,7 +17,16 @@
 #include <system_error>
 #include <utility>
 
-#if !defined(_WIN32) || defined(__CYGWIN__)
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#else
 #include <sys/stat.h>
 #endif
 
@@ -30,7 +41,113 @@ struct InputFileRoot {
         fs::remove_all(path, error);
     }
 };
+
+void CreateDirectoryAlias(const fs::path& alias, const fs::path& target) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    // Junction creation works without symbolic-link privilege or enabled 8.3 names.
+    const auto resolved = paths::CanonicalPath(target).native();
+    const auto substitute =
+        resolved.starts_with(LR"(\\)") ? L"\\??\\UNC\\" + resolved.substr(2) : L"\\??\\" + resolved;
+    ASSERT_TRUE(fs::create_directory(alias));
+    const HANDLE handle = CreateFileW(alias.c_str(),
+                                      GENERIC_WRITE,
+                                      0,
+                                      nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                                      nullptr);
+    ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+    struct JunctionData {
+        DWORD tag;
+        WORD data_length;
+        WORD reserved;
+        WORD substitute_offset;
+        WORD substitute_length;
+        WORD print_offset;
+        WORD print_length;
+        std::array<wchar_t, 2048> names;
+    } data{};
+    // Fixed junction fixture buffer, including both name terminators.
+    if (substitute.size() > data.names.size() - 2) {
+        CloseHandle(handle);
+        FAIL() << "directory alias fixture exceeds name buffer";
+    }
+    std::copy(substitute.begin(), substitute.end(), data.names.begin());
+    data.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    data.substitute_length = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+    data.print_offset = static_cast<WORD>(data.substitute_length + sizeof(wchar_t));
+    data.data_length = static_cast<WORD>(8 + data.print_offset + sizeof(wchar_t));
+    DWORD returned = 0;
+    const BOOL result = DeviceIoControl(handle,
+                                        FSCTL_SET_REPARSE_POINT,
+                                        &data,
+                                        static_cast<DWORD>(8 + data.data_length),
+                                        nullptr,
+                                        0,
+                                        &returned,
+                                        nullptr);
+    const DWORD failure = GetLastError();
+    CloseHandle(handle);
+    ASSERT_NE(result, 0) << failure;
+#else
+    fs::create_directory_symlink(target, alias);
+#endif
+}
 } // namespace
+
+TEST(FilesystemPath, CanonicalPathRequiresExistingComponentsAndReportsFilesystemErrors) {
+    const InputFileRoot root;
+    const auto file = root.path / "file";
+    std::ofstream(file, std::ios::binary) << "content";
+    for (const fs::path& input : {fs::path{},
+                                  root.path / "missing",
+                                  root.path / "missing/child",
+                                  file / "child",
+                                  root.path / std::string(32768, 'x')}) {
+        std::error_code standard_error;
+        EXPECT_TRUE(fs::canonical(input, standard_error).empty());
+        EXPECT_TRUE(standard_error);
+        std::error_code error;
+        EXPECT_TRUE(paths::CanonicalPath(input, error).empty());
+        EXPECT_TRUE(error);
+        EXPECT_THROW(paths::CanonicalPath(input), fs::filesystem_error);
+    }
+    for (const fs::path& input : {fs::path("."), root.path, file}) {
+        auto error = std::make_error_code(std::errc::permission_denied);
+        const auto resolved = paths::CanonicalPath(input, error);
+        EXPECT_FALSE(error);
+        EXPECT_TRUE(paths::IsAbsolutePath(resolved));
+        EXPECT_TRUE(fs::equivalent(resolved, fs::canonical(input)));
+        EXPECT_EQ(paths::CanonicalPath(input), resolved);
+    }
+}
+
+TEST(FilesystemPath, CanonicalPathResolvesDirectoryAliasesAndRefusesTheirMissingSuffixes) {
+    const InputFileRoot root;
+    const auto target = root.path / "long directory name";
+    const auto alias = root.path / "LONGDI~1";
+    ASSERT_TRUE(fs::create_directory(target));
+    ASSERT_NO_FATAL_FAILURE(CreateDirectoryAlias(alias, target));
+    std::ofstream(target / "file", std::ios::binary) << "content";
+    for (const auto* suffix : {"", "file"}) {
+        auto error = std::make_error_code(std::errc::permission_denied);
+        const auto resolved = paths::CanonicalPath(alias / suffix, error);
+        ASSERT_FALSE(error);
+        EXPECT_TRUE(paths::PathSpellingEqual(resolved, paths::CanonicalPath(target / suffix)));
+    }
+    for (const auto* suffix : {"missing", "missing/child", "file/child"}) {
+        std::error_code error;
+        EXPECT_TRUE(paths::CanonicalPath(alias / suffix, error).empty());
+        EXPECT_TRUE(error);
+        EXPECT_THROW(paths::CanonicalPath(alias / suffix), fs::filesystem_error);
+    }
+    ASSERT_EQ(fs::remove_all(target), 2u);
+    std::error_code error;
+    EXPECT_TRUE(paths::CanonicalPath(alias, error).empty());
+    EXPECT_TRUE(error);
+    EXPECT_THROW(paths::CanonicalPath(alias), fs::filesystem_error);
+    EXPECT_TRUE(fs::remove(alias));
+}
 
 TEST(FilesystemPath, InputFileRetainsOpenedImageAcrossReplacementAndMove) {
     const InputFileRoot root;

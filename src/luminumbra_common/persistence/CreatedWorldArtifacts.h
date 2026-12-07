@@ -1,6 +1,5 @@
 #pragma once
 
-#include "../core/CaptureContentPaths.h"
 #include "../core/FilesystemPath.h"
 #include "ExclusiveRename.h"
 
@@ -424,7 +423,7 @@ public:
     void create_root(const std::filesystem::path& path) {
         if (m_count != 0)
             throw std::runtime_error("A new world still has uncommitted artifacts.");
-        auto root = Filesystem::WeaklyCanonicalPath(path.parent_path()) / path.filename();
+        auto root = artifact_path(path);
         Artifact artifact{
             .path = std::move(root), .directory = true, .identity = {}, .retained = {}};
         if (std::filesystem::exists(std::filesystem::symlink_status(artifact.path)))
@@ -438,7 +437,7 @@ public:
     void bind_existing_root(const std::filesystem::path& path) {
         if (m_count != 0)
             throw std::runtime_error("A world artifact journal is already active.");
-        const auto root = Filesystem::WeaklyCanonicalPath(path);
+        const auto root = Filesystem::CanonicalPath(path);
 #if defined(_WIN32)
         ScopedFile file(::CreateFileW(root.c_str(),
                                       FILE_READ_ATTRIBUTES,
@@ -493,11 +492,11 @@ public:
                                    bool directory,
                                    const BoundPublicationStage* stage = nullptr) {
         CreatedWorldArtifacts bound;
-        bound.bind_existing_root(path.parent_path());
-        Artifact artifact{.path = path,
+        Artifact artifact{.path = artifact_path(path),
                           .directory = directory,
                           .identity = identity_from(file),
                           .retained = duplicate_file(file)};
+        bound.bind_existing_root(artifact.path.parent_path());
         bound.remove_owned(artifact, stage);
     }
 
@@ -508,20 +507,20 @@ public:
                                    NativeFile file,
                                    const BoundPublicationStage* stage = nullptr) {
         CreatedWorldArtifacts bound;
-        bound.bind_existing_root(source.parent_path());
-        if (destination.parent_path() != source.parent_path()) {
-            CreatedWorldArtifacts parent;
-            parent.bind_existing_root(destination.parent_path());
-            bound.m_artifacts[bound.m_count++] = std::move(parent.m_artifacts[0]);
-            parent.m_count = 0;
-        }
-        Artifact from{.path = source,
+        Artifact from{.path = artifact_path(source),
                       .directory = false,
                       .identity = identity_from(file),
                       .retained = duplicate_file(file)};
-        Artifact to{.path = destination, .directory = false, .identity = {}, .retained = {}};
-        if (!validate(from) ||
-            std::filesystem::exists(std::filesystem::symlink_status(destination)))
+        Artifact to{
+            .path = artifact_path(destination), .directory = false, .identity = {}, .retained = {}};
+        bound.bind_existing_root(from.path.parent_path());
+        if (to.path.parent_path() != from.path.parent_path()) {
+            CreatedWorldArtifacts parent;
+            parent.bind_existing_root(to.path.parent_path());
+            bound.m_artifacts[bound.m_count++] = std::move(parent.m_artifacts[0]);
+            parent.m_count = 0;
+        }
+        if (!validate(from) || std::filesystem::exists(std::filesystem::symlink_status(to.path)))
             throw std::runtime_error("Publication source or vacant destination changed.");
 #if defined(_WIN32)
         bound.publish_windows(from, to, stage);
@@ -731,7 +730,7 @@ public:
             return {};
         try {
             const auto& root = m_artifacts[0].path;
-            if (Filesystem::WeaklyCanonicalPath(root.parent_path()) != root.parent_path())
+            if (Filesystem::CanonicalPath(root.parent_path()) != root.parent_path())
                 throw std::runtime_error("The save parent changed during world entry.");
             for (std::size_t index = 0; index < m_count; ++index) {
                 const auto& artifact = m_artifacts[index];
@@ -1339,9 +1338,19 @@ private:
 #endif
     }
 
+    static std::filesystem::path artifact_path(const std::filesystem::path& path) {
+        if (path.empty())
+            return Filesystem::CanonicalPath(path);
+        // Only parents must exist: the leaf can be a reservation or a substituted
+        // symlink that native publication/removal must inspect without following.
+        // A single-component relative entry has CWD as its parent, not an empty path.
+        return Filesystem::CanonicalPath(path.has_parent_path() ? path.parent_path()
+                                                                : std::filesystem::path(".")) /
+               path.filename();
+    }
+
     Artifact& find_artifact(const std::filesystem::path& path) {
-        const auto normalized =
-            Filesystem::WeaklyCanonicalPath(path.parent_path()) / path.filename();
+        const auto normalized = artifact_path(path);
         for (std::size_t index = 0; index < m_count; ++index)
             if (m_artifacts[index].path == normalized)
                 return m_artifacts[index];
@@ -1365,7 +1374,7 @@ private:
 
     void validate_parents(const Artifact& artifact) const {
         const auto& root = m_artifacts[0].path;
-        if (Filesystem::WeaklyCanonicalPath(root.parent_path()) != root.parent_path())
+        if (Filesystem::CanonicalPath(root.parent_path()) != root.parent_path())
             throw std::runtime_error("The save parent changed during world entry.");
         auto path = artifact.path.parent_path();
         while (path != root.parent_path()) {
@@ -1400,8 +1409,7 @@ private:
             (is_manifest(path) ? manifest_entries == kEntriesPerDurableFile
                                : m_count - manifest_entries == kLegacyCreationArtifactCapacity))
             throw std::runtime_error("Invalid world artifact journal capacity.");
-        const auto normalized =
-            Filesystem::WeaklyCanonicalPath(path.parent_path()) / path.filename();
+        const auto normalized = artifact_path(path);
         bool owned_parent = false;
         for (std::size_t index = 0; index < m_count; ++index) {
             const auto& artifact = m_artifacts[index];

@@ -318,6 +318,51 @@ bool PathSpellingEqual(const std::filesystem::path& left, const std::filesystem:
 #endif
 }
 
+std::filesystem::path CanonicalPath(const std::filesystem::path& path, std::error_code& error) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    if (path.empty()) {
+        error = std::make_error_code(std::errc::no_such_file_or_directory);
+        return {};
+    }
+    if (path.native().size() > 32767) {
+        error = std::make_error_code(std::errc::filename_too_long);
+        return {};
+    }
+    auto absolute = AbsolutePath(path, error);
+    if (error)
+        return {};
+    absolute.make_preferred();
+    if (absolute.native().size() > 32767) {
+        error = std::make_error_code(std::errc::filename_too_long);
+        return {};
+    }
+    const auto handle = CreateFileW(absolute.c_str(),
+                                    FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr,
+                                    OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS,
+                                    nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        return {};
+    }
+    // Resolve and close the same handle; FinalWindowsPath bounds its name buffer
+    // to the extended Win32 path limit, including the terminating null.
+    return FinalWindowsPath(handle, false, error);
+#else
+    return std::filesystem::canonical(path, error);
+#endif
+}
+
+std::filesystem::path CanonicalPath(const std::filesystem::path& path) {
+    std::error_code error;
+    auto resolved = CanonicalPath(path, error);
+    if (error)
+        throw std::filesystem::filesystem_error("resolve existing path", path, error);
+    return resolved;
+}
+
 std::filesystem::path WeaklyCanonicalPath(const std::filesystem::path& path,
                                           std::error_code& error) {
 #if defined(_WIN32) && !defined(__CYGWIN__)
