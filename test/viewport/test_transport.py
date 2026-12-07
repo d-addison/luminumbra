@@ -351,7 +351,7 @@ class Transport(unittest.TestCase):
             self.assertIsNone(slots.read(0))
             lease0.unlink()
             meta = Path(root)/'frame-1.json'
-            meta.write_text('{"length":999999999,"sequence":1}')
+            meta.write_text('{"length":999999999,"sequence":1}', encoding="utf-8")
             with self.assertRaises(p.Refusal): slots.read(1)
 
     def test_slot_mac_and_symlink(self):
