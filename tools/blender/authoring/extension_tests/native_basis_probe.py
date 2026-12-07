@@ -92,5 +92,5 @@ receipt={"schema":"luminumbra.viewport.basis_probe.v1","passed":True,"checks":ch
     "math_sha256":hashlib.sha256((root/"viewport_math.py").read_bytes()).hexdigest(),
     "glb_sha256":hashlib.sha256(data).hexdigest(),"engine_rendered":False,"visual_approved":False,
     "scope":"Actual exporter coordinate and hierarchy boundary; no Blender viewport or depth/display qualification"}
-(root/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
+(root/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n", encoding="utf-8")
 print(json.dumps({"passed":True,"checks":len(checks)}))

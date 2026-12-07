@@ -67,7 +67,7 @@ def main():
               "production_foliage_qualified": False, "checks": []}
 
     def save():
-        (args.output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
+        (args.output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def check(name, condition, **facts):
         report["checks"].append({"name": name, "passed": bool(condition), **facts})
