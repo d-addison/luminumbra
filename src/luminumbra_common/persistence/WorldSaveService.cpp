@@ -6935,14 +6935,14 @@ void WorldSaveService::region_coords_for_chunk(const IVec3& chunk_coords,
 namespace {
 bool SameSaveDirectory(const std::filesystem::path& lhs, const std::filesystem::path& rhs) {
     std::error_code ec;
-    std::filesystem::path a = std::filesystem::weakly_canonical(lhs, ec);
+    const auto a = Filesystem::WeaklyCanonicalPath(lhs, ec);
     if (ec)
         return false;
     ec.clear();
-    std::filesystem::path b = std::filesystem::weakly_canonical(rhs, ec);
+    const auto b = Filesystem::WeaklyCanonicalPath(rhs, ec);
     if (ec)
         return false;
-    return a == b;
+    return Filesystem::PathSpellingEqual(a, b);
 }
 } // namespace
 
@@ -7856,6 +7856,11 @@ bool WorldSaveService::retain_owned_directory(const std::filesystem::path& sourc
                              nullptr);
     };
     const Filesystem::NativeFileOwner parent(open_directory(source.parent_path(), 0));
+    if (parent.get() == INVALID_HANDLE_VALUE) {
+        AddError(errors,
+                 "cannot open retained journal parent: " + WindowsErrorMessage(::GetLastError()));
+        return false;
+    }
     const auto matches = [](HANDLE file, const ArtifactIdentity& identity) {
         BY_HANDLE_FILE_INFORMATION info{};
         return file != INVALID_HANDLE_VALUE && ::GetFileType(file) == FILE_TYPE_DISK &&
@@ -7869,22 +7874,38 @@ bool WorldSaveService::retain_owned_directory(const std::filesystem::path& sourc
         return false;
     const Filesystem::NativeFileOwner directory(
         open_directory(Detail::WindowsPublicationPath(parent.get()) / source.filename(), DELETE));
+    if (directory.get() == INVALID_HANDLE_VALUE) {
+        AddError(errors,
+                 "cannot open retained journal directory: " +
+                     WindowsErrorMessage(::GetLastError()));
+        return false;
+    }
     if (!matches(directory.get(), expected))
         return false;
-    // Rename the verified handle relative to the pinned parent. No path reopen,
-    // replacement, or deletion occurs, including when stable metadata is unknown.
-    alignas(FILE_RENAME_INFO) std::array<std::byte, sizeof(FILE_RENAME_INFO) + 256> storage{};
+    // Win32 FileRenameInfo requires a fully qualified destination with a null
+    // RootDirectory. Use the pinned parent's handle path, never the process CWD
+    // (which may be on another drive). The parent denies deletion until rename.
+    const auto target = Detail::WindowsPublicationPath(parent.get()) / name;
+    if (target.native().size() > 32767)
+        return false;
+    // Bounded by the extended Win32 path limit; check before allocating/copying.
+    const auto name_bytes = target.native().size() * sizeof(wchar_t);
+    // FileNameLength excludes the null, but Win32 consumes the terminated name
+    // within the supplied record buffer, unlike the native counted-string API.
+    const auto record_bytes = offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
+    std::vector<std::byte> storage(std::max(sizeof(FILE_RENAME_INFO), record_bytes));
     auto* rename_info = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
     rename_info->ReplaceIfExists = FALSE;
-    rename_info->RootDirectory = parent.get();
-    rename_info->FileNameLength = static_cast<DWORD>(name.native().size() * sizeof(wchar_t));
-    std::memcpy(rename_info->FileName, name.c_str(), rename_info->FileNameLength);
+    rename_info->RootDirectory = nullptr;
+    rename_info->FileNameLength = static_cast<DWORD>(name_bytes);
+    std::memcpy(rename_info->FileName, target.c_str(), name_bytes + sizeof(wchar_t));
     if (!::SetFileInformationByHandle(
-            directory.get(),
-            FileRenameInfo,
-            rename_info,
-            static_cast<DWORD>(offsetof(FILE_RENAME_INFO, FileName) + rename_info->FileNameLength)))
+            directory.get(), FileRenameInfo, rename_info, static_cast<DWORD>(record_bytes))) {
+        const auto failure = ::GetLastError();
+        AddError(errors,
+                 "cannot rename retained journal directory: " + WindowsErrorMessage(failure));
         return false;
+    }
 #else
     const Filesystem::NativeFileOwner parent(
         ::open(source.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));

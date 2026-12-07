@@ -3383,6 +3383,9 @@ bool SaveTransaction::begin(std::vector<std::string>* errors) {
         return false;
     }
     try {
+        // Registry inventories and journal-relative names must use one spelling,
+        // including relative roots and Windows short-name ancestors.
+        m_save_dir = Filesystem::WeaklyCanonicalPath(m_save_dir);
         auto ownership = std::make_unique<TransactionOwnership>();
         const auto recovery = recover_pending_journal(m_save_dir, errors);
         if (recovery == RecoveryOutcome::Failed ||

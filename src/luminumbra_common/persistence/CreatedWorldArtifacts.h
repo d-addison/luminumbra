@@ -423,7 +423,7 @@ public:
     void create_root(const std::filesystem::path& path) {
         if (m_count != 0)
             throw std::runtime_error("A new world still has uncommitted artifacts.");
-        auto root = std::filesystem::canonical(path.parent_path()) / path.filename();
+        auto root = Filesystem::WeaklyCanonicalPath(path.parent_path()) / path.filename();
         Artifact artifact{
             .path = std::move(root), .directory = true, .identity = {}, .retained = {}};
         if (std::filesystem::exists(std::filesystem::symlink_status(artifact.path)))
@@ -437,7 +437,7 @@ public:
     void bind_existing_root(const std::filesystem::path& path) {
         if (m_count != 0)
             throw std::runtime_error("A world artifact journal is already active.");
-        const auto root = std::filesystem::canonical(path);
+        const auto root = Filesystem::WeaklyCanonicalPath(path);
 #if defined(_WIN32)
         ScopedFile file(::CreateFileW(root.c_str(),
                                       FILE_READ_ATTRIBUTES,
@@ -730,7 +730,7 @@ public:
             return {};
         try {
             const auto& root = m_artifacts[0].path;
-            if (std::filesystem::canonical(root.parent_path()) != root.parent_path())
+            if (Filesystem::WeaklyCanonicalPath(root.parent_path()) != root.parent_path())
                 throw std::runtime_error("The save parent changed during world entry.");
             for (std::size_t index = 0; index < m_count; ++index) {
                 const auto& artifact = m_artifacts[index];
@@ -1339,7 +1339,8 @@ private:
     }
 
     Artifact& find_artifact(const std::filesystem::path& path) {
-        const auto normalized = std::filesystem::canonical(path.parent_path()) / path.filename();
+        const auto normalized =
+            Filesystem::WeaklyCanonicalPath(path.parent_path()) / path.filename();
         for (std::size_t index = 0; index < m_count; ++index)
             if (m_artifacts[index].path == normalized)
                 return m_artifacts[index];
@@ -1363,7 +1364,7 @@ private:
 
     void validate_parents(const Artifact& artifact) const {
         const auto& root = m_artifacts[0].path;
-        if (std::filesystem::canonical(root.parent_path()) != root.parent_path())
+        if (Filesystem::WeaklyCanonicalPath(root.parent_path()) != root.parent_path())
             throw std::runtime_error("The save parent changed during world entry.");
         auto path = artifact.path.parent_path();
         while (path != root.parent_path()) {
@@ -1398,7 +1399,8 @@ private:
             (is_manifest(path) ? manifest_entries == kEntriesPerDurableFile
                                : m_count - manifest_entries == kLegacyCreationArtifactCapacity))
             throw std::runtime_error("Invalid world artifact journal capacity.");
-        const auto normalized = std::filesystem::canonical(path.parent_path()) / path.filename();
+        const auto normalized =
+            Filesystem::WeaklyCanonicalPath(path.parent_path()) / path.filename();
         bool owned_parent = false;
         for (std::size_t index = 0; index < m_count; ++index) {
             const auto& artifact = m_artifacts[index];
