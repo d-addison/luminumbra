@@ -633,6 +633,7 @@ class CTestShardTests(unittest.TestCase):
             for part in offline.OFFLINE_PARTITIONS}
         borrowed_input_names = {
             "RmlUiSourceScriptContract", "RmlUiSourceCommandContract",
+            *{"RmlUiSourceCommandContractPart" + str(part) for part in range(1, 12)},
             "LocalRmlUiRecipeContract", "LocalRmlUiRecoveryFailureContract",
             *{"RmlUiSourceFixture_" + name for name in (
                 "every_changed_file_preserves_operations_defaults_and_enum_declarations",
@@ -643,13 +644,19 @@ class CTestShardTests(unittest.TestCase):
             *{"RmlUiSourceInterruption_" + name for name in
               ("check", "apply", "postverify", "rename", "receipt", "admission")},
             *{"LocalRmlUiRecipe_" + name for name in (
+                "documented_local_recipe_provisions_both_owned_sources",
+                "worker_refuses_partial_gcc_receipts", "worker_refuses_mismatched_gcc_receipts",
+                "worker_refuses_partial_tidy_receipts", "worker_refuses_mismatched_tidy_receipts",
                 "worker_configures_both_owned_disconnected_sources",
                 "worker_refuses_invalid_gcc_receipts", "worker_refuses_invalid_tidy_receipts")},
             *{"RmlUiSourceRecovery_" + name for name in (
                 "borrowed_archive_without_git_returns_its_original_metadata",
+                "borrowed_archive_without_git_returns_its_original_metadata_unprepared",
+                "borrowed_archive_without_git_returns_its_original_metadata_partial",
                 "borrowed_recovery_refuses_unknown_partial_and_changed_metadata",
                 "setup_final_verification_failure_returns_the_complete_input",
-                "teardown_refusal_preserves_ancestor_and_can_retry_both_locations")},
+                "teardown_refusal_preserves_ancestor_and_can_retry_both_locations",
+                "teardown_refusal_preserves_ancestor_and_can_retry_both_locations_unpublished")},
             *{"LocalRmlUiRecovery_" + name for name in (
                 "beforepatch", "afterpatch", "beforerename", "afterrename", "receipt", "configure")},
         }
