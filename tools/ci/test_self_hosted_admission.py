@@ -266,7 +266,7 @@ class AdmissionTests(unittest.TestCase):
         seals = self.host_fixture()
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "worker.json"
-            body = "import json,os,sys; from pathlib import Path; Path(" + repr(str(output)) + ").write_text(json.dumps([dict(os.environ),sys.stdin.read()]))"
+            body = "import json,os,sys; from pathlib import Path; Path(" + repr(str(output)) + ").write_text(json.dumps([dict(os.environ),sys.stdin.read()]), encoding='utf-8')"
             plan = replace(self.plan, command=("/host/worker", "-I", "-B", "-c", body))
             original = subprocess.Popen
 
@@ -284,7 +284,7 @@ class AdmissionTests(unittest.TestCase):
             with patch.dict(os.environ, poison), patch.object(ADMISSION.subprocess, "Popen", side_effect=spawn):
                 process = ADMISSION.launch(self.channel(), plan)
                 self.assertEqual(process.wait(timeout=60), 0)
-            environment, received = json.loads(output.read_text())
+            environment, received = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(received.encode(), self.data())
             self.assertTrue(set(environment) <= {"PATH", "LANG", "LC_CTYPE"})
             seals.fcntl.assert_called_once()
@@ -332,7 +332,7 @@ class AdmissionTests(unittest.TestCase):
             self.assertIsNotNone(bash)
             environment = dict(os.environ, BASH_ENV=str(startup), STARTUP_SENTINEL=str(sentinel))
             subprocess.run([bash, "--noprofile", "--norc", "-c", "exit 0"], env=environment, check=True, timeout=HANG_GUARD_SECONDS)
-            self.assertEqual(sentinel.read_text(), "executed")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "executed")
             sentinel.unlink()
             body = (
                 "import fcntl,json,os,subprocess,sys; from pathlib import Path; "
@@ -426,13 +426,23 @@ class AdmissionTests(unittest.TestCase):
         for path in ("tools/ci/self_hosted_admission.py", "tools/ci/test_self_hosted_admission.py"):
             self.assertTrue(gate.needs_python(path))
             self.assertTrue(gate.needs_cpp(path))
-        cmake = (ROOT / "tools/CMakeLists.txt").read_text()
+        cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn('NAME SelfHostedAdmissionContract\n', cmake)
         self.assertIn('"${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_admission.py"', cmake)
         for name in ("ci.yml", "asan.yml", "performance.yml"):
-            workflow = (ROOT / ".github/workflows" / name).read_text()
+            workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
             self.assertNotIn("LUM_SELF_HOSTED", workflow)
             self.assertNotIn("lum-vq1", workflow)
+
+    def test_workflow_reads_use_utf8_with_a_windows_locale_default(self):
+        original = Path.read_text
+
+        def windows_default(path, *args, **options):
+            options.setdefault("encoding", "cp1252")
+            return original(path, *args, **options)
+
+        with patch.object(Path, "read_text", windows_default):
+            self.test_suite_registration_and_no_linux_routing()
 
     def test_standalone_invocation_cannot_report_admission(self):
         result = subprocess.run([sys.executable, "-I", "-B", str(Path(ADMISSION.__file__))],
