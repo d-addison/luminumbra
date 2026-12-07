@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <string_view>
 #include <vector>
 
 #include <FastNoise/FastNoise.h>
@@ -42,6 +43,17 @@ static_assert(sizeof(VoxelVertex) == 28,
 
 constexpr std::uint64_t kFnvOffsetBasis = 14695981039346656037ull;
 constexpr std::uint64_t kFnvPrime = 1099511628211ull;
+
+::testing::AssertionResult UsesCanonicalWorldBackend(FastSIMD::eLevel selected) {
+    // NewWorldNoise caps dispatch at AVX2. These bit goldens require that exact
+    // backend, rather than FastSIMD's supported fallback on a less capable host.
+    const auto host = FastSIMD::CPUMaxSIMDLevel();
+    return ::testing::AssertionResult(selected == FastSIMD::Level_AVX2)
+           << "Canonical terrain goldens require AVX2 (level " << FastSIMD::Level_AVX2
+           << "); selected level=" << selected << ", host maximum FastSIMD level=" << host
+           << ", host AVX2 capability="
+           << (host >= FastSIMD::Level_AVX2 && host != FastSIMD::Level_NEON);
+}
 
 std::uint64_t Fnv1a64(const void* data, std::size_t size) {
     std::uint64_t hash = kFnvOffsetBasis;
@@ -68,7 +80,9 @@ void WriteMeshEvidence(const TerrainGenParams& params, int seed, const Chunk& ch
         return std::bit_cast<std::uint32_t>(value);
     };
     auto perlin = FastNoise::New<FastNoise::Perlin>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(perlin->GetSIMDLevel()));
     auto worley = FastNoise::New<FastNoise::CellularDistance>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(worley->GetSIMDLevel()));
     worley->SetDistanceIndex0(0);
     worley->SetDistanceIndex1(2);
     worley->SetReturnType(FastNoise::CellularDistance::ReturnType::Index0Div1);
@@ -247,8 +261,31 @@ TEST(MeshingDeterminism, ArchipelagoChunkHashesAreStable) {
         "archipelago seed=42 chunk=(0,0,0)", MakeArchipelagoParams(), 42, IVec3(0, 0, 0), expected);
 }
 
+TEST(MeshingDeterminism, CanonicalWorldBackendRequiresExactAvx2) {
+    EXPECT_TRUE(UsesCanonicalWorldBackend(FastSIMD::Level_AVX2));
+    for (const auto fallback : {FastSIMD::Level_Null,
+                                FastSIMD::Level_Scalar,
+                                FastSIMD::Level_SSE,
+                                FastSIMD::Level_SSE2,
+                                FastSIMD::Level_SSE3,
+                                FastSIMD::Level_SSSE3,
+                                FastSIMD::Level_SSE41,
+                                FastSIMD::Level_SSE42,
+                                FastSIMD::Level_AVX,
+                                FastSIMD::Level_AVX512,
+                                FastSIMD::Level_NEON}) {
+        const auto result = UsesCanonicalWorldBackend(fallback);
+        EXPECT_FALSE(result) << fallback;
+        EXPECT_NE(std::string_view(result.message()).find("host maximum FastSIMD level="),
+                  std::string_view::npos);
+        EXPECT_NE(std::string_view(result.message()).find("host AVX2 capability="),
+                  std::string_view::npos);
+    }
+}
+
 TEST(MeshingDeterminism, SimplexTwoDimensionalSamplesUseCanonicalUnskew) {
     auto simplex = FastNoise::New<FastNoise::Simplex>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(simplex->GetSIMDLevel()));
     struct Sample {
         float x, z;
         std::uint32_t expected;
@@ -264,7 +301,7 @@ TEST(MeshingDeterminism, SimplexTwoDimensionalSamplesUseCanonicalUnskew) {
                                              {3.25f, 7.5f, 0x3ed6ef9cu},
                                              {-12.25f, -3.5f, 0xbf07d248u}}};
     // Sixteen lanes bound every supported SIMD tail load, even though this
-    // generator deliberately requests AVX2. Only the first eight are consumed.
+    // generator is asserted to use AVX2. Only the first eight are consumed.
     std::array<float, 16> xs{}, zs{}, output{};
     for (std::size_t i = 0; i < samples.size(); ++i) {
         xs[i] = samples[i].x;
@@ -282,10 +319,14 @@ TEST(MeshingDeterminism, SimplexTwoDimensionalSamplesUseCanonicalUnskew) {
 
 TEST(MeshingDeterminism, FractalOctavesUseFusedAccumulation) {
     auto source = FastNoise::New<FastNoise::Constant>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(source->GetSIMDLevel()));
     source->SetValue(0.1f);
     auto fbm = FastNoise::New<FastNoise::FractalFBm>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(fbm->GetSIMDLevel()));
     auto ridged = FastNoise::New<FastNoise::FractalRidged>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(ridged->GetSIMDLevel()));
     auto ping_pong = FastNoise::New<FastNoise::FractalPingPong>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(ping_pong->GetSIMDLevel()));
     fbm->SetSource(source);
     ridged->SetSource(source);
     ping_pong->SetSource(source);
@@ -334,6 +375,7 @@ TEST(MeshingDeterminism, CaveChunkHashesAreStable) {
 
 TEST(MeshingDeterminism, WorleyCarveThresholdUsesPreciseNoise) {
     auto worley = FastNoise::New<FastNoise::CellularDistance>(FastSIMD::Level_AVX2);
+    ASSERT_TRUE(UsesCanonicalWorldBackend(worley->GetSIMDLevel()));
     worley->SetDistanceIndex0(0);
     worley->SetDistanceIndex1(2);
     worley->SetReturnType(FastNoise::CellularDistance::ReturnType::Index0Div1);
