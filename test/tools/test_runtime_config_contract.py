@@ -596,16 +596,16 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("{constSaveGuardguard;", rename)
         self.assertLess(rename.index("contents!=expected_bytes"),
                         rename.index("ReclaimAbandonedStaging(destination)"))
-        self.assertLess(rename.index("std::filesystem::equivalent(source,destination,error)"),
+        self.assertLess(rename.index("PublicationFilesystem::equivalent(source,destination,error)"),
                         rename.index("WriteFileDurably(destination,bytes,destination,errors,&published_identity)"))
         self.assertIn('AddError(errors,"renamedestinationisoccupiedorcannotbeinspected");'
                       'returnfalse;', rename)
         self.assertLess(rename.index("publication.Publish(errors)"),
-                        rename.rindex("std::filesystem::remove(source,error)"))
-        self.assertLess(rename.rindex("std::filesystem::remove(source,error)"),
+                        rename.rindex("PublicationFilesystem::remove(source,error)"))
+        self.assertLess(rename.rindex("PublicationFilesystem::remove(source,error)"),
                         rename.index("publication.Commit()"))
         self.assertIn("returnFlushRemovalDirectory(source,errors);", rename)
-        self.assertIn("std::filesystem::create_hard_link(destination,candidate,error)", rename)
+        self.assertIn("PublicationFilesystem::create_hard_link(destination,candidate,error)", rename)
         self.assertIn("MatchesFileIdentity(destination,published_identity)", rename)
         self.assertIn("ReplaceRegionFileAtomically(backup,destination,errors)", rename)
 
@@ -822,9 +822,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
         cleanup = cleanup[:cleanup.index("#ifdefined(_WIN32)")]
         self.assertIn('if(StagingNameEquals(destination.filename(),"active-regions.arl"))', cleanup)
-        self.assertIn('elseif(ReclaimOwnedLedgerStaging(entry.path()))', cleanup)
+        self.assertIn('elseif(ReclaimOwnedLedgerStaging(entry_path))', cleanup)
         self.assertLess(cleanup.index('StagingNameEquals(destination.filename(),"active-regions.arl")'),
-                        cleanup.index('StagingFileabandoned(entry.path(),StagingFile::Mode::Inspect)'))
+                        cleanup.index('StagingFileabandoned(entry_path,StagingFile::Mode::Inspect)'))
         self.assertIn("abandoned.identity(identity)&&abandoned.remove_bound()", cleanup)
         owned = service[service.index("boolReclaimOwnedLedgerStaging("):service.index("std::filesystem::pathNextLedgerTempPath(")]
         self.assertLess(owned.index("ValidStagingOwnership(staging,payload,record)"),
@@ -857,7 +857,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
                               .read_text(encoding="utf-8"))
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
-        self.assertIn('if(StagingNameEquals(entry.path().extension(),".owner"))', cleanup)
+        self.assertIn('if(StagingNameEquals(entry_path.extension(),".owner"))', cleanup)
         self.assertIn('staging.replace_extension();if(ReclaimOrphanedLedgerStaging(staging))', cleanup)
         validator = service[service.index("boolValidOrphanedStagingOwnership("):
                             service.index("boolStagingPathMissing(")]
@@ -1114,7 +1114,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("ReclaimOrphanedLedgerStaging(staging)", reclaim)
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
-        self.assertIn('if(StagingNameEquals(entry.path().extension(),".claim"))', cleanup)
+        self.assertIn('if(StagingNameEquals(entry_path.extension(),".claim"))', cleanup)
         self.assertIn("staging.replace_extension();if(ReclaimClaimedLedgerStaging(staging))", cleanup)
         native = service[service.index("classStagingFile{"):
                          service.index("std::filesystem::pathOwnershipPath(")]
@@ -1180,11 +1180,11 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("returnfold(left)==fold(right);#elsereturnleft==right;", matching)
         self.assertIn("name.native().size()==expected.native().size()&&StagingNameHasPrefix(name,expected)", matching)
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
-        for call in ('StagingNameHasPrefix(entry.path().filename(),prefix)',
+        for call in ('StagingNameHasPrefix(entry_path.filename(),prefix)',
                      'StagingNameEquals(destination.filename(),"active-regions.arl")',
-                     'StagingNameEquals(entry.path().extension(),".owner")'):
+                     'StagingNameEquals(entry_path.extension(),".owner")'):
             self.assertLess(cleanup.index(call),
-                            cleanup.index("StagingFileabandoned(entry.path(),StagingFile::Mode::Inspect)"))
+                            cleanup.index("StagingFileabandoned(entry_path,StagingFile::Mode::Inspect)"))
 
     def test_metadata_cleanup_fixture_exercises_validated_clock_bytes(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
@@ -1461,7 +1461,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                         ledger.index("if(!has_ledger)"))
         remove = service[service.index("boolWorldSaveService::remove_file_and_staging("):]
         self.assertLess(remove.index("ReclaimAbandonedStaging(destination);"),
-                        remove.index("std::filesystem::remove(destination,error);"))
+                        remove.index("PublicationFilesystem::remove(destination,error);"))
 
     def test_roundtrip_export_requests_a_complete_snapshot(self):
         scenario = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/PersistenceRoundtrip.cpp")
@@ -1486,9 +1486,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         start = service.index("if(m_empty){")
         end = service.index("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", start)
         empty_roster = service[start:end]
-        self.assertIn("std::filesystem::remove(path,ec);}if(ec){", empty_roster)
+        self.assertIn("PublicationFilesystem::remove(path,ec);}if(ec){", empty_roster)
         self.assertLess(empty_roster.index("LockPublication(path)"),
-                        empty_roster.index("std::filesystem::remove(path,ec)"))
+                        empty_roster.index("PublicationFilesystem::remove(path,ec)"))
         self.assertIn("if(!AllowPublication(path,true,errors)){", empty_roster)
         self.assertIn("returnfalse;", empty_roster)
         self.assertIn("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", service[end:])

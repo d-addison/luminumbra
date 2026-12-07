@@ -7161,7 +7161,7 @@ class DiagnosticScenarioCaptureWiring(unittest.TestCase):
         self.assertIn('if ((!scenario.empty() && (frame_scan || render_benchmark)) || '
                       '(frame_scan && render_benchmark)) { throw std::invalid_argument('
                       '"capture diagnostics refuse multiple capture drivers"); }', compact(admission))
-        self.assertLess(config.index(admission), config.index("std::filesystem::create_directories("))
+        self.assertLess(config.index(admission), config.index("Persistence::PublicationFilesystem::create_directories("))
 
     def test_every_scenario_writer_uses_the_completed_frame_adapter(self):
         capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
