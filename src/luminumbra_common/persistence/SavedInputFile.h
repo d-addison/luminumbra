@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/FilesystemPath.h"
 #include "RegionFileWriteGuard.h"
 
 #include <algorithm>
@@ -70,6 +71,29 @@ public:
 
     [[nodiscard]] bool missing() const {
         return m_missing;
+    }
+
+    // Read through the admitted file, so recovery can detach an initial control
+    // stream without changing any neutral staging alias of that stream.
+    [[nodiscard]] bool link_count(std::uint64_t& result) const {
+        if (!m_location_admitted)
+            return false;
+#if defined(_WIN32)
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (m_handle == INVALID_HANDLE_VALUE || !::GetFileInformationByHandle(m_handle, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) !=
+                0 ||
+            info.nNumberOfLinks == 0)
+            return false;
+        result = info.nNumberOfLinks;
+#else
+        struct stat info {};
+        if (m_descriptor < 0 || ::fstat(m_descriptor, &info) != 0 || !S_ISREG(info.st_mode) ||
+            info.st_nlink == 0)
+            return false;
+        result = static_cast<std::uint64_t>(info.st_nlink);
+#endif
+        return true;
     }
 
     // Native object identity from the admitted handle, used by the recovery journal.
@@ -275,7 +299,8 @@ private:
         // Only a failed open reaches this walk. No file is subsequently opened
         // based on these attributes; a present non-directory ancestor is invalid.
         while (!parent.empty()) {
-            const auto attributes = ::GetFileAttributesW(parent.c_str());
+            const auto attributes =
+                ::GetFileAttributesW(Filesystem::NativeFilePath(parent).c_str());
             if (attributes != INVALID_FILE_ATTRIBUTES)
                 return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             const auto error = ::GetLastError();

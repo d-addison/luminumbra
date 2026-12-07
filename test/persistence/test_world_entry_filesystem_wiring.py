@@ -78,7 +78,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertIn("::OpenFileById(volume.get(),", retention)
         self.assertNotRegex(retention, r"::(?:ReOpenFile|DuplicateHandle)\(")
         self.assertIn("VOLUME_NAME_GUID | FILE_NAME_NORMALIZED", retention)
-        self.assertRegex(retention, r"const ScopedFile volume\(\s*::CreateFileW\(volume_path.c_str\(\),")
+        self.assertRegex(retention, r"const ScopedFile volume\(\s*::CreateFileW\(Filesystem::NativeFilePath\(volume_path\).c_str\(\),")
         self.assertIn("volume_path.resize(separator)", retention)
         self.assertIn("volume.get() == INVALID_HANDLE_VALUE", retention)
         self.assertIn("length == 0 || length >= volume_name.size()", retention)
@@ -112,7 +112,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertRegex(publication[flush:], r"throw std::system_error")
         service = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
         protected = body(service, "bool PublishProtectedMember(")
-        self.assertIn("source.publish_bound(destination, source_stage)", protected)
+        self.assertIn("source.publish_bound(destination, source_stage, &failure)", protected)
         transaction = (PERSISTENCE / "SaveTransaction.cpp").read_text(encoding="utf-8")
         commit = body(transaction, "bool SaveTransaction::commit(")
         self.assertLess(commit.index("if (!published)"), commit.index("m_state = State::Committed"))
@@ -155,7 +155,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertNotRegex(publication, r"::(?:MoveFileExW|ReplaceFileW)\(|FileRenameInfo")
         self.assertIn("retained_info.nFileIndexLow != published_info.nFileIndexLow", publication)
         check = body(self.journal, "inline DWORD WindowsVacantPublicationNameError(")
-        for token in ("::CreateFileW(destination.c_str()", "FILE_READ_ATTRIBUTES",
+        for token in ("::CreateFileW(Filesystem::NativeFilePath(destination).c_str()", "FILE_READ_ATTRIBUTES",
                       "FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE",
                       "FILE_FLAG_OPEN_REPARSE_POINT", "occupant != INVALID_HANDLE_VALUE",
                       "return ERROR_ALREADY_EXISTS", "error == ERROR_FILE_NOT_FOUND"):
@@ -171,8 +171,9 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertEqual(writer.count("Detail::WindowsPublishWithoutReplacement("), 2)
         promotion = body(writer, "bool promote_seed(")
         self.assertEqual(writer.count("::MoveFileExW("), 2)
-        self.assertIn("::MoveFileExW(m_path.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)",
-                      promotion)
+        self.assertIn("::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),"
+                      "Filesystem::NativeFilePath(destination).c_str(),MOVEFILE_WRITE_THROUGH)",
+                      re.sub(r"\s+", "", promotion))
         self.assertNotIn("MOVEFILE_REPLACE_EXISTING", promotion)
         replacing = body(writer, "bool ReplaceRegionFileAtomically(").split("#else", 1)[0]
         removing = body(writer, "bool WorldSaveService::durable_remove(")
@@ -253,8 +254,9 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         # CreateHardLinkW consumes the paths' own null-terminated wide strings;
         # publication no longer constructs a variable-sized rename record.
         linking = body(self.journal, "inline HANDLE WindowsPublishWithoutReplacement(")
-        self.assertIn("::CreateHardLinkW(bound_destination.c_str(), original_name.c_str(), nullptr)",
-                      linking)
+        self.assertIn("::CreateHardLinkW(Filesystem::NativeFilePath(bound_destination).c_str(),"
+                      "Filesystem::NativeFilePath(original_name).c_str(),nullptr)",
+                      re.sub(r"\s+", "", linking))
         self.assertNotIn("FILE_RENAME_INFO", linking)
 
     def test_publication_requires_the_exact_destination_and_rolls_back_through_its_handle(self):

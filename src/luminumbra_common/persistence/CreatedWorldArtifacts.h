@@ -55,6 +55,15 @@ struct BoundPublicationStage {
 
 #if defined(_WIN32)
 namespace Detail {
+inline std::error_code WindowsStatusError(NTSTATUS status) {
+    using TranslateFunction = ULONG(WINAPI*)(NTSTATUS);
+    const auto library = ::GetModuleHandleW(L"ntdll.dll");
+    const auto entry = library ? ::GetProcAddress(library, "RtlNtStatusToDosError") : nullptr;
+    const auto translate = std::bit_cast<TranslateFunction>(entry);
+    return {static_cast<int>(translate ? translate(status) : ERROR_GEN_FAILURE),
+            std::system_category()};
+}
+
 class WindowsPublicationHandle {
 public:
     explicit WindowsPublicationHandle(HANDLE file)
@@ -95,7 +104,7 @@ inline std::filesystem::path WindowsPublicationPath(HANDLE file) {
 }
 
 inline DWORD WindowsVacantPublicationNameError(const std::filesystem::path& destination) {
-    const auto occupant = ::CreateFileW(destination.c_str(),
+    const auto occupant = ::CreateFileW(Filesystem::NativeFilePath(destination).c_str(),
                                         FILE_READ_ATTRIBUTES,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                         nullptr,
@@ -191,14 +200,16 @@ inline void WindowsRestorePublicationSource(HANDLE file, const std::filesystem::
                                 "Publication source recovery is unavailable");
     IO_STATUS_BLOCK status{};
     // Native FILE_INFORMATION_CLASS FileLinkInformation (11).
-    if (set_information(file,
-                        &status,
-                        link,
-                        static_cast<ULONG>(record_bytes),
-                        static_cast<FILE_INFORMATION_CLASS>(11)) < 0)
-        throw std::system_error(ERROR_CANNOT_MAKE,
-                                std::system_category(),
-                                "Could not restore publication source link; destination retained");
+    const auto result = set_information(file,
+                                        &status,
+                                        link,
+                                        static_cast<ULONG>(record_bytes),
+                                        static_cast<FILE_INFORMATION_CLASS>(11));
+    if (result < 0)
+        throw std::filesystem::filesystem_error(
+            "Could not restore publication source link; destination retained",
+            source,
+            WindowsStatusError(result));
 }
 
 // A failed recovery may leave a link created by this operation. Only a verified
@@ -229,7 +240,9 @@ inline HANDLE WindowsPublishWithoutReplacement(HANDLE file,
                                                const BoundPublicationStage* stage = nullptr) {
     WindowsPublicationHandle original(file);
     const WindowsPublicationHandle parent(
-        ::CreateFileW(destination.parent_path().empty() ? L"." : destination.parent_path().c_str(),
+        ::CreateFileW(destination.parent_path().empty()
+                          ? L"."
+                          : Filesystem::NativeFilePath(destination.parent_path()).c_str(),
                       FILE_READ_ATTRIBUTES,
                       FILE_SHARE_READ | FILE_SHARE_WRITE,
                       nullptr,
@@ -240,14 +253,15 @@ inline HANDLE WindowsPublishWithoutReplacement(HANDLE file,
         throw std::system_error(static_cast<int>(::GetLastError()),
                                 std::system_category(),
                                 "Could not bind publication destination parent");
-    const WindowsPublicationHandle source_parent(
-        ::CreateFileW(source.parent_path().empty() ? L"." : source.parent_path().c_str(),
-                      FILE_READ_ATTRIBUTES,
-                      FILE_SHARE_READ | FILE_SHARE_WRITE,
-                      nullptr,
-                      OPEN_EXISTING,
-                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                      nullptr));
+    const WindowsPublicationHandle source_parent(::CreateFileW(
+        source.parent_path().empty() ? L"."
+                                     : Filesystem::NativeFilePath(source.parent_path()).c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr));
     if (source_parent.get() == INVALID_HANDLE_VALUE)
         throw std::system_error(static_cast<int>(::GetLastError()),
                                 std::system_category(),
@@ -268,7 +282,9 @@ inline HANDLE WindowsPublishWithoutReplacement(HANDLE file,
     if (WindowsPublicationLinkCount(original.get()) != 1)
         throw std::system_error(
             ERROR_ALREADY_EXISTS, std::system_category(), "Refusing an aliased publication source");
-    if (!::CreateHardLinkW(bound_destination.c_str(), original_name.c_str(), nullptr))
+    if (!::CreateHardLinkW(Filesystem::NativeFilePath(bound_destination).c_str(),
+                           Filesystem::NativeFilePath(original_name).c_str(),
+                           nullptr))
         throw std::system_error(
             static_cast<int>(::GetLastError()),
             std::system_category(),
@@ -280,7 +296,7 @@ inline HANDLE WindowsPublishWithoutReplacement(HANDLE file,
     // it is opened. This handle names that link, rather than the source link.
     // It cannot request DELETE while the original denies delete sharing.
     WindowsPublicationHandle linked(
-        ::CreateFileW(bound_destination.c_str(),
+        ::CreateFileW(Filesystem::NativeFilePath(bound_destination).c_str(),
                       access & ~static_cast<DWORD>(DELETE),
                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                       nullptr,
@@ -361,7 +377,7 @@ inline HANDLE WindowsPublishWithoutReplacement(HANDLE file,
             if (linked.get() == INVALID_HANDLE_VALUE) {
                 // Retry binding only for rollback while the original still
                 // denies deletion of every alias. Never remove by pathname.
-                linked.reset(::CreateFileW(bound_destination.c_str(),
+                linked.reset(::CreateFileW(Filesystem::NativeFilePath(bound_destination).c_str(),
                                            FILE_READ_ATTRIBUTES,
                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                            nullptr,
@@ -423,7 +439,7 @@ public:
     void create_root(const std::filesystem::path& path) {
         if (m_count != 0)
             throw std::runtime_error("A new world still has uncommitted artifacts.");
-        auto root = std::filesystem::canonical(path.parent_path()) / path.filename();
+        auto root = artifact_path(path);
         Artifact artifact{
             .path = std::move(root), .directory = true, .identity = {}, .retained = {}};
         if (std::filesystem::exists(std::filesystem::symlink_status(artifact.path)))
@@ -437,9 +453,9 @@ public:
     void bind_existing_root(const std::filesystem::path& path) {
         if (m_count != 0)
             throw std::runtime_error("A world artifact journal is already active.");
-        const auto root = std::filesystem::canonical(path);
+        const auto root = Filesystem::CanonicalPath(path);
 #if defined(_WIN32)
-        ScopedFile file(::CreateFileW(root.c_str(),
+        ScopedFile file(::CreateFileW(Filesystem::NativeFilePath(root).c_str(),
                                       FILE_READ_ATTRIBUTES,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                       nullptr,
@@ -492,11 +508,11 @@ public:
                                    bool directory,
                                    const BoundPublicationStage* stage = nullptr) {
         CreatedWorldArtifacts bound;
-        bound.bind_existing_root(path.parent_path());
-        Artifact artifact{.path = path,
+        Artifact artifact{.path = artifact_path(path),
                           .directory = directory,
                           .identity = identity_from(file),
                           .retained = duplicate_file(file)};
+        bound.bind_existing_root(artifact.path.parent_path());
         bound.remove_owned(artifact, stage);
     }
 
@@ -507,20 +523,20 @@ public:
                                    NativeFile file,
                                    const BoundPublicationStage* stage = nullptr) {
         CreatedWorldArtifacts bound;
-        bound.bind_existing_root(source.parent_path());
-        if (destination.parent_path() != source.parent_path()) {
-            CreatedWorldArtifacts parent;
-            parent.bind_existing_root(destination.parent_path());
-            bound.m_artifacts[bound.m_count++] = std::move(parent.m_artifacts[0]);
-            parent.m_count = 0;
-        }
-        Artifact from{.path = source,
+        Artifact from{.path = artifact_path(source),
                       .directory = false,
                       .identity = identity_from(file),
                       .retained = duplicate_file(file)};
-        Artifact to{.path = destination, .directory = false, .identity = {}, .retained = {}};
-        if (!validate(from) ||
-            std::filesystem::exists(std::filesystem::symlink_status(destination)))
+        Artifact to{
+            .path = artifact_path(destination), .directory = false, .identity = {}, .retained = {}};
+        bound.bind_existing_root(from.path.parent_path());
+        if (to.path.parent_path() != from.path.parent_path()) {
+            CreatedWorldArtifacts parent;
+            parent.bind_existing_root(to.path.parent_path());
+            bound.m_artifacts[bound.m_count++] = std::move(parent.m_artifacts[0]);
+            parent.m_count = 0;
+        }
+        if (!validate(from) || std::filesystem::exists(std::filesystem::symlink_status(to.path)))
             throw std::runtime_error("Publication source or vacant destination changed.");
 #if defined(_WIN32)
         bound.publish_windows(from, to, stage);
@@ -590,7 +606,7 @@ public:
     void write_file(const std::filesystem::path& path, const std::string& bytes) {
         reserve_file(path);
 #if defined(_WIN32)
-        ScopedFile native(::CreateFileW(path.c_str(),
+        ScopedFile native(::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
                                         GENERIC_WRITE,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                         nullptr,
@@ -730,7 +746,7 @@ public:
             return {};
         try {
             const auto& root = m_artifacts[0].path;
-            if (std::filesystem::canonical(root.parent_path()) != root.parent_path())
+            if (Filesystem::CanonicalPath(root.parent_path()) != root.parent_path())
                 throw std::runtime_error("The save parent changed during world entry.");
             for (std::size_t index = 0; index < m_count; ++index) {
                 const auto& artifact = m_artifacts[index];
@@ -806,7 +822,7 @@ private:
 
     static Identity identity_at(const std::filesystem::path& path) {
 #if defined(_WIN32)
-        const auto file = ::CreateFileW(path.c_str(),
+        const auto file = ::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
                                         FILE_READ_ATTRIBUTES,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                         nullptr,
@@ -916,7 +932,7 @@ private:
             throw std::runtime_error("Unknown world artifact volume name.");
         volume_path.resize(separator); // CreateFile opens a volume without a trailing slash.
         const ScopedFile volume(
-            ::CreateFileW(volume_path.c_str(),
+            ::CreateFileW(Filesystem::NativeFilePath(volume_path).c_str(),
                           0,
                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           nullptr,
@@ -956,7 +972,7 @@ private:
     }
 
     ScopedFile bind_publication_parent(const std::filesystem::path& path) {
-        ScopedFile parent(::CreateFileW(path.c_str(),
+        ScopedFile parent(::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
                                         FILE_READ_ATTRIBUTES,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE,
                                         nullptr,
@@ -984,7 +1000,7 @@ private:
         // preserve UTF-16 throughout.
         auto destination = handle_path(parent.get()) / target.path.filename();
         destination.make_preferred();
-        ScopedFile bound(::CreateFileW(source.path.c_str(),
+        ScopedFile bound(::CreateFileW(Filesystem::NativeFilePath(source.path).c_str(),
                                        GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
                                        FILE_SHARE_READ | FILE_SHARE_WRITE,
                                        nullptr,
@@ -1089,7 +1105,7 @@ private:
         // directory we created. NtCreateFile exclusively creates AND returns
         // the directory handle, relative to a bound parent directory.
         const ScopedFile parent(
-            ::CreateFileW(artifact.path.parent_path().c_str(),
+            ::CreateFileW(Filesystem::NativeFilePath(artifact.path.parent_path()).c_str(),
                           FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE,
                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           nullptr,
@@ -1097,13 +1113,17 @@ private:
                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                           nullptr));
         if (parent.get() == INVALID_HANDLE_VALUE)
-            throw std::system_error(static_cast<int>(::GetLastError()),
-                                    std::system_category(),
-                                    "Could not open save parent");
+            throw std::filesystem::filesystem_error(
+                "Could not open save parent",
+                artifact.path.parent_path(),
+                std::error_code(static_cast<int>(::GetLastError()), std::system_category()));
         auto name = artifact.path.filename().native();
         // UNICODE_STRING lengths are bytes in a USHORT, without a terminator.
         if (name.size() > 32767)
-            throw std::runtime_error("World directory name is too long.");
+            throw std::filesystem::filesystem_error(
+                "World directory name is too long",
+                artifact.path,
+                std::make_error_code(std::errc::filename_too_long));
         const auto bytes = static_cast<USHORT>(name.size() * sizeof(wchar_t));
         UNICODE_STRING native_name{.Length = bytes, .MaximumLength = bytes, .Buffer = name.data()};
         OBJECT_ATTRIBUTES attributes{};
@@ -1126,7 +1146,10 @@ private:
         const FARPROC entry = library ? ::GetProcAddress(library, "NtCreateFile") : nullptr;
         const auto create = std::bit_cast<CreateDirectoryFunction>(entry);
         if (!create)
-            throw std::runtime_error("Exclusive directory creation is unavailable.");
+            throw std::filesystem::filesystem_error(
+                "Exclusive directory creation is unavailable",
+                artifact.path,
+                std::make_error_code(std::errc::operation_not_supported));
         HANDLE handle = INVALID_HANDLE_VALUE;
         IO_STATUS_BLOCK status{};
         // Native create disposition FILE_CREATE (2) refuses an existing name.
@@ -1144,8 +1167,9 @@ private:
                                    nullptr,
                                    0);
         if (result < 0)
-            throw std::runtime_error("Could not exclusively create world directory (status " +
-                                     std::to_string(result) + ").");
+            throw std::filesystem::filesystem_error("Could not exclusively create world directory",
+                                                    artifact.path,
+                                                    Detail::WindowsStatusError(result));
         m_artifacts[m_count++] = std::move(artifact);
         auto& recorded = m_artifacts[m_count - 1];
         recorded.retained = ScopedFile(handle);
@@ -1158,8 +1182,10 @@ private:
         // the public name after mkdir: it may already name a replacement.
         auto staging = (artifact.path.parent_path() / ".world-create-XXXXXX").native();
         if (!::mkdtemp(staging.data()))
-            throw std::system_error(
-                errno, std::generic_category(), "Could not stage world directory");
+            throw std::filesystem::filesystem_error(
+                "Could not stage world directory",
+                artifact.path,
+                std::error_code(errno, std::generic_category()));
         auto destination = std::move(artifact.path);
         artifact.path = staging;
         m_artifacts[m_count++] = std::move(artifact);
@@ -1167,15 +1193,20 @@ private:
         recorded.retained = ScopedFile(
             ::open(recorded.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (recorded.retained.get() < 0)
-            throw std::system_error(
-                errno, std::generic_category(), "Could not bind staged world directory");
+            throw std::filesystem::filesystem_error(
+                "Could not bind staged world directory",
+                recorded.path,
+                std::error_code(errno, std::generic_category()));
         recorded.identity = identity_from(recorded.retained.get());
         validate(recorded);
         const auto result = Detail::RenameWithoutReplacement(
             AT_FDCWD, recorded.path.c_str(), AT_FDCWD, destination.c_str());
         if (result != 0)
-            throw std::system_error(
-                errno, std::generic_category(), "Could not publish world directory");
+            throw std::filesystem::filesystem_error(
+                "Could not publish world directory",
+                recorded.path,
+                destination,
+                std::error_code(errno, std::generic_category()));
         recorded.path = std::move(destination);
 #endif
         validate_parents(recorded);
@@ -1259,7 +1290,7 @@ private:
         (void)stage;
         // Do not request DELETE_ON_CLOSE before checking the opened object's ID.
         const ScopedFile owned(
-            ::CreateFileW(artifact.path.c_str(),
+            ::CreateFileW(Filesystem::NativeFilePath(artifact.path).c_str(),
                           FILE_READ_ATTRIBUTES | DELETE,
                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           nullptr,
@@ -1338,8 +1369,19 @@ private:
 #endif
     }
 
+    static std::filesystem::path artifact_path(const std::filesystem::path& path) {
+        if (path.empty())
+            return Filesystem::CanonicalPath(path);
+        // Only parents must exist: the leaf can be a reservation or a substituted
+        // symlink that native publication/removal must inspect without following.
+        // A single-component relative entry has CWD as its parent, not an empty path.
+        return Filesystem::CanonicalPath(path.has_parent_path() ? path.parent_path()
+                                                                : std::filesystem::path(".")) /
+               path.filename();
+    }
+
     Artifact& find_artifact(const std::filesystem::path& path) {
-        const auto normalized = std::filesystem::canonical(path.parent_path()) / path.filename();
+        const auto normalized = artifact_path(path);
         for (std::size_t index = 0; index < m_count; ++index)
             if (m_artifacts[index].path == normalized)
                 return m_artifacts[index];
@@ -1363,7 +1405,7 @@ private:
 
     void validate_parents(const Artifact& artifact) const {
         const auto& root = m_artifacts[0].path;
-        if (std::filesystem::canonical(root.parent_path()) != root.parent_path())
+        if (Filesystem::CanonicalPath(root.parent_path()) != root.parent_path())
             throw std::runtime_error("The save parent changed during world entry.");
         auto path = artifact.path.parent_path();
         while (path != root.parent_path()) {
@@ -1398,7 +1440,7 @@ private:
             (is_manifest(path) ? manifest_entries == kEntriesPerDurableFile
                                : m_count - manifest_entries == kLegacyCreationArtifactCapacity))
             throw std::runtime_error("Invalid world artifact journal capacity.");
-        const auto normalized = std::filesystem::canonical(path.parent_path()) / path.filename();
+        const auto normalized = artifact_path(path);
         bool owned_parent = false;
         for (std::size_t index = 0; index < m_count; ++index) {
             const auto& artifact = m_artifacts[index];
