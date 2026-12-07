@@ -5199,11 +5199,38 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         for event in ("pull_request", "pull_request_target", "workflow_run", "issue_comment", "schedule"):
             self.assertNotIn(event + ":", triggers)
 
+    def test_captured_ls_remote_output_is_filtered_to_the_exact_ref(self):
+        # `git ls-remote origin refs/heads/main` matches any ref ending in refs/heads/main,
+        # such as refs/archive/2026-06/refs/heads/main. Reading its first line then compares
+        # the qualified commit with an archived commit and stops release records. Every
+        # captured ls-remote must keep only the line whose ref name is exactly the one asked.
+        captured = []
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for match in re.finditer(r"\$\(git ls-remote ([^)]*)\)", path.read_text(encoding="utf-8")):
+                captured.append(match[1])
+                with self.subTest(workflow=path.name, command=match[1]):
+                    self.assertRegex(match[1], r"^origin (refs/[\w./-]+) \| awk '\$2 == \"\1\" \{print \$1\}'$")
+        self.assertGreaterEqual(len(captured), 4)
+
+    @unittest.skipUnless(BASH, "Bash is required")
+    def test_plan_ignores_refs_that_only_end_in_refs_heads_main(self):
+        plan = self.jobs["plan"]
+        line = next(text.strip() for text in plan.splitlines() if "git ls-remote" in text)
+        main, archived = "a" * 40, "c" * 40
+        # A shell function stands in for git, so no fake executable, shebang or PATH
+        # entry is needed on any host.
+        fake_git = (f"git() {{ printf '%s\\t%s\\n' {archived} refs/archive/2026-06/refs/heads/main "
+                    f"{main} refs/heads/main; }}")
+        result = subprocess.run([BASH, "-c", f"set -euo pipefail\n{fake_git}\n{line}\n"
+                                 f"printf '%s' \"${{remote%%[[:space:]]*}}\""],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout, main)
+
     def test_plan_qualifies_trigger_and_skips_complete_records(self):
         plan = self.jobs["plan"]
         for fragment in ("ref: ${{ github.sha }}", "fetch-depth: 0", "persist-credentials: false",
                          "release_cut.py candidate --branch main", "--version-file VERSION",
-                         "git ls-remote origin refs/heads/main", '"$QUALIFIED_COMMIT"',
+                         "git ls-remote origin refs/heads/main | awk", '"$QUALIFIED_COMMIT"',
                          "gates.validate_git_record", "gates.validate_verdict_files",
                          "gates.validate_native_provenance", "GH_TOKEN: ${{ github.token }}",
                          "require_smoke=True", "proceed=false", "complete release record already exists"):
@@ -5404,7 +5431,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                          'git ls-remote --exit-code --heads origin', 'gh pr list --state open --head "$BRANCH"'):
             self.assertIn(fragment, publish)
         self.assertNotRegex(self.workflow, r"[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-        self.assertEqual(self.workflow.count("git ls-remote origin refs/heads/main"), 4)
+        self.assertEqual(self.workflow.count("git ls-remote origin refs/heads/main | awk '$2 == \"refs/heads/main\" {print $1}'"), 4)
         self.assertNotRegex(publish, r"git (?:merge |rebase |reset )")
 
     @unittest.skipUnless(BASH and shutil.which("git"), "Bash and Git are required")
