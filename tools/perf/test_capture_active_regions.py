@@ -972,8 +972,8 @@ class ActiveRegionCaptureContract(unittest.TestCase):
 
     def test_suite_is_registered_for_ctest_and_standalone_ci(self):
         root = Path(__file__).resolve().parents[2]
-        cmake = (root / "test/CMakeLists.txt").read_text()
-        standalone = (root / "tools/ci/ci_paths.py").read_text()
+        cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        standalone = (root / "tools/ci/ci_paths.py").read_text(encoding="utf-8")
         for name, filename in (("ActiveRegionCaptureContract", "test_capture_active_regions.py"),
                                ("ActiveRegionEvidenceContract", "test_check_active_regions.py"),
                                ("ActiveRegionRecordEvidenceContract", "test_check_active_region_records.py")):
