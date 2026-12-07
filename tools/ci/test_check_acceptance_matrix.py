@@ -4645,7 +4645,7 @@ script.write_text('changed input', encoding='utf-8')
                        "| State | Bytes |\n|---|---:|\n| Header | 56 |\n\n"
                        "Current behaviour: the clock restarts. It is descriptive.\n", encoding="utf-8")
         self.assertErrorContains(baseline_matrix(), "inventory unaccounted statement")
-        statements = MODULE.contract_statements(doc.read_text(), MODULE.CONTRACT_DOCUMENTS[0])
+        statements = MODULE.contract_statements(doc.read_text(encoding="utf-8"), MODULE.CONTRACT_DOCUMENTS[0])
         self.assertEqual(len(statements), 5)
         for number, (source, text, descriptive) in enumerate(statements[1:]):
             entry = {"id": f"new.{number}", "source": source, "text": text, "quote": text}

@@ -1985,7 +1985,7 @@ class DeliveryRefusals(unittest.TestCase):
             module = root / "cmake/rmlui_source.cmake"
             for current, initialization_exit in ((True, 0), (True, 7), (False, 0)):
                 if current:
-                    module.write_text("delivery module")
+                    module.write_text("delivery module", encoding="utf-8")
                 elif module.exists():
                     module.unlink()
                 harness = ("rc=0; dir=logs; bdir=build/cell-0\n"
@@ -2085,7 +2085,7 @@ class PairedWorkflowInitialization(unittest.TestCase):
             args = sys.argv[1:]
             source = Path(args[args.index("-S") + 1])
             build = Path(args[args.index("-B") + 1])
-            with Path("configure-calls.jsonl").open("a") as stream:
+            with Path("configure-calls.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(args) + "\\n")
             helper = source / "tools/ci/rmlui_source.py"
             if helper.is_file():

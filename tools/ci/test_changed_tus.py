@@ -120,7 +120,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         real_lstat = os.lstat
         marked = self.src / "redirect"
         marked.mkdir()
-        (marked / "input.hpp").write_text("same content\n")
+        (marked / "input.hpp").write_text("same content\n", encoding="utf-8")
 
         def metadata(path, *args, **kwargs):
             info = real_lstat(path, *args, **kwargs)
@@ -155,11 +155,11 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.other = self.src / "ordinary.hpp"
         self.generated = self.build / "generated.hpp"
         for file in (self.a, self.b, self.header, self.other, self.generated):
-            file.write_text("// fixture\n")
-        (self.root / ".clang-tidy").write_text("Checks: '-*,bugprone-*'\n")
+            file.write_text("// fixture\n", encoding="utf-8")
+        (self.root / ".clang-tidy").write_text("Checks: '-*,bugprone-*'\n", encoding="utf-8")
         (self.root / "scripts").mkdir()
-        (self.root / "scripts/tidy.sh").write_text((ROOT / "scripts/tidy.sh").read_text())
-        (self.root / "CMakeLists.txt").write_text("")
+        (self.root / "scripts/tidy.sh").write_text((ROOT / "scripts/tidy.sh").read_text(encoding="utf-8"), encoding="utf-8")
+        (self.root / "CMakeLists.txt").write_text("", encoding="utf-8")
         self.raw = [self.raw_entry(self.a), self.raw_entry(self.b)]
         self.save_db()
         self.commands = []
@@ -176,7 +176,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                               "-MD", "-MF", "original.d"]}
 
     def save_db(self):
-        (self.build / "compile_commands.json").write_text(json.dumps(self.raw))
+        (self.build / "compile_commands.json").write_text(json.dumps(self.raw), encoding="utf-8")
 
     def entries(self):
         return tus.read_database(self.root, self.build)
@@ -296,7 +296,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_untracked_source_missing_database_is_failure(self):
         source = self.src / "new.cpp"
-        source.write_text("// new")
+        source.write_text("// new", encoding="utf-8")
         with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
             self.select([source])
 
@@ -306,7 +306,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_unmatched_header_falls_back_after_complete_scan(self):
         unused = self.src / "unused.hpp"
-        unused.write_text("unused")
+        unused.write_text("unused", encoding="utf-8")
         selected, report = self.select([unused])
         self.assertEqual(len(selected), 2)
         self.assertEqual(report["scan_variants"], 2)
@@ -322,9 +322,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 output = self.build / ("ordinary.hpp" if command.startswith('file(COPY ') else "generated.hpp")
-                output.write_text("configured or copied content")
+                output.write_text("configured or copied content", encoding="utf-8")
                 (self.root / "CMakeLists.txt").write_text(
-                    'set(generated "${CMAKE_BINARY_DIR}/generated.hpp")\n' + command)
+                    'set(generated "${CMAKE_BINARY_DIR}/generated.hpp")\n' + command, encoding="utf-8")
                 def scan(entry):
                     return {entry["file"]} | ({output} if entry["file"] == self.a else {self.header})
                 with patch.object(tus, "dependencies", side_effect=scan):
@@ -334,10 +334,10 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_copy_mapping_chain_includes_direct_and_indirect_consumers(self):
         intermediate = self.build / "intermediate.hpp"
-        intermediate.write_text("intermediate")
+        intermediate.write_text("intermediate", encoding="utf-8")
         (self.root / "CMakeLists.txt").write_text(
             'configure_file("${CMAKE_SOURCE_DIR}/src/ordinary.hpp" "${CMAKE_BINARY_DIR}/intermediate.hpp" COPYONLY)\n'
-            'file(COPY_FILE "${CMAKE_BINARY_DIR}/intermediate.hpp" "${CMAKE_BINARY_DIR}/generated.hpp")\n')
+            'file(COPY_FILE "${CMAKE_BINARY_DIR}/intermediate.hpp" "${CMAKE_BINARY_DIR}/generated.hpp")\n', encoding="utf-8")
         with patch.object(tus, "dependencies", side_effect=lambda e: {
                 e["file"], self.other if e["file"] == self.a else self.generated}):
             selected, report = self.select([self.other])
@@ -353,7 +353,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_unresolved_copy_variables_do_not_establish_a_mapping(self):
         (self.root / "CMakeLists.txt").write_text(
-            'configure_file("${unknown}/ordinary.hpp" "${CMAKE_BINARY_DIR}/generated.hpp")')
+            'configure_file("${unknown}/ordinary.hpp" "${CMAKE_BINARY_DIR}/generated.hpp")', encoding="utf-8")
         selected, report = self.select([self.other])
         self.assertEqual(len(selected), 2)
         self.assertTrue(report["full_selection"])
@@ -365,14 +365,14 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
             'configure_file("${unknown}/ordinary.hpp" "${CMAKE_BINARY_DIR}/generated.hpp")',
         ):
             with self.subTest(text=text):
-                (self.root / "CMakeLists.txt").write_text(text)
+                (self.root / "CMakeLists.txt").write_text(text, encoding="utf-8")
                 with patch.object(tus, "dependencies", side_effect=lambda e: {e["file"], self.other}):
                     selected, report = self.select([self.other])
                 self.assertEqual(len(selected), 2)
                 self.assertIn("unresolved configure/copy relationships", report["selection_fallback"])
 
     def assert_unproven_cmake_selects_full_scope(self, text):
-        (self.root / "CMakeLists.txt").write_text(text)
+        (self.root / "CMakeLists.txt").write_text(text, encoding="utf-8")
         # The direct consumer makes the changed input appear matched even if a
         # bad mapping incorrectly drops the generated-header consumer.
         with patch.object(tus, "dependencies", side_effect=lambda e: {
@@ -434,7 +434,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                         unsupported + '\n' + supported if before else supported + unsupported)
 
     def test_unsupported_other_script_invalidates_cross_script_provenance(self):
-        (self.root / "overrides.cmake").write_text('override_input()\n')
+        (self.root / "overrides.cmake").write_text('override_input()\n', encoding="utf-8")
         self.assert_unproven_cmake_selects_full_scope(
             'configure_file("${CMAKE_SOURCE_DIR}/src/transitive header.hpp" '
             '"${CMAKE_BINARY_DIR}/generated.hpp" COPYONLY)\n')
@@ -442,7 +442,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_short_parent_scope_form_cannot_override_local_input(self):
         # With no value, PARENT_SCOPE removes the parent's variable and leaves
         # this scope's input unchanged. Quoting does not disable the keyword.
-        (self.root / "PARENT_SCOPE").write_text("unrelated literal file")
+        (self.root / "PARENT_SCOPE").write_text("unrelated literal file", encoding="utf-8")
         for value in ("PARENT_SCOPE", '"PARENT_SCOPE"'):
             with self.subTest(value=value):
                 self.assert_unproven_cmake_selects_full_scope(
@@ -452,10 +452,10 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_literal_zero_and_quoted_hash_are_valid_mapping_inputs(self):
         source = self.root / "0"
-        source.write_text("literal input")
+        source.write_text("literal input", encoding="utf-8")
         (self.root / "CMakeLists.txt").write_text(
             '# if(OFF)\nset(input 0)\nset(label "literal # comment")\n'
-            'configure_file("${input}" "${CMAKE_BINARY_DIR}/generated.hpp" COPYONLY) # end\n')
+            'configure_file("${input}" "${CMAKE_BINARY_DIR}/generated.hpp" COPYONLY) # end\n', encoding="utf-8")
         self.assertEqual(tus.configured_header_inputs(self.root, self.build),
                          ({self.generated: {source}}, False))
 
@@ -463,10 +463,10 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         output_dir = self.root / "include"
         output_dir.mkdir()
         generated = output_dir / self.header.name
-        generated.write_text("generated content")
+        generated.write_text("generated content", encoding="utf-8")
         (self.root / "CMakeLists.txt").write_text(
             'configure_file("${CMAKE_SOURCE_DIR}/src/transitive header.hpp" '
-            '"${CMAKE_SOURCE_DIR}/include" COPYONLY)\n')
+            '"${CMAKE_SOURCE_DIR}/include" COPYONLY)\n', encoding="utf-8")
         with patch.object(tus, "dependencies", side_effect=lambda e: {
                 e["file"], self.header if e["file"] == self.a else generated}):
             selected, report = self.select([self.header])
@@ -562,14 +562,14 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_missing_database_entries_report_disabled_configuration(self):
         missing = self.src / "OptionalBackend.cpp"
-        missing.write_text("optional")
+        missing.write_text("optional", encoding="utf-8")
         with self.assertRaisesRegex(tus.SelectionError, "disabled configuration"):
             self.select([missing])
 
     def test_profile_only_fixture_uses_excluded_source_full_selection(self):
         fixture = self.root / "test/core/profiler_enabled_compile.cpp"
         fixture.parent.mkdir(parents=True)
-        fixture.write_text("// enabled configuration only\n")
+        fixture.write_text("// enabled configuration only\n", encoding="utf-8")
         selected, report = self.select([fixture])
         self.assertEqual({entry["file"] for entry in selected}, {self.a, self.b})
         self.assertTrue(report["full_selection"])
@@ -578,7 +578,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         # Exemption is exact: disabled and unknown fixtures still need commands.
         for name in ("profiler_disabled_compile.cpp", "unknown_enabled_compile.cpp"):
             sibling = fixture.with_name(name)
-            sibling.write_text("// needs a database command\n")
+            sibling.write_text("// needs a database command\n", encoding="utf-8")
             with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
                 self.select([sibling])
         # An excluded source cannot bypass empty or failed dependency scans.
@@ -593,14 +593,14 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_standalone_static_scene_test_uses_excluded_source_full_selection(self):
         fixture = self.root / "test/static_scene/static_scene_test.cpp"
         fixture.parent.mkdir(parents=True)
-        fixture.write_text("// standalone tools/static_scene build only\n")
+        fixture.write_text("// standalone tools/static_scene build only\n", encoding="utf-8")
         selected, report = self.select([fixture])
         self.assertEqual({entry["file"] for entry in selected}, {self.a, self.b})
         self.assertTrue(report["full_selection"])
         self.assertEqual(report["included_sources"], [])
         # Exemption is exact: a sibling source still needs a database command.
         sibling = fixture.with_name("static_scene_other_test.cpp")
-        sibling.write_text("// needs a database command\n")
+        sibling.write_text("// needs a database command\n", encoding="utf-8")
         with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
             self.select([sibling])
 
@@ -629,7 +629,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_paths_with_spaces_hash_and_dollar(self):
         unusual = self.src / "a #$ file.cpp"
-        unusual.write_text("unusual")
+        unusual.write_text("unusual", encoding="utf-8")
         self.raw = [self.raw_entry(unusual)]
         self.save_db()
         output = "target: " + str(unusual).replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
@@ -642,7 +642,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "Windows forbids newline characters in filenames")
     def test_newline_filename_is_selected_on_posix(self):
         newline = self.src / "new\nline.cpp"
-        newline.write_text("source")
+        newline.write_text("source", encoding="utf-8")
         self.raw = [self.raw_entry(newline)]
         self.save_db()
         # Selection preserves pathname bytes when a dependency graph is known.
@@ -807,7 +807,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 self.assertEqual(tus.clean_arguments(command), command)
 
     def test_cmake_startup_database_reaches_compile_and_tidy_plans(self):
-        text = (ROOT / "cmake/runtime_isa.cmake").read_text()
+        text = (ROOT / "cmake/runtime_isa.cmake").read_text(encoding="utf-8")
         # Read both bitness branches and the complete shared suffix from the
         # shipping producer, so adding another startup flag exercises replay.
         architectures = [value.split(";") for value in
@@ -844,7 +844,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                             def execute(command, directory, check=True):
                                 if "-p" in command:
                                     database = Path(command[command.index("-p") + 1]) / "compile_commands.json"
-                                    replayed.append(json.loads(database.read_text())[0]["arguments"])
+                                    replayed.append(json.loads(database.read_text(encoding="utf-8"))[0]["arguments"])
                                 elif "-M" not in command:
                                     replayed.append(command)
                                 return self.fake_execute(command, directory, check)
@@ -972,7 +972,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_clang_pch_replays_textual_header_without_binary_cache(self):
         header = self.build / "cmake_pch.hxx"
-        header.write_text('#include "ordinary.hpp"\n')
+        header.write_text('#include "ordinary.hpp"\n', encoding="utf-8")
         binary = Path(str(header) + ".pch")
         # The recipe need not build dependency PCH binaries for local checks.
         self.assertFalse(binary.exists())
@@ -995,7 +995,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
         def inspect_tidy(command, directory, check=True):
             database = Path(command[command.index("-p") + 1]) / "compile_commands.json"
-            databases.append(json.loads(database.read_text())[0]["arguments"])
+            databases.append(json.loads(database.read_text(encoding="utf-8"))[0]["arguments"])
             return self.fake_execute(command, directory, check)
 
         with patch.object(tus.shutil, "which", return_value="clang-tidy"), \
@@ -1011,13 +1011,13 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_gcc_cmake_pch_text_header_is_bounded_and_preserved(self):
         header = self.build / "cmake_pch.hxx"
-        header.write_text("// textual header\n")
+        header.write_text("// textual header\n", encoding="utf-8")
         self.raw = [self.raw_entry(self.a, ["-include", str(header)])]
         self.save_db()
         command = tus.compile_command(self.entries()[0], self.build / "isolated.o")
         self.assertIn(str(header), command)
         outside = self.src / "cmake_pch.hxx"
-        outside.write_text("// not in the build tree\n")
+        outside.write_text("// not in the build tree\n", encoding="utf-8")
         self.raw = [self.raw_entry(self.a, ["-include", str(outside)])]
         self.save_db()
         with self.assertRaisesRegex(tus.SelectionError, "PCH reference escapes"):
@@ -1032,7 +1032,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                                            str(self.a)] + ([str(source)] if source else [])
                 # Locate this database alongside the source so the forced
                 # include passes containment and reaches operand verification.
-                (self.src / "compile_commands.json").write_text(json.dumps(self.raw))
+                (self.src / "compile_commands.json").write_text(json.dumps(self.raw), encoding="utf-8")
                 with self.assertRaisesRegex(tus.SelectionError, "exactly one database source"):
                     tus.read_database(self.root, self.src)
         self.assertEqual(self.commands, [])
@@ -1041,7 +1041,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         for compiler in ("g++", "clang++"):
             for name in ("cmake_pch.h", "cmake_pch.hxx", "ordinary.hpp"):
                 header = self.build / name
-                header.write_text("// current textual header\n")
+                header.write_text("// current textual header\n", encoding="utf-8")
                 forms = [["-include", str(header)], ["-imacros", str(header)]]
                 if compiler == "clang++":
                     forms += [["-Xclang", "-include", "-Xclang", str(header)],
@@ -1073,7 +1073,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(self.commands, [])
 
     def test_ordinary_include_binary_cache_is_refused_in_every_search_root(self):
-        self.a.write_text('#include "nested/current.hpp"\n')
+        self.a.write_text('#include "nested/current.hpp"\n', encoding="utf-8")
         search = self.build / "header search"
         for flags, directory in (([], self.src), (["-I", str(search)], search),
                                  (["-I" + str(search)], search),
@@ -1082,7 +1082,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                                  (["-idirafter", str(search)], search)):
             nested = directory / "nested"
             nested.mkdir(parents=True, exist_ok=True)
-            (nested / "current.hpp").write_text("// edited header\n")
+            (nested / "current.hpp").write_text("// edited header\n", encoding="utf-8")
             self.raw = [self.raw_entry(self.a, flags)]
             self.save_db()
             entry = self.entries()[0]
@@ -1116,9 +1116,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         search = self.root / "compiler headers"
         search.mkdir()
         system = search / "cstdint"
-        system.write_text("// system header\n")
+        system.write_text("// system header\n", encoding="utf-8")
         relative = self.build / "relative.hpp"
-        relative.write_text("// working directory header\n")
+        relative.write_text("// working directory header\n", encoding="utf-8")
         cases = [("cstdint", [], system), (relative.name, [], relative)]
         for option in (["-I", str(self.src)], ["-I" + str(self.src)],
                        ["-isystem", str(self.src)], ["-iquote", str(self.src)],
@@ -1160,7 +1160,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         first.mkdir()
         second.mkdir()
         for root in (self.build, first, second):
-            (root / "forced.hpp").write_text("// header\n")
+            (root / "forced.hpp").write_text("// header\n", encoding="utf-8")
         self.raw = [self.raw_entry(self.a, ["-include", "forced.hpp"])]
         self.save_db()
         result = subprocess.CompletedProcess([], 0, "", '#include "..." search starts here:\n '
@@ -1226,8 +1226,8 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         search = self.root / "environment headers"
         nested = search / "nested"
         nested.mkdir(parents=True)
-        (nested / "current.hpp").write_text("// edited header\n")
-        self.a.write_text("#include <nested/current.hpp>\n")
+        (nested / "current.hpp").write_text("// edited header\n", encoding="utf-8")
+        self.a.write_text("#include <nested/current.hpp>\n", encoding="utf-8")
         for variable in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"):
             # Cover multiple components, relative paths and empty components
             # (which GCC interprets as the command's working directory).
@@ -1257,8 +1257,8 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         search = self.root / "compiler system headers"
         search.mkdir()
         header = search / "current.hpp"
-        header.write_text("// edited header\n")
-        self.a.write_text("#include <current.hpp>\n")
+        header.write_text("// edited header\n", encoding="utf-8")
+        self.a.write_text("#include <current.hpp>\n", encoding="utf-8")
         for compiler in ("g++", "clang++"):
             self.raw = [self.raw_entry(self.a, ["--sysroot", "sdk", "--target=x86_64-linux-gnu",
                                                "-include", str(self.other)])]
@@ -1538,7 +1538,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_binary_pch_created_after_database_read_is_refused_by_every_replay(self):
         header = self.build / "cmake_pch.hxx"
-        header.write_text("// current textual header\n")
+        header.write_text("// current textual header\n", encoding="utf-8")
         self.raw = [self.raw_entry(self.a, ["-include", str(header)])]
         self.save_db()
         entry = self.entries()[0]
@@ -1572,7 +1572,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_relative_textual_forced_include_is_checked_beside_command_directory(self):
         header = self.build / "ordinary.hpp"
-        header.write_text("// current textual header\n")
+        header.write_text("// current textual header\n", encoding="utf-8")
         self.raw = [self.raw_entry(self.a, ["-include", header.name])]
         self.save_db()
         self.assertIn(header.name, self.entries()[0]["arguments"])
@@ -1583,7 +1583,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_pch_refusals_are_bounded_and_leave_state_unchanged(self):
         header = self.build / "cmake_pch.hxx"
-        header.write_text("// textual header\n")
+        header.write_text("// textual header\n", encoding="utf-8")
         cases = [
             ["-Xclang"], ["-Xclang", "-include"], ["-Xclang", "-include", "-Xclang"],
             ["-Xclang", "-include", "-Xclang", ""],
@@ -1728,7 +1728,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertNotIn("-Wconversion", command)
 
     def cmake_warning_flags(self):
-        text = (ROOT / "CMakeLists.txt").read_text()
+        text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         policy = re.search(r"function\(luminumbra_configure_first_party_target\b(.*?)endfunction\(\)",
                            text, re.S)
         self.assertIsNotNone(policy)
@@ -1737,7 +1737,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         return re.findall(r"(?<!\S)-W[a-zA-Z0-9=-]+", policy[1])
 
     def cmake_policy_marker(self):
-        text = (ROOT / "CMakeLists.txt").read_text()
+        text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         helper = re.search(r"function\(luminumbra_configure_first_party_target\b(.*?)endfunction\(\)",
                            text, re.S)[1]
         definitions = re.search(r"target_compile_definitions\(\$\{TARGET_NAME\} PRIVATE(.*?)\)",
@@ -1752,7 +1752,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         return [arg for arg in command if arg.startswith("-W") or arg in {"-w", "-pedantic", "-pedantic-errors"}]
 
     def test_client_exclusion_and_strict_target_match_cmake_warning_definitions(self):
-        cmake = (ROOT / "CMakeLists.txt").read_text()
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         routed = re.search(r"foreach\(FIRST_PARTY_TARGET IN ITEMS(.*?)\)\s*"
                            r"luminumbra_configure_first_party_target\(\$\{FIRST_PARTY_TARGET\}\)", cmake, re.S)
         self.assertIsNotNone(routed)
@@ -1763,7 +1763,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         for target in ("luminumbra_client", "luminumbra_client_qa"):
             self.assertIn(f"luminumbra_enable_coverage({target})", cmake)
             for script in ("CMakeLists.txt", "src/CMakeLists.txt"):
-                self.assertNotRegex((ROOT / script).read_text(),
+                self.assertNotRegex((ROOT / script).read_text(encoding="utf-8"),
                                     r"luminumbra_configure_first_party_target\(\s*" + target + r"\s*\)")
         strict_flags = self.cmake_warning_flags()
         self.assertIn("-Wall", strict_flags)
@@ -1771,10 +1771,10 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertIn("-Werror", strict_flags)
         client = self.src / "luminumbra_client/audio/MiniaudioManager.cpp"
         client.parent.mkdir(parents=True)
-        client.write_text("// client policy fixture\n")
+        client.write_text("// client policy fixture\n", encoding="utf-8")
         strict = self.root / "tools/asset_processor.cpp"
         strict.parent.mkdir()
-        strict.write_text("// strict policy fixture\n")
+        strict.write_text("// strict policy fixture\n", encoding="utf-8")
         self.raw = [self.raw_entry(client), self.raw_entry(strict, strict_flags)]
         self.save_db()
         selected, _ = self.select([client, strict])
@@ -1785,7 +1785,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_warning_exceptions_match_all_explicit_ci_definitions(self):
         flags = self.cmake_warning_flags()
-        definitions = "\n".join((ROOT / path).read_text()
+        definitions = "\n".join((ROOT / path).read_text(encoding="utf-8")
                                 for path in ("CMakeLists.txt", ".github/workflows/ci.yml"))
         expected = set(re.findall(r"-Wno-error(?:=[a-zA-Z0-9-]+)?", definitions))
         # The GCC Debug ASan maybe-uninitialized demotion (a libstdc++ std::regex
@@ -1794,10 +1794,10 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         # It is scoped to the single strict translation unit that compiles
         # std::regex, never to the shared first-party helper.
         helper = re.search(r"function\(luminumbra_configure_first_party_target\b(.*?)endfunction\(\)",
-                           (ROOT / "CMakeLists.txt").read_text(), re.S)[1]
+                           (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"), re.S)[1]
         self.assertNotIn("maybe-uninitialized", re.sub(r"(?m)^\s*#.*$", "", helper))
         demotion = "$<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:GNU>>:-Wno-error=maybe-uninitialized>"
-        tests_cmake = (ROOT / "test/CMakeLists.txt").read_text()
+        tests_cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         scoped = re.search(
             r"if\(LUMINUMBRA_ENABLE_ASAN AND NOT MSVC\)\s*"
             r"set_source_files_properties\(rendering/diagnostic_bundle_test\.cpp PROPERTIES\s*"
@@ -1808,7 +1808,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual({f for f in flags if f.startswith("-Wno-error")}, expected)
         # Preserve the exact nonfatal unused-parameter policy for the strict
         # target; a switch warning remains absent for the excluded client.
-        self.a.write_text("void callback(int unused_named_parameter) {}\n")
+        self.a.write_text("void callback(int unused_named_parameter) {}\n", encoding="utf-8")
         self.raw = [self.raw_entry(self.a, flags)]
         self.save_db()
         command = tus.compile_command(self.entries()[0], self.build / "a.o")
@@ -1831,7 +1831,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_c_source_does_not_receive_cxx_narrowing_option(self):
         source = self.src / "plain.c"
-        source.write_text("C source")
+        source.write_text("C source", encoding="utf-8")
         entry = {"file": source, "directory": self.build, "arguments": ["gcc", str(source)]}
         command = tus.compile_command(entry, self.build / "plain.o")
         self.assertFalse(any("narrowing" in flag for flag in command))
@@ -1847,7 +1847,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                                                "--build-dir", str(self.build), *options]), 0)
 
     def test_profile_mapping_is_complete_documented_and_stably_layered_per_variant(self):
-        docs = (ROOT / "docs/ci/local-checks.md").read_text()
+        docs = (ROOT / "docs/ci/local-checks.md").read_text(encoding="utf-8")
         self.assertEqual([row["warning"] for row in tus.MSVC_APPROX],
                          ["C4456", "C4457", "C4458", "C4459", "C4244", "C4267"])
         for row in tus.MSVC_APPROX:
@@ -1973,9 +1973,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         for mutation in ("source", "variant"):
             with self.subTest(mutation=mutation):
                 if mutation == "source":
-                    self.a.write_text("// edited offending line\n")
+                    self.a.write_text("// edited offending line\n", encoding="utf-8")
                 else:
-                    self.a.write_text("// fixture\n")
+                    self.a.write_text("// fixture\n", encoding="utf-8")
                     entry["arguments"].append("-DSECOND_VARIANT")
                 with self.assertRaises(tus.SelectionError):
                     tus.run_checks(args, self.root, [entry], self.build)
@@ -2174,7 +2174,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                     self.assertEqual(list((self.root / "scratch").glob("local-checks-*")), [])
             self.assertEqual(dict(os.environ), global_before)
         self.assertEqual(caller, original)
-        received = [json.loads(line) for line in observations.read_text().splitlines()]
+        received = [json.loads(line) for line in observations.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(received), 11)
         for environment in received:
             for key in ("PATH", "CPATH", "DIAGNOSTIC_SENTINEL"):
@@ -2200,7 +2200,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                     redirect_stdout(io.StringIO()):
                 tus.run_checks(self.arguments(command="tidy"), self.root, [entry], self.build)
             self.assertEqual(dict(os.environ), caller)
-        received = [json.loads(line) for line in observations.read_text().splitlines()]
+        received = [json.loads(line) for line in observations.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(received), 5)
         for environment in received:
             for key in ("PATH", "CPLUS_INCLUDE_PATH", "DIAGNOSTIC_SENTINEL"):
@@ -2265,7 +2265,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         for data in ({}, {"version": 2, "diagnostics": []}, {"version": 1, "diagnostics": [0]},
                      {"version": 1, "diagnostics": [{"option": "conversion"}]}):
             destination = self.build / "invalid.json"
-            destination.write_text(json.dumps(data))
+            destination.write_text(json.dumps(data), encoding="utf-8")
             with self.subTest(data=data), self.assertRaises(tus.SelectionError):
                 tus.read_warning_baseline(destination)
         with patch.object(tus, "changed_paths") as changed, redirect_stderr(io.StringIO()):
@@ -2286,7 +2286,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
             self.assertEqual(tus.read_warning_baseline(destination), baseline)
             fingerprints = []
             for records in (baseline, [dict(baseline[0], message="different baseline content")]):
-                destination.write_text(json.dumps({"version": 1, "diagnostics": records}))
+                destination.write_text(json.dumps({"version": 1, "diagnostics": records}), encoding="utf-8")
                 with redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(tus.main([*argv, "--warning-baseline", str(destination)]), 0)
                 fingerprints.append(json.loads(output.getvalue().splitlines()[0])["command_fingerprint"])
@@ -2335,7 +2335,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         databases = []
         def inspect(command, directory):
             database = Path(command[command.index("-p") + 1]) / "compile_commands.json"
-            databases.append(json.loads(database.read_text()))
+            databases.append(json.loads(database.read_text(encoding="utf-8")))
             return subprocess.CompletedProcess(command, 0, "", "")
         self.mock_execute.side_effect = inspect
         with patch.object(tus.shutil, "which", side_effect=lambda name: "/bin/clang-tidy-18" if name == "clang-tidy-18" else None):
@@ -2356,7 +2356,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(former["Checks"], regular["Checks"])
 
     def test_curated_file_filter_uses_ci_definition(self):
-        text = (ROOT / "scripts/tidy.sh").read_text()
+        text = (ROOT / "scripts/tidy.sh").read_text(encoding="utf-8")
         body = re.search(r"is_first_party_tu\(\) \{(.*?)\n\}", text, re.S)[1]
         accepted = set(re.findall(r"(?:src|test|tools)/\*\.(?:cxx|cpp|cc|c)\b", body))
         self.assertEqual(accepted, {f"{p}/*{s}" for p in ("src", "test", "tools") for s in tus.SOURCE_SUFFIXES})
@@ -2366,13 +2366,13 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                     self.assertEqual(tus.ci_gate_file(ROOT, ROOT / prefix / ("nested/file" + suffix)),
                                      prefix in {"src", "test", "tools"} and suffix in tus.SOURCE_SUFFIXES)
         script = self.root / "scripts/tidy.sh"
-        script.write_text(text.replace("tools/*.c|", "include/*.cpp|tools/*.c|"))
+        script.write_text(text.replace("tools/*.c|", "include/*.cpp|tools/*.c|"), encoding="utf-8")
         self.assertTrue(tus.ci_gate_file(self.root, self.root / "include/file.cpp"))
 
     def test_tidy_include_tu_runs_repo_config_but_skips_ci_gate(self):
         source = self.root / "include/a.cpp"
         source.parent.mkdir()
-        source.write_text("// source")
+        source.write_text("// source", encoding="utf-8")
         self.raw = [self.raw_entry(source)]
         self.save_db()
         selected, _ = self.select([source])
@@ -2383,9 +2383,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
     def test_suites_are_registered_and_retain_native_routing(self):
         commands = tus._PATHS.python_test_commands(ROOT)
-        registration = (ROOT / "tools/ci/local_check_contracts.cmake").read_text()
+        registration = (ROOT / "tools/ci/local_check_contracts.cmake").read_text(encoding="utf-8")
         self.assertIn('include("${CMAKE_CURRENT_SOURCE_DIR}/ci/local_check_contracts.cmake")',
-                      (ROOT / "tools/CMakeLists.txt").read_text())
+                      (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8"))
         for name in ("changed_tus", "offline_deps"):
             self.assertIn((f"tools/ci/test_{name}.py",), commands)
             self.assertTrue(tus._PATHS.covered_python(f"tools/ci/{name}.py"))
@@ -2393,13 +2393,13 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
             self.assertIn(f'${{_local_check_source_dir}}/test_{name}.py', registration)
 
     def test_unrecognized_gate_configuration_fails_closed(self):
-        (self.root / "scripts/tidy.sh").write_text("gate_checks=dynamic\n")
+        (self.root / "scripts/tidy.sh").write_text("gate_checks=dynamic\n", encoding="utf-8")
         with self.assertRaisesRegex(tus.SelectionError, "curated"):
             tus.gate_config(self.root, self.a)
 
     def test_unrecognized_gate_filter_fails_before_tidy_execution(self):
         script = self.root / "scripts/tidy.sh"
-        script.write_text(script.read_text().replace("tools/*.c|", "$dynamic/*.cpp|tools/*.c|"))
+        script.write_text(script.read_text(encoding="utf-8").replace("tools/*.c|", "$dynamic/*.cpp|tools/*.c|"), encoding="utf-8")
         selected, _ = self.select([self.a])
         selection_commands = list(self.commands)
         with patch.object(tus.shutil, "which", return_value="clang-tidy"):
@@ -2564,13 +2564,13 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                         # the second context without launching any tool.
                         safe = self.root / "safe build"
                         safe.mkdir(exist_ok=True)
-                        (safe / "compile_commands.json").write_text("[]")
+                        (safe / "compile_commands.json").write_text("[]", encoding="utf-8")
                         with patch.object(tus, "select", return_value=([], {})), \
                                 patch.object(tus, "read_database", return_value=entries) as read:
                             options = {"build_dir": safe, "clang_build_dir": safe, label: self.build}
                             self.assertEqual(self.run_ci(**options), 1)
                         self.assertEqual(read.call_count, 0 if label == "build_dir" else 1)
-                        self.assertIn("reparse point", (self.root / "summary.md").read_text())
+                        self.assertIn("reparse point", (self.root / "summary.md").read_text(encoding="utf-8"))
                 self.assertEqual(self.commands, [])
 
     def test_ci_route_only_proven_docs_python_skip_and_uncertainty_validates(self):
@@ -2580,16 +2580,16 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                  ({self.a}, True), ({self.root / "unreviewed.py"}, True),
                  ({self.root / "tools/ci/changed_tus.py"}, True), (set(), True)]
         for paths, native in cases:
-            output.write_text("")
+            output.write_text("", encoding="utf-8")
             with patch.object(tus, "changed_paths", return_value=paths), redirect_stdout(io.StringIO()):
                 self.assertEqual(tus.ci_route(args, self.root), 0)
-            self.assertIn(f"native={str(native).lower()}", output.read_text())
+            self.assertIn(f"native={str(native).lower()}", output.read_text(encoding="utf-8"))
         with patch.object(tus, "changed_paths", side_effect=tus.SelectionError("history unavailable")), \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(tus.ci_route(args, self.root), 0)
-        self.assertTrue(output.read_text().endswith("native=true\nfull=true\n"))
-        self.assertIn("uncertain diff", args.summary_file.read_text())
-        self.assertIn("No native work", args.summary_file.read_text())
+        self.assertTrue(output.read_text(encoding="utf-8").endswith("native=true\nfull=true\n"))
+        self.assertIn("uncertain diff", args.summary_file.read_text(encoding="utf-8"))
+        self.assertIn("No native work", args.summary_file.read_text(encoding="utf-8"))
         self.assertEqual(self.commands, [])
 
     def test_ci_non_policy_commands_replay_normal_flags_for_both_drivers(self):
@@ -2671,12 +2671,12 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 invalid = [dict(raw, arguments=[*raw["arguments"],
                            "-DLUMINUMBRA_FIRST_PARTY_WARNING_POLICY=2"]) for raw in self.raw]
                 database = clang_build / "compile_commands.json"
-                database.write_text(json.dumps(invalid if context == "clang" else self.raw))
+                database.write_text(json.dumps(invalid if context == "clang" else self.raw), encoding="utf-8")
                 if context == "gcc":
-                    (self.build / "compile_commands.json").write_text(json.dumps(invalid))
+                    (self.build / "compile_commands.json").write_text(json.dumps(invalid), encoding="utf-8")
                 namespace = os.environ.get("CCACHE_NAMESPACE")
                 self.assertEqual(self.run_ci(clang_build_dir=clang_build), 1)
-                self.assertIn("unsupported first-party warning policy", (self.root / "summary.md").read_text())
+                self.assertIn("unsupported first-party warning policy", (self.root / "summary.md").read_text(encoding="utf-8"))
                 self.assertFalse(any("-c" in c or "-p" in c for c, _ in self.commands))
                 self.assertEqual(os.environ.get("CCACHE_NAMESPACE"), namespace)
                 self.assertEqual(list((self.root / "scratch").glob("fast-checks-*")), [])
@@ -2748,7 +2748,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.save_db()
         namespace = os.environ.get("CCACHE_NAMESPACE")
         self.assertEqual(self.run_ci(), 1)
-        summary = (self.root / "summary.md").read_text()
+        summary = (self.root / "summary.md").read_text(encoding="utf-8")
         self.assertIn('"status": "failed"', summary)
         self.assertIn("CI cannot enforce fatal warning categories with -Wno-error=unused-but-set-variable", summary)
         self.assertFalse(any("-c" in c or "-p" in c for c, _ in self.commands))
@@ -2777,7 +2777,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                                        command.index("-Wno-error=unused-parameter"))
                 self.assertEqual(sum("-p" in c for c, _ in self.commands), len(compiles))
                 self.assertEqual(sum("--files0-from" in c for c, _ in self.commands), len(compiles))
-                self.assertIn('"status": "passed"', (self.root / "summary.md").read_text())
+                self.assertIn('"status": "passed"', (self.root / "summary.md").read_text(encoding="utf-8"))
                 self.assertEqual(os.environ.get("CCACHE_NAMESPACE"), namespace)
                 self.assertEqual(list((self.root / "scratch").glob("fast-checks-*")), [])
         self.assertEqual([raw["arguments"] for raw in self.raw], original)
@@ -2794,7 +2794,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         def execute(command, directory, check=True):
             if "-p" in command:
                 db = Path(command[command.index("-p") + 1]) / "compile_commands.json"
-                databases.append(json.loads(db.read_text()))
+                databases.append(json.loads(db.read_text(encoding="utf-8")))
             if "--files0-from" in command:
                 manifests.append(Path(command[-1]).read_bytes())
                 self.assertEqual(command[command.index("--jobs") + 1], "1")
@@ -2809,7 +2809,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertTrue(all(len(db) == 1 for db in databases))
         self.assertNotEqual(databases[0][0]["arguments"], databases[1][0]["arguments"])
         self.assertEqual(manifests, [os.fsencode(self.a) + b"\0"] * 2)
-        summary = (self.root / "summary.md").read_text()
+        summary = (self.root / "summary.md").read_text(encoding="utf-8")
         for field in ("scan_seconds", "compile_seconds", "tidy_seconds", "command_variants",
                       "unsupported_configurations", "msvc-approx", "passed"):
             self.assertIn(field, summary)
@@ -2827,7 +2827,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 patch.object(tus, "read_database", side_effect=[entries, entries[:2]]):
             self.assertEqual(self.run_ci(), 0)
         self.assertEqual(len([c for c, _ in self.commands if c[0] == "ccache"]), 3)
-        self.assertEqual(json.loads((self.root / "evidence.json").read_text())["selected_count"], 5)
+        self.assertEqual(json.loads((self.root / "evidence.json").read_text(encoding="utf-8"))["selected_count"], 5)
 
     def budget_databases(self, clang_variants=3):
         self.raw.append(self.raw_entry(self.a, ["-DENABLE_FEATURE"]))
@@ -2836,11 +2836,11 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         clang.mkdir()
         raw = [dict(record, arguments=["clang++", *record["arguments"][1:]])
                for record in self.raw[:clang_variants]]
-        (clang / "compile_commands.json").write_text(json.dumps(raw))
+        (clang / "compile_commands.json").write_text(json.dumps(raw), encoding="utf-8")
         return clang
 
     def ci_evidence(self):
-        return json.loads((self.root / "evidence.json").read_text())
+        return json.loads((self.root / "evidence.json").read_text(encoding="utf-8"))
 
     def test_ci_included_source_selects_consumers_before_replay_or_deferral(self):
         included = self.src / "included.cpp"
@@ -2864,7 +2864,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 self.raw.append(self.raw_entry(self.a, ["-DENABLE_FEATURE"]))
                 self.save_db()
             (clang / "compile_commands.json").write_text(json.dumps([
-                dict(record, arguments=["clang++", *record["arguments"][1:]]) for record in self.raw]))
+                dict(record, arguments=["clang++", *record["arguments"][1:]]) for record in self.raw]), encoding="utf-8")
             self.commands.clear()
             with self.subTest(over_budget=over_budget), \
                     patch.object(tus, "execute", side_effect=including_execute):
@@ -3013,23 +3013,23 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         clang = self.budget_databases()
         gcc_database = self.build / "compile_commands.json"
         clang_database = clang / "compile_commands.json"
-        original = gcc_database.read_text()
+        original = gcc_database.read_text(encoding="utf-8")
         for failure in ("warning policy", "clang metadata", "malformed", "partial",
                         "unreadable", "deadline", "fingerprint"):
             self.commands.clear()
-            gcc_database.write_text(original)
-            clang_database.write_text(original)
+            gcc_database.write_text(original, encoding="utf-8")
+            clang_database.write_text(original, encoding="utf-8")
             patches = []
             if failure == "warning policy":
                 invalid = json.loads(original)
                 invalid[0]["arguments"] += [self.cmake_policy_marker(), "-Wno-error=conversion"]
-                gcc_database.write_text(json.dumps(invalid))
+                gcc_database.write_text(json.dumps(invalid), encoding="utf-8")
             elif failure == "clang metadata":
                 invalid = json.loads(original)
                 invalid[0]["arguments"].append("-DLUMINUMBRA_FIRST_PARTY_WARNING_POLICY=0")
-                clang_database.write_text(json.dumps(invalid))
+                clang_database.write_text(json.dumps(invalid), encoding="utf-8")
             elif failure == "malformed":
-                clang_database.write_text('[{"file":')
+                clang_database.write_text('[{"file":', encoding="utf-8")
             elif failure == "partial":
                 def partial(command, directory, check=True):
                     if "-M" in command:
@@ -3053,7 +3053,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 self.assertEqual(self.ci_evidence()["status"], "failed")
                 self.assertIn("error", self.ci_evidence())
                 self.assertFalse(any("-c" in c or "-p" in c for c, _ in self.commands))
-        gcc_database.write_text(original)
+        gcc_database.write_text(original, encoding="utf-8")
         original_read = Path.read_bytes
         for name in (".clang-tidy", "scripts/tidy.sh"):
             def unreadable(path):
@@ -3068,8 +3068,8 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_ci_over_budget_missing_database_entry_fails_before_deferral(self):
         clang = self.budget_databases()
         database = clang / "compile_commands.json"
-        raw = json.loads(database.read_text())
-        database.write_text(json.dumps([record for record in raw if record["file"] != str(self.b)]))
+        raw = json.loads(database.read_text(encoding="utf-8"))
+        database.write_text(json.dumps([record for record in raw if record["file"] != str(self.b)]), encoding="utf-8")
         for paths, full in (([self.b], False), ([self.a], True)):
             with self.subTest(full=full):
                 self.assertEqual(self.run_ci(paths, full_selection=full, clang_build_dir=clang), 1)
@@ -3084,12 +3084,12 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         database = clang / "compile_commands.json"
         for changed in (False, True):
             if changed:
-                raw = json.loads(database.read_text())
+                raw = json.loads(database.read_text(encoding="utf-8"))
                 raw[0]["arguments"].append("-DCLANG_ONLY_CHANGE=1")
-                database.write_text(json.dumps(raw))
+                database.write_text(json.dumps(raw), encoding="utf-8")
             self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 0)
             reports.append(self.ci_evidence())
-        summary = (self.root / "summary.md").read_text()
+        summary = (self.root / "summary.md").read_text(encoding="utf-8")
         for fragment in ('"status": "deferred"', '"selected_count": 6',
                          '"replay_variant_budget": 5', "exceeds the fast-lane budget of 5",
                          "deferred to the full required builds", "command_fingerprint"):
@@ -3099,11 +3099,11 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(reports[0]["cache_namespace"], reports[1]["cache_namespace"])
         for name in (".clang-tidy", "scripts/tidy.sh"):
             policy = self.root / name
-            original = policy.read_text()
-            policy.write_text(original + "\n# policy content changed\n")
+            original = policy.read_text(encoding="utf-8")
+            policy.write_text(original + "\n# policy content changed\n", encoding="utf-8")
             self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 0)
             self.assertNotEqual(reports[1]["command_fingerprint"], self.ci_evidence()["command_fingerprint"])
-            policy.write_text(original)
+            policy.write_text(original, encoding="utf-8")
         self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 0)
         self.assertEqual(reports[1]["command_fingerprint"], self.ci_evidence()["command_fingerprint"])
 
@@ -3112,15 +3112,15 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         with patch.object(tus.tempfile, "NamedTemporaryFile") as unopened:
             tus.publish_ci_evidence(None, {})
             unopened.assert_not_called()
-        destination.write_text("previous evidence")
+        destination.write_text("previous evidence", encoding="utf-8")
         with self.assertRaises(TypeError):
             tus.publish_ci_evidence(destination, {"unsupported": object()})
-        self.assertEqual(destination.read_text(), "previous evidence")
+        self.assertEqual(destination.read_text(encoding="utf-8"), "previous evidence")
         original_temporary = tempfile.NamedTemporaryFile
         original_replace = os.replace
         for failure in (None, "write", "close", "replace"):
             streams = []
-            destination.write_text("previous evidence")
+            destination.write_text("previous evidence", encoding="utf-8")
 
             @contextmanager
             def temporary(**kwargs):
@@ -3139,7 +3139,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
 
             def replace(source, target):
                 self.assertTrue(all(stream.closed for stream in streams))
-                self.assertEqual(destination.read_text(), "previous evidence")
+                self.assertEqual(destination.read_text(encoding="utf-8"), "previous evidence")
                 self.assertEqual(Path(source).parent, destination.parent)
                 if failure == "replace":
                     raise PermissionError("evidence replace failed")
@@ -3150,11 +3150,11 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                     patch.object(tus.os, "replace", side_effect=replace):
                 if failure is None:
                     tus.publish_ci_evidence(destination, {"status": "deferred"})
-                    self.assertEqual(json.loads(destination.read_text()), {"status": "deferred"})
+                    self.assertEqual(json.loads(destination.read_text(encoding="utf-8")), {"status": "deferred"})
                 else:
                     with self.assertRaises(OSError):
                         tus.publish_ci_evidence(destination, {"status": "deferred"})
-                    self.assertEqual(destination.read_text(), "previous evidence")
+                    self.assertEqual(destination.read_text(encoding="utf-8"), "previous evidence")
                 self.assertEqual(list(self.root.glob("fast-evidence-*")), [])
 
     def test_ci_publication_failure_overrides_results_and_pending_exceptions(self):
@@ -3205,12 +3205,12 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_ci_over_budget_publication_failure_is_not_success(self):
         clang = self.budget_databases()
         destination = self.root / "evidence.json"
-        destination.write_text("previous evidence")
+        destination.write_text("previous evidence", encoding="utf-8")
         for publisher in ("publish_ci_summary", "publish_ci_evidence"):
             with self.subTest(publisher=publisher), \
                     patch.object(tus, publisher, side_effect=OSError("publication failed")):
                 self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 1)
-            self.assertEqual(destination.read_text(), "previous evidence")
+            self.assertEqual(destination.read_text(encoding="utf-8"), "previous evidence")
         self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang,
                                      evidence_file=self.root / "missing" / "evidence.json"), 1)
 
@@ -3501,7 +3501,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_ci_full_selection_scans_when_a_changed_source_needs_proof_or_replay_runs(self):
         clang = self.budget_databases()
         dormant = self.src / "dormant.cpp"
-        dormant.write_text("// unconfigured input\n")
+        dormant.write_text("// unconfigured input\n", encoding="utf-8")
         with patch.object(tus, "CI_REPLAY_VARIANT_BUDGET", 1):
             self.assertEqual(self.run_ci([dormant], full_selection=True, clang_build_dir=clang,
                                          tracked=[self.a, dormant]), 1)
@@ -3528,7 +3528,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         args = self.ci_args(output=self.root / "route.txt")
         with patch.object(tus, "changed_paths", return_value={self.a}), redirect_stdout(io.StringIO()):
             self.assertEqual(tus.ci_route(args, self.root), 0)
-        summary = args.summary_file.read_text()
+        summary = args.summary_file.read_text(encoding="utf-8")
         self.assertIn('"selected": []', summary)
         self.assertIn("never selects translation units", summary)
 
@@ -3559,7 +3559,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         with patch.object(tus, "read_database", side_effect=[entries, entries[:1]]), \
                 patch.object(tus, "select", side_effect=[(entries, {}), (entries[:1], {})]):
             self.assertEqual(self.run_ci(), 1)
-        self.assertIn("selected TU missing", (self.root / "summary.md").read_text())
+        self.assertIn("selected TU missing", (self.root / "summary.md").read_text(encoding="utf-8"))
         self.assertEqual(self.commands, [])
         for flag in ("-Xclang", "@response", "-include-pch"):
             self.raw[0] = self.raw_entry(self.a, [flag])
@@ -3578,7 +3578,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 return self.fake_execute(command, directory, check)
             with self.subTest(stage=stage), patch.object(tus, "execute", side_effect=fail):
                 self.assertEqual(self.run_ci([self.header]), 1)
-                self.assertIn("mock " + stage + " failure", (self.root / "summary.md").read_text())
+                self.assertIn("mock " + stage + " failure", (self.root / "summary.md").read_text(encoding="utf-8"))
                 self.assertEqual(list((self.root / "scratch").glob("fast-checks-*")), [])
                 if stage == "scan":
                     self.assertFalse(any(c[0] == "ccache" for c, _ in self.commands))
@@ -3587,16 +3587,16 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         policy = self.root / "CMakeLists.txt"
         pin = self.root / "vendor/CMakeLists.txt"
         pin.parent.mkdir()
-        pin.write_text("dependency revision one")
+        pin.write_text("dependency revision one", encoding="utf-8")
         entries = self.entries()
         entries[0]["arguments"].append(self.cmake_policy_marker())
         tracked = [policy, pin]
         key = tus.ci_cache_key(self.root, entries, tracked)
         self.assertTrue(key.startswith("fast-compile-msvc-approx-"))
         self.assertEqual(key, tus.ci_cache_key(self.root, entries, list(reversed(tracked))))
-        pin.write_text("dependency revision two")
+        pin.write_text("dependency revision two", encoding="utf-8")
         self.assertNotEqual(key, tus.ci_cache_key(self.root, entries, tracked))
-        pin.write_text("dependency revision one")
+        pin.write_text("dependency revision one", encoding="utf-8")
         for field, value in (("arguments", entries[0]["arguments"] + ["-DNEW_CONFIG"]),
                              ("directory", self.src)):
             variant = dict(entries[0], **{field: value})
@@ -3624,9 +3624,9 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(self.run_ci(tus.SelectionError("unknown history")), 1)
         self.assertEqual(self.commands, [])
         new = self.src / "new.cpp"
-        new.write_text("new")
+        new.write_text("new", encoding="utf-8")
         self.assertEqual(self.run_ci([new]), 1)
-        self.assertIn("missing compile database", (self.root / "summary.md").read_text())
+        self.assertIn("missing compile database", (self.root / "summary.md").read_text(encoding="utf-8"))
         self.assertEqual(self.run_ci([new], full_selection=True), 1)
 
     def test_ci_cli_dispatch_and_calibration_refusal(self):
@@ -3649,11 +3649,11 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_ci_missing_tools_empty_database_and_symlink_scratch_fail_visibly(self):
         for tools in (("ccache",), ("clang-tidy-18", "clang-tidy")):
             self.assertEqual(self.run_ci(missing_tools=tools), 1)
-            self.assertIn("not found", (self.root / "summary.md").read_text())
+            self.assertIn("not found", (self.root / "summary.md").read_text(encoding="utf-8"))
             self.assertEqual(list((self.root / "scratch").glob("fast-checks-*")), [])
         with patch.object(tus, "read_database", return_value=[]):
             self.assertEqual(self.run_ci(), 1)
-        self.assertIn("empty gcc", (self.root / "summary.md").read_text())
+        self.assertIn("empty gcc", (self.root / "summary.md").read_text(encoding="utf-8"))
         # Exercise the refusal on every host, including hosts without symlink
         # privileges. Actual resolved-path behavior is covered by the selector.
         original_is_symlink = Path.is_symlink
@@ -3662,14 +3662,14 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         before = {p: p.read_bytes() for p in self.src.iterdir()}
         with patch.object(Path, "is_symlink", is_symlink):
             self.assertEqual(self.run_ci(), 1)
-        self.assertIn("scratch escapes", (self.root / "summary.md").read_text())
+        self.assertIn("scratch escapes", (self.root / "summary.md").read_text(encoding="utf-8"))
         self.assertEqual({p: p.read_bytes() for p in self.src.iterdir()}, before)
 
     def test_ci_reports_unconfigured_sources_and_failure_does_not_validate_them(self):
         dormant = self.src / "DormantBackend.cpp"
-        dormant.write_text("optional source")
+        dormant.write_text("optional source", encoding="utf-8")
         self.assertEqual(self.run_ci(tracked=[self.a, dormant]), 0)
-        summary = (self.root / "summary.md").read_text()
+        summary = (self.root / "summary.md").read_text(encoding="utf-8")
         self.assertIn("gcc_unconfigured_sources", summary)
         self.assertIn("clang_unconfigured_sources", summary)
         self.assertIn("src/DormantBackend.cpp", summary)
@@ -3688,11 +3688,11 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                                                  "arguments": ["g++", "-DVARIANT_A"]},
                                                 {"file": "src/a.cpp", "directory": "/checkout",
                                                  "arguments": ["g++", "-DVARIANT_B"]}]}})
-        self.assertIn("&lt;tag&gt;&amp;name", summary.read_text())
-        self.assertNotIn("<tag>", summary.read_text())
+        self.assertIn("&lt;tag&gt;&amp;name", summary.read_text(encoding="utf-8"))
+        self.assertNotIn("<tag>", summary.read_text(encoding="utf-8"))
         self.assertEqual(json.loads(stream.getvalue())["file"], "src/<tag>&name\n.cpp")
-        self.assertEqual(summary.read_text().count("command_sha256"), 2)
-        self.assertNotIn("-DVARIANT", summary.read_text())
+        self.assertEqual(summary.read_text(encoding="utf-8").count("command_sha256"), 2)
+        self.assertNotIn("-DVARIANT", summary.read_text(encoding="utf-8"))
         logged = json.loads(stream.getvalue())["command_variants"]["gcc"]
         self.assertNotEqual(logged[0]["arguments"], logged[1]["arguments"])
         self.assertIn("-DVARIANT_A", stream.getvalue())
