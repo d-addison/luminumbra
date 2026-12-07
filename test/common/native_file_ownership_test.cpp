@@ -15,7 +15,9 @@
 #include <fstream>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #include <malloc.h>
@@ -232,6 +234,10 @@ using Luminumbra::Persistence::SavedInputFile;
 // while the fault is armed; OS probes do not allocate or open persistent files.
 template<typename Operation>
 void ExpectAllocationFailureClosesFiles(const Operation& operation) {
+    // MinGW's synchronization primitives can lazily retain process-lifetime
+    // event/semaphore handles. Initialize the operation's gates before counting
+    // handles; faulted calls must still return to this exact warmed baseline.
+    ASSERT_TRUE(operation());
     bool saw_open_failure = false;
     for (std::size_t ordinal = 0; ordinal < 256; ++ordinal) {
         bool succeeded = false;
@@ -261,6 +267,35 @@ void ExpectAllocationFailureClosesFiles(const Operation& operation) {
     FAIL() << "operation exceeded the allocation-position bound";
 }
 
+TEST(NativeFileOwnership, AllocationProbeSeparatesLazyResourcesFromOwnedFiles) {
+    const Luminumbra::TestSupport::ScopedTempFile temporary("lazy_resource", ".bin");
+    const auto& path = temporary.Path();
+    ASSERT_TRUE(static_cast<bool>(std::ofstream(path) << "unchanged"));
+    // Model a runtime's lazy synchronization resource on every platform. It
+    // outlives each operation, while the operation's own file must always close.
+    std::optional<Luminumbra::Filesystem::NativeFileOwner> lazy_resource;
+    const auto open_file = [&path] {
+#if defined(_WIN32)
+        return ::CreateFileW(path.c_str(),
+                             GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr,
+                             OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL,
+                             nullptr);
+#else
+        return ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
+    };
+    ExpectAllocationFailureClosesFiles([&] {
+        if (!lazy_resource)
+            lazy_resource.emplace(open_file());
+        Luminumbra::Filesystem::NativeFileOwner owned(open_file());
+        return static_cast<bool>(
+            std::make_shared<Luminumbra::Filesystem::NativeFileOwner>(std::move(owned)));
+    });
+}
+
 TEST(NativeFileOwnership, RetainedIdentityClosesOnAllocationFailure) {
     const Luminumbra::TestSupport::ScopedTempFile temporary("retained_identity", ".bin");
     const auto& path = temporary.Path();
@@ -276,6 +311,7 @@ TEST(NativeFileOwnership, RetainedIdentityLivesUntilLastSharedOwner) {
     const Luminumbra::TestSupport::ScopedTempFile temporary("retained_lifetime", ".bin");
     const auto& path = temporary.Path();
     ASSERT_TRUE(static_cast<bool>(std::ofstream(path) << "unchanged"));
+    { const SavedInputFile warm_publication_gate(path); }
     std::shared_ptr<const void> retained;
 #if defined(_WIN32)
     const auto baseline = HandleCount();
@@ -402,6 +438,9 @@ TEST(NativeFileOwnership, ReplayPairLockRefusesMissingOrNonDirectoryParent) {
 TEST(NativeFileOwnership, CrashReportClosesUnpublishedFileOnAllocationFailure) {
     const Luminumbra::TestSupport::ScopedTempFile temporary("report_lifetime", ".txt");
     const auto directory = temporary.Path().parent_path();
+    // Initialize the install mutex without publishing a process-lifetime report.
+    ASSERT_TRUE(static_cast<bool>(std::ofstream(temporary.Path()) << "not a directory"));
+    ASSERT_FALSE(luminumbra::crash::InstallCrashCapture(temporary.Path(), "lifetime_test"));
     // Fault the first allocation after open, so this test never publishes a
     // process-lifetime report handle. All files can be closed before cleanup.
 #if defined(_WIN32)

@@ -550,6 +550,11 @@ TEST(TemporalAuditSequence, CompletionManifestPreservesPlanOrderExactByteHashesA
         EXPECT_FALSE(failed.complete());
         EXPECT_TRUE(failed.completionManifest().empty());
         EXPECT_EQ(failed.next(plan.end_tick).action, Action::Refused);
+        if (target == directory.path / "absent" / "sequence.json") {
+            EXPECT_TRUE(failed.refusal().starts_with("sequence manifest publication failed: "));
+            EXPECT_GT(failed.refusal().size(),
+                      std::string_view("sequence manifest publication failed: ").size());
+        }
     }
     EXPECT_FALSE(std::filesystem::exists(directory.path / "absent"));
     EXPECT_FALSE(std::filesystem::exists(directory.path / "stale.json"));
@@ -572,7 +577,8 @@ TEST(TemporalAuditSequence, CompletionManifestPreservesPlanOrderExactByteHashesA
     EXPECT_FALSE(std::filesystem::exists(directory.path / "cancelled.json.tmp"));
 
     const auto manifest = directory.path / "sequence.json";
-    ASSERT_TRUE(sequence.publishCompletionManifest(directory.path / "." / "sequence.json"));
+    ASSERT_TRUE(sequence.publishCompletionManifest(directory.path / "." / "sequence.json"))
+        << sequence.refusal();
     EXPECT_TRUE(sequence.complete());
     EXPECT_FALSE(std::filesystem::exists(directory.path / "sequence.json.tmp"));
     std::ifstream input(manifest, std::ios::binary);
