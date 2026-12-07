@@ -2468,8 +2468,8 @@ TEST(RegionalEnergy, CachedOwnersTrackRemovalAndStillRequireCurrentRecordsAndAge
     ASSERT_TRUE(field.TickRegional(1, records, due, ages, result));
     EXPECT_EQ(field.page_count(), 1u);
     ages = result.ages;
-    ages.erase({0, 0});
-    records.erase({0, 0});
+    ages.erase(RegionKey{0, 0});
+    records.erase(RegionKey{0, 0});
     ASSERT_TRUE(field.TickRegional(2, records, {}, ages, result));
     EXPECT_TRUE(EnergyFieldStateTestAccess::Validated(field));
     const auto before = field.SerializeRegionalRecord();

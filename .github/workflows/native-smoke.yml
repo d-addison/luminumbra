@@ -124,7 +124,8 @@ jobs:
           python -I -B tools/ci/windows_runner_preflight.py --lane native
           $env:CCACHE_DIR = Join-Path $env:LOCALAPPDATA 'Luminumbra/ccache-msvc'
           $compilerLaunchers = @()
-          if ($env:CCACHE_DISABLE -ne '1') {
+          # This job does not stage ccache; use it only when the runner already provides it.
+          if ($env:CCACHE_DISABLE -ne '1' -and (Get-Command ccache -ErrorAction SilentlyContinue)) {
             $compilerLaunchers = @('-DCMAKE_C_COMPILER_LAUNCHER=ccache', '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache')
           }
           python -I -B tools/ci/rmlui_source.py init --root build/release

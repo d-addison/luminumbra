@@ -178,11 +178,11 @@ TEST(AuthorityContributor, CanonicalByteLimitIsExactAndOversizeCanRecover) {
     EXPECT_EQ(registry.SerializeCanonicalState().size(),
               P::AuthorityContributorRegistry::kMaxCanonicalBytes);
     contributor.bytes.push_back('x');
-    EXPECT_THROW(registry.SerializeCanonicalState(), std::length_error);
+    EXPECT_THROW((void)registry.SerializeCanonicalState(), std::length_error);
     EXPECT_THROW(WorldHash(registry), std::length_error);
     contributor.bytes.assign(P::AuthorityContributorRegistry::kMaxCanonicalBytes + 1, 'x');
-    EXPECT_THROW(contributor.ComputeHash(), std::length_error);
-    EXPECT_THROW(registry.SerializeCanonicalState(), std::length_error);
+    EXPECT_THROW((void)contributor.ComputeHash(), std::length_error);
+    EXPECT_THROW((void)registry.SerializeCanonicalState(), std::length_error);
     contributor.bytes.clear();
     EXPECT_EQ(WorldHash(registry), "76950c71eb8bf95e");
 }
@@ -195,14 +195,14 @@ TEST(AuthorityContributor, AggregateSizeLimitIncludesEveryRecord) {
     ASSERT_TRUE(registry.Register(second));
     first.bytes.assign(P::AuthorityContributorRegistry::kMaxCanonicalBytes / 2, 'x');
     second.bytes.assign(P::AuthorityContributorRegistry::kMaxCanonicalBytes / 2, 'y');
-    EXPECT_THROW(registry.SerializeCanonicalState(), std::length_error);
+    EXPECT_THROW((void)registry.SerializeCanonicalState(), std::length_error);
     second.bytes.clear();
     EXPECT_FALSE(registry.SerializeCanonicalState().empty());
     first.bytes.assign(P::AuthorityContributorRegistry::kMaxCanonicalBytes - 51, 'x');
     EXPECT_EQ(registry.SerializeCanonicalState().size(),
               P::AuthorityContributorRegistry::kMaxCanonicalBytes);
     second.bytes = "y";
-    EXPECT_THROW(registry.SerializeCanonicalState(), std::length_error);
+    EXPECT_THROW((void)registry.SerializeCanonicalState(), std::length_error);
 }
 
 using ClockAdapter = Luminumbra::Game::WorldClockAuthorityAdapter;

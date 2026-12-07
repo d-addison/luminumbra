@@ -51,7 +51,7 @@ CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
 Json FindCheck(const CaptureVerdict& verdict, std::string_view id) {
     const auto report = Json::parse(verdict.evaluate().json);
     for (const auto& check : report.at("checks")) {
-        if (check.at("id") == id) {
+        if (check.at("id").get<std::string>() == id) {
             return check;
         }
     }
