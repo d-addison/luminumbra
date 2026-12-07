@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from itertools import product
+from concurrent.futures import Future
 import contextlib
 import io
 import json
@@ -238,7 +239,7 @@ class PathGateTests(unittest.TestCase):
                 "--head-repository", "owner/repo", "--output", str(output),
             ]):
                 self.assertEqual(gate.main(), 0)
-            self.assertEqual(output.read_text(), "needs_server_perf=false\n")
+            self.assertEqual(output.read_text(encoding="utf-8"), "needs_server_perf=false\n")
 
     def test_server_performance_moves_and_deletions_keep_measurements_enabled(self):
         for paths in (["docs/new.md", "src/luminumbra_common/world/deleted.cpp"],
@@ -251,7 +252,7 @@ class PathGateTests(unittest.TestCase):
                     ROOT, "pull_request", "base", "head", "owner/repo", "owner/repo", "devel"))
 
     def test_server_performance_workflow_bootstrap_uses_base_and_validates_outputs(self):
-        workflow = (ROOT / ".github/workflows/performance.yml").read_text()
+        workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         script = run_block(workflow, "Classify server performance paths")
         for content, failed, missing, sensitive, expected in (
                 ("needs_server_perf=false\n", False, False, False, "false"),
@@ -270,12 +271,12 @@ class PathGateTests(unittest.TestCase):
                     "import os, sys\nfrom pathlib import Path\n"
                     "assert sys.argv[1:] == ['classify-performance', '--root', os.environ['GITHUB_WORKSPACE']]\n"
                     + ("raise SystemExit(1)\n" if failed else
-                       "Path(os.environ['GITHUB_OUTPUT']).write_text(" + repr(content) + ")\n"))
+                       "Path(os.environ['GITHUB_OUTPUT']).write_text(" + repr(content) + ", encoding='utf-8')\n"), encoding="utf-8")
                 head = root / "tools/ci/ci_paths.py"
                 head.parent.mkdir(parents=True)
                 marker = root / "head-executed"
-                head.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
-                (root / "classified-perf-paths.txt").write_text("needs_server_perf=false\n")
+                head.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n", encoding="utf-8")
+                (root / "classified-perf-paths.txt").write_text("needs_server_perf=false\n", encoding="utf-8")
                 output = root / "output"
                 fixtures = (
                     'git() { case "$1" in\n'
@@ -294,10 +295,10 @@ class PathGateTests(unittest.TestCase):
                                         env=env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(marker.exists())
-                self.assertEqual(output.read_text(), f"needs_server_perf={expected}\n")
+                self.assertEqual(output.read_text(encoding="utf-8"), f"needs_server_perf={expected}\n")
 
     def test_paired_performance_job_routes_prs_and_preserves_pushes_and_caps(self):
-        workflow = (ROOT / ".github/workflows/performance.yml").read_text()
+        workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         job = workflow.split("  server-smoke-comparison:\n", 1)[1].split("\n  qualification-capture:", 1)[0]
         expression = " ".join(job.split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0].split())
         self.assertIn("name: Server smoke observation / base versus head\n", job)
@@ -466,11 +467,12 @@ class PathGateTests(unittest.TestCase):
                     )
                     base = root / "base.py"
                     base.write_text(
-                        "import os, sys\n"
-                        "assert sys.argv[1:] == ['classify', '--root', os.environ['GITHUB_WORKSPACE']]\n"
-                        "if os.environ['FAKE_FAILED'] == 'true': raise SystemExit(1)\n"
-                        "with open(os.environ['GITHUB_OUTPUT'], 'a') as f:\n"
-                        "    f.write('needs_cpp=false\\nneeds_python=true\\n')\n", encoding="utf-8"
+                        """import os, sys
+assert sys.argv[1:] == ['classify', '--root', os.environ['GITHUB_WORKSPACE']]
+if os.environ['FAKE_FAILED'] == 'true': raise SystemExit(1)
+with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
+    f.write('needs_cpp=false\\nneeds_python=true\\n')
+""", encoding="utf-8"
                     )
                     # A PR tries to exempt itself; executing it would leave a marker.
                     head = root / "tools/ci/ci_paths.py"
@@ -567,7 +569,8 @@ class PathGateTests(unittest.TestCase):
         self.assertIn("python3-numpy python3-pil python3-jsonschema", lane)
         self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests\n", lane)
         self.assertNotIn("standalone Python", jobs["linux"])
-        self.assertIn("    timeout-minutes: 60\n", jobs["linux"])
+        self.assertIn("    timeout-minutes: ${{ github.event_name == 'pull_request' && "
+                      "github.base_ref == 'main' && 120 || 60 }}\n", jobs["linux"])
         aggregate = jobs["linux-result"]
         self.assertIn("    needs: [changes, linux, python-contracts]\n", aggregate)
         refusal = aggregate.split("      - name: Reject invalid dependencies\n", 1)[1].split(
@@ -826,7 +829,7 @@ class PathGateTests(unittest.TestCase):
                 "--repository", "owner/repo", "--head-repository", "owner/repo", "--output", str(output),
             ]):
                 self.assertEqual(gate.main(), 0)
-            self.assertIn("needs_heavy=false\n", output.read_text())
+            self.assertIn("needs_heavy=false\n", output.read_text(encoding="utf-8"))
 
     def test_unavailable_or_empty_diff_fails_open(self):
         for error in (OSError("missing git"), subprocess.CalledProcessError(1, "git")):
@@ -1163,15 +1166,16 @@ class PythonTestsRunnerTests(unittest.TestCase):
         # Each script creates its own marker, then waits for the other's. Both can
         # only finish when the two run at the same time.
         template = (
-            "import pathlib, sys, time\n"
-            "root = pathlib.Path(__file__).parent\n"
-            "(root / '{me}.up').write_text('x')\n"
-            "deadline = time.monotonic() + 30\n"
-            "while not (root / '{other}.up').exists():\n"
-            "    if time.monotonic() > deadline:\n"
-            "        print('{me} never saw {other}'); sys.exit(1)\n"
-            "    time.sleep(0.02)\n"
-            "print('{me} saw {other}')\n"
+            """import pathlib, sys, time
+root = pathlib.Path(__file__).parent
+(root / '{me}.up').write_text('x', encoding="utf-8")
+deadline = time.monotonic() + 30
+while not (root / '{other}.up').exists():
+    if time.monotonic() > deadline:
+        print('{me} never saw {other}'); sys.exit(1)
+    time.sleep(0.02)
+print('{me} saw {other}')
+"""
         )
         return [self.script("test_a.py", template.format(me="a", other="b")),
                 self.script("test_b.py", template.format(me="b", other="a"))]
@@ -1272,7 +1276,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
 
     def test_jobs_one_keeps_serial_order(self):
         log = self.root / "order.log"
-        body = "import pathlib\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        body = 'import pathlib\npathlib.Path(r\'{log}\').open(\'a\', encoding="utf-8").write(\'{name}\\n\')\n'
         names = ["test_c.py", "test_a.py", "test_b.py"]
         commands = [self.script(name, body.format(log=log, name=name)) for name in names]
         for extra in ((), ("--jobs", "1")):
@@ -1280,13 +1284,13 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 log.unlink(missing_ok=True)
                 code, out, err = self.run_lane(commands, *extra)
                 self.assertEqual(code, 0, out + err)
-                self.assertEqual(log.read_text().split(), names)
+                self.assertEqual(log.read_text(encoding="utf-8").split(), names)
                 running = [line for line in out.splitlines() if line.startswith("Running:")]
                 self.assertEqual(running, [f"Running: {name}" for name in names])
 
     def test_serial_only_commands_run_after_parallel_batch(self):
         log = self.root / "order.log"
-        body = "import pathlib, time\ntime.sleep({delay})\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        body = 'import pathlib, time\ntime.sleep({delay})\npathlib.Path(r\'{log}\').open(\'a\', encoding="utf-8").write(\'{name}\\n\')\n'
         commands = [self.script("test_first.py", body.format(log=log, name="first", delay=0.3)),
                     self.script("test_solo.py", body.format(log=log, name="solo", delay=0.0)),
                     self.script("test_last.py", body.format(log=log, name="last", delay=0.0))]
@@ -1295,7 +1299,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = gate.run_python_tests(self.root, commands, 3, serial_only=gate.PYTHON_TESTS_SERIAL_ONLY)
         self.assertEqual(code, 0, out.getvalue() + err.getvalue())
-        self.assertEqual(log.read_text().split()[-1], "solo")
+        self.assertEqual(log.read_text(encoding="utf-8").split()[-1], "solo")
 
     def run_interrupted_lane(self, names, serial_only=(), stubborn=(), jobs=2):
         """Run a fake lane whose first batch is interrupted once the first `jobs` tests are active."""
@@ -1372,6 +1376,73 @@ class PythonTestsRunnerTests(unittest.TestCase):
         self.assertEqual(code, 130)
         self.assertIn("Finished: a: ok", out.getvalue())
         self.assertNotIn("Slowest python test files", out.getvalue())
+
+    def test_interrupt_reports_unreported_results_once_and_omits_cancelled_tests(self):
+        completed = [Future(), Future(), Future(), Future()]
+        completed[0].set_result((0, "already reported\n", 0.1))
+        completed[1].set_exception(OSError("reader failed"))
+        completed[2].set_result((130, "cleanup output\n", 0.2))
+        completed[3].cancel()
+
+        def interrupt_after_first(futures):
+            yield completed[0]
+            raise KeyboardInterrupt
+
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                patch.object(gate, "as_completed", interrupt_after_first), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            executor.return_value.submit.side_effect = completed
+            code = gate.run_python_tests(self.root, [("done",), ("broken",), ("active",), ("queued",)], 2)
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue().count("already reported"), 1)
+        self.assertEqual(out.getvalue().count("cleanup output"), 1)
+        self.assertIn("OSError: reader failed", out.getvalue())
+        self.assertNotIn("queued", out.getvalue())
+
+    def test_second_interrupt_during_stop_still_reports_pending_output(self):
+        future = Future()
+        future.set_result((130, "cleanup output\n", 0.1))
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                patch.object(gate, "as_completed", side_effect=KeyboardInterrupt), \
+                patch.object(gate.ActiveProcesses, "stop", side_effect=[KeyboardInterrupt, None]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            executor.return_value.submit.return_value = future
+            gate.run_python_tests(self.root, [("active",)], 2)
+        self.assertIn("cleanup output", out.getvalue())
+
+    def test_interrupt_during_submission_retains_already_submitted_output(self):
+        future = Future()
+        future.set_result((0, "submitted output\n", 0.1))
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            executor.return_value.submit.side_effect = [future, KeyboardInterrupt]
+            code = gate.run_python_tests(self.root, [("submitted",), ("unsubmitted",)], 2)
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue().count("submitted output"), 1)
+        self.assertNotIn("unsubmitted", out.getvalue())
+
+    def test_interrupt_while_retrieving_result_retains_its_output(self):
+        future = Mock()
+        future.cancelled.return_value = False
+        future.result.side_effect = [KeyboardInterrupt, (0, "completed output\n", 0.1)]
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                patch.object(gate, "as_completed", return_value=[future]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            executor.return_value.submit.return_value = future
+            code = gate.run_python_tests(self.root, [("completed",)], 2)
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue().count("completed output"), 1)
+
+    def test_empty_parallel_lane_has_no_output_blocks(self):
+        code, out, err = self.run_lane([], "--jobs", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("Running:", out)
+        self.assertIn("0 files", out)
 
     def test_process_registered_after_interrupt_is_terminated_and_refused(self):
         processes = gate.ActiveProcesses()
@@ -1579,13 +1650,140 @@ class PythonTestsRunnerTests(unittest.TestCase):
             yield  # pragma: no cover - makes this a generator like as_completed
         return interrupting_as_completed
 
-    def run_real_interrupted_lane(self, commands, markers, jobs=2):
+    def run_real_interrupted_lane(self, commands, markers, jobs=2, serial_only=()):
         out, err = io.StringIO(), io.StringIO()
         begin = time.monotonic()
-        with patch.object(gate, "as_completed", self.interrupt_once_started(markers)), \
+        interrupt = self.interrupt_once_started(markers)
+        interrupted = False
+        original_wait = subprocess.Popen.wait
+
+        def completions(futures):
+            nonlocal interrupted
+            if futures and not interrupted:
+                interrupted = True
+                yield from interrupt(futures)
+
+        def wait(process, *args, **kwargs):
+            # Also interrupt the old main-thread tail path, so the detector fails
+            # on that implementation rather than waiting for the child to time out.
+            if serial_only and threading.current_thread() is threading.main_thread() and not interrupted:
+                next(completions([process]))
+            return original_wait(process, *args, **kwargs)
+
+        with patch.object(gate, "as_completed", completions), \
+                patch.object(subprocess.Popen, "wait", wait), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = gate.run_python_tests(self.root, commands, jobs)
+            code = gate.run_python_tests(self.root, commands, jobs, serial_only)
         return code, time.monotonic() - begin, out.getvalue(), err.getvalue()
+
+    def test_interrupted_lane_reports_real_child_cleanup_output(self):
+        # Both buffered entry points must report the bytes written during graceful
+        # shutdown, including an unflushed final fragment and merged stderr.
+        for tail in (False, True):
+            with self.subTest(tail=tail):
+                marker = f"cleanup-{tail}.ready"
+                command = self.script(f"test_cleanup_{tail}.py", (
+                    "import pathlib, sys, time\n"
+                    "try:\n"
+                    "    print('before interrupt', flush=True)\n"
+                    f"    pathlib.Path({marker!r}).write_text('ready', encoding='utf-8')\n"
+                    "    time.sleep(30)\n"
+                    "finally:\n"
+                    "    print('finally ran', file=sys.stderr, flush=True)\n"
+                    "    sys.stdout.write('final fragment')\n"
+                ))
+                code, elapsed, out, err = self.run_real_interrupted_lane(
+                    [command], [marker], serial_only=(command,) if tail else ())
+                self.assertEqual(code, 130, out + err)
+                self.assertEqual(out.count("finally ran"), 1, out + err)
+                self.assertEqual(out.count("before interrupt"), 1, out + err)
+                self.assertEqual(out.count("final fragment"), 1, out + err)
+                self.assertEqual(out.count(f"Finished: {command[0]}:"), 1, out + err)
+                self.assertLess(elapsed, 15.0, "output draining hung the interrupted lane")
+
+    def test_late_registration_preserves_real_child_output(self):
+        for payload in (b"", b"startup\xff\xe2\x82"):
+            with self.subTest(payload=payload):
+                command = self.script("test_late_output.py", f"import os\nos.write(1, {payload!r})\n")
+                processes = gate.ActiveProcesses()
+                processes.stop()
+                start = gate._start_python_test
+
+                def finished_child(root, command):
+                    child = start(root, command)
+                    self.addCleanup(self.reap_child, child)
+                    child.wait(timeout=10)
+                    return child
+
+                with patch.object(gate, "_start_python_test", finished_child):
+                    code, output, _ = gate._run_python_test_buffered(self.root, command, processes)
+                self.assertEqual(code, 0)
+                self.assertEqual(output, payload.decode("utf-8", errors="replace"))
+
+    def test_interrupted_stubborn_child_reports_output_within_deadline(self):
+        command = self.script("test_stubborn_output.py", (
+            "import os, pathlib, signal, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "if hasattr(signal, 'SIGBREAK'): signal.signal(signal.SIGBREAK, signal.SIG_IGN)\n"
+            "os.write(1, b'output before forced stop\\xff' + b'x' * 100)\n"
+            "pathlib.Path('stubborn.ready').write_text('ready', encoding='utf-8')\n"
+            "time.sleep(30)\n"
+        ))
+        stop = gate.ActiveProcesses.stop
+
+        def immediate_stop(processes):
+            stop(processes, grace=0.0)
+
+        with patch.object(gate.ActiveProcesses, "stop", immediate_stop), \
+                patch.object(gate, "MAX_BUFFERED_OUTPUT_BYTES", 64):
+            code, elapsed, out, err = self.run_real_interrupted_lane([command], ["stubborn.ready"])
+        self.assertEqual(code, 130, out + err)
+        self.assertIn("output before forced stop\ufffd", out)
+        self.assertIn("buffer limit reached", out)
+        self.assertLess(elapsed, 15.0, "a child ignoring interrupts hung output collection")
+
+    def test_wait_deadlines_preserve_output_and_running_process_ownership(self):
+        for stopping, refused, expires in ((False, False, False), (True, False, False),
+                                           (True, False, True), (True, True, True)):
+            with self.subTest(stopping=stopping, refused=refused, expires=expires):
+                code = None if expires else 0
+                child = Mock(returncode=code, stdout=io.BytesIO(b"retained output"), _ci_start_error="")
+                child.poll.return_value = code
+                timeout = subprocess.TimeoutExpired("test.py", gate.REAP_SECONDS)
+                child.wait.side_effect = [timeout, timeout if expires else 0]
+                processes = Mock(spec=gate.ActiveProcesses, stopping=stopping)
+                if refused:
+                    processes.register.side_effect = gate.LaneInterrupted
+                with patch.object(gate, "_start_python_test", return_value=child), \
+                        patch.object(gate, "_stop_tree"):
+                    result, output, _ = gate._run_python_test_buffered(self.root, ("test.py",), processes)
+                self.assertEqual(result, 130 if expires else 0)
+                self.assertEqual(output, "retained output")
+                if refused:
+                    child.wait.assert_not_called()
+                else:
+                    waits = [call.kwargs["timeout"] for call in child.wait.call_args_list]
+                    self.assertEqual(waits, [0.1, gate.INTERRUPT_GRACE_SECONDS +
+                                            gate.TERMINATE_GRACE_SECONDS + gate.REAP_SECONDS
+                                            if stopping else 0.1])
+                if expires:
+                    processes.release.assert_not_called()
+                else:
+                    processes.release.assert_called_once_with(child)
+
+    def test_windows_taskkill_fallback_has_a_deadline(self):
+        for force in (False, True):
+            for error in (None, OSError("denied"), ValueError("closed"),
+                          subprocess.TimeoutExpired("taskkill", gate.REAP_SECONDS)):
+                with self.subTest(force=force, error=error), \
+                        patch.object(gate.os, "name", "nt"), \
+                        patch.object(gate.subprocess, "run", side_effect=error) as run:
+                    child = Mock(pid=123, _ci_job=None)
+                    gate._stop_tree(child, force)
+                self.assertEqual(run.call_args.kwargs["timeout"], gate.REAP_SECONDS)
+                self.assertEqual(run.call_args.args[0], ["taskkill", "/PID", "123", "/T"] +
+                                 (["/F"] if force else []))
 
     def kill_leftovers(self, *names):
         """Clean up after a broken run, so a red test does not leave writers behind."""
@@ -1707,8 +1905,11 @@ class PythonTestsRunnerTests(unittest.TestCase):
     @POSIX_ONLY
     def test_abandoned_pipe_reports_both_truncation_reasons(self):
         self.assert_abandoned_buffer(64)
+        self.assert_abandoned_buffer(64, interrupted=True)
 
-    def assert_abandoned_buffer(self, limit):
+    def assert_abandoned_buffer(self, limit, interrupted=False):
+        (self.root / "writer.ready").unlink(missing_ok=True)
+        (self.root / "leader.ready").unlink(missing_ok=True)
         command = self.script("test_writing_escapee.py", (
             "import pathlib, subprocess, sys, time\n"
             "body = ('import os,pathlib,time\\nos.write(1, b\"x\" * 128)\\n'\n"
@@ -1720,25 +1921,39 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "deadline = time.monotonic() + 5\n"
             "while not pathlib.Path('writer.ready').exists():\n"
             "    if time.monotonic() >= deadline: raise RuntimeError('writer never ready')\n"
-            "    time.sleep(.01)\n"))
+            "    time.sleep(.01)\n"
+            "pathlib.Path('leader.ready').write_text('ready', encoding='utf-8')\n" +
+            ("time.sleep(30)\n" if interrupted else "")))
         self.addCleanup(self.kill_leftovers, "writer.pid")
         captured = []
+        drained = threading.Event()
         original = gate._drain
 
         def spy(*args, **kwargs):
             captured.append(args[1])
-            return original(*args, **kwargs)
+            try:
+                return original(*args, **kwargs)
+            finally:
+                drained.set()
 
         with patch.object(gate, "_drain", spy), patch.object(gate, "PIPE_DRAIN_SECONDS", 0.1), \
+                patch.object(gate, "INTERRUPT_DRAIN_SECONDS", 0.1), \
                 patch.object(gate, "PIPE_ABANDON_SECONDS", 0.1), \
                 patch.object(gate, "MAX_BUFFERED_OUTPUT_BYTES", limit, create=True):
-            code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
-        self.assertEqual(code, 0, out)
+            if interrupted:
+                code, elapsed, out, err = self.run_real_interrupted_lane([command], ["leader.ready"])
+                self.assertEqual(code, 130, out + err)
+                self.assertLess(elapsed, 15.0)
+            else:
+                code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
+                self.assertEqual(code, 0, out)
         self.assertIn("kept the pipe open", out)
         self.assertEqual("buffer limit reached" in out, limit == 64)
         size = sum(map(len, captured[0]))
         time.sleep(0.5)
         self.assertEqual(sum(map(len, captured[0])), size)
+        self.kill_leftovers("writer.pid")
+        self.assertTrue(drained.wait(10), "fixture reader survived its final writer")
 
     def test_buffer_limit_preserves_exit_code(self):
         command = self.script("test_large_output.py", "print('x' * 20000)\nraise SystemExit(3)\n")
