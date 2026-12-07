@@ -1802,7 +1802,7 @@ esac
             result = subprocess.run(["bash", "--noprofile", "--norc", script.as_posix()], cwd=root, env=step_env,
                                     capture_output=True, text=True, check=False, timeout=15)
             stderr += result.stderr
-            fields = dict(line.split("=", 1) for line in step_output.read_text().splitlines() if "=" in line)
+            fields = dict(line.split("=", 1) for line in step_output.read_text(encoding="utf-8").splitlines() if "=" in line)
             if step_id == "state":
                 state_output = fields
             elif step_id == "build":

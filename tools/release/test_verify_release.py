@@ -1531,7 +1531,7 @@ class ResolveReleaseTargetTests(unittest.TestCase):
         self.runner.pages.insert(0, {"jobs": [{"name": "decide", "conclusion": "success"}]})
         self.runner.run_data = {"conclusion": "success", "created_at": "2026-01-02T03:04:04Z"}
         self.invoke("--release-cut-run", "123")
-        self.assertIn(f"commit={COMMIT}", self.output.read_text())
+        self.assertIn(f"commit={COMMIT}", self.output.read_text(encoding="utf-8"))
 
     def test_noop_never_queries_releases_or_source_runs(self):
         for pages in ([{"jobs": []}], [{"jobs": [{"name": "publish", "conclusion": "skipped"}]}],
@@ -1580,7 +1580,7 @@ class ResolveReleaseTargetTests(unittest.TestCase):
                 self.runner.runs = {"workflow_dispatch": [], "push": []}
                 self.runner.runs[event] = [{"headSha": COMMIT}]
                 self.invoke("--tag", TAG)
-                self.assertIn(f"commit={COMMIT}", self.output.read_text())
+                self.assertIn(f"commit={COMMIT}", self.output.read_text(encoding="utf-8"))
                 self.output.unlink()
 
     def test_missing_source_run_fails_in_both_modes_with_operator_remedy(self):
@@ -1591,7 +1591,7 @@ class ResolveReleaseTargetTests(unittest.TestCase):
 
     def test_prerelease_tag_is_accepted(self):
         self.invoke("--tag", "v0.3.2-rc.1", "--expected-commit", COMMIT)
-        self.assertIn("tag=v0.3.2-rc.1", self.output.read_text())
+        self.assertIn("tag=v0.3.2-rc.1", self.output.read_text(encoding="utf-8"))
 
     def test_lookup_errors_deadlines_partial_and_non_json_fail_without_outputs(self):
         for failure in ((1, "", "unreadable"), (124, "", "command timed out"),
