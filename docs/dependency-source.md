@@ -48,8 +48,9 @@ reparse paths, path escapes and Windows short-name aliases are ineligible.
 
 `RmlUiSourceScriptContract` exercises publication and read-only repetition against
 the full vendor input. The separately registered `RmlUiSourceFixture_*` cases
-check file and Git refusals; `RmlUiSourceCommandContract` checks workspace and
-command refusals. Offline authors may
+check file and Git refusals; `RmlUiSourceCommandContract` and its eleven numbered
+partitions check workspace and command refusals with exhaustive, disjoint coverage.
+Offline authors may
 provide an immutable pristine archive extraction directly under their private
 `TMPDIR` through `LUMINUMBRA_RMLUI_TEST_SOURCE`; this is a test input only. The
 tests temporarily move that input and restore it afterward. Otherwise the suite
