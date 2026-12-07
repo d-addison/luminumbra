@@ -807,12 +807,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 13u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 14u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 8; ++mutation) {
+    for (unsigned mutation = 0; mutation < 9; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -842,10 +842,15 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "b371f110a92c82ef";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 11;
-        } else {
+        } else if (mutation == 7) {
             changed.header.system_config_identity = "8f3c209a22e1ba6c";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 12;
+        } else {
+            // Revision 13 predates the canonical MSVC terrain arithmetic.
+            changed.header.system_config_identity = "d927d41f80a63381";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 13;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

@@ -16,17 +16,15 @@ class FS_T<FastNoise::Simplex, FS> : public virtual FastNoise::Simplex, public F
 
         float32v x0;
         float32v y0;
-#if defined( _MSC_VER )
         if constexpr( FS::SIMD_Level == FastSIMD::Level_AVX2 )
         {
-            // MSVC 19.51 contracts this AVX2 arithmetic; 19.50 does not.
-            // Preserve the established MSVC height contract explicitly.
+            // Spell out the reference AVX2 contraction instead of allowing each
+            // compiler's fast-math optimizer to select its own rounding.
             const float32v skew_sum = x + y;
             x0 = FS_Floor_f32( FS_FMulAdd_f32( float32v( F2 ), skew_sum, x ) );
             y0 = FS_Floor_f32( FS_FMulAdd_f32( float32v( F2 ), skew_sum, y ) );
         }
         else
-#endif
         {
             float32v f = float32v( F2 ) * (x + y);
             x0 = FS_Floor_f32( x + f );
@@ -36,15 +34,15 @@ class FS_T<FastNoise::Simplex, FS> : public virtual FastNoise::Simplex, public F
         int32v i = FS_Convertf32_i32( x0 ) * int32v( FnPrimes::X );
         int32v j = FS_Convertf32_i32( y0 ) * int32v( FnPrimes::Y );
 
-#if defined( _MSC_VER )
         if constexpr( FS::SIMD_Level == FastSIMD::Level_AVX2 )
         {
             const float32v cell_sum = x0 + y0;
-            x0 = x - FS_FNMulAdd_f32( float32v( G2 ), cell_sum, x0 );
-            y0 = y - FS_FNMulAdd_f32( float32v( G2 ), cell_sum, y0 );
+            // Subtract the integer cell first, then fuse the unskew. Subtracting
+            // a fused (cell - unskew) rounds differently at fine lattice points.
+            x0 = FS_FMulAdd_f32( float32v( G2 ), cell_sum, x - x0 );
+            y0 = FS_FMulAdd_f32( float32v( G2 ), cell_sum, y - y0 );
         }
         else
-#endif
         {
             float32v g = float32v( G2 ) * (x0 + y0);
             x0 = x - (x0 - g);
@@ -54,8 +52,21 @@ class FS_T<FastNoise::Simplex, FS> : public virtual FastNoise::Simplex, public F
         mask32v i1 = x0 > y0;
         //mask32v j1 = ~i1; //NMasked funcs
 
-        float32v x1 = FS_MaskedSub_f32( x0, float32v( 1.f ), i1 ) + float32v( G2 );
-        float32v y1 = FS_NMaskedSub_f32( y0, float32v( 1.f ), i1 ) + float32v( G2 );
+        float32v x1;
+        float32v y1;
+        if constexpr( FS::SIMD_Level == FastSIMD::Level_AVX2 )
+        {
+            // The reference middle corner is (G2 - mask) + local.
+            // An explicit FMA with one preserves that addition's rounding and
+            // prevents fast-math from moving the subtraction across it.
+            x1 = FS_FMulAdd_f32( float32v( 1 ), FS_MaskedSub_f32( float32v( G2 ), float32v( 1 ), i1 ), x0 );
+            y1 = FS_FMulAdd_f32( float32v( 1 ), FS_NMaskedSub_f32( float32v( G2 ), float32v( 1 ), i1 ), y0 );
+        }
+        else
+        {
+            x1 = FS_MaskedSub_f32( x0, float32v( 1.f ), i1 ) + float32v( G2 );
+            y1 = FS_NMaskedSub_f32( y0, float32v( 1.f ), i1 ) + float32v( G2 );
+        }
 
         float32v x2 = x0 + float32v( G2 * 2 - 1 );
         float32v y2 = y0 + float32v( G2 * 2 - 1 );
