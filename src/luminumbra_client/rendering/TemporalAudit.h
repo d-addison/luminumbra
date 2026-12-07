@@ -203,7 +203,8 @@ private:
     TemporalSequenceBudget budget_;
     TemporalSequenceAction stage_ = TemporalSequenceAction::Refused;
     std::optional<TemporalSequenceStep> pending_;
-    std::string_view refusal_;
+    // Owned: refusals may be built at runtime (publication failures carry their exception text).
+    std::string refusal_;
     std::uint64_t current_tick_ = 0;
     std::uint64_t phase_60_ = 0; // elapsed tick numerator; denominator is 60
     std::uint64_t next_phase_60_ = 0;

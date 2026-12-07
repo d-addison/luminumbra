@@ -2905,16 +2905,17 @@ TEST_F(ReplayStreamTest, OpenRefusalsNameTheFailingStepAndStayBounded) {
 TEST_F(ReplayStreamTest, FixtureRootIsExclusivelyReservedAndOutlivesItsRecorders) {
     const auto root = ReplayTempDir();
     ASSERT_TRUE(fs::is_directory(root));
-    EXPECT_EQ(root.parent_path(), fs::temp_directory_path());
+    EXPECT_EQ(fs::canonical(root.parent_path()), fs::canonical(fs::temp_directory_path()));
+    EXPECT_EQ(fs::canonical(root.parent_path()), fs::canonical(fs::temp_directory_path() / ""));
     EXPECT_EQ(root.filename().string().find("replay_"), 0u) << root;
-    EXPECT_EQ(fs::path(m_path).parent_path(), root);
+    EXPECT_EQ(fs::canonical(fs::path(m_path).parent_path()), fs::canonical(root));
     // The name is already reserved, so exclusive creation cannot take it over.
     std::error_code error;
     EXPECT_FALSE(fs::create_directory(root, error));
     EXPECT_FALSE(error) << error.message();
     {
         const Luminumbra::TestSupport::ScopedTempFile other("replay_", ".unused");
-        EXPECT_NE(other.Path().parent_path(), root);
+        EXPECT_NE(fs::canonical(other.Path().parent_path()), fs::canonical(root));
         EXPECT_TRUE(fs::is_directory(other.Path().parent_path()));
     }
     const auto working_directories = [&root] {
