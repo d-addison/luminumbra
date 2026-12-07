@@ -58,6 +58,8 @@ class FirstPartyExceptionsTests(unittest.TestCase):
         blocks = re.findall(r'if\(MSVC\)\s*(.*?)\s*endif\(\)', source, re.DOTALL)
         expected = {'common/GameSessionHeadlessWorld_test.cpp',
                     'common/RegionConsumerGate_test.cpp',
+                    'persistence/world_open_refusal_test.cpp',
+                    'persistence/world_save_service_test.cpp',
                     'rendering/render_smoke_test.cpp'}
         protected = set()
         for block in blocks:

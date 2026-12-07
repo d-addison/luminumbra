@@ -11985,6 +11985,8 @@ TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
     // A damaged entry is rejected by its checksum, discarded, and rebuilt from source.
     {
         auto damaged = original;
+        // GCC's array-bounds analysis needs the non-empty entry proven before back().
+        ASSERT_FALSE(damaged.empty());
         damaged.back() ^= 0x5a;
         ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
         Luminumbra::Rendering::Shader fallback(vertex.c_str(), fragment.c_str());
@@ -12168,6 +12170,8 @@ TEST(RenderSmokeTest, ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabl
     // A damaged entry is rejected by its checksum and rebuilt from source.
     {
         auto damaged = original;
+        // GCC's array-bounds analysis needs the non-empty entry proven before back().
+        ASSERT_FALSE(damaged.empty());
         damaged.back() ^= 0x5a;
         ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
         EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
@@ -15609,7 +15613,7 @@ TEST(RenderSmokeTest, TimedScenarioPublicHookPublishesSiblingBundlesAndKeepsLega
     Luminumbra::Systems::SHIELD_WorldSystem world(
         nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
     entt::registry registry;
-    auto camera = std::make_unique<Camera>(glm::vec3(8, 12, 8), glm::vec3(0, 1, 0), -90, -89);
+    auto camera = std::make_unique<Camera>(glm::vec3(8, 12, 8), glm::vec3(0, 1, 0), -90.0f, -89.0f);
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
     auto session = std::make_unique<Luminumbra::world::GameSession>();
@@ -15753,7 +15757,7 @@ TEST(RenderSmokeTest, TimedScenarioLegacyWaterCoverageRequiresCurrentEvidenceOnl
     Luminumbra::Systems::SHIELD_WorldSystem world(
         nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
     entt::registry registry;
-    auto camera = std::make_unique<Camera>(glm::vec3(8, 12, 8), glm::vec3(0, 1, 0), -90, -89);
+    auto camera = std::make_unique<Camera>(glm::vec3(8, 12, 8), glm::vec3(0, 1, 0), -90.0f, -89.0f);
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
     auto session = std::make_unique<Luminumbra::world::GameSession>();

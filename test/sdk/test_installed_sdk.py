@@ -22,9 +22,16 @@ PACKAGE_FILES = {
 }
 
 
-def run(*args, cwd):
+def run(*args, cwd, timeout=15):
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True,
-                          timeout=15)
+                          timeout=timeout)
+
+
+def portable_dir(root, name):
+    """Windows drops a trailing space or dot from a directory name, so refuse one."""
+    if not name or name != name.rstrip(" ."):
+        raise ValueError(f"directory name {name!r} is not portable to Windows")
+    return root / name
 
 
 def copy_fixture_source(root):
@@ -169,7 +176,7 @@ class EngineVersionContract(unittest.TestCase):
                 (source / "VERSION").write_text(version, encoding="utf-8")
                 for entry in (".", "tools/sdk"):
                     with self.subTest(version=version, entry=entry):
-                        build = root / f"build {index} {Path(entry).name}"
+                        build = portable_dir(root, f"build {index} {Path(entry).name or 'root'}")
                         result = subprocess.run(
                             ["cmake", "-S", str(source / entry), "-B", str(build)],
                             cwd=root, capture_output=True, text=True, timeout=15)
@@ -225,8 +232,10 @@ class EngineVersionContract(unittest.TestCase):
             root = Path(temporary)
             source = root / "producer source"
             # Reuse local objects only; create no commits and perform no network access.
+            # A shared clone of the whole repository takes longer than one configure
+            # step on a Windows runner.
             run("git", "clone", "--shared", "--no-checkout", "--no-tags", "--single-branch",
-                "--", str(ROOT), str(source), cwd=root)
+                "--", str(ROOT), str(source), cwd=root, timeout=300)
             copy_fixture_source(root)
             sha = run("git", "rev-parse", "HEAD", cwd=source).stdout.strip()[:12]
             run("git", "-c", "tag.gpgSign=false", "tag", "v9.9.9", cwd=source)

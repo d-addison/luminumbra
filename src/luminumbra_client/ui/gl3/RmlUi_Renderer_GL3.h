@@ -30,6 +30,10 @@
 #define RMLUI_BACKENDS_RENDERER_GL3_H
 
 #include "UiFilterCache.h"
+// RmlUi's robin_hood.h compares SIZE_MAX, which MinGW's libstdc++ does not
+// provide through the RmlUi headers alone.
+#include <cstdint>
+
 #include <RmlUi/Core/RenderInterface.h>
 #include <RmlUi/Core/Types.h>
 #include <bitset>

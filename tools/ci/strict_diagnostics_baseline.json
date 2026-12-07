@@ -240,13 +240,6 @@
       "count": 4
     },
     {
-      "tu": "src/luminumbra_client/ui/Rml_UIManager.cpp",
-      "compiler": "clang",
-      "file": "src/luminumbra_client/ui/Rml_UIManager.cpp",
-      "option": "implicit-int-conversion",
-      "count": 1
-    },
-    {
       "tu": "src/luminumbra_client/ui/components/common/Button.cpp",
       "compiler": "clang",
       "file": "src/luminumbra_client/ui/components/common/Button.cpp",

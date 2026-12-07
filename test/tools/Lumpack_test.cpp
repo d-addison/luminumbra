@@ -81,7 +81,7 @@ void ExpectRefusal(const Result& result, std::string_view code) {
     EXPECT_EQ(result.document.at("valid"), false);
     EXPECT_EQ(result.document.at("load_order"), json::array());
     ASSERT_EQ(result.document.at("diagnostics").size(), 1u);
-    EXPECT_EQ(result.document.at("diagnostics").at(0).at("code"), code);
+    EXPECT_EQ(result.document.at("diagnostics").at(0).at("code").get<std::string>(), code);
 }
 
 TEST(LumpackTest, ValidFixtureTiersReuseManifestParserAndKeepFilesUnchanged) {

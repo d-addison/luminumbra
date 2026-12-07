@@ -47,8 +47,8 @@ void CheckRecordedCache(std::string_view state, std::string_view reason) {
         ASSERT_TRUE(actual.contains(field.key()));
         EXPECT_EQ(actual.at(field.key()), field.value());
     }
-    EXPECT_EQ(actual.at("state"), state);
-    EXPECT_EQ(actual.at("reason"), reason);
+    EXPECT_EQ(actual.at("state").get<std::string>(), state);
+    EXPECT_EQ(actual.at("reason").get<std::string>(), reason);
     // Later stores do not change the already-written snapshot.
     Cache::RecordStore();
     input.close();
