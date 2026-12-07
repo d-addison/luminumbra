@@ -87,11 +87,31 @@ class PathGateTests(unittest.TestCase):
             self.assertTrue(gate.needs_cpp(entry))
             self.assertTrue(gate.needs_server_perf(entry))
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('add_test(NAME SimBudgetReportContract\n'
-                      '    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/' + path + '")',
-                      cmake)
-        self.assertIn('set_tests_properties(SimBudgetReportContract PROPERTIES '
-                      'LABELS "simulation;tools" TIMEOUT 5)', cmake)
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_report_sim_budget as report_tests
+        self.assertEqual({name for name, obj in vars(report_tests).items()
+                          if isinstance(obj, type) and issubclass(obj, unittest.TestCase)},
+                         {"SimBudgetReportTests"})
+        methods = unittest.TestLoader().getTestCaseNames(report_tests.SimBudgetReportTests)
+        expected = [("SimBudgetReportContract" +
+                     ("" if method == "test_report_covers_three_presets_and_every_stage" else "_" + method[5:]), method)
+                    for method in methods]
+        def check(text):
+            actual = re.findall(r'add_test\(NAME (SimBudgetReportContract\w*)\s+'
+                r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
+                r'"\$\{CMAKE_SOURCE_DIR\}/tools/perf/test_report_sim_budget.py"\s+'
+                r'SimBudgetReportTests\.(test_\w+)\)', text)
+            self.assertCountEqual(actual, expected)
+            self.assertEqual(text.count('/tools/perf/test_report_sim_budget.py"'), len(expected))
+            for name, _ in expected:
+                self.assertEqual(re.findall(r'set_tests_properties\(' + name + r' PROPERTIES ([^)]*)\)', text),
+                                 ['LABELS "simulation;tools" TIMEOUT 5'])
+        check(cmake)
+        _, method = expected[0]
+        for changed in (cmake.replace("SimBudgetReportTests." + method, "SimBudgetReportTests.absent", 1),
+                        cmake + cmake, cmake.replace('TIMEOUT 5)', 'TIMEOUT 6)')):
+            with self.subTest(registration=method), self.assertRaises(AssertionError):
+                check(changed)
 
     def test_fixture_refusal_suite_is_in_standalone_plan(self):
         path = "tools/perf/test_prepare_server_comparison.py"

@@ -25,8 +25,8 @@ class SimBudgetReportTests(unittest.TestCase):
     def setUp(self):
         # Derive every shipping gate from the real document once per case;
         # repeated validation need not reopen that unchanged document.
-        gates = mock.patch.object(capture, "shipping_simulation_gates",
-                                  return_value=capture.shipping_simulation_gates())
+        shipping_gates = capture.shipping_simulation_gates()
+        gates = mock.patch.object(capture, "shipping_simulation_gates", new=lambda: shipping_gates)
         gates.start()
         self.addCleanup(gates.stop)
         temporary = tempfile.TemporaryDirectory()
@@ -214,6 +214,7 @@ class SimBudgetReportTests(unittest.TestCase):
                            ("seed", "42"), ("ticks", 3)):
             with self.subTest(key=key):
                 changed = copy.deepcopy(original)
+                changed_paths = [path]
                 changed[key] = value
                 # Keep each endpoint valid; exercise the shared comparator itself.
                 if key in ("surface_radius", "collision_radius", "seed", "ticks"):
@@ -238,10 +239,11 @@ class SimBudgetReportTests(unittest.TestCase):
                                         stage["work_total"] = sum(
                                             sample["work"] for sample in stage["work_trace"])
                             self.write(artifact_path, data)
+                            changed_paths.append(artifact_path)
                 self.write(path, changed)
                 self.assertIn(key, self.assert_refused())
-                for entry, contents in original_bytes.items():
-                    entry.write_bytes(contents)
+                for entry in changed_paths:
+                    entry.write_bytes(original_bytes[entry])
         for missing in ("fixture_hash", "preset_hash"):
             changed = copy.deepcopy(original)
             del changed[missing]
