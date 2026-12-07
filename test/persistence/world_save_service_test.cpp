@@ -216,13 +216,60 @@ TEST(WorldSaveService, DurablePublicationFailuresExplainRefusals) {
     // Libraries report a non-directory ancestor either during leaf inspection
     // or during directory creation. Both paths must explain the refusal.
     EXPECT_TRUE(errors.front() == "rename destination is occupied or cannot be inspected" ||
-                errors.front().starts_with("cannot create rename publication directory:"));
+                errors.front().starts_with("cannot create publication directory:"))
+        << errors.front();
     EXPECT_EQ(ReadFileBytes(source), "original");
     errors.clear();
     WorldSaveService::PreparedWorldWrite prepared;
     EXPECT_FALSE(prepared.publish(&errors));
     ASSERT_EQ(errors.size(), 1u);
     EXPECT_EQ(errors.front(), "world write has not been prepared or was already consumed");
+}
+
+TEST(WorldSaveService, LongPathsRetainExclusiveStagingPublicationAndReadback) {
+    const TempSaveDir save_dir("long_publication");
+    auto directory = save_dir.path();
+    // Three bounded components exceed legacy MAX_PATH, independently of TEMP.
+    for (unsigned component = 0; component < 3; ++component)
+        directory /= std::string(96, static_cast<char>('a' + component));
+    ASSERT_TRUE(
+        std::filesystem::create_directories(Luminumbra::Filesystem::NativeFilePath(directory)));
+    const auto destination = directory / "protected-payload";
+    std::vector<std::string> errors;
+    ASSERT_TRUE(WorldSaveService::create_file_durably(destination, "committed", &errors))
+        << (errors.empty() ? "" : errors.front());
+    EXPECT_FALSE(WorldSaveService::create_file_durably(destination, "foreign", &errors));
+    {
+        const Luminumbra::Persistence::SavedInputFile input(destination);
+        std::string bytes;
+        ASSERT_TRUE(input.read(bytes, 64));
+        EXPECT_EQ(bytes, "committed");
+    }
+    WorldSaveService::ArtifactIdentity expected{}, incoming{};
+    bool missing = false;
+    ASSERT_TRUE(WorldSaveService::artifact_identity(destination, expected, missing));
+    ASSERT_FALSE(missing);
+    std::filesystem::path temporary;
+    errors.clear();
+    ASSERT_TRUE(WorldSaveService::prepare_restoration(
+        destination, "replacement", temporary, incoming, &errors))
+        << (errors.empty() ? "" : errors.front());
+    ASSERT_TRUE(
+        WorldSaveService::publish_restoration(temporary, destination, expected, incoming, &errors))
+        << (errors.empty() ? "" : errors.front());
+    EXPECT_FALSE(std::filesystem::exists(temporary));
+    {
+        const Luminumbra::Persistence::SavedInputFile input(destination);
+        std::string bytes;
+        ASSERT_TRUE(input.read(bytes, 64));
+        EXPECT_EQ(bytes, "replacement");
+    }
+    // Ledger publication additionally creates and retires an ownership sidecar.
+    Luminumbra::world::ActiveRegionLedger ledger;
+    const Luminumbra::world::WorldClock clock;
+    ledger.pin({0, 0}, true, clock);
+    ASSERT_TRUE(WorldSaveService::save_active_regions(ledger, clock, directory, &errors))
+        << (errors.empty() ? "" : errors.front());
 }
 
 TEST(WorldSaveService, ConcurrentNoReplacePublicationHasExactlyOneWinner) {
