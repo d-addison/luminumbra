@@ -1,3 +1,4 @@
+# DIAG-FOCUSED-RUN (diag branch only; never merge)
 name: Windows build
 
 on:
@@ -87,7 +88,7 @@ jobs:
       fail-fast: false
       matrix:
         # Qualification captures keep one full, binary-bound producer.
-        shard: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}
+        shard: ${{ fromJSON('[1,2]') }}
     env:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
@@ -516,7 +517,7 @@ jobs:
       fail-fast: false
       matrix:
         # Qualification captures keep one full, binary-bound producer.
-        shard: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}
+        shard: ${{ fromJSON('[1,2]') }}
     env:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
