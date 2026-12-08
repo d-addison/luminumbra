@@ -331,6 +331,8 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
 def benchmark_capture(binary, records=None):
     """Cross the real producer boundary and retain every fixed phase through capture."""
     root = Path(__file__).resolve().parents[2]
+    # Mark entry, so a timeout before the first step still shows the harness started.
+    print("capture: start", flush=True)
     with tempfile.TemporaryDirectory() as temporary:
         evidence = Path(temporary) / "evidence"
         sizes = [records] if records is not None else [1, 8]
