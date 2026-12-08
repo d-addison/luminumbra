@@ -13,6 +13,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$CacheRole = $CacheRole.ToLowerInvariant()
+$ExePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExePath)
+$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+
 if (-not (Test-Path -LiteralPath $ExePath)) {
     throw "Executable not found: $ExePath"
 }
@@ -41,12 +45,14 @@ foreach ($staleArtifact in @($jsonPath, $csvPath, $summaryPath, $budgetPath, $up
 $stamp = Get-Date -Format "yyyyMMddHHmmss"
 $stdout = Join-Path $artifactRoot "runtime_boot_ctest_$stamp.out.log"
 $stderr = Join-Path $artifactRoot "runtime_boot_ctest_$stamp.err.log"
+# Start-Process joins arguments; preserve spaces and trailing directory separators.
+$quotedOutputDir = '"' + ($OutputDir -replace '(\\+)$', '$1$1') + '"'
 $arguments = @(
     "--runtime-boot-metrics",
     "--runtime-boot-frames",
     "$Frames",
     "--runtime-boot-output",
-    $OutputDir
+    $quotedOutputDir
 )
 
 $process = Start-Process `

@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -594,6 +595,60 @@ TEST(MeshingHardening, ManuallyAllNegativeSDFMeshesEmpty) {
     EXPECT_TRUE(chunk.mesh_vertices.empty())
         << "all-solid chunk with no zero-crossing emitted interior triangles";
     EXPECT_TRUE(chunk.mesh_indices.empty());
+}
+
+TEST(MeshingHardening, NonFiniteLatticeRejectsBeforePolygonisationAtEveryStep) {
+    SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+    constexpr std::size_t count = static_cast<std::size_t>(kLat) * kLat * kLat;
+    for (const int step : {1, 2, 4}) {
+        for (const float invalid : {std::numeric_limits<float>::quiet_NaN(),
+                                    std::numeric_limits<float>::infinity(),
+                                    -std::numeric_limits<float>::infinity()}) {
+            for (const bool finite_air : {false, true}) {
+                for (const std::size_t invalid_index :
+                     {std::size_t{0}, std::size_t{kLat + 1}, count - 1}) {
+                    SCOPED_TRACE(::testing::Message() << step << ' ' << invalid << ' ' << finite_air
+                                                      << ' ' << invalid_index);
+                    Chunk chunk(IVec3(0));
+                    chunk.sdf_data.assign(count, -1.0f);
+                    if (finite_air)
+                        chunk.sdf_data[1] = 1.0f;
+                    chunk.sdf_data[invalid_index] = invalid;
+                    // Refusal also removes a previously published mesh.
+                    chunk.mesh_vertices.push_back({Vec3(0), Vec3(0, 1, 0), 0u});
+                    chunk.mesh_indices.push_back(0u);
+                    World::MarchingCubes::PolygoniseTerrain(world, chunk, 0.0f, step);
+                    for (const auto& vertex : chunk.mesh_vertices) {
+                        EXPECT_TRUE(std::isfinite(vertex.position.x));
+                        EXPECT_TRUE(std::isfinite(vertex.position.y));
+                        EXPECT_TRUE(std::isfinite(vertex.position.z));
+                    }
+                    EXPECT_TRUE(chunk.mesh_vertices.empty());
+                    EXPECT_TRUE(chunk.mesh_indices.empty());
+                }
+            }
+        }
+    }
+}
+
+TEST(MeshingHardening, NonFiniteIsolevelOrEntireLatticeProducesNoMesh) {
+    SHIELD_WorldSystem world(nullptr, nullptr, MakeFlatSurfaceParams(), 1337);
+    for (const int step : {1, 2, 4}) {
+        for (const float invalid : {std::numeric_limits<float>::quiet_NaN(),
+                                    std::numeric_limits<float>::infinity(),
+                                    -std::numeric_limits<float>::infinity()}) {
+            Chunk chunk(IVec3(0));
+            chunk.sdf_data.assign(static_cast<std::size_t>(kLat) * kLat * kLat, 1.0f);
+            chunk.sdf_data[0] = -1.0f;
+            World::MarchingCubes::PolygoniseTerrain(world, chunk, invalid, step);
+            EXPECT_TRUE(chunk.mesh_vertices.empty());
+            EXPECT_TRUE(chunk.mesh_indices.empty());
+            std::fill(chunk.sdf_data.begin(), chunk.sdf_data.end(), invalid);
+            World::MarchingCubes::PolygoniseTerrain(world, chunk, 0.0f, step);
+            EXPECT_TRUE(chunk.mesh_vertices.empty());
+            EXPECT_TRUE(chunk.mesh_indices.empty());
+        }
+    }
 }
 
 // An empty SDF vector (zero-length) must not crash the unit-step mesher; it has
