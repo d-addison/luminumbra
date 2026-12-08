@@ -816,6 +816,43 @@ class HiddenWindowLintFollowUpTests(unittest.TestCase):
     def flagged(self, text: str, name: str = "tools/x.sh") -> list[int]:
         return [finding.line for finding in lint.scan_text(name, text)]
 
+    def test_typed_powershell_assignments_track_the_client(self):
+        for constraint in ("[string]", "[System.String]", "[string[]]", "[ValidateNotNullOrEmpty()][string]"):
+            with self.subTest(constraint=constraint):
+                text = f"{constraint}$client='./{APP}.exe'\n& $client --no-audio\n"
+                self.assertEqual(self.flagged(text, "tools/x.ps1"), [2])
+                self.assertEqual(self.flagged(text.replace("--no-audio", "--hidden-window"), "tools/x.ps1"), [])
+                cleared = text.splitlines()[0] + f"\n{constraint}$client='other.exe'\n& $client --no-audio\n"
+                self.assertEqual(self.flagged(cleared, "tools/x.ps1"), [])
+
+    def test_inline_powershell_assignments_select_the_shell(self):
+        for prefix in ("", "[string]"):
+            with self.subTest(prefix=prefix):
+                text = f"Set `{prefix}$client = './{APP}.exe'`.\nRun `& $client --no-audio`.\n"
+                self.assertEqual(self.flagged(text, "docs/a.md"), [2])
+                self.assertEqual(self.flagged(text.replace("--no-audio", "--hidden-window"), "docs/a.md"), [])
+        for text in (f"Print `echo '$client = ./{APP}'`.\nRun `& $client --no-audio`.\n",
+                     f"Print `echo '[string]$client = ./{APP}'`.\nRun `& $client --no-audio`.\n"):
+            self.assertEqual(self.flagged(text, "docs/a.md"), [])
+
+    def test_posix_condition_assignments_track_the_client(self):
+        for keyword in ("if", "elif", "while", "until"):
+            with self.subTest(keyword=keyword):
+                text = f'{keyword} client=$(command -v {APP}); then "$client" --no-audio; fi\n'
+                self.assertEqual(self.flagged(text), [1])
+                self.assertEqual(self.flagged(text.replace("--no-audio", "--hidden-window")), [])
+                self.assertEqual(self.flagged(
+                    f'client=./{APP}\n{keyword} client=other; then "$client" --no-audio; fi\n'), [])
+
+    def test_command_local_assignments_preserve_parent_tracking(self):
+        for program in ("true", "env true", "runner --option"):
+            with self.subTest(program=program):
+                text = f'client=./{APP}\nclient=other {program}\n"$client" --no-audio\n'
+                self.assertEqual(self.flagged(text), [3])
+                self.assertEqual(self.flagged(text.replace("--no-audio", "--hidden-window")), [])
+                self.assertEqual(self.flagged(f'client=./{APP} {program}\n"$client" --no-audio\n'), [])
+                self.assertEqual(self.flagged(f'client=./{APP}\nclient=other "$client" --no-audio\n'), [2])
+
     def check(self, good: list[str], bad: list[str], name: str = "tools/x.sh") -> None:
         for command in good:
             with self.subTest(accepted=command):
