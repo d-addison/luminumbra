@@ -2894,8 +2894,11 @@ void EncodeChunkRecords(std::vector<ChunkEncodeWork>& work) {
             auto& counts = SaveWork();
             for (const auto& item : items) {
                 counts.owners_serialized += item.serialized ? 1u : 0u;
-                counts.clean_siblings_serialized +=
-                    item.serialized && !item.chunk->is_voxel_data_dirty() ? 1u : 0u;
+                // Save acknowledgement clears the dirty flags only after publication, so they
+                // still describe each owner here. A water-only edit is not a clean sibling.
+                const bool clean = item.serialized && !item.chunk->is_voxel_data_dirty() &&
+                                   !item.chunk->is_water_state_dirty();
+                counts.clean_siblings_serialized += clean ? 1u : 0u;
                 counts.bytes_compressed += item.bytes_compressed;
             }
         }
