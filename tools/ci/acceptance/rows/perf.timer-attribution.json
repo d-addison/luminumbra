@@ -43,7 +43,7 @@
     {
       "kind": "doc",
       "ref": "docs/render-benchmark.md",
-      "detail": "Run-wide pass percentiles use a deterministic uniform reservoir of at most 65,536 values per pass; samples_not_stored counts values beyond capacity, including replacements. RenderReloadInterval registers regressions for shifted distributions, deterministic independent streams, capacity boundaries, discarded presentations and pending-ring ordering; native execution remains required. FrameAttributionWiringPython checks that all three capture failure branches discard their open presentation without draining or publishing it."
+      "detail": "Run-wide pass percentiles use a deterministic uniform reservoir of at most 65,536 values per pass; samples_not_stored counts values beyond capacity, including replacements. RenderReloadInterval registers regressions for shifted distributions, deterministic independent streams, capacity boundaries, discarded presentations and pending-ring ordering; native execution remains required. Benchmark and continuous timing accept equal nonzero pass pairs only with an advancing enclosing frame interval, including narrow-counter wrap; frozen counters and malformed pairs remain unavailable. Benchmark capture diagnostics identify the frame and issued passes whose timers remain unavailable, and the render contract prints their rejection rules. Registered fake-backend regressions cover zero-duration pass publication, non-null sums, frozen counters, checkpoints, invalid metadata and unreadable proof; native execution remains required. FrameAttributionWiringPython checks that all three capture failure branches discard their open presentation without draining or publishing it."
     }
   ]
 }

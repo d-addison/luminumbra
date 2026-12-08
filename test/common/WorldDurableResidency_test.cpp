@@ -361,9 +361,18 @@ TEST(WorldDurableResidency, ByteLimitKeepsDirtyChunkResidentAndRequestsSave) {
     const auto edited = fx.EditAtSpawnAndFindEdited();
     ASSERT_TRUE(edited);
     const IVec3 coords = edited->get_coords();
+    // Check every voxel-edited owner: snapshot order differs across standard libraries.
+    auto edited_chunks = fx.world->snapshot_streamed_chunks();
+    std::erase_if(edited_chunks, [](const auto& chunk) { return !chunk->has_terrain_authority(); });
+    ASSERT_FALSE(edited_chunks.empty());
+    ASSERT_TRUE(Contains(edited_chunks, edited.get()));
 
     fx.Settle(fx.FarAnchor(), kSettleIterations);
     EXPECT_TRUE(fx.world->find_streamed_chunk(coords));
+    for (const auto& chunk : edited_chunks) {
+        EXPECT_EQ(fx.world->find_streamed_chunk(chunk->get_coords()), chunk);
+        EXPECT_TRUE(chunk->is_voxel_data_dirty());
+    }
     const auto status = fx.world->parking_status();
     EXPECT_EQ(status.parked_count, 0u);
     EXPECT_GE(status.blocked_dirty, 1u);
@@ -375,12 +384,29 @@ TEST(WorldDurableResidency, ByteLimitKeepsDirtyChunkResidentAndRequestsSave) {
 
     // Deferred evictions must retry even when a successful save changes no suspension state
     // and has no parked payload to release.
+    // Settle advances water too. Saved calm counters can dirty an edited owner again before
+    // the next activation, so freeze simulation at the save boundary, as in the clean-owner test.
+    auto* water = fx.session->GetWaterSystem();
+    ASSERT_NE(water, nullptr);
+    water->SetBootPaused(true);
     const auto generation = fx.world->debug_dirty_generation();
     ASSERT_TRUE(fx.session->SaveWorldState());
     EXPECT_EQ(fx.world->debug_dirty_generation(), generation);
+    ASSERT_FALSE(edited->is_voxel_data_dirty());
+    ASSERT_FALSE(edited->is_water_state_dirty());
+    for (const auto& chunk : edited_chunks) {
+        ASSERT_FALSE(chunk->is_voxel_data_dirty());
+        ASSERT_FALSE(chunk->is_water_state_dirty());
+    }
     fx.Settle(fx.FarAnchor(), kSettleIterations);
     EXPECT_FALSE(fx.world->find_streamed_chunk(coords));
     EXPECT_FALSE(Contains(fx.world->snapshot_parked_chunks(), edited.get()));
+    for (const auto& chunk : edited_chunks) {
+        EXPECT_FALSE(chunk->is_voxel_data_dirty());
+        EXPECT_FALSE(chunk->is_water_state_dirty());
+        EXPECT_FALSE(fx.world->find_streamed_chunk(chunk->get_coords()));
+        EXPECT_FALSE(Contains(fx.world->snapshot_parked_chunks(), chunk.get()));
+    }
 }
 
 using CoordKey = std::tuple<int, int, int>;
@@ -1433,10 +1459,15 @@ TEST(WorldDurableResidency, FailedSessionSaveRearmsDirtyChunkForRetry) {
     EXPECT_EQ(fx.world->parking_status().parked_count, 0u);
 
     // An explicit retry rewrites the re-armed chunk and acknowledges it.
+    // Streaming retries must not introduce a new water mutation after that acknowledgement.
+    auto* water = fx.session->GetWaterSystem();
+    ASSERT_NE(water, nullptr);
+    water->SetBootPaused(true);
     const auto before_retry = fx.world->debug_dirty_generation();
     ASSERT_TRUE(fx.session->SaveWorldState());
     EXPECT_EQ(fx.world->debug_dirty_generation(), before_retry + 1);
-    EXPECT_FALSE(edited->is_voxel_data_dirty());
+    ASSERT_FALSE(edited->is_voxel_data_dirty());
+    ASSERT_FALSE(edited->is_water_state_dirty());
     EXPECT_FALSE(fx.world->persistence_save_requested());
     fx.Settle(far_anchor, kSettleIterations);
     EXPECT_FALSE(fx.world->find_streamed_chunk(coords));

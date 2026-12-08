@@ -2,6 +2,7 @@
 #include "../systems/PhysicsSystem.h"
 #include "../world/WorldClock.h"
 #include "AuthorityContributor.h"
+#include "PublicationFilesystem.h"
 #include "SavedInputLimits.h"
 #include "SavedJsonAdmission.h"
 #include "WorldSaveEncoding.h"
@@ -4025,10 +4026,10 @@ bool WriteWorldPersistenceRoundtripArtifact(const std::filesystem::path& output_
 
         const std::filesystem::path parent = output_path.parent_path();
         if (!parent.empty()) {
-            std::filesystem::create_directories(parent);
+            PublicationFilesystem::create_directories(parent);
         }
 
-        std::ofstream output(output_path);
+        std::ofstream output(Filesystem::NativeFilePath(output_path));
         if (!output.is_open()) {
             if (errors) {
                 errors->push_back(
@@ -4194,10 +4195,10 @@ bool WriteChunkFormatValidationArtifact(const std::filesystem::path& output_path
 
         const std::filesystem::path parent = output_path.parent_path();
         if (!parent.empty()) {
-            std::filesystem::create_directories(parent);
+            PublicationFilesystem::create_directories(parent);
         }
 
-        std::ofstream output(output_path);
+        std::ofstream output(Filesystem::NativeFilePath(output_path));
         if (!output.is_open()) {
             if (errors) {
                 errors->push_back("failed to open chunk format validation artifact for writing: " +
@@ -4312,10 +4313,10 @@ bool WriteWorldHashArtifact(const std::filesystem::path& output_path,
 
         const std::filesystem::path parent = output_path.parent_path();
         if (!parent.empty()) {
-            std::filesystem::create_directories(parent);
+            PublicationFilesystem::create_directories(parent);
         }
 
-        std::ofstream output(output_path);
+        std::ofstream output(Filesystem::NativeFilePath(output_path));
         if (!output.is_open()) {
             if (errors) {
                 errors->push_back("failed to open world hash artifact for writing: " +
@@ -4443,10 +4444,10 @@ bool WriteEntitySnapshotArtifact(const std::filesystem::path& output_path,
 
         const std::filesystem::path parent = output_path.parent_path();
         if (!parent.empty()) {
-            std::filesystem::create_directories(parent);
+            PublicationFilesystem::create_directories(parent);
         }
 
-        std::ofstream output(output_path);
+        std::ofstream output(Filesystem::NativeFilePath(output_path));
         if (!output.is_open()) {
             if (errors) {
                 errors->push_back("failed to open entity snapshot artifact for writing: " +
