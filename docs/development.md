@@ -53,8 +53,12 @@ The inner configure installs the outer compiler metadata before enabling C++
 and reuses its binary-inspection tools, avoiding repeated compiler and tool discovery.
 The fixture checks generated input files, configuration-specific stamps, and
 staged DLL hashes, then deletes a scanned transitive DLL and rebuilds only the
-application to require repair without relinking. Both Windows CI lanes run these
-labels in their full test suite and provide the compiler and Ninja.
+application to require repair without relinking. The driver prints each step's
+wall seconds (`networking-runtime-step:`) and the per-phase totals
+(`networking-runtime-phases:`); a passing run keeps them in the test's JUnit
+output, so UCRT64 runs show how the time splits between configure and build.
+Both Windows CI lanes run these labels in their full test suite and provide the
+compiler and Ninja.
 UCRT64 speed qualification remains pending: the timeout stays at 90 seconds until
 configure, build and the complete test fit a 30-second deadline over 20 consecutive runs.
 
