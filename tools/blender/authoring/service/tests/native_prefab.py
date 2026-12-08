@@ -44,7 +44,7 @@ def main():
     def build(revision, success=True):
         command = [sys.executable, str(args.service), "--project", str(project), "--toolchain", str(args.toolchain),
                    "build", "asset.json", "--revision", str(revision)]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=120)
         (args.output / f"build-{len(commands)}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         commands.append({"argv": command, "returncode": result.returncode})
         check("native build success" if success else "unsupported build refused", (result.returncode == 0) == success,

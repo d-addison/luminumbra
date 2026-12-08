@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path, PurePosixPath
 import signal
@@ -948,7 +949,12 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
             if (reader is None or not reader.is_alive()) and process.stdout is not None:
                 process.stdout.close()
     with output_lock:
-        output = b"".join(chunks).decode("utf-8", errors="replace")
+        raw = b"".join(chunks)
+        # Retain at most two payload copies during conversion: the chunks and
+        # joined bytes, then the joined bytes and decoded text (no third copy).
+        chunks.clear()
+        output = raw.decode("utf-8", errors="replace")
+        del raw
         if limited.is_set():
             output += "\n[output truncated: buffer limit reached]\n"
     output += note + getattr(process, "_ci_start_error", "")
@@ -962,6 +968,24 @@ def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall
         print(f"  {seconds:8.1f}s  {' '.join(command)}")
     print(f"Total test time: {sum(seconds for _, seconds in durations):.1f}s "
           f"(wall {wall:.1f}s, {len(durations)} files)", flush=True)
+
+
+@contextmanager
+def _defer_report_interrupt():
+    """Finish publishing before redelivering Ctrl+C to the original handler."""
+    interrupted = False
+
+    def defer(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, defer)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        signal.raise_signal(signal.SIGINT)
 
 
 def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
@@ -1050,8 +1074,10 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
         pending = {}
 
         def report_future(future) -> None:
-            report(pending[future], *future.result())
-            del pending[future]
+            result = future.result()
+            with _defer_report_interrupt():
+                command = pending.pop(future)
+                report(command, *result)
 
         try:
             for command in batch:
@@ -1074,16 +1100,17 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
                 pool.shutdown(wait=True)
                 # Workers have completed their bounded drain. Publish every unreported
                 # result, even after a second interrupt during graceful shutdown.
-                for future in tuple(pending):
-                    if not future.cancelled():
-                        command = pending[future]
-                        try:
-                            result = future.result()
-                        except (Exception, KeyboardInterrupt) as error:
-                            # A failed worker must not hide the other children's output.
-                            result = (1, f"python-tests: {type(error).__name__}: {error}\n", 0.0)
-                        report(command, *result)
-                        del pending[future]
+                with _defer_report_interrupt():
+                    for future in tuple(pending):
+                        if not future.cancelled():
+                            command = pending[future]
+                            try:
+                                result = future.result()
+                            except (Exception, KeyboardInterrupt) as error:
+                                # A failed worker must not hide the other children's output.
+                                result = (1, f"python-tests: {type(error).__name__}: {error}\n", 0.0)
+                            del pending[future]
+                            report(command, *result)
             print("python-tests interrupted; queued test files were cancelled.", file=sys.stderr)
             return INTERRUPTED_EXIT_CODE
         finally:

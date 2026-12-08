@@ -4002,6 +4002,15 @@ set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
 add_test(NAME PythonTextEncodingContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_text_encoding.py)
 set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 120)
+foreach(test_method IN ITEMS
+        interrupt_at_report_flush_publishes_each_result_once
+        report_write_failure_restores_interrupt_handler
+        buffer_conversion_holds_at_most_two_payload_copies
+        buffer_conversion_preserves_utf8_and_replaces_partial_data)
+    add_test(NAME CiPythonRunner_${test_method} COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/ci/test_ci_paths.py" PythonTestsRunnerTests.test_${test_method})
+    set_tests_properties(CiPythonRunner_${test_method} PROPERTIES TIMEOUT 30)
+endforeach()
 add_test(NAME ShaderReferenceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_shader_refs.py)
 set_tests_properties(ShaderReferenceContract PROPERTIES TIMEOUT 60)
