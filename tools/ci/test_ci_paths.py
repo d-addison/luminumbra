@@ -1063,6 +1063,88 @@ class PythonTestsRunnerTests(unittest.TestCase):
         (self.root / name).write_text(body, encoding="utf-8")
         return (name,)
 
+    def test_windows_lane_owns_a_console_only_when_missing(self):
+        import ctypes
+        for attached in (False, True):
+            for jobs in (1, 2):
+                for failure in (None, RuntimeError, KeyboardInterrupt):
+                    with self.subTest(attached=attached, jobs=jobs, failure=failure):
+                        api = Mock()
+                        api.GetConsoleCP.return_value = 65001 if attached else 0
+                        api.AllocConsole.return_value = 1
+                        api.GetStdHandle.side_effect = (None, 102, 103)
+                        with patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                                patch.object(gate.os, "name", "nt"), \
+                                patch.object(gate, "_run_python_tests", create=True,
+                                             side_effect=failure, return_value=19) as run:
+                            if failure:
+                                with self.assertRaises(failure):
+                                    gate.run_python_tests(self.root, [], jobs)
+                            else:
+                                self.assertEqual(gate.run_python_tests(self.root, [], jobs), 19)
+                            run.assert_called_once_with(self.root, [], jobs, gate.PYTHON_TESTS_SERIAL_ONLY)
+                        self.assertEqual(api.AllocConsole.call_count, int(not attached))
+                        self.assertEqual(api.FreeConsole.call_count, int(not attached))
+                        expected = [] if attached else [(0xFFFFFFF6, None), (0xFFFFFFF5, 102), (0xFFFFFFF4, 103)]
+                        self.assertEqual([call.args for call in api.SetStdHandle.call_args_list], expected)
+                        self.assertEqual(api.GetStdHandle.call_count, len(expected))
+
+    def test_missing_console_allocation_failure_refuses_before_launch(self):
+        import ctypes
+        api = Mock()
+        api.GetConsoleCP.return_value = 0
+        api.AllocConsole.return_value = 0
+        with patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                patch.object(gate.os, "name", "nt"), \
+                patch.object(gate, "_run_python_tests", create=True) as run:
+            with self.assertRaisesRegex(OSError, "console"):
+                gate.run_python_tests(self.root, [], 2)
+        run.assert_not_called()
+        api.FreeConsole.assert_not_called()
+
+    def test_owned_console_release_failure_is_reported_after_lane_finishes(self):
+        import ctypes
+        api = Mock()
+        api.GetConsoleCP.return_value = 0
+        api.AllocConsole.return_value = 1
+        api.FreeConsole.return_value = 0
+        def release():
+            run.assert_called_once()
+            return 0
+        with patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                patch.object(gate.os, "name", "nt"), \
+                patch.object(gate, "_run_python_tests", return_value=0) as run:
+            api.FreeConsole.side_effect = release
+            with self.assertRaisesRegex(OSError, "release owned console"):
+                gate.run_python_tests(self.root, [], 2)
+        api.FreeConsole.assert_called_once_with()
+
+    def test_console_standard_handle_failures_refuse_before_launch(self):
+        import ctypes
+        from ctypes import wintypes
+        for inspect in (False, True):
+            for index in range(3):
+                with self.subTest(inspect=inspect, index=index):
+                    api = Mock()
+                    api.GetConsoleCP.return_value = 0
+                    handles = [101, 102, 103]
+                    restored = [1, 1, 1]
+                    if inspect:
+                        handles[index] = wintypes.HANDLE(-1).value
+                    else:
+                        restored[index] = 0
+                    api.GetStdHandle.side_effect = handles
+                    api.SetStdHandle.side_effect = restored
+                    with patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                            patch.object(gate.os, "name", "nt"), \
+                            patch.object(gate, "_run_python_tests") as run:
+                        with self.assertRaisesRegex(OSError, "standard handles"):
+                            gate.run_python_tests(self.root, [], 2)
+                    run.assert_not_called()
+                    self.assertEqual(api.AllocConsole.call_count, int(not inspect))
+                    self.assertEqual(api.SetStdHandle.call_count, 0 if inspect else 3)
+                    self.assertEqual(api.FreeConsole.call_count, int(not inspect))
+
     @contextlib.contextmanager
     def break_launcher(self):
         """Exercise the Windows launcher in real children on either platform.

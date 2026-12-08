@@ -966,6 +966,48 @@ def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall
 
 def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
                      serial_only: tuple[tuple[str, ...], ...] = PYTHON_TESTS_SERIAL_ONLY) -> int:
+    """Keep a console attached until every test has been drained and reaped.
+
+    CREATE_NEW_PROCESS_GROUP alone does not provide a console on hosted runners.
+    CTRL_BREAK_EVENT requires the sender and children to share one. Allocate it
+    before launching workers, and release only consoles owned by this call.
+    """
+    if os.name != "nt":
+        return _run_python_tests(root, commands, jobs, serial_only)
+    import ctypes
+    from ctypes import wintypes
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.GetConsoleCP.argtypes = ()
+    api.GetConsoleCP.restype = wintypes.UINT
+    api.AllocConsole.argtypes = ()
+    api.AllocConsole.restype = wintypes.BOOL
+    api.FreeConsole.argtypes = ()
+    api.FreeConsole.restype = wintypes.BOOL
+    api.GetStdHandle.argtypes = (wintypes.DWORD,)
+    api.GetStdHandle.restype = wintypes.HANDLE
+    api.SetStdHandle.argtypes = (wintypes.DWORD, wintypes.HANDLE)
+    api.SetStdHandle.restype = wintypes.BOOL
+    owned = not api.GetConsoleCP()
+    # AllocConsole can replace the three standard handles. Retain CI's pipes,
+    # including a deliberately absent handle, before attaching the console.
+    handles = [(kind, api.GetStdHandle(kind)) for kind in (0xFFFFFFF6, 0xFFFFFFF5, 0xFFFFFFF4)] if owned else []
+    if any(handle == wintypes.HANDLE(-1).value for _, handle in handles):
+        raise OSError("python-tests: cannot inspect standard handles before console allocation")
+    if owned and not api.AllocConsole():
+        raise OSError("python-tests: cannot allocate console for graceful interrupts")
+    try:
+        # Attempt all three restorations even if one fails, then refuse launch.
+        restored = [bool(api.SetStdHandle(kind, handle)) for kind, handle in handles]
+        if not all(restored):
+            raise OSError("python-tests: cannot restore standard handles after console allocation")
+        return _run_python_tests(root, commands, jobs, serial_only)
+    finally:
+        if owned and not api.FreeConsole():
+            raise OSError("python-tests: cannot release owned console")
+
+
+def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
+                      serial_only: tuple[tuple[str, ...], ...]) -> int:
     """Run test commands, serially by default or concurrently with jobs > 1.
 
     Serial mode streams each file's output live and stops at the first failure.

@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import math
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -73,7 +74,9 @@ def read_regular(path, limit):
         api.CreateFileW.restype = wintypes.HANDLE
         api.CloseHandle.argtypes = (wintypes.HANDLE,)
         api.CloseHandle.restype = wintypes.BOOL
-        original = str(path)
+        # Extended Win32 paths require backslashes even when the interpreter
+        # (for example MSYS2) renders filesystem paths with forward slashes.
+        original = str(path).replace("/", "\\")
         # Explicit filesystem paths prevent reserved basenames from opening
         # devices and also preserve long drive and UNC paths.
         if original.startswith("\\\\?\\"):
@@ -93,9 +96,9 @@ def read_regular(path, limit):
             length = api.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
             if not 0 < length < len(buffer):
                 raise OSError("Cannot resolve input handle")
-            final = windows_plain_path(buffer.value)
-            expected = windows_plain_path(str(path.parent))
-            if os.path.normcase(os.path.dirname(final)) != os.path.normcase(expected):
+            final = windows_plain_path(buffer.value.replace("/", "\\"))
+            expected = windows_plain_path(str(path.parent).replace("/", "\\"))
+            if ntpath.normcase(ntpath.dirname(final)) != ntpath.normcase(expected):
                 raise ValueError("Input handle escapes its directory")
             descriptor = msvcrt.open_osfhandle(handle, flags)
         except BaseException:
