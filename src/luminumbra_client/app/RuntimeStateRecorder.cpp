@@ -36,6 +36,38 @@ using namespace Luminumbra::Client::ScenarioHarness;
 
 namespace Luminumbra::Client::App {
 
+namespace {
+
+// Flushes and closes an artifact stream, reporting a write or close failure that
+// would otherwise leave a truncated file behind while the caller reports success.
+bool FinishArtifactStream(std::ofstream& output,
+                          const std::filesystem::path& path,
+                          const char* description) {
+    output.flush();
+    if (!output) {
+        LUMINUMBRA_CORE_ERROR("Failed to write {}: {}", description, path.string());
+        return false;
+    }
+    output.close();
+    if (!output) {
+        LUMINUMBRA_CORE_ERROR("Failed to close {}: {}", description, path.string());
+        return false;
+    }
+    return true;
+}
+
+// Writes one pretty-printed JSON artifact and reports whether the complete file reached the
+// stream, so a full disk or a delayed filesystem error is not mistaken for a written record.
+bool WriteJsonArtifact(const std::filesystem::path& path,
+                       const nlohmann::json& artifact,
+                       const char* description) {
+    std::ofstream output(path);
+    output << std::setw(2) << artifact << '\n';
+    return FinishArtifactStream(output, path, description);
+}
+
+} // namespace
+
 ProcessMemoryStats QueryProcessMemoryStats() {
     ProcessMemoryStats stats;
 #if defined(_WIN32)
@@ -186,7 +218,7 @@ const std::filesystem::path& RuntimeStateRecorder::crash_dir() const {
     return m_config.crash_dir;
 }
 
-void RuntimeStateRecorder::capture(const std::string& phase,
+bool RuntimeStateRecorder::capture(const std::string& phase,
                                    const Luminumbra::JobSystem* job_system,
                                    Luminumbra::world::GameSession* game_session,
                                    const Luminumbra::Rendering::RenderPipeline* render_pipeline,
@@ -194,10 +226,10 @@ void RuntimeStateRecorder::capture(const std::string& phase,
                                    const RuntimeReadinessReport& readiness) {
     m_last_known =
         build_state_json(phase, job_system, game_session, render_pipeline, frame_count, readiness);
-    write_last_known();
+    return write_last_known();
 }
 
-void RuntimeStateRecorder::write_memory_watermark(const std::string& phase,
+bool RuntimeStateRecorder::write_memory_watermark(const std::string& phase,
                                                   const ProcessMemoryStats& memory,
                                                   uint64_t measured_bytes) {
     std::error_code ec;
@@ -208,11 +240,11 @@ void RuntimeStateRecorder::write_memory_watermark(const std::string& phase,
                                {"watermark_mb", m_config.memory_watermark_mb},
                                {"measured_bytes", measured_bytes},
                                {"memory", MemoryToJson(memory)}};
-    std::ofstream output(m_config.artifact_dir / "memory-watermark.json");
-    output << std::setw(2) << artifact << '\n';
+    return WriteJsonArtifact(
+        m_config.artifact_dir / "memory-watermark.json", artifact, "runtime memory watermark");
 }
 
-void RuntimeStateRecorder::write_shutdown(const std::vector<std::string>& milestones,
+bool RuntimeStateRecorder::write_shutdown(const std::vector<std::string>& milestones,
                                           const Luminumbra::JobSystem::RuntimeStats& job_stats) {
     std::error_code ec;
     std::filesystem::create_directories(m_config.artifact_dir, ec);
@@ -229,11 +261,11 @@ void RuntimeStateRecorder::write_shutdown(const std::vector<std::string>& milest
         // otherwise the record keeps exactly its previous shape.
         artifact["complete"] = true;
     }
-    std::ofstream output(m_config.artifact_dir / "shutdown.json");
-    output << std::setw(2) << artifact << '\n';
+    return WriteJsonArtifact(
+        m_config.artifact_dir / "shutdown.json", artifact, "runtime shutdown record");
 }
 
-void RuntimeStateRecorder::write_shutdown_progress(const std::vector<std::string>& milestones) {
+bool RuntimeStateRecorder::write_shutdown_progress(const std::vector<std::string>& milestones) {
     m_wrote_shutdown_progress = true;
     std::error_code ec;
     std::filesystem::create_directories(m_config.artifact_dir, ec);
@@ -242,15 +274,15 @@ void RuntimeStateRecorder::write_shutdown_progress(const std::vector<std::string
                                {"scenario", m_config.scenario},
                                {"milestones", milestones},
                                {"complete", false}};
-    std::ofstream output(m_config.artifact_dir / "shutdown.json");
-    output << std::setw(2) << artifact << '\n';
+    return WriteJsonArtifact(
+        m_config.artifact_dir / "shutdown.json", artifact, "runtime shutdown progress record");
 }
 
-void RuntimeStateRecorder::mark_unhandled_exception(uint32_t exception_code) {
+bool RuntimeStateRecorder::mark_unhandled_exception(uint32_t exception_code) {
     m_last_known["phase"] = "unhandled_exception";
     m_last_known["exception_code"] = exception_code;
     m_last_known["timestamp_utc"] = TimestampUtc();
-    write_last_known();
+    return write_last_known();
 }
 
 nlohmann::json RuntimeStateRecorder::MemoryToJson(const ProcessMemoryStats& memory) {
@@ -542,11 +574,12 @@ RuntimeStateRecorder::build_state_json(const std::string& phase,
     return state;
 }
 
-void RuntimeStateRecorder::write_last_known() const {
+bool RuntimeStateRecorder::write_last_known() const {
     std::error_code ec;
     std::filesystem::create_directories(m_config.artifact_dir, ec);
-    std::ofstream output(m_config.artifact_dir / "last-known-runtime.json");
-    output << std::setw(2) << m_last_known << '\n';
+    return WriteJsonArtifact(m_config.artifact_dir / "last-known-runtime.json",
+                             m_last_known,
+                             "runtime last-known state");
 }
 
 RuntimeScenarioFrameRecorder::RuntimeScenarioFrameRecorder(
@@ -620,28 +653,6 @@ void RuntimeScenarioFrameRecorder::record_frame(
     sample.gl_debug_errors = gl_debug.errors;
     m_samples.push_back(sample);
 }
-
-namespace {
-
-// Flushes and closes an artifact stream, reporting a write or close failure that
-// would otherwise leave a truncated file behind while the caller reports success.
-bool FinishArtifactStream(std::ofstream& output,
-                          const std::filesystem::path& path,
-                          const char* description) {
-    output.flush();
-    if (!output) {
-        LUMINUMBRA_CORE_ERROR("Failed to write {}: {}", description, path.string());
-        return false;
-    }
-    output.close();
-    if (!output) {
-        LUMINUMBRA_CORE_ERROR("Failed to close {}: {}", description, path.string());
-        return false;
-    }
-    return true;
-}
-
-} // namespace
 
 bool RuntimeScenarioFrameRecorder::write_artifacts() const {
     if (!m_enabled) {
