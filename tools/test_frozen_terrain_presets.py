@@ -23,7 +23,7 @@ def preset_checksum(preset):
 
 class FrozenTerrainPresetsTests(unittest.TestCase):
     def test_original_bytes_match_manifest(self):
-        manifest = json.loads((FROZEN / "sha256.json").read_text())
+        manifest = json.loads((FROZEN / "sha256.json").read_text(encoding="utf-8"))
         self.assertEqual(set(manifest) | {"mountains_band_limited.json"},
                          {p.name for p in SHIPPING.glob("*.json")})
         self.assertEqual(len(manifest), 8)
@@ -34,8 +34,8 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256((FROZEN / name).read_bytes()).hexdigest(), expected)
 
     def test_per_file_source_commits_cover_the_frozen_catalog(self):
-        provenance = json.loads((FROZEN / "provenance.json").read_text())
-        manifest = json.loads((FROZEN / "sha256.json").read_text())
+        provenance = json.loads((FROZEN / "provenance.json").read_text(encoding="utf-8"))
+        manifest = json.loads((FROZEN / "sha256.json").read_text(encoding="utf-8"))
         self.assertEqual(provenance["source_directory"], "worlds/atlas/presets")
         self.assertEqual(provenance["schema_rev"], 6)
         self.assertEqual(set(provenance["source_commits"]), set(manifest))
@@ -46,8 +46,8 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
                                  "3b2c0677f45319600bf01ce564fde47489033dfd")
 
     def test_cave_dense_follows_caverns_migration_without_losing_density(self):
-        old = json.loads((FROZEN / "cave_dense.json").read_text())
-        new = json.loads((SHIPPING / "cave_dense.json").read_text())
+        old = json.loads((FROZEN / "cave_dense.json").read_text(encoding="utf-8"))
+        new = json.loads((SHIPPING / "cave_dense.json").read_text(encoding="utf-8"))
         self.assertEqual(new["schema_rev"], 8)
         self.assertIs(new["generation_params"]["terrain"]["island_mask_enabled"], True)
         self.assertEqual(new["generation_params"]["terrain"]["hydro"]["iterations"], 4)
@@ -63,8 +63,8 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
         restored["generation_params"]["features"]["cliffs_enabled"] = False
         self.assertEqual(restored, old)
         for directory in (FROZEN, SHIPPING):
-            caverns = json.loads((directory / "caverns.json").read_text())
-            dense = json.loads((directory / "cave_dense.json").read_text())
+            caverns = json.loads((directory / "caverns.json").read_text(encoding="utf-8"))
+            dense = json.loads((directory / "cave_dense.json").read_text(encoding="utf-8"))
             features = dense["generation_params"]["features"]
             self.assertEqual(features["cave_threshold"], 0.54)
             self.assertEqual(features["surface_break_density"], 0.55)
@@ -76,21 +76,21 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
     def test_cave_dense_preset_identity_pins(self):
         for directory, expected in ((FROZEN, "e70158a4777ee36b"),
                                     (SHIPPING, "a9296ce03a5d9f33")):
-            preset = json.loads((directory / "cave_dense.json").read_text())
+            preset = json.loads((directory / "cave_dense.json").read_text(encoding="utf-8"))
             self.assertEqual(preset_checksum(preset), expected)
 
     def test_historical_and_new_world_revisions_stay_separate(self):
         for path in SHIPPING.glob("*.json"):
             with self.subTest(preset=path.name):
-                self.assertEqual(json.loads(path.read_text())["schema_rev"], 8)
-                self.assertEqual(json.loads(path.read_text())["generation_params"]["terrain"]["surface_sampling_revision"], 2)
-        manifest = json.loads((FROZEN / "sha256.json").read_text())
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["schema_rev"], 8)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["generation_params"]["terrain"]["surface_sampling_revision"], 2)
+        manifest = json.loads((FROZEN / "sha256.json").read_text(encoding="utf-8"))
         for name in manifest:
             with self.subTest(historical_preset=name):
-                self.assertEqual(json.loads((FROZEN / name).read_text())["schema_rev"], 6)
+                self.assertEqual(json.loads((FROZEN / name).read_text(encoding="utf-8"))["schema_rev"], 6)
 
     def test_band_limited_mountains_changes_only_the_candidate_controls(self):
-        expected = json.loads((SHIPPING / "mountains.json").read_text())
+        expected = json.loads((SHIPPING / "mountains.json").read_text(encoding="utf-8"))
         expected["name"] = "Mountainous (band limited)"
         expected["description"] = "Mountain ranges with reduced high-frequency base detail"
         terrain = expected["generation_params"]["terrain"]
@@ -102,15 +102,15 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
             [-1, 0.44], [-0.6, 0.34], [-0.35, 0.26], [0, 0.20], [0.4, 0.15], [1, 0.12]]
         terrain["shaping"]["peaks_spline"] = [
             [-1, 0], [0.35, 0.10], [0.72, 0.48], [1, 0.85]]
-        preset = json.loads((SHIPPING / "mountains_band_limited.json").read_text())
+        preset = json.loads((SHIPPING / "mountains_band_limited.json").read_text(encoding="utf-8"))
         self.assertEqual(preset, expected)
         self.assertEqual(preset_checksum(preset), "eea04619c5226ec9")
         self.assertEqual(preset_checksum({"dependencies": [], "preset": preset}),
                          "957792f21f80de77")
 
     def test_old_hills_keeps_its_island_mask_off(self):
-        old = json.loads((FROZEN / "default.json").read_text())
-        new = json.loads((SHIPPING / "default.json").read_text())
+        old = json.loads((FROZEN / "default.json").read_text(encoding="utf-8"))
+        new = json.loads((SHIPPING / "default.json").read_text(encoding="utf-8"))
         self.assertFalse(old["generation_params"]["terrain"]["island_mask_enabled"])
         self.assertTrue(new["generation_params"]["terrain"]["island_mask_enabled"])
         # Hills changed its island mask, schema and sampling revision; other old values survive.
@@ -120,8 +120,8 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
         self.assertEqual(old, new)
 
     def test_flat_lands_keeps_its_minimal_generation_identity(self):
-        old = json.loads((FROZEN / "flat_lands.json").read_text())["generation_params"]
-        new = json.loads((SHIPPING / "flat_lands.json").read_text())["generation_params"]
+        old = json.loads((FROZEN / "flat_lands.json").read_text(encoding="utf-8"))["generation_params"]
+        new = json.loads((SHIPPING / "flat_lands.json").read_text(encoding="utf-8"))["generation_params"]
         self.assertEqual(new["terrain"].pop("surface_sampling_revision"), 2)
         self.assertEqual(new["terrain"], old["terrain"])
         self.assertEqual(new["biomes"].pop("table"), "")
@@ -130,18 +130,18 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
         self.assertEqual(new, old)
 
     def test_shipping_traversal_pins_the_current_preset(self):
-        traversal = (ROOT / "tools/perf/fixtures/surface-flight.traversal").read_text()
+        traversal = (ROOT / "tools/perf/fixtures/surface-flight.traversal").read_text(encoding="utf-8")
         fields = dict(line.split(maxsplit=1) for line in traversal.splitlines()[1:])
-        preset = json.loads((SHIPPING / (fields["preset"] + ".json")).read_text())
+        preset = json.loads((SHIPPING / (fields["preset"] + ".json")).read_text(encoding="utf-8"))
         self.assertEqual(int(fields["preset_revision"]), preset["schema_rev"])
         self.assertEqual(fields["preset_identity"], preset_checksum(preset))
 
     def test_non_embedded_fixture_pins_original_identity(self):
-        metadata = json.loads((FIXTURE / "world_info.json").read_text())
+        metadata = json.loads((FIXTURE / "world_info.json").read_text(encoding="utf-8"))
         self.assertFalse((FIXTURE / "preset.json").exists())
         self.assertEqual(metadata["worldType"], "default")
         self.assertEqual(metadata["seed"], "424242")
-        preset = json.loads((FROZEN / "default.json").read_text())
+        preset = json.loads((FROZEN / "default.json").read_text(encoding="utf-8"))
         self.assertEqual(metadata["presetIdentity"], preset_checksum(preset))
         self.assertEqual(metadata["presetIdentity"], "026f24207a8ffc7e")
 

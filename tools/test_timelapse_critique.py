@@ -243,7 +243,7 @@ class TemporalTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     result = tc.main(['analyze', str(root), '--verdict', str(verdict), '--json', str(output), '--strict'])
                 self.assertEqual(result, 1, identifier)
-                report = json.loads(output.read_text())
+                report = json.loads(output.read_text(encoding="utf-8"))
                 flag = 'NATIVE_' + identifier.upper()
                 self.assertIn(flag, report['flags'])
                 self.assertIn(flag, tc.HARD_FLAGS)
@@ -270,7 +270,7 @@ class TemporalTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     result = tc.main(['analyze', str(root), '--verdict', str(verdict),
                                       '--json', str(output), *args])
-                return result, json.loads(output.read_text())['flags']
+                return result, json.loads(output.read_text(encoding="utf-8"))['flags']
 
             passing = [dict(id=identifier, status='pass') for identifier in tc.NATIVE_CHECKS]
             self.assertEqual(run(dict(verdict='pass', checks=passing), '--strict')[0], 0)
@@ -312,7 +312,7 @@ class TemporalTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     result = tc.main(['analyze', str(root), '--verdict', str(verdict),
                                       '--json', str(output), *args])
-                return result, json.loads(output.read_text())['flags']
+                return result, json.loads(output.read_text(encoding="utf-8"))['flags']
 
             def passing(identifiers):
                 return [dict(id=identifier, status='pass') for identifier in identifiers]
@@ -446,7 +446,7 @@ class TemporalTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     result = tc.main(['analyze', str(root), '--verdict', str(verdict),
                                       '--json', str(output), *args])
-                return result, json.loads(output.read_text())['flags']
+                return result, json.loads(output.read_text(encoding="utf-8"))['flags']
 
             def passing(identifiers):
                 return [dict(id=identifier, status='pass') for identifier in identifiers]
@@ -578,7 +578,7 @@ class TemporalTests(unittest.TestCase):
                 result = tc.main(["analyze", str(root), "--verdict", str(verdict),
                                   "--json", str(output), "--strict"])
             self.assertEqual(result, 1, identifier)
-            self.assertIn("NATIVE_" + identifier.upper(), json.loads(output.read_text())["flags"])
+            self.assertIn("NATIVE_" + identifier.upper(), json.loads(output.read_text(encoding="utf-8"))["flags"])
 
     def test_repeated_elevations_match_native_first_segment(self):
         # Mirrors CaptureVerdict.RepeatedElevationsUseFirstContainingSegment.
@@ -785,7 +785,7 @@ class TemporalTests(unittest.TestCase):
                 verdict.write_text(json.dumps(native), encoding='utf-8')
                 self.assertEqual(run('--strict'), expected)
                 self.assertEqual(run(), 0)
-                report = json.loads(output.read_text())
+                report = json.loads(output.read_text(encoding="utf-8"))
                 self.assertEqual(report['native_verdict'],
                                  dict(checks={check['id']: check for check in native['checks']},
                                       flags=['NATIVE_TWILIGHT_CLIFF', 'NATIVE_VERDICT_FAIL'] if status == 'fail' else None,
@@ -797,7 +797,7 @@ class TemporalTests(unittest.TestCase):
             self.assertEqual(run('--strict'), 1)
             (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600, cloud_coverage=.7)), encoding='utf-8')
             self.assertEqual(run('--strict'), 0)
-            self.assertIn('TWILIGHT_WEATHER_INELIGIBLE', json.loads(output.read_text())['flags'])
+            self.assertIn('TWILIGHT_WEATHER_INELIGIBLE', json.loads(output.read_text(encoding="utf-8"))['flags'])
             (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600)), encoding='utf-8')
             Image.fromarray(image(55).astype(np.uint8)).save(root/'frame_2.ppm')
             self.assertIn('NATIVE_TWILIGHT_CLIFF', tc.HARD_FLAGS)
@@ -807,7 +807,7 @@ class TemporalTests(unittest.TestCase):
                 verdict.write_text(json.dumps(native), encoding='utf-8')
                 self.assertEqual(run(), 0)
                 self.assertEqual(run('--strict'), 1)
-                summary = json.loads(output.read_text())['native_verdict']
+                summary = json.loads(output.read_text(encoding="utf-8"))['native_verdict']
                 self.assertEqual(summary['checks'], {check['id']: check for check in native.get('checks', [])} or None)
                 self.assertTrue(all(value is None for key, value in summary.items() if key not in ('checks', 'flags')))
                 self.assertIn('NATIVE_VERDICT_INVALID', summary['flags'])
@@ -947,8 +947,8 @@ class TemporalTests(unittest.TestCase):
                 (root/f'frame_{i:04}.manifest.json').write_text(json.dumps(m), encoding='utf-8')
             self.assertEqual(run('--json', str(output)), 0)
             self.assertEqual(run('--strict'), 1)
-            self.assertIn('TWILIGHT_CLIFF', json.loads(output.read_text())['flags'])
-            self.assertIn('| setting |', tc.md(json.loads(output.read_text())))
+            self.assertIn('TWILIGHT_CLIFF', json.loads(output.read_text(encoding="utf-8"))['flags'])
+            self.assertIn('| setting |', tc.md(json.loads(output.read_text(encoding="utf-8"))))
             (root/'frame_0000.manifest.json').write_text('{', encoding='utf-8')
             saved = output.read_bytes()
             self.assertEqual(run('--json', str(output)), 2)
