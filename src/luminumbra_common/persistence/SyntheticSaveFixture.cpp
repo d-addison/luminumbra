@@ -245,7 +245,7 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
         auto it = PublicationFilesystem::DirectoryEntries(region_dir, ec);
         if (ec)
             return Fail(std::move(report), "cannot list region directory: " + ec.message());
-        for (; it != fs::directory_iterator{}; it.increment(ec)) {
+        for (; it != PublicationFilesystem::DirectoryIterator{}; it.increment(ec)) {
             if (ec)
                 break;
             const auto name = it->path().filename().string();
