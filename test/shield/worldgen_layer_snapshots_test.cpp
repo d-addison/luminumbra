@@ -1350,16 +1350,6 @@ struct DefaultShapingHeightFixture {
     std::uint64_t expected_hash;
 };
 
-constexpr std::uint64_t ToolchainHeightHash(std::uint64_t msvc, std::uint64_t gcc_clang) {
-#ifdef _MSC_VER
-    (void)gcc_clang;
-    return msvc;
-#else
-    (void)msvc;
-    return gcc_clang;
-#endif
-}
-
 // Synthetic parameter sets covering the five original terrain envelopes.
 // Fixed hashes are re-pinned for retirement of the pre-shaping algorithm.
 // Sampler agreement and repeatability cover the same terrain envelopes.
@@ -1375,9 +1365,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     default_params.height_offset = 20.0f;
     default_params.caves_enabled = true;
     default_params.cave_frequency = 0.02f;
-    fixtures.push_back({"default",
-                        default_params,
-                        ToolchainHeightHash(0x5b1177b7f0cd121full, 0xaec140c43a735f9eull)});
+    fixtures.push_back({"default", default_params, 0xaec140c43a735f9eull});
 
     TerrainGenParams flat_params = SyntheticTerrainParams();
     flat_params.base_frequency = 0.02f;
@@ -1388,9 +1376,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     flat_params.height_offset = 5.0f;
     flat_params.caves_enabled = false;
     flat_params.cave_frequency = 0.0f;
-    fixtures.push_back({"flat_lands",
-                        flat_params,
-                        ToolchainHeightHash(0x499fac5a81a7784bull, 0x6b50de342336674aull)});
+    fixtures.push_back({"flat_lands", flat_params, 0x6b50de342336674aull});
 
     TerrainGenParams mountains_params = SyntheticTerrainParams();
     mountains_params.base_frequency = 0.008f;
@@ -1401,9 +1387,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     mountains_params.height_offset = 20.0f;
     mountains_params.caves_enabled = true;
     mountains_params.cave_frequency = 0.03f;
-    fixtures.push_back({"mountains",
-                        mountains_params,
-                        ToolchainHeightHash(0x1373155178dab3c8ull, 0xd8f3adb6564f52d4ull)});
+    fixtures.push_back({"mountains", mountains_params, 0xd8f3adb6564f52d4ull});
 
     TerrainGenParams archipelago_params = SyntheticTerrainParams();
     archipelago_params.base_frequency = 0.009f;
@@ -1416,9 +1400,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     archipelago_params.island_mask_frequency = 0.004f;
     archipelago_params.caves_enabled = true;
     archipelago_params.cave_frequency = 0.03f;
-    fixtures.push_back({"archipelago",
-                        archipelago_params,
-                        ToolchainHeightHash(0x7f4ee46cde9fe0d4ull, 0xc4110e0446935b91ull)});
+    fixtures.push_back({"archipelago", archipelago_params, 0xc4110e0446935b91ull});
 
     TerrainGenParams forest_params = SyntheticTerrainParams();
     forest_params.base_frequency = 0.008f;
@@ -1429,9 +1411,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     forest_params.height_offset = 32.0f;
     forest_params.caves_enabled = true;
     forest_params.cave_frequency = 0.025f;
-    fixtures.push_back({"temperate_forest",
-                        forest_params,
-                        ToolchainHeightHash(0x1cd96596ec25f7beull, 0xd656d367f306b8f3ull)});
+    fixtures.push_back({"temperate_forest", forest_params, 0xd656d367f306b8f3ull});
 
     return fixtures;
 }
@@ -1493,8 +1473,9 @@ TEST(WorldGenLayerSnapshotTest, CurrentShippedArchipelagoPresetHeightHash) {
     // remains in its coastal realism band (CI beta=2.67673). GCC/UCRT64 before:
     // 0xd28a6e2408dd073f; after: 0x0fcae21e66b660ea (both HEAD CI logs).
     // MSVC before: 0x1bc4be90440f9130; after: 0x6fa5f56b0a31f91d (CI log).
-    constexpr std::uint64_t kArchipelagoShapedHash =
-        ToolchainHeightHash(0x6fa5f56b0a31f91dull, 0x0fcae21e66b660eaull);
+    // Authority revision 14 makes MSVC terrain arithmetic canonical, so MSVC
+    // 14.50 and 14.52 now produce the GCC/Clang value; one golden covers all.
+    constexpr std::uint64_t kArchipelagoShapedHash = 0x0fcae21e66b660eaull;
     EXPECT_EQ(hash, kArchipelagoShapedHash)
         << "shipped archipelago preset terrain drifted; if intentional, bump "
         << "kArchipelagoShapedHash deliberately and document before/after in "
