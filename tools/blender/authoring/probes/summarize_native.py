@@ -52,10 +52,10 @@ def main():
     report['completed_checks_passed'] = all(x['status'] == 'EXPORT_COMPLETED' for x in report['exports'].values()) \
         and ui.get('passed', False) and report['windows_service']['passed'] and cpu['passed']
     output = ROOT / 'evidence/native-qualification.json'
-    output.write_text(json.dumps(report, indent=2))
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
     sources = [ROOT / 'README.md', *(ROOT / 'probes').rglob('*')]
     sources = [p for p in sources if p.is_file() and '__pycache__' not in p.parts and 'native-runs' not in p.parts]
-    (ROOT / 'evidence/native-delivery-hashes.json').write_text(json.dumps({str(p.relative_to(ROOT)): file_digest(p) for p in sources}, indent=2, sort_keys=True))
+    (ROOT / 'evidence/native-delivery-hashes.json').write_text(json.dumps({str(p.relative_to(ROOT)): file_digest(p) for p in sources}, indent=2, sort_keys=True), encoding="utf-8")
     print(json.dumps({'receipt': str(output), 'completed_checks_passed': report['completed_checks_passed'],
                       'production_authoring_gate_complete': False,
                       'windows_tests': report['windows_service']['tests'],

@@ -42,7 +42,7 @@ def main():
                 result = subprocess.run(command, cwd=run, env={**os.environ, **env},
                                         stdout=log, stderr=subprocess.STDOUT, timeout=180)
                 receipt = run / 'outputs' / 'extension-receipt.json'
-                passed = result.returncode == 0 and receipt.exists() and json.loads(receipt.read_text()).get('passed', False)
+                passed = result.returncode == 0 and receipt.exists() and json.loads(receipt.read_text(encoding="utf-8")).get('passed', False)
                 record.update(status='PASSED' if passed else 'FAILED', returncode=0 if passed else (result.returncode or 23))
             except subprocess.TimeoutExpired:
                 record.update(status='TIMEOUT', returncode=124)

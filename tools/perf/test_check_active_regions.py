@@ -31,17 +31,30 @@ class EvidenceFixture(unittest.TestCase):
                               for path in cls.args.evidence_dir.rglob("*") if path.is_file()}
 
     def setUp(self):
-        # Reuse one synthetic capture; each refusal still reads fresh copies of
-        # every artifact at the original, command-bound evidence location.
+        # Compare exact bytes so direct writes/deletions in either sibling suite
+        # are covered too. Only changed artifacts pay a write/close on Windows.
         self.root = self.args.evidence_dir
-        for name, raw in self.clean_evidence.items():
-            (self.root / name).write_bytes(raw)
+        self.restore_files(*self.clean_evidence)
         self.original = check.parse((self.root / "capture.json").read_bytes())
         self.manifest = copy.deepcopy(self.original)
 
-    def restore(self, *names):
+    def restore_files(self, *names):
         for name in names:
-            (self.root / name).write_bytes(self.clean_evidence[Path(name)])
+            path = self.root / name
+            expected = self.clean_evidence[Path(name)]
+            try:
+                actual = path.read_bytes()
+            except FileNotFoundError:
+                actual = None
+            if actual != expected:
+                path.write_bytes(expected)
+                actual = path.read_bytes()
+            # Every test starts from exact clean evidence, including after a
+            # partial write; never silently run a refusal against stale bytes.
+            self.assertEqual(actual, expected, str(name))
+
+    def restore(self, *names):
+        self.restore_files(*names)
         self.manifest = copy.deepcopy(self.original)
 
     def update(self, name, data):
@@ -61,7 +74,80 @@ class EvidenceFixture(unittest.TestCase):
                                    self.manifest["configuration"])
 
 
+class EvidenceFixtureContract(unittest.TestCase):
+    def make_fixture(self):
+        # Exercise the public fixture lifecycle with a tiny inventory so these
+        # regressions need no second synthetic capture.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        fixture_case = EvidenceFixture()
+        fixture_case.root = Path(temporary.name)
+        fixture_case.args = type("Arguments", (), {"evidence_dir": fixture_case.root})()
+        fixture_case.clean_evidence = {Path("capture.json"): b"{}", Path("artifact.bin"): b"clean"}
+        for name, raw in fixture_case.clean_evidence.items():
+            (fixture_case.root / name).write_bytes(raw)
+        return fixture_case
+
+    def test_consecutive_noop_setups_never_rewrite_clean_evidence(self):
+        fixture_case = self.make_fixture()
+        with mock.patch.object(Path, "write_bytes", autospec=True) as writer:
+            fixture_case.setUp()
+            fixture_case.setUp()
+            fixture_case.restore("artifact.bin")
+            fixture_case.restore()
+        writer.assert_not_called()
+
+    def test_setup_restores_only_changed_or_missing_files_and_resets_manifest(self):
+        fixture_case = self.make_fixture()
+        fixture_case.setUp()
+        for failure in ("updated", "direct", "missing", "same-size"):
+            with self.subTest(failure=failure):
+                path = fixture_case.root / "artifact.bin"
+                if failure == "missing":
+                    path.unlink()
+                elif failure == "updated":
+                    fixture_case.manifest["files"] = {}
+                    fixture_case.update("artifact.bin", b"changed")
+                else:
+                    path.write_bytes(b"dirty" if failure == "same-size" else b"direct change")
+                fixture_case.manifest["dirty"] = True
+                writer = Path.write_bytes
+                with mock.patch.object(Path, "write_bytes", autospec=True, side_effect=writer) as writes:
+                    fixture_case.setUp()
+                self.assertEqual(writes.call_args_list, [mock.call(path, b"clean")])
+                self.assertEqual(path.read_bytes(), b"clean")
+                self.assertEqual(fixture_case.manifest, {})
+
+    def test_restore_refuses_unreadable_or_partial_evidence(self):
+        fixture_case = self.make_fixture()
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")), \
+                mock.patch.object(Path, "write_bytes", autospec=True) as writer, \
+                self.assertRaises(PermissionError):
+            fixture_case.setUp()
+        writer.assert_not_called()
+        path = fixture_case.root / "artifact.bin"
+        path.write_bytes(b"dirty")
+        with mock.patch.object(Path, "write_bytes", autospec=True), self.assertRaises(AssertionError):
+            fixture_case.setUp()
+        with mock.patch.object(Path, "write_bytes", side_effect=OSError("write refused")), \
+                self.assertRaises(OSError):
+            fixture_case.setUp()
+
+
 class ActiveRegionEvidenceContract(EvidenceFixture):
+    def test_artifact_read_checks_containment_once_through_the_owning_reader(self):
+        import fixture_paths
+        with mock.patch.object(fixture_paths, "contain_path", wraps=fixture_paths.contain_path) as contain:
+            self.assertEqual(check.read(self.root, "capture.json"), (self.root / "capture.json").read_bytes())
+        self.assertEqual(contain.call_count, 1)
+        for name in ("../escape", "", "w1/../capture.json", "C:/escape", "w1\\escape",
+                     "a" * 1025, "/".join(["a"] * 17), None, 1):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                check.read(self.root, name)
+        for name in ("a" * 1024, "/".join(["a"] * 16)):
+            with self.subTest(name=name):
+                self.assertEqual(check.reference_name(name), name)
+
     def test_valid_deterministic_output_and_convergent_availability(self):
         self.assertEqual(self.validate(), self.expected)
         first = io.StringIO()
@@ -298,6 +384,7 @@ class ActiveRegionEvidenceContract(EvidenceFixture):
         # common non-regular contract there, without requesting symlink privilege.
         if hasattr(os, "mkfifo"):
             os.mkfifo(self.root / "pipe")
+            self.addCleanup((self.root / "pipe").unlink)
             with self.assertRaises(ValueError):
                 check.read(self.root, "pipe")
 

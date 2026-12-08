@@ -198,9 +198,9 @@ class FarBudgetRunnerTests(unittest.TestCase):
 
     def test_native_observation_budget_source_parity(self):
         root = budget.ROOT / 'src/luminumbra_client'
-        workload = (root / 'app/RenderWorkload.h').read_text()
-        presentation = (root / 'world/WorldPresentation.h').read_text()
-        measurement = (root / 'app/RenderMeasurement.h').read_text()
+        workload = (root / 'app/RenderWorkload.h').read_text(encoding="utf-8")
+        presentation = (root / 'world/WorldPresentation.h').read_text(encoding="utf-8")
+        measurement = (root / 'app/RenderMeasurement.h').read_text(encoding="utf-8")
         constants = ((workload, 'kMaxReloadSettlingPasses', matrix_lib.MAX_RELOAD_SETTLING_PASSES),
                      (workload, 'kMaxBenchmarkUploadWaitFrames', matrix_lib.MAX_BENCHMARK_UPLOAD_WAIT_FRAMES),
                      (presentation, 'kWorldPresentationFrameDeadline', matrix_lib.WORLD_PRESENTATION_FRAME_DEADLINE),
@@ -218,7 +218,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
                          'reloads > (kMaxBudgetObservations - total) / reload_frames',
                          'return total + reloads * reload_frames;'):
             self.assertIn(fragment, compact)
-        recorder = (root / 'app/FarBudgetMeasurement.h').read_text()
+        recorder = (root / 'app/FarBudgetMeasurement.h').read_text(encoding="utf-8")
         self.assertIn('kMaxObservations = kMaxBudgetObservations;', recorder)
 
     def test_far_runner_admission_precedes_directories_and_launch(self):
@@ -409,7 +409,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
             self.assertEqual(index['group_count'], 16)
             self.assertEqual(len(index['cells']), 32)
             self.assertTrue(all(cell['state'] == 'incomplete' for cell in index['cells']))
-            self.assertIn('unavailable', (out / 'review.md').read_text())
+            self.assertIn('unavailable', (out / 'review.md').read_text(encoding="utf-8"))
             self.assertEqual(index['evidence_root'], str(out.resolve()))
             self.assertEqual(index['matrix_sha256'], budget.digest(budget.canonical(index['matrix'])))
 
@@ -486,9 +486,9 @@ class FarBudgetRunnerTests(unittest.TestCase):
             root = Path(directory)
             runtime = root / 'runtime'
             (runtime / 'data/common').mkdir(parents=True)
-            (runtime / 'data/common/systems.json').write_text('{}')
+            (runtime / 'data/common/systems.json').write_text('{}', encoding="utf-8")
             client = root / 'client.py'
-            client.write_text('import pathlib,sys\np=pathlib.Path(sys.argv[sys.argv.index("--render-benchmark")+1])\np.write_text("{}")\n')
+            client.write_text('import pathlib,sys\np=pathlib.Path(sys.argv[sys.argv.index("--render-benchmark")+1])\np.write_text("{}", encoding="utf-8")\n', encoding="utf-8")
             out = root / 'out'
             (out / 'cells').mkdir(parents=True)
             matrix = budget.load_matrix()
@@ -521,7 +521,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
             root = Path(directory)
             runtime = root / 'runtime'
             (runtime / 'data/common').mkdir(parents=True)
-            (runtime / 'data/common/systems.json').write_text('{}')
+            (runtime / 'data/common/systems.json').write_text('{}', encoding="utf-8")
             native = root / 'luminumbra_client_app'
             native.write_bytes(b'not a real client')
             matrix = budget.load_matrix()

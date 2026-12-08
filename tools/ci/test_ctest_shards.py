@@ -1005,7 +1005,7 @@ class CTestShardTests(unittest.TestCase):
                     self.assertEqual(manifest["inventory_digest"],
                                      shards.evidence_for(selected, parts, profile,
                                                          roots=manifest["roots"])["inventory_digest"])
-                    start, end, stride, *extra = map(int, (directory / "ctest.shard-index.txt").read_text().split(","))
+                    start, end, stride, *extra = map(int, (directory / "ctest.shard-index.txt").read_text(encoding="utf-8").split(","))
                     indices = [*range(start, end + 1, stride), *extra]
                     assigned = parts[0 if shard == 0 else shard - 1]
                     self.assertEqual([names[index - 1] for index in indices], assigned)
@@ -1186,7 +1186,7 @@ class CTestShardTests(unittest.TestCase):
         all_tests = [manual, *tests]
         for shard in shards.shard_ids("gcc"):
             manifest = self.write_plan(self.root, shard, tests, all_tests)
-            start, end, stride, *extra = map(int, (self.root / "ctest.shard-index.txt").read_text().split(","))
+            start, end, stride, *extra = map(int, (self.root / "ctest.shard-index.txt").read_text(encoding="utf-8").split(","))
             indices = [*range(start, end + 1, stride), *extra]
             self.assertEqual([tests[index - 1]["name"] for index in indices], manifest["partitions"][shard - 1])
         with self.assertRaisesRegex(ValueError, "filtered CTest roster"):
@@ -1224,11 +1224,11 @@ class CTestShardTests(unittest.TestCase):
     def test_report_write_failure_keeps_existing_output_and_cleans_staging(self):
         self.reports()
         output = self.root / "merged.xml"
-        output.write_text("unchanged")
+        output.write_text("unchanged", encoding="utf-8")
         before = sorted(path.name for path in self.root.iterdir())
         with patch.object(shards.ET.ElementTree, "write", side_effect=OSError("write failed")), self.assertRaises(OSError):
             self.merge()
-        self.assertEqual(output.read_text(), "unchanged")
+        self.assertEqual(output.read_text(encoding="utf-8"), "unchanged")
         self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
 
     def test_full_route_is_exact_and_preserves_binary_bound_report_bytes(self):
@@ -1242,7 +1242,7 @@ class CTestShardTests(unittest.TestCase):
     def test_unequal_inventory_properties_and_digests_refuse_without_overwriting(self):
         self.reports()
         output = self.root / "merged.xml"
-        output.write_text("unchanged")
+        output.write_text("unchanged", encoding="utf-8")
         for mutate in (lambda doc: doc.update(inventory_digest="bad"),
                        lambda doc: doc.update(partition_digest="bad"),
                        lambda doc: doc.update(shard=1),
@@ -1251,10 +1251,10 @@ class CTestShardTests(unittest.TestCase):
             path = self.root / "shard-2/ctest.partition.json"
             doc = shards.read_json(path)
             mutate(doc)
-            path.write_text(json.dumps(doc))
+            path.write_text(json.dumps(doc), encoding="utf-8")
             with self.assertRaises(ValueError):
                 self.merge()
-            self.assertEqual(output.read_text(), "unchanged")
+            self.assertEqual(output.read_text(encoding="utf-8"), "unchanged")
         self.reports()
         self.tests[0]["properties"] = [{"name": "RUN_SERIAL", "value": True}]
         self.write_plan(self.root / "shard-2", 2)
@@ -1277,7 +1277,7 @@ class CTestShardTests(unittest.TestCase):
         manifest = shards.read_json(path)
         parts = list(reversed(manifest["partitions"]))
         manifest.update(shards.evidence_for(self.tests, parts, "gcc", roots=manifest["roots"]))
-        path.write_text(json.dumps(manifest))
+        path.write_text(json.dumps(manifest), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "deterministic placement"):
             self.merge()
         self.reports()
@@ -1289,7 +1289,7 @@ class CTestShardTests(unittest.TestCase):
         self.write_plan(self.root, 1)
         before = (self.root / "ctest.partition.json").read_bytes()
         changed = [test(self.names[0], RUN_SERIAL=True), *self.tests[1:]]
-        (self.root / "ctest.all.json").write_text(json.dumps({"tests": changed}))
+        (self.root / "ctest.all.json").write_text(json.dumps({"tests": changed}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "execution inventory differs"):
             shards.plan(self.root, 1)
         self.assertEqual((self.root / "ctest.partition.json").read_bytes(), before)
@@ -1364,10 +1364,10 @@ class CTestShardTests(unittest.TestCase):
             report_inputs = None
             self.write_plan(self.root, 1)
             shards.plan(self.root, 1, profile)
-            (self.root / "ctest.junit.xml").write_text("existing execution evidence")
+            (self.root / "ctest.junit.xml").write_text("existing execution evidence", encoding="utf-8")
             for change, tests in self.execution_changes():
                 with self.subTest(profile=profile, change=change):
-                    (self.root / "ctest.all.json").write_text(json.dumps({"tests": tests}))
+                    (self.root / "ctest.all.json").write_text(json.dumps({"tests": tests}), encoding="utf-8")
                     before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
                     with self.assertRaisesRegex(ValueError, "execution inventory differs"):
                         shards.plan(self.root, 1, profile)
@@ -1391,9 +1391,9 @@ class CTestShardTests(unittest.TestCase):
                             path.write_bytes(contents)
                     # First reject tampered raw evidence against its own manifest.
                     path = self.root / "shard-2/ctest.inventory.json"
-                    path.write_text(json.dumps({"tests": tests}))
+                    path.write_text(json.dumps({"tests": tests}), encoding="utf-8")
                     output = self.root / "merged.xml"
-                    output.write_text("unchanged")
+                    output.write_text("unchanged", encoding="utf-8")
                     evidence = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
                     with self.assertRaisesRegex(ValueError, "digest mismatch"):
                         self.merge(profile=profile)
@@ -1413,7 +1413,7 @@ class CTestShardTests(unittest.TestCase):
         response = subprocess.CompletedProcess([], 0, stdout=json.dumps({"tests": self.tests}))
         for profile in shards.PROFILES:
             self.write_plan(self.root, 1, profile=profile, roots=original)
-            (self.root / "ctest.junit.xml").write_text("existing execution evidence")
+            (self.root / "ctest.junit.xml").write_text("existing execution evidence", encoding="utf-8")
             before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
             for kind in ("source", "build"):
                 for root in (original[kind].upper(), original[kind].replace("/", "\\"),
@@ -1444,7 +1444,7 @@ class CTestShardTests(unittest.TestCase):
                         manifests.append(self.write_plan(self.root / f"shard-{shard}", shard, roots=roots))
                     self.assertNotEqual(manifests[0]["inventory_digest"], manifests[1]["inventory_digest"])
                     output = self.root / "merged.xml"
-                    output.write_text("unchanged")
+                    output.write_text("unchanged", encoding="utf-8")
                     before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
                     with self.assertRaisesRegex(ValueError, "different source or build roots"):
                         self.merge()
@@ -1495,7 +1495,7 @@ class CTestShardTests(unittest.TestCase):
         for change, error in (({"roots": {**manifest["roots"], "source": "/opt/foreign"}}, "roots differ"),
                               ({"version": 1}, "digest differs"), ({"version": 2}, "digest differs"),
                               ({"version": 3}, "digest differs")):
-            path.write_text(json.dumps({**manifest, **change}))
+            path.write_text(json.dumps({**manifest, **change}), encoding="utf-8")
             with patch.object(shards.subprocess, "run", return_value=response) as invoke:
                 with self.assertRaisesRegex(ValueError, error):
                     shards.run(self.root)
@@ -1504,7 +1504,7 @@ class CTestShardTests(unittest.TestCase):
         path = self.root / "shard-2/ctest.partition.json"
         manifest = shards.read_json(path)
         for version in (1, 2, 3):
-            path.write_text(json.dumps({**manifest, "version": version}))
+            path.write_text(json.dumps({**manifest, "version": version}), encoding="utf-8")
             before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
             with self.subTest(version=version), self.assertRaisesRegex(ValueError, "digest mismatch"):
                 self.merge()
@@ -1534,7 +1534,7 @@ class CTestShardTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 self.merge()
         self.reports()
-        (self.root / "shard-2/ctest.junit.xml").write_text("broken")
+        (self.root / "shard-2/ctest.junit.xml").write_text("broken", encoding="utf-8")
         with self.assertRaises(ET.ParseError):
             self.merge()
 
@@ -1612,7 +1612,7 @@ class CTestShardTests(unittest.TestCase):
 
     def test_index_tampering_and_failed_discovery_never_launch_execution(self):
         self.write_plan(self.root, 1)
-        (self.root / "ctest.shard-index.txt").write_text("0")
+        (self.root / "ctest.shard-index.txt").write_text("0", encoding="utf-8")
         response = subprocess.CompletedProcess([], 0, stdout=json.dumps({"tests": self.tests}))
         for result, error in ((response, ValueError),
                               (subprocess.CalledProcessError(1, "ctest"), subprocess.CalledProcessError),
@@ -1632,7 +1632,7 @@ class CTestShardTests(unittest.TestCase):
 
     def test_cli_missing_suite_and_invalid_shard_refuse_without_mutation(self):
         for file in ("ctest.all.json", "ctest.inventory.json"):
-            (self.root / file).write_text(json.dumps({"tests": self.tests}))
+            (self.root / file).write_text(json.dumps({"tests": self.tests}), encoding="utf-8")
         script = str(Path(__file__).with_name("ctest_shards.py"))
         for arguments, expected in ((["--shard", "1", "--require-suite", "MissingSuite."], 1),
                                     (["--shard", "0", "--profile", "asan"], 1),
@@ -1735,7 +1735,7 @@ class CTestShardTests(unittest.TestCase):
                 # Both the floor and heavy roster are wrong; floor must fire first.
                 tests = tests[:-1]
                 for name in ("ctest.all.json", "ctest.inventory.json"):
-                    (self.root / name).write_text(json.dumps({"tests": tests}))
+                    (self.root / name).write_text(json.dumps({"tests": tests}), encoding="utf-8")
                 with self.subTest(profile=profile, selection=selection), self.assertRaisesRegex(ValueError, "below floor"):
                     shards.plan(self.root, 1, profile, selection=selection)
                 for name, content in before.items():
@@ -1760,8 +1760,8 @@ class CTestShardTests(unittest.TestCase):
 
     def test_reviewed_cost_hints_use_discovered_lists_and_refuse_missing_cases(self):
         root = Path(__file__).resolve().parents[2]
-        cmake = (root / "test/CMakeLists.txt").read_text()
-        hook = (root / "test/HeavyTestsCTest.cmake").read_text()
+        cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        hook = (root / "test/HeavyTestsCTest.cmake").read_text(encoding="utf-8")
         self.assertIn('PROPERTIES LABELS heavy COST 830)', hook)
         expected = {
             name: ("far_lod_worker_test_TESTS" if name.startswith("FarLodWorker.")
@@ -1822,7 +1822,7 @@ class CTestShardTests(unittest.TestCase):
 
     def test_ctest_loads_heavy_hook_preserving_properties_and_adding_cost_hints(self):
         root = Path(__file__).resolve().parents[2]
-        cmake = (root / "test/CMakeLists.txt").read_text()
+        cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("NO_PRETTY_VALUES\n            TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS\n            PROPERTIES TIMEOUT 1800", cmake)
         self.assertGreater(cmake.index('"${CMAKE_CURRENT_SOURCE_DIR}/HeavyTestsCTest.cmake"'),
                            cmake.index("TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS"))
@@ -2062,7 +2062,7 @@ class CTestShardTests(unittest.TestCase):
             self.assertEqual(manifest["selection"], selection)
             shards.validate_union(shards.select_tests(tests, "gcc", selection), manifest["partitions"])
         for name in ("ctest.all.json", "ctest.inventory.json"):
-            (self.root / name).write_text(json.dumps({"tests": tests[1:]}))
+            (self.root / name).write_text(json.dumps({"tests": tests[1:]}), encoding="utf-8")
         before = (self.root / "ctest.partition.json").read_bytes()
         result = subprocess.run([sys.executable, "-I", "-B", script, "plan", "--directory", str(self.root),
                                  "--shard", "1", "--needs-heavy", "false"], capture_output=True, text=True, timeout=10)
@@ -2081,7 +2081,7 @@ class CTestShardTests(unittest.TestCase):
                 tests = self.policy_reports(selection, profile)
                 output = self.root / "merged.xml"
                 summary = self.root / "summary"
-                summary.write_text("")
+                summary.write_text("", encoding="utf-8")
                 with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
                     shards.merge(self.root, output, profile, selection=selection)
                 expected = shards.select_tests(tests, profile, selection)
@@ -2092,7 +2092,7 @@ class CTestShardTests(unittest.TestCase):
                 self.assertEqual(receipt["executed_digest"], shards.digest(sorted(expected)))
                 self.assertNotEqual(receipt["partition_digest"], previous)
                 previous = receipt["partition_digest"]
-                self.assertEqual("heavy subset deferred:" in summary.read_text(), selection == "light")
+                self.assertEqual("heavy subset deferred:" in summary.read_text(encoding="utf-8"), selection == "light")
 
     def test_light_coverage_refuses_missing_extra_skipped_or_mismatched_selection_without_mutation(self):
         output = self.root / "merged.xml"
@@ -2121,19 +2121,19 @@ class CTestShardTests(unittest.TestCase):
                 target = self.root / ("shard-2" if mutation == "mixed" else "shard-1") / "ctest.partition.json"
                 document = shards.read_json(target)
                 document["selection" if mutation != "digest" else "partition_digest"] = "full"
-                target.write_text(json.dumps(document))
+                target.write_text(json.dumps(document), encoding="utf-8")
             else:
                 target = self.root / "shard-1/ctest.inventory.json"
                 document = shards.read_json(target)
                 document["tests"].pop(0)
-                target.write_text(json.dumps(document))
+                target.write_text(json.dumps(document), encoding="utf-8")
             tree.write(path)
-            output.write_text("original report")
-            receipt.write_text("original receipt")
+            output.write_text("original report", encoding="utf-8")
+            receipt.write_text("original receipt", encoding="utf-8")
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 shards.merge(self.root, output, selection="light")
-            self.assertEqual(output.read_text(), "original report")
-            self.assertEqual(receipt.read_text(), "original receipt")
+            self.assertEqual(output.read_text(encoding="utf-8"), "original report")
+            self.assertEqual(receipt.read_text(encoding="utf-8"), "original receipt")
 
     def test_plan_validates_two_owned_graphs_and_keeps_fresh_refusals(self):
         def graph_ids(value):
@@ -2413,15 +2413,15 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
             return replace(source, target)
 
         for existing in (False, True):
-            output.write_text("original report")
+            output.write_text("original report", encoding="utf-8")
             if existing:
-                receipt.write_text("original receipt")
+                receipt.write_text("original receipt", encoding="utf-8")
             with patch.object(Path, "replace", refuse_report), self.assertRaises(OSError):
                 shards.merge(self.root, output, selection="light")
-            self.assertEqual(output.read_text(), "original report")
+            self.assertEqual(output.read_text(encoding="utf-8"), "original report")
             self.assertEqual(receipt.exists(), existing)
             if existing:
-                self.assertEqual(receipt.read_text(), "original receipt")
+                self.assertEqual(receipt.read_text(encoding="utf-8"), "original receipt")
 
     def test_light_execution_uses_full_roster_indices_and_refuses_policy_drift(self):
         tests = self.policy_reports("light")
@@ -2433,7 +2433,7 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
             self.assertEqual(shards.run(directory), 0)
             self.assertIn("-I", invoke.call_args.args[0])
         manifest["selection"] = "full"
-        (directory / "ctest.partition.json").write_text(json.dumps(manifest))
+        (directory / "ctest.partition.json").write_text(json.dumps(manifest), encoding="utf-8")
         with patch.object(shards.subprocess, "run", return_value=response) as invoke, self.assertRaises(ValueError):
             shards.run(directory)
         invoke.assert_called_once()
@@ -2452,10 +2452,10 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
         for attempt, shard in ((1, 1), (1, 2), (2, 2)):
             path = self.root / f"gcc-junit-sha-run-shard-{shard}-attempt-{attempt}"
             path.mkdir()
-            (path / "receipt").write_text(str(attempt))
+            (path / "receipt").write_text(str(attempt), encoding="utf-8")
         shards.collect(self.root, "gcc-junit-sha-run", 3)
-        self.assertEqual((self.root / "shard-1/receipt").read_text(), "1")
-        self.assertEqual((self.root / "shard-2/receipt").read_text(), "2")
+        self.assertEqual((self.root / "shard-1/receipt").read_text(encoding="utf-8"), "1")
+        self.assertEqual((self.root / "shard-2/receipt").read_text(encoding="utf-8"), "2")
 
     def test_collect_refuses_missing_wrong_route_foreign_and_future_artifacts(self):
         for suffix in ("shard-1-attempt-1", "shard-0-attempt-1", "shard-2-attempt-4", "foreign"):

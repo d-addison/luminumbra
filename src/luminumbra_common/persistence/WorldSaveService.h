@@ -526,6 +526,9 @@ public:
                    const AuthorityReadLimits& limits,
                    std::string& error,
                    AdmissionRefusal* refusal = nullptr);
+        // Peak scan reservation above the initial path/inventory envelope.
+        // Includes retained scan output; zero before admission or without a memory pool.
+        [[nodiscard]] std::uint64_t admission_scan_scratch_peak_bytes() const noexcept;
         // Includes a one-chunk XZ halo for shared face/edge/corner contributors,
         // and every Y layer. Outputs are owned and never enter the chunk-reader cache.
         [[nodiscard]] AuthorityWindowResult read(const AuthorityWindow& window,

@@ -31,9 +31,9 @@ class ScriptPins(unittest.TestCase):
                          "files": {"processor": digest(self.processor.read_bytes())}}
         self.script = self.game/"scripts/finish.py"
         self.script.parent.mkdir()
-        self.script.write_text("import bpy\nfrom helper import run\n# Never imported or executed.\n")
+        self.script.write_text("import bpy\nfrom helper import run\n# Never imported or executed.\n", encoding="utf-8")
         self.helper = self.game/"scripts/helper.py"
-        self.helper.write_text("import math\ndef run(): pass\n")
+        self.helper.write_text("import math\ndef run(): pass\n", encoding="utf-8")
 
     def pin(self):
         self.document["scripts"] = {"finisher": {"path": "scripts/finish.py", "sha256": digest(self.script.read_bytes()),
@@ -135,7 +135,7 @@ class ScriptPins(unittest.TestCase):
         with mock.patch.object(meshgen_scripts, "ScriptInventory", side_effect=track_inventory):
             toolchain.verify_scripts(self.game)
             self.assert_inventory_handle_closed(opened[-1])
-            self.helper.write_text("changed companion\n")
+            self.helper.write_text("changed companion\n", encoding="utf-8")
             with self.assertRaises(Refusal) as caught:
                 toolchain.verify_scripts(self.game)
             self.assertEqual(caught.exception.finding["rule_id"], "toolchain.changed")
@@ -155,16 +155,16 @@ class ScriptPins(unittest.TestCase):
         self.assertEqual(result["path"].resolve(strict=True), self.script.resolve(strict=True))
         self.assertEqual(set(result["modules"]), {"scripts/helper.py"})
         with self.assertRaises(Refusal): toolchain.verify_scripts(self.installed)
-        self.helper.write_text("changed companion module")
+        self.helper.write_text("changed companion module", encoding="utf-8")
         with self.assertRaises(Refusal) as caught: toolchain.verify_scripts(self.game)
         self.assertEqual(caught.exception.finding["rule_id"], "toolchain.changed")
         toolchain = self.pin()
-        self.script.write_text("changed script")
+        self.script.write_text("changed script", encoding="utf-8")
         with self.assertRaises(Refusal): toolchain.verify_scripts(self.game)
 
     def test_transitive_unpinned_import_is_refused(self):
-        (self.script.parent/"other.py").write_text("value = 1\n")
-        self.helper.write_text("import other\n")
+        (self.script.parent/"other.py").write_text("value = 1\n", encoding="utf-8")
+        self.helper.write_text("import other\n", encoding="utf-8")
         toolchain = self.pin()
         with self.assertRaises(Refusal) as caught: toolchain.verify_scripts(self.game)
         self.assertEqual(caught.exception.finding["rule_id"], "config.pins_missing")
@@ -174,9 +174,9 @@ class ScriptPins(unittest.TestCase):
 
     def test_package_initializer_and_relative_import_inventory(self):
         package = self.game/"companion"; package.mkdir()
-        init = package/"__init__.py"; init.write_text("from . import helper\n")
-        helper = package/"helper.py"; helper.write_text("import math\n")
-        self.script.write_text("import companion.helper\n")
+        init = package/"__init__.py"; init.write_text("from . import helper\n", encoding="utf-8")
+        helper = package/"helper.py"; helper.write_text("import math\n", encoding="utf-8")
+        self.script.write_text("import companion.helper\n", encoding="utf-8")
         toolchain = self.pin()
         with self.assertRaises(Refusal): toolchain.verify_scripts(self.game)
         record = self.document["scripts"]["finisher"]
@@ -192,7 +192,7 @@ class ScriptPins(unittest.TestCase):
                        "load = __import__\nload('helper')\n",
                        "import importlib.util\nspec = importlib.util.spec_from_file_location('other', 'other.py')\n",
                        "exec(open('other.py').read())\n"):
-            self.script.write_text(source)
+            self.script.write_text(source, encoding="utf-8")
             toolchain = self.pin()
             with self.subTest(source=source), self.assertRaises(Refusal): toolchain.verify_scripts(self.game)
 
@@ -203,12 +203,12 @@ class ScriptPins(unittest.TestCase):
             cwd=cwd or self.root, capture_output=True, text=True, timeout=15)
 
     def check_root_alias(self, alias, source_path):
-        self.helper.write_text("print('aliased pinned source')\n")
+        self.helper.write_text("print('aliased pinned source')\n", encoding="utf-8")
         self.script.write_text("import importlib.machinery\nimport importlib.util\n"
             f"loader = getattr(importlib.machinery, 'Source' + 'FileLoader')('other', {str(source_path)!r})\n"
             "spec = getattr(importlib.util, 'spec_from_' + 'loader')('other', loader)\n"
             "module = getattr(importlib.util, 'module_from_' + 'spec')(spec)\n"
-            "getattr(loader, 'exec_' + 'module')(module)\nimport helper\n")
+            "getattr(loader, 'exec_' + 'module')(module)\nimport helper\n", encoding="utf-8")
         toolchain = self.pin()
         self.assertEqual(toolchain.verify_scripts(alias)["path"].resolve(strict=True), self.script.resolve(strict=True))
         result = self.launch(project_root=alias)
@@ -221,7 +221,7 @@ class ScriptPins(unittest.TestCase):
         unpinned.write_bytes(self.helper.read_bytes())
         with self.assertRaises(Refusal) as caught: inventory.source(unpinned)
         self.assertEqual(caught.exception.finding["rule_id"], "config.pins_missing")
-        self.helper.write_text("changed after verification\n")
+        self.helper.write_text("changed after verification\n", encoding="utf-8")
         with self.assertRaises(Refusal) as caught: inventory.source(source_path)
         self.assertEqual(caught.exception.finding["rule_id"], "toolchain.changed")
 
@@ -392,14 +392,14 @@ class ScriptPins(unittest.TestCase):
         self.assertEqual(caught.exception.finding["rule_id"], "toolchain.script_path")
 
     def test_isolated_launcher_never_executes_startup_project_sentinels(self):
-        self.script.write_text("print('pinned entry')\n")
+        self.script.write_text("print('pinned entry')\n", encoding="utf-8")
         self.pin()
         sentinel = self.game / "startup-executed"
-        source = f"open({str(sentinel)!r}, 'w').write('untrusted startup')\n"
+        source = f"open({str(sentinel)!r}, 'w', encoding='utf-8').write('untrusted startup')\n"
         for location in (self.root, self.game):
             for name in ("ast.py", "sitecustomize.py", "usercustomize.py"):
-                (location / name).write_text(source)
-            (location / "startup.pth").write_text("import builtins; " + source)
+                (location / name).write_text(source, encoding="utf-8")
+            (location / "startup.pth").write_text("import builtins; " + source, encoding="utf-8")
         # Also plant startup hooks in the user site of a controlled user base;
         # ordinary site-enabled startup would discover these before main().
         userbase = self.root / "userbase"
@@ -410,8 +410,8 @@ class ScriptPins(unittest.TestCase):
             capture_output=True, text=True, timeout=15, check=True)
         usersite = Path(query.stdout.strip()); usersite.mkdir(parents=True)
         for name in ("sitecustomize.py", "usercustomize.py"):
-            (usersite / name).write_text(source)
-        (usersite / "startup.pth").write_text("import builtins; " + source)
+            (usersite / name).write_text(source, encoding="utf-8")
+        (usersite / "startup.pth").write_text("import builtins; " + source, encoding="utf-8")
         for cwd in (self.root, self.game):
             result = self.launch(cwd=cwd, environment=environment)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -420,7 +420,7 @@ class ScriptPins(unittest.TestCase):
         self.assertFalse(list(self.root.rglob("__pycache__")))
 
     def test_guarded_entry_refuses_missing_bootstrap_or_project_search_path(self):
-        self.script.write_text("raise AssertionError('entry must never execute')\n")
+        self.script.write_text("raise AssertionError('entry must never execute')\n", encoding="utf-8")
         self.pin()
         # The intentional no--B case may write caches; keep them in this fixture.
         source_root = self.root / "service"
@@ -447,10 +447,10 @@ class ScriptPins(unittest.TestCase):
         sentinel = self.game / "pth-executed"
         for directory in (self.game, self.game / "nested"):
             directory.mkdir(exist_ok=True)
-            (directory / "unsafe.pth").write_text(f"import builtins; open({str(sentinel)!r}, 'w').write('ran')\n")
+            (directory / "unsafe.pth").write_text(f"import builtins; open({str(sentinel)!r}, 'w', encoding='utf-8').write('ran')\n", encoding="utf-8")
             for call in (f"site.addsitedir({str(directory)!r})",
                          f"site.addpackage({str(directory)!r}, 'unsafe.pth', set())"):
-                self.script.write_text("import site\n" + call + "\n")
+                self.script.write_text("import site\n" + call + "\n", encoding="utf-8")
                 self.pin().verify_scripts(self.game)
                 result = self.launch()
                 with self.subTest(call=call):
@@ -461,11 +461,11 @@ class ScriptPins(unittest.TestCase):
     def test_runtime_refuses_source_laundered_through_stdlib_helpers(self):
         sentinel = self.game / "helper-executed"
         other = self.game / "unlisted.py"
-        other.write_text(f"open({str(sentinel)!r}, 'w').write('ran')\n")
+        other.write_text(f"open({str(sentinel)!r}, 'w', encoding='utf-8').write('ran')\n", encoding="utf-8")
         # runpy supplies an external stdlib caller; timeit compiles with <timeit>.
         for source in (f"import runpy\nrunpy.run_path({str(other)!r})\n",
-                       f"import timeit\ntimeit.timeit({other.read_text()!r}, number=1)\n"):
-            self.script.write_text(source)
+                       f"import timeit\ntimeit.timeit({other.read_text(encoding='utf-8')!r}, number=1)\n"):
+            self.script.write_text(source, encoding="utf-8")
             self.pin().verify_scripts(self.game)
             result = self.launch()
             with self.subTest(source=source):
@@ -475,15 +475,15 @@ class ScriptPins(unittest.TestCase):
 
     def test_entry_root_is_used_for_transitive_import_and_stdlib_shadows_refused(self):
         package = self.game / "companion"; package.mkdir()
-        init = package / "__init__.py"; init.write_text("")
-        helper = package / "helper.py"; helper.write_text("import fractions\n")
-        self.script.write_text("import companion.helper\n")
+        init = package / "__init__.py"; init.write_text("", encoding="utf-8")
+        helper = package / "helper.py"; helper.write_text("import fractions\n", encoding="utf-8")
+        self.script.write_text("import companion.helper\n", encoding="utf-8")
         self.pin()
         record = self.document["scripts"]["finisher"]
         record["modules"].update({"companion/__init__.py": digest(init.read_bytes()),
                                   "companion/helper.py": digest(helper.read_bytes())})
         shadow = self.script.parent / "fractions.py"
-        shadow.write_text("raise AssertionError('unpinned shadow ran')\n")
+        shadow.write_text("raise AssertionError('unpinned shadow ran')\n", encoding="utf-8")
         for pinned in (False, True):
             if pinned: record["modules"]["scripts/fractions.py"] = digest(shadow.read_bytes())
             self.write()
@@ -496,10 +496,10 @@ class ScriptPins(unittest.TestCase):
 
     def test_runtime_imports_use_same_roots_packages_and_verified_bytes(self):
         package = self.game / "companion"; package.mkdir()
-        init = package / "__init__.py"; init.write_text("from . import helper\n")
-        helper = package / "helper.py"; helper.write_text("from helper import run\nrun()\n")
-        self.helper.write_text("import fractions\ndef run(): print(fractions.Fraction(1, 2))\n")
-        self.script.write_text("import companion.helper\n")
+        init = package / "__init__.py"; init.write_text("from . import helper\n", encoding="utf-8")
+        helper = package / "helper.py"; helper.write_text("from helper import run\nrun()\n", encoding="utf-8")
+        self.helper.write_text("import fractions\ndef run(): print(fractions.Fraction(1, 2))\n", encoding="utf-8")
+        self.script.write_text("import companion.helper\n", encoding="utf-8")
         self.pin()
         record = self.document["scripts"]["finisher"]
         record["modules"].update({"companion/__init__.py": digest(init.read_bytes()),
@@ -512,17 +512,19 @@ class ScriptPins(unittest.TestCase):
 
     def test_runtime_guard_refuses_indirect_unpinned_loaders_even_when_ast_misses_them(self):
         other = self.script.parent / "other.py"
-        other.write_text("raise AssertionError('unpinned code executed')\n")
+        other.write_text("raise AssertionError('unpinned code executed')\n", encoding="utf-8")
         cases = (
             "import builtins\nload = getattr(builtins, '__im' + 'port__')\nload('other')\n",
             "import importlib.util\nfrom pathlib import Path\n"
             "spec = getattr(importlib.util, 'spec_from_file_' + 'location')('other', Path(__file__).with_name('other.py'))\n"
             "module = getattr(importlib.util, 'module_from_' + 'spec')(spec)\n"
             "getattr(spec.loader, 'exec_' + 'module')(module)\n",
-            "import builtins\nfrom pathlib import Path\n"
-            "getattr(builtins, 'ex' + 'ec')(Path(__file__).with_name('other.py').read_text())\n")
+            """import builtins
+from pathlib import Path
+getattr(builtins, 'ex' + 'ec')(Path(__file__).with_name('other.py').read_text(encoding="utf-8"))
+""")
         for source in cases:
-            self.script.write_text(source)
+            self.script.write_text(source, encoding="utf-8")
             toolchain = self.pin()
             # These evade diagnostics deliberately; runtime must still refuse.
             toolchain.verify_scripts(self.game)
@@ -536,21 +538,22 @@ class ScriptPins(unittest.TestCase):
 
     def test_runtime_rechecks_source_after_diagnostics_before_import(self):
         # Entry modifies its pinned helper after verification; loader must refuse.
-        self.script.write_text("from pathlib import Path\n"
-            "Path(__file__).with_name('helper.py').write_text(\"raise AssertionError('changed code executed')\\n\")\n"
-            "import helper\n")
+        self.script.write_text("""from pathlib import Path
+Path(__file__).with_name('helper.py').write_text("raise AssertionError('changed code executed')\\n", encoding="utf-8")
+import helper
+""", encoding="utf-8")
         self.pin()
         result = self.launch()
         self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
         self.assertEqual(json.loads(result.stdout)["findings"][0]["rule_id"], "toolchain.changed")
 
     def test_runtime_ignores_companion_bytecode(self):
-        self.helper.write_text("print('verified source')\n")
-        self.script.write_text("import helper\n")
+        self.helper.write_text("print('verified source')\n", encoding="utf-8")
+        self.script.write_text("import helper\n", encoding="utf-8")
         self.pin()
         import py_compile
         replacement = self.script.parent / "replacement.py"
-        replacement.write_text("raise AssertionError('unverified bytecode executed')\n")
+        replacement.write_text("raise AssertionError('unverified bytecode executed')\n", encoding="utf-8")
         py_compile.compile(str(replacement), cfile=str(self.helper.with_suffix('.pyc')), doraise=True)
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -559,12 +562,12 @@ class ScriptPins(unittest.TestCase):
     def test_runtime_refuses_direct_bytecode_loader_with_external_code_filename(self):
         import py_compile
         replacement = self.root / "outside.py"
-        replacement.write_text("raise AssertionError('unverified bytecode executed')\n")
+        replacement.write_text("raise AssertionError('unverified bytecode executed')\n", encoding="utf-8")
         py_compile.compile(str(replacement), cfile=str(self.script.parent / "other.pyc"), doraise=True)
         self.script.write_text("import importlib.util\nfrom pathlib import Path\n"
             "spec = getattr(importlib.util, 'spec_from_file_' + 'location')('other', Path(__file__).with_name('other.pyc'))\n"
             "module = getattr(importlib.util, 'module_from_' + 'spec')(spec)\n"
-            "getattr(spec.loader, 'exec_' + 'module')(module)\n")
+            "getattr(spec.loader, 'exec_' + 'module')(module)\n", encoding="utf-8")
         self.pin().verify_scripts(self.game)
         result = self.launch()
         self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
@@ -575,7 +578,7 @@ class ScriptPins(unittest.TestCase):
         import py_compile
         sentinel = self.game / "bytecode-executed"
         replacement = self.root / "outside.py"
-        replacement.write_text(f"open({str(sentinel)!r}, 'w').write('ran')\n")
+        replacement.write_text(f"open({str(sentinel)!r}, 'w', encoding='utf-8').write('ran')\n", encoding="utf-8")
         for suffix in (".PYC", ".bin"):
             for filename in (str(replacement), "<string>"):
                 bytecode = self.script.parent / ("other" + suffix)
@@ -584,7 +587,7 @@ class ScriptPins(unittest.TestCase):
                     f"loader = getattr(importlib.machinery, 'Sourceless' + 'FileLoader')('other', {str(bytecode)!r})\n"
                     "spec = getattr(importlib.util, 'spec_from_' + 'loader')('other', loader)\n"
                     "module = getattr(importlib.util, 'module_from_' + 'spec')(spec)\n"
-                    "getattr(loader, 'exec_' + 'module')(module)\n")
+                    "getattr(loader, 'exec_' + 'module')(module)\n", encoding="utf-8")
                 self.pin().verify_scripts(self.game)
                 result = self.launch()
                 with self.subTest(suffix=suffix, filename=filename):
@@ -596,7 +599,7 @@ class ScriptPins(unittest.TestCase):
         self.script.write_text("import importlib.machinery\nimport importlib.util\n"
             f"loader = getattr(importlib.machinery, 'Extension' + 'FileLoader')('other', {str(self.helper)!r})\n"
             "spec = getattr(importlib.util, 'spec_from_' + 'loader')('other', loader)\n"
-            "getattr(importlib.util, 'module_from_' + 'spec')(spec)\n")
+            "getattr(importlib.util, 'module_from_' + 'spec')(spec)\n", encoding="utf-8")
         self.pin().verify_scripts(self.game)
         result = self.launch()
         self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
@@ -604,7 +607,7 @@ class ScriptPins(unittest.TestCase):
 
     def test_runtime_refuses_custom_non_source_loader_with_pinned_spec_origin(self):
         sentinel = self.game / "custom-loader-executed"
-        payload = f"open({str(sentinel)!r}, 'w').write('ran')"
+        payload = f"open({str(sentinel)!r}, 'w', encoding='utf-8').write('ran')"
         self.script.write_text("import builtins\nimport importlib.abc\nimport importlib.machinery\nimport importlib.util\n"
             "class OtherLoader(importlib.abc.Loader):\n"
             "    def create_module(self, spec): return None\n"
@@ -613,7 +616,7 @@ class ScriptPins(unittest.TestCase):
             "loader = OtherLoader()\n"
             f"spec = importlib.machinery.ModuleSpec('other', loader, origin={str(self.helper)!r})\n"
             "module = getattr(importlib.util, 'module_from_' + 'spec')(spec)\n"
-            "getattr(loader, 'exec_' + 'module')(module)\n")
+            "getattr(loader, 'exec_' + 'module')(module)\n", encoding="utf-8")
         self.pin().verify_scripts(self.game)
         result = self.launch()
         self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
@@ -623,14 +626,14 @@ class ScriptPins(unittest.TestCase):
     def test_direct_source_loader_uses_verified_snapshot_and_refuses_unpinned_file(self):
         sentinel = self.game / "source-loader-executed"
         other = self.script.parent / "other.py"
-        other.write_text(f"open({str(sentinel)!r}, 'w').write('ran')\n")
-        self.helper.write_text("print('direct pinned source')\n")
+        other.write_text(f"open({str(sentinel)!r}, 'w', encoding='utf-8').write('ran')\n", encoding="utf-8")
+        self.helper.write_text("print('direct pinned source')\n", encoding="utf-8")
         for path, expected in ((self.helper, 0), (other, 1)):
             self.script.write_text("import importlib.machinery\nimport importlib.util\n"
                 f"loader = getattr(importlib.machinery, 'Source' + 'FileLoader')('other', {str(path)!r})\n"
                 "spec = getattr(importlib.util, 'spec_from_' + 'loader')('other', loader)\n"
                 "module = getattr(importlib.util, 'module_from_' + 'spec')(spec)\n"
-                "getattr(loader, 'exec_' + 'module')(module)\n")
+                "getattr(loader, 'exec_' + 'module')(module)\n", encoding="utf-8")
             self.pin().verify_scripts(self.game)
             result = self.launch()
             self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
@@ -648,7 +651,7 @@ class ScriptPins(unittest.TestCase):
         probe.unlink()
         self.script.write_text("from pathlib import Path\n"
             "helper = Path(__file__).with_name('helper.py')\nhelper.unlink()\n"
-            f"helper.symlink_to({str(outside)!r})\nimport helper\n")
+            f"helper.symlink_to({str(outside)!r})\nimport helper\n", encoding="utf-8")
         self.pin()
         result = self.launch()
         self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
@@ -656,8 +659,8 @@ class ScriptPins(unittest.TestCase):
 
     def test_explicit_companion_root_controls_namespace_imports(self):
         namespace = self.game / "namespace"; namespace.mkdir()
-        helper = namespace / "helper.py"; helper.write_text("print('namespace companion')\n")
-        self.script.write_text("import namespace.helper\n")
+        helper = namespace / "helper.py"; helper.write_text("print('namespace companion')\n", encoding="utf-8")
+        self.script.write_text("import namespace.helper\n", encoding="utf-8")
         self.pin()
         record = self.document["scripts"]["finisher"]
         record["modules"]["namespace/helper.py"] = digest(helper.read_bytes())

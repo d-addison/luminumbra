@@ -56,11 +56,11 @@ while True:
             evidence.mkdir()
             if mode == 'receipt':
                 # Synthetic receipt tests preservation and joins, never rendering.
-                identity = json.loads(Path(os.environ['CLIENT_FIXTURE_IDENTITY']).read_text())
-                (evidence / 'session.json').write_text(json.dumps(identity, indent=2) + '\n')
+                identity = json.loads(Path(os.environ['CLIENT_FIXTURE_IDENTITY']).read_text(encoding="utf-8"))
+                (evidence / 'session.json').write_text(json.dumps(identity, indent=2) + '\n', encoding="utf-8")
             elif mode == 'failure-receipt':
                 (evidence / 'failure.json').write_text(json.dumps({'status': 'refused',
-                    'error': 'deliberate synthetic failure', 'visual_approved': False}))
+                    'error': 'deliberate synthetic failure', 'visual_approved': False}), encoding="utf-8")
             else:
                 (evidence / 'session.json').write_bytes(b' ' * (1024 * 1024 + 1))
         sys.exit(0)

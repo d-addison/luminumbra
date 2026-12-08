@@ -67,7 +67,7 @@ def main():
     for path, text in support.items():
         destination = args.build / path
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(text)
+        destination.write_text(text, encoding="utf-8")
     fixture = Path(__file__).resolve().parent
     executable = args.build / "foundation_reference"
     command = [args.compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -77,7 +77,7 @@ def main():
                "-I" + str(args.dependencies / "nlohmann_json/include"),
                str(fixture / "export_foundation.cpp"), str(args.build / "FarVolume.cpp"),
                str(args.build / "codec.cpp"), "-o", str(executable)]
-    (args.build / "compile-command.json").write_text(json.dumps(command, indent=2) + "\n")
+    (args.build / "compile-command.json").write_text(json.dumps(command, indent=2) + "\n", encoding="utf-8")
     subprocess.run(command, check=True)
     cases = json.loads(subprocess.check_output([str(executable)]))
     output = {"schema": 1, "foundation_commit": FOUNDATION, "runtime_reference_commit": RUNTIME_REFERENCE,
@@ -87,7 +87,7 @@ def main():
               "exporter_sha256": sha((fixture / "export_foundation.cpp").read_bytes()),
               "scope": "Original foundation generation only; no canonical code, runtime queue, native or performance acceptance.",
               "cases": cases}
-    args.output.write_text(json.dumps(output, indent=2) + "\n")
+    args.output.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

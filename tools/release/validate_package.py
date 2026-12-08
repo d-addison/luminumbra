@@ -59,13 +59,17 @@ def archive_entries(archive) -> list[tuple[str, str]]:
     if isinstance(archive, zipfile.ZipFile):
         result = []
         for member in archive.infolist():
+            # ZipInfo replaces os.sep in .filename when it reads an archive on
+            # Windows; orig_filename keeps the archive's own spelling, so a
+            # hostile backslash name is judged as written on every host.
+            name = member.orig_filename
             kind = stat.S_IFMT(member.external_attr >> 16)
-            directory = member.filename.replace("\\", "/").endswith("/")
+            directory = name.replace("\\", "/").endswith("/")
             if directory:
                 entry_kind = "dir" if kind in (0, stat.S_IFDIR) else "other"
             else:
                 entry_kind = "file" if kind in (0, stat.S_IFREG) else "other"
-            result.append((member.filename, entry_kind))
+            result.append((name, entry_kind))
         return result
     return [(member.name, "file" if member.isfile() else
              "dir" if member.isdir() else "other") for member in archive]

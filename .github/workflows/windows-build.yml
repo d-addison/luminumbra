@@ -211,6 +211,10 @@ jobs:
       # Shard 2 carries them: with a warm compiler cache its build and test partition is the shorter one.
       - name: Run standalone Python contracts (including CTest-registered suites)
         if: ${{ matrix.shard != 1 && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') }}
+        id: python-contracts
+        # A contract failure must not hide this shard's native results: the build and CTest
+        # still run, and the final step below fails the job.
+        continue-on-error: true
         shell: pwsh
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
@@ -489,6 +493,12 @@ jobs:
             build/release/ctest.partition.json
           if-no-files-found: error
           retention-days: 30
+      - name: Fail when standalone Python contracts failed
+        if: ${{ always() && steps.python-contracts.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          Write-Output '::error::Standalone Python contracts failed; see the Run standalone Python contracts step.'
+          exit 1
 
   windows-ucrt64:
     name: ${{ matrix.shard == 0 && 'Windows / MSYS2 UCRT64 full qualification' || format('Windows / MSYS2 UCRT64 shard {0}/2', matrix.shard) }}

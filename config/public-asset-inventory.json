@@ -1492,10 +1492,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 4984,
+      "bytes": 5038,
       "license": "MIT",
       "path": "test/fixtures/far_volume/generate_foundation.py",
-      "sha256": "85fdbf74ef6560342e24e185dca907ae3e4f9ca63dbbdf02f370101263abe85e",
+      "sha256": "87418651f12cf2b2673c44308bb6022560a1dce288ac9942b630952e96510278",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1541,10 +1541,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 4038,
+      "bytes": 4090,
       "license": "MIT",
       "path": "test/fixtures/smoke_artifact/generate_baseline.py",
-      "sha256": "27b2d677edf519c05be91d4762000cfff0704e3e5adf3271e11237aef39f49a5",
+      "sha256": "7c23b9e049996ac94d8b63286de6c42f6ef3391020c356442037732a456354be",
       "source": "Luminumbra test fixtures"
     },
     {
