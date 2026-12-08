@@ -567,7 +567,9 @@ class PackageTests(unittest.TestCase):
                         path = Path(temp) / ("package" + suffix)
                         with patch.object(zipfile.os, "sep", separator):
                             self.make_archive(path, members)
-                        self.assertEqual(validator.names(path), members)
+                            # Reading under a backslash separator replays Windows,
+                            # where ZipInfo rewrites .filename on every host read.
+                            self.assertEqual(validator.names(path), members)
 
     def test_main_and_cli_real_archives_and_multiple_inputs(self):
         with tempfile.TemporaryDirectory() as temp:
