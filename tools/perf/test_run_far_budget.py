@@ -59,6 +59,8 @@ class RunnerOverrideContractTests(unittest.TestCase):
         """Stop after inspecting launch arguments, before any process executes."""
 
     def check_launch(self, command, **kwargs):
+        self.assertEqual(command.count('--hidden-window'), 1)
+        self.assertEqual(command.count('--no-audio'), 1)
         declaration = Path(command[command.index('--declare-render-overrides') + 1])
         declared = json.loads(declaration.read_text(encoding='utf-8'))
         active = client_cli_overrides(command)
@@ -454,7 +456,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
             local['pose'] = dict(x=1.0, y=2.0, z=3.0, yaw=4.0, pitch=5.0)
             argv = runner.command(cell, local, matrix, 'client', 'capture', 'script')
             for flag, expected in (('--capture-size', cell['display']), ('--perf-profile', cell['profile']),
-                                    ('--render-benchmark-schema', 'v3'), ('--render-benchmark-warmup', '400'),
+                                    ('--render-benchmark-schema', 'v4' if cell['workload'] == 'traversal' and world['id'] in ('cave-dense', 'edited') else 'v3'), ('--render-benchmark-warmup', '400'),
                                     ('--world-preset', world['preset'])):
                 self.assertEqual(argv[argv.index(flag) + 1], expected)
             if cell['workload'] == 'traversal':
@@ -508,10 +510,12 @@ class FarBudgetRunnerTests(unittest.TestCase):
         pose = dict(x=1.0, y=2.0, z=3.0, yaw=4.0, pitch=5.0)
         seen = set()
         for cell in budget.cells(matrix):
-            world = dict(matrix['worlds'][0], pose=pose)
+            world = dict(next(w for w in matrix['worlds'] if w['id'] == cell['world']), pose=pose)
             with self.subTest(cell=cell['id']):
                 argv = runner.command(cell, world, matrix, 'client', 'capture', 'script')
                 self.assertEqual(argv.count('--hidden-window'), 1)
+                self.assertEqual(argv.count('--no-audio'), 1)
+                self.assertEqual(argv[argv.index('--world-preset') + 1], world['preset'])
                 seen.add(cell['workload'])
         self.assertIn('traversal', seen)
         self.assertGreater(len(seen), 1)

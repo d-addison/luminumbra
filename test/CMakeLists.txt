@@ -358,6 +358,7 @@ add_executable(common_tests
     common/FarWantedSet_test.cpp
     common/FarAuthorityOverlay_test.cpp
     common/FarEditedBake_test.cpp
+    common/FarBudgetWorldSpec_test.cpp
     # Snapshot cursor restoration and destination refusal cases are discovered
     # by common_tests for both active-region settings.
     common/GameSessionHeadlessWorld_test.cpp
@@ -3690,6 +3691,8 @@ add_test(NAME BlenderRecipeOperatorPython COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME RenderContractPython COMMAND "${Python3_EXECUTABLE}" ${CMAKE_SOURCE_DIR}/tools/perf/test_render_contract.py)
 add_test(NAME FarBudgetPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_far_budget.py)
+add_test(NAME FarBudgetWorldSpecsPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/perf/test_far_budget_world_specs.py)
 add_test(NAME FarBudgetRunnerPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_run_far_budget.py)
 add_test(NAME FarBudgetReceiptPython COMMAND "${Python3_EXECUTABLE}" -I -B
