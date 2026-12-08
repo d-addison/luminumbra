@@ -5635,7 +5635,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 git("switch", "-q", "--detach", qualified, cwd=work)
 
             git("switch", "-q", "--detach", qualified, cwd=work)
-            orphan = git("commit-tree", "-m", "Unrelated history", git("rev-parse", "HEAD^{tree}", cwd=work), cwd=work)
+            orphan = git("commit-tree", "-m", "Unrelated history", git("show", "-s", "--format=%T", "HEAD", cwd=work), cwd=work)
             records = {record: "{}\n", f"docs/release-gates/verdicts/v{version}/a.json": "{}\n"}
             bin_dir = base / "bin"
             bin_dir.mkdir()

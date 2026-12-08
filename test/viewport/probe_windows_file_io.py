@@ -34,7 +34,7 @@ def main():
     if os.name != 'nt':
         parser.error('Windows sharing qualification must run on Windows')
     args.receipt.parent.mkdir(parents=True, exist_ok=True)
-    with args.receipt.open('x') as stream:
+    with args.receipt.open('x', encoding="utf-8") as stream:
         json.dump({'schema': 'luminumbra.authoring.file_io.windows.v1',
                    'passed': False, 'state': 'started'}, stream)
     before, started = inputs(), time.monotonic()
@@ -56,7 +56,7 @@ def main():
         'elapsed_seconds': time.monotonic() - started,
         'passed': result.wasSuccessful() and result.testsRun == 19 and before == after and
                   all(allowed.get(test.id().rsplit('.', 1)[1]) == reason for test, reason in result.skipped)}
-    args.receipt.write_text(json.dumps(report, indent=2) + '\n')
+    args.receipt.write_text(json.dumps(report, indent=2) + '\n', encoding="utf-8")
     return 0 if report['passed'] else 1
 
 

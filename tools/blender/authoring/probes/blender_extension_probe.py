@@ -68,13 +68,13 @@ def main():
     for _ in range(3):
         operate('job.status')
     check('build publishes only MOCK generation', extension._session.status == 'MOCK — succeeded')
-    published = json.loads((project / '.mock-author/current.json').read_text())
+    published = json.loads((project / '.mock-author/current.json').read_text(encoding="utf-8"))
     operate('preview.open')
     check('preview visibly describes metadata only', 'no rendered image' in extension._session.status)
     operate('build')
     operate('job.cancel')
     check('cancellation preserves current generation', extension._session.status == 'MOCK — cancelled'
-          and published == json.loads((project / '.mock-author/current.json').read_text()))
+          and published == json.loads((project / '.mock-author/current.json').read_text(encoding="utf-8")))
     document = args.output / 'isolated.blend'
     bpy.ops.wm.save_as_mainfile(filepath=str(document))
     bpy.ops.wm.open_mainfile(filepath=str(document))

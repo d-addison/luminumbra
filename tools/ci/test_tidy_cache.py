@@ -127,7 +127,7 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
             "import subprocess, sys, time\n"
             'code = ("import os, pathlib, sys, time; "\n'
             '        "ready = pathlib.Path(sys.argv[1]); pending = ready.with_suffix(\\".ready\\"); "\n'
-            '        "pending.write_text(str(os.getpid())); pending.replace(ready); time.sleep(60)")\n'
+            '        "pending.write_text(str(os.getpid()), encoding=\'utf-8\'); pending.replace(ready); time.sleep(60)")\n'
             "subprocess.Popen([sys.executable, '-I', '-B', '-c', code, sys.argv[1]])\n"
             "print('driver output', flush=True)\n"
             + ("sys.exit(0)\n" if driver_exits else "time.sleep(60)\n"), encoding="utf-8")
@@ -162,10 +162,10 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
                 nonlocal grandchild, handle
                 if timeout is not None:
                     deadline = time.monotonic() + HANG_GUARD_SECONDS
-                    while not ready.exists() or not ready.read_text():
+                    while not ready.exists() or not ready.read_text(encoding="utf-8"):
                         case.assertLess(time.monotonic(), deadline, "grandchild did not start")
                         time.sleep(0.01)
-                    grandchild = int(ready.read_text())
+                    grandchild = int(ready.read_text(encoding="utf-8"))
                     if os.name == "nt":
                         handle = kernel.OpenProcess(0x100001, False, grandchild)
                         case.assertTrue(handle)
