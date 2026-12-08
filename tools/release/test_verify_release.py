@@ -280,11 +280,28 @@ class FakeRunner(verifier.Runner):
         if len(argv) > 1 and Path(argv[1]).name in ("validate_package.py", "validate_sbom.py"):
             key = Path(argv[1]).name
             if key == "validate_sbom.py" and "--package" in argv:
-                return verifier.Runner().run(argv, cwd=cwd)
+                return run_package_sbom_validator(argv[2:])
             if key == "validate_package.py" and Path(argv[2]).name in self.s["validators"]:
                 return self.s["validators"][Path(argv[2]).name]
             return self.s["validators"].get(key, (0, "ok", ""))
         return 1, "", f"unexpected command: {argv}"
+
+
+def run_package_sbom_validator(arguments: Sequence[str]) -> Tuple[int, str, str]:
+    """Run the real package-binding validator in this process.
+
+    The checks are the validator's own; only the per-call interpreter start is
+    avoided, which otherwise dominated this contract's run time.
+    """
+    import validate_sbom
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with mock.patch.object(sys, "argv", ["validate_sbom.py", *arguments]), \
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try:
+            status = validate_sbom.main()
+        except SystemExit as exit:  # argparse usage errors
+            status = exit.code if isinstance(exit.code, int) else 2
+    return status, stdout.getvalue(), stderr.getvalue()
 
 
 @contextlib.contextmanager
