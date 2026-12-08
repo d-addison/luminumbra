@@ -100,6 +100,74 @@ TEST(WeatherSystem, GeometryMatchesPinnedShape) {
     EXPECT_EQ(kMaxStormCells, 16);
 }
 
+TEST(WeatherSystem, AmbientContinuationRejectsMalformedStormCenters) {
+    using Luminumbra::Systems::AmbientContinuation;
+    WeatherSystem weather(kSeed);
+    WindFieldSystem wind(kSeed);
+    const AmbientContinuation valid{.tick = 17,
+                                    .anchor = kAnchor,
+                                    .constructor_state = false,
+                                    .storms = {{.center_world = {4, 5},
+                                                .velocity = {6, 7},
+                                                .intensity = 0.5f,
+                                                .spawn_tick = 11,
+                                                .lifetime_ticks = 240,
+                                                .seed_salt = 23}},
+                                    .strikes = {},
+                                    .wind = {}};
+    ASSERT_TRUE(Luminumbra::Systems::ValidAmbientContinuation(valid));
+    ASSERT_NO_THROW(weather.RestoreContinuation(valid, wind));
+    const auto weather_hash = weather.ComputeWeatherSubHash();
+    const auto wind_hash = wind.ComputeWindSubHash();
+    for (int axis = 0; axis < 2; ++axis) {
+        for (const float coordinate : {std::numeric_limits<float>::quiet_NaN(),
+                                       std::numeric_limits<float>::infinity(),
+                                       -std::numeric_limits<float>::infinity(),
+                                       33554432.0f,
+                                       -33554432.0f,
+                                       (std::numeric_limits<float>::max)(),
+                                       -(std::numeric_limits<float>::max)()}) {
+            SCOPED_TRACE(testing::Message() << axis << '/' << coordinate);
+            auto invalid = valid;
+            invalid.storms.front().center_world[axis] = coordinate;
+            EXPECT_FALSE(Luminumbra::Systems::ValidAmbientContinuation(invalid));
+            EXPECT_THROW(weather.RestoreContinuation(invalid, wind), std::invalid_argument);
+            EXPECT_EQ(weather.ComputeWeatherSubHash(), weather_hash);
+            EXPECT_EQ(wind.ComputeWindSubHash(), wind_hash);
+        }
+    }
+}
+
+TEST(WeatherSystem, AmbientContinuationAcceptsFiniteStormCentersOutsideRegionalDomain) {
+    using Luminumbra::Systems::AmbientContinuation;
+    WeatherSystem weather(kSeed);
+    WindFieldSystem wind(kSeed);
+    AmbientContinuation state{.tick = 17,
+                              .anchor = kAnchor,
+                              .constructor_state = false,
+                              .storms = {{.center_world = {0, 0},
+                                          .velocity = {0, 0},
+                                          .intensity = 0.5f,
+                                          .spawn_tick = 11,
+                                          .lifetime_ticks = 240,
+                                          .seed_salt = 23}},
+                              .strikes = {},
+                              .wind = {}};
+    // Ambient saves permit this wider domain; regional handover must seal it.
+    for (int axis = 0; axis < 2; ++axis) {
+        for (const float coordinate : {16777216.0f, 33554430.0f, -16777218.0f, -33554430.0f}) {
+            SCOPED_TRACE(testing::Message() << axis << '/' << coordinate);
+            state.storms.front().center_world = {0, 0};
+            state.storms.front().center_world[axis] = coordinate;
+            ASSERT_TRUE(Luminumbra::Systems::ValidAmbientContinuation(state));
+            ASSERT_NO_THROW(weather.RestoreContinuation(state, wind));
+            ASSERT_EQ(weather.StormCells().size(), 1u);
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(weather.StormCells().front().center_world[axis]),
+                      std::bit_cast<std::uint32_t>(coordinate));
+        }
+    }
+}
+
 TEST(WeatherSystem, RegionalStormQueriesBoundWorkAndPreserveCanonicalAccumulation) {
     using Luminumbra::Vec2;
     using Luminumbra::Systems::StormCell;
