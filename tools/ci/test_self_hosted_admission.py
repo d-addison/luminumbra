@@ -434,6 +434,16 @@ class AdmissionTests(unittest.TestCase):
             self.assertNotIn("LUM_SELF_HOSTED", workflow)
             self.assertNotIn("lum-vq1", workflow)
 
+    def test_workflow_reads_use_utf8_with_a_windows_locale_default(self):
+        original = Path.read_text
+
+        def windows_default(path, *args, **options):
+            options.setdefault("encoding", "cp1252")
+            return original(path, *args, **options)
+
+        with patch.object(Path, "read_text", windows_default):
+            self.test_suite_registration_and_no_linux_routing()
+
     def test_standalone_invocation_cannot_report_admission(self):
         result = subprocess.run([sys.executable, "-I", "-B", str(Path(ADMISSION.__file__))],
                                 capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False)

@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import struct
 import sys
@@ -24,6 +26,11 @@ from test_fixture_hash import directory_link, remove_directory_link
 HASH = "0123456789abcdef"
 EFFECTIVE = {"active_regions": True, "plant_growth": True, "future_gate": True,
              "finite_hydrology": True, "weather_rain": True}
+LOADER_SOURCES = ("binary", "dump_binary", "library")
+LOADER_MATRIX_METHODS = (
+    "test_linux_runpath_refusals_precede_invocations_and_publication",
+    "test_linux_interpreter_refusals_precede_invocations_and_publication",
+)
 
 
 def encoded(value):
@@ -346,7 +353,8 @@ class ActiveRegionCaptureContract(unittest.TestCase):
                 self.assertFalse(args.evidence_dir.exists())
                 self.assertFalse(any(argv[0] != "git" for argv, _ in runner.calls))
 
-    def assert_loader_refusal_before_publication(self, args, runner, message, *, snapshot_directory=None):
+    def assert_loader_refusal_before_publication(self, args, runner, message, retained_inputs,
+                                                 *, snapshot_directory=None):
         tour = check.parse(args.tour.read_bytes())
         with mock.patch.object(capture, "resolved_fixture_hash", return_value="b" * 64):
             tour["identity"] = capture.identities(args.repository, args.root, args.binary,
@@ -354,7 +362,18 @@ class ActiveRegionCaptureContract(unittest.TestCase):
         for stage in tour["stages"]:
             stage["identity"] = tour["identity"]
         args.tour.write_bytes(encoded(tour))
-        with self.assertRaisesRegex(ValueError, message):
+        original_read = check.read
+
+        def read(root, name, *, limit=check.MAX_FILE):
+            # The matrix mutates only executable/ELF bytes. Its thirteen retained
+            # tour artifacts are immutable and were admitted once by the owning reader.
+            if root == args.tour.parent and name in retained_inputs:
+                raw = retained_inputs[name]
+                self.assertLessEqual(len(raw), limit)
+                return raw
+            return original_read(root, name, limit=limit)
+
+        with mock.patch.object(check, "read", side_effect=read), self.assertRaisesRegex(ValueError, message):
             if snapshot_directory is None:
                 run_capture(args, runner)
             else:
@@ -376,9 +395,11 @@ class ActiveRegionCaptureContract(unittest.TestCase):
             "origin-suffix-token": [b"/$ORIGIN_suffix"], "double-slash": [b"$ORIGIN//"],
             "duplicate": [b"$ORIGIN", b"${ORIGIN}"], "staged-parent-detour": None,
         }
-        for selected in ("binary", "dump_binary", "library"):
+        for selected in getattr(self, "loader_sources", LOADER_SOURCES):
             with tempfile.TemporaryDirectory() as temp:
                 args, runner = fixture(Path(temp))
+                retained_inputs = {path.name: check.read(args.tour.parent, path.name)
+                                   for path in args.tour.parent.iterdir() if path != args.tour}
                 source = args.binary.parent / "libouter.so" if selected == "library" else getattr(args, selected)
                 for case, runpaths in cases.items():
                     with self.subTest(selected=selected, case=case):
@@ -395,7 +416,8 @@ class ActiveRegionCaptureContract(unittest.TestCase):
                         dependency = None if case == "absolute-empty-sdk" else b"libnetwork.so"
                         source.write_bytes(elf(dependency=dependency, runpaths=runpaths))
                         message = "ambiguous RUNPATH" if case == "duplicate" else "RUNPATH outside staged directory"
-                        self.assert_loader_refusal_before_publication(args, runner, message, snapshot_directory=snapshot)
+                        self.assert_loader_refusal_before_publication(args, runner, message, retained_inputs,
+                                                                      snapshot_directory=snapshot)
 
     def test_linux_runpath_allows_only_literal_staged_directory(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -495,16 +517,19 @@ class ActiveRegionCaptureContract(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux staging paths")
     def test_linux_interpreter_refusals_precede_invocations_and_publication(self):
-        for selected in ("binary", "dump_binary", "library"):
+        for selected in getattr(self, "loader_sources", LOADER_SOURCES):
             with tempfile.TemporaryDirectory() as temp:
                 args, runner = fixture(Path(temp))
+                retained_inputs = {path.name: check.read(args.tour.parent, path.name)
+                                   for path in args.tour.parent.iterdir() if path != args.tour}
                 source = args.binary.parent / "libouter.so" if selected == "library" else getattr(args, selected)
                 for case, raw in invalid_interpreter_elfs().items():
                     with self.subTest(selected=selected, case=case):
                         runner.calls.clear()
                         args.evidence_dir = Path(temp) / ("evidence-" + case)
                         source.write_bytes(raw)
-                        self.assert_loader_refusal_before_publication(args, runner, "cannot isolate Linux dependencies")
+                        self.assert_loader_refusal_before_publication(args, runner, "cannot isolate Linux dependencies",
+                                                                      retained_inputs)
 
     def test_linux_interpreters_and_static_objects_in_both_elf_classes_and_byte_orders(self):
         approved = (b"/lib64/ld-linux-x86-64.so.2", b"/lib/ld-linux-aarch64.so.1",
@@ -977,10 +1002,83 @@ class ActiveRegionCaptureContract(unittest.TestCase):
         for name, filename in (("ActiveRegionCaptureContract", "test_capture_active_regions.py"),
                                ("ActiveRegionEvidenceContract", "test_check_active_regions.py"),
                                ("ActiveRegionRecordEvidenceContract", "test_check_active_region_records.py")):
+            arguments = ("\n        ActiveRegionCaptureContract.test_capture_complete_and_environment_unchanged"
+                         if name == "ActiveRegionCaptureContract" else "")
             self.assertIn(f'add_test(NAME {name}\n    COMMAND "${{Python3_EXECUTABLE}}" -I -B '
-                          f'"${{CMAKE_SOURCE_DIR}}/tools/perf/{filename}")', cmake)
+                          f'"${{CMAKE_SOURCE_DIR}}/tools/perf/{filename}"{arguments})', cmake)
             self.assertIn(f'"tools/perf/{filename}",', standalone.split("PYTHON_MODULES =", 1)[0])
+        roster = re.search(r"foreach\(active_region_capture_case IN ITEMS\s+(.*?)\)\n(.*?)endforeach\(\)",
+                           cmake, re.S)
+        self.assertIsNotNone(roster)
+        cases = roster[1].split()
+        expected = {name.removeprefix("test_") for name in
+                    unittest.defaultTestLoader.getTestCaseNames(type(self))}
+        expected.remove("capture_complete_and_environment_unchanged")
+        matrix_methods = {name.removeprefix("test_") for name in LOADER_MATRIX_METHODS}
+        expected -= matrix_methods
+        self.assertEqual(set(cases), expected)
+        self.assertEqual(len(cases), len(expected))
+        self.assertIn('NAME ActiveRegionCaptureContract_${active_region_capture_case}', roster[2])
+        self.assertIn('ActiveRegionCaptureContract.test_${active_region_capture_case}', roster[2])
+        self.assertIn('PROPERTIES LABELS "simulation;tools" TIMEOUT 30', roster[2])
+        sources = re.search(r"foreach\(active_region_loader_source IN ITEMS (.*?)\)", cmake)
+        matrix = re.search(r"foreach\(active_region_loader_case IN ITEMS\s+(.*?)\)\n(.*?)endforeach\(\)",
+                           cmake, re.S)
+        self.assertIsNotNone(sources)
+        self.assertIsNotNone(matrix)
+        self.assertEqual(sources[1].split(), list(LOADER_SOURCES))
+        self.assertEqual(sorted(matrix[1].split()), sorted(matrix_methods))
+        self.assertIn('--loader-source ${active_region_loader_source}', matrix[2])
+        self.assertIn('ActiveRegionCaptureContract.test_${active_region_loader_case}', matrix[2])
+        self.assertIn('NAME ActiveRegionCaptureContract_${active_region_loader_case}_${active_region_loader_source}',
+                      matrix[2])
+        self.assertIn('PROPERTIES LABELS "simulation;tools" TIMEOUT 30', matrix[2])
+
+        # A cell is selectable only together with its one matrix method. A plain
+        # invocation and unittest discovery must still cover the complete suite.
+        for source in LOADER_SOURCES:
+            for method in LOADER_MATRIX_METHODS:
+                for success in (False, True):
+                    case = unittest.FunctionTestCase(lambda: None)
+                    suite = unittest.TestSuite([case])
+                    with mock.patch.object(unittest.defaultTestLoader, "loadTestsFromName", return_value=suite), \
+                            mock.patch.object(unittest, "TextTestRunner") as runner:
+                        runner.return_value.run.return_value.wasSuccessful.return_value = success
+                        self.assertEqual(capture_contract_main([
+                            "--loader-source", source, "ActiveRegionCaptureContract." + method]), int(not success))
+                    self.assertEqual(case.loader_sources, (source,))
+        with mock.patch.object(unittest, "main") as main:
+            main.return_value.result.wasSuccessful.return_value = True
+            self.assertEqual(capture_contract_main([]), 0)
+            self.assertEqual(main.call_args.kwargs["argv"], [sys.argv[0]])
+        for argv in (("--loader-source",), ("--loader-source", "unknown"),
+                     ("--loader-source", "binary"), ("--loader-source", "binary", "unknown"),
+                     ("--loader-source", "binary", "ActiveRegionCaptureContract"),
+                     ("--loader-source", "binary", "--unknown"),
+                     ("--loader-source", "binary", "--loader-source", "library",
+                      "ActiveRegionCaptureContract." + LOADER_MATRIX_METHODS[0])):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                capture_contract_main(list(argv))
+            self.assertEqual(error.exception.code, 2)
+
+
+def capture_contract_main(argv=None):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--loader-source", choices=LOADER_SOURCES, action="append")
+    options, selection = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+    if options.loader_source is None:
+        result = unittest.main(module=__name__, argv=[sys.argv[0], *selection], exit=False).result
+    else:
+        methods = {"ActiveRegionCaptureContract." + name for name in LOADER_MATRIX_METHODS}
+        if len(options.loader_source) != 1 or len(selection) != 1 or selection[0] not in methods:
+            parser.error("--loader-source requires exactly one loader matrix method")
+        suite = unittest.defaultTestLoader.loadTestsFromName(selection[0], module=sys.modules[__name__])
+        for case in suite:
+            case.loader_sources = tuple(options.loader_source)
+        result = unittest.TextTestRunner().run(suite)
+    return int(not result.wasSuccessful())
 
 
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(capture_contract_main())

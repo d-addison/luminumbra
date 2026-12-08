@@ -2938,8 +2938,59 @@ set_tests_properties(StationDiscoveryNumericRefusals PROPERTIES LABELS "world;to
 set_tests_properties(StationDiscoveryContract StationDiscoveryCliSmoke
     PROPERTIES LABELS "world;tools" TIMEOUT 120)
 
+# Each independent capture case keeps the same deadline with Windows headroom.
 add_test(NAME ActiveRegionCaptureContract
-    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_active_regions.py")
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_active_regions.py"
+        ActiveRegionCaptureContract.test_capture_complete_and_environment_unchanged)
+foreach(active_region_capture_case IN ITEMS
+    changed_source_or_snapshot_libraries_refuse_publication
+    commands_cover_enabled_record_replay_and_moving_flags
+    destinations_and_existing_evidence_refused
+    each_invocation_isolates_inherited_loader_environment
+    failed_and_incomplete_captures_never_publish_manifest
+    final_publication_failure_keeps_only_diagnostic_pending_file
+    library_and_content_scans_share_entry_and_byte_bounds
+    library_identity_binds_names_empty_sets_and_additions
+    linux_interpreter_reads_are_bounded_and_fail_closed
+    linux_interpreters_and_static_objects_in_both_elf_classes_and_byte_orders
+    linux_loader_checks_both_executables_and_libraries_before_publication
+    linux_loader_metadata_and_import_refusals
+    linux_runpath_allows_only_literal_staged_directory
+    linux_runpath_checks_both_elf_classes_endians_and_tag_orders
+    linux_runpath_metadata_reads_are_bounded_and_fail_closed
+    linux_runpath_refuses_external_paths_without_probing
+    loader_platform_and_directory_refusals
+    missing_and_mixed_tour_stages_refused
+    optional_placement_defaults_and_escape_in_runtime_snapshot
+    refuses_timeout_dirty_source_changed_identity_and_export_mismatch
+    replaced_and_restored_sources_never_change_executed_snapshots
+    snapshot_refuses_partial_unreadable_oversized_and_changed_inputs
+    source_identities_refuse_oversized_content_before_capture
+    staged_libraries_are_copied_and_bound_for_both_executables
+    suite_is_registered_for_ctest_and_standalone_ci
+    write_and_flush_failure_do_not_publish_manifest
+)
+    add_test(NAME ActiveRegionCaptureContract_${active_region_capture_case}
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_active_regions.py"
+        ActiveRegionCaptureContract.test_${active_region_capture_case})
+    set_tests_properties(ActiveRegionCaptureContract_${active_region_capture_case}
+        PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+endforeach()
+# Each loader matrix cell is independent; retain all three executable/library sites.
+foreach(active_region_loader_source IN ITEMS binary dump_binary library)
+    foreach(active_region_loader_case IN ITEMS
+        linux_runpath_refusals_precede_invocations_and_publication
+        linux_interpreter_refusals_precede_invocations_and_publication)
+        add_test(NAME ActiveRegionCaptureContract_${active_region_loader_case}_${active_region_loader_source}
+            COMMAND "${Python3_EXECUTABLE}" -I -B
+            "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_active_regions.py"
+            --loader-source ${active_region_loader_source}
+            ActiveRegionCaptureContract.test_${active_region_loader_case})
+        set_tests_properties(ActiveRegionCaptureContract_${active_region_loader_case}_${active_region_loader_source}
+            PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+    endforeach()
+endforeach()
 add_test(NAME ActiveRegionEvidenceContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py")
 add_test(NAME ActiveRegionRecordEvidenceContract

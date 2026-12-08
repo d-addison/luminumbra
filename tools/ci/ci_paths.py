@@ -766,8 +766,9 @@ def _stop_tree(process: subprocess.Popen, force: bool) -> None:
         else:
             command = ["taskkill", "/PID", str(process.pid), "/T"]
             subprocess.run(command + (["/F"] if force else []), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    except (OSError, ValueError):
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                           timeout=REAP_SECONDS)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
 
 
@@ -877,14 +878,29 @@ def _drain(stream, chunks: list[bytes], abandoned: threading.Event, lock,
             pass
 
 
+def _wait_python_test(process: subprocess.Popen, processes: ActiveProcesses) -> None:
+    """Wait normally, but bound a cancelled worker even if tree termination fails."""
+    while True:
+        try:
+            process.wait(timeout=0.1)
+            return
+        except subprocess.TimeoutExpired:
+            if processes.stopping:
+                break
+    # Allow the existing shutdown phases to finish before bounding the drain.
+    try:
+        process.wait(timeout=INTERRUPT_GRACE_SECONDS + TERMINATE_GRACE_SECONDS + REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_python_test_buffered(root: Path, command: tuple[str, ...],
                               processes: ActiveProcesses) -> tuple[int, str, float]:
     """Run one test with its output buffered; its process group is stopped when it ends the lane.
 
-    The output is read on a helper thread, so a descendant that keeps the pipe open after
-    the test exited cannot hang the lane: once the test is gone the lane waits a bounded
-    time for the output, kills what is left of the test's process group, and, if a
-    descendant outside that group still holds the pipe, reports the output read so far.
+    The output is read on a helper thread. After exit or the cancellation deadline,
+    wait a bounded time for output, kill what is left of the test's process group,
+    and report the output read so far if a surviving writer still holds the pipe.
     """
     started = time.monotonic()
     chunks: list[bytes] = []
@@ -895,15 +911,21 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
     note = ""
     process = _start_python_test(root, command)
     try:
-        processes.register(process)
+        refused = False
+        try:
+            processes.register(process)
+        except LaneInterrupted:
+            # Registration has already stopped this late child. It may have written
+            # output before stop() won the race; drain and report those bytes too.
+            refused = True
         reader = threading.Thread(target=_drain, args=(process.stdout, chunks, abandoned, output_lock,
                                                       MAX_BUFFERED_OUTPUT_BYTES, limited), daemon=True)
         reader.start()
-        process.wait()
+        if not refused:
+            _wait_python_test(process, processes)
         reader.join(INTERRUPT_DRAIN_SECONDS if processes.stopping else PIPE_DRAIN_SECONDS)
-        # The group id is the leader pid, and this kill follows its reap immediately:
-        # remaining members still own that id; an empty group is harmless to signal.
-        # Do this even at EOF: descendants may have redirected their output elsewhere.
+        # Kill the group even at EOF: descendants may have redirected their output,
+        # or the leader may have survived the cancellation deadline.
         _stop_tree(process, force=True)
         tree_stopped = True
         if reader.is_alive():
@@ -911,7 +933,7 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
         if reader.is_alive():
             with output_lock:
                 abandoned.set()
-            note = "\n[output truncated: a descendant outside the test's process group kept the pipe open]\n"
+            note = "\n[output truncated: a process kept the pipe open past the drain deadline]\n"
     finally:
         if reader is not None and reader.is_alive():
             with output_lock:
@@ -929,7 +951,8 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
         if limited.is_set():
             output += "\n[output truncated: buffer limit reached]\n"
     output += note + getattr(process, "_ci_start_error", "")
-    return process.returncode, output, time.monotonic() - started
+    code = process.returncode if process.returncode is not None else INTERRUPTED_EXIT_CODE
+    return code, output, time.monotonic() - started
 
 
 def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall: float) -> None:
@@ -981,19 +1004,43 @@ def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
 
         processes = ActiveProcesses()
         pool = ThreadPoolExecutor(max_workers=jobs)
+        pending = {}
+
+        def report_future(future) -> None:
+            report(pending[future], *future.result())
+            del pending[future]
+
         try:
-            futures = {pool.submit(_run_python_test_buffered, root, command, processes): command
-                       for command in batch}
-            for future in as_completed(futures):
-                report(futures[future], *future.result())
-            pool.shutdown()
+            for command in batch:
+                pending[pool.submit(_run_python_test_buffered, root, command, processes)] = command
+            for future in as_completed(tuple(pending)):
+                report_future(future)
             for command in tail:
-                report(command, *_run_python_test_buffered(root, command, processes))
+                # Keep the reader and wait in a worker here too: an interrupt on the
+                # main thread must not abandon the pipe before child cleanup runs.
+                future = pool.submit(_run_python_test_buffered, root, command, processes)
+                pending[future] = command
+                for finished in as_completed((future,)):
+                    report_future(finished)
         except KeyboardInterrupt:
             # Queued tests must not start, and active ones must not outlive the lane.
             pool.shutdown(wait=False, cancel_futures=True)
-            processes.stop()
-            pool.shutdown(wait=True)
+            try:
+                processes.stop()
+            finally:
+                pool.shutdown(wait=True)
+                # Workers have completed their bounded drain. Publish every unreported
+                # result, even after a second interrupt during graceful shutdown.
+                for future in tuple(pending):
+                    if not future.cancelled():
+                        command = pending[future]
+                        try:
+                            result = future.result()
+                        except (Exception, KeyboardInterrupt) as error:
+                            # A failed worker must not hide the other children's output.
+                            result = (1, f"python-tests: {type(error).__name__}: {error}\n", 0.0)
+                        report(command, *result)
+                        del pending[future]
             print("python-tests interrupted; queued test files were cancelled.", file=sys.stderr)
             return INTERRUPTED_EXIT_CODE
         finally:
