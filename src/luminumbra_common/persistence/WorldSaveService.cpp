@@ -8497,7 +8497,14 @@ bool ValidPairFilename(const std::filesystem::path& filename) {
 }
 
 struct PairDirectoryMutex {
+#if defined(_WIN32)
+    // Own the per-directory kernel object explicitly. A statically initialized
+    // libstdc++ gthread mutex need not destroy a lazily allocated native handle.
+    // This owner also closes it if allocation of the registry entry fails.
+    Filesystem::NativeFileOwner mutex{::CreateMutexW(nullptr, FALSE, nullptr)};
+#else
     std::recursive_timed_mutex mutex;
+#endif
     bool active = false;
 };
 
@@ -8526,13 +8533,19 @@ public:
                 locks.directories.insert_or_assign(identity, m_mutex);
             }
         }
-        m_lock = std::unique_lock(m_mutex->mutex, std::defer_lock);
         // Wait at most one second for another thread. Reentrant admission must
         // refuse immediately: waiting for our own guard would deadlock.
+#if defined(_WIN32)
+        const auto acquired = ::WaitForSingleObject(m_mutex->mutex.get(), 1000);
+        if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED)
+            return;
+#else
+        m_lock = std::unique_lock(m_mutex->mutex, std::defer_lock);
         if (!m_lock.try_lock_for(std::chrono::seconds(1)))
             return;
+#endif
         if (m_mutex->active) {
-            m_lock.unlock();
+            unlock();
             return;
         }
         m_mutex->active = true;
@@ -8541,7 +8554,7 @@ public:
     ~PairDirectoryLock() {
         if (m_admitted) {
             m_mutex->active = false;
-            m_lock.unlock();
+            unlock();
         }
         // Keep registry storage bounded to directories with live guards/waiters.
         auto& locks = DirectoryLocks();
@@ -8556,9 +8569,19 @@ public:
     }
 
 private:
+    void unlock() {
+#if defined(_WIN32)
+        ::ReleaseMutex(m_mutex->mutex.get());
+#else
+        m_lock.unlock();
+#endif
+    }
+
     PairIdentity m_identity;
     std::shared_ptr<PairDirectoryMutex> m_mutex;
+#if !defined(_WIN32)
     std::unique_lock<std::recursive_timed_mutex> m_lock;
+#endif
     bool m_admitted = false;
 };
 
