@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "7413062e26a50e0552e7c943f184536f0d7ea59f113366b4b1bfdb6579f456fc",
+  "reason": "The selection comes from three client measurement headers: RenderMeasurement.h, GpuPassTiming.h and RenderBenchmarkReport.h. Every scenario and benchmark translation unit includes them. The change adds header-only GPU timestamp classification (a frame-begin query and an unavailable reason per pass) and does not change any engine or common header."
+}
