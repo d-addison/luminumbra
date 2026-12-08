@@ -1,4 +1,5 @@
 #include "../fixtures/TerrainFixtureParams.h"
+#include "../support/CheckedLatch.h"
 #include "../support/UniqueTempPath.h"
 #include "core/JobSystem.h"
 #include "luminumbra_client/rendering/Camera.h"
@@ -55,7 +56,8 @@ using namespace Luminumbra::World;
 using namespace Luminumbra::Rendering;
 
 struct BuildGate {
-    std::latch entered{1}, release{1}, exited{1};
+    // Checked on every toolchain: a second release count_down aborts MSVC test binaries.
+    Luminumbra::Test::CheckedLatch entered{1}, release{1}, exited{1};
     std::atomic<bool> first_sample{true};
 };
 
@@ -3031,7 +3033,9 @@ TEST(FarWorldHandoffRenderer, SessionImageLivesThroughHeldWorkerBackendTransfer)
     struct ReleaseHeldWorker {
         BuildGate& barrier;
         ~ReleaseHeldWorker() {
-            barrier.release.count_down();
+            // Drain normally releases the worker; release here only on a fatal exit.
+            if (!barrier.release.try_wait())
+                barrier.release.count_down();
         }
     };
     renderer.InstallBackend(std::make_unique<Driver>(state));

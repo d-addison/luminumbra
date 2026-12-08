@@ -71,7 +71,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                     presets = root / "worlds/atlas/presets"
                     presets.mkdir(parents=True)
                     for name in capture.PRESETS:
-                        (presets / f"{name}.json").write_text('{}')
+                        (presets / f"{name}.json").write_text('{}', encoding="utf-8")
                     path = presets / f"{preset}.json"
                     if invalid is None:
                         path.unlink()
@@ -102,7 +102,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
             evidence = root / "evidence"
             for reference in ROOTED_REFERENCES + ESCAPING_REFERENCES:
                 (presets / "default.json").write_text(json.dumps({
-                    "generation_params": {"biomes": {"table": reference}}}))
+                    "generation_params": {"biomes": {"table": reference}}}), encoding="utf-8")
                 with self.subTest(reference=reference), \
                         mock.patch.object(capture, "__file__", str(root / "tools/perf/capture_sim_budget.py")), \
                         mock.patch("sys.argv", ["capture_sim_budget.py", "--binary", str(binary),
@@ -309,11 +309,11 @@ class SimBudgetCaptureTests(unittest.TestCase):
                 pool = common / "structures/cairn"
                 pool.mkdir(parents=True)
                 (common / "systems.json").write_bytes(systems)
-                (pool / "cairn.json").write_text('{"weight":1}')
+                (pool / "cairn.json").write_text('{"weight":1}', encoding="utf-8")
                 presets = root / "worlds/atlas/presets"
                 presets.mkdir(parents=True)
                 for preset in capture.PRESETS:
-                    (presets / f"{preset}.json").write_text("{}")
+                    (presets / f"{preset}.json").write_text("{}", encoding="utf-8")
                 binary = root / "synthetic-server"
                 binary.write_bytes(b"synthetic server; never executed")
                 evidence = root / "evidence"
@@ -326,7 +326,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                     def run(argv, **kwargs):
                         self.assertEqual(kwargs["cwd"], root)
                         current = dict(sample, preset=argv[argv.index("--preset") + 1])
-                        Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current))
+                        Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current), encoding="utf-8")
 
                     # The executable result is synthetic; input traversal and
                     # pre/post-capture identities run on the real filesystem.
@@ -337,7 +337,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                             mock.patch.object(capture.subprocess, "run", side_effect=run), \
                             contextlib.redirect_stdout(io.StringIO()):
                         self.assertEqual(capture.main(), 0)
-                    manifest = json.loads((evidence / "capture.json").read_text())
+                    manifest = json.loads((evidence / "capture.json").read_text(encoding="utf-8"))
                     self.assertEqual(manifest["fixture_hash"], capture.capture_fixture_hash(root))
                     self.assertEqual(manifest["preset_hash"], fixture_hash(presets, reference_root=root / "data"))
                     self.assertEqual([entry["preset"] for entry in manifest["runs"]], list(capture.PRESETS))
@@ -358,14 +358,14 @@ class SimBudgetCaptureTests(unittest.TestCase):
                 base, head = comparison_tests.ComparisonFixtureTest.comparison_checkouts(parent)
                 pool = base / "data/common/structures/cairn"
                 pool.mkdir(parents=True)
-                (pool / "cairn.json").write_text('{"weight":1}')
+                (pool / "cairn.json").write_text('{"weight":1}', encoding="utf-8")
                 placement = pool / "placement.json"
                 if dangling:
                     directory_link(placement, pool / "missing.json")
                 try:
                     receipt = parent / "preparation.json"
                     comparison.prepare(base, head, receipt)
-                    records = json.loads(receipt.read_text())["runs"]
+                    records = json.loads(receipt.read_text(encoding="utf-8"))["runs"]
                     # Only process execution is synthetic. The preparation,
                     # copied files, hashes, manifest and validators are real.
                     sample = artifact()
@@ -381,7 +381,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                             self.assertEqual(kwargs["cwd"], root)
                             self.assertEqual(argv[argv.index("--root") + 1], str(root))
                             current = dict(sample, preset=argv[argv.index("--preset") + 1])
-                            Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current))
+                            Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current), encoding="utf-8")
                             commands.append(argv)
 
                         with mock.patch.object(capture, "__file__", str(root / "tools/perf/capture_sim_budget.py")), \
@@ -391,7 +391,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                                 mock.patch.object(capture.subprocess, "run", side_effect=run), \
                                 contextlib.redirect_stdout(io.StringIO()):
                             self.assertEqual(capture.main(), 0)
-                        manifest = json.loads((evidence / "capture.json").read_text())
+                        manifest = json.loads((evidence / "capture.json").read_text(encoding="utf-8"))
                         self.assertEqual(manifest["fixture_hash"],
                                          comparison.identity(root))
                         self.assertEqual(manifest["preset_hash"],
@@ -419,8 +419,8 @@ class SimBudgetCaptureTests(unittest.TestCase):
                 presets = root / "worlds/atlas/presets"
                 presets.mkdir(parents=True)
                 for preset in capture.PRESETS:
-                    (presets / f"{preset}.json").write_text("{}")
-                (root / changed).write_text('{}')
+                    (presets / f"{preset}.json").write_text("{}", encoding="utf-8")
+                (root / changed).write_text('{}', encoding="utf-8")
                 binary = root / "server"
                 binary.write_bytes(b"synthetic server")
                 evidence = root / "evidence"
@@ -428,10 +428,10 @@ class SimBudgetCaptureTests(unittest.TestCase):
 
                 def run(argv, **kwargs):
                     current = dict(data, preset=argv[argv.index("--preset") + 1])
-                    Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current))
+                    Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current), encoding="utf-8")
                     runs.append(current["preset"])
                     if len(runs) == 2:
-                        (root / changed).write_text('{"changed":1}')
+                        (root / changed).write_text('{"changed":1}', encoding="utf-8")
 
                 with mock.patch.object(capture, "__file__", str(root / "tools/perf/capture_sim_budget.py")), \
                         mock.patch("sys.argv", ["capture_sim_budget.py", "--binary", str(binary),
