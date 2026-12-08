@@ -2840,8 +2840,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
             // 5b.: the soil-nutrient + irrigation-moisture FIELDS update BEFORE plant
             // growth (slot 6) so growth reads FRESH availability, not last tick's (the prior order
             // had growth at slot 6 reading grids that only updated at slot 7 -> a 1-tick-stale
-            // env). Opt-in via WaterSource/SoilFeeder; a world with none updates no grid, so the
-            // canonical roster is byte-identical. The shared foliage field anchor (origin + cell
+            // env). WaterSource/SoilFeeder opt in to grid creation; existing soil keeps
+            // regenerating without feeders. The shared foliage field anchor (origin + cell
             // size) is hoisted here so both the growth env-sampler (slot 6) and the  living-world
             // systems (slot 7) share it.
             constexpr int kFoliageFieldCells = 256;   // grid extent (cells)
@@ -2875,13 +2875,14 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 }
                 budget.Next(Stage::Soil, [&] {
                     return (!m_activeRegionsEnabled || !m_regionSchedule.due.empty()) &&
-                                   SimParticipantCount<TelemetryComp::SoilFeederComponent>(
-                                       foliage_registry) != 0
+                                   (m_soilGrid ||
+                                    SimParticipantCount<TelemetryComp::SoilFeederComponent>(
+                                        foliage_registry) != 0)
                                ? static_cast<std::uint64_t>(kFoliageFieldCells) * kFoliageFieldCells
                                : 0ull;
                 });
                 if (!m_activeRegionsEnabled &&
-                    !foliage_registry.view<Comp::SoilFeederComponent>().empty()) {
+                    (m_soilGrid || !foliage_registry.view<Comp::SoilFeederComponent>().empty())) {
                     if (!m_soilGrid)
                         m_soilGrid =
                             std::make_unique<fol::SoilGrid>(kFoliageFieldCells, kFoliageFieldCells);

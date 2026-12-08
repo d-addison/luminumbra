@@ -17563,6 +17563,134 @@ TEST(GameSessionHeadlessWorldTest, FoliageCompletionStampRefusesUnknownFrozenAnd
     EXPECT_EQ(ledger.encode(), before);
 }
 
+TEST(GameSessionHeadlessWorldTest, FoliageSoilRegeneratesAfterLastFeederIsDestroyed) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    session.SetActiveRegionsEnabled(false);
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Fallow soil", "1337", "default"));
+    session.SetSimBudgetTelemetryEnabled(true);
+    const auto expect_work = [&](std::uint64_t expected) {
+        const auto& samples =
+            session.GetSimBudgetTelemetry().SamplesByStage()[static_cast<std::size_t>(
+                luminumbra::simulation::SimBudgetStage::Soil)];
+        ASSERT_FALSE(samples.empty());
+        EXPECT_EQ(samples.back().work, expected);
+    };
+    TickOnce(session);
+    ASSERT_EQ(session.GetFoliageSoilGrid(), nullptr);
+    ASSERT_NO_FATAL_FAILURE(expect_work(0));
+    auto& registry = session.GetRegistry();
+    const auto plant = ClockTestPlant(registry, session.GetMetadata().spawnPoint);
+    registry.emplace<C::SoilFeederComponent>(plant).uptake = 100;
+    for (unsigned tick = 0; tick < 3; ++tick) {
+        TickOnce(session);
+    }
+    const auto* soil = session.GetFoliageSoilGrid();
+    ASSERT_NE(soil, nullptr);
+    const int cell_x = soil->width() / 2, cell_z = soil->height() / 2;
+    auto expected = soil->AtCell(cell_x, cell_z);
+    ASSERT_LT(expected, Foliage::kSoilBaseline);
+    registry.destroy(plant);
+    ASSERT_TRUE(registry.view<C::SoilFeederComponent>().empty());
+    const auto work =
+        static_cast<std::uint64_t>(soil->width()) * static_cast<std::uint64_t>(soil->height());
+    // Three seed draws at uptake 100 recover within eight ticks, including saturation.
+    for (unsigned tick = 0; tick < 8; ++tick) {
+        const auto previous = expected;
+        expected = std::min(Foliage::kSoilBaseline, expected + Foliage::kSoilRegenPerTick);
+        TickOnce(session);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        EXPECT_EQ(soil->AtCell(cell_x, cell_z), expected);
+        if (previous < Foliage::kSoilBaseline) {
+            EXPECT_GT(soil->AtCell(cell_x, cell_z), previous);
+        }
+        EXPECT_LE(soil->AtCell(cell_x, cell_z), Foliage::kSoilBaseline);
+        ASSERT_NO_FATAL_FAILURE(expect_work(work));
+    }
+    EXPECT_EQ(expected, Foliage::kSoilBaseline);
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliageSoilWithoutParticipantsPublishesOnDueTicks) {
+    for (const auto state : {RegionState::Active, RegionState::Reduced}) {
+        SCOPED_TRACE(static_cast<unsigned>(state));
+        const HeadlessRoot root;
+        JobSystem jobs;
+        jobs.startup(1);
+        GameSession session;
+        const auto ledger = ScheduledFieldLedger(31, {{kFieldOwner, state}});
+        FieldPageState fields;
+        constexpr auto initial = Foliage::kSoilBaseline - 9 * Foliage::kSoilRegenPerTick;
+        ASSERT_TRUE(fields.set_soil({8, 8}, initial));
+        ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+        ASSERT_TRUE(session.GetRegistry().view<C::TransformComponent>().empty());
+        auto expected = initial;
+        std::uint64_t previous_due = 31;
+        std::uint64_t publications = 0;
+        for (unsigned tick = 0; tick < 12; ++tick) {
+            TickOnce(session);
+            ASSERT_FALSE(session.GetRegionSchedulerFault());
+            const auto now = session.GetWorldClock().tick();
+            if (!session.GetRegionSchedule().due.empty()) {
+                for (auto elapsed = previous_due; elapsed < now; ++elapsed) {
+                    expected =
+                        std::min(Foliage::kSoilBaseline, expected + Foliage::kSoilRegenPerTick);
+                }
+                previous_due = now;
+                ++publications;
+                ASSERT_TRUE(fields.set_soil({8, 8}, expected));
+                EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked,
+                          now);
+            }
+            EXPECT_EQ(session.GetFieldPages().soil().pages(), fields.soil().pages());
+            EXPECT_EQ(session.GetFieldPages().soil().sample({8, 8}, -1), expected);
+            EXPECT_EQ(session.GetFoliageRegistryPublications(), publications);
+        }
+        EXPECT_EQ(expected, Foliage::kSoilBaseline);
+    }
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliageSoilWithoutParticipantsRollsBackOnPublicationFault) {
+    for (const bool standard_exception : {false, true}) {
+        SCOPED_TRACE(standard_exception);
+        const HeadlessRoot root;
+        JobSystem jobs;
+        jobs.startup(1);
+        GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+        const auto ledger = ScheduledFieldLedger(31, {{kFieldOwner, RegionState::Active}});
+        FieldPageState fields;
+        ASSERT_TRUE(fields.set_soil({8, 8}, 0));
+        ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+        ASSERT_TRUE(session.GetRegistry().view<C::TransformComponent>().empty());
+        const auto before = session.GetFieldPages().serialize();
+        const auto stamp = session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked;
+        AdoptUnpromotedWaterChunk(session);
+        unsigned observations = 0;
+        session.GetWorldSystem()->SetWaterAuthorityObserver([&](const auto&) {
+            ++observations;
+            EXPECT_EQ(session.GetFieldPages().serialize(), before);
+            EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked, stamp);
+            if (standard_exception) {
+                throw std::runtime_error("injected fallow soil publication fault");
+            }
+            throw 7;
+        });
+        TickOnce(session);
+        session.GetWorldSystem()->SetWaterAuthorityObserver({});
+        EXPECT_EQ(observations, 1u);
+        ASSERT_TRUE(session.GetRegionSchedulerFault());
+        EXPECT_EQ(session.GetFieldPages().serialize(), before);
+        EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked, stamp);
+        EXPECT_EQ(session.GetFoliageRegistryPublications(), 0u);
+        EXPECT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 0u);
+        EXPECT_EQ(session.GetFieldPages().serialize(), before);
+        EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked, stamp);
+    }
+}
+
 TEST(GameSessionHeadlessWorldTest, FoliageThawToReducedResumesWithoutAnyDueOwner) {
     const HeadlessRoot root;
     JobSystem jobs;

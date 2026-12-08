@@ -3331,7 +3331,7 @@ TEST(AuthorityBootDescriptor, MaximumSizeRoundtripAndLittleEndianLayout) {
     std::string error;
     ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
     ASSERT_EQ(bytes.size(), AuthorityBoot::kMaxEncodedBytes);
-    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 14, 0, 0, 0, 0x98,
+    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 15, 0, 0, 0, 0x98,
                                            0xba, 0xdc, 0xfe, 0,   0, 0, 0,  0, 1, 0, 0};
     EXPECT_TRUE(std::equal(prefix.begin(), prefix.end(), bytes.begin()));
     const std::vector<std::uint8_t> suffix{8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 1, 1, 1, 1};
@@ -3778,7 +3778,7 @@ TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
             if (version == replay::kLrec1BootVersion) {
                 header.authority_boot =
                     replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                EXPECT_EQ(header.authority_boot->authority_rules_revision, 14u);
+                EXPECT_EQ(header.authority_boot->authority_rules_revision, 15u);
                 // Retain a valid historical descriptor: parsing is independent of admission.
                 header.authority_boot->authority_rules_revision = 8;
                 header.authority_boot->system_config_identity = previous;
@@ -3816,7 +3816,8 @@ TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
 
 TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
     // Parsing remains historical inspection; both region modes reject older
-    // rules before consuming input, including revision 13's terrain arithmetic.
+    // rules before consuming input, including revision 13's terrain arithmetic and revision
+    // 14's colocated disease pressure and soil recovery.
     struct PreviousAuthority {
         std::uint32_t enabled_revision;
         std::uint32_t disabled_revision;
@@ -3828,6 +3829,7 @@ TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
         {9, 8, "bf48b15682a969bd", "bafe22eabc5fc385"},
         {9, 8, "c1cfd4e42aa58f8d", "bafe22eabc5fc385"},
         {13, 13, "d927d41f80a63381", "f3262c50214c5f40"},
+        {14, 14, "458db7209241a996", "c9bde1ac55e9be1f"},
     };
     for (const bool regions : {false, true}) {
         for (const auto& profile : profiles) {
@@ -3885,7 +3887,7 @@ TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
                 if (matching.authority_boot) {
                     matching.authority_boot =
                         replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 14u);
+                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 15u);
                 }
                 EXPECT_TRUE(replay::ConfigurationMatches(
                     matching, session.SystemConfigIdentity(), header.preset_content_hash));
