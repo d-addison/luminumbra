@@ -3142,8 +3142,9 @@ void VerifyRetainedParentPin(const char* step, const std::filesystem::path& sour
     const auto deletion_error = ::GetLastError();
     EXPECT_EQ(deletion, INVALID_HANDLE_VALUE);
     EXPECT_EQ(deletion_error, static_cast<DWORD>(ERROR_SHARING_VIOLATION));
-    if (deletion != INVALID_HANDLE_VALUE)
+    if (deletion != INVALID_HANDLE_VALUE) {
         EXPECT_TRUE(::CloseHandle(deletion));
+    }
     const auto writer = ::CreateFileW(parent.c_str(),
                                       FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -3152,8 +3153,9 @@ void VerifyRetainedParentPin(const char* step, const std::filesystem::path& sour
                                       FILE_FLAG_BACKUP_SEMANTICS,
                                       nullptr);
     EXPECT_NE(writer, INVALID_HANDLE_VALUE);
-    if (writer != INVALID_HANDLE_VALUE)
+    if (writer != INVALID_HANDLE_VALUE) {
         EXPECT_TRUE(::CloseHandle(writer));
+    }
 }
 #endif
 } // namespace
@@ -3191,8 +3193,9 @@ TEST(WorldSaveService, RetainedJournalParentPinDeniesDeletionAndPermitsChildRena
                                         FILE_FLAG_BACKUP_SEMANTICS,
                                         nullptr);
     EXPECT_NE(deletion, INVALID_HANDLE_VALUE);
-    if (deletion != INVALID_HANDLE_VALUE)
+    if (deletion != INVALID_HANDLE_VALUE) {
         EXPECT_TRUE(::CloseHandle(deletion));
+    }
 }
 #endif
 

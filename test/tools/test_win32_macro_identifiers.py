@@ -143,6 +143,27 @@ def computed_attribute_only_pins(text):
     return sorted(offenders)
 
 
+def unbraced_if_assertions(text):
+    """Yield the line of each else-less `if` whose unbraced body is a gtest assertion.
+
+    gtest's EXPECT_/ASSERT_ macros expand to an if/else, so GCC reports
+    -Wdangling-else (an error under the first-party policy). Windows-only test
+    code is compiled by GCC only on MSYS2 UCRT64, so Linux CI never sees it.
+    """
+    code = _native_code(text)
+    for match in re.finditer(r"\bif\s*(?:constexpr\s*)?\(", code):
+        if re.search(r"\belse\s*$", code[:match.start()]):
+            continue  # `else if` bodies are covered by the outer chain
+        close = _balanced_end(code, match.end() - 1)
+        body = re.match(r"\s*((?:EXPECT|ASSERT)_[A-Z0-9_]+)\s*\(", code[close + 1:])
+        if body is None:
+            continue
+        statement_end = _balanced_end(code, close + 1 + body.end() - 1)
+        rest = code[statement_end + 1:]
+        if not re.match(r"\s*;\s*else\b", rest):
+            yield text.count("\n", 0, match.start()) + 1
+
+
 class Win32MacroIdentifiers(unittest.TestCase):
     def test_computed_attribute_only_pin_scanner(self):
         call = ("CreateFileW(path.parent_path().c_str(), access | FILE_READ_ATTRIBUTES, "
@@ -233,6 +254,26 @@ class Win32MacroIdentifiers(unittest.TestCase):
         sample = "const auto far = f();\nint x = s.near;\nstruct interface {};\n"
         self.assertEqual(list(banned_identifiers(sample)),
                          [(1, "far"), (2, "near"), (3, "interface")])
+
+    def test_unbraced_if_assertion_scanner(self):
+        flagged = ("if (h != nullptr)\n    EXPECT_TRUE(::CloseHandle(h));\nnext();\n"
+                   "if (a) ASSERT_EQ(f(x, y), 1);\n")
+        self.assertEqual(list(unbraced_if_assertions(flagged)), [1, 4])
+        quiet = ("if (h) {\n    EXPECT_TRUE(b);\n}\n"
+                 "if (reverse)\n    EXPECT_EQ(a, b);\nelse\n    EXPECT_EQ(b, a);\n"
+                 "// if (x) EXPECT_TRUE(y);\nconst char* s = \"if (x) EXPECT_TRUE(y);\";\n"
+                 "if (x) y = EXPECT_PURE(z);\n")
+        self.assertEqual(list(unbraced_if_assertions(quiet)), [])
+
+    def test_gtest_assertions_under_if_are_braced(self):
+        offenders = []
+        for path in sorted((ROOT / "test").rglob("*")):
+            if path.suffix in SOURCE_SUFFIXES and path.is_file():
+                source = path.read_text(encoding="utf-8", errors="replace")
+                offenders.extend(f"{path.relative_to(ROOT).as_posix()}:{line}"
+                                 for line in unbraced_if_assertions(source))
+        self.assertEqual(offenders, [], "brace the if body: gtest assertions expand to if/else "
+                         "and GCC rejects the dangling else (MSYS2 UCRT64 compiles Windows-only code)")
 
     def test_src_uses_no_win32_macro_identifiers(self):
         offenders = []

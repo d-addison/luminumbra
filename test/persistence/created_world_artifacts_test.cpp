@@ -756,8 +756,9 @@ HANDLE WINAPI Open(LPCWSTR path,
         const auto deletion_error = ::GetLastError();
         EXPECT_EQ(deletion, INVALID_HANDLE_VALUE);
         EXPECT_EQ(deletion_error, static_cast<DWORD>(ERROR_SHARING_VIOLATION));
-        if (deletion != INVALID_HANDLE_VALUE)
+        if (deletion != INVALID_HANDLE_VALUE) {
             EXPECT_TRUE(::CloseHandle(deletion));
+        }
         const auto writer = ::CreateFileW(path,
                                           FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD,
                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -766,8 +767,9 @@ HANDLE WINAPI Open(LPCWSTR path,
                                           FILE_FLAG_BACKUP_SEMANTICS,
                                           nullptr);
         EXPECT_NE(writer, INVALID_HANDLE_VALUE);
-        if (writer != INVALID_HANDLE_VALUE)
+        if (writer != INVALID_HANDLE_VALUE) {
             EXPECT_TRUE(::CloseHandle(writer));
+        }
         if (Luminumbra::TestSupport::SameFileIdentity(opened,
                                                       active->publication_source.parent_path()))
             ++active->source_parent_pins;
@@ -1458,8 +1460,9 @@ TEST_F(CreatedWorldCleanup, PublicationParentPinsDenyDeletionAndPermitChildPubli
         NativeRace::Active() = nullptr;
         Race() = {};
         // The bound-file facade leaves ownership with its caller.
-        if (bound_file)
+        if (bound_file) {
             EXPECT_TRUE(std::filesystem::remove(destination));
+        }
         EXPECT_TRUE(artifacts.rollback().empty());
         EXPECT_FALSE(std::filesystem::exists(save));
     }
