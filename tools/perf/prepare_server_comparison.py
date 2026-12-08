@@ -85,9 +85,9 @@ def prepare(base: Path, head: Path, receipt: Path) -> None:
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     with open_regular(data, path) as stream, destination.open("wb") as output:
                         shutil.copyfileobj(stream, output)
-            (root / "data/common/systems.json").write_text(json.dumps(systems, indent=2) + "\n")
+            (root / "data/common/systems.json").write_text(json.dumps(systems, indent=2) + "\n", encoding="utf-8")
             (root / MARKER).write_text(json.dumps(dict(schema="luminumbra.controlled_server.v1",
-                gates=False, finite_hydrology=False, autosave_ticks=0), sort_keys=True) + "\n")
+                gates=False, finite_hydrology=False, autosave_ticks=0), sort_keys=True) + "\n", encoding="utf-8")
             source = checkout / "src/luminumbra_server/ServerWorldRunner.cpp"
             before = source.read_bytes()
             text = before.decode("utf-8-sig")
@@ -98,7 +98,7 @@ def prepare(base: Path, head: Path, receipt: Path) -> None:
             guard = f'    if (std::filesystem::exists(std::filesystem::path(m_config.root_path) / "{MARKER}")) {{\n'
             config = guard + "        m_config.autosave_interval_ticks = 0;\n" + ''.join(f"        m_session->Set{gate}Enabled(false);\n" for gate in GATES)
             session_header = checkout / "src/luminumbra_common/world/GameSession.h"
-            if session_header.exists() and "SetFiniteHydrologyEnabled" in session_header.read_text():
+            if session_header.exists() and "SetFiniteHydrologyEnabled" in session_header.read_text(encoding="utf-8"):
                 config += "        m_session->SetFiniteHydrologyEnabled(false);\n"
             config += ''.join(f"        m_session->Set{tuning}Tuning({{}});\n" for tuning in TUNINGS)
             config += "        m_session->SetCircadianAmplitude(1.0f);\n        m_session->SetPlantMutationRate(0.05f);\n    }\n\n"
@@ -128,7 +128,7 @@ def prepare(base: Path, head: Path, receipt: Path) -> None:
             rollback.callback(receipt_target.unlink, missing_ok=True)
         receipt.write_text(json.dumps(dict(schema="luminumbra.server_comparison_fixture.v1",
             purpose="common historical workload; new shipping workload qualifies separately",
-            runs=records), indent=2) + "\n")
+            runs=records), indent=2) + "\n", encoding="utf-8")
         rollback.pop_all()
 
 

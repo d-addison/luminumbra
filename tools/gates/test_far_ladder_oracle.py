@@ -150,7 +150,7 @@ class HorizonValidatorTests(unittest.TestCase):
             path = Path(d) / "artifact.json"
             helper = Path(__file__).with_name("far_ladder_oracle.py")
             for mode in ("ladder", "legacy"):
-                path.write_text(json.dumps(required_station_fixture(mode)))
+                path.write_text(json.dumps(required_station_fixture(mode)), encoding="utf-8")
                 result = subprocess.run([sys.executable, "-B", str(helper), "validate", str(path)],
                                         capture_output=True, text=True)
                 with self.subTest(mode=mode):
@@ -348,7 +348,7 @@ class HorizonValidatorTests(unittest.TestCase):
             path = Path(d) / "artifact.json"
             helper = Path(__file__).with_name("far_ladder_oracle.py")
             for fault, a in invalid_submission_fixtures():
-                path.write_text(json.dumps(a))
+                path.write_text(json.dumps(a), encoding="utf-8")
                 result = subprocess.run([sys.executable, "-B", str(helper), "validate", str(path),
                                          "--renderer", "ladder", "--station", "origin"],
                                         capture_output=True, text=True)
@@ -357,7 +357,7 @@ class HorizonValidatorTests(unittest.TestCase):
             for field, increment in (("draws", 1), ("indices", 3)):
                 a = submission_fixture(indices=(6, 6))
                 a["stations"][0]["snapshot"][field] += increment
-                path.write_text(json.dumps(a))
+                path.write_text(json.dumps(a), encoding="utf-8")
                 result = subprocess.run([sys.executable, "-B", str(helper), "validate", str(path),
                                          "--renderer", "ladder", "--station", "origin"],
                                         capture_output=True, text=True)
@@ -381,7 +381,7 @@ class HorizonValidatorTests(unittest.TestCase):
     def test_gate_cli_requires_stations_and_matching_renderer(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "artifact.json"
-            path.write_text(json.dumps(fixture(mixed=True)))
+            path.write_text(json.dumps(fixture(mixed=True)), encoding="utf-8")
             helper = Path(__file__).with_name("far_ladder_oracle.py")
             base = [sys.executable, "-B", str(helper), "validate", str(path)]
             missing = subprocess.run(base + ["--renderer", "ladder"], capture_output=True, text=True)
@@ -399,7 +399,7 @@ class HorizonValidatorTests(unittest.TestCase):
             path = Path(directory) / "artifact.json"
             helper = Path(__file__).with_name("far_ladder_oracle.py")
             for recorded, requested in (("legacy", "ladder"), ("ladder", "legacy")):
-                path.write_text(json.dumps(fixture(recorded)))
+                path.write_text(json.dumps(fixture(recorded)), encoding="utf-8")
                 result = subprocess.run(
                     [sys.executable, "-B", str(helper), "validate", str(path),
                      "--renderer", requested, "--station", "origin"],
@@ -408,7 +408,7 @@ class HorizonValidatorTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("wrong-mode", result.stderr)
             path.write_text(json.dumps(dict(schema="luminumbra.farlod_horizon.v1",
-                                           thresholds=dict(f2_outer_range_m=1536))))
+                                           thresholds=dict(f2_outer_range_m=1536))), encoding="utf-8")
             result = subprocess.run(
                 [sys.executable, "-B", str(helper), "validate", str(path),
                  "--renderer", "ladder", "--station", "origin"],
@@ -486,7 +486,7 @@ class HorizonValidatorTests(unittest.TestCase):
                 a = required_station_fixture("legacy")
                 if fault == "camera": a["camera"] = None
                 else: a["ladder"][fault] = 1 if fault == "stale_tiles" else []
-                path.write_text(json.dumps(a))
+                path.write_text(json.dumps(a), encoding="utf-8")
                 result = subprocess.run([sys.executable, "-B", str(helper), "validate", str(path),
                                          "--renderer", "legacy"], capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0, fault)
@@ -499,14 +499,14 @@ class HorizonValidatorTests(unittest.TestCase):
                 read_artifact(path)
             valid = json.dumps(fixture())
             for cut in (0, 1, len(valid)//2, len(valid)-1):
-                path.write_text(valid[:cut])
+                path.write_text(valid[:cut], encoding="utf-8")
                 with self.assertRaises(ArtifactError):
                     read_artifact(path)
             for text in ('{"schema":1,"schema":2}', '{"camera":NaN}', '{"a":}'):
-                path.write_text(text)
+                path.write_text(text, encoding="utf-8")
                 with self.assertRaises(ArtifactError):
                     read_artifact(path)
-            path.write_text(valid)
+            path.write_text(valid, encoding="utf-8")
             self.validate(read_artifact(path))
 
 
@@ -529,7 +529,7 @@ class SessionValidatorTests(unittest.TestCase):
         return artifact
 
     def test_native_gate_dispatch_preserves_mode_requirements(self):
-        gate = Path(__file__).with_name("validate-engine-frontier.ps1").read_text()
+        gate = Path(__file__).with_name("validate-engine-frontier.ps1").read_text(encoding="utf-8")
         start = gate.index("function Test-FarLodHorizon {")
         body = gate[start:gate.index("# ---  isolation/layer", start)]
         self.assertNotIn("Ladder qualification is unsupported", body)
