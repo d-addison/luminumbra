@@ -180,8 +180,10 @@ def main(argv=None):
     try:
         allowed = parse_baseline(read_source(args.root / BASELINE))
         committed = committed_baseline(args.root, args.target)
-        errors = [] if committed is None else ["baseline grew: " + item for item in compare(allowed, committed)]
-        errors.extend(compare(scan(args.root), allowed))
+        observed = scan(args.root)
+        errors = (["initial baseline exceeds observed counts: " + item for item in compare(allowed, observed)]
+                  if committed is None else ["baseline grew: " + item for item in compare(allowed, committed)])
+        errors.extend(compare(observed, allowed))
         if errors:
             print("\n".join(errors), file=sys.stderr)
             return 1

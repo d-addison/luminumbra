@@ -658,6 +658,12 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
             require(type(frame[flag]) is bool, f"{context} {flag} must be a boolean")
         require(not (frame["horizon_band_unsupported"] and frame["horizon_band_unjudged"]),
                 f"{context} horizon_band_unsupported and horizon_band_unjudged are mutually exclusive")
+        require(frame["sun_elevation_degrees"] >= NIGHT_SUN_ELEVATION
+                or frame["horizon_band_unsupported"] or frame["horizon_band_unjudged"]
+                or any(frame[field] is not None for field in (
+                    "horizon_glow", "horizon_row_step_excess", "horizon_bright_band_excess")),
+                f"{context} night frame without horizon measurements must set horizon_band_unjudged "
+                "unless horizon_band_unsupported")
         require(not frame["horizon_band_unsupported"]
                 or (frame["horizon_glow"] is None and frame["horizon_row_step_excess"] is None
                     and frame["horizon_bright_band_excess"] is None),

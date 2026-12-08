@@ -157,6 +157,25 @@ paths.Path.read_text(p, 'utf-8')
                     self.assertRaises((subprocess.CalledProcessError, ValueError)):
                 check.committed_baseline(check.ROOT)
 
+    def test_initial_baseline_requires_exact_observed_counts(self):
+        cases = (({}, {}, 0),
+                 ({"tools/a.py": 1}, {"tools/a.py": 1}, 0),
+                 ({"tools/a.py": 2}, {"tools/a.py": 1}, 1),
+                 ({"tools/a.py": 1, "test/unused.py": 1}, {"tools/a.py": 1}, 1),
+                 ({"tools/a.py": 1}, {}, 1),
+                 ({}, {"tools/a.py": 1}, 1))
+        for allowed, observed, expected in cases:
+            with self.subTest(allowed=allowed, observed=observed), \
+                    patch.object(check, "read_source", return_value=json.dumps(
+                        {"schema": 1, "files": dict(sorted(allowed.items()))})), \
+                    patch.object(check, "committed_baseline", return_value=None), \
+                    patch.object(check, "scan", return_value=check.Counter(observed)) as scan, \
+                    contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(check.main([]), expected)
+                scan.assert_called_once()
+                if expected and any(count > observed.get(name, 0) for name, count in allowed.items()):
+                    self.assertIn("initial baseline exceeds observed counts", errors.getvalue())
+
     def test_allowance_growth_committed_in_the_change_fails_against_its_base(self):
         # A PR that commits a raised allowance and the matching calls passed when
         # the committed baseline came from HEAD; CI checks against the PR base.

@@ -1018,7 +1018,7 @@ class VerifyReleaseTests(unittest.TestCase):
 
     def test_native_verdict_pass_is_reported(self) -> None:
         self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
-        self.write_verdict("survey.json", mode="survey", checks=native_verdict()["checks"][3:])
+        self.write_verdict("survey.json", mode="survey", checks=native_verdict()["checks"][3:6])
         self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
 
     def test_smoke_is_optional_but_validated_when_present(self):
