@@ -1771,7 +1771,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn('next_phase == previous_phase + 1', stream)
         flush = self.function(source, "FlushReceiptCarrier", "")
         self.assertIn('actual == expected', flush)
-        self.assertLess(flush.index('::FlushFileBuffers(file)'),
+        self.assertLess(flush.index('Detail::FlushSavedFile(file)'),
                         flush.index('::GetVolumeInformationByHandleW(file,'))
         self.assertIn('serial == actual.front()', flush)
         self.assertIn('detail::VolumeIdentityFromHandle(file)', flush)

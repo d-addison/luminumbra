@@ -472,7 +472,7 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
     def test_windows_bound_publication_flushes_before_success(self):
         publication = body(self.journal, "void publish_windows(")
         link = publication.index("Detail::WindowsPublishWithoutReplacement(")
-        flush = publication.index("::FlushFileBuffers(published.get())")
+        flush = publication.index("Detail::FlushSavedFile(published.get())")
         self.assertIn("GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE", publication[:link])
         self.assertIn("GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE", publication[link:flush])
         self.assertLess(link, publication.index("target.identity = source.identity;"))
@@ -565,7 +565,7 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         for marker in ("bool ReplaceRegionFileAtomically(", "bool Publish("):
             publishing = body(writer, marker).split("#else", 1)[0]
             linking = publishing.index("Detail::WindowsPublishWithoutReplacement(")
-            flush = publishing.index("::FlushFileBuffers(", linking)
+            flush = publishing.index("Detail::FlushSavedFile(", linking)
             self.assertLess(linking, flush)
             binding = publishing.index("::CreateFileW(")
             self.assertNotIn("FILE_SHARE_DELETE", publishing[binding:linking])

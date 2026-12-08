@@ -2702,6 +2702,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn(rebind, script)
         self.assertLess(script.index(guard), script.index(rebind))
         self.assertLess(script.index(rebind), script.index("ctest "))
+        # Tests run MSYS2 git on a Git for Windows checkout; without one refresh
+        # before CTest, the first test status re-hashes the tree inside its timeout.
+        refresh = "git status --porcelain --untracked-files=no > /dev/null"
+        self.assertIn(refresh, script)
+        self.assertLess(script.index(refresh), script.index("ctest "))
         prefix = script.split("# Deploy the staged Mesa3D", 1)[0]
         for temporary in ("C:/Users/RUNNER~1/AppData/Local/Temp/Luminumbra-tests",
                           "C:/Users/Runner Account/AppData/Local/Temp/Luminumbra-tests", "", None):

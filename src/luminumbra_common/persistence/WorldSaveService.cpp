@@ -138,19 +138,24 @@ std::vector<const std::shared_mutex*>& HeldPublicationMutexes() {
 }
 } // namespace
 
-namespace {
-DurabilityCounts& DurabilityCounters() {
-    static thread_local DurabilityCounts counts;
-    return counts;
-}
-} // namespace
+using detail::DurabilityCounters;
 
 void reset_durability_counts_for_testing() {
-    DurabilityCounters() = {};
+    auto& counts = DurabilityCounters();
+    counts.journal_appends = 0;
+    counts.directory_flushes = 0;
+    counts.file_flushes = 0;
+    counts.journal_file_flushes = 0;
+    counts.write_through_moves = 0;
 }
 
 DurabilityCounts read_durability_counts_for_testing() {
-    return DurabilityCounters();
+    const auto& counts = DurabilityCounters();
+    return {.journal_appends = counts.journal_appends.load(),
+            .directory_flushes = counts.directory_flushes.load(),
+            .file_flushes = counts.file_flushes.load(),
+            .journal_file_flushes = counts.journal_file_flushes.load(),
+            .write_through_moves = counts.write_through_moves.load()};
 }
 
 namespace detail {
@@ -936,9 +941,8 @@ public:
                                  sharing,
                                  nullptr,
                                  mode == Mode::Create ? CREATE_NEW : OPEN_EXISTING,
-                                 FILE_FLAG_OPEN_REPARSE_POINT |
-                                     (mode == Mode::Create ? FILE_FLAG_WRITE_THROUGH : 0) |
-                                     FILE_FLAG_BACKUP_SEMANTICS,
+                                 // write() flushes before any staging publication.
+                                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
                                  nullptr);
         m_open_error =
             m_handle == INVALID_HANDLE_VALUE
@@ -1071,8 +1075,7 @@ public:
 
     bool flush() const {
 #if defined(_WIN32)
-        ++DurabilityCounters().file_flushes;
-        return ::FlushFileBuffers(m_handle) != 0;
+        return Detail::FlushSavedFile(m_handle);
 #else
         ++DurabilityCounters().file_flushes;
         int flushed = 0;
@@ -1092,6 +1095,7 @@ public:
         if (!matches_name())
             return refuse("staging reservation name no longer matches retained identity", errors);
 #if defined(_WIN32)
+        ++DurabilityCounters().write_through_moves;
         if (!::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),
                            Filesystem::NativeFilePath(destination).c_str(),
                            MOVEFILE_WRITE_THROUGH)) {
@@ -1331,7 +1335,6 @@ public:
             // Keep only an attributes-only, open-by-ID handle across that reopen.
             retain_publication_identity();
             CreatedWorldArtifacts::publish_bound_file(m_path, destination, m_handle, stage);
-            ++DurabilityCounters().file_flushes;
 #else
             CreatedWorldArtifacts::publish_bound_file(m_path, destination, m_descriptor, stage);
 #endif
@@ -1994,7 +1997,8 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
                              artifacts ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE : 0,
                              nullptr,
                              CREATE_NEW,
-                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
+                             // The complete payload is flushed below before publication.
+                             FILE_ATTRIBUTE_NORMAL,
                              nullptr);
         if (file != INVALID_HANDLE_VALUE) {
             try {
@@ -2063,8 +2067,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         }
     }
 
-    ++DurabilityCounters().file_flushes;
-    if (!::FlushFileBuffers(file)) {
+    if (!Detail::FlushSavedFile(file)) {
         const DWORD error = ::GetLastError();
         ::CloseHandle(file);
         RemoveTemporaryFile(out_temp, artifacts);
@@ -2133,6 +2136,7 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
         // Payload and transaction undo bytes are flushed before publication.
         // ReplaceFileW does not support write-through; use the supported same-volume move.
         const DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+        ++DurabilityCounters().write_through_moves;
         if (::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),
                           Filesystem::NativeFilePath(destination).c_str(),
                           flags))
@@ -2175,8 +2179,7 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
                                                      destination,
                                                      GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES);
         // Flush the published object's data and metadata through its bound link.
-        ++DurabilityCounters().file_flushes;
-        if (!::FlushFileBuffers(file))
+        if (!Detail::FlushSavedFile(file))
             throw std::system_error(static_cast<int>(::GetLastError()),
                                     std::system_category(),
                                     "Cannot flush installed file");
@@ -2427,6 +2430,7 @@ bool FlushDirectoryEntry(const std::filesystem::path& directory_path,
     }
     if (detail::DirectoryFlushBatch::defer(directory_path))
         return true;
+    const auto observation_revision = snapshot_observation_revision();
     ++DurabilityCounters().directory_flushes;
     int directory_flags = O_RDONLY;
 #if defined(O_DIRECTORY)
@@ -2460,6 +2464,8 @@ bool FlushDirectoryEntry(const std::filesystem::path& directory_path,
                      PosixErrorMessage(error));
         return false;
     }
+    if (auto* batch = detail::AncestorFlushBatch::current())
+        batch->remember(directory_path, observation_revision);
     return true;
 }
 
@@ -2639,35 +2645,57 @@ bool MemberPublicationBatch::publish(std::vector<std::string>* errors) {
     return directories.flush(errors);
 }
 
-class AncestorFlushBatch {
-public:
-    explicit AncestorFlushBatch(std::filesystem::path root)
-        : m_root(std::move(root))
-        , m_previous(active()) {
-        active() = this;
-    }
-    ~AncestorFlushBatch() {
-        active() = m_previous;
-    }
-    static AncestorFlushBatch*& active() {
-        static thread_local AncestorFlushBatch* batch = nullptr;
-        return batch;
-    }
-    bool contains(const std::filesystem::path& directory) const {
-        return m_flushed.contains(directory);
-    }
-    void remember(const std::filesystem::path& directory) {
-        // Save-root staging and journal entries change throughout publication.
-        // Only their already-established ancestors can share a completed flush.
-        if (directory != m_root && IsSaveDescendant(m_root, directory))
-            m_flushed.insert(directory);
-    }
+} // namespace
 
-private:
-    std::filesystem::path m_root;
-    AncestorFlushBatch* m_previous;
-    std::set<std::filesystem::path> m_flushed;
-};
+namespace detail {
+AncestorFlushBatch::AncestorFlushBatch(const std::filesystem::path& root)
+    : m_root(root)
+    , m_previous(active()) {
+    active() = this;
+}
+
+AncestorFlushBatch::~AncestorFlushBatch() {
+    active() = m_previous;
+}
+
+AncestorFlushBatch*& AncestorFlushBatch::active() {
+    static thread_local AncestorFlushBatch* batch = nullptr;
+    return batch;
+}
+
+AncestorFlushBatch* AncestorFlushBatch::current() {
+    return active();
+}
+
+bool AncestorFlushBatch::contains(const std::filesystem::path& directory) const {
+    // Nested prepared writers share the transaction's established ancestors.
+    const auto revision = snapshot_observation_revision();
+    for (auto* batch = this; batch != nullptr; batch = batch->m_previous) {
+        if (batch->m_observation_revision == revision && batch->m_flushed.contains(directory))
+            return true;
+    }
+    return false;
+}
+
+void AncestorFlushBatch::remember(const std::filesystem::path& directory,
+                                  std::uint64_t observation_revision) {
+    // A callback can change paths, including while a flush is in progress.
+    if (observation_revision != snapshot_observation_revision())
+        return;
+    // Save-root staging and journal entries change throughout publication.
+    // Only their already-established ancestors can share a completed flush.
+    for (auto* batch = this; batch != nullptr; batch = batch->m_previous) {
+        if (batch->m_observation_revision != observation_revision) {
+            batch->m_flushed.clear();
+            batch->m_observation_revision = observation_revision;
+        }
+        if (directory != batch->m_root && IsSaveDescendant(batch->m_root, directory))
+            batch->m_flushed.insert(directory);
+    }
+}
+} // namespace detail
+
+namespace {
 
 // Directory traversal is bounded by the supplied path's component count. Repeat
 // it on retries even when a prior attempt already created the directories.
@@ -2679,13 +2707,11 @@ bool FlushAncestorEntries(const std::filesystem::path& destination,
          ancestor = ancestor.parent_path()) {
         const auto holder =
             ancestor.has_parent_path() ? ancestor.parent_path() : std::filesystem::path(".");
-        auto* batch = AncestorFlushBatch::active();
+        auto* batch = detail::AncestorFlushBatch::current();
         if (batch && batch->contains(holder))
             continue;
         if (!FlushDirectoryEntry(holder, errors))
             return false;
-        if (batch)
-            batch->remember(holder);
     }
 #else
     (void)destination;
@@ -2789,8 +2815,7 @@ public:
             return false;
         }
         m_published = true;
-        ++DurabilityCounters().file_flushes;
-        if (!::FlushFileBuffers(m_handle)) {
+        if (!Detail::FlushSavedFile(m_handle)) {
             AddError(errors,
                      "cannot flush published file: " + WindowsErrorMessage(::GetLastError()));
             return false;
@@ -7453,6 +7478,7 @@ bool WorldSaveService::durable_flush_directory(const std::filesystem::path& dire
 #else
     if (detail::DirectoryFlushBatch::defer(directory))
         return true;
+    const auto observation_revision = snapshot_observation_revision();
     ++DurabilityCounters().directory_flushes;
     int flags = O_RDONLY;
 #if defined(O_DIRECTORY)
@@ -7484,6 +7510,8 @@ bool WorldSaveService::durable_flush_directory(const std::filesystem::path& dire
                      PosixErrorMessage(error));
         return false;
     }
+    if (auto* batch = detail::AncestorFlushBatch::current())
+        batch->remember(directory, observation_revision);
     return true;
 #endif
 }
@@ -7590,7 +7618,8 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
                                       FILE_SHARE_READ,
                                       nullptr,
                                       OPEN_EXISTING,
-                                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+                                      // Both body and delimiter retain explicit flush barriers.
+                                      FILE_FLAG_OPEN_REPARSE_POINT,
                                       nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         AddError(errors, "cannot open owned snapshot journal");
@@ -7633,7 +7662,8 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
         return true;
     };
     const auto flush = [&]() {
-        return ::FlushFileBuffers(file) != 0;
+        ++DurabilityCounters().journal_file_flushes;
+        return Detail::FlushSavedFile(file);
     };
     const auto close = [&]() {
         return ::CloseHandle(file) != 0;
@@ -7686,6 +7716,8 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
         return true;
     };
     const auto flush = [&]() {
+        ++DurabilityCounters().file_flushes;
+        ++DurabilityCounters().journal_file_flushes;
         int result = -1;
         do {
             result = ::fsync(file);
@@ -10686,7 +10718,12 @@ bool WorldSaveService::PreparedWorldWrite::publish(std::vector<std::string>* err
         TransactionScope scope(prepared->save_dir, members, errors);
         if (!scope.ok())
             return false;
-        const AncestorFlushBatch directory_flushes(prepared->save_dir);
+        // Indexed writers already own the batch, including through commit.
+        // A nested batch would outlive an implicit transaction's commit and
+        // retain its destroyed predecessor. Legacy writers still need a scope.
+        std::optional<detail::AncestorFlushBatch> directory_flushes;
+        if (!scope.engaged())
+            directory_flushes.emplace(prepared->save_dir);
         for (const auto& path : prepared->unchanged_regions)
             ReclaimAbandonedStaging(region_staging_path(path), true);
         // Reclaim before incoming staging accumulates. Repeating these scans
