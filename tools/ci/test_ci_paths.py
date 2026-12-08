@@ -94,6 +94,119 @@ class PathGateTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn('python3 -B tools/ci/ci_paths.py python-tests', workflow)
 
+    def test_evidence_ctest_entries_cover_each_method_once_with_bounded_work(self):
+        # A whole module in a 30 s entry regressed on loaded Windows hosts.
+        # Pin selectors rather than elapsed time, which depends on runner load.
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_check_active_regions as evidence
+        import test_check_active_region_records as records
+        import test_capture_deferred_stack as deferred
+        import test_capture_sim_budget as budget
+        import test_render_runner as render
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        groups = (
+            ("ActiveRegionEvidenceContract", "test_check_active_regions.py",
+             (evidence.ActiveRegionEvidenceContract, evidence.EvidenceFixtureContract), 30, "simulation;tools"),
+            ("ActiveRegionRecordEvidenceContract", "test_check_active_region_records.py",
+             (records.ActiveRegionRecordEvidenceContract,), 30, "simulation;tools"),
+            ("DeferredStackEvidenceContract", "test_capture_deferred_stack.py",
+             (deferred.DeferredStackEvidenceTests,), 30, "perf;tools"),
+            ("SimBudgetCaptureContract", "test_capture_sim_budget.py",
+             (budget.SimBudgetCaptureTests,), 60, "simulation;tools"),
+            ("SimBudgetNeutralityContract", "test_capture_sim_budget.py",
+             (budget.SimBudgetNeutralityTests,), 5, "simulation;tools"),
+        )
+        for prefix, filename, classes, timeout, labels in groups:
+            expected = [cls.__name__ + "." + method for cls in classes
+                        for method in unittest.defaultTestLoader.getTestCaseNames(cls)]
+            if prefix == "DeferredStackEvidenceContract":
+                expected += ["RenderRunnerLogTests." + method for method in
+                             unittest.defaultTestLoader.getTestCaseNames(render.RenderRunnerLogTests)]
+            actual = re.findall(r'add_test\(NAME (' + prefix + r'\w*)\s+'
+                                r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
+                                r'"\$\{CMAKE_SOURCE_DIR\}/tools/perf/(test_\w+\.py)"\s+'
+                                r'(\w+\.test_\w+)\)', cmake)
+            with self.subTest(suite=prefix):
+                self.assertCountEqual([selector for _, _, selector in actual], expected)
+                self.assertEqual(len(re.findall(r'add_test\(NAME ' + prefix + r'\w*\s', cmake)), len(expected))
+                for name, file, _ in actual:
+                    # Imported log cases need the wrapper's unittest CLI too.
+                    self.assertEqual(file, filename)
+                    self.assertEqual(re.findall(r'set_tests_properties\(' + name +
+                                     r' PROPERTIES ([^)]*)\)', cmake),
+                                     [f'LABELS "{labels}" TIMEOUT {timeout}'])
+
+    def test_deferred_smoke_entries_bound_the_same_methods(self):
+        cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        entries = re.findall(r'NAME (DeferredStackEvidenceSmoke\w*)\s+'
+                             r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B\s+'
+                             r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/perf/test_capture_deferred_stack.py"\s+'
+                             r'DeferredStackEvidenceTests\.(test_\w+)\)', cmake)
+        self.assertCountEqual(entries, [
+            ("DeferredStackEvidenceSmoke", "test_fixed_deadlines_and_failure_receipts"),
+            ("DeferredStackEvidenceSmoke_identity", "test_rejects_mixed_binary_or_source_identity"),
+            ("DeferredStackEvidenceSmoke_report", "test_synthetic_profile_report_is_deterministic")])
+        self.assertEqual(len(re.findall(r'NAME DeferredStackEvidenceSmoke\w*\s', cmake)), 3)
+        for name, _ in entries:
+            self.assertRegex(cmake, r'set_tests_properties\(' + name +
+                             r'\s+PROPERTIES LABELS "perf;tools" TIMEOUT 30\)')
+
+    def test_capture_failure_matrix_builds_read_only_inputs_once(self):
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_capture_active_regions as captures
+        selectors = ("test_failed_and_incomplete_captures_never_publish_manifest",)
+        suite = unittest.TestSuite(captures.ActiveRegionCaptureContract(name) for name in selectors)
+        with patch.object(captures, "fixture", wraps=captures.fixture) as setup, \
+                patch.object(captures, "run_capture", wraps=captures.run_capture) as run:
+            result = unittest.TestResult()
+            suite.run(result)
+        self.assertEqual(result.errors + result.failures, [])
+        self.assertEqual(setup.call_count, 1)
+        self.assertEqual(run.call_count, 4)
+
+    def test_artifact_validation_reuses_read_only_shipping_gates(self):
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_capture_sim_budget as budget
+        # This matrix previously reopened the same shipping document hundreds
+        # of times. Leave the two loader tests live in their own registrations.
+        selector = "test_invalid_world_hash_types_and_formats_are_refused"
+        suite = unittest.defaultTestLoader.loadTestsFromName("SimBudgetCaptureTests." + selector, budget)
+        with patch.object(budget.capture, "read_text", wraps=budget.capture.read_text) as reads:
+            result = unittest.TestResult()
+            suite.run(result)
+        self.assertEqual(result.errors + result.failures, [])
+        self.assertEqual(reads.call_count, 1)
+
+    def test_neutrality_partitions_cover_the_original_case_matrix(self):
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_capture_sim_budget as budget
+        case = budget.SimBudgetNeutralityTests()
+        with patch.object(case, "assert_neutrality_mismatch") as mismatch:
+            case.test_neutrality_rejects_hash_or_gate_mismatch()
+            case.test_neutrality_rejects_invalid_smoke_identity()
+            case.test_neutrality_rejects_invalid_run_matrix()
+        indices = [index for call in mismatch.call_args_list for index in range(*call.args)]
+        self.assertEqual(indices, list(range(20)))
+        with patch.object(case, "assert_failed_neutrality") as failures:
+            case.test_failed_neutrality_does_not_publish_success_manifest()
+            case.test_invalid_neutrality_does_not_publish_success_manifest()
+        self.assertCountEqual([failure for call in failures.call_args_list for failure in call.args[0]],
+                              ["launch", "missing", "partial", "non-object", "unreadable", "incomplete-trace",
+                               "invalid-trace", "invalid-gate-type", "fixture-change", "inside-checkout"])
+
+    def test_tick_admission_fixture_never_rewrites_the_artifact_matrix(self):
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_report_sim_budget as reports
+        case = reports.SimBudgetReportTests("test_report_bounds_ticks_before_validating_any_artifact")
+        with patch.object(reports.SimBudgetReportTests, "write", wraps=reports.SimBudgetReportTests.write) as writes:
+            result = unittest.TestResult()
+            unittest.TestSuite([case]).run(result)
+        self.assertEqual(result.errors + result.failures, [])
+        self.assertEqual(writes.call_count, 14)
+        for call in writes.call_args_list:
+            data = call.args[1]
+            self.assertEqual(data.get("ticks", data.get("ticks_requested")), 3)
+
     def test_sim_budget_report_is_registered_in_all_shared_lanes(self):
         path = "tools/perf/test_report_sim_budget.py"
         self.assertEqual(gate.python_test_commands(ROOT).count((path,)), 1)
