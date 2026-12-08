@@ -41,6 +41,35 @@ class DurableResidencyWaterContract(unittest.TestCase):
         self.assertIn("ASSERT_FALSE(edited->is_water_state_dirty());", after[:settle])
         self.assertIn("EXPECT_FALSE(fx.world->find_streamed_chunk(coords));", after[settle:])
 
+    OWNER_CHECKS_BEFORE_SETTLE = ("ASSERT_FALSE(chunk->is_voxel_data_dirty());",
+                                  "ASSERT_FALSE(chunk->is_water_state_dirty());")
+    OWNER_CHECKS_AFTER_SETTLE = ("EXPECT_FALSE(chunk->is_voxel_data_dirty());",
+                                 "EXPECT_FALSE(chunk->is_water_state_dirty());",
+                                 "EXPECT_FALSE(fx.world->find_streamed_chunk(chunk->get_coords()));")
+
+    def assert_byte_limit_checks_every_owner(self, body):
+        # Snapshot order differs across standard libraries, so `edited` alone can be any
+        # terrain-authoritative owner; every one of them must be clean and evicted.
+        self.assertIn("return !chunk->has_terrain_authority();", body)
+        save = body.rindex("ASSERT_TRUE(fx.session->SaveWorldState());")
+        after = body[save:]
+        settle = after.index("fx.Settle(")
+        for check in self.OWNER_CHECKS_BEFORE_SETTLE:
+            self.assertIn(check, after[:settle])
+        for check in self.OWNER_CHECKS_AFTER_SETTLE:
+            self.assertIn(check, after[settle:])
+
+    def test_byte_limit_retry_checks_every_terrain_owner(self):
+        text = source("test/common/WorldDurableResidency_test.cpp")
+        body = self.retry_body(text, "ByteLimitKeepsDirtyChunkResidentAndRequestsSave")[1]
+        self.assert_byte_limit_checks_every_owner(body)
+        for removed in ("return !chunk->has_terrain_authority();",
+                        *self.OWNER_CHECKS_BEFORE_SETTLE, *self.OWNER_CHECKS_AFTER_SETTLE):
+            with self.subTest(removed=removed):
+                self.assertIn(removed, body)
+                with self.assertRaises(AssertionError):
+                    self.assert_byte_limit_checks_every_owner(body.replace(removed, ""))
+
     def test_post_save_eviction_retries_freeze_water(self):
         text = source("test/common/WorldDurableResidency_test.cpp")
         for name in ("ByteLimitKeepsDirtyChunkResidentAndRequestsSave",
