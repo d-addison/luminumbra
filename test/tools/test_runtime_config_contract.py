@@ -746,9 +746,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(saver.index("BoundedJsonDump("), saver.index("Writer::write_file_durably("))
         self.assertIn("nlohmann::json::parse(saved.preset_json)", self.client)
         self.assertNotIn("std::ifstreaminput(saved.preset_path", self.client)
-        menu = compact_cpp((ROOT / "src/luminumbra_client/app/MenuScreens.cpp").read_text())
+        menu = compact_cpp((ROOT / "src/luminumbra_client/app/MenuScreens.cpp").read_text(encoding="utf-8"))
         self.assertLess(menu.index("ReadSavedJson("), menu.index("BuildKnobResolvedPreset(base,"))
-        preset = compact_cpp((ROOT / "src/luminumbra_client/world/WorldgenOverride.cpp").read_text())
+        preset = compact_cpp((ROOT / "src/luminumbra_client/world/WorldgenOverride.cpp").read_text(encoding="utf-8"))
         rename = preset[preset.index("boolRenameUserPreset("):preset.index("CustomPresetResultBuildCustomPreset(")]
         self.assertLess(rename.index("display_name.size()>"), rename.index('preset["name"]=display_name'))
         self.assertLess(rename.index("JsonDepthAllowed(original)"), rename.index("json::parse(original)"))
@@ -757,12 +757,12 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(admission.index("JsonDepthAllowed(bytes)"), admission.index("json::parse(bytes"))
         self.assertIn("ReadSavedJson(", admission)
         self.assertEqual(self.admission.count("!ReadPresetInput(options,"), 2)
-        trace = compact_cpp((ROOT / "src/luminumbra_common/replay/RegionScheduleTrace.cpp").read_text())
+        trace = compact_cpp((ROOT / "src/luminumbra_common/replay/RegionScheduleTrace.cpp").read_text(encoding="utf-8"))
         self.assertIn("ReadSavedJson(path,kMaxTraceBytes,value,missing,false)", trace)
         self.assertLess(trace.index("BoundedJsonDump("), trace.index("ReplacementOutputFileoutput(path)"))
 
     def test_replay_pair_publication_and_reader_share_recovery_guard(self):
-        mode = compact_cpp((ROOT / "src/luminumbra_server/modes/Replay.cpp").read_text())
+        mode = compact_cpp((ROOT / "src/luminumbra_server/modes/Replay.cpp").read_text(encoding="utf-8"))
         record = cpp_block(mode, "intRunRecord(")
         self.assertIn("writer.Finalize(executed,trace)", record)
         self.assertNotIn("WriteRegionScheduleTrace(", record)
@@ -770,11 +770,11 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         playback = cpp_block(mode, "intRunReplay(")
         self.assertLess(playback.index("ReplayPairReadGuard>"), playback.index("ReadReplay("))
         self.assertLess(playback.index("ReadRegionScheduleTrace("), playback.index("pair_guard.reset()"))
-        stream = compact_cpp((ROOT / "src/luminumbra_common/replay/ReplayStream.cpp").read_text())
+        stream = compact_cpp((ROOT / "src/luminumbra_common/replay/ReplayStream.cpp").read_text(encoding="utf-8"))
         self.assertIn("paired?output.commit_with_companion(trace_bytes):output.commit()", stream)
 
     def test_replay_output_staging_has_a_fixed_stem_and_journals_before_pair_changes(self):
-        service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text())
+        service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(encoding="utf-8"))
         constructor = cpp_block(service, "ReplacementOutputFile::ReplacementOutputFile(")
         self.assertIn('NextLedgerTempPath(output_path.parent_path()/".output")', constructor)
         self.assertNotIn("NextLedgerTempPath(output_path)", constructor)

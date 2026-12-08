@@ -125,7 +125,7 @@ class TerrainWindingContract(unittest.TestCase):
                       "(gridcell.p[6][axis] - gridcell.p[0][axis])", compact)
 
         def table(name):
-            found = re.search(rf"{name}\[[0-9]+\](?:\[3\])? = \{{(.*?)\}};", compact)
+            found = re.search(rf"\b{name}\[[0-9]+\](?:\[3\])? = \{{(.*?)\}};", compact)
             self.assertIsNotNone(found, name)
             return [int(n) for n in re.findall(r"\d+", found[1])]
 
@@ -133,9 +133,9 @@ class TerrainWindingContract(unittest.TestCase):
         # otherwise each vertex would differentiate along the wrong cell edge.
         offsets = re.search(r"const IVec3 corner_offsets\[8\] = \{(.*?)\}};", compact)
         self.assertIsNotNone(offsets)
-        self.assertEqual(table("kBits"), [int(n) for n in re.findall(r"\d+", offsets[1])])
-        self.assertEqual(table("kLowCorner"), table("kEdgeAnchorCorner"))
-        self.assertEqual(table("kAxis"), table("kEdgeAxis"))
+        self.assertEqual(table("kStencilCornerBits"), [int(n) for n in re.findall(r"\d+", offsets[1])])
+        self.assertEqual(table("kStencilEdgeLowCorner"), table("kEdgeAnchorCorner"))
+        self.assertEqual(table("kStencilEdgeAxis"), table("kEdgeAxis"))
         # Along the edge: its own difference. Across it: two parallel
         # differences, interpolated by the edge parameter.
         self.assertIn("gradient[axis] = v[stencil.hi] - v[stencil.lo];", compact)

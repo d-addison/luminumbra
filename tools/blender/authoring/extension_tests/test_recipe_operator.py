@@ -83,7 +83,7 @@ class ReviewedOperator(unittest.TestCase):
         for change in operator._plan["changes"]:
             self.assertIn("After: " + change["after"], labels)
         self.assertIn("Also used by: Object:outside", labels)
-        self.assertEqual(json.loads((self.root / ("plan-" + operator.plan_sha256 + ".json")).read_text()),
+        self.assertEqual(json.loads((self.root / ("plan-" + operator.plan_sha256 + ".json")).read_text(encoding="utf-8")),
                          operator._plan)
         operator.cancel(self.context)
         operator.cancel(self.context)

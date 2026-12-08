@@ -156,16 +156,16 @@ class WindowsProcessTests(unittest.TestCase):
             root = Path(temporary)
             process_module = Path(client_module.__file__).with_name('viewport_process.py')
             child = root / 'child.py'
-            child.write_text('''import json,os,subprocess,sys,time
+            child.write_text("""import json,os,subprocess,sys,time
 from pathlib import Path
 descendant=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],
     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)
 witness=Path(sys.argv[1])
 temporary=witness.with_suffix('.publishing')
-temporary.write_text(json.dumps({'broker':os.getpid(),'descendant':descendant.pid}))
+temporary.write_text(json.dumps({'broker':os.getpid(),'descendant':descendant.pid}), encoding="utf-8")
 os.replace(temporary,witness)
 time.sleep(60)
-''')
+""", encoding="utf-8")
             owner_script = root / 'owner.py'
             owner_script.write_text('''import importlib.util,os,sys,time
 from pathlib import Path
@@ -173,14 +173,14 @@ spec=importlib.util.spec_from_file_location('owned',sys.argv[1])
 owned=importlib.util.module_from_spec(spec);spec.loader.exec_module(owned)
 process=owned.OwnedProcess([sys.executable,sys.argv[2],sys.argv[3]],os.environ.copy(),Path(sys.argv[3]).parent)
 time.sleep(60)
-''')
+''', encoding="utf-8")
             receipt = root / 'pids.json'
             owner = subprocess.Popen([sys.executable, '-B', str(owner_script), str(process_module),
                 str(child), str(receipt)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, close_fds=True)
             try:
                 wait_for(receipt.exists)
-                pids = json.loads(receipt.read_text())
+                pids = json.loads(receipt.read_text(encoding="utf-8"))
                 self.assertTrue(all(running(pid) for pid in pids.values()))
                 owner.kill()  # No cleanup callback: only the OS-owned job remains.
                 owner.wait(timeout=3)

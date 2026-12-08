@@ -216,17 +216,21 @@ struct EdgeGradientStencil {
     u8 pair[2][2][2]; // [across][edge end][low, high corner along `across`]
 };
 
+// Namespace scope, not locals of the initializer lambda: MSVC 14.52 refuses
+// to read a constexpr local of an enclosing lambda from a nested lambda.
+constexpr u8 kStencilEdgeAxis[12] = {0u, 2u, 0u, 2u, 0u, 2u, 0u, 2u, 1u, 1u, 1u, 1u};
+constexpr u8 kStencilEdgeLowCorner[12] = {0u, 1u, 3u, 0u, 4u, 5u, 7u, 4u, 0u, 1u, 2u, 3u};
+constexpr u8 kStencilCornerBits[8][3] = {
+    {0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {0, 0, 1}, {0, 1, 0}, {1, 1, 0}, {1, 1, 1}, {0, 1, 1}};
+
 constexpr std::array<EdgeGradientStencil, 12> kEdgeGradientStencils = [] {
-    constexpr u8 kAxis[12] = {0u, 2u, 0u, 2u, 0u, 2u, 0u, 2u, 1u, 1u, 1u, 1u};
-    constexpr u8 kLowCorner[12] = {0u, 1u, 3u, 0u, 4u, 5u, 7u, 4u, 0u, 1u, 2u, 3u};
-    constexpr u8 kBits[8][3] = {
-        {0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {0, 0, 1}, {0, 1, 0}, {1, 1, 0}, {1, 1, 1}, {0, 1, 1}};
     std::array<EdgeGradientStencil, 12> stencils{};
     for (int e = 0; e < 12; ++e) {
         auto& stencil = stencils[static_cast<std::size_t>(e)];
-        stencil.axis = kAxis[e];
+        stencil.axis = kStencilEdgeAxis[e];
+        const auto& low = kStencilCornerBits[kStencilEdgeLowCorner[e]];
         const auto corner = [&](int along, int other, int side) {
-            u8 b[3] = {kBits[kLowCorner[e]][0], kBits[kLowCorner[e]][1], kBits[kLowCorner[e]][2]};
+            u8 b[3] = {low[0], low[1], low[2]};
             b[stencil.axis] = static_cast<u8>(along);
             if (other >= 0) {
                 b[other] = static_cast<u8>(side);

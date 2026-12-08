@@ -48,6 +48,16 @@ import ctest_shards as shards
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
+REQUIRE_JQ = r"""
+command -v jq >/dev/null 2>&1 || {
+  echo 'Workflow recovery contracts require jq on the selected Bash PATH; install jq before running contracts.' >&2
+  exit 127
+}
+jq --version >/dev/null || {
+  echo 'Workflow recovery contracts require a working jq executable.' >&2
+  exit 127
+}
+"""
 BASH = shell.bash_executable()
 ROOT = Path(__file__).resolve().parents[2]
 # actions/attest-build-provenance v4.2.2, the pin release.yml already uses.
@@ -137,6 +147,30 @@ def bash_executable() -> str:
 
 
 class WorkflowShellTests(unittest.TestCase):
+    def test_release_fixture_requires_real_jq_with_a_clear_missing_dependency_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_bash_script(REQUIRE_JQ + "\nprintf 'body executed'\n",
+                                     env={**os.environ, "PATH": Path(directory).as_posix()},
+                                     capture_output=True, text=True)
+        self.assertEqual(result.returncode, 127)
+        self.assertIn("Workflow recovery contracts require jq on the selected Bash PATH", result.stderr)
+        self.assertNotIn("body executed", result.stdout)
+        result = run_bash_script("jq() { return 1; }\n" + REQUIRE_JQ,
+                                 capture_output=True, text=True)
+        self.assertEqual(result.returncode, 127)
+        self.assertIn("require a working jq executable", result.stderr)
+
+    def test_both_windows_lanes_provision_jq_before_contracts(self):
+        windows = jobs((ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"))
+        msvc = windows["windows-msvc"]
+        self.assertLess(msvc.index("Stage jq"), msvc.index("Run standalone Python contracts"))
+        for fragment in ("$version = '1.8.1'", "sha256sum.txt", "Get-FileHash -Algorithm SHA256",
+                         "if ($actual -ne $expected)", "jq-windows-amd64.exe", "$env:GITHUB_PATH"):
+            self.assertIn(fragment, msvc)
+        ucrt = windows["windows-ucrt64"]
+        install = ucrt.split("          install: >-", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("            jq\n", install)
+
     def test_windows_candidates_prefer_git_over_wsl_for_all_git_layouts(self):
         root = r"C:\Program Files\Git"
         wsl = r"C:\Windows\System32\bash.exe"
@@ -1763,7 +1797,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn("test_offline_deps.py", asan["fast-lane"])
         for path in sorted((ROOT / ".github").rglob("*")):
             if path.is_file() and any(word in path.name for word in ("ruleset", "required")):
-                self.assertNotIn("Fast compile / GCC + clang-tidy", path.read_text())
+                self.assertNotIn("Fast compile / GCC + clang-tidy", path.read_text(encoding="utf-8"))
         inventory = blocks["public-tree"]
         contracts = steps(fast)[4]
         self.assertIn("python3 -I -B tools/ci/test_changed_tus.py", contracts)
@@ -1827,19 +1861,19 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             for size, failure in ((499999999, "none"), (500000000, "none"),
                                   (500000001, "none"), (1, "1"), (1, "2")):
                 with self.subTest(size=size, failure=failure):
-                    output.write_text("")
-                    summary.write_text("")
+                    output.write_text("", encoding="utf-8")
+                    summary.write_text("", encoding="utf-8")
                     result = run_bash_script(textwrap.dedent(stubs) + script, env=dict(
                         os.environ, GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary),
                         TEST_BYTES=str(size), FAIL_STAGE=failure), capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     if failure != "none":
                         self.assertNotEqual(result.returncode, 0)
-                        self.assertEqual(output.read_text(), "")
-                        self.assertEqual(summary.read_text(), "")
+                        self.assertEqual(output.read_text(encoding="utf-8"), "")
+                        self.assertEqual(summary.read_text(encoding="utf-8"), "")
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(output.read_text(), "cacheable=true\n" if size <= 500000000 else "")
-                        self.assertIn(str(size), summary.read_text())
+                        self.assertEqual(output.read_text(encoding="utf-8"), "cacheable=true\n" if size <= 500000000 else "")
+                        self.assertIn(str(size), summary.read_text(encoding="utf-8"))
                         if size > 500000000:
                             self.assertIn("::warning::", result.stdout)
 
@@ -1957,7 +1991,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Standalone Python contracts run separately from the GCC shards.
-            "linux": "a3987ccd0d2ac66a7f3e0a60d6f76fe3422300f9f0b5624c268b2b21900545b0",
+            "linux": "72ad559a5f1791fccb2c608080a784f315e77bdbab6ee2ca7a9524a1c1c2f4a7",
             "gns-compile-probe": "526ac5338e887912d62da8f29aea39ff6869e9d313a9cf00cdc5b4c64d452d40",
             "diligent-rhi": "2701e961c96d0ed1334fd2c90062af8d636bc3f827cdfa1e95b9dc5a6fa4e13c",
             "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
@@ -1976,8 +2010,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "4e55720b700b48f170f89ffc60de78484ecffd5155a3f07999e26199d6d101bf",
-            "windows-ucrt64": "c09dde474eb7a6ab17f3cc1980d76e61381489ccfb34943ae10dc0388fe65293",
+            "windows-msvc": "61ddd23bb56a0ada3425fb9b73cfee5962a03e7433fb548f9f2f57cef0c57c2b",
+            "windows-ucrt64": "47dba8c62a53b79ac435b87466207faa83a7db14fd4eb98111560a86e781c520",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -2414,11 +2448,25 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             self.assertEqual(len(result.failures), 1)
             self.assertFalse(result.errors)
 
+    def test_main_promotion_has_a_cold_cache_budget_without_changing_other_events(self):
+        linux = jobs(self.workflows["ci.yml"])["linux"]
+        timeout = value(linux, "timeout-minutes", 4)
+        self.assertEqual(timeout,
+                         "${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}")
+        for event, base, shard in product(
+                ("pull_request", "push", "workflow_dispatch", "schedule"),
+                ("main", "devel", "", "release/v0.3.2-rc.3"), (0, 1, 2)):
+            with self.subTest(event=event, base=base, shard=shard):
+                actual = WorkflowBaseEditPolicyTests.expression(timeout, {
+                    "github.event_name": event, "github.base_ref": base, "matrix.shard": shard})
+                self.assertEqual(actual, 120 if event == "pull_request" and base == "main" else 60)
+
     def test_native_matrices_aggregates_limits_and_full_qualification_route(self):
         ci = native_jobs(self.workflows)
         matrix = "${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}"
         for job_id, profile, title, runner, limit, floor in (
-                ("linux", "gcc", "Linux / GCC", "ubuntu-24.04", "60", "2340"),
+                ("linux", "gcc", "Linux / GCC", "ubuntu-24.04",
+                 "${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}", "2340"),
                 ("windows-msvc", "msvc", "Windows / MSVC", "${{ fromJSON(inputs.runner) }}", "90", "2320"),
                 ("windows-ucrt64", "ucrt64", "Windows / MSYS2 UCRT64", "${{ fromJSON(inputs.runner) }}", "360", "2320")):
             with self.subTest(job=job_id):
@@ -2558,11 +2606,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     base = root / "base.py"
                     content = "".join(key + "=" + val + "\n" for key, val in outputs.items())
                     base.write_text("import os\nfrom pathlib import Path\n"
-                                    "Path(os.environ['GITHUB_OUTPUT']).write_text(" + repr(content) + ")\n")
+                                    "Path(os.environ['GITHUB_OUTPUT']).write_text(" + repr(content) + ", encoding='utf-8')\n", encoding="utf-8")
                     output = root / "output"
                     # Stale temporary evidence must not survive a base script
                     # which emits no value on this run.
-                    (root / "classified-paths.txt").write_text(content)
+                    (root / "classified-paths.txt").write_text(content, encoding="utf-8")
                     env = dict(os.environ,
                                CI_EVENT=event, CI_BASE_REF=base_ref, CI_BASE_SHA="base", CI_HEAD_SHA="head",
                                CI_REPOSITORY=repo, CI_HEAD_REPOSITORY=head_repo,
@@ -2572,7 +2620,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     result = run_bash_script(fixtures + script,
                                             env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    actual = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
                     self.assertEqual(actual, fallback if full else light)
 
     def test_ucrt64_producer_and_aggregate_enable_main_push_and_manual_routes(self):
@@ -4781,11 +4829,11 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         self.assertEqual(value(workflow, "name", 0), "Verify published release")
         self.assertIn("tools/release/verify_release.py", workflow)
         for name in ("release.yml", "release-cut.yml"):
-            self.assertNotIn("verify_release.py", (ROOT / ".github/workflows" / name).read_text())
+            self.assertNotIn("verify_release.py", (ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
         triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(re.findall(r"^  ([\w_]+):", triggers, re.MULTILINE),
                          ["workflow_run", "workflow_dispatch"])
-        cut = (ROOT / ".github/workflows/release-cut.yml").read_text()
+        cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertIn(f"workflows: [{value(cut, 'name', 0)}]", triggers)
         self.assertIn("types: [completed]", triggers)
         self.assertIn("      tag:", triggers)
@@ -5570,7 +5618,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
             release_tools.mkdir(parents=True)
             for name in ("release_records.py", "validate_release_gates.py"):
                 shutil.copyfile(ROOT / "tools/release" / name, release_tools / name)
-            (work / "README.md").write_text("base\n")
+            (work / "README.md").write_text("base\n", encoding="utf-8")
             git("add", "-A", cwd=work)
             git("commit", "-m", "Qualified commit", cwd=work)
             qualified = git("rev-parse", "HEAD", cwd=work)
@@ -5580,14 +5628,14 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 git("switch", "-q", "--detach", parent, cwd=work)
                 for name, text in files.items():
                     (work / name).parent.mkdir(parents=True, exist_ok=True)
-                    (work / name).write_text(text)
+                    (work / name).write_text(text, encoding="utf-8")
                 git("add", "-A", cwd=work)
                 git("commit", "-m", "Record native release gates", cwd=work)
                 git("push", "-f", "origin", f"HEAD:refs/heads/{branch}", cwd=work)
                 git("switch", "-q", "--detach", qualified, cwd=work)
 
             git("switch", "-q", "--detach", qualified, cwd=work)
-            orphan = git("commit-tree", "-m", "Unrelated history", git("rev-parse", "HEAD^{tree}", cwd=work), cwd=work)
+            orphan = git("commit-tree", "-m", "Unrelated history", git("show", "-s", "--format=%T", "HEAD", cwd=work), cwd=work)
             records = {record: "{}\n", f"docs/release-gates/verdicts/v{version}/a.json": "{}\n"}
             bin_dir = base / "bin"
             bin_dir.mkdir()
@@ -5599,8 +5647,8 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
 
             def run(open_pull_requests):
                 calls, summary = base / "gh-calls", base / "summary"
-                calls.write_text("")
-                summary.write_text("")
+                calls.write_text("", encoding="utf-8")
+                summary.write_text("", encoding="utf-8")
                 (base / "temp").mkdir(exist_ok=True)
                 result = subprocess.run(
                     [BASH, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], cwd=work, capture_output=True,
@@ -5609,7 +5657,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                         GH_OPEN=str(open_pull_requests), GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=str(base / "temp"),
                         VERSION=version, QUALIFIED_COMMIT=qualified, RELEASE_PR_TOKEN="", RELEASE_SIGNING_KEY="",
                         SIGNER_NAME="", SIGNER_EMAIL="", GH_TOKEN=""))
-                return result, [line for line in calls.read_text().splitlines() if line.startswith("pr ")], summary.read_text()
+                return result, [line for line in calls.read_text(encoding="utf-8").splitlines() if line.startswith("pr ")], summary.read_text(encoding="utf-8")
 
             def create_calls(calls):
                 return [call for call in calls if call.startswith("pr create ")]
@@ -5659,7 +5707,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "ec59d87e6eff464bfaa6e6fafb90dc59b0502e4c1a043356200ce5f948692674")
+                         "c2fc3ab24b60083ea70f25d7cc7c3c2012d22d076c11745d2f222ac2d78baee9")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -5988,6 +6036,73 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
 
+    def test_dry_run_checks_credentials_in_the_release_environment(self):
+        blocks = jobs(self.workflow)
+        self.assertIn("dry-run-credentials", set(blocks))
+        job = blocks["dry-run-credentials"]
+        self.assertEqual(value(job, "environment", 4), "release-cut")
+        self.assertEqual(value(job, "runs-on", 4), "ubuntu-24.04")
+        self.assertEqual(value(job, "contents", 6), "read")
+        self.assertIsNone(value(job, "needs", 4))
+        self.assertIsNone(value(job, "continue-on-error", 4))
+        condition = value(job, "if", 4)
+        self.assertEqual(condition, "github.event_name == 'workflow_dispatch' && inputs.dry_run")
+        for event, dry_run in product(("workflow_dispatch", "schedule", "push", "pull_request"), (True, False)):
+            with self.subTest(event=event, dry_run=dry_run):
+                self.assertEqual(bool(WorkflowBaseEditPolicyTests.expression(condition, {
+                    "github.event_name": event, "inputs.dry_run": dry_run})),
+                    event == "workflow_dispatch" and dry_run)
+        items = steps(job)
+        self.assertEqual(len(items), 1)
+        step = items[0]
+        self.assertEqual(value(step, "shell", 8), "bash")
+        self.assertIsNone(value(step, "if", 8))
+        self.assertIsNone(value(step, "continue-on-error", 8))
+        self.assertNotIn("uses:", job)
+        expected = {"RELEASE_PR_TOKEN", "RELEASE_SIGNING_KEY", "RELEASE_SIGNER_NAME", "RELEASE_SIGNER_EMAIL"}
+        # Sweep all credential consumers, including the later release-record signing job.
+        consumers = blocks["promote"] + blocks["cut"] + (
+            ROOT / ".github/workflows/release-records.yml").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r"(?:secrets|vars)\.(RELEASE_\w+)", consumers)), expected)
+        self.assertEqual(set(re.findall(r"^          (\w+):", step, re.MULTILINE)), expected)
+        for name in sorted(expected):
+            source = "vars" if name.startswith("RELEASE_SIGNER_") else "secrets"
+            self.assertEqual(value(step, name, 10), "${{ " + source + "." + name + " }}")
+        script = value(step, "run", 8)
+        # Only builtins inspect presence; no checkout, external calls, writes or secret output.
+        self.assertEqual(script, textwrap.dedent('''\
+            set -euo pipefail
+            missing=false
+            for name in RELEASE_PR_TOKEN RELEASE_SIGNING_KEY RELEASE_SIGNER_NAME RELEASE_SIGNER_EMAIL; do
+              if test -z "${!name:-}"; then
+                echo "::error::$name must be configured in the release-cut environment." >&2
+                missing=true
+              fi
+            done
+            test "$missing" = false'''))
+
+    def test_dry_run_refuses_each_empty_or_unset_credential_without_disclosing_values(self):
+        blocks = jobs(self.workflow)
+        self.assertIn("dry-run-credentials", set(blocks))
+        script = value(steps(blocks["dry-run-credentials"])[0], "run", 8)
+        names = ("RELEASE_PR_TOKEN", "RELEASE_SIGNING_KEY", "RELEASE_SIGNER_NAME", "RELEASE_SIGNER_EMAIL")
+        # Sixteen presence combinations plus four unset cases bound the subprocess work.
+        cases = [dict(zip(names, present)) for present in product((False, True), repeat=4)]
+        cases += [{name: None if name == unset else True for name in names} for unset in names]
+        for present in cases:
+            with self.subTest(present=present):
+                env = {key: val for key, val in os.environ.items() if key not in names}
+                for name, state in present.items():
+                    if state is not None:
+                        env[name] = "opaque-'\"-$()-`value`\nsecond line" if state else ""
+                result = run_bash_script(script, env=env, capture_output=True, text=True,
+                                         timeout=HANG_GUARD_SECONDS)
+                missing = [name for name in names if not present[name]]
+                self.assertEqual(result.returncode, 1 if missing else 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "".join(
+                    f"::error::{name} must be configured in the release-cut environment.\n" for name in missing))
+
     def exercise(self, existing="101\tcompleted\tfailure", published=False, dispatched="303",
                  dispatch_error=False, list_error=False, watch_error=False, resume=True, publish_id=None,
                  other_releases=0, page_failure=False, decision=None, download_error=False):
@@ -6055,12 +6170,12 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
 
             def run_step(script, outputs, extra_env=None, preface=""):
                 outputs.touch()
-                return run_bash_script(textwrap.dedent(stub) + "\nPHASE=cut\n" + preface + ubuntu_workflow_script(script),
+                return run_bash_script(REQUIRE_JQ + textwrap.dedent(stub) + "\nPHASE=cut\n" + preface + ubuntu_workflow_script(script),
                                        capture_output=True, text=True,
                                        env={**env, "GITHUB_OUTPUT": outputs.as_posix(), **(extra_env or {})})
 
             def read_outputs(path):
-                return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+                return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line)
 
             # REST release pages, newest first, 100 per page. The target is the oldest entry,
             # far beyond any 200-entry cap; a failing page follows it when requested.
@@ -6100,13 +6215,13 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
             selected = ""
             if result is None or result.returncode == 0:
                 result = run_step(cut, root / "output", cut_env, f"\nresume={str(resume).lower()}\n")
-                selected = next((line.split("=", 1)[1] for line in (root / "output").read_text().splitlines()
+                selected = next((line.split("=", 1)[1] for line in (root / "output").read_text(encoding="utf-8").splitlines()
                                  if line.startswith("run_id=")), "")
             if result.returncode == 0:
-                result = run_bash_script(textwrap.dedent(stub) + '\nPHASE=publish\n' + publish,
+                result = run_bash_script(REQUIRE_JQ + textwrap.dedent(stub) + '\nPHASE=publish\n' + publish,
                                          env={**env, "RELEASE_RUN_ID": selected if publish_id is None else publish_id},
                                          capture_output=True, text=True)
-            return result, calls.read_text().splitlines(), selected
+            return result, calls.read_text(encoding="utf-8").splitlines(), selected
 
     def test_failed_and_cancelled_runs_dispatch_and_watch_the_returned_id(self):
         for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", "action_required",
@@ -6320,7 +6435,7 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                     "MAIN_ACTION": main, "DEVEL_ACTION": devel, "GITHUB_OUTPUT": output.as_posix(),
                     "GITHUB_STEP_SUMMARY": (Path(directory) / "summary").as_posix()}, cwd=directory, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                actions = [line for line in output.read_text().splitlines() if line.startswith("action=")]
+                actions = [line for line in output.read_text(encoding="utf-8").splitlines() if line.startswith("action=")]
                 self.assertEqual(actions, [f"action={expected}"] if expected else [])
 
 
@@ -7325,11 +7440,11 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
             assert not summary.exists()
             summary.write_text(os.environ['POLICY_CASE'], encoding='utf-8')
             if index == '0':
-                (root / 'first-ready').write_text('ready')
+                (root / 'first-ready').write_text('ready', encoding='utf-8')
                 await_file('second-done')
             elif index == '1':
                 await_file('first-ready')
-                (root / 'second-done').write_text('done')
+                (root / 'second-done').write_text('done', encoding='utf-8')
             print(index)
         ''')
         generated = []
@@ -7353,7 +7468,7 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
                     self.assertEqual(process.returncode, 0, process.stderr)
                     outputs.append(process.stdout.strip())
             self.assertEqual(outputs, ["0", "1", "2", "3"])
-            self.assertEqual([(Path(directory) / f"summary-{index}").read_text() for index in range(4)],
+            self.assertEqual([(Path(directory) / f"summary-{index}").read_text(encoding="utf-8") for index in range(4)],
                              ["0", "1", "2", "3"])
             self.assertEqual(len({dict(self.route_fixture(directory, index).environment)["GITHUB_STEP_SUMMARY"]
                                   for index in range(4)}), 4)

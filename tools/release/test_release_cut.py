@@ -1419,7 +1419,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_decision_is_read_only_and_trusted(self):
         jobs = job_blocks(self.workflow)
-        self.assertEqual(set(jobs), {"decide", "resume-state", "resume", "cut", "promote", "publish"})
+        self.assertEqual(set(jobs), {"dry-run-credentials", "decide", "resume-state", "resume", "cut", "promote", "publish"})
         decision = jobs["decide"]
         permissions = decision.split("    permissions:\n", 1)[1].split("    outputs:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)),

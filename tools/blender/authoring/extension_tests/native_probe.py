@@ -21,7 +21,7 @@ def main():
               "mode": "NATIVE_GEOMETRY_ADAPTER", "engine_rendered": False, "checks": checks}
     def check(name, passed, **details):
         checks.append({"name": name, "passed": bool(passed), **details})
-        (args.output / "receipt.json").write_text(json.dumps(report, indent=2))
+        (args.output / "receipt.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         if not passed:
             raise AssertionError(name + ": " + str(details))
     resources = {"config": bpy.utils.user_resource("CONFIG"), "temp": bpy.app.tempdir,
@@ -113,9 +113,9 @@ def main():
     yield from wait_build()
     check("actual native generation published", bool(extension._session.state.generation),
           status=extension._session.state.status)
-    pointer = json.loads((project / ".luminumbra-author/current.json").read_text())
+    pointer = json.loads((project / ".luminumbra-author/current.json").read_text(encoding="utf-8"))
     generation = project / ".luminumbra-author/generations" / pointer["job_id"]
-    manifest = json.loads((generation / "manifest.json").read_text())
+    manifest = json.loads((generation / "manifest.json").read_text(encoding="utf-8"))
     check("both transformed mesh instances compiled", manifest["outputs"]["asset.lmesh"]["triangles"] == 24,
           outputs=manifest["outputs"])
     check("capture kept the user's active document", bpy.data.filepath == str(document))
@@ -135,7 +135,7 @@ def main():
     check("build after edit", bpy.ops.luminumbra.geometry(operation="build") == {"FINISHED"})
     extension._session.cancel()
     yield from wait_build()
-    check("cancel keeps previous generation", pointer == json.loads((project / ".luminumbra-author/current.json").read_text()))
+    check("cancel keeps previous generation", pointer == json.loads((project / ".luminumbra-author/current.json").read_text(encoding="utf-8")))
     obj.shape_key_add(name="Basis")
     obj.shape_key_add(name="UnsupportedMorph")
     refused = False
@@ -144,7 +144,7 @@ def main():
     except RuntimeError as error:
         refused = "Morph" in str(error)
     check("morph refusal preserves published generation", refused
-          and pointer == json.loads((project / ".luminumbra-author/current.json").read_text()))
+          and pointer == json.loads((project / ".luminumbra-author/current.json").read_text(encoding="utf-8")))
     obj.shape_key_clear()
     speaker = bpy.data.speakers.new("SyntheticAudioRefusal")
     obj["test_audio_reference"] = speaker
@@ -165,11 +165,11 @@ def main():
         yield 0.03
     check("debounced edit publishes a new generation", extension._session.state.generation != pointer["job_id"],
           status=extension._session.state.status)
-    refreshed = json.loads((project / ".luminumbra-author/current.json").read_text())
-    refreshed_manifest = json.loads((project / ".luminumbra-author/generations" / refreshed["job_id"] / "manifest.json").read_text())
+    refreshed = json.loads((project / ".luminumbra-author/current.json").read_text(encoding="utf-8"))
+    refreshed_manifest = json.loads((project / ".luminumbra-author/generations" / refreshed["job_id"] / "manifest.json").read_text(encoding="utf-8"))
     check("new transforms change compiled geometry", refreshed_manifest["outputs"]["asset.lmesh"]["sha256"]
           != manifest["outputs"]["asset.lmesh"]["sha256"])
-    check("prior generation remains intact after refresh", json.loads((generation / "manifest.json").read_text()) == manifest)
+    check("prior generation remains intact after refresh", json.loads((generation / "manifest.json").read_text(encoding="utf-8")) == manifest)
     scene.lum_author_auto = False
     original_guard = (project / extension._session.guard).read_bytes()
     bpy.data.objects.remove(duplicate, do_unlink=True)
@@ -211,8 +211,8 @@ def main():
         yield from wait_build()
         check(kind + " published", extension._session.state.published_revision == extension._session.state.revision,
               status=extension._session.state.status)
-        current = json.loads((project / ".luminumbra-author/current.json").read_text())
-        manifest = json.loads((project / ".luminumbra-author/generations" / current["job_id"] / "manifest.json").read_text())
+        current = json.loads((project / ".luminumbra-author/current.json").read_text(encoding="utf-8"))
+        manifest = json.loads((project / ".luminumbra-author/generations" / current["job_id"] / "manifest.json").read_text(encoding="utf-8"))
         if kind == "character":
             check("character mesh and clip compiled", manifest["outputs"]["asset.lmesh"]["format"] == "LMS2"
                   and any(name.endswith(".lanim") for name in manifest["outputs"]), outputs=manifest["outputs"])
@@ -246,9 +246,9 @@ def main():
         yield from wait_build()
         check(kind + " prefab published", extension._session.state.published_revision == extension._session.state.revision,
               status=extension._session.state.status)
-        current = json.loads((project / ".luminumbra-author/current.json").read_text())
+        current = json.loads((project / ".luminumbra-author/current.json").read_text(encoding="utf-8"))
         directory = project / ".luminumbra-author/generations" / current["job_id"]
-        descriptor = json.loads((directory / "prefab.json").read_text())
+        descriptor = json.loads((directory / "prefab.json").read_text(encoding="utf-8"))
         check(kind + " material and texture retained", bool(descriptor["materials"])
               and any(m["textures"] for m in descriptor["materials"].values()))
         if kind == "prop":
@@ -270,7 +270,7 @@ def main():
         bpy.ops.luminumbra.geometry(operation="stop")
     bpy.ops.preferences.addon_disable(module=module_name)
     report["passed"] = all(item["passed"] for item in checks)
-    (args.output / "receipt.json").write_text(json.dumps(report, indent=2))
+    (args.output / "receipt.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

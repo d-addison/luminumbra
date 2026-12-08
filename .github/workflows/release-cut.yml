@@ -29,6 +29,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  dry-run-credentials:
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+    runs-on: ubuntu-24.04
+    environment: release-cut
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check release credential presence
+        shell: bash
+        env:
+          RELEASE_PR_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SIGNER_NAME: ${{ vars.RELEASE_SIGNER_NAME }}
+          RELEASE_SIGNER_EMAIL: ${{ vars.RELEASE_SIGNER_EMAIL }}
+        run: |
+          set -euo pipefail
+          missing=false
+          for name in RELEASE_PR_TOKEN RELEASE_SIGNING_KEY RELEASE_SIGNER_NAME RELEASE_SIGNER_EMAIL; do
+            if test -z "${!name:-}"; then
+              echo "::error::$name must be configured in the release-cut environment." >&2
+              missing=true
+            fi
+          done
+          test "$missing" = false
+
   decide:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
