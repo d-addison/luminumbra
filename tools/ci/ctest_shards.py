@@ -24,6 +24,11 @@ HEAVY_NAMES = frozenset(
     "ActiveRegions/SimBudgetWorldParity.Populated3600TicksPreserveWorldHashAndReplayWork/" + variant
     for variant in ("Disabled", "Enabled")
 )
+# Warn-only timings drift thresholds (seconds, ratio). Never gates a job.
+DRIFT_DELTA = 30.0
+DRIFT_RATIO = 3.0
+DRIFT_UNLISTED = 30.0
+DRIFT_ROWS = 40
 RELATIONS = {"FIXTURES_SETUP", "FIXTURES_CLEANUP", "FIXTURES_REQUIRED", "DEPENDS", "RESOURCE_LOCK"}
 
 
@@ -595,6 +600,82 @@ def collect(directory, prefix, attempt, full=False):
             raise
 
 
+def measured_times(junit):
+    """Return {test name: wall seconds} from a merged CTest JUnit file."""
+    times = {}
+    for case in ET.parse(junit).getroot().iter("testcase"):
+        name = case.get("name")
+        try:
+            seconds = float(case.get("time", ""))
+        except ValueError:
+            continue
+        if name and math.isfinite(seconds) and seconds >= 0:
+            times[name] = seconds
+    return times
+
+
+def drift_findings(measured, timings, selection=None):
+    """Compare measured seconds with timings entries; an unlisted test counts as 1 s.
+
+    Returns (stale, unlisted_slow, dead_keys). Stale rows are (name, recorded,
+    measured) with |recorded - measured| > DRIFT_DELTA and a ratio above
+    DRIFT_RATIO. A light run legitimately omits the reviewed heavy names, so
+    those keys are not dead then.
+    """
+    stale = []
+    slow = []
+    for name, seconds in measured.items():
+        if name in timings:
+            recorded = float(timings[name])
+            low, high = sorted((recorded, seconds))
+            if high - low > DRIFT_DELTA and high > DRIFT_RATIO * low:
+                stale.append((name, recorded, seconds))
+        elif seconds >= DRIFT_UNLISTED:
+            slow.append((name, 1.0, seconds))
+    absent = HEAVY_NAMES if selection == "light" else frozenset()
+    dead = sorted(key for key in timings if key not in measured and key not in absent)
+    stale.sort(key=lambda row: (-abs(row[1] - row[2]), row[0]))
+    slow.sort(key=lambda row: (-row[2], row[0]))
+    return stale, slow, dead
+
+
+def drift_report(measured, timings, selection=None):
+    """Return (finding count, markdown) for the step summary."""
+    stale, slow, dead = drift_findings(measured, timings, selection)
+    total = len(stale) + len(slow) + len(dead)
+    lines = ["### ASan shard timings drift (warn-only)", ""]
+    if not total:
+        lines.append(f"No drift: {len(measured)} measured tests agree with the timings file.")
+        return 0, "\n".join(lines) + "\n"
+    lines += [f"{total} finding(s). Refresh `tools/ci/asan_timings.json` from this run; the job is not failed.", ""]
+
+    def table(title, rows):
+        if rows:
+            lines.extend([f"**{title}** ({len(rows)})", "", "| test | recorded s | measured s |", "| --- | ---: | ---: |"])
+            lines.extend("| `{}` | {:.0f} | {:.0f} |".format(name.replace("|", "\\|"), recorded, seconds)
+                         for name, recorded, seconds in rows[:DRIFT_ROWS])
+            lines.extend([f"| ... {len(rows) - DRIFT_ROWS} more | | |"] if len(rows) > DRIFT_ROWS else [])
+            lines.append("")
+
+    table(f"Stale: off by more than {DRIFT_DELTA:.0f} s and {DRIFT_RATIO:.0f}x", stale)
+    table(f"Unlisted and at least {DRIFT_UNLISTED:.0f} s", slow)
+    if dead:
+        lines.extend([f"**Dead keys: match no test in this run** ({len(dead)})", ""])
+        lines.extend(f"- `{key}`" for key in dead[:DRIFT_ROWS])
+        lines.extend([f"- ... {len(dead) - DRIFT_ROWS} more"] if len(dead) > DRIFT_ROWS else [])
+        lines.append("")
+    return total, "\n".join(lines)
+
+
+def drift(junit, timings_path, selection=None):
+    count, text = drift_report(measured_times(junit), read_json(timings_path), selection)
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+            handle.write(text)
+    return count
+
+
 def gate(result, cpp, cancelled, event, draft, qualification, enabled, classification):
     require(classification == "success", "path classification did not succeed")
     require(event != "pull_request" or draft == "false", "draft or missing draft metadata")
@@ -637,10 +718,23 @@ def main(default_profile="gcc", legacy_evidence=False):
         sub.add_argument("--prefix", required=True)
         sub.add_argument("--attempt", type=int, required=True)
         sub.add_argument("--full", action="store_true")
+    sub = commands.add_parser("drift")
+    if not gate_only:
+        sub.add_argument("--junit", type=Path, required=True)
+        sub.add_argument("--timings", type=Path, required=True)
+        sub.add_argument("--needs-heavy", default="")
+        sub.add_argument("--selection", choices=("full", "light", "heavy"))
     sub = commands.add_parser("gate")
     for key in ("result", "cpp", "cancelled", "event", "draft", "qualification", "enabled", "classification"):
         sub.add_argument("--" + key, required=True)
     args = parser.parse_args()
+    if args.mode == "drift":
+        # Warn-only: a malformed input is reported but never fails the job.
+        try:
+            drift(args.junit, args.timings, selection_policy(args.needs_heavy, args.selection))
+        except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as error:
+            print(f"CTest drift report skipped: {error}", file=sys.stderr)
+        return 0
     try:
         if args.mode == "plan":
             names = planned_roster(args.directory)
