@@ -1828,6 +1828,202 @@ TEST_F(DiagnosticContributionsGl,
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
+TEST_F(DiagnosticContributionsGl, ContributionOverlaysFillEveryPixelUnderLinePolygonMode) {
+    Pass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_buffers();
+    constexpr int size = 8;
+    std::array<GLuint, 2> textures{};
+    glGenTextures(2, textures.data());
+    for (const GLuint texture : textures) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, size, size);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    const std::array<float, 4> material = {0.25f, 0.25f, 0.25f, 1};
+    glClearTexImage(textures[1], 0, GL_RGBA, GL_FLOAT, material.data());
+    GLuint fbo = 0;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glViewport(0, 0, size, size);
+    RenderContext ctx;
+    ctx.screen_width = ctx.screen_height = size;
+    auto& control = Pass::controls();
+    control = {};
+    control.contribution_texture = textures[1];
+    control.contribution_size = {size, size};
+    // No overlay colour is this green, so a surviving sentinel pixel was never drawn.
+    const std::array<float, 4> sentinel = {0, 0.5f, 0, 1};
+    const auto polygon_mode = [] {
+        std::array<GLint, 2> mode{};
+        glGetIntegerv(GL_POLYGON_MODE, mode.data());
+        return static_cast<GLenum>(mode[0]);
+    };
+    // Draws the overlay under the given prior polygon mode and returns how many pixels it left
+    // untouched; the prior mode must be back afterwards.
+    const auto untouched_pixels = [&](GLenum prior, std::array<float, 4>* centre) {
+        glClearTexImage(textures[0], 0, GL_RGBA, GL_FLOAT, sentinel.data());
+        glPolygonMode(GL_FRONT_AND_BACK, prior);
+        pass.execute(ctx);
+        EXPECT_EQ(polygon_mode(), prior);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        std::array<float, size * size * 4> pixels{};
+        glReadPixels(0, 0, size, size, GL_RGBA, GL_FLOAT, pixels.data());
+        int untouched = 0;
+        for (std::size_t texel = 0; texel < size * size; ++texel) {
+            if (std::equal(sentinel.begin(), sentinel.end(), pixels.begin() + texel * 4)) {
+                ++untouched;
+            }
+        }
+        const std::size_t middle = (size / 2 * size + size / 2) * 4;
+        std::copy_n(pixels.begin() + middle, 4, centre->begin());
+        return untouched;
+    };
+    for (const GLenum prior : {static_cast<GLenum>(GL_LINE), static_cast<GLenum>(GL_FILL)}) {
+        SCOPED_TRACE(prior == GL_LINE ? "prior GL_LINE" : "prior GL_FILL");
+        std::array<float, 4> centre{};
+        // A supported plane fills every pixel with the contribution value.
+        control.enabled = true;
+        control.wireframe = false;
+        control.view = Pass::Roughness;
+        control.contribution_view = control.view;
+        EXPECT_EQ(untouched_pixels(prior, &centre), 0);
+        EXPECT_EQ(centre, material);
+        // A mismatched plane is hatched across the whole frame, never edge-only.
+        control.contribution_view = Pass::Metallic;
+        EXPECT_EQ(untouched_pixels(prior, &centre), 0);
+        // Replay-backed views and the existing wireframe toggle share the same overlay draw.
+        control.view = Pass::Overdraw;
+        EXPECT_EQ(untouched_pixels(prior, &centre), 0);
+        control.enabled = false;
+        control.wireframe = true;
+        EXPECT_EQ(untouched_pixels(prior, &centre), 0);
+        control.wireframe = false;
+    }
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    pass.destroy_buffers();
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(2, textures.data());
+}
+
+TEST_F(DiagnosticContributionsGl, LightingContributionCaptureFillsTheTargetUnderLinePolygonMode) {
+    constexpr int size = 8;
+    RenderResourceRegistry registry;
+    LightingPass lighting;
+    lighting.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(lighting.shader()->IsValid());
+    lighting.init_lighting_fbo(registry, size, size);
+    // One shaded surface texel replicated over the whole frame: every pixel is lit.
+    std::array<GLuint, 8> textures{};
+    glCreateTextures(GL_TEXTURE_2D, static_cast<GLsizei>(textures.size()), textures.data());
+    constexpr std::array<std::array<float, 4>, 6> data = {{{0, 0, -2, 1},
+                                                           {0.5f, 0.5f, 0, 1.0f / 255},
+                                                           {0.2f, 0.3f, 0.4f, 0.4f},
+                                                           {0.25f, 0.6f, 0, 0},
+                                                           {1, 1, 1, 1},
+                                                           {0, 0, 0, 0}}};
+    for (std::size_t index = 0; index < 7; ++index) {
+        glTextureStorage2D(
+            textures[index], 1, GL_RGBA32F, index == 5 ? 256 : size, index == 5 ? 4 : size);
+        glTextureParameteri(textures[index], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(textures[index], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        if (index < data.size()) {
+            glClearTexImage(textures[index], 0, GL_RGBA, GL_FLOAT, data[index].data());
+        }
+    }
+    constexpr float depth = 0.5f;
+    glTextureStorage2D(textures[7], 1, GL_DEPTH_COMPONENT32F, size, size);
+    glTextureParameteri(textures[7], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(textures[7], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glClearTexImage(textures[7], 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    constexpr std::array<float, 20> quad = {-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
+                                            -1, 1,  0, 0, 1, 1, 1,  0, 1, 1};
+    GLuint vao = 0;
+    GLuint vbo = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &vbo);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(
+        1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), reinterpret_cast<void*>(3 * sizeof(float)));
+    Camera camera;
+    const std::vector<glm::mat4> matrices(4, glm::mat4(1));
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = ctx.screen_height = size;
+    ctx.internal_width = ctx.internal_height = size;
+    ctx.screen_quad_vao = vao;
+    ctx.light_space_matrices = &matrices;
+    ctx.gbuffer_position.id = textures[0];
+    ctx.gbuffer_normal.id = textures[1];
+    ctx.gbuffer_albedo.id = textures[2];
+    ctx.gbuffer_material.id = textures[3];
+    ctx.ssao_blur.id = textures[4];
+    ctx.material_lut.id = textures[5];
+    ctx.gbuffer_depth.id = textures[7];
+    ctx.sky_ambient_color = glm::vec3(0.4f);
+    ctx.sun.direction = glm::vec3(0, 0, -1);
+    ctx.sun.color = glm::vec3(0.5f);
+    auto& control = Pass::controls();
+    control = {};
+    control.enabled = true;
+    control.view = Pass::Roughness;
+    // The pass clears the lit target to this colour; no lit texel may keep it.
+    glClearColor(0.75f, 0.5f, 0.25f, 1);
+    const auto polygon_mode = [] {
+        std::array<GLint, 2> mode{};
+        glGetIntegerv(GL_POLYGON_MODE, mode.data());
+        return static_cast<GLenum>(mode[0]);
+    };
+    using Image = std::array<float, size * size * 4>;
+    // Captures once under the prior polygon mode; returns the contribution plane and lit colour.
+    const auto capture = [&](GLenum prior) {
+        glPolygonMode(GL_FRONT_AND_BACK, prior);
+        lighting.execute(ctx);
+        EXPECT_EQ(polygon_mode(), prior);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        Image plane{};
+        Image lit{};
+        EXPECT_NE(control.contribution_texture, 0U);
+        glGetTextureImage(control.contribution_texture,
+                          0,
+                          GL_RGBA,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(plane)),
+                          plane.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, size, size, GL_RGBA, GL_FLOAT, lit.data());
+        return std::make_pair(plane, lit);
+    };
+    const auto filled = capture(GL_FILL);
+    const auto lined = capture(GL_LINE);
+    constexpr std::array<float, 4> cleared = {0.75f, 0.5f, 0.25f, 1};
+    int unlit = 0;
+    int unplotted = 0;
+    for (std::size_t texel = 0; texel < size * size; ++texel) {
+        unlit += std::equal(cleared.begin(), cleared.end(), filled.second.begin() + texel * 4);
+        unplotted += filled.first[texel * 4 + 3] == 0;
+    }
+    ASSERT_EQ(unlit, 0) << "control capture must light every pixel";
+    ASSERT_EQ(unplotted, 0) << "control capture must plot every pixel";
+    EXPECT_EQ(lined.first, filled.first);
+    EXPECT_EQ(lined.second, filled.second);
+    lighting.destroy_lighting_fbo(registry);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
 TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
     RenderResourceRegistry registry;
     LightingPass lighting;
@@ -2172,6 +2368,69 @@ TEST(DiagnosticContributions, SurfaceFiniteChecksPrecedeStorageAndCoverEveryMate
     }
     EXPECT_LT(shader.rfind("diagnosticCheck("),
               shader.find("gDiagnosticSurface = vec4(diagnosticValue"));
+}
+
+TEST(DiagnosticContributions, EveryFullscreenOverlayDrawIsGuardedByAFillPolygonMode) {
+    const auto pass = Source("src/luminumbra_client/rendering/passes/DebugViewPass.cpp");
+    constexpr std::string_view fill = "glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)";
+    // Each draw call must follow a fill-mode force inside its own function.
+    std::size_t draws = 0;
+    for (auto draw = pass.find("glDrawArrays"); draw != std::string::npos;
+         draw = pass.find("glDrawArrays", draw + 1)) {
+        ++draws;
+        const auto function_start = pass.rfind("\n}\n", draw);
+        ASSERT_NE(function_start, std::string::npos);
+        const auto forced = pass.rfind(fill, draw);
+        EXPECT_TRUE(forced != std::string::npos && forced > function_start)
+            << "draw at byte " << draw << " is not preceded by a fill-mode force";
+    }
+    EXPECT_EQ(draws, 2U);
+    const auto begin = pass.find("void DebugViewPass::execute(const RenderContext& ctx) {");
+    const auto end = pass.find("void DebugViewPass::bind_sources(", begin);
+    ASSERT_NE(begin, std::string::npos);
+    ASSERT_NE(end, std::string::npos);
+    const auto execute = pass.substr(begin, end - begin);
+    const auto guard = execute.find("const bool force_fill = identity_view || contribution_view || "
+                                    "replay_mode(mode());");
+    ASSERT_NE(guard, std::string::npos);
+    const auto save = execute.find("glGetIntegerv(GL_POLYGON_MODE", guard);
+    const auto force = execute.find(fill, guard);
+    const auto submit = execute.find("glDrawArrays", guard);
+    const auto restore =
+        execute.find("glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>", guard);
+    ASSERT_NE(save, std::string::npos);
+    ASSERT_NE(restore, std::string::npos);
+    EXPECT_LT(save, force);
+    EXPECT_LT(force, submit);
+    EXPECT_LT(submit, restore);
+    // No early return may sit between the force and the restore, and the restore is unconditional
+    // over the same predicate as the force.
+    EXPECT_EQ(execute.find("return;", force), std::string::npos);
+    EXPECT_NE(execute.find("if (force_fill) {\n        glPolygonMode(GL_FRONT_AND_BACK, "
+                           "static_cast<GLenum>(polygon_mode[0]));"),
+              std::string::npos);
+    EXPECT_EQ(execute.find("if (identity_view) {\n        glPolygonMode"), std::string::npos);
+    // Inspector storage stays bound for identity and contribution views only.
+    EXPECT_NE(execute.find("if (identity_view || contribution_view) {\n        // Both programs"),
+              std::string::npos);
+
+    const auto lighting = Source("src/luminumbra_client/rendering/passes/LightingPass.cpp");
+    const auto attachment_begin = lighting.find("class ContributionAttachment {");
+    const auto attachment_end = lighting.find("} // namespace", attachment_begin);
+    ASSERT_NE(attachment_begin, std::string::npos);
+    ASSERT_NE(attachment_end, std::string::npos);
+    const auto attachment = lighting.substr(attachment_begin, attachment_end - attachment_begin);
+    const auto attach_save = attachment.find("glGetIntegerv(GL_POLYGON_MODE, polygon_.data());");
+    const auto attach_force = attachment.find(fill);
+    const auto attach_restore =
+        attachment.find("glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(polygon_[0]));");
+    ASSERT_NE(attach_save, std::string::npos);
+    ASSERT_NE(attach_force, std::string::npos);
+    ASSERT_NE(attach_restore, std::string::npos);
+    EXPECT_LT(attach_save, attach_force);
+    EXPECT_LT(attach_force,
+              attachment.find("glFramebufferTexture2D(\n            GL_DRAW_FRAMEBUFFER"));
+    EXPECT_LT(attachment.find("void detach() {"), attach_restore);
 }
 
 TEST(DiagnosticContributions,
