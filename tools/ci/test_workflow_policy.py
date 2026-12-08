@@ -160,13 +160,44 @@ class WorkflowShellTests(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         self.assertIn("require a working jq executable", result.stderr)
 
+    def test_all_apt_calls_have_fetch_and_outer_deadlines(self):
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            with self.subTest(workflow=workflow.name):
+                self.assertEqual(apt_command_violations(workflow.read_text(encoding="utf-8")), [])
+
+    def test_apt_policy_refuses_each_missing_bound_and_separate_unbounded_commands(self):
+        command = ("sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
+                   "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y jq")
+        workflow = ("name: fixture\njobs:\n  fixture:\n    timeout-minutes: 20\n    steps:\n"
+                    "      - name: Install\n        timeout-minutes: 15\n        run: |\n          " + command + "\n")
+        self.assertEqual(apt_command_violations(workflow), [])
+        self.assertEqual(apt_command_violations(workflow.replace(command, "# apt-get install jq")), [])
+        unnamed = workflow.replace("      - name: Install\n        timeout-minutes: 15\n        run: |",
+                                   "      - run: |")
+        self.assertEqual(apt_command_violations(unnamed), [])
+        self.assertTrue(apt_command_violations(unnamed.replace(command, "sudo apt-get update")))
+        self.assertEqual(apt_command_violations(workflow.replace(" apt-get ", " /usr/bin/apt-get ")), [])
+        self.assertTrue(apt_command_violations(unnamed.replace(command, "sudo /usr/bin/apt-get install jq")))
+        changes = [("timeout --kill-after=30s 5m ", ""), ("--kill-after=30s ", ""),
+                   ("5m", "0m"), ("5m", "10m"), ("5m", "$BOUND"),
+                   ("timeout-minutes: 15", "timeout-minutes: 5"),
+                   ("-o Acquire::Retries=3 ", ""), ("-o Acquire::http::Timeout=30 ", ""),
+                   ("-o Acquire::https::Timeout=30 ", ""),
+                   ("install -y jq", "update; sudo apt-get install -y jq")]
+        for old, new in changes:
+            with self.subTest(mutation=old):
+                self.assertTrue(apt_command_violations(workflow.replace(old, new)))
+
     def test_both_windows_lanes_provision_jq_before_contracts(self):
         windows = jobs((ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"))
         msvc = windows["windows-msvc"]
         self.assertLess(msvc.index("Stage jq"), msvc.index("Run standalone Python contracts"))
-        for fragment in ("$version = '1.8.1'", "sha256sum.txt", "Get-FileHash -Algorithm SHA256",
+        for fragment in ("$version = '1.8.1'", "$expected = '23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334'",
+                         "Get-FileHash -Algorithm SHA256",
                          "if ($actual -ne $expected)", "jq-windows-amd64.exe", "$env:GITHUB_PATH"):
             self.assertIn(fragment, msvc)
+        self.assertNotIn("sha256sum.txt", msvc)
+        self.assertNotIn("$entries", msvc)
         ucrt = windows["windows-ucrt64"]
         install = ucrt.split("          install: >-", 1)[1].split("      - name:", 1)[0]
         self.assertIn("            jq\n", install)
@@ -815,6 +846,41 @@ def workflow_run_scripts(workflow):
             yield " ".join(body.splitlines()) if scalar.startswith(">") else body
         else:
             yield scalar[1:-1] if scalar.startswith(("'", '"')) else scalar
+
+
+def apt_command_violations(workflow):
+    """Check each apt command independently within the existing YAML layout."""
+    violations = []
+    separators = ";&|()\n"
+    for job_id, job in jobs(workflow).items():
+        # Unnamed run/uses steps are valid YAML too. Do not let adding or
+        # removing a display name bypass the command policy.
+        for step in re.split(r"(?=^      - )", job, flags=re.MULTILINE)[1:]:
+            timeout = value(step, "timeout-minutes", 8) or value(job, "timeout-minutes", 4) or "360"
+            # Expressions in the current jobs select numeric minute limits.
+            limits = [int(number) for number in re.findall(r"\b[0-9]+\b", timeout)]
+            for script in workflow_run_scripts(step):
+                lexer = shlex.shlex(script.replace("\\\n", ""), posix=True, punctuation_chars=separators)
+                lexer.whitespace = " \t\r"
+                lexer.whitespace_split = True
+                command = []
+                for token in [*lexer, ";"]:
+                    if not all(char in separators for char in token):
+                        command.append(token)
+                        continue
+                    indices = [n for n, part in enumerate(command) if part.rsplit("/", 1)[-1] == "apt-get"]
+                    for index in indices:
+                        if "update" in command[index:] or "install" in command[index:]:
+                            prefix = command[:index]
+                            bounded = (len(prefix) == 4 and prefix[:3] == ["sudo", "timeout", "--kill-after=30s"]
+                                       and re.fullmatch(r"[1-5]m", prefix[3]) is not None)
+                            if not bounded or not limits or 2 * int(prefix[3][:-1]) + 1 > min(limits):
+                                violations.append(job_id + ": apt deadline missing or too close to step timeout")
+                            for option in ("Acquire::Retries=3", "Acquire::http::Timeout=30", "Acquire::https::Timeout=30"):
+                                if not any(command[n:n + 2] == ["-o", option] for n in range(index + 1, len(command))):
+                                    violations.append(job_id + ": apt missing " + option)
+                    command = []
+    return violations
 
 
 def xvfb_run_commands(script):
@@ -1624,7 +1690,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         for job_id, job in jobs(self.workflows["performance.yml"]).items():
             for step in steps(job):
                 script = value(step, "run", 8) or ""
-                if "apt-get install" not in script:
+                if re.search(r"\bapt-get(?: -o \S+)* install\b", script) is None:
                     continue
                 install_jobs.append(job_id)
                 with self.subTest(job=job_id):
@@ -1634,7 +1700,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     self.assertEqual(script.splitlines()[:2], [
                         "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
                         "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update",
-                        "sudo apt-get install -y --no-install-recommends \\",
+                        "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \\",
                     ])
         self.assertCountEqual(install_jobs, [
             "preview-frame", "server-smoke-comparison", "qualification-capture",
@@ -1697,12 +1763,15 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(install, "run", 8).splitlines(), [
             "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
             "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update",
-            "sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends glslang-tools",
+            "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
+            "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends glslang-tools",
         ])
         # The always-run shader step refreshes the index once for the whole lane.
         dependencies = value(named["Install fast validation dependencies"], "run", 8)
         self.assertNotIn("apt-get update", dependencies)
-        self.assertTrue(dependencies.startswith("sudo apt-get -o Acquire::Retries=3 install -y"))
+        self.assertTrue(dependencies.startswith(
+            "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
+            "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y"))
         self.assertLess(steps(fast).index(install), steps(fast).index(named["Install fast validation dependencies"]))
         self.assertEqual(value(compile_shaders, "run", 8).splitlines(), [
             "python3 -I -B tools/ci/test_compile_shaders.py --validator glslangValidator",
@@ -1991,12 +2060,12 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Standalone Python contracts run separately from the GCC shards.
-            "linux": "72ad559a5f1791fccb2c608080a784f315e77bdbab6ee2ca7a9524a1c1c2f4a7",
-            "gns-compile-probe": "526ac5338e887912d62da8f29aea39ff6869e9d313a9cf00cdc5b4c64d452d40",
-            "diligent-rhi": "2701e961c96d0ed1334fd2c90062af8d636bc3f827cdfa1e95b9dc5a6fa4e13c",
+            "linux": "377ea3f21d08a98b51c41ed6a0e4b3f5ee789e1fa8b6c49399a148141c3f0f8e",
+            "gns-compile-probe": "8e814fcc52d7ceca4896b9c711a441af116a2c8302eaf29ed407655e4c44e10d",
+            "diligent-rhi": "f6b6ae08a4327259bb13a3f87db277b206b1e2db576a620ae5e6aa516e0ea8d3",
             "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
-            "lint": "dd5aa1be75b2a7139dc2fc676293422207c80c6b031b5df0d21e60dc615faa32",
-            "tidy-shard": "46faf8410f18629a107172a8dcc148e88f7df8b693541835fccfe53c3c34307a",
+            "lint": "8a67d3b7156353fd915c6d6e64b50ff639bbf5131c881746ee68cb7bbdc5ad1e",
+            "tidy-shard": "24dae24ad26d4015acbccb681a76c294288b23bce760019cf3972fe65963a7a6",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
             # Includes the trusted-base Python text encoding baseline check.
             "public-tree": "217730e75ffb0f05806fe537a32e2e63c19c0701b80a9ce22aa07e3da616fe89",
@@ -2011,7 +2080,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "7cbade899fadf06a518464bed9ebde94ff931a0b8578fd112b22f23c6d3ca480",
+            "windows-msvc": "b5fa40b466aa9ff251e318c3ed359adf2b51477cf84d7c5e3adbc61068758d5f",
             "windows-ucrt64": "47dba8c62a53b79ac435b87466207faa83a7db14fd4eb98111560a86e781c520",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",

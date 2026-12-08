@@ -195,13 +195,8 @@ jobs:
           $jqRoot = Join-Path $env:RUNNER_TEMP 'jq-bin'
           New-Item -ItemType Directory -Force -Path $jqRoot | Out-Null
           $pending = Join-Path $jqRoot 'jq.pending'
-          $checksums = Join-Path $jqRoot 'sha256sum.txt'
           Invoke-WebRequest -Uri "$release/$asset" -OutFile $pending
-          Invoke-WebRequest -Uri "$release/sha256sum.txt" -OutFile $checksums
-          # Match exactly one entry from this pinned release's published manifest.
-          $entries = @(Get-Content -Encoding utf8 $checksums | Where-Object { $_ -match '^[0-9a-f]{64}  jq-windows-amd64\.exe$' })
-          if ($entries.Count -ne 1) { throw 'jq checksum manifest has no unique Windows asset' }
-          $expected = $entries[0].Substring(0, 64)
+          $expected = '23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334'
           $actual = (Get-FileHash -Algorithm SHA256 -Path $pending).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "jq sha256 mismatch: expected $expected, got $actual" }
           Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
