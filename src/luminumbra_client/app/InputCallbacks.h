@@ -46,7 +46,7 @@ struct InputCallbackBindings {
 // Closes the Codex screen: the one close path shared by the keyboard (C or Escape through the
 // UI owner) and the controller (a fresh dismiss press while the Codex owns input). Releases
 // no gameplay action; the next ownership refresh returns input to gameplay.
-void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::Rml_UIManager* uiManager);
+void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::RmlUiManager* uiManager);
 void InstallInputCallbacks(GLFWwindow* window);
 void RefreshInputOwnership(GLFWwindow* window);
 void char_callback(GLFWwindow* window, unsigned int codepoint);

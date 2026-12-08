@@ -55,7 +55,7 @@ void InstallInputCallbacks(GLFWwindow* window) {
     glfwSetCursorEnterCallback(window, cursor_enter_callback);
 }
 
-void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::Rml_UIManager* uiManager) {
+void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::RmlUiManager* uiManager) {
     app.hud.codexOpen = false;
     app.hud.photoModeUiShown = false;
     if (uiManager)
