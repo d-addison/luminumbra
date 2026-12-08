@@ -935,6 +935,20 @@ jobs:
           else
             python3 -I -B tools/ci/check_naming.py --root "$GITHUB_WORKSPACE" --target "$BASE"
           fi
+      - name: Check Python text encoding baseline against PR base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The python-tests copy compares with HEAD, which already holds a raised
+          # allowance; the trusted base checker refuses growth against the base.
+          checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_python_text_encoding.py)
+          if [ -n "$checker_entry" ]; then
+            git show "$BASE:tools/ci/check_python_text_encoding.py" > "$RUNNER_TEMP/check_python_text_encoding_base.py"
+            python3 -I -B "$RUNNER_TEMP/check_python_text_encoding_base.py" --root "$GITHUB_WORKSPACE" --target "$BASE"
+          else
+            python3 -I -B tools/ci/check_python_text_encoding.py --root "$GITHUB_WORKSPACE" --target "$BASE"
+          fi
       - name: Check workflow trusted checkout
         if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:

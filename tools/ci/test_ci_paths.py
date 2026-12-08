@@ -47,6 +47,21 @@ def run_block(workflow: str, step: str) -> str:
 
 
 class PathGateTests(unittest.TestCase):
+    def test_python_text_encoding_ratchet_is_registered_and_routed(self):
+        suite = "tools/ci/test_check_python_text_encoding.py"
+        self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        for path in (suite, "tools/ci/check_python_text_encoding.py",
+                     "tools/ci/python_text_encoding_baseline.json"):
+            self.assertTrue(gate.needs_python(path))
+            self.assertTrue(gate.needs_cpp(path))
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME PythonTextEncodingContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
+                      '    ${CMAKE_SOURCE_DIR}/' + suite + ')', cmake)
+        self.assertIn('set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 120)', cmake)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn('python3 -B tools/ci/ci_paths.py python-tests', workflow)
+
     def test_visual_critique_suites_are_registered_as_separate_commands(self):
         paths = ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py")
         self.assertEqual(gate.PYTHON_SELF_CHECKS["tools/visual_critique.py"], paths)
