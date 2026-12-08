@@ -1,0 +1,10 @@
+^ActiveRegionScaleProducerContract(_records_8)?$
+^ActiveRegion\w*Contract
+^Producer/ActiveRegionDurability\.
+^ActiveRegionScale\.
+^SaveTransaction\.
+^WorldSaveService\.
+^NativeFileOwnership\.
+^Win32MacroIdentifierContract$
+^RenderWorkloadSaveLoadIntegrated$
+^DeferredStackEvidenceContract
