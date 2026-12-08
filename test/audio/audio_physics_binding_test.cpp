@@ -12,6 +12,7 @@
 #include <glm/vec3.hpp>
 #include <gtest/gtest.h>
 
+#include "app/FrameAudioState.h"
 #include "audio/MiniaudioManager.h"
 #include "audio/NullAudioManager.h"
 #include "core/Log.h"
@@ -523,4 +524,73 @@ TEST(CaptureAudioInput, DeferredReadersOwnVerifiedBytes) {
     }
     manager.Shutdown();
     Log::GetDispatcherSink()->Detach(sink);
+}
+
+// Crash regression (Windows RenderWorkloadSaveLoadIntegrated, 0xC0000005 right after
+// "World generation phase complete. Entering world." in the reloaded phase).
+//
+// GameSession destroys the old PhysicsSystem when a save is loaded, but the audio spatial
+// cluster keeps a NON-OWNING PhysicsSystem*. It is only rebound by UpdateListenerEnvironment
+// in the NEXT in-game frame, and the main loop runs audioManager->Update() BEFORE that. With
+// a live 3D voice, Update() -> QueryOcclusion() dereferenced the freed physics world.
+// FrameAudioState::Reset is the world-replacement boundary and must therefore unbind it.
+// The fake pointer below is never mapped: before the fix Update() faults on it.
+TEST(AudioPhysicsBinding, WorldReplacementResetUnbindsPhysicsBeforeNextUpdate) {
+    const Luminumbra::TestSupport::ScopedTempFile bank("audio-reload-", ".json");
+    const auto root = bank.Path().parent_path();
+    {
+        std::ofstream output(bank.Path());
+        output << R"({"events":{"loop3d":{"files":["reload-valid.wav"],"looping":true}}})";
+        ASSERT_TRUE(output.good());
+    }
+    {
+        // Two mono PCM16 samples at 48 kHz; all RIFF lengths match the fixed 48-byte file.
+        constexpr std::array<unsigned char, 48> wave = {
+            'R', 'I', 'F', 'F', 40,  0,   0,   0,   'W',  'A',  'V', 'E', 'f', 'm',  't', ' ',
+            16,  0,   0,   0,   1,   0,   1,   0,   0x80, 0xbb, 0,   0,   0,   0x77, 1,   0,
+            2,   0,   16,  0,   'd', 'a', 't', 'a', 4,    0,    0,   0,   0,   0,    0,   0};
+        std::ofstream output(root / "reload-valid.wav", std::ios::binary);
+        output.write(reinterpret_cast<const char*>(wave.data()),
+                     static_cast<std::streamsize>(wave.size()));
+        ASSERT_TRUE(output.good());
+    }
+    Luminumbra::Client::MiniaudioManager manager(root.generic_string() + "/");
+    ASSERT_TRUE(manager.Init(InitSilentAudio));
+    ASSERT_TRUE(manager.LoadBank(bank.Path().filename().generic_string()));
+    Luminumbra::Common::AudioEventHandle handle{};
+    ASSERT_TRUE(manager.PlayEvent("loop3d", handle)); // live 3D voice, occlusion-tracked
+
+    // In-game frames bind the live physics world every frame.
+    manager.SetPhysicsSystem(FakePhysics(0x1000));
+    ASSERT_EQ(manager.physics_binding_changes(), 1u);
+
+    // Save load: world replacement resets the frame-audio state while the old physics world
+    // is destroyed by GameSession.
+    Luminumbra::Client::App::FrameAudioState state;
+    state.Reset(&manager);
+    ASSERT_EQ(manager.physics_binding_changes(), 2u)
+        << "FrameAudioState::Reset left the audio cluster bound to the destroyed PhysicsSystem";
+
+    // First loop iteration after the reload runs Update() before any rebinding. Two ticks
+    // cross the cluster's 30 Hz throttle.
+    manager.Update();
+    manager.Update();
+
+    // The next in-game frame rebinds to the NEW world.
+    manager.SetPhysicsSystem(FakePhysics(0x2000));
+    EXPECT_EQ(manager.physics_binding_changes(), 3u);
+    manager.Shutdown();
+}
+
+TEST(AudioPhysicsBinding, DetachPhysicsSystemIsIdempotentAndUnbindsOnce) {
+    Luminumbra::Client::MiniaudioManager manager(".");
+    manager.DetachPhysicsSystem(); // never bound: no change
+    EXPECT_EQ(manager.physics_binding_changes(), 0u);
+    manager.SetPhysicsSystem(FakePhysics(0x1000));
+    manager.DetachPhysicsSystem();
+    manager.DetachPhysicsSystem();
+    EXPECT_EQ(manager.physics_binding_changes(), 2u);
+    Luminumbra::Client::IAudioManager& iface = manager;
+    iface.DetachPhysicsSystem(); // virtual dispatch reaches the override
+    EXPECT_EQ(manager.physics_binding_changes(), 2u);
 }
