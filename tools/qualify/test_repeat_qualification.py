@@ -130,7 +130,7 @@ write_gtest_json(1, 0, "COMPLETED")
 sys.exit(0)
 """
 
-POSIX_LAUNCHER = "#!{python}\n"
+POSIX_LAUNCHER = "#!/usr/bin/env python3\n"
 WINDOWS_LAUNCHER = '@"{python}" -I "{child}" %*\r\n'
 
 # The wrapper cannot launch an iteration until its owner has assigned the job.
@@ -392,7 +392,7 @@ class HarnessTestCase(unittest.TestCase):
         else:
             launcher = bin_dir / "fake_child"
             with launcher.open("w", encoding="utf-8", newline="\n") as handle:
-                handle.write(POSIX_LAUNCHER.format(python=sys.executable) + FAKE_CHILD_SOURCE)
+                handle.write(POSIX_LAUNCHER + FAKE_CHILD_SOURCE)
             launcher.chmod(0o755)
         return launcher
 
