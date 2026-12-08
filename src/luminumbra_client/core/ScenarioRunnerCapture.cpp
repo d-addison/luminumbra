@@ -2214,6 +2214,18 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                         capture.evictions_total = farlod_stats.evictions_total;
                         capture.pending_depth = farlod_stats.pending_depth;
                     }
+                    // Publish the distant-ON image and its diagnostic bundle BEFORE the paired
+                    // replay. The replay overwrites the live G-buffer planes (rollback restores
+                    // GL state, not pixels), so the RGB, IDs and diagnostic planes of the
+                    // published bundle must all be read while the distant-ON frame is still there.
+                    const std::string relative_path = "screenshots/farlod-horizon-" +
+                                                      farlod_horizon_stations[station_index].name +
+                                                      ".ppm";
+                    const bool far_on_published =
+                        writeScenarioPixels(scenario_config.artifact_dir / relative_path,
+                                            screenshot_width,
+                                            screenshot_height,
+                                            frame_pixels);
                     // PAIRED far-OFF
                     // baseline at the EXACT same camera/frame. The
                     // current back buffer was rendered far-ON; render
@@ -2264,13 +2276,7 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                     }
                     capture.far_off_sliver_px = far_off_sliver_px;
 
-                    const std::string relative_path = "screenshots/farlod-horizon-" +
-                                                      farlod_horizon_stations[station_index].name +
-                                                      ".ppm";
-                    if (writeScenarioPixels(scenario_config.artifact_dir / relative_path,
-                                            screenshot_width,
-                                            screenshot_height,
-                                            frame_pixels)) {
+                    if (far_on_published) {
                         capture.file = relative_path;
                         farlod_horizon_station_captures.push_back(capture);
                         farlod_horizon_captures_written[station_index] = true;

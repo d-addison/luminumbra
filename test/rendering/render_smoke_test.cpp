@@ -15511,6 +15511,106 @@ TEST(RenderSmokeTest, ScenarioCaptureRefusesUnavailableCoverageAndProbeBeforeOpe
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RenderSmokeTest, PairedReplayRetiresRetainedDiagnosticsAfterPublicationSurvivesIt) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("paired-replay-", ".ppm");
+    const auto directory = temporary.Path().parent_path();
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(32, 32, SourceRoot()));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    pipeline.set_taau_enabled(false);
+    pipeline.set_capture_diagnostics({.enabled = true, .probe = std::nullopt});
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    entt::registry registry;
+    const std::string mesh_path = "test/paired_replay_triangle.lmesh";
+    pipeline.register_procgen_mesh(mesh_path,
+                                   MeshLoader::CreateFromArrays({{{-1, -1, -5}, {0, 0, 1}, {0, 0}},
+                                                                 {{1, -1, -5}, {0, 0, 1}, {1, 0}},
+                                                                 {{0, 1, -5}, {0, 0, 1}, {.5f, 1}}},
+                                                                {0, 1, 2}));
+    ASSERT_TRUE(pipeline.has_procgen_mesh(mesh_path));
+    const auto prop = registry.create();
+    registry.emplace<Luminumbra::Components::TransformComponent>(prop);
+    registry.emplace<Luminumbra::Components::StaticMeshComponent>(prop).meshPath = mesh_path;
+    Camera camera;
+    const auto render_completed_frame = [&] {
+        for (int frame = 0; frame < 4 * kTreeLodCount + 1; ++frame) {
+            pipeline.render_frame(
+                registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+            if (pipeline.render_uploads_settled()) {
+                break;
+            }
+        }
+        ASSERT_TRUE(pipeline.render_uploads_settled());
+        ASSERT_TRUE(pipeline.diagnostic_capture_ready()) << pipeline.diagnostic_capture_refusal();
+    };
+    std::vector<unsigned char> pixels(32U * 32U * 3U);
+    const auto publish = [&](const fs::path& path) {
+        glReadBuffer(GL_BACK);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, 32, 32, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        return pipeline.with_diagnostic_capture(
+            path,
+            [&] {
+                auto input = pipeline.diagnostic_capture_manifest();
+                input.simulation_tick = 123;
+                input.world_seed = "1337";
+                return input;
+            },
+            [&] { return WritePixelBufferPpm(path, 32, 32, pixels); });
+    };
+
+    // Publishing the completed frame first is the supported order: the bundle holds the
+    // distant-ON planes, and the replay afterwards leaves every published byte alone.
+    render_completed_frame();
+    const auto published = directory / "published.ppm";
+    ASSERT_TRUE(publish(published));
+    const auto planes = [&](const fs::path& path) {
+        std::map<std::string, std::string> bytes;
+        for (const auto* suffix : {".albedo.pfm",
+                                   ".normal.pfm",
+                                   ".depth.pfm",
+                                   ".material.pfm",
+                                   ".ids.bin",
+                                   ".draws.json",
+                                   ".diagnostics.json"}) {
+            bytes[suffix] = ReadTextFile(path.string() + suffix);
+            EXPECT_FALSE(bytes[suffix].empty()) << suffix;
+        }
+        return bytes;
+    };
+    const auto before_replay = planes(published);
+    ASSERT_TRUE(pipeline.render_far_world_off_pair(camera));
+    EXPECT_EQ(planes(published), before_replay);
+
+    // The replay rewrote the live G-buffer, so the retained distant-ON frame must be retired.
+    // Publishing now would pair distant-ON IDs with distant-OFF planes: refuse without any output.
+    EXPECT_FALSE(pipeline.diagnostic_capture_ready());
+    EXPECT_EQ(pipeline.diagnostic_capture_refusal(), "completed_frame_unavailable");
+    render_completed_frame();
+    ASSERT_TRUE(pipeline.render_far_world_off_pair(camera));
+    const auto stale = directory / "stale.ppm";
+    EXPECT_FALSE(pipeline.with_diagnostic_capture(
+        stale,
+        []() -> CaptureManifestInput {
+            ADD_FAILURE() << "retired frame observed metadata";
+            return {};
+        },
+        [] {
+            ADD_FAILURE() << "retired frame opened capture output";
+            return true;
+        }));
+    EXPECT_FALSE(fs::exists(stale));
+    EXPECT_FALSE(fs::exists(stale.string() + ".depth.pfm"));
+    EXPECT_FALSE(fs::exists(CaptureManifestPath(stale)));
+    EXPECT_EQ(GBufferDiagnosticCapture::Current(), nullptr);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, DisabledScenarioAdapterPreservesLegacyImageBytesAndWriterFailure) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();

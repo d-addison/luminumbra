@@ -3423,6 +3423,15 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
     bool replay_ready = false;
     const ReplayRollback release_replay(
         [this]() noexcept { m_taau_pass->release_replay(m_render_registry); });
+    // The redispatch rewrites the live G-buffer planes, and rollback restores GL state but not
+    // pixels. A retained distant-ON diagnostic frame would then pair its IDs with distant-OFF
+    // planes, so retire it on every exit once the redispatch has started. Publish before replaying.
+    bool gbuffer_rewritten = false;
+    const ReplayRollback retire_diagnostics([this, &gbuffer_rewritten]() noexcept {
+        if (gbuffer_rewritten) {
+            end_diagnostic_capture();
+        }
+    });
     RunFarWorldReplay(
         *gl,
         [this, &authored_view] {
@@ -3483,10 +3492,12 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
             m_gpu_timers_suppressed = !FarReplayEffects{true}.Timers();
             m_frame_far_selection = FarWorldSubmissionOverride(m_frame_far_selection, false);
         },
-        [this, &camera, &replay_ready] {
+        [this, &camera, &replay_ready, &gbuffer_rewritten] {
             replay_ready = !m_taau_enabled || m_taau_pass->prepare_replay(m_render_registry);
-            if (replay_ready)
+            if (replay_ready) {
+                gbuffer_rewritten = true;
                 dispatch_stages(camera);
+            }
         });
     return replay_ready;
 }
