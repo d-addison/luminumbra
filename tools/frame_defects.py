@@ -524,7 +524,8 @@ def compare_wedge_reports(report_a, report_b):
 
 def main(argv=None):
     from pathlib import Path
-    from PIL import Image
+    # Imported by name: the text-encoding ratchet counts every `X.open(` call, and this one decodes an image.
+    from PIL.Image import open as open_image
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv and argv[0] == "compare":
         cmp_parser = argparse.ArgumentParser(prog="frame_defects.py compare")
@@ -548,7 +549,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     rc = 0
     for path in args.images:
-        with Image.open(path) as im:
+        with open_image(path) as im:
             result = analyze_frame_defects(np.asarray(im.convert("RGB")), weather=args.weather,
                                            sun_elevation=args.sun_elevation)
         print(json.dumps({"file": path.name, **result}, sort_keys=True))

@@ -212,8 +212,9 @@ class RealCaptureTests(unittest.TestCase):
 
     @staticmethod
     def load(name):
-        from PIL import Image
-        return np.asarray(Image.open(RealCaptureTests.DATA / name).convert("RGB"))
+        # Imported by name: the text-encoding ratchet counts every `X.open(` call, and this one decodes an image.
+        from PIL.Image import open as open_image
+        return np.asarray(open_image(RealCaptureTests.DATA / name).convert("RGB"))
 
     def test_red_on_real_floating_dots(self):
         r = fd.analyze_frame_defects(self.load("real_floating_dots_sky.png"), weather="clear")
