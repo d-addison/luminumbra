@@ -101,6 +101,8 @@ list(APPEND PREVIEW_IDENTITY_INPUTS ${PREVIEW_SOURCES} "${CMAKE_CURRENT_LIST_FIL
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/app/FrameAttribution.h"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/app/ProgramFirstUse.h"
     "${CMAKE_CURRENT_LIST_DIR}/main.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/FailureReport.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/FailureReport.h"
     "${CMAKE_CURRENT_LIST_DIR}/ViewportProtocol.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ViewportProtocol.h"
     "${CMAKE_CURRENT_LIST_DIR}/ViewportServe.cpp"
@@ -139,7 +141,7 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/source-inputs.txt"
     CONTENT "${PREVIEW_HASH_INPUT}" @ONLY NEWLINE_STYLE LF)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/PreviewBuildIdentity.h"
     "#pragma once\ninline constexpr const char* kPreviewCommit = \"${PREVIEW_COMMIT}\";\ninline constexpr bool kPreviewDirty = ${PREVIEW_DIRTY};\ninline constexpr const char* kPreviewSourceDigest = \"${PREVIEW_SOURCE_DIGEST}\";\n")
-add_executable(luminumbra_preview_capture main.cpp ViewportProtocol.cpp ViewportServe.cpp)
+add_executable(luminumbra_preview_capture main.cpp FailureReport.cpp ViewportProtocol.cpp ViewportServe.cpp)
 target_include_directories(luminumbra_preview_capture PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(luminumbra_preview_capture PRIVATE luminumbra_render_static luminumbra_prefab_runtime)
 set_target_properties(luminumbra_preview_capture PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
@@ -159,6 +161,14 @@ if(BUILD_TESTING)
         gtest_discover_tests(viewport_protocol_test PROPERTIES LABELS "authoring;tools" TIMEOUT 30)
         if(COMMAND luminumbra_configure_first_party_target)
             luminumbra_configure_first_party_target(viewport_protocol_test)
+        endif()
+        add_executable(failure_report_test
+            "${STATIC_PREVIEW_ROOT}/test/static_preview/failure_report_test.cpp" FailureReport.cpp)
+        target_include_directories(failure_report_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
+        target_link_libraries(failure_report_test PRIVATE gtest_main)
+        gtest_discover_tests(failure_report_test PROPERTIES LABELS "authoring;tools" TIMEOUT 30)
+        if(COMMAND luminumbra_configure_first_party_target)
+            luminumbra_configure_first_party_target(failure_report_test)
         endif()
     endif()
     find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
