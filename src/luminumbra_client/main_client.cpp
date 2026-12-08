@@ -131,6 +131,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
 #include "rendering/LiveStrikeVisibility.h"
+#include "rendering/PerfLeverEnvironment.h"
 #include "rendering/PixelIo.h" // Rendering::WritePixelBufferPpm (capture artifact writer)
 #include "rendering/ProgramBinaryCache.h"
 #include "rendering/RenderPipeline.h"
@@ -1555,6 +1556,10 @@ int main(int argc, char* argv[]) {
         return 2;
     }
     Log::Init();
+    if (!Luminumbra::Rendering::PerformanceLevers().Error().empty()) {
+        LUMINUMBRA_CORE_ERROR("{}", Luminumbra::Rendering::PerformanceLevers().Error());
+        return 2;
+    }
     Luminumbra::Client::Debug::DeveloperConsole developerConsole;
     Luminumbra::Client::Debug::DeveloperLogAttachment developerLogAttachment(
         developerConsole.Log());
@@ -6931,7 +6936,9 @@ int main(int argc, char* argv[]) {
                     // This is the sole interactive opt-in. Use the benchmark
                     // request, independent of schema and warmup/measurement state.
                     const auto sky_publication = SkyLut::select_publication(
-                        {.interactive = currentState == GameState::IN_GAME,
+                        {.interactive = currentState == GameState::IN_GAME &&
+                                        Luminumbra::Rendering::PerformanceLevers().Enabled(
+                                            Luminumbra::Rendering::PerfLever::SkyLutAsyncReadback),
                          .replay = Luminumbra::Rendering::DebugViewPass::controls().frozen ||
                                    Luminumbra::Rendering::DebugViewPass::replay_mode(
                                        Luminumbra::Rendering::DebugViewPass::geometry_view()),

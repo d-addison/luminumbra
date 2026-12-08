@@ -346,7 +346,10 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertIn("return WaterPreparationDrawConsumes(item.element_count);", execute)
         self.assertIn(".water = water_draws, .capture = capture_visibility_requested",
                       execute)
-        self.assertRegex(execute, r"if \(consumers.caustics\(\)\) \{ generate_caustics\(ctx\); \}")
+        self.assertRegex(execute, r"if \(consumers.caustics\(\) \|\| "
+                         r"!PerformanceLevers\(\).Enabled\(PerfLever::WaterCausticsSkip\)\) "
+                         r"\{ generate_caustics\(ctx\); \}")
+        # The default retains the consumer guard; only the explicit off arm bypasses it.
         self.assertEqual(execute.count("generate_caustics(ctx)"), 1)
         self.assertIn("std::numeric_limits<GLsizei>::max() == std::numeric_limits<std::int32_t>::max()", water)
         self.assertIn("m_caustics_valid = true;", water)

@@ -158,7 +158,7 @@ public:
     }
     // Const diagnostics for conservative spatial traversal on the last frame.
     const StaticPropSpatialIndex::Work& static_prop_work() const {
-        return m_staticPropIndex.work();
+        return m_staticPropWork;
     }
     // CPU submit cost of the static-prop pass on the last frame (ms).
     double last_static_prop_cpu_ms() const {
@@ -287,6 +287,8 @@ private:
     };
     std::vector<CachedStaticProp> m_staticPropCache;
     StaticPropSpatialIndex m_staticPropIndex;
+    std::vector<std::size_t> m_staticPropAllCandidates;
+    StaticPropSpatialIndex::Work m_staticPropWork{};
     bool m_staticPropIndexValid = false;
     // Mesh arrivals change resolved bounds, so the index records their generation.
     std::uint64_t m_staticPropIndexGeneration = 0;
