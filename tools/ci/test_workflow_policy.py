@@ -179,7 +179,7 @@ class WorkflowShellTests(unittest.TestCase):
         self.assertEqual(apt_command_violations(workflow.replace(" apt-get ", " /usr/bin/apt-get ")), [])
         self.assertTrue(apt_command_violations(unnamed.replace(command, "sudo /usr/bin/apt-get install jq")))
         changes = [("timeout --kill-after=30s 5m ", ""), ("--kill-after=30s ", ""),
-                   ("5m", "0m"), ("5m", "10m"), ("5m", "$BOUND"),
+                   ("5m", "0m"), ("5m", "10m"), ("5m", "11m"), ("5m", "$BOUND"),
                    ("timeout-minutes: 15", "timeout-minutes: 5"),
                    ("-o Acquire::Retries=3 ", ""), ("-o Acquire::http::Timeout=30 ", ""),
                    ("-o Acquire::https::Timeout=30 ", ""),
@@ -873,7 +873,7 @@ def apt_command_violations(workflow):
                         if "update" in command[index:] or "install" in command[index:]:
                             prefix = command[:index]
                             bounded = (len(prefix) == 4 and prefix[:3] == ["sudo", "timeout", "--kill-after=30s"]
-                                       and re.fullmatch(r"[1-5]m", prefix[3]) is not None)
+                                       and re.fullmatch(r"(?:[1-9]|10)m", prefix[3]) is not None)
                             if not bounded or not limits or 2 * int(prefix[3][:-1]) + 1 > min(limits):
                                 violations.append(job_id + ": apt deadline missing or too close to step timeout")
                             for option in ("Acquire::Retries=3", "Acquire::http::Timeout=30", "Acquire::https::Timeout=30"):
@@ -1700,7 +1700,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     self.assertEqual(script.splitlines()[:2], [
                         "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
                         "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update",
-                        "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \\",
+                        "sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \\",
                     ])
         self.assertCountEqual(install_jobs, [
             "preview-frame", "server-smoke-comparison", "qualification-capture",
@@ -1763,14 +1763,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(install, "run", 8).splitlines(), [
             "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
             "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update",
-            "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
+            "sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 "
             "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends glslang-tools",
         ])
         # The always-run shader step refreshes the index once for the whole lane.
         dependencies = value(named["Install fast validation dependencies"], "run", 8)
         self.assertNotIn("apt-get update", dependencies)
         self.assertTrue(dependencies.startswith(
-            "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
+            "sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 "
             "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y"))
         self.assertLess(steps(fast).index(install), steps(fast).index(named["Install fast validation dependencies"]))
         self.assertEqual(value(compile_shaders, "run", 8).splitlines(), [
@@ -2060,12 +2060,12 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Standalone Python contracts run separately from the GCC shards.
-            "linux": "377ea3f21d08a98b51c41ed6a0e4b3f5ee789e1fa8b6c49399a148141c3f0f8e",
-            "gns-compile-probe": "8e814fcc52d7ceca4896b9c711a441af116a2c8302eaf29ed407655e4c44e10d",
-            "diligent-rhi": "f6b6ae08a4327259bb13a3f87db277b206b1e2db576a620ae5e6aa516e0ea8d3",
+            "linux": "3fbcc0359e0fa41b44c75249cff1b58c1a9993d695b049889cb934b1baa6525c",
+            "gns-compile-probe": "9a6691ecbecf31589ac7556f340ea7cfafbece1655a091e6df68909d3d98f342",
+            "diligent-rhi": "7eb20366aee5fc3915ea439e9e0838020322ff9ca8afb18fb47b743e12cba9e4",
             "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
             "lint": "8a67d3b7156353fd915c6d6e64b50ff639bbf5131c881746ee68cb7bbdc5ad1e",
-            "tidy-shard": "24dae24ad26d4015acbccb681a76c294288b23bce760019cf3972fe65963a7a6",
+            "tidy-shard": "dbbd869671203d24b160d20e6b4177fda909896aa96919d10056baa9675dc4d6",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
             # Includes the trusted-base Python text encoding baseline check.
             "public-tree": "217730e75ffb0f05806fe537a32e2e63c19c0701b80a9ce22aa07e3da616fe89",
