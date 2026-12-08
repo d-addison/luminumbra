@@ -210,8 +210,11 @@ SavedWorld InspectSavedWorld(const fs::path& root,
         result.metadata.name = json.value("name", "Unnamed World");
         result.metadata.seed = json.value("seed", "0");
         result.error = world::ValidateWorldSeedMetadata(json);
+        if (result.error.empty())
+            result.error = world::ValidateTerrainMesherRevisionMetadata(json);
         if (!result.error.empty())
             return result;
+        result.metadata.terrainMesherRevision = world::ReadTerrainMesherRevision(json);
         if (json.contains("seedConversionVersion")) {
             result.metadata.seedConversionVersion =
                 json.at("seedConversionVersion").get<std::uint32_t>();

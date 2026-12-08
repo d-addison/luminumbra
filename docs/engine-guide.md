@@ -16,6 +16,7 @@ fallback, including when obsolete artifacts coexist with current region files.
 |---|---|
 | World metadata | `world_info.json` declares `container_version: 2` for ordinary unindexed saves, or `container_version: 3` with `snapshotFormat: 1` for indexed saves; missing versions are obsolete |
 | Seed conversion | New worlds store `seedConversionVersion: 1` and uint32 `resolvedSeed`; both absent retains legacy conversion |
+| Terrain mesher revision | New worlds store uint32 `terrainMesherRevision` (current: `kTerrainMesherRevision` in `MarchingCubes.h`); absent reads as 0 and means saved terrain meshes may predate the current mesher |
 | Region container | `chunks/region/r.<rx>.<rz>.lmr`: `LMR1` magic, little-endian `u16` container version `2`, `u16` record count, record headers and LZ4 payloads |
 | World manifest | `chunks/region/world-manifest.json`: unindexed schema `luminumbra.persistence.world_manifest.v1`, indexed schema `luminumbra.persistence.world_manifest.v2`; both use `container: "LMR1"`, `container_version: 2` |
 | Far-LOD record payload | `FSD2` magic, payload version `3` inside the LMR1 container |
@@ -77,6 +78,19 @@ disagree with recomputation. Both fields absent means legacy `std::hash`
 conversion for nonnumeric text on the toolchain that created the world; reopening
 and resaving retain that absence. This additive conversion version is independent
 of the metadata envelope and leaves world-hash encoding unchanged.
+
+New worlds also record uint32 `terrainMesherRevision` in `world_info.json`: the
+revision of the terrain mesher whose output the world's chunk records may hold
+(`kTerrainMesherRevision` in `MarchingCubes.h`; bump it whenever mesher output
+changes for the same input). Saved terrain meshes are reused on load only when the
+stored value equals the current constant. An absent, older or newer value drops the
+persisted terrain mesh of every adopted chunk that has terrain authority and queues
+it for the normal remesh; water meshes come from a separate generator and are kept.
+A save made by this build stamps the lower of the revision the world was opened with
+and the current constant, because partial saves leave older chunk records in place:
+an upgraded old world keeps its stale (absent) stamp rather than vouching for records
+it did not rewrite. Readers and writers refuse a value that is not an integer in
+the uint32 range. The field is additive and does not change `kAuthorityRulesRevision`.
 
 LREC1 server recordings store `(uint64(1) << 32) | resolvedSeed` in the existing
 `seed` slot and retain the original `seed_string`, including empty input. Playback
