@@ -33,6 +33,9 @@ A privileged job may check out such a ref only when one of these guards holds:
   as used in windows-build.yml). Only the exact immutable
   `github.event.pull_request.head.sha` expression is authorized by labels.
 
+Git commands that can replace or create a workspace in a privileged run step are
+refused; use `actions/checkout` with the guarded ref interface above.
+
 The analysis fails closed. A value counts as trusted only when it is proven:
 
 * Taint tracing is memoized per (job, step, output) and bounded by an explicit work
@@ -43,7 +46,7 @@ The analysis fails closed. A value counts as trusted only when it is proven:
   an action step, or a reassigned variable leaves the output unresolved, and that
   propagates through `needs.<job>.outputs.*`.
 * An output computed from the workspace (`git rev-parse HEAD`) carries the refs of the
-  checkouts that ran earlier in the producing job; an unprovable checkout, a moved HEAD
+  checkouts through the producing step; an unprovable checkout, a moved HEAD
   or a checkout into a sub-path is unresolved. The trust label credits such a value
   only when the producer job carries the label condition and the value is exactly
   `github.event.pull_request.head.sha`.
@@ -64,6 +67,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -565,11 +569,11 @@ class Finding(NamedTuple):
 
 
 def _lookup(mapping: Any, name: str) -> Any:
-    """Case-insensitive mapping lookup (context property names are case-insensitive); None when absent."""
+    """Case-insensitive lookup; absent or ambiguous context properties are unresolved."""
     if isinstance(mapping, dict):
-        for key, value in mapping.items():
-            if str(key).lower() == name.lower():
-                return value
+        matches = [value for key, value in mapping.items() if str(key).lower() == name.lower()]
+        if len(matches) == 1:
+            return matches[0]
     return None
 
 
@@ -600,14 +604,23 @@ def _output_writes(script: str) -> tuple[dict[str, list[tuple[str, str]]], bool]
     """Recognized `name=value` writes to the step output file, and whether any other use exists.
 
     Only whole-line `echo`, `printf` and PowerShell string redirections are modelled. A
-    line that mentions the output file in any other way (a tool, a heredoc, a grouped
-    command, a redirect split over lines) makes every output of the step unprovable.
+    command can inherit the output-file environment variable without mentioning it.
+    Only revision assignments and the fatal PowerShell revision check below are
+    allowed beside the writes; any other command makes every output unprovable.
     """
     writes: dict[str, list[tuple[str, str]]] = {}
     opaque = False
+    script = re.sub(
+        r"(?m)^\s*if \(\$LASTEXITCODE -ne 0 -or \$[A-Za-z_]\w* -notmatch '\^\[0-9a-f\]\{40\}\$'\) \{\n"
+        r"\s*throw '[^'\n]*'\n\s*\}\s*$", "", script,
+    )
     for raw in script.splitlines():
         line = raw.strip()
         if "GITHUB_OUTPUT" not in line.upper():
+            if line and line != "set -euo pipefail" and not re.fullmatch(
+                r"[A-Za-z_]\w*=\$\(\s*git rev-parse HEAD\s*\)|\$[A-Za-z_]\w*\s*=\s*git rev-parse HEAD", line
+            ):
+                opaque = True
             continue
         recognized = False
         for pattern in _OUTPUT_WRITERS:
@@ -671,6 +684,14 @@ class _Taint:
             found |= self.reference_atoms(reference, job_id, step, seen)
         return found
 
+    def alias_atoms(self, text: str, job_id: str, step: dict[str, Any] | None,
+                    seen: frozenset[Any] = frozenset()) -> set[str]:
+        """Carry taint and immutable-head identity separately through each expression edge."""
+        found = self.atoms(text, job_id, step, seen)
+        if any(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in found) and _simple_value(text) is None:
+            found.add("unresolved transformed head SHA")
+        return found
+
     def reference_atoms(
         self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any] = frozenset()
     ) -> set[str]:
@@ -704,14 +725,14 @@ class _Taint:
             declared = _lookup(outputs, name)
             if declared is None:
                 return {f"unresolved {reference}"}
-            return self.atoms("\n".join(_strings(declared)), source_job, None, seen)
+            return self.alias_atoms("\n".join(_strings(declared)), source_job, None, seen)
         steps = STEPS_REFERENCE.fullmatch(reference)
         if steps:
             step_id, name = steps.groups()
-            source = next((item for item in self._job_steps(job_id) if str(item.get("id")).lower() == step_id.lower()), None)
-            if source is None:
+            sources = [item for item in self._job_steps(job_id) if str(item.get("id")).lower() == step_id.lower()]
+            if len(sources) != 1:
                 return {f"unresolved {reference}"}
-            return self._step_output(reference, job_id, source, name, seen)
+            return self._step_output(reference, job_id, sources[0], name, seen)
         env = ENV_REFERENCE.fullmatch(reference)
         if env:
             name = env.group(1)
@@ -723,7 +744,7 @@ class _Taint:
                 if any(str(key).lower() == name.lower() for key in bindings):
                     declared = _lookup(bindings, name)
                     text = "\n".join(_strings(declared))
-                    atoms = self.atoms(text, job_id, step, seen)
+                    atoms = self.alias_atoms(text, job_id, step, seen)
                     # Step env wins over GITHUB_ENV. In inherited scopes,
                     # earlier scripts/actions may have changed the runtime
                     # binding, even when its declaration is a trusted literal.
@@ -739,7 +760,7 @@ class _Taint:
         matrix = MATRIX_REFERENCE.fullmatch(reference)
         if matrix:
             strategy = (_lookup(self.jobs, job_id) or {}).get("strategy")
-            return self.atoms("\n".join(_strings(strategy)), job_id, None, seen)
+            return self.alias_atoms("\n".join(_strings(strategy)), job_id, None, seen)
         return set()
 
     def _step_output(
@@ -748,9 +769,9 @@ class _Taint:
         """Atoms of one step output; unproven runtime values (scripts, actions, the workspace) stay tainted.
 
         Only a recognized `name=value` write whose value is literal text, expressions and
-        step-environment variables is traced. Reading the event payload, a command
-        result such as `git rev-parse HEAD`, a shell variable or any other script
-        output is unresolved, so it cannot launder an untrusted ref into a checkout.
+        step-environment variables is traced. Workspace HEAD is traced separately;
+        other command results, unknown variables and event-payload reads remain
+        unresolved, so they cannot launder an untrusted ref into a checkout.
         """
         unresolved = {f"unresolved {reference}"}
         script = source.get("run")
@@ -765,7 +786,16 @@ class _Taint:
             return unresolved
         found: set[str] = set()
         for quote, value in values:
-            found |= self._written_value(reference, job_id, source, body, quote, value, seen)
+            atoms = self._written_value(reference, job_id, source, body, quote, value, seen)
+            # A dependency on the head SHA does not prove the emitted bytes equal it.
+            exact = (_simple_value(value) is not None or (quote == '"' and (
+                _WORKSPACE_REVISION_SUBSTITUTION.fullmatch(value) is not None
+                or re.fullmatch(r"\$(?:env:)?(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)", value) is not None)))
+            if any(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in atoms) and not exact:
+                atoms.add("unresolved transformed head SHA")
+            found |= atoms
+        if len(values) != 1 and any(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in found):
+            found.add("unresolved repeated head SHA output")
         return found
 
     def _written_value(
@@ -802,7 +832,7 @@ class _Taint:
         return found
 
     def _workspace_atoms(self, reference: str, job_id: str, source: dict[str, Any]) -> set[str]:
-        """Taint of `git rev-parse HEAD`: the refs the job checked out before the step ran.
+        """Taint of `git rev-parse HEAD`, including mutations in the producing step.
 
         Without an earlier checkout the workspace is whatever the runner kept, and a step
         that can move HEAD makes the value unprovable. Pull request code in a job that
@@ -813,24 +843,31 @@ class _Taint:
         job = _lookup(self.jobs, job_id) or {}
         atoms: set[str] = set()
         checked_out = False
+        head_identity = True
         for earlier in self._job_steps(job_id):
-            if earlier is source:
-                break
             if _is_checkout(earlier):
                 checked_out = True
-                atoms |= self.checkout_atoms(job_id, job, earlier)
-            elif isinstance(earlier.get("run"), str) and _MOVES_HEAD.search(earlier["run"]):
+                checkout = self.checkout_atoms(job_id, job, earlier)
+                atoms |= checkout
+                if _may_run_on_event(earlier.get("if"), "pull_request"):
+                    head_identity &= {atom.lower() for atom in checkout} == {PULL_REQUEST_HEAD_SHA}
+            elif isinstance(earlier.get("run"), str) and _moves_head(_script_body(earlier["run"])):
                 return unresolved
+            if earlier is source:
+                break
         if not checked_out:
             return unresolved
+        if any(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in atoms) and not head_identity:
+            atoms.add("unresolved workspace head SHA identity")
         if atoms and not label_guard_holds(job.get("if"), pull_request_events(self.document)):
             atoms.add(f"unresolved {reference}")
         return atoms
 
     def checkout_atoms(self, job_id: str, job: dict[str, Any], step: dict[str, Any]) -> set[str]:
         """Untrusted sources that select the commit one checkout step produces."""
-        with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
-        inputs = {str(name).lower(): value for name, value in with_block.items()}
+        inputs, ambiguous = _checkout_inputs(step)
+        if ambiguous:
+            return {f"unresolved checkout inputs of {_step_label(step, 0)}"}
         if "path" in inputs and str(inputs["path"]).strip():
             return {f"unresolved checkout path of {_step_label(step, 0)}"}
         default_events = tuple(event for event in self.default_events
@@ -840,7 +877,9 @@ class _Taint:
             text = "\n".join(_strings(inputs.get(field)))
             if field == "ref" and (not text.strip() or re.fullmatch(r"\$\{\{\s*''\s*\}\}", text.strip())) and default_events:
                 atoms.add("pull request default ref")
-            found = self.atoms(text, job_id, step)
+            found = self.alias_atoms(text, job_id, step)
+            if field == "repository" and any(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in found):
+                found.add("unresolved head SHA used as repository")
             if not default_events:
                 found = {atom for atom in found if not CONTEXT_REF_SOURCE.fullmatch(atom)}
             atoms |= found
@@ -849,9 +888,44 @@ class _Taint:
 
 _WORKSPACE_REVISION = r"git rev-parse HEAD"
 _WORKSPACE_REVISION_SUBSTITUTION = re.compile(r"\$\(\s*" + _WORKSPACE_REVISION + r"\s*\)")
-_MOVES_HEAD = re.compile(
-    r"\bgit\s+(?:-C\s+\S+\s+)?(?:checkout|switch|reset|pull|merge|rebase|cherry-pick|am|commit|update-ref|symbolic-ref|worktree)(?![\w-])"
-)
+_HEAD_COMMANDS = frozenset({
+    "checkout", "switch", "reset", "pull", "merge", "rebase", "cherry-pick", "am", "commit",
+    "update-ref", "symbolic-ref", "worktree", "clone", "restore", "read-tree", "submodule",
+})
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"})
+
+
+def _moves_head(script: str) -> bool:
+    """Conservatively recognize Git workspace changes in Bash and PowerShell.
+
+    Tokenize once per logical line and consume each token once, including option
+    operands. This avoids backtracking over repeated global options in hostile data.
+    Malformed Git command lines and computed subcommands cannot establish safety.
+    """
+    for line in re.sub(r"(?:\\|`)\r?\n", " ", script).splitlines():
+        try:
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|(){}")
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        except ValueError:
+            readonly = re.match(r"^\s*git\s+(?:merge-base|rev-parse|fetch|ls-files|ls-remote|cat-file|show|diff|grep|status|describe|log)\b", line)
+            if readonly and not re.search(r"\bgit(?:\.exe)?\b", line[readonly.end():], re.I):
+                continue
+            if re.search(r"\bgit(?:\.exe)?\b", line, re.I):
+                return True
+            continue
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            index += 1
+            if re.search(r"(?:^|[/\\])git(?:\.exe)?$", token, re.I) is None:
+                continue
+            while index < len(tokens) and tokens[index].startswith("-"):
+                option = tokens[index]
+                index += 2 if option in _GIT_VALUE_OPTIONS else 1
+            if index < len(tokens) and (tokens[index].lower() in _HEAD_COMMANDS or "$" in tokens[index] or "`" in tokens[index]):
+                return True
+    return False
 
 
 def _workspace_variable(script: str, name: str) -> bool:
@@ -870,6 +944,14 @@ def _workspace_variable(script: str, name: str) -> bool:
 # Privilege
 # --------------------------------------------------------------------------------------
 
+# Only these standard hosted image labels prove an ephemeral runner. Unknown
+# labels, including future images, require review rather than granting trust.
+HOSTED_RUNNERS = frozenset({
+    "ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04", "ubuntu-22.04-arm", "ubuntu-24.04-arm",
+    "windows-latest", "windows-2022", "windows-2025", "windows-11-arm",
+    "macos-latest", "macos-13", "macos-14", "macos-15", "macos-15-intel", "macos-26",
+})
+
 
 def _matrix_values(job: dict[str, Any], key: str) -> list[str] | None:
     strategy = job.get("strategy")
@@ -879,32 +961,62 @@ def _matrix_values(job: dict[str, Any], key: str) -> list[str] | None:
     values: list[str] = []
     listed = matrix.get(key)
     if isinstance(listed, list):
-        values.extend(_strings(listed))
-    elif listed is not None:
+        for value in listed:
+            labels = _runner_labels(value)
+            if labels is None:
+                return None
+            values.extend(labels)
+        if not listed:
+            return None
+    elif key in matrix:
         return None
     includes = matrix.get("include")
     if isinstance(includes, list):
         for entry in includes:
-            if isinstance(entry, dict) and key in entry:
-                values.extend(_strings(entry[key]))
+            if not isinstance(entry, dict) or (key not in entry and listed is None):
+                return None
+            if key in entry:
+                labels = _runner_labels(entry[key])
+                if labels is None:
+                    return None
+                values.extend(labels)
+    elif "include" in matrix:
+        return None
     return values or None
+
+
+def _runner_labels(value: Any) -> list[str] | None:
+    """A nonempty string or flat list of nonempty strings; unknown metadata fails closed."""
+    if isinstance(value, str) and value.strip():
+        return [value]
+    if isinstance(value, list) and value and all(isinstance(label, str) and label.strip() for label in value):
+        return value
+    return None
 
 
 def privilege_reasons(job: dict[str, Any], workflow_permissions: Any, permissions_declared: bool) -> list[str]:
     reasons: list[str] = []
     runs_on = job.get("runs-on")
-    labels = _strings(runs_on)
-    if isinstance(runs_on, dict) and "group" in runs_on:
-        reasons.append("runs-on names a runner group")
-    for label in labels:
+    if isinstance(runs_on, dict):
+        if "group" in runs_on:
+            reasons.append("runs-on names a runner group")
+        if set(runs_on) - {"group", "labels"}:
+            reasons.append("runs-on has unknown runner metadata")
+        runs_on = runs_on.get("labels")
+    labels = _runner_labels(runs_on)
+    for label in labels or []:
         if "${{" in label:
             body = label.strip()
             matrix = re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", body)
             values = _matrix_values(job, matrix.group(1)) if matrix else None
-            if values is None or any("${{" in value or "self-hosted" in value.lower() for value in values):
+            if values is None or any(value.lower() not in HOSTED_RUNNERS for value in values):
                 reasons.append(f"runs-on `{body}` can select runner labels")
         elif "self-hosted" in label.lower():
             reasons.append("runs-on names self-hosted")
+        elif label.lower() not in HOSTED_RUNNERS:
+            reasons.append(f"runs-on names unknown runner label `{label}`")
+    if not labels:
+        reasons.append("runs-on does not prove a hosted runner")
     if "permissions" in job:
         permissions: Any = job["permissions"]
         declared = True
@@ -1432,6 +1544,21 @@ def _is_checkout(step: dict[str, Any]) -> bool:
     return isinstance(uses, str) and re.match(r"^actions/checkout(?:@|$)", uses.strip(), re.I) is not None
 
 
+def _checkout_inputs(step: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+    """The same input validation for direct checkouts and workspace-derived outputs."""
+    block = step.get("with", {})
+    if not isinstance(block, dict):
+        return {}, {"unmodelled checkout inputs"}
+    inputs: dict[str, Any] = {}
+    ambiguous: set[str] = set()
+    for name, value in block.items():
+        name = str(name).lower()
+        if name in inputs:
+            ambiguous.add(name)
+        inputs[name] = value
+    return inputs, ambiguous
+
+
 def _step_label(step: dict[str, Any], index: int) -> str:
     return str(step.get("name") or step.get("id") or f"#{index + 1}")
 
@@ -1486,17 +1613,19 @@ def analyze(path: str, document: Any) -> Analysis:
         steps = [step if isinstance(step, dict) else {} for step in job["steps"]]
         label_ok = label_guard_holds(job.get("if"), events)
         for index, step in enumerate(steps):
+            script = step.get("run")
+            if isinstance(script, str) and _moves_head(_script_body(script)):
+                # Shell programs have arbitrary control flow and may use refs fetched
+                # by earlier steps. Require the modelled checkout/guard interface.
+                examined += 1
+                findings.append(Finding(
+                    path, str(job_id), _step_label(step, index), "run", script.strip(),
+                    ("unresolved Git-based checkout; use actions/checkout with a guarded ref",), tuple(reasons),
+                ))
             if not _is_checkout(step):
                 continue
             examined += 1
-            with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
-            inputs: dict[str, Any] = {}
-            ambiguous: set[str] = set()
-            for name, value in with_block.items():
-                name = str(name).lower()
-                if name in inputs:
-                    ambiguous.add(name)
-                inputs[name] = value
+            inputs, ambiguous = _checkout_inputs(step)
             if ambiguous:
                 findings.append(
                     Finding(path, str(job_id), _step_label(step, index), "with", ", ".join(sorted(ambiguous)),
