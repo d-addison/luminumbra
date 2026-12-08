@@ -122,7 +122,23 @@ def worst_case_native_verdict():
 
 def blank_record():
     """A strict-complete frame record: every band input null and both coverage flags false."""
-    return dict(dict.fromkeys(tc.BAND_CHECK_INPUTS), horizon_band_unsupported=False, horizon_band_unjudged=False)
+    return dict(dict.fromkeys(tc.BAND_CHECK_INPUTS), horizon_band_unsupported=False, horizon_band_unjudged=False,
+                simulation_tick=0, sun_elevation_degrees=0.0, mean_display_luma=80.0,
+                moon_illumination=1.0, cloud_coverage=0.2, storm_intensity=0.0,
+                rain_intensity=0.0, wind_strength=0.3, wind_direction_degrees=0.0,
+                weather_intensity=0.0)
+
+
+def capture_records(pairs):
+    records = []
+    for pixels, metadata in pairs:
+        metrics = tc.analyze_frame(pixels, metadata)
+        entry = blank_record()
+        entry.update({key: metrics[key] for key in entry.keys() & metrics.keys()})
+        entry.update(sun_elevation_degrees=metrics['sun_elevation'],
+                     mean_display_luma=metrics['mean_luma'])
+        records.append(entry)
+    return records
 
 
 def band_parity_mismatches(fixture, owed_fn):
@@ -146,10 +162,12 @@ class TemporalTests(unittest.TestCase):
             root = Path(directory)
             Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
             (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_1.ppm')
+            (root/'frame_1.manifest.json').write_text(json.dumps(manifest(0, 1800)), encoding='utf-8')
             verdict, output = root/'native.json', root/'report.json'
             record = blank_record()
             complete = dict(schema='luminumbra.verdict.v1', verdict='pass', frames=2,
-                            frame_records=[dict(record), dict(record)], checks=[
+                            frame_records=[dict(record), dict(record, simulation_tick=1800)], checks=[
                                 dict(id=identifier, status='pass')
                                 for identifier in tc.MANDATORY_CHECKS['timelapse']])
 
@@ -163,13 +181,13 @@ class TemporalTests(unittest.TestCase):
             self.assertEqual(run(complete, True), (0, ''))
             for frames in (1, tc.MAX_FRAMES):
                 with self.subTest(valid_frames=frames):
-                    self.assertEqual(run(dict(complete, frames=frames,
-                                              frame_records=[dict(record) for _ in range(frames)]), True),
-                                     (0, ''))
+                    verdict.write_text(json.dumps(dict(complete, frames=frames,
+                        frame_records=[dict(record) for _ in range(frames)])), encoding='utf-8')
+                    self.assertIsNone(tc.read_native_verdict(verdict, strict=True)['flags'])
             for value in (0, 0.0):
                 with self.subTest(valid_step=value):
                     measured = dict(complete, frame_records=[dict(record),
-                                    dict(record, horizon_row_step_excess=value)],
+                                    dict(record, simulation_tick=1800, horizon_row_step_excess=value)],
                                     checks=complete['checks'] + [dict(id=identifier, status='pass') for identifier in
                                                                   ('night_horizon_row_step', 'night_horizon_bright_band')])
                     self.assertEqual(run(measured, True), (0, ''))
@@ -387,14 +405,14 @@ class TemporalTests(unittest.TestCase):
             for key in ('horizon_band_unsupported', 'horizon_band_unjudged'):
                 for value in (1, 0, 'true', 'false', None, 1.0, [], {}):
                     with self.subTest(key=key, value=value):
-                        self.assertEqual(run({'sun_elevation_degrees': -30.0, key: value}), 2)
+                        self.assertEqual(run({key: value}), 2)
                         with self.assertRaisesRegex(ValueError, 'coverage flags must be booleans'):
                             tc.read_native_verdict(verdict)
                 with self.subTest(key=key, value=False):
-                    self.assertEqual(run({'sun_elevation_degrees': -30.0, key: False}), 0)
+                    self.assertEqual(run({key: False}), 0)
             # A real true owes the band checks, which this list lacks.
-            self.assertEqual(run({'sun_elevation_degrees': -30.0, 'horizon_band_unsupported': True}), 1)
-            self.assertEqual(run({'sun_elevation_degrees': -30.0}), 0)
+            self.assertEqual(run({'horizon_band_unsupported': True}), 1)
+            self.assertEqual(run({}), 0)
             self.assertEqual(tc.BAND_COVERAGE_FLAGS, ('horizon_band_unsupported', 'horizon_band_unjudged'))
 
     def test_strict_requires_both_band_coverage_flags(self):
@@ -441,6 +459,14 @@ class TemporalTests(unittest.TestCase):
             def run(native, *args):
                 complete = native_verdict(verdict='pass', **native)
                 complete['frames'] = len(complete['frame_records'])
+                for index, entry in enumerate(complete['frame_records']):
+                    entry['simulation_tick'] = index * 1800
+                if complete['frames'] == 2:
+                    Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_1.ppm')
+                    (root/'frame_1.manifest.json').write_text(json.dumps(manifest(0, 1800)), encoding='utf-8')
+                else:
+                    (root/'frame_1.ppm').unlink(missing_ok=True)
+                    (root/'frame_1.manifest.json').unlink(missing_ok=True)
                 verdict.write_text(json.dumps(complete),
                                    encoding='utf-8')
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -779,7 +805,8 @@ class TemporalTests(unittest.TestCase):
             for status, expected in (('fail', 1), ('pass', 0)):
                 twilight = dict(id='twilight_cliff', status=status, measured=.5,
                                 ground_band_ratio=.2, weather_eligible=True)
-                native = native_verdict(verdict=status, weather_pin='clear',
+                native = native_verdict(verdict=status, weather_pin='clear', frames=4,
+                              frame_records=capture_records(sequence()),
                               checks=[twilight] + [dict(id=identifier, status='pass')
                                                    for identifier in tc.MANDATORY_CHECKS['timelapse'][1:]])
                 verdict.write_text(json.dumps(native), encoding='utf-8')
@@ -794,16 +821,23 @@ class TemporalTests(unittest.TestCase):
                 self.assertEqual('NATIVE_TWILIGHT_CLIFF' in report['flags'], status == 'fail')
             # A native pass preserves the independent pixel gate; weather softness stays non-hard.
             Image.fromarray(image(20).astype(np.uint8)).save(root/'frame_2.ppm')
+            self.assertEqual(run('--strict'), 2)
+            native['frame_records'] = capture_records(tc.load_pairs(root))
+            verdict.write_text(json.dumps(native), encoding='utf-8')
             self.assertEqual(run('--strict'), 1)
             (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600, cloud_coverage=.7)), encoding='utf-8')
+            native['frame_records'] = capture_records(tc.load_pairs(root))
+            verdict.write_text(json.dumps(native), encoding='utf-8')
             self.assertEqual(run('--strict'), 0)
             self.assertIn('TWILIGHT_WEATHER_INELIGIBLE', json.loads(output.read_text(encoding="utf-8"))['flags'])
             (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600)), encoding='utf-8')
             Image.fromarray(image(55).astype(np.uint8)).save(root/'frame_2.ppm')
+            native['frame_records'] = capture_records(tc.load_pairs(root))
             self.assertIn('NATIVE_TWILIGHT_CLIFF', tc.HARD_FLAGS)
             # Incomplete native verdicts carry no measurements, and strict mode fails closed on them.
             for native in (native_verdict(), native_verdict(checks=[dict(id='twilight_cliff')]),
                            native_verdict(checks=[dict(id='weather_churn')])):
+                native.update(frames=4, frame_records=capture_records(tc.load_pairs(root)))
                 verdict.write_text(json.dumps(native), encoding='utf-8')
                 self.assertEqual(run(), 0)
                 self.assertEqual(run('--strict'), 1)

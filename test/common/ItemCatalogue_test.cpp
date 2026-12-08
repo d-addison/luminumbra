@@ -1,9 +1,13 @@
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/persistence/SavedInputLimits.h"
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <string>
 #include <vector>
 
 namespace {
@@ -164,6 +168,45 @@ TEST(ItemCatalogueTest, OptionalRenderIsStrictAndRequiresReferenceResolution) {
             FAIL() << "Refused parsing discarded the saved render reference.";
         }
     }
+}
+TEST(ItemCatalogueTest, SharedJsonDepthLimitRefusesBeforeRecursiveSerialization) {
+    constexpr auto limit = Luminumbra::Persistence::SavedInputLimits::kJsonNestingDepth;
+    ItemCatalogue catalogue;
+    std::string error;
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(CatalogueDocument()), catalogue, error)) << error;
+    // Construct bounded text directly: the test must not recurse while building its input.
+    for (const bool objects : {false, true}) {
+        for (const auto depth : {limit, limit + 1, std::size_t{4096}}) {
+            std::string bytes;
+            for (std::size_t index = 0; index < depth; ++index)
+                bytes += objects ? "{\"child\":" : "[";
+            bytes += "0";
+            bytes.append(depth, objects ? '}' : ']');
+            bytes += '\n';
+            ASSERT_LT(bytes.size(), ItemCatalogue::kMaxBytes);
+            EXPECT_FALSE(ItemCatalogue::parse(bytes, catalogue, error));
+            EXPECT_NE(error.find(depth > limit ? "nesting depth" : "root/schema"),
+                      std::string::npos)
+                << error;
+            const auto* seed = catalogue.FindByName("farming-seed");
+            ASSERT_NE(seed, nullptr);
+            EXPECT_EQ(seed->despawn_after, 900u);
+        }
+    }
+    // Quoted brackets and escaped quotes do not count as containers.
+    auto quoted = CatalogueDocument();
+    quoted["items"][0]["id"] = std::string(limit + 1, '[') + "\\\"{}]";
+    EXPECT_FALSE(ItemCatalogue::parse(Bytes(quoted), catalogue, error));
+    EXPECT_NE(error.find("item id"), std::string::npos) << error;
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(CatalogueDocument()), catalogue, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_TRUE(catalogue.ValidateGameAdmission(error));
+    ASSERT_TRUE(ItemCatalogue::load(Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT) /
+                                        "data/common/items/items.json",
+                                    catalogue,
+                                    error))
+        << error;
+    EXPECT_TRUE(catalogue.ValidateGameAdmission(error));
 }
 TEST(ItemCatalogueTest, EntryLimitAndRequiredSeedAdmission) {
     ItemCatalogue catalogue;

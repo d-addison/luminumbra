@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 PYTHON_TESTS = (
     "tools/test_visual_critique.py",
     "tools/test_timelapse_critique.py",
+    "tools/test_timelapse_verdict.py",
     "tools/test_visual_critique_gate.py",
     "tools/gates/test_temporal_montages.py",
     "tools/gates/test_temporal_capture.py",
@@ -259,6 +260,7 @@ PYTHON_SELF_CHECKS = {
     "tools/test_visual_critique_gate.py": ("tools/test_visual_critique_gate.py",),
     "tools/timelapse_critique.py": ("tools/test_timelapse_critique.py",),
     "tools/test_timelapse_critique.py": ("tools/test_timelapse_critique.py",),
+    "tools/test_timelapse_verdict.py": ("tools/test_timelapse_verdict.py",),
     "tools/timelapse.py": ("tools/timelapse.py", "--selftest"),
     "tools/check_sdf_contract_doc.py": ("tools/check_sdf_contract_doc.py",),
     "tools/check_runtime_data_manifest.py": ("tools/check_runtime_data_manifest.py",),

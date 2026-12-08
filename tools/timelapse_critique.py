@@ -13,9 +13,6 @@ from pathlib import Path
 import stat
 import sys
 
-import numpy as np
-from PIL import Image
-
 T = {
     # Issue #1517: native setting/rising passages give -5/+2 ratios 0.16--0.39.
     "twilight_ratio_min": 0.40,
@@ -218,6 +215,8 @@ def number(mapping, key, low=None, high=None):
 
 def analyze_frame(a, manifest):
     """Pure numpy core; reject incomplete/invalid metadata rather than pass it."""
+    import numpy as np
+
     a = np.asarray(a)
     if a.ndim != 3 or a.shape[2] != 3 or min(a.shape[:2]) < 1 or a.shape[0]*a.shape[1] > MAX_PIXELS:
         raise ValueError("expected nonempty HxWx3 RGB within the pixel bound")
@@ -263,6 +262,8 @@ def twilight_crossings(frames):
     a day/night reversal. Equal-elevation adjacent frames add no slope. All
     interpolated series select the first containing segment in capture order.
     """
+    import numpy as np
+
     elevations = np.array([f["sun_elevation"] for f in frames])
     start, previous = 0, 0
     passages = []
@@ -326,6 +327,8 @@ def twilight_crossings(frames):
 
 def summarize(frames):
     """Summarize validated frame metrics in capture order; O(frame count)."""
+    import numpy as np
+
     if not frames or len(frames) > MAX_FRAMES:
         raise ValueError("expected 1..10000 frames")
     crossings = twilight_crossings(frames)
@@ -400,6 +403,9 @@ def regular_file(path):
 
 
 def load_pairs(directory):
+    import numpy as np
+    from PIL import Image
+
     # Bound ALL directory entries visited (including unrelated files). Pair
     # manifests and images before analysis so an orphan cannot silently pass.
     images, manifests = {}, set()
@@ -512,7 +518,38 @@ def validate_native_frame_records(frames, records):
             raise ValueError(f"{context} horizon_band_unsupported and horizon_band_unjudged are mutually exclusive")
 
 
-def read_native_verdict(path, strict=False):
+def validate_capture_records(records, frames):
+    """Bind the existing native metrics to this capture, in capture order."""
+    if len(records) != len(frames):
+        raise ValueError("native verdict frame count differs from analyzed capture")
+    fields = (("sun_elevation_degrees", "sun_elevation"),
+              ("mean_display_luma", "mean_luma"),
+              ("moon_illumination", "moon_illumination"))
+    # At most MAX_FRAMES records and three scalar comparisons per record. Compare
+    # equivalent float/double calculations with absolute tolerances: sun direction
+    # is serialized as float, and asin loses precision near the zenith/nadir.
+    # Weather fields have different raw/overlay meanings in manifests and native
+    # records; use the agreed lighting and RGB8 image metrics for capture matching.
+    for index, (record, frame) in enumerate(zip(records, frames)):
+        context = f"native verdict frame_records[{index}] differs from analyzed capture"
+        tick = record.get("simulation_tick")
+        if type(tick) is not int or tick != frame["simulation_tick"]:
+            raise ValueError(f"{context}: simulation_tick")
+        for native_key, capture_key in fields:
+            value = record.get(native_key)
+            if type(value) not in (int, float):
+                raise ValueError(f"{context}: {native_key} must be a finite number")
+            try:
+                delta = value - frame[capture_key]
+                tolerance = 0.02 if native_key == "sun_elevation_degrees" else 0.0001
+                matches = math.isfinite(value) and abs(delta) <= tolerance
+            except OverflowError:
+                matches = False
+            if not matches:
+                raise ValueError(f"{context}: {native_key}")
+
+
+def read_native_verdict(path, strict=False, capture_frames=None):
     with regular_file(path) as stream:
         data = stream.read(MAX_VERDICT_BYTES + 1)
     if len(data) > MAX_VERDICT_BYTES:
@@ -534,6 +571,8 @@ def read_native_verdict(path, strict=False):
     if any(key in record and not isinstance(record[key], bool)
            for record in records or () for key in BAND_COVERAGE_FLAGS):
         raise ValueError("native verdict horizon band coverage flags must be booleans")
+    if strict and capture_frames is not None:
+        validate_capture_records(records, capture_frames)
     twilight = next((check for check in checks if check.get("id") == "twilight_cliff"), {})
     known = {}
     for check in checks:
@@ -580,7 +619,8 @@ def main(argv=None):
     try:
         report = analyze_frames(load_pairs(args.frames_dir))
         if args.verdict:
-            report["native_verdict"] = read_native_verdict(args.verdict, strict=args.strict)
+            report["native_verdict"] = read_native_verdict(args.verdict, strict=args.strict,
+                                                         capture_frames=report["frames"])
             report["flags"] = sorted(set(report["flags"]) | set(report["native_verdict"]["flags"] or []))
         payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if args.json:

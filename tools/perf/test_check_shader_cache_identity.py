@@ -188,6 +188,22 @@ class IdentityTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('removed and not rebuilt', report['cache']['runs']['corrupt']['reason'])
 
+    def test_missing_rebuild_hash_is_invalid_even_when_cache_file_exists(self):
+        for cache_present in (True, False):
+            with self.subTest(cache_present=cache_present):
+                self.build()
+                path = self.root / checker.MANIFEST_NAME
+                manifest = json.loads(path.read_text(encoding='utf-8'))
+                del manifest['corruption']['entries'][0]['sha256_after_run']
+                path.write_text(json.dumps(manifest), encoding='utf-8')
+                cache = self.root / 'cache' / ENTRY_A
+                self.assertTrue(cache.is_file())
+                if not cache_present:
+                    cache.unlink()
+                code, message = self.cli()
+                self.assertEqual(code, 2)
+                self.assertIn('manifest corruption entry is malformed', message)
+
     def test_one_store_cannot_cover_several_damaged_entries(self):
         # Both entries are on disk and valid, but only one rebuild store was counted.
         self.build(corrupt=summary(hits=3, rejects=2, stores=1),
@@ -461,7 +477,8 @@ class IdentityTest(unittest.TestCase):
 
     def test_software_exact_matches_never_qualify_as_native(self):
         for renderer in ('Mesa LLVMPIPE', 'softpipe', 'Google SwiftShader',
-                         'Microsoft Basic Render Driver', 'Vulkan lavapipe'):
+                         'Microsoft Basic Render Driver', 'Vulkan lavapipe',
+                         'GDI Generic', 'gDi GeNeRiC'):
             with self.subTest(renderer=renderer):
                 self.build(benchmarks={name: benchmark(adapter=dict(ADAPTER, renderer=renderer))
                                        for name in checker.RUNS})

@@ -3758,6 +3758,13 @@ else()
     message(FATAL_ERROR "No python with Pillow found: TimelapseSelftest cannot be registered. Install Pillow or configure with -DBUILD_TESTING=OFF.")
 endif()
 
+add_test(NAME ShaderCacheIdentityEvidence
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/perf/test_check_shader_cache_identity.py)
+set_tests_properties(ShaderCacheIdentityEvidence PROPERTIES LABELS "perf;tools" TIMEOUT 30)
+add_test(NAME TimelapseVerdictCaptureIdentity
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_timelapse_verdict.py)
+set_tests_properties(TimelapseVerdictCaptureIdentity PROPERTIES LABELS "visual;critique" TIMEOUT 30)
+
 # Capture diagnostics need both image packages in the same interpreter.
 set(_vl_python "")
 foreach(_cand ${_vc_candidates})
