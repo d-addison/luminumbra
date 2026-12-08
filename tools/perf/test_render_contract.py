@@ -465,8 +465,8 @@ class RenderContractTests(unittest.TestCase):
     def test_gallery_capture_omits_only_personal_metadata(self):
         root = Path(__file__).resolve().parents[2]
         source = (root / 'src/luminumbra_client/ui/Rml_UIManager.cpp').read_text(encoding='utf-8')
-        gallery = source.split('void Rml_UIManager::PopulateGallery(', 1)[1].split(
-            'void Rml_UIManager::PopulateSettingsForm(', 1)[0]
+        gallery = source.split('void RmlUiManager::PopulateGallery(', 1)[1].split(
+            'void RmlUiManager::PopulateSettingsForm(', 1)[0]
         # Check the actual file-open boundary, including the closing brace of
         # its inactive-only block. A guard around parsing alone still reads
         # private metadata and is insufficient.

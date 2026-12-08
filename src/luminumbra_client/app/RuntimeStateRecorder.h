@@ -32,7 +32,7 @@ class GameSession;
 
 namespace Luminumbra::Client {
 class IAudioManager;
-class Rml_UIManager;
+class RmlUiManager;
 } // namespace Luminumbra::Client
 
 namespace Luminumbra::Client::App {
@@ -74,7 +74,7 @@ public:
     // pointees so teardown/reset is represented as unavailable, never a stale pointer.
     void bind_audio_acceptance(const std::unique_ptr<IAudioManager>& audio,
                                const luminumbra::core::SystemConfig& settings,
-                               const std::unique_ptr<Rml_UIManager>& ui,
+                               const std::unique_ptr<RmlUiManager>& ui,
                                bool enable_audio_requested);
 
     // O(1) on unchanged frames. Inspect the three controls only after document replacement.
@@ -130,7 +130,7 @@ private:
 
     const std::unique_ptr<IAudioManager>* m_audio = nullptr;
     const luminumbra::core::SystemConfig* m_audio_settings = nullptr;
-    const std::unique_ptr<Rml_UIManager>* m_audio_ui = nullptr;
+    const std::unique_ptr<RmlUiManager>* m_audio_ui = nullptr;
     std::optional<AudioVolumes> m_loaded_audio_volumes;
     bool m_enable_audio_requested = false;
     std::uint64_t m_audio_document_generation = 0;
