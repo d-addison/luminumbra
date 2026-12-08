@@ -23,7 +23,7 @@ from luminumbra_author import meshgen_worker
 PID_PUBLICATION = '''def publish(path, pids):
     temporary = path.with_suffix('.publishing')
     try:
-        with temporary.open('w') as stream:
+        with temporary.open('w', encoding='utf-8') as stream:
             json.dump(pids, stream)
             stream.flush()
         os.replace(temporary, path)
@@ -142,8 +142,8 @@ class WorkerSupervision(unittest.TestCase):
 
     def test_pinned_game_script_envelope_recheck_and_native_lane_unavailable(self):
         (self.root/'processor').write_bytes(b'not executed')
-        script = self.root/'scripts'/'finish.py'; script.parent.mkdir(); script.write_text('import bpy\nfrom helper import run\n')
-        helper = script.parent/'helper.py'; helper.write_text('def run(): pass\n')
+        script = self.root/'scripts'/'finish.py'; script.parent.mkdir(); script.write_text('import bpy\nfrom helper import run\n', encoding="utf-8")
+        helper = script.parent/'helper.py'; helper.write_text('def run(): pass\n', encoding="utf-8")
         document = {'schema': TOOLCHAIN, 'id': 'test.compiler', 'processor': 'processor', 'files': {'processor': digest(b'not executed')},
             'scripts': {'finisher': {'path': 'scripts/finish.py', 'sha256': digest(script.read_bytes()),
                                     'modules': {'scripts/helper.py': digest(helper.read_bytes())}}}}
@@ -157,7 +157,7 @@ class WorkerSupervision(unittest.TestCase):
                             (self.root/'.luminumbra-author-recipes'/'raw.glb', self.root/'escaped'),
                             (self.root/'.luminumbra-author-recipes'/'..'/'raw.glb', self.root/'.luminumbra-author-recipes'/'scratch')):
             self.refusal('candidate.path', lambda: finisher_envelope(toolchain, self.root, self.resolved, raw, output))
-        helper.write_text('def run(): return 42\n')
+        helper.write_text('def run(): return 42\n', encoding="utf-8")
         self.refusal('toolchain.changed', lambda: finisher_envelope(toolchain, self.root, self.resolved, self.root/'.luminumbra-author-recipes'/'raw.glb', self.root/'.luminumbra-author-recipes'/'scratch'))
         self.refusal('worker.unavailable', run_native)
 
@@ -176,7 +176,7 @@ class WorkerSupervision(unittest.TestCase):
             path = self.config.with_suffix('.worker.pids')
             import json
             # READY follows replace and closure of every publication handle.
-            owned = [process.pid, *json.loads(path.read_text())]
+            owned = [process.pid, *json.loads(path.read_text(encoding="utf-8"))]
             process.stdin.close()
             process.wait(timeout=5)
             for pid in owned:
@@ -225,8 +225,8 @@ class WorkerSupervision(unittest.TestCase):
             publications.append(destination)
         def witness():
             self.assertEqual(len(publications), 2)
-            self.assertEqual(self.config.with_suffix('.descendant.pid').read_text(), '123')
-            self.assertEqual(json.loads(self.config.with_suffix('.worker.pids').read_text()), [os.getpid(), 123])
+            self.assertEqual(self.config.with_suffix('.descendant.pid').read_text(encoding="utf-8"), '123')
+            self.assertEqual(json.loads(self.config.with_suffix('.worker.pids').read_text(encoding="utf-8")), [os.getpid(), 123])
             ready.append(True)
         for suffix in ('.descendant.pid', '.worker.pids'):
             self.config.with_suffix(suffix).write_bytes(b'previous witness')
@@ -251,7 +251,7 @@ class WorkerSupervision(unittest.TestCase):
         names = ['meshgen_candidate.py', 'meshgen_provenance.py', 'meshgen_worker.py', 'meshgen_metrics.py']
         for name in names:
             self.assertIn(name, package.SERVICE_MODULES)
-            tree = ast.parse((service/'luminumbra_author'/name).read_text())
+            tree = ast.parse((service/'luminumbra_author'/name).read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 imports = [a.name for a in node.names] if isinstance(node, ast.Import) else ([node.module] if isinstance(node, ast.ImportFrom) and not node.level else [])
                 for imported in imports: self.assertIn(imported.split('.')[0], sys.stdlib_module_names)
@@ -266,7 +266,7 @@ class WorkerSupervision(unittest.TestCase):
                                  self.resolved.stored_sha256, self.resolved.config_digest], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertEqual(result.stdout.strip(), 'True')
-        workflow = (service.parents[3]/'.github/workflows/blender-authoring.yml').read_text()
+        workflow = (service.parents[3]/'.github/workflows/blender-authoring.yml').read_text(encoding="utf-8")
         self.assertIn('unittest discover -s tools/blender/authoring/service/tests', workflow)
         self.assertIn('windows-2025', workflow); self.assertIn('ubuntu-24.04', workflow)
 
@@ -298,7 +298,7 @@ class WorkerSupervision(unittest.TestCase):
                 cancel = threading.Event()
                 witnessed = []
                 def ready():
-                    witnessed.extend(json.loads(path.read_text()))
+                    witnessed.extend(json.loads(path.read_text(encoding="utf-8")))
                     if mode == 'cancel': cancel.set()
                     if mode == 'exception': raise RuntimeError('callback failure')
                 clock_start = 0.
@@ -604,7 +604,7 @@ class WorkerSupervision(unittest.TestCase):
         root = ("import subprocess,sys,time,os,json; from pathlib import Path; "
             f"exec({PID_PUBLICATION!r}); "
             "p=subprocess.Popen([sys.executable,'-I','-S','-B','-c',"+repr(intermediate)+",sys.argv[1]],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
-            "p.wait(); path=Path(sys.argv[1]); publish(path,[os.getpid(),*json.loads(path.read_text())]); print('READY',flush=True); time.sleep(60)")
+            "p.wait(); path=Path(sys.argv[1]); publish(path,[os.getpid(),*json.loads(path.read_text(encoding='utf-8'))]); print('READY',flush=True); time.sleep(60)")
         wrapped, read_fd, write_fd = _owned_command([sys.executable, '-I', '-S', '-B', '-c', root, str(path)], 5, None)
         process, tree, reader = None, None, None
         try:
@@ -616,7 +616,7 @@ class WorkerSupervision(unittest.TestCase):
             ready = queue.Queue(maxsize=1)
             reader = threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True); reader.start()
             self.assertEqual(ready.get(timeout=3), b'READY\n')
-            owned = [process.pid, *json.loads(path.read_text())]
+            owned = [process.pid, *json.loads(path.read_text(encoding="utf-8"))]
             self.assertEqual(len(owned), 4)
             tree.stop()  # Exactly EOF on the owner's dedicated control pipe.
             process.wait(timeout=3)

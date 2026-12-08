@@ -3064,6 +3064,9 @@ struct AuthorityReadBudget {
     const WorldSaveService::AuthorityReadLimits& limits;
     std::shared_ptr<AuthorityReadStorage> storage;
     std::uint64_t retained_bytes = 0;
+    mutable std::uint64_t scan_scratch_peak_bytes = 0;
+    std::uint64_t scan_storage_baseline = 0;
+    bool scanning = false;
     bool committed_storage = false;
     void retain_storage(std::uint64_t count, std::uint64_t size) {
         if (storage) {
@@ -3077,6 +3080,10 @@ struct AuthorityReadBudget {
     void charge_storage(std::uint64_t count, std::uint64_t size) const {
         if (storage) {
             storage->charge(count, size);
+            if (scanning) {
+                scan_scratch_peak_bytes = std::max(scan_scratch_peak_bytes,
+                                                   storage->lease.bytes() - scan_storage_baseline);
+            }
         }
     }
     void charge_paths(const std::filesystem::path& root) const {
@@ -9492,6 +9499,7 @@ struct WorldSaveService::AuthorityWindowReader::Impl {
         members;
     std::uint64_t generation = 0;
     std::uint64_t identity = 0;
+    std::uint64_t scan_scratch_peak_bytes = 0;
 
     void verify_envelope(AuthorityReadBudget& budget) const {
         RequireCommittedAuthority(root, budget);
@@ -9578,6 +9586,9 @@ bool WorldSaveService::AuthorityWindowReader::admit(const std::filesystem::path&
         // Scratch peaks include the retained member prefix. Fix that prefix
         // order independently of filesystem directory enumeration.
         std::sort(inventory.region_files.begin(), inventory.region_files.end());
+        // Isolate live scan reservations from platform-dependent path/inventory envelopes.
+        budget.scan_storage_baseline = budget.storage ? budget.storage->lease.bytes() : 0;
+        budget.scanning = true;
         if (index.generation != 0) {
             std::size_t present_regions = 0;
             for (const auto& member : index.members) {
@@ -9656,6 +9667,7 @@ bool WorldSaveService::AuthorityWindowReader::admit(const std::filesystem::path&
                                                         version});
             }
         }
+        budget.scanning = false;
         candidate->verify_envelope(budget);
         candidate->identity = NextAuthoritySourceIdentity();
         budget.retain_storage(candidate->root.native().capacity() + 1,
@@ -9664,6 +9676,7 @@ bool WorldSaveService::AuthorityWindowReader::admit(const std::filesystem::path&
             (void)coords;
             budget.retain_storage(member.expected.path.capacity() + 1, sizeof(char));
         }
+        candidate->scan_scratch_peak_bytes = budget.scan_scratch_peak_bytes;
         budget.committed_storage = true;
         m_impl = std::move(candidate);
         if (refusal)
@@ -9675,6 +9688,11 @@ bool WorldSaveService::AuthorityWindowReader::admit(const std::filesystem::path&
             *refusal = reason;
         return false;
     }
+}
+
+std::uint64_t
+WorldSaveService::AuthorityWindowReader::admission_scan_scratch_peak_bytes() const noexcept {
+    return m_impl ? m_impl->scan_scratch_peak_bytes : 0;
 }
 
 WorldSaveService::AuthorityWindowResult
