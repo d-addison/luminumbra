@@ -47,6 +47,32 @@ def runs():
 
 
 class ActiveRegionScaleReportContract(unittest.TestCase):
+    def test_prepared_indexed_writers_use_the_transaction_ancestor_scope(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
+            encoding="utf-8")
+        writer = source.split("bool WorldSaveService::PreparedWorldWrite::publish(", 1)[1]
+        self.assertRegex(writer, r"std::optional<detail::AncestorFlushBatch> directory_flushes;\s*"
+                         r"if \(!scope.engaged\(\)\)\s*"
+                         r"directory_flushes.emplace\(prepared->save_dir\);")
+
+    def test_windows_buffered_writes_keep_explicit_durability_barriers(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
+            encoding="utf-8")
+        staging = source.split("class StagingFile {", 1)[1].split("class LedgerStaging", 1)[0]
+        temporary = source.split("bool WriteDurableRegionTemp(", 1)[1].split(
+            "bool ReplaceRegionFileAtomically(", 1)[0]
+        journal = source.split("bool WorldSaveService::append_journal_record(", 1)[1].split(
+            "bool WorldSaveService::", 1)[0]
+        for writer in (staging, temporary, journal):
+            self.assertNotIn("FILE_FLAG_WRITE_THROUGH", writer)
+            self.assertIn("Detail::FlushSavedFile(", writer)
+        self.assertIn("return append(bytes) && flush();", staging)
+        self.assertIn('write_bytes(record.data(), record.size() - 1) && flush()', journal)
+        self.assertIn('write_bytes("\\n", 1) && flush()', journal)
+        self.assertEqual(source.count("MOVEFILE_WRITE_THROUGH"), 2)
+
     def test_benchmark_capture_is_registered(self):
         root = Path(__file__).resolve().parents[2]
         cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
