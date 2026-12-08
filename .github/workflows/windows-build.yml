@@ -205,7 +205,7 @@ jobs:
           $actual = (Get-FileHash -Algorithm SHA256 -Path $pending).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "jq sha256 mismatch: expected $expected, got $actual" }
           Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
-          & (Join-Path $jqRoot 'jq.exe') --version
+          & "$jqRoot\jq.exe" --version
           $jqRoot >> $env:GITHUB_PATH
       # One Windows shard is enough: the contracts do not depend on the shard's test partition.
       # Shard 2 carries them: with a warm compiler cache its build and test partition is the shorter one.

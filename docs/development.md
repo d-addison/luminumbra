@@ -530,6 +530,12 @@ numpy, Pillow and jsonschema and runs `ci_paths.py python-tests` when
 `needs_cpp=false` or `needs_python` is true or missing. This retains standalone
 coverage for documentation-only, mixed Python/native and full push/manual runs.
 The GCC shards retain their 60-minute timeouts and run no standalone Python plan.
+`ci_paths.py python-tests` exports `LUMINUMBRA_TEST_TIMEOUT_SCALE=10` (an explicit
+value wins), which multiplies the child-process deadline of
+`tools/ci/test_check_acceptance_matrix.py` from 12 s to 120 s, capped at 600 s, so
+host load alone cannot fail it. `tools/ci/test_load_sensitive_tests.py` stalls that
+test's child past the nominal deadline to prove it, and the RmlUi containment check
+polls for the exit with a bound instead of reading the process state once.
 
 When `needs_cpp=false`, the GCC producer skips native dependencies, compiler
 caches, configure/build/CTest, native qualification, packaging and native artifacts.

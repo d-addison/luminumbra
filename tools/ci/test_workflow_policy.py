@@ -2128,7 +2128,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
             # The ccache report runs its setup-python call as its own single-command step.
-            "windows-msvc": "02364c8c7604ec0b4ee0d37cf8a42c94084d8ee4171edbae42230b8879fc88ea",
+            "windows-msvc": "1ef42c664538a64fe0c9b50befafed5c576e2abf9419389cd66736f00468cb2a",
             "windows-ucrt64": "47dba8c62a53b79ac435b87466207faa83a7db14fd4eb98111560a86e781c520",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",

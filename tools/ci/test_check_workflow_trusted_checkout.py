@@ -6,6 +6,8 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -20,6 +22,28 @@ from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 FIXTURES = HERE / "workflow_trusted_checkout_fixtures"
+
+
+# Child deadlines below are nominal; a loaded host can starve a correct child past them
+# (#1902). LUMINUMBRA_TEST_TIMEOUT_SCALE multiplies them (tools/ci/ci_paths.py python-tests
+# sets 10). The result never exceeds _CHILD_TIMEOUT_CAP seconds, so a genuine hang still fails.
+_TIMEOUT_SCALE_VARIABLE = "LUMINUMBRA_TEST_TIMEOUT_SCALE"
+_CHILD_TIMEOUT_CAP = 600
+
+
+def child_timeout(nominal: float, environ=os.environ) -> float:
+    raw = str(environ.get(_TIMEOUT_SCALE_VARIABLE, "")).strip()
+    if not raw:
+        return nominal
+    try:
+        scale = float(raw)
+    except ValueError:
+        scale = math.nan
+    if not math.isfinite(scale) or scale < 1:
+        raise ValueError(_TIMEOUT_SCALE_VARIABLE + " must be a finite number of at least 1")
+    return min(nominal * scale, _CHILD_TIMEOUT_CAP)
+
+
 SPEC = importlib.util.spec_from_file_location("check_workflow_trusted_checkout", HERE / "check_workflow_trusted_checkout.py")
 assert SPEC is not None and SPEC.loader is not None
 checker = importlib.util.module_from_spec(SPEC)
@@ -2820,7 +2844,7 @@ class CommandLineTests(unittest.TestCase):
                 with self.subTest(source=source):
                     result = subprocess.run(
                         [sys.executable, "-I", "-B", str(script), "--root", str(workspace)],
-                        cwd=root, capture_output=True, text=True, timeout=10,
+                        cwd=root, capture_output=True, text=True, timeout=child_timeout(10),
                     )
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertIn("1 privileged checkout" if expected == 0 else ".github/workflows/fixture.yml",

@@ -72,6 +72,7 @@ PYTHON_TESTS = (
     "tools/ci/test_self_hosted_admission.py",
     "tools/ci/test_subprocess_env_inherit.py",
     "tools/ci/test_wallclock_waits.py",
+    "tools/ci/test_load_sensitive_tests.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
     "tools/ci/test_workflow_ccache_provisioning.py",
@@ -524,6 +525,21 @@ PYTHON_TESTS_SERIAL_ONLY: tuple[tuple[str, ...], ...] = ()
 DURATION_SUMMARY_LIMIT = 10
 
 
+# Child-process deadlines in the Python tests are tuned for an idle host. This lane
+# runs files concurrently on shared hosts, where load alone can starve a child past
+# them (#1902), so it multiplies those deadlines. A test that honours the variable
+# (tools/ci/test_check_acceptance_matrix.py) caps the product at a hard limit; an
+# explicit value from the caller wins.
+PYTHON_TEST_TIMEOUT_SCALE_VARIABLE = "LUMINUMBRA_TEST_TIMEOUT_SCALE"
+PYTHON_TEST_TIMEOUT_SCALE = "10"
+
+
+def python_test_environment() -> dict[str, str]:
+    environment = dict(os.environ)
+    environment.setdefault(PYTHON_TEST_TIMEOUT_SCALE_VARIABLE, PYTHON_TEST_TIMEOUT_SCALE)
+    return environment
+
+
 # Exit status of a lane stopped by Ctrl+C (128 + SIGINT), as shells report it.
 INTERRUPTED_EXIT_CODE = 130
 # How long the test processes get, all together, to exit on their own after the interrupt
@@ -716,7 +732,8 @@ def _start_python_test(root: Path, command: tuple[str, ...]) -> subprocess.Popen
     try:
         try:
             process = subprocess.Popen(_python_test_argv(command), cwd=root, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       env=python_test_environment(), **kwargs)
             process._ci_job = None
             if job is not None:
                 try:
@@ -993,7 +1010,8 @@ def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
         for command in commands:
             print("Running:", " ".join(command), flush=True)
             begin = time.monotonic()
-            code = subprocess.run(_python_test_argv(command), cwd=root).returncode
+            code = subprocess.run(_python_test_argv(command), cwd=root,
+                                  env=python_test_environment()).returncode
             durations.append((command, time.monotonic() - begin))
             if code != 0:
                 failed.append(command)

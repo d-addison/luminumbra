@@ -3,6 +3,7 @@
 
 import ast
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,26 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIGURE_TIMEOUT_S = 300
 MIN_CONFIGURE_TIMEOUT_S = 120
 POLICY = Path('cmake/first_party_exceptions.cmake')
+
+
+# Child deadlines below are nominal; a loaded host can starve a correct child past them
+# (#1902). LUMINUMBRA_TEST_TIMEOUT_SCALE multiplies them (tools/ci/ci_paths.py python-tests
+# sets 10). The result never exceeds _CHILD_TIMEOUT_CAP seconds, so a genuine hang still fails.
+_TIMEOUT_SCALE_VARIABLE = "LUMINUMBRA_TEST_TIMEOUT_SCALE"
+_CHILD_TIMEOUT_CAP = 600
+
+
+def child_timeout(nominal: float, environ=os.environ) -> float:
+    raw = str(environ.get(_TIMEOUT_SCALE_VARIABLE, "")).strip()
+    if not raw:
+        return nominal
+    try:
+        scale = float(raw)
+    except ValueError:
+        scale = math.nan
+    if not math.isfinite(scale) or scale < 1:
+        raise ValueError(_TIMEOUT_SCALE_VARIABLE + " must be a finite number of at least 1")
+    return min(nominal * scale, _CHILD_TIMEOUT_CAP)
 
 
 def compiler_path(language):
@@ -199,7 +220,7 @@ luminumbra_configure_first_party_target(warning_checked_test)
             result = subprocess.run([cmake, '-G', 'Ninja', '-DCMAKE_MAKE_PROGRAM=' + ninja.as_posix(),
                                      '-S', str(root), '-B', str(root / 'build')],
                                     capture_output=True, text=True, check=False,
-                                    timeout=CONFIGURE_TIMEOUT_S)
+                                    timeout=child_timeout(CONFIGURE_TIMEOUT_S))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             commands = json.loads((root / 'build/compile_commands.json').read_text(encoding='utf-8'))
         return commands
@@ -305,9 +326,9 @@ def short_configure_timeouts(source, name='<source>'):
 
 class ConfigureTimeoutFloorTests(unittest.TestCase):
     def test_detector_flags_short_literal_and_named_timeouts(self):
-        literal = "import subprocess\nsubprocess.run([cmake, '-S', 'a', '-B', 'b'], timeout=10)\n"
+        literal = f"import subprocess\nsubprocess.run([cmake, '-S', 'a', '-B', 'b'], timeout={10})\n"
         named = "import subprocess\nT = 30\nsubprocess.run(['cmake', '-S', 'a'], timeout=T)\n"
-        build = "import subprocess\nsubprocess.run([cmake, '--build', 'b'], timeout=10)\n"
+        build = f"import subprocess\nsubprocess.run([cmake, '--build', 'b'], timeout={10})\n"
         self.assertEqual(len(short_configure_timeouts(literal)), 1)
         self.assertEqual(len(short_configure_timeouts(named)), 1)
         self.assertEqual(short_configure_timeouts(build), [])
