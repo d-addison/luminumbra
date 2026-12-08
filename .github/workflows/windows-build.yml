@@ -410,8 +410,14 @@ jobs:
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.ccache-stage.outcome == 'success') }}
         continue-on-error: true
         shell: pwsh
+        run: ccache -s -v
+      # Its own single-command step, so the workflow-trust checker can prove the
+      # executable is setup-python's interpreter.
+      - name: Summarize compiler cache statistics
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.ccache-stage.outcome == 'success') }}
+        continue-on-error: true
+        shell: pwsh
         run: |
-          ccache -s -v
           & "${{ steps.python.outputs.python-path }}" -I -B tools/ci/ccache_report.py report --label "Windows / MSVC shard ${{ matrix.shard }}"
       - name: Clean compiler cache on disk
         if: ${{ matrix.shard == 1 && always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
