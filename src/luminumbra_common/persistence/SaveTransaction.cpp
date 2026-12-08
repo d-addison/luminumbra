@@ -42,9 +42,14 @@ namespace fs = std::filesystem;
 namespace Luminumbra::Persistence {
 
 class TransactionOwnership {
+public:
+    explicit TransactionOwnership(const fs::path& save_dir)
+        : m_ancestors(save_dir) {}
+
 private:
     WorldSaveService::SaveOwnership m_writer;
     detail::SnapshotWriteOwnership m_snapshot;
+    detail::AncestorFlushBatch m_ancestors;
 };
 
 namespace {
@@ -1461,7 +1466,7 @@ detail::NamespaceFlushObservation FlushReceiptCarrier(const fs::path& path,
     detail::NamespaceFlushObservation observation{};
     if (identified && actual == expected && (actual[1] != 0 || actual[2] != 0) &&
         (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
-        ::FlushFileBuffers(file)) {
+        Detail::FlushSavedFile(file)) {
         observation.succeeded = true;
         // Match appended observations through this same verified writable handle.
         observation.stable_volume = detail::VolumeIdentityFromHandle(file);
@@ -3438,7 +3443,7 @@ bool SaveTransaction::begin(std::vector<std::string>* errors) {
         // Registry inventories and journal-relative names must use one spelling,
         // including relative roots and Windows short-name ancestors.
         m_save_dir = Filesystem::WeaklyCanonicalPath(m_save_dir);
-        auto ownership = std::make_unique<TransactionOwnership>();
+        auto ownership = std::make_unique<TransactionOwnership>(m_save_dir);
         const auto recovery = recover_pending_journal(m_save_dir, errors);
         if (recovery == RecoveryOutcome::Failed ||
             recovery == RecoveryOutcome::RetainedIncomplete) {
@@ -4521,10 +4526,12 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         }
         // First saves create chunks/region (and possibly the save directory itself): persist each
         // new directory entry through its parent before the index can become the commit point.
+        const auto* ancestor_batch = detail::AncestorFlushBatch::current();
         for (const fs::path& directory :
              {index_path.parent_path().parent_path(), m_save_dir, m_save_dir.parent_path()}) {
             std::error_code exists_error;
             if (!directory.empty() && PublicationFilesystem::exists(directory, exists_error) &&
+                (!ancestor_batch || !ancestor_batch->contains(directory)) &&
                 !WorldSaveService::durable_flush_directory(directory, errors)) {
                 abort(errors);
                 return false;
@@ -4535,7 +4542,8 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         {
             fs::path ancestor = m_save_dir.parent_path();
             for (int level = 0; level < 3 && !ancestor.empty(); ++level) {
-                WorldSaveService::durable_flush_directory(ancestor.parent_path(), nullptr);
+                if (!ancestor_batch || !ancestor_batch->contains(ancestor.parent_path()))
+                    WorldSaveService::durable_flush_directory(ancestor.parent_path(), nullptr);
                 const fs::path parent = ancestor.parent_path();
                 if (parent == ancestor)
                     break;
@@ -4583,7 +4591,7 @@ void SaveTransaction::abort(std::vector<std::string>* errors) {
     if (m_state == State::CleanupPending) {
         // A failed cleanup already appended phases; replay that stream instead
         // of reconstructing a pre-cleanup document from the live entries.
-        const TransactionOwnership ownership;
+        const TransactionOwnership ownership(m_save_dir);
         JournalDocument document;
         document.txn_id = m_txn_id;
         document.control_identity = m_control_identity;
@@ -4635,7 +4643,7 @@ void SaveTransaction::abort(std::vector<std::string>* errors) {
             }
         }
         if (!m_ownership)
-            m_ownership = std::make_unique<TransactionOwnership>();
+            m_ownership = std::make_unique<TransactionOwnership>(m_save_dir);
         JournalDocument document;
         {
             const SavedInputFile input(journal_directory(m_save_dir) / "txn.json");

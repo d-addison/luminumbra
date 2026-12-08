@@ -14,6 +14,7 @@ import subprocess
 import re
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -47,6 +48,32 @@ def runs():
 
 
 class ActiveRegionScaleReportContract(unittest.TestCase):
+    def test_prepared_indexed_writers_use_the_transaction_ancestor_scope(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
+            encoding="utf-8")
+        writer = source.split("bool WorldSaveService::PreparedWorldWrite::publish(", 1)[1]
+        self.assertRegex(writer, r"std::optional<detail::AncestorFlushBatch> directory_flushes;\s*"
+                         r"if \(!scope.engaged\(\)\)\s*"
+                         r"directory_flushes.emplace\(prepared->save_dir\);")
+
+    def test_windows_buffered_writes_keep_explicit_durability_barriers(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
+            encoding="utf-8")
+        staging = source.split("class StagingFile {", 1)[1].split("class LedgerStaging", 1)[0]
+        temporary = source.split("bool WriteDurableRegionTemp(", 1)[1].split(
+            "bool ReplaceRegionFileAtomically(", 1)[0]
+        journal = source.split("bool WorldSaveService::append_journal_record(", 1)[1].split(
+            "bool WorldSaveService::", 1)[0]
+        for writer in (staging, temporary, journal):
+            self.assertNotIn("FILE_FLAG_WRITE_THROUGH", writer)
+            self.assertIn("Detail::FlushSavedFile(", writer)
+        self.assertIn("return append(bytes) && flush();", staging)
+        self.assertIn('write_bytes(record.data(), record.size() - 1) && flush()', journal)
+        self.assertIn('write_bytes("\\n", 1) && flush()', journal)
+        self.assertEqual(source.count("MOVEFILE_WRITE_THROUGH"), 2)
+
     def test_benchmark_capture_is_registered(self):
         root = Path(__file__).resolve().parents[2]
         cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
@@ -215,8 +242,14 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
             completed = SimpleNamespace(stdout=json.dumps(sample()) + "\r\n")
             with mock.patch.object(scale, "measurement_identity", return_value=identity()), \
                     mock.patch.object(scale.subprocess, "run", return_value=completed) as launch:
-                report = scale.capture(root / "bench", root / "source", evidence, [8], 4, 2)
+                steps = []
+                report = scale.capture(root / "bench", root / "source", evidence, [8], 4, 2,
+                                       lambda step, seconds: steps.append(step))
             self.assertEqual(launch.call_count, 2)
+            # Every step reports as it ends, so a timed-out capture shows where it stalled.
+            saves = "first=2ms unchanged=2ms sparse_edit=2ms"
+            self.assertEqual(steps, ["identity", f"launch records=8 repeat=0 {saves}",
+                                     f"launch records=8 repeat=1 {saves}", "final identity"])
             self.assertEqual(launch.call_args.args[0],
                              [str(root / "bench"), "--root", str(root / "source"), "--work-dir",
                               str(evidence / "fixture-8-1"), "--records", "8", "--chunks", "4"])
@@ -298,10 +331,14 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
 def benchmark_capture(binary, records=None):
     """Cross the real producer boundary and retain every fixed phase through capture."""
     root = Path(__file__).resolve().parents[2]
+    # Mark entry, so a timeout before the first step still shows the harness started.
+    print("capture: start", flush=True)
     with tempfile.TemporaryDirectory() as temporary:
         evidence = Path(temporary) / "evidence"
         sizes = [records] if records is not None else [1, 8]
-        report = scale.capture(binary.resolve(), root, evidence, sizes, 1, 2)
+        # Print each step as it ends, so a CTest timeout still shows where the time went.
+        report = scale.capture(binary.resolve(), root, evidence, sizes, 1, 2,
+                               lambda step, seconds: print(f"{step}: {seconds:.2f}s", flush=True))
         case = unittest.TestCase()
         case.assertEqual(json.loads((evidence / "report.json").read_text(encoding="utf-8")), report)
         case.assertEqual(len(report["summaries"]), len(sizes) * (len(scale.SCHEDULER) + len(scale.SAVES)))
@@ -311,6 +348,8 @@ def benchmark_capture(binary, records=None):
                 scale.validate_sample(run["sample"], records, 1)
                 case.assertEqual(run["identity"], report["identity"])
                 case.assertTrue((evidence / f"fixture-{records}-{repeat}").is_dir())
+        cleanup = time.monotonic()
+    print(f"cleanup: {time.monotonic() - cleanup:.2f}s", flush=True)
 
 
 if __name__ == "__main__":
