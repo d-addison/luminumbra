@@ -340,7 +340,10 @@ class UploadBudgetWiring(unittest.TestCase):
         replay = body(source, "if (replay)")
         self.assertIn("std::swap(m_impostorSelection, impostor_selection);", replay)
         header = read(RENDERING / "passes/GBufferPass.h")
-        self.assertIn("return m_staticPropIndex.work();", header)
+        self.assertIn("return m_staticPropWork;", header)
+        self.assertIn("m_staticPropWork = m_staticPropIndex.work();", query)
+        self.assertIn("m_staticPropWork = {.cells = 0, .instances = m_staticPropAllCandidates.size()};", query)
+        self.assertIn("if (!PerformanceLevers().Enabled(PerfLever::StaticPropSpatial))", query)
         cmake = read(ROOT / "test/CMakeLists.txt")
         self.assertIn("rendering/StaticPropSpatialIndex_test.cpp", cmake)
 
