@@ -82,6 +82,16 @@ bool WriteBytes(const std::filesystem::path& path, std::string_view bytes) {
     return static_cast<bool>(output);
 }
 
+void ExpectMissingManifestParentRefusal(std::string_view refusal) {
+    // A missing parent is refused either by the capture-directory check or by the
+    // publication journal; a journal refusal must carry its underlying detail.
+    constexpr std::string_view kPublicationFailed = "sequence manifest publication failed: ";
+    EXPECT_TRUE(
+        refusal == "sequence manifest is outside the capture directory" ||
+        (refusal.starts_with(kPublicationFailed) && refusal.size() > kPublicationFailed.size()))
+        << refusal;
+}
+
 TemporalSequenceBudget FileBudget(const TemporalAuditPlan& plan) {
     return {.frame_bytes = 1024,
             .manifest_bytes = 16U * 1024U * 1024U,
@@ -550,6 +560,9 @@ TEST(TemporalAuditSequence, CompletionManifestPreservesPlanOrderExactByteHashesA
         EXPECT_FALSE(failed.complete());
         EXPECT_TRUE(failed.completionManifest().empty());
         EXPECT_EQ(failed.next(plan.end_tick).action, Action::Refused);
+        if (target == directory.path / "absent" / "sequence.json") {
+            ExpectMissingManifestParentRefusal(failed.refusal());
+        }
     }
     EXPECT_FALSE(std::filesystem::exists(directory.path / "absent"));
     EXPECT_FALSE(std::filesystem::exists(directory.path / "stale.json"));
@@ -572,7 +585,8 @@ TEST(TemporalAuditSequence, CompletionManifestPreservesPlanOrderExactByteHashesA
     EXPECT_FALSE(std::filesystem::exists(directory.path / "cancelled.json.tmp"));
 
     const auto manifest = directory.path / "sequence.json";
-    ASSERT_TRUE(sequence.publishCompletionManifest(directory.path / "." / "sequence.json"));
+    ASSERT_TRUE(sequence.publishCompletionManifest(directory.path / "." / "sequence.json"))
+        << sequence.refusal();
     EXPECT_TRUE(sequence.complete());
     EXPECT_FALSE(std::filesystem::exists(directory.path / "sequence.json.tmp"));
     std::ifstream input(manifest, std::ios::binary);
