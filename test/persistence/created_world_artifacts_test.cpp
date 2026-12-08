@@ -1437,14 +1437,20 @@ TEST_F(CreatedWorldCleanup, PublicationParentPinsDenyDeletionAndPermitChildPubli
         Arm(destination, NativeRace::Boundary::PublicationParentPin);
         Race().publication_source = source;
         if (bound_file) {
-            const Luminumbra::Persistence::Detail::WindowsPublicationHandle file(
+            // Bind by file ID as product callers do. A held named handle would keep
+            // the retired source name delete-pending, so it would never read vacant.
+            const auto opened =
                 ::CreateFileW(source.c_str(),
-                              GENERIC_READ,
+                              FILE_READ_ATTRIBUTES,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr,
                               OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT,
-                              nullptr));
+                              nullptr);
+            ASSERT_NE(opened, INVALID_HANDLE_VALUE);
+            const Luminumbra::Persistence::Detail::WindowsPublicationHandle file(
+                CreatedWorldArtifacts::retain_file_identity(opened));
+            EXPECT_NE(::CloseHandle(opened), 0);
             ASSERT_NE(file.get(), INVALID_HANDLE_VALUE);
             EXPECT_NO_THROW(
                 CreatedWorldArtifacts::publish_bound_file(source, destination, file.get()));
