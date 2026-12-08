@@ -8815,6 +8815,10 @@ int main(int argc, char* argv[]) {
         if (!runtime_state_recorder.write_shutdown(shutdown_milestones, shutdown_job_stats)) {
             LUMINUMBRA_CORE_ERROR("Final shutdown record was not written completely; this run's "
                                   "shutdown is not recorded as complete");
+            // Do not let a run whose final shutdown record is missing or truncated pass as a
+            // clean shutdown: reuse the generic failure code when nothing worse is set.
+            if (exit_code == 0)
+                exit_code = 1;
         }
         if (hang_watchdog) {
             CancelPendingHangReport();
