@@ -289,7 +289,7 @@ bool ScenarioRunnerImpl::driveWeatherVisual() {
             const auto margin = Luminumbra::Rendering::LiveBoltViewMargin(
                 lstate.bolt_width_ndc,
                 lstate.bolt_glow_ndc,
-                static_cast<float>(std::max(1, width)) / std::max(1, height));
+                static_cast<float>(std::max(1, width)) / static_cast<float>(std::max(1, height)));
             auto composed = Luminumbra::Rendering::ComposeLiveStrikes(
                 std::span(&projected, 1), Luminumbra::Rendering::kMaxBoltSegmentPoints, margin);
             lstate.bolt_points_ndc = std::move(composed.points);
@@ -657,7 +657,8 @@ bool ScenarioRunnerImpl::drivePrecipitation() {
                 const auto margin = Luminumbra::Rendering::LiveBoltViewMargin(
                     lstate.bolt_width_ndc,
                     lstate.bolt_glow_ndc,
-                    static_cast<float>(std::max(1, width)) / std::max(1, height));
+                    static_cast<float>(std::max(1, width)) /
+                        static_cast<float>(std::max(1, height)));
                 auto composed = Luminumbra::Rendering::ComposeLiveStrikes(
                     std::span(&projected, 1), Luminumbra::Rendering::kMaxBoltSegmentPoints, margin);
                 lstate.bolt_points_ndc = std::move(composed.points);

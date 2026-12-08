@@ -517,8 +517,10 @@ bool RenderPipeline::startup(u32 screen_width,
             m_render_scale = std::clamp(scale, 0.5f, 1.0f);
     }
     // Internal (scaled) render extent = round(output * scale); at 1.0, lround(N*1.0f)==N.
-    m_internal_width = static_cast<u32>(std::lround(m_screen_width * m_render_scale));
-    m_internal_height = static_cast<u32>(std::lround(m_screen_height * m_render_scale));
+    m_internal_width =
+        static_cast<u32>(std::lround(static_cast<float>(m_screen_width) * m_render_scale));
+    m_internal_height =
+        static_cast<u32>(std::lround(static_cast<float>(m_screen_height) * m_render_scale));
     // log the resolved scale so the active render resolution is observable (which of
     // resolved graphics / LUMIN_RENDER_SCALE won, and the internal extent the scene renders at).
     LUMINUMBRA_CORE_INFO(" render_scale {} -> internal {}x{} (output {}x{})",
@@ -4845,8 +4847,10 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     m_screen_width = new_width;
     m_screen_height = new_height;
     // recompute the internal (scaled) extent from the new output size.
-    m_internal_width = static_cast<u32>(std::lround(m_screen_width * m_render_scale));
-    m_internal_height = static_cast<u32>(std::lround(m_screen_height * m_render_scale));
+    m_internal_width =
+        static_cast<u32>(std::lround(static_cast<float>(m_screen_width) * m_render_scale));
+    m_internal_height =
+        static_cast<u32>(std::lround(static_cast<float>(m_screen_height) * m_render_scale));
     // Reallocate the screen-sized targets, preserving formats (each init_*
     // rebuilds with the same internal formats it used at startup). The shadow
     // map is a fixed-resolution cascade array and the water caustics texture is
@@ -5693,9 +5697,10 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
                 continue;
             }
         }
-        const glm::vec3 center(chunk.coords.x * CHUNK_SIZE_X + CHUNK_SIZE_X * 0.5f,
-                               chunk.coords.y * CHUNK_SIZE_Y + CHUNK_SIZE_Y * 0.5f,
-                               chunk.coords.z * CHUNK_SIZE_Z + CHUNK_SIZE_Z * 0.5f);
+        const glm::vec3 center(
+            static_cast<float>(chunk.coords.x * CHUNK_SIZE_X) + CHUNK_SIZE_X * 0.5f,
+            static_cast<float>(chunk.coords.y * CHUNK_SIZE_Y) + CHUNK_SIZE_Y * 0.5f,
+            static_cast<float>(chunk.coords.z * CHUNK_SIZE_Z) + CHUNK_SIZE_Z * 0.5f);
         const auto delta = center - camera.Position;
         const float distance = glm::dot(delta, delta);
         const auto found = records.find(chunk.id);

@@ -581,7 +581,7 @@ static bool CreateShader(GLuint& out_shader_id, GLenum shader_type, const char* 
     if (status == GL_FALSE) {
         GLint info_log_length = 0;
         glGetShaderiv(id, GL_INFO_LOG_LENGTH, &info_log_length);
-        char* info_log_string = new char[info_log_length + 1];
+        char* info_log_string = new char[static_cast<std::size_t>(info_log_length) + 1];
         glGetShaderInfoLog(id, info_log_length, nullptr, info_log_string);
 
         Rml::Log::Message(
@@ -631,7 +631,7 @@ static bool CreateProgram(Luminumbra::Rendering::AttributedGl::Program& out_prog
     if (status == GL_FALSE) {
         GLint info_log_length = 0;
         glGetProgramiv(id, GL_INFO_LOG_LENGTH, &info_log_length);
-        char* info_log_string = new char[info_log_length + 1];
+        char* info_log_string = new char[static_cast<std::size_t>(info_log_length) + 1];
         glGetProgramInfoLog(id, info_log_length, nullptr, info_log_string);
 
         Rml::Log::Message(
@@ -653,7 +653,8 @@ static bool CreateProgram(Luminumbra::Rendering::AttributedGl::Program& out_prog
         GLint array_size = 0;
         GLenum type = 0;
         GLsizei actual_length = 0;
-        glGetActiveUniform(id, unif, name_size, &actual_length, &array_size, &type, name_buf);
+        glGetActiveUniform(
+            id, static_cast<GLuint>(unif), name_size, &actual_length, &array_size, &type, name_buf);
         GLint location = glGetUniformLocation(id, name_buf);
 
         // See if we have the name in our pre-defined name list.
@@ -1124,7 +1125,7 @@ void RenderInterface_GL3::EndFrame() {
               glstate_backup.scissor[2],
               glstate_backup.scissor[3]);
 
-    glActiveTexture(glstate_backup.active_texture);
+    glActiveTexture(static_cast<GLenum>(glstate_backup.active_texture));
 
     glClearStencil(glstate_backup.stencil_clear_value);
     glClearColor(glstate_backup.color_clear_value[0],
@@ -1136,31 +1137,32 @@ void RenderInterface_GL3::EndFrame() {
                 glstate_backup.color_writemask[2],
                 glstate_backup.color_writemask[3]);
 
-    glBlendEquationSeparate(glstate_backup.blend_equation_rgb, glstate_backup.blend_equation_alpha);
-    glBlendFuncSeparate(glstate_backup.blend_src_rgb,
-                        glstate_backup.blend_dst_rgb,
-                        glstate_backup.blend_src_alpha,
-                        glstate_backup.blend_dst_alpha);
+    glBlendEquationSeparate(static_cast<GLenum>(glstate_backup.blend_equation_rgb),
+                            static_cast<GLenum>(glstate_backup.blend_equation_alpha));
+    glBlendFuncSeparate(static_cast<GLenum>(glstate_backup.blend_src_rgb),
+                        static_cast<GLenum>(glstate_backup.blend_dst_rgb),
+                        static_cast<GLenum>(glstate_backup.blend_src_alpha),
+                        static_cast<GLenum>(glstate_backup.blend_dst_alpha));
 
     glStencilFuncSeparate(GL_FRONT,
-                          glstate_backup.stencil_front.func,
+                          static_cast<GLenum>(glstate_backup.stencil_front.func),
                           glstate_backup.stencil_front.ref,
-                          glstate_backup.stencil_front.value_mask);
-    glStencilMaskSeparate(GL_FRONT, glstate_backup.stencil_front.writemask);
+                          static_cast<GLuint>(glstate_backup.stencil_front.value_mask));
+    glStencilMaskSeparate(GL_FRONT, static_cast<GLuint>(glstate_backup.stencil_front.writemask));
     glStencilOpSeparate(GL_FRONT,
-                        glstate_backup.stencil_front.fail,
-                        glstate_backup.stencil_front.pass_depth_fail,
-                        glstate_backup.stencil_front.pass_depth_pass);
+                        static_cast<GLenum>(glstate_backup.stencil_front.fail),
+                        static_cast<GLenum>(glstate_backup.stencil_front.pass_depth_fail),
+                        static_cast<GLenum>(glstate_backup.stencil_front.pass_depth_pass));
 
     glStencilFuncSeparate(GL_BACK,
-                          glstate_backup.stencil_back.func,
+                          static_cast<GLenum>(glstate_backup.stencil_back.func),
                           glstate_backup.stencil_back.ref,
-                          glstate_backup.stencil_back.value_mask);
-    glStencilMaskSeparate(GL_BACK, glstate_backup.stencil_back.writemask);
+                          static_cast<GLuint>(glstate_backup.stencil_back.value_mask));
+    glStencilMaskSeparate(GL_BACK, static_cast<GLuint>(glstate_backup.stencil_back.writemask));
     glStencilOpSeparate(GL_BACK,
-                        glstate_backup.stencil_back.fail,
-                        glstate_backup.stencil_back.pass_depth_fail,
-                        glstate_backup.stencil_back.pass_depth_pass);
+                        static_cast<GLenum>(glstate_backup.stencil_back.fail),
+                        static_cast<GLenum>(glstate_backup.stencil_back.pass_depth_fail),
+                        static_cast<GLenum>(glstate_backup.stencil_back.pass_depth_pass));
 
     Gfx::CheckGLError("EndFrame");
 }
@@ -1190,7 +1192,7 @@ RenderInterface_GL3::CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
     Luminumbra::Rendering::GlDebug::LabelGlObject(
         Luminumbra::Rendering::GlDebug::kLabelBuffer, vbo, "ui.vbo");
     glBufferData(GL_ARRAY_BUFFER,
-                 sizeof(Rml::Vertex) * vertices.size(),
+                 static_cast<GLsizeiptr>(sizeof(Rml::Vertex) * vertices.size()),
                  (const void*)vertices.data(),
                  draw_usage);
 
@@ -1222,7 +1224,7 @@ RenderInterface_GL3::CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
     Luminumbra::Rendering::GlDebug::LabelGlObject(
         Luminumbra::Rendering::GlDebug::kLabelBuffer, ibo, "ui.ibo");
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                 sizeof(int) * indices.size(),
+                 static_cast<GLsizeiptr>(sizeof(int) * indices.size()),
                  (const void*)indices.data(),
                  draw_usage);
 
@@ -1263,8 +1265,11 @@ void RenderInterface_GL3::RenderGeometry(Rml::CompiledGeometryHandle handle,
     }
 
     glBindVertexArray(geometry->vao);
-    Luminumbra::Rendering::AttributedGl::Submit(
-        glDrawElements, GL_TRIANGLES, geometry->draw_count, GL_UNSIGNED_INT, nullptr);
+    Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
+                                                GLenum{GL_TRIANGLES},
+                                                geometry->draw_count,
+                                                GLenum{GL_UNSIGNED_INT},
+                                                nullptr);
 
     glBindVertexArray(0);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -1494,16 +1499,17 @@ static void SetBlurWeights(GLint weights_location, float sigma) {
     Weights weights{};
     float normalization = 0.0f;
     for (int i = 0; i < num_weights; i++) {
+        float& weight = weights[static_cast<std::size_t>(i)];
         if (Rml::Math::Absolute(sigma) < 0.1f)
-            weights[i] = float(i == 0);
+            weight = float(i == 0);
         else
-            weights[i] = Rml::Math::Exp(-float(i * i) / (2.0f * sigma * sigma)) /
-                         (Rml::Math::SquareRoot(2.f * Rml::Math::RMLUI_PI) * sigma);
+            weight = Rml::Math::Exp(-float(i * i) / (2.0f * sigma * sigma)) /
+                     (Rml::Math::SquareRoot(2.f * Rml::Math::RMLUI_PI) * sigma);
 
-        normalization += (i == 0 ? 1.f : 2.0f) * weights[i];
+        normalization += (i == 0 ? 1.f : 2.0f) * weight;
     }
     for (int i = 0; i < num_weights; i++)
-        weights[i] /= normalization;
+        weights[static_cast<std::size_t>(i)] /= normalization;
 
     kernels.store(key, weights);
     glUniform1fv(weights_location, num_weights, weights.data());
@@ -1808,9 +1814,10 @@ Rml::CompiledShaderHandle RenderInterface_GL3::CompileShader(const Rml::String& 
         const Rml::ColorStopList& color_stop_list = it->second.GetReference<Rml::ColorStopList>();
         const int num_stops = Rml::Math::Min((int)color_stop_list.size(), MAX_NUM_STOPS);
 
-        shader.stop_positions.resize(num_stops);
-        shader.stop_colors.resize(num_stops);
-        for (int i = 0; i < num_stops; i++) {
+        const std::size_t num_stop_slots = static_cast<std::size_t>(num_stops);
+        shader.stop_positions.resize(num_stop_slots);
+        shader.stop_colors.resize(num_stop_slots);
+        for (std::size_t i = 0; i < num_stop_slots; i++) {
             const Rml::ColorStop& stop = color_stop_list[i];
             RMLUI_ASSERT(stop.position.unit == Rml::Unit::NUMBER);
             shader.stop_positions[i] = stop.position.number;
@@ -1892,8 +1899,11 @@ void RenderInterface_GL3::RenderShader(Rml::CompiledShaderHandle shader_handle,
 
             SubmitTransformUniform(translation);
             glBindVertexArray(geometry.vao);
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glDrawElements, GL_TRIANGLES, geometry.draw_count, GL_UNSIGNED_INT, nullptr);
+            Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
+                                                        GLenum{GL_TRIANGLES},
+                                                        geometry.draw_count,
+                                                        GLenum{GL_UNSIGNED_INT},
+                                                        nullptr);
             glBindVertexArray(0);
         } break;
         case CompiledShaderType::Creation: {
@@ -1907,8 +1917,11 @@ void RenderInterface_GL3::RenderShader(Rml::CompiledShaderHandle shader_handle,
 
             SubmitTransformUniform(translation);
             glBindVertexArray(geometry.vao);
-            Luminumbra::Rendering::AttributedGl::Submit(
-                glDrawElements, GL_TRIANGLES, geometry.draw_count, GL_UNSIGNED_INT, nullptr);
+            Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
+                                                        GLenum{GL_TRIANGLES},
+                                                        geometry.draw_count,
+                                                        GLenum{GL_UNSIGNED_INT},
+                                                        nullptr);
             glBindVertexArray(0);
         } break;
         case CompiledShaderType::Invalid: {
@@ -2279,7 +2292,7 @@ Rml::LayerHandle RenderInterface_GL3::RenderLayerStack::PushLayer() {
         layer_framebuffers.push_back(0);
     }
 
-    Gfx::FramebufferData& fb = fb_layers[layers_size];
+    Gfx::FramebufferData& fb = fb_layers[static_cast<std::size_t>(layers_size)];
     if (!fb.IsValid()) {
         if (Gfx::CreateFramebuffer(fb,
                                    width,
@@ -2293,8 +2306,10 @@ Rml::LayerHandle RenderInterface_GL3::RenderLayerStack::PushLayer() {
     }
 
     // Cache the nearest lower usable target so binding a failed layer stays constant time.
-    layer_framebuffers[layers_size] =
-        fb.IsValid() ? fb.framebuffer : (layers_size > 0 ? layer_framebuffers[layers_size - 1] : 0);
+    layer_framebuffers[static_cast<std::size_t>(layers_size)] =
+        fb.IsValid()
+            ? fb.framebuffer
+            : (layers_size > 0 ? layer_framebuffers[static_cast<std::size_t>(layers_size - 1)] : 0);
 
     layers_size += 1;
     return GetTopLayerHandle();
@@ -2325,7 +2340,7 @@ bool RenderInterface_GL3::RenderLayerStack::IsLayerUsable(Rml::LayerHandle layer
 }
 
 bool RenderInterface_GL3::RenderLayerStack::HasUnusableTopLayer() const {
-    return layers_size > 0 && !fb_layers[layers_size - 1].IsValid();
+    return layers_size > 0 && !fb_layers[static_cast<std::size_t>(layers_size - 1)].IsValid();
 }
 
 unsigned int
@@ -2390,7 +2405,7 @@ void RenderInterface_GL3::RenderLayerStack::DestroyFramebuffers() {
 const Gfx::FramebufferData&
 RenderInterface_GL3::RenderLayerStack::EnsureFramebufferPostprocess(int index) {
     RMLUI_ASSERT(index < (int)fb_postprocess.size())
-    Gfx::FramebufferData& fb = fb_postprocess[index];
+    Gfx::FramebufferData& fb = fb_postprocess[static_cast<std::size_t>(index)];
     if (!fb.IsValid() &&
         !Gfx::CreateFramebuffer(fb, width, height, 0, Gfx::FramebufferAttachment::None, 0)) {
         return fb;
