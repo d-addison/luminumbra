@@ -608,7 +608,7 @@ idempotent:
    setting VERSION to `X.Y.Z-rc.N`) and opens a pull request to `main` with auto-merge.
    `N` is one more than the highest existing `vX.Y.Z-rc.*` tag, or than the RC already on
    `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
-   is deliberately CI only (`release_cut.py devel-ready`): a required check that was skipped,
+   uses `release_cut.py devel-ready`: a required check that was skipped,
    neutral, missing or still running is not ready, while a skipped check the ruleset does
    not require does not block. Ruleset `integration_id` and classic `checks[].app_id`
    bindings require a successful check run from that exact App; commit statuses have no
@@ -618,8 +618,13 @@ idempotent:
    never listed by hand): it has no check run on a push commit, so it may be absent, but when it
    is present it must succeed. The gate record and the native verdicts name the RC version
    and are committed on `main` afterwards.
+   Promotion also requires self-hosted MSVC and UCRT64 proof for the head or a devel
+   ancestor within three days, plus hosted `windows-2025` MSVC compilation at the
+   exact head. See [Daily Windows](../../docs/windows-daily-runner.md) for evidence
+   binding and candidate selection. Missing or unreadable API evidence fails closed.
 2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
-   exist, the milestone is empty, and both `release-gates` and `native-evidence` pass for
+   exist, the milestone is empty, and `release-gates`, `native-evidence` and
+   `windows-hosted` pass for
    the `main` head. The validator runs for the candidate version in `main`'s `VERSION`
    (`X.Y.Z-rc.N`) in a checkout of exactly the `main` head: the committed record
    `docs/release-gates/vX.Y.Z-rc.N.json` and the verdicts in
@@ -631,7 +636,7 @@ idempotent:
    publishes it as a prerelease.
 3. `FINALIZE` (decided on `main`): `main` is at `X.Y.Z-rc.N`, `vX.Y.Z-rc.N` points at
    exactly the `main` head, that release is published (not a draft), the milestone is still
-   empty and both gates still pass at the head. Devel's VERSION must be readable and
+   empty and all three gates still pass at the head. Devel's VERSION must be readable and
    valid, and whether its head is already in `main` must be known. If that head is
    absent from `main` and its VERSION core equals `X.Y.Z`, finalization returns NOOP
    and waits for re-promotion as `rc.N+1`. A later devel core does not block finalization.
@@ -640,7 +645,7 @@ idempotent:
    record `docs/release-gates/vX.Y.Z.json` and verdicts, committed on `main` after that
    pull request lands, as in step 2.
 4. `CUT-FINAL` (decided on `main`): `main` is at `X.Y.Z`, `vX.Y.Z` does not exist, the
-   milestone is empty and both gates pass at the head. The tag is cut at the `main` head
+   milestone is empty and all three gates pass at the head. The tag is cut at the `main` head
    and published as the latest release.
 5. `BUMP-DEVEL` (decided on `devel`): once `vX.Y.Z` exists, the job pushes
    `release/vN-dev` (a merge of `main`, then one signed commit setting VERSION to the next

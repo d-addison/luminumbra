@@ -65,6 +65,7 @@ jobs:
       checks: read
       statuses: read
       attestations: read
+      actions: read
     outputs:
       action: ${{ steps.decide.outputs.action }}
       tag: ${{ steps.decide.outputs.tag }}
@@ -116,6 +117,13 @@ jobs:
             version=$(tr -d '\r' < version.txt)
             release_gate=fail
             native_gate=fail
+            # Capture one explicit UTC decision time. API failure leaves both
+            # Windows gates red; no stale file can qualify this branch.
+            windows_gates='{"windows-self-hosted":"fail","windows-hosted":"fail"}'
+            if captured=$(python3 -I -B tools/release/release_cut.py windows-ready \
+                 --repository "$GITHUB_REPOSITORY" --head "$head" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"); then
+              windows_gates=$captured
+            fi
             if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev|-rc\.[1-9][0-9]*)?$ ]]; then
               if test "$branch" = main; then
                 # Only main is qualified for tagging: the validator needs a checkout of
@@ -185,7 +193,8 @@ jobs:
               if test "$pulls" = 0; then echo "$name" >> resumable.txt; fi
             done < branches.txt
             jq -n --arg head "$head" --arg release "$release_gate" --arg native "$native_gate" \
-              '{commit:$head,results:{"release-gates":$release,"native-evidence":$native}}' > gates.json
+              --argjson windows "$windows_gates" \
+              '{commit:$head,results:({"release-gates":$release,"native-evidence":$native} + $windows)}' > gates.json
             python3 -I -B tools/release/release_cut.py decide --branch "$branch" --head "$head" \
               --version-file version.txt --milestones milestones.json --gates gates.json --tags tags.txt \
               --main-version-file main-version.txt --branches branches.txt --open-prs open-prs.json \

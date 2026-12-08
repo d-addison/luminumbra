@@ -1241,12 +1241,29 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(build, "uses", 4), "./.github/workflows/windows-build.yml")
         self.assertEqual(value(build, "runner", 6), '\'["self-hosted", "windows", "x64", "lum-windows"]\'')
         self.assertEqual(value(report, "runs-on", 4), "[self-hosted, windows, x64, lum-windows]")
-        self.assertEqual(value(report, "needs", 4), "build")
+        self.assertEqual(value(report, "needs", 4), "[build, hosted-msvc]")
         self.assertEqual(value(report, "issues", 6), "write")
         self.assertEqual(value(report, "actions", 6), "read")
         self.assertEqual(value(report, "GH_TOKEN", 10), "${{ github.token }}")
         self.assertEqual(value(report, "BUILD_RESULT", 10), "${{ needs.build.result }}")
         self.assertIn("windows_daily_report.py", report)
+        hosted = jobs(daily)["hosted-msvc"]
+        self.assertEqual(value(hosted, "runs-on", 4), "windows-2025")
+        self.assertIsNone(value(hosted, "needs", 4))
+        self.assertEqual(value(hosted, "name", 4), "Windows / Hosted MSVC compile")
+        self.assertIn("github.event_name == 'schedule' && 'devel'", hosted)
+        self.assertIn("github.event.pull_request.head.sha", hosted)
+        self.assertIn('cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl', hosted)
+        self.assertIn("cmake --build --preset release --parallel 4", hosted)
+        self.assertNotIn("ctest", hosted.lower())
+        self.assertIn("$env:VCToolsVersion", hosted)
+        self.assertIn("$($compiler.VersionInfo.FileVersion)", hosted)
+        self.assertIn(">> $env:GITHUB_STEP_SUMMARY", hosted)
+        self.assertIn("hosted-msvc-compile-${{ steps.compile.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}", hosted)
+        publish = steps(hosted)[-1]
+        self.assertIsNone(value(publish, "if", 8))  # Success only, never always().
+        self.assertIsNone(value(publish, "continue-on-error", 8))
+        self.assertIn("if-no-files-found: error", publish)
         # The token-bearing reporter comes from the workflow's own ref, never the tested candidate.
         self.assertEqual(value(report, "ref", 10), "${{ github.sha }}")
         self.assertEqual(value(report, "persist-credentials", 10), "false")
@@ -5708,7 +5725,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "c2fc3ab24b60083ea70f25d7cc7c3c2012d22d076c11745d2f222ac2d78baee9")
+                         "872a12525b87430e793317fc4c2282990d14e3ad9e358d957b84cc6c58dfd5a2")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
