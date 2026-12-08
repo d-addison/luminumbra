@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from capture_identity import source_dirty
 from fixture_paths import open_regular
 from resolved_fixture import resolved_fixture_hash
 
@@ -161,11 +162,11 @@ def unique_object(pairs):
 
 def measurement_identity(root, binary):
     # Generated reports from concurrent tests are not measurement inputs. Bind
-    # tracked source state, executable bytes and resolved runtime content instead.
+    # source state, executable bytes and resolved runtime content instead.
     return {"revision": subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
-            "source_dirty": bool(subprocess.check_output(
-                ["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, text=True)),
+            "source_dirty": source_dirty(
+                lambda *options: subprocess.check_output(["git", *options], cwd=root, text=True)),
             "binary_sha256": file_digest(binary),
             "fixture_hash": resolved_fixture_hash(root), "recipe": RECIPE}
 

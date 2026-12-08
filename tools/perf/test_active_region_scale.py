@@ -153,8 +153,8 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
             def git(command, **options):
                 if command[1] == "rev-parse":
                     return "a" * 40
-                return (" M source.cpp\n" if tracked else "") + (
-                    "?? generated-report.json\n" if generated and "--untracked-files=no" not in command else "")
+                return (" M source.cpp\0" if tracked else "") + (
+                    "?? generated-report.json\0" if generated and "--untracked-files=no" not in command else "")
 
             with mock.patch.object(scale.subprocess, "check_output", side_effect=git), \
                     mock.patch.object(scale, "resolved_fixture_hash", return_value="c" * 64) as content:

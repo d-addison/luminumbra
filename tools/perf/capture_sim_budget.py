@@ -13,8 +13,9 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+from capture_identity import source_dirty
 from fixture_hash import fixture_hash
-from fixture_paths import read_text, resolve_reference
+from fixture_paths import open_regular, read_text, resolve_reference
 from resolved_fixture import PRESETS, resolved_fixture_hash as capture_fixture_hash
 
 
@@ -176,6 +177,15 @@ def positive_int(value: str) -> int:
     return parsed
 
 
+def binary_sha256(binary: Path) -> str:
+    digest = hashlib.sha256()
+    with open_regular(binary.parent, binary) as stream:
+        # One MiB per read; hash the stream from this same open descriptor.
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -206,15 +216,13 @@ def main() -> int:
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Capture refused: {exc}\n")
     evidence.mkdir(parents=True)
-    binary_digest = hashlib.sha256()
-    with binary.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            binary_digest.update(chunk)
+    binary_digest = binary_sha256(binary)
     manifest = {
         "schema": "luminumbra.sim_budget_capture.v1",
         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
-        "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, text=True)),
-        "binary_sha256": binary_digest.hexdigest(),
+        "source_dirty": source_dirty(
+            lambda *options: subprocess.check_output(["git", *options], cwd=root, text=True)),
+        "binary_sha256": binary_digest,
         "fixture_hash": input_hash,
         "preset_hash": preset_hash,
         "seed": args.seed, "ticks": args.ticks, "surface_radius": args.radius,
@@ -251,6 +259,8 @@ def main() -> int:
                                          reference_root=resolve_reference(root, "data"))
         if (final_input_hash, final_preset_hash) != (input_hash, preset_hash):
             raise ValueError("fixture hashes changed during capture")
+        if binary_sha256(binary) != binary_digest:
+            raise ValueError("executable digest changed during capture")
         (evidence / "capture.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Capture refused: {exc}; incomplete evidence retained in {evidence}\n")

@@ -210,6 +210,7 @@ PYTHON_MODULES = {
     "tools/perf/storm_reload_evidence.py",
     "tools/perf/far_budget.py", "tools/perf/run_far_budget.py",
     "tools/perf/fixture_paths.py",
+    "tools/perf/capture_identity.py",
     "tools/perf/regional_admission_report.py",
     "tools/perf/far_world_report.py",
     "tools/gates/far_ladder_oracle.py",
