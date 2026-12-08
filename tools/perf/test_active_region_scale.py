@@ -14,6 +14,7 @@ import subprocess
 import re
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -241,8 +242,14 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
             completed = SimpleNamespace(stdout=json.dumps(sample()) + "\r\n")
             with mock.patch.object(scale, "measurement_identity", return_value=identity()), \
                     mock.patch.object(scale.subprocess, "run", return_value=completed) as launch:
-                report = scale.capture(root / "bench", root / "source", evidence, [8], 4, 2)
+                steps = []
+                report = scale.capture(root / "bench", root / "source", evidence, [8], 4, 2,
+                                       lambda step, seconds: steps.append(step))
             self.assertEqual(launch.call_count, 2)
+            # Every step reports as it ends, so a timed-out capture shows where it stalled.
+            saves = "first=2ms unchanged=2ms sparse_edit=2ms"
+            self.assertEqual(steps, ["identity", f"launch records=8 repeat=0 {saves}",
+                                     f"launch records=8 repeat=1 {saves}", "final identity"])
             self.assertEqual(launch.call_args.args[0],
                              [str(root / "bench"), "--root", str(root / "source"), "--work-dir",
                               str(evidence / "fixture-8-1"), "--records", "8", "--chunks", "4"])
@@ -327,7 +334,9 @@ def benchmark_capture(binary, records=None):
     with tempfile.TemporaryDirectory() as temporary:
         evidence = Path(temporary) / "evidence"
         sizes = [records] if records is not None else [1, 8]
-        report = scale.capture(binary.resolve(), root, evidence, sizes, 1, 2)
+        # Print each step as it ends, so a CTest timeout still shows where the time went.
+        report = scale.capture(binary.resolve(), root, evidence, sizes, 1, 2,
+                               lambda step, seconds: print(f"{step}: {seconds:.2f}s", flush=True))
         case = unittest.TestCase()
         case.assertEqual(json.loads((evidence / "report.json").read_text(encoding="utf-8")), report)
         case.assertEqual(len(report["summaries"]), len(sizes) * (len(scale.SCHEDULER) + len(scale.SAVES)))
@@ -337,6 +346,8 @@ def benchmark_capture(binary, records=None):
                 scale.validate_sample(run["sample"], records, 1)
                 case.assertEqual(run["identity"], report["identity"])
                 case.assertTrue((evidence / f"fixture-{records}-{repeat}").is_dir())
+        cleanup = time.monotonic()
+    print(f"cleanup: {time.monotonic() - cleanup:.2f}s", flush=True)
 
 
 if __name__ == "__main__":

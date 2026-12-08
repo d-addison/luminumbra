@@ -141,11 +141,21 @@ std::vector<const std::shared_mutex*>& HeldPublicationMutexes() {
 using detail::DurabilityCounters;
 
 void reset_durability_counts_for_testing() {
-    DurabilityCounters() = {};
+    auto& counts = DurabilityCounters();
+    counts.journal_appends = 0;
+    counts.directory_flushes = 0;
+    counts.file_flushes = 0;
+    counts.journal_file_flushes = 0;
+    counts.write_through_moves = 0;
 }
 
 DurabilityCounts read_durability_counts_for_testing() {
-    return DurabilityCounters();
+    const auto& counts = DurabilityCounters();
+    return {.journal_appends = counts.journal_appends.load(),
+            .directory_flushes = counts.directory_flushes.load(),
+            .file_flushes = counts.file_flushes.load(),
+            .journal_file_flushes = counts.journal_file_flushes.load(),
+            .write_through_moves = counts.write_through_moves.load()};
 }
 
 namespace detail {
