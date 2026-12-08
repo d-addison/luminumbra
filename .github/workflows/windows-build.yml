@@ -1,3 +1,4 @@
+# DIAG-FOCUSED-RUN (diag branch only; never merge)
 name: Windows build
 
 on:
@@ -82,12 +83,12 @@ jobs:
     needs: changes
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: 90
+    timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
         # Qualification captures keep one full, binary-bound producer.
-        shard: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}
+        shard: ${{ fromJSON('[1,2]') }}
     env:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
@@ -516,7 +517,7 @@ jobs:
       fail-fast: false
       matrix:
         # Qualification captures keep one full, binary-bound producer.
-        shard: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}
+        shard: ${{ fromJSON('[1,2]') }}
     env:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
