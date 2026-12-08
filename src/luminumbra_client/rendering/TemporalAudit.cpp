@@ -56,7 +56,9 @@ bool PayloadName(std::string_view name, std::size_t frame_index) {
 std::string ReadPayload(const Filesystem::VerifiedFileInput& directory,
                         const std::string& filename,
                         std::uint64_t remaining) {
-    Filesystem::VerifiedFileInput input(directory.resolved_path() / filename);
+    // The leaf is opened relative to the bound directory handle, never by re-resolving
+    // the directory's pathname, and is refused if it is a link or not a regular file.
+    Filesystem::VerifiedFileInput input(directory, std::filesystem::path(filename));
     if (!Filesystem::PathSpellingEqual(input.resolved_path(),
                                        directory.resolved_path() / filename) ||
         input.resolved_path().filename() != std::filesystem::path(filename)) {
@@ -514,24 +516,27 @@ bool TemporalAuditSequence::acknowledgeCaptureFiles(std::uint64_t actual_tick,
             return false;
         }
     }
-    const Filesystem::VerifiedFileInput parent(directory,
-                                               Filesystem::VerifiedFileInput::Kind::Directory);
-    if (!payload_directory_.empty() &&
-        !Filesystem::PathSpellingEqual(parent.resolved_path(), payload_directory_)) {
+    auto current = std::make_shared<const Filesystem::VerifiedFileInput>(
+        directory, Filesystem::VerifiedFileInput::Kind::Directory);
+    if (payload_directory_ && payload_directory_->identity() != current->identity()) {
+        // A different directory object now answers to the path: never read from it.
         fail("sequence capture directory changed");
         return false;
     }
+    // Read through the retained handle once bound. The freshly opened handle only
+    // proves that the caller's path still names that same object.
+    const auto& bound = payload_directory_ ? payload_directory_ : current;
     std::vector<Payload> captured;
     captured.reserve(filenames.size());
     std::uint64_t total = 0;
     for (const auto& filename : filenames) {
-        const auto bytes = ReadPayload(parent, filename, pending_->byte_limit - total);
+        const auto bytes = ReadPayload(*bound, filename, pending_->byte_limit - total);
         captured.push_back({.path = filename, .sha256 = Sha256(bytes), .bytes = bytes.size()});
         total += bytes.size();
     }
     if (payloads_.empty()) {
         payloads_.reserve(plan_.frames.size());
-        payload_directory_ = parent.resolved_path();
+        payload_directory_ = current;
     }
     payloads_.push_back(std::move(captured));
     acknowledge(actual_tick, true, true, total);
@@ -620,7 +625,7 @@ bool TemporalAuditSequence::publishCompletionManifest(const std::filesystem::pat
         path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
     const Filesystem::VerifiedFileInput parent(parent_path,
                                                Filesystem::VerifiedFileInput::Kind::Directory);
-    if (!Filesystem::PathSpellingEqual(parent.resolved_path(), payload_directory_)) {
+    if (!payload_directory_ || parent.identity() != payload_directory_->identity()) {
         fail("sequence manifest is outside the capture directory");
         return false;
     }
@@ -628,7 +633,8 @@ bool TemporalAuditSequence::publishCompletionManifest(const std::filesystem::pat
     // A borrowed parent is never created or removed. Cleanup only retires
     // identities created by this publication.
     Persistence::CreatedWorldArtifacts publication;
-    publication.bind_existing_root(parent.resolved_path());
+    // Binding re-opens the pathname, so require the retained capture directory again.
+    publication.bind_existing_root(parent.resolved_path(), payload_directory_->identity());
     const auto destination = parent.resolved_path() / path.filename();
     publication.reserve_file(destination);
     auto temporary = destination;
