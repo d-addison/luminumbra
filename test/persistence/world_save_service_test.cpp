@@ -2349,6 +2349,35 @@ TEST(ChunkDirtyTracking, SaveDirtyChunksWritesSnapshotAndClearsFlags) {
     EXPECT_FALSE(clean_report.saved);
 }
 
+TEST(ChunkDirtyTracking, SaveWorkCountsWaterDirtyOwnerAsDirtyNotCleanSibling) {
+    const TempSaveDir save_dir("water_dirty_sibling");
+    const WorldSaveService service;
+
+    WorldStreamingState state;
+    auto voxel_dirty = AddFixtureChunk(state, IVec3(0, 0, 0), ChunkState::Ready, 1u);
+    auto water_dirty = AddFixtureChunk(state, IVec3(1, 0, 0), ChunkState::Ready, 2u);
+    auto clean = AddFixtureChunk(state, IVec3(2, 0, 0), ChunkState::Ready, 3u);
+    voxel_dirty->mark_voxel_data_dirty();
+    water_dirty->mark_water_state_dirty();
+    ASSERT_TRUE(voxel_dirty->is_voxel_data_dirty());
+    ASSERT_TRUE(water_dirty->is_water_state_dirty());
+    ASSERT_FALSE(water_dirty->is_voxel_data_dirty());
+    ASSERT_FALSE(clean->is_voxel_data_dirty());
+    ASSERT_FALSE(clean->is_water_state_dirty());
+
+    const auto before = WorldSaveService::work_counts();
+    std::vector<std::string> errors;
+    const auto report = service.save_dirty_chunks(state, save_dir.path(), &errors);
+    const auto work = WorldSaveService::work_counts() - before;
+    EXPECT_TRUE(errors.empty());
+    ASSERT_TRUE(report.saved);
+    EXPECT_EQ(report.chunks_dirty, 1u);
+    // The fresh region has no cached records, so all three owners are serialized. Only the
+    // chunk dirty in neither voxel nor water state is a clean sibling.
+    EXPECT_EQ(work.owners_serialized, 3u);
+    EXPECT_EQ(work.clean_siblings_serialized, 1u);
+}
+
 TEST(ChunkDirtyTracking, SaveDirtyChunksWithoutDirtyChunksWritesNothing) {
     const TempSaveDir save_dir("clean");
     const WorldSaveService service;
