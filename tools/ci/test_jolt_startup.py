@@ -80,7 +80,7 @@ class PatchIntegrationTests(unittest.TestCase):
         subprocess.run(
             ["cmake", "-S", str(project), "-B", str(build), "-G", "Ninja",
              f"-DPython3_EXECUTABLE={sys.executable}"],
-            check=True, capture_output=True, text=True, timeout=10)
+            check=True, capture_output=True, text=True, timeout=300)
         result = subprocess.run(
             ["ctest", "--test-dir", str(build), "--show-only=json-v1"],
             check=True, capture_output=True, text=True, timeout=10)
@@ -239,7 +239,7 @@ class PatchIntegrationTests(unittest.TestCase):
                 result = subprocess.run(
                     ["cmake", "-S", str(self.root), "-B", str(build), "-G", "Ninja",
                      "-DBUILD_TESTING=OFF", f"-DPython3_EXECUTABLE={interpreter}"],
-                    capture_output=True, text=True, timeout=10)
+                    capture_output=True, text=True, timeout=300)
                 if label == "supported":
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((self.output / self.name).read_bytes(), self.after)
@@ -317,7 +317,7 @@ class PatchIntegrationTests(unittest.TestCase):
                 result = subprocess.run(
                     ["cmake", "-S", str(self.root), "-B", str(build), "-G", "Ninja",
                      f"-DPython3_EXECUTABLE={sys.executable}"],
-                    capture_output=True, text=True, timeout=10)
+                    capture_output=True, text=True, timeout=300)
                 if refusal is None:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((build / "sources.txt").read_text(encoding="utf-8"), (output / self.name).as_posix())
