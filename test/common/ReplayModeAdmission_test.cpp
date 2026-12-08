@@ -526,6 +526,35 @@ TEST_F(ReplayModeAdmission, HeavyCliWeatherScheduleLogsSkippedOwnerComparison) {
         << logs.str();
 }
 
+// A passing comparison must still fail the run when its artifact cannot be published, and
+// must not log the artifact or the pass verdict.
+void ExpectHeavyArtifactFailureReported(const std::string& logs, int result) {
+    EXPECT_EQ(result, 1) << logs;
+    EXPECT_NE(logs.find("Failed to finish JSON artifact"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("Heavy artifact written"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("Headless server HEAVY passed"), std::string::npos) << logs;
+}
+
+TEST_F(ReplayModeAdmission, HeavyDirectoryArtifactPathReturnsFailure) {
+    ConfigureLegacyHeavyCheckpoints();
+    options.artifact_path = (root / "artifact_dir").string();
+    fs::create_directories(options.artifact_path);
+    const int result = RunHeavy(options);
+    ExpectHeavyArtifactFailureReported(logs.str(), result);
+    EXPECT_TRUE(fs::is_directory(options.artifact_path));
+    EXPECT_TRUE(fs::is_empty(options.artifact_path));
+}
+
+#ifdef __linux__
+// Unlike a directory, this device opens successfully and refuses the payload.
+TEST_F(ReplayModeAdmission, HeavyFullDeviceArtifactReturnsFailure) {
+    ConfigureLegacyHeavyCheckpoints();
+    options.artifact_path = "/dev/full";
+    const int result = RunHeavy(options);
+    ExpectHeavyArtifactFailureReported(logs.str(), result);
+}
+#endif
+
 TEST_F(ReplayModeAdmission, HeavyCliInvalidWeatherScheduleStillRefusesBeforeSave) {
     ConfigureLegacyHeavyCheckpoints();
     options.weather_schedule = std::make_shared<const Luminumbra::Systems::WeatherSchedule>();
