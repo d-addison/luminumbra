@@ -593,7 +593,7 @@ class SimBudgetNeutralityTests(unittest.TestCase):
                                     mock.patch.object(capture.subprocess, "run"), \
                                     contextlib.redirect_stdout(io.StringIO()):
                                 self.assertEqual(capture.main(), 0)
-                            identity = json.loads((evidence / "capture.json").read_text())
+                            identity = json.loads((evidence / "capture.json").read_text(encoding="utf-8"))
                         elif consumer == "scale":
                             identity = scale.measurement_identity(root, binary)
                         else:
