@@ -130,6 +130,10 @@ struct ReplayHeader {
 
 // Shared producer capture. Workload fields (rosters, anchor policy and parked
 // budget) come from the caller; effective simulation settings come from session.
+// Schedule-only headers can reconstruct only the default workload. Returns the
+// first unsupported workload setting, or an empty view for the default workload.
+[[nodiscard]] std::string_view
+UnsupportedScheduledWorkload(const world::AuthorityBootDescriptor& workload);
 [[nodiscard]] world::AuthorityBootDescriptor
 CaptureReplayBoot(const world::GameSession& session,
                   std::uint32_t seed,

@@ -94,6 +94,55 @@ class NamedFnvBasisContract(unittest.TestCase):
 
 
 class ReplaySourceContract(unittest.TestCase):
+    def assert_scheduled_workload_admission(self, recording, lockstep, stream):
+        record_preflight = recording.split("int RunRecord(", 1)[1].split(
+            "RunnerConfigFrom(options)", 1)[0]
+        lockstep_preflight = lockstep.split("int RunLockstepLoopback(", 1)[1].split(
+            "auto make_runner", 1)[0]
+        for preflight, prefix in ((record_preflight, "record"), (lockstep_preflight, "lockstep")):
+            self.assertRegex(preflight,
+                             r'if \(const auto refusal = ScheduledWorkloadRefusal\(options\);'
+                             r' !refusal.empty\(\)\)\s*\{\s*'
+                             r'LUMINUMBRA_CORE_ERROR\("' + prefix + r': \{\}", refusal\);'
+                             r'\s*return 1;\s*\}')
+        playback_preflight = recording.split("int RunReplay(", 1)[1].split(
+            "auto config = ReplayRunnerConfigFrom", 1)[0]
+        self.assertIn("ScheduledWorkloadRefusal(options, header)", playback_preflight)
+        capture = stream.split("ReplayHeader CaptureReplayHeader(", 1)[1].split(
+            "struct ReplayFinalization::State", 1)[0]
+        scheduled = capture.split("if (const auto* schedule = session.GetWeatherSchedule())", 1)[1]
+        refusal = scheduled.split("header.version = kLrec1WeatherVersion;", 1)[0]
+        self.assertIn("UnsupportedScheduledWorkload(workload)", refusal)
+        self.assertIn("!unsupported.empty()", refusal)
+        self.assertIn("throw std::invalid_argument(", refusal)
+
+    def test_scheduled_workload_refusals_precede_boot(self):
+        self.assert_scheduled_workload_admission(
+            read_source(MODES + "Replay.cpp"), read_source(MODES + "Lockstep.cpp"),
+            read_source("src/luminumbra_common/replay/ReplayStream.cpp"))
+
+    def test_scheduled_workload_contract_detects_each_missing_refusal(self):
+        sources = [read_source(MODES + "Replay.cpp"), read_source(MODES + "Lockstep.cpp"),
+                   read_source("src/luminumbra_common/replay/ReplayStream.cpp")]
+        for index, token in ((0, "ScheduledWorkloadRefusal(options)"),
+                             (0, "ScheduledWorkloadRefusal(options, header)"),
+                             (1, "ScheduledWorkloadRefusal(options)"),
+                             (2, "UnsupportedScheduledWorkload(workload)"),
+                             (2, "throw std::invalid_argument(")):
+            mutated = sources.copy()
+            # The capture also has an unrelated fresh-boot exception. Change only
+            # the scheduled branch when proving the workload throw is pinned.
+            if index == 2 and token == "throw std::invalid_argument(":
+                capture, scheduled = mutated[index].split(
+                    "if (const auto* schedule = session.GetWeatherSchedule())", 1)
+                mutated[index] = capture + "if (const auto* schedule = session.GetWeatherSchedule())" + \
+                    scheduled.replace(token, "removed(", 1)
+            else:
+                self.assertIn(token, mutated[index])
+                mutated[index] = mutated[index].replace(token, "removed", 1)
+            with self.subTest(index=index, token=token), self.assertRaises(AssertionError):
+                self.assert_scheduled_workload_admission(*mutated)
+
     def test_automatic_region_trace_uses_shared_encoder_and_pair_publication(self):
         stream = read_source("src/luminumbra_common/replay/ReplayStream.cpp")
         bounded = stream.split("bool BoundedReplayRecorder::Finalize(", 1)[1].split(

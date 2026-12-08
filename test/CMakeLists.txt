@@ -2007,6 +2007,7 @@ add_executable(world_open_refusal_test
     ../src/luminumbra_server/modes/ModeHelpers.cpp
     ../src/luminumbra_server/modes/Replay.cpp
     ../src/luminumbra_server/modes/Heavy.cpp
+    ../src/luminumbra_server/modes/Lockstep.cpp
     ../src/luminumbra_server/modes/AetherBench.cpp
     ../src/luminumbra_server/modes/WindBench.cpp
 )

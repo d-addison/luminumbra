@@ -55,6 +55,36 @@
 namespace replay = Luminumbra::Replay;
 namespace fs = std::filesystem;
 
+TEST(ReplayStreamScheduledWorkload, ReportsFirstNonDefaultWorkloadAndIgnoresIdentity) {
+    Luminumbra::world::AuthorityBootDescriptor workload;
+    EXPECT_TRUE(replay::UnsupportedScheduledWorkload(workload).empty());
+    workload.resolved_world_seed = 424242;
+    workload.system_config_identity = "identity";
+    workload.day_length_ticks = 1;
+    EXPECT_TRUE(replay::UnsupportedScheduledWorkload(workload).empty());
+    workload.avatar_count = 2;
+    workload.ecology_roster = true;
+    workload.planted_roster = true;
+    workload.moving_anchor = true;
+    workload.water_smoke = true;
+    workload.parked_bytes_limit = 0;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "avatars");
+    workload.avatar_count = 0;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "ecology roster");
+    workload.ecology_roster = false;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "planted roster");
+    workload.planted_roster = false;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "moving anchor");
+    workload.moving_anchor = false;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "water smoke");
+    workload.water_smoke = false;
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "parked bytes limit");
+    workload.parked_bytes_limit = (std::numeric_limits<std::uint64_t>::max)();
+    EXPECT_EQ(replay::UnsupportedScheduledWorkload(workload), "parked bytes limit");
+    workload.parked_bytes_limit = Luminumbra::world::AuthorityBootDescriptor{}.parked_bytes_limit;
+    EXPECT_TRUE(replay::UnsupportedScheduledWorkload(workload).empty());
+}
+
 namespace {
 
 void ExpectRefusedCropParent(const entt::registry& registry, entt::entity parent, bool perennial) {

@@ -123,6 +123,38 @@ namespace {
 namespace fs = std::filesystem;
 namespace replay = Luminumbra::Replay;
 
+std::shared_ptr<const Luminumbra::Systems::WeatherSchedule> RecordingWeatherSchedule() {
+    using Schedule = Luminumbra::Systems::WeatherSchedule;
+    using Category = Luminumbra::Systems::WeatherCategory;
+    return std::make_shared<const Schedule>(Schedule{.phases = {{0, Category::Clear, 0, 0},
+                                                                {2, Category::Rain, 65535, 65535},
+                                                                {5, Category::Clear, 0, 0}},
+                                                     .strike_tick = 3});
+}
+
+const char* SetScheduledWorkload(ServerCliOptions& options, unsigned setting) {
+    switch (setting) {
+        case 0:
+            options.avatars = 2;
+            return "avatars";
+        case 1:
+            options.ecology_roster = true;
+            return "ecology roster";
+        case 2:
+            options.planted_roster = true;
+            return "planted roster";
+        case 3:
+            options.moving = true;
+            return "moving anchor";
+        case 4:
+            options.water_smoke = true;
+            return "water smoke";
+        default:
+            options.parked_bytes_limit = 1;
+            return "parked bytes limit";
+    }
+}
+
 std::string ReadReplayModeFile(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
@@ -738,11 +770,7 @@ class ReplayModeWeatherRoundtrip : public ReplayModeAdmission,
 
 TEST_P(ReplayModeWeatherRoundtrip, ScheduledRecordPlaybackRestoresWeatherBeforeBoot) {
     using Schedule = Luminumbra::Systems::WeatherSchedule;
-    using Category = Luminumbra::Systems::WeatherCategory;
-    const Schedule schedule{.phases = {{0, Category::Clear, 0, 0},
-                                       {2, Category::Rain, 65535, 65535},
-                                       {5, Category::Clear, 0, 0}},
-                            .strike_tick = 3};
+    const auto schedule = *RecordingWeatherSchedule();
     const bool regional = GetParam();
     SCOPED_TRACE(regional);
     options.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
@@ -810,6 +838,171 @@ TEST_P(ReplayModeWeatherRoundtrip, ScheduledRecordPlaybackRestoresWeatherBeforeB
 }
 
 INSTANTIATE_TEST_SUITE_P(WeatherBackends, ReplayModeWeatherRoundtrip, testing::Bool());
+
+TEST_F(ReplayModeAdmission, ScheduledRecordWithNonDefaultWorkloadRefusesBeforeBoot) {
+    options.weather_schedule = RecordingWeatherSchedule();
+    options.ticks = 0;
+    const auto defaults = options;
+    for (unsigned setting = 0; setting < 6; ++setting) {
+        options = defaults;
+        const auto* name = SetScheduledWorkload(options, setting);
+        SCOPED_TRACE(name);
+        for (const bool retained : {false, true}) {
+            SCOPED_TRACE(retained);
+            if (retained) {
+                std::ofstream output(options.record_path, std::ios::binary);
+                output << "retained";
+                ASSERT_TRUE(output.good());
+            }
+            logs.str("");
+            logs.clear();
+            EXPECT_EQ(RunRecord(options), 1);
+            EXPECT_NE(logs.str().find("record: Scheduled weather recordings cannot record " +
+                                      std::string(name)),
+                      std::string::npos)
+                << logs.str();
+            EXPECT_FALSE(fs::exists(root / "worlds/saves"));
+            EXPECT_FALSE(fs::exists(options.record_path + ".incomplete"));
+            EXPECT_FALSE(fs::exists(options.record_path + ".regions.json"));
+            if (retained) {
+                EXPECT_EQ(ReadReplayModeFile(options.record_path), "retained");
+                ASSERT_TRUE(fs::remove(options.record_path));
+            } else {
+                EXPECT_FALSE(fs::exists(options.record_path));
+            }
+        }
+    }
+}
+
+TEST_F(ReplayModeAdmission, ScheduledWorkloadAdmissionHandlesDefaultsAndAvatarBounds) {
+    EXPECT_TRUE(ScheduledWorkloadRefusal(options).empty());
+    options.weather_schedule = RecordingWeatherSchedule();
+    EXPECT_TRUE(ScheduledWorkloadRefusal(options).empty());
+    for (const int avatars :
+         {(std::numeric_limits<int>::min)(), -1, 1025, (std::numeric_limits<int>::max)()}) {
+        SCOPED_TRACE(avatars);
+        options.avatars = avatars;
+        EXPECT_NE(ScheduledWorkloadRefusal(options).find("avatars"), std::string::npos);
+    }
+}
+
+TEST_F(ReplayModeAdmission, ScheduledPlaybackRefusesNonDefaultWorkloadBeforeBoot) {
+    options.weather_schedule = RecordingWeatherSchedule();
+    options.ticks = 0;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    const auto recorded = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recorded.has_value());
+    if (!recorded.has_value()) {
+        return;
+    }
+    options.weather_schedule.reset();
+    ASSERT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
+    const auto defaults = options;
+    for (unsigned setting = 0; setting < 6; ++setting) {
+        options = defaults;
+        const auto* name = SetScheduledWorkload(options, setting);
+        SCOPED_TRACE(name);
+        EXPECT_TRUE(ScheduledWorkloadRefusal(options).empty());
+        for (const auto version :
+             {replay::kLrec1WeatherVersion, replay::kLrec1WeatherElidedVersion}) {
+            auto header = recorded->header;
+            header.version = version;
+            EXPECT_FALSE(ReplayRunnerConfigFrom(options, header).has_value());
+            EXPECT_NE(ScheduledWorkloadRefusal(options, header).find(name), std::string::npos);
+        }
+        ExpectAdmissionRefused("replay: Cannot apply " + std::string(name));
+        EXPECT_NE(logs.str().find("a scheduled recording only reconstructs the default workload"),
+                  std::string::npos)
+            << logs.str();
+        EXPECT_TRUE(fs::is_empty(root / "worlds/saves"));
+    }
+}
+
+TEST_F(ReplayModeAdmission, ScheduledLockstepWithNonDefaultWorkloadRefusesBeforeBoot) {
+    options.weather_schedule = RecordingWeatherSchedule();
+    options.ticks = 0;
+    options.lockstep_dump_path = (root / "refused-loopback.lrec").string();
+    const auto defaults = options;
+    for (unsigned setting = 0; setting < 6; ++setting) {
+        options = defaults;
+        const auto* name = SetScheduledWorkload(options, setting);
+        SCOPED_TRACE(name);
+        for (const auto run : {&RunLockstepLoopback, &RunRecordedLockstepLoopback}) {
+            for (const bool retained : {false, true}) {
+                SCOPED_TRACE(retained);
+                if (retained) {
+                    std::ofstream output(options.lockstep_dump_path, std::ios::binary);
+                    output << "retained";
+                    ASSERT_TRUE(output.good());
+                }
+                logs.str("");
+                logs.clear();
+                EXPECT_EQ(run(options), 1);
+                EXPECT_NE(logs.str().find("lockstep: Scheduled weather recordings cannot record " +
+                                          std::string(name)),
+                          std::string::npos)
+                    << logs.str();
+                EXPECT_FALSE(fs::exists(root / "worlds/saves"));
+                EXPECT_FALSE(fs::exists(options.lockstep_dump_path + ".peer"));
+                EXPECT_FALSE(fs::exists(options.artifact_path));
+                if (retained) {
+                    EXPECT_EQ(ReadReplayModeFile(options.lockstep_dump_path), "retained");
+                    ASSERT_TRUE(fs::remove(options.lockstep_dump_path));
+                } else {
+                    EXPECT_FALSE(fs::exists(options.lockstep_dump_path));
+                }
+            }
+        }
+    }
+}
+
+TEST_F(ReplayModeAdmission, ScheduledWorkloadCaptureRefusesDirectRunnerWithAvatars) {
+    options.weather_schedule = RecordingWeatherSchedule();
+    for (const int avatars : {0, 2}) {
+        SCOPED_TRACE(avatars);
+        options.avatars = avatars;
+        Luminumbra::Server::ThrowawaySaveDirGuard cleanup;
+        Luminumbra::Server::ServerWorldRunner runner(RunnerConfigFrom(options),
+                                                     {.owner_continuation = false});
+        ASSERT_TRUE(runner.Boot());
+        cleanup.Arm(runner.Session()->GetWorldSaveDir());
+        if (avatars == 0) {
+            const auto header = runner.CaptureReplayHeader();
+            EXPECT_EQ(header.version, replay::kLrec1WeatherVersion);
+            EXPECT_FALSE(header.authority_boot.has_value());
+        } else {
+            EXPECT_THROW(static_cast<void>(runner.CaptureReplayHeader()), std::invalid_argument);
+        }
+        Luminumbra::world::AuthorityBootDescriptor changed;
+        changed.ecology_roster = true;
+        EXPECT_THROW(
+            static_cast<void>(replay::CaptureReplayHeader(*runner.Session(), 0, 0, changed)),
+            std::invalid_argument);
+    }
+}
+
+TEST_F(ReplayModeAdmission, UnscheduledRecordPlaybackRestoresNonDefaultWorkload) {
+    options.avatars = 2;
+    options.ticks = 1;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    const auto recorded = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recorded.has_value());
+    if (!recorded.has_value()) {
+        return;
+    }
+    EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
+    ASSERT_TRUE(recorded->header.authority_boot.has_value());
+    if (!recorded->header.authority_boot.has_value()) {
+        return;
+    }
+    EXPECT_EQ(recorded->header.authority_boot->avatar_count, 2u);
+    options.avatars = 0;
+    ASSERT_EQ(RunReplay(options), 0) << logs.str();
+    const auto artifact = Artifact();
+    EXPECT_EQ(artifact.at("passed"), true);
+    EXPECT_EQ(artifact.at("start_world_hash_match"), true);
+    EXPECT_EQ(artifact.at("end_hash_match"), true);
+}
 
 TEST_F(ReplayModeAdmission, InvalidRecordingSchedulePreservesOutputAndDoesNotCreateWorld) {
     {
@@ -1170,7 +1363,7 @@ TEST_P(ReplayShippingProducerBoot, ShippingLoopbackAutomaticallyCapturesTheCliBo
     }
     options.ticks = 30;
     options.seed = "replay-seed";
-    options.avatars = 1;
+    options.avatars = scheduled ? 0 : 1;
     options.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
         R"({"sim":{"active_regions":{"enabled":false}}})");
     ASSERT_EQ(RunRecord(options), 0) << logs.str();
