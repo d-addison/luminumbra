@@ -166,7 +166,7 @@ void gpu_queries() {
     require(!failedSegment.at(0).passSum);
     failedSegments.shutdown();
 
-    for (int malformed = 0; malformed < 5; ++malformed) {
+    for (int malformed = 0; malformed < 6; ++malformed) {
         SampleRing refusedSegment(1);
         const auto firstQuery = state->nextId + 1;
         GpuQueryRing<FakeQueries> refusedSegments(refusedSegment, FakeQueries{state});
@@ -187,11 +187,25 @@ void gpu_queries() {
             state->timestamps.at(firstQuery + 4) = 0;
             state->timestamps.at(firstQuery + 5) = 0;
         }
+        if (malformed == 5) {
+            // An end followed by a begin at the same timestamp is still invalid ordering.
+            refusedSegments.checkpoint_passes();
+            refusedSegments.end_pass(1);
+            state->timestamps.at(firstQuery + 5) = state->clock + 1000000;
+            refusedSegments.begin_pass(1);
+        }
         refusedSegments.checkpoint_passes();
         refusedSegments.end_frame();
         refusedSegments.drain();
-        require(refusedSegment.at(0).issued[1] && !refusedSegment.at(0).passes[1]);
-        require(!refusedSegment.at(0).passSum);
+        require(refusedSegment.at(0).issued[1]);
+        if (malformed == 3) {
+            // A checkpoint's equal nonzero pair is valid once its frame advances.
+            require(refusedSegment.at(0).passes[1] == 0.0);
+            require(refusedSegment.at(0).passSum == 0.0);
+        } else {
+            require(!refusedSegment.at(0).passes[1]);
+            require(!refusedSegment.at(0).passSum);
+        }
         refusedSegments.shutdown();
     }
 
@@ -893,9 +907,9 @@ struct FakeTimestampState {
     bool ready = true;
     bool frozen_clock = false;
     int calls = 0, creates = 0, stamps = 0, reads = 0, invalid_reads = 0, destroys = 0;
-    // The production ring allocates exactly four sets of 43 query names.
-    std::array<std::uint64_t, 1 + kGpuPassTimingFrameRing * (1 + 2 * kPassCount)> timestamps{};
-    std::array<bool, 1 + kGpuPassTimingFrameRing * (1 + 2 * kPassCount)> unavailable{};
+    // Enough bounded storage for the eight-frame benchmark ring and four-frame CSV ring.
+    std::array<std::uint64_t, 1 + 8 * (2 + 2 * kPassCount)> timestamps{};
+    std::array<bool, 1 + 8 * (2 + 2 * kPassCount)> unavailable{};
 };
 
 struct FakeTimestamps {
@@ -1479,7 +1493,7 @@ TEST(GpuPassTiming, NotReadySamplesReportUnavailableNeverZero) {
         EXPECT_EQ(cells[3], "unavailable");
         EXPECT_NE(cells[3], "0.0000");
         EXPECT_EQ(cells[4], "3.0000");
-        EXPECT_EQ(state->reads, 2);
+        EXPECT_EQ(state->reads, 4); // Two pass endpoints plus the independent frame pair.
         EXPECT_EQ(state->invalid_reads, 0);
     }
 }
@@ -1569,16 +1583,145 @@ TEST(GpuPassTiming, RingRejectsOutOfWidthResultsAndInvalidWidths) {
 }
 
 TEST(GpuPassTiming, NonAdvancingTimestampsReportUnavailableNeverZero) {
+    for (const std::uint64_t clock : {std::uint64_t{0}, std::uint64_t{42}}) {
+        auto state = std::make_shared<FakeTimestampState>();
+        state->clock = clock;
+        state->frozen_clock = true;
+        GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+        ring.initialize(true);
+        ring.begin_frame(1);
+        ring.begin_pass(0);
+        ring.end_pass(0);
+        ring.end_frame();
+        GpuPassTimingFrame frame;
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_TRUE(frame.issued[0]);
+        EXPECT_FALSE(frame.ms[0].has_value());
+        EXPECT_EQ(timing_cells(frame)[3], "unavailable");
+        EXPECT_NE(timing_cells(frame)[3], "0.0000");
+    }
+}
+
+// The benchmark detector also checks checkpointed segments before frame completion.
+TEST(GpuPassTiming, AdvancingFramePublishesEqualPassAndNonNullSum) {
+    for (const bool checkpoint : {false, true}) {
+        for (const unsigned bits : {30u, 32u, 64u}) {
+            auto state = std::make_shared<FakeTimestampState>();
+            state->clock = (std::uint64_t{1} << 30) - 3;
+            SampleRing samples(1);
+            GpuQueryRing<FakeCounterTimestamps> ring(samples,
+                                                     FakeCounterTimestamps{{state}, bits, true});
+            ring.initialize();
+            samples.append(7);
+            ring.begin_frame(7);
+            state->frozen_clock = true;
+            ring.begin_pass(1);
+            ring.end_pass(1);
+            if (checkpoint)
+                ring.checkpoint_passes();
+            // Cross a narrow counter wrap; proof belongs to this frame, not another pass.
+            state->clock += 10;
+            state->frozen_clock = false;
+            ring.end_frame();
+            ring.drain();
+            const auto& sample = samples.at(7);
+            ASSERT_TRUE(sample.gpu.has_value());
+            EXPECT_GT(sample.gpu.value_or(-1.0), 0.0);
+            ASSERT_TRUE(sample.passes[1].has_value());
+            EXPECT_DOUBLE_EQ(sample.passes[1].value_or(-1.0), 0.0);
+            ASSERT_TRUE(sample.passSum.has_value());
+            EXPECT_DOUBLE_EQ(sample.passSum.value_or(-1.0), 0.0);
+            ring.shutdown();
+        }
+    }
+}
+
+TEST(GpuPassTiming, FrozenFrameKeepsEqualPassAndSumUnavailable) {
+    for (const bool checkpoint : {false, true}) {
+        for (const std::uint64_t clock : {std::uint64_t{0}, std::uint64_t{42}}) {
+            auto state = std::make_shared<FakeTimestampState>();
+            state->clock = clock;
+            state->frozen_clock = true;
+            SampleRing samples(1);
+            GpuQueryRing<FakeTimestamps> ring(samples, FakeTimestamps{state});
+            ring.initialize();
+            samples.append(0);
+            ring.begin_frame(0);
+            ring.begin_pass(1);
+            ring.end_pass(1);
+            if (checkpoint)
+                ring.checkpoint_passes();
+            ring.end_frame();
+            ring.drain();
+            EXPECT_FALSE(samples.at(0).gpu.has_value());
+            EXPECT_FALSE(samples.at(0).passes[1].has_value());
+            EXPECT_FALSE(samples.at(0).passSum.has_value());
+            ring.shutdown();
+        }
+    }
+}
+
+TEST(GpuPassTiming, EqualCsvPassRequiresReadableAdvancingFrame) {
+    for (const unsigned bits : {0u, 30u, 64u, 65u}) {
+        // Unknown/invalid width, zero endpoints, reversed frame, out-of-width endpoints,
+        // and unreadable frame proof must never authorize a zero pass sample.
+        for (int failure = 0; failure < 7; ++failure) {
+            auto state = std::make_shared<FakeTimestampState>();
+            state->clock = 42;
+            GpuPassTimingRing<FakeCounterTimestamps> ring(
+                FakeCounterTimestamps{{state}, bits, false});
+            ring.initialize(true);
+            ring.begin_frame(1);
+            state->frozen_clock = true;
+            if (failure == 1)
+                state->clock = 0;
+            else if (failure == 2)
+                state->clock = std::uint64_t{1} << 63;
+            ring.begin_pass(0);
+            ring.end_pass(0);
+            if (failure == 3)
+                state->clock = 1; // Reversed at 64 bits; wrap remains legitimate at narrow widths.
+            else if (failure != 4)
+                state->clock = 50;
+            if (failure == 5)
+                state->unavailable[2 + 2 * kPassCount] = true;
+            if (failure == 6)
+                state->unavailable[1] = true; // End sentinel not ready: retain pending frame.
+            ring.end_frame();
+            GpuPassTimingFrame frame;
+            if (failure == 6) {
+                EXPECT_FALSE(ring.pop(frame));
+                EXPECT_EQ(state->reads, 0);
+                ring.finish_presentations();
+                ASSERT_TRUE(ring.pop(frame));
+                EXPECT_EQ(frame.status, GpuPassTimingStatus::Dropped);
+            } else {
+                ASSERT_TRUE(ring.pop(frame));
+                const bool valid =
+                    (bits == 30 || bits == 64) &&
+                    (failure == 0 || (failure == 2 && bits == 64) || (failure == 3 && bits == 30));
+                EXPECT_EQ(frame.ms[0].has_value(), valid);
+                if (valid) {
+                    EXPECT_DOUBLE_EQ(frame.ms[0].value_or(-1.0), 0.0);
+                }
+            }
+            EXPECT_EQ(state->invalid_reads, 0);
+        }
+    }
+}
+
+TEST(GpuPassTiming, AdvancingFrameKeepsZeroPairsUnavailableAndPublishesOtherPasses) {
     auto state = std::make_shared<FakeTimestampState>();
     GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
     ring.initialize(true);
     ring.begin_frame(1);
     state->frozen_clock = true;
+    state->clock = 0;
     ring.begin_pass(0);
-    ring.end_pass(0); // Both zero.
+    ring.end_pass(0);
     state->clock = 42;
     ring.begin_pass(1);
-    ring.end_pass(1); // Equal nonzero timestamps.
+    ring.end_pass(1);
     state->frozen_clock = false;
     ring.begin_pass(2);
     state->clock += 1499999;
@@ -1586,15 +1729,14 @@ TEST(GpuPassTiming, NonAdvancingTimestampsReportUnavailableNeverZero) {
     ring.end_frame();
     GpuPassTimingFrame frame;
     ASSERT_TRUE(ring.pop(frame));
-    const auto cells = timing_cells(frame);
-    for (const std::size_t pass : {std::size_t{0}, std::size_t{1}}) {
-        EXPECT_TRUE(frame.issued[pass]);
-        EXPECT_FALSE(frame.ms[pass].has_value());
-        EXPECT_EQ(cells[3 + pass], "unavailable");
-        EXPECT_NE(cells[3 + pass], "0.0000");
-    }
+    EXPECT_FALSE(frame.ms[0].has_value());
+    ASSERT_TRUE(frame.ms[1].has_value());
+    EXPECT_DOUBLE_EQ(frame.ms[1].value_or(-1.0), 0.0);
     ASSERT_TRUE(frame.ms[2].has_value());
     EXPECT_DOUBLE_EQ(frame.ms[2].value_or(-1.0), 1.5);
+    const auto cells = timing_cells(frame);
+    EXPECT_EQ(cells[3], "unavailable");
+    EXPECT_EQ(cells[4], "0.0000");
     EXPECT_EQ(cells[5], "1.5000");
 }
 
@@ -1750,7 +1892,7 @@ TEST(GpuPassTiming, RepeatedPassIsUnavailable) {
         EXPECT_FALSE(frame.ms[0].has_value());
         EXPECT_EQ(timing_cells(frame)[3], "unavailable");
     }
-    EXPECT_EQ(state->reads, 0);
+    EXPECT_EQ(state->reads, 4); // Only the two enclosing frame pairs were read.
 }
 
 TEST(GpuPassTiming, UncoveredFoliageSubstagesAreNotInstrumented) {
@@ -1776,7 +1918,7 @@ TEST(GpuPassTiming, UncoveredFoliageSubstagesAreNotInstrumented) {
         EXPECT_FALSE(frame.ms[pass].has_value());
         EXPECT_EQ(cells[3 + pass], "not_instrumented");
     }
-    EXPECT_EQ(state->stamps, 1);
+    EXPECT_EQ(state->stamps, 2); // Independent frame begin and end, no pass stamps.
 }
 
 TEST(GpuPassTiming, SummaryReportsPercentilesPerPass) {

@@ -122,6 +122,52 @@ def refresh_pass_statistics(data):
 
 
 class RenderContractTests(unittest.TestCase):
+    def test_gpu_unavailable_diagnostics_explain_null_pass_sum(self):
+        data = artifact()
+        row = data['frame_samples'][0]
+        row['passes']['gbuffer']['ms'] = None
+        row['gpu_pass_sum_ms'] = None
+        row['gpu_timer_unavailable'] = {'gbuffer': 'equal_pair_without_advancing_frame'}
+        with self.assertRaisesRegex(ValueError, 'frame 2.*gbuffer=equal_pair_without_advancing_frame'):
+            contract.validate(data, QUALIFIED)
+
+    def test_gpu_diagnostic_schema_rejects_unknown_or_inconsistent_rules(self):
+        for diagnostic in (None, [], {'missing': 'zero_pair'}, {'gbuffer': 'unknown'},
+                           {'gbuffer': 'zero_pair'}, {'frame': 'zero_pair'}, {'gbuffer': None}):
+            data = artifact()
+            data['frame_samples'][0]['gpu_timer_unavailable'] = diagnostic
+            with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(ValueError, 'GPU timer diagnostic'):
+                contract.validate(data, QUALIFIED)
+        data = artifact()
+        data['frame_samples'][0]['passes']['gbuffer']['ms'] = None
+        data['frame_samples'][0]['gpu_timer_unavailable'] = {}
+        with self.assertRaisesRegex(ValueError, 'GPU timer diagnostic'):
+            contract.validate(data, QUALIFIED)
+
+    def test_gpu_diagnostics_refuse_malformed_pass_objects(self):
+        for malformed in (None, [], 0, 'invalid'):
+            data = artifact()
+            data['frame_samples'][0]['passes']['gbuffer'] = malformed
+            with self.subTest(malformed=malformed), self.assertRaisesRegex(ValueError, 'pass timer'):
+                contract.validate(data, QUALIFIED)
+
+    def test_gpu_diagnostics_accept_complete_empty_map_and_all_known_rules(self):
+        data = artifact()
+        for row in data['frame_samples']:
+            row['gpu_timer_unavailable'] = {}
+        contract.validate(data, QUALIFIED)
+        for reason in ('unsupported_or_unresolved', 'invalid_counter_width', 'timestamp_out_of_width',
+                       'zero_pair', 'equal_pair_without_advancing_frame', 'reversed_pair',
+                       'accumulated_non_finite', 'repeated_endpoint', 'missing_endpoint'):
+            broken = copy.deepcopy(data)
+            row = broken['frame_samples'][0]
+            row['gpu_frame_ms'] = None
+            row['gpu_pass_sum_ms'] = None
+            row['passes']['gbuffer']['ms'] = None
+            row['gpu_timer_unavailable'] = {'frame': reason, 'gbuffer': reason}
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, 'frame 2.*gbuffer=' + reason):
+                contract.validate(broken, QUALIFIED)
+
     def test_diagnostics_binding_refusal_runs_through_v3_and_capture_validator(self):
         data = artifact()
         refused = refused_diagnostics_capture()

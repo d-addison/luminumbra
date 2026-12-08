@@ -968,7 +968,7 @@ class RenderRunnerResidencyTests(unittest.TestCase):
         paths = parser_source[parser_source.index('RuntimePathOptionsParseRuntimePathOptions('):
                               parser_source.index('ParseRuntimeScenarioConfig(')]
         self.assertLess(paths.index('argc,argv,surface_radius,collision_radius,benchmark_stream_radius'),
-                        paths.index('std::filesystem::create_directories('))
+                        paths.index('Persistence::PublicationFilesystem::create_directories('))
         self.assertIn('argc,argv,config.horizon_radius,config.collision_radius,'
                       'config.benchmark_stream_radius', parser_source)
         main = cpp('src/luminumbra_client/main_client.cpp')
