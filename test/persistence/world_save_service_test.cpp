@@ -370,8 +370,10 @@ TEST(WorldSaveService, LongDirectoryEnumerationAndRemovalKeepNamesAndExternalLin
 #if defined(_WIN32) && !defined(__CYGWIN__)
     // A public native handle denies deletion. Cleanup must report that first
     // failure without retrying or removing the object through another spelling.
+    // Windows ignores the share mode of an attribute-only handle, so the handle
+    // requests read data access for its FILE_SHARE_READ to deny deletion.
     const HANDLE locked = ::CreateFileW(Luminumbra::Filesystem::NativeFilePath(payload).c_str(),
-                                        FILE_READ_ATTRIBUTES,
+                                        GENERIC_READ,
                                         FILE_SHARE_READ,
                                         nullptr,
                                         OPEN_EXISTING,
