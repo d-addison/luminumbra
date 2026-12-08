@@ -73,6 +73,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         sites = {
             "core/RuntimeScenarioConfig.cpp": (
                 "Core::ParseNumber(value,parsed)",
+                "Core::ParseNumber(remaining.substr(0,comma),parsed[index])",
                 "Core::ParseNumber(dimensions.substr(0,x_pos),width)",
                 "Core::ParseNumber(dimensions.substr(x_pos+1),height)",
                 "Core::ParseNumber(s,v)",
@@ -87,12 +88,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             "rendering/passes/LightingPass.cpp": ("Core::ParseNumber(*value,wrap_floor)",),
             "debug/WorldGenViewer.cpp": ("Core::ParseNumber(m_seed_buf,m_seed)",),
             "main_client.cpp": (
+                'ParseCommandLineFloat3Option(argc,argv,"--cam-pos")',
                 "Luminumbra::Core::ParseNumber(volumetric_option,quality)",
-                "Luminumbra::Core::ParseNumber(cy,g_app.capture.fixed_cam_yaw)",
-                "Luminumbra::Core::ParseNumber(cpi,g_app.capture.fixed_cam_pitch)",
+                'ParseCommandLineFloatOption(argc,argv,"--cam-yaw")',
+                'ParseCommandLineFloatOption(argc,argv,"--cam-pitch")',
                 "Luminumbra::Core::ParseNumber(*settle_env,v)",
-                "Luminumbra::Core::ParseNumber(ds,g_app.capture.timelapse_daystep)",
-                "Luminumbra::Core::ParseNumber(t0,g_app.capture.timelapse_tod)",
+                'ParseCommandLineFloatOption(argc,argv,"--timelapse-daystep")',
+                'ParseCommandLineFloatOption(argc,argv,"--timelapse-tod")',
                 "Luminumbra::Core::ParseNumber(*value,scale)",
                 "Luminumbra::Core::ParseNumber(*cq,cloud_quality)",
                 "Luminumbra::Core::ParseNumber(*sq,ssao_quality)",
@@ -143,22 +145,50 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         cls.admission = compact_cpp((ROOT / "src/luminumbra_server/modes/ModeHelpers.cpp").read_text(encoding="utf-8"))
 
     def test_capture_float_parse_failures_refuse_before_continuing(self):
-        # main() has no isolated invocation seam: pin the refusal at each parser.
+        # Pin each strict helper's assignment and adjacent exception boundary.
         for variable, target, flag in (
+                ("cp", "fixed_cam_pos", "--cam-pos"),
                 ("cy", "fixed_cam_yaw", "--cam-yaw"),
                 ("cpi", "fixed_cam_pitch", "--cam-pitch"),
                 ("ds", "timelapse_daystep", "--timelapse-daystep"),
                 ("t0", "timelapse_tod", "--timelapse-tod")):
             with self.subTest(flag=flag):
-                body = cpp_block(self.client, f"if(!{variable}.empty())")
-                # Strict parsing rejects trailing junk and non-finite values.
-                parse = f"if(!Luminumbra::Core::ParseNumber({variable},g_app.capture.{target}))"
+                helper = "ParseCommandLineFloat3Option" if variable == "cp" else "ParseCommandLineFloatOption"
+                parse = f'try{{if(constauto{variable}={helper}(argc,argv,"{flag}"))'
+                body = cpp_block(self.client, parse)
+                assignment = ("g_app.capture.fixed_cam_pos=glm::vec3((*cp)[0],(*cp)[1],(*cp)[2]);"
+                              "g_app.capture.fixed_cam=true;" if variable == "cp" else
+                              f"g_app.capture.{target}=*{variable};")
+                self.assertEqual(cpp_block(body, "if("), "{" + assignment + "}")
+                boundary = self.client[self.client.index(parse) + len("try") + len(body):]
+                self.assertTrue(boundary.startswith("catch(conststd::invalid_argument&error){"))
+                failure = cpp_block(boundary, "catch(")
+                expected = compact_cpp(f'''
+                    LUMINUMBRA_CORE_ERROR("Invalid {flag} value; refusing capture: {{}}", error.what());
+                ''')
+                if flag.startswith("--timelapse-"):
+                    expected += ('if(capture_verdict){returnrefuse_verdict_run("invalid' +
+                                 flag + 'value");}')
+                self.assertEqual(failure, "{" + expected + "return2;}")
+                self.assertNotIn("sscanf(", body + failure)
+                self.assertNotIn("std::stof(", body + failure)
+
+        helpers = compact_cpp((ROOT / "src/luminumbra_client/core/RuntimeScenarioConfig.cpp")
+                              .read_text(encoding="utf-8"))
+        for helper, parse in (
+                ("ParseCommandLineFloatOption", "Core::ParseNumber(value,parsed)"),
+                ("ParseCommandLineFloat3Option",
+                 "Core::ParseNumber(remaining.substr(0,comma),parsed[index])")):
+            with self.subTest(helper=helper):
+                body = cpp_block(helpers, helper + "(")
+                absent = "if(!HasCommandLineOption(argc,argv,flag))returnstd::nullopt;"
+                operand = "GetCommandLineOption(argc,argv,flag,{})"
+                self.assertIn(absent, body)
+                self.assertLess(body.index(absent), body.index(operand))
                 self.assertIn(parse, body)
+                self.assertRegex(body, r'throwstd::invalid_argument\("[^"\n]+"\+flag\);')
+                self.assertNotIn("sscanf(", body)
                 self.assertNotIn("std::stof(", body)
-                failure = cpp_block(body, parse)
-                self.assertIn("return2;", failure)
-                self.assertIn("LUMINUMBRA_CORE_ERROR(", failure)
-                self.assertIn(flag, failure)
 
     def test_weather_pin_is_recorded_only_after_capture_run_acceptance(self):
         source = self.client  # compact_cpp removes comments while preserving literal anchors.
