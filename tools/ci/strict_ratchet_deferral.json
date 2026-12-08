@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "selection": "7413062e26a50e0552e7c943f184536f0d7ea59f113366b4b1bfdb6579f456fc",
-  "reason": "The selection comes from three client measurement headers: RenderMeasurement.h, GpuPassTiming.h and RenderBenchmarkReport.h. Every scenario and benchmark translation unit includes them. The change adds header-only GPU timestamp classification (a frame-begin query and an unavailable reason per pass) and does not change any engine or common header."
+  "selection": "988b432d96e7b256a91f834d0e657480b939bc30d2c34d3c91acc5093fdd8abe",
+  "reason": "The selection is the union of four Windows fixes in this batch, each adding header changes that every including translation unit compiles unchanged on Linux. GpuPassTiming.h, RenderMeasurement.h and RenderBenchmarkReport.h add header-only GPU timestamp classification used by scenario and benchmark units. FilesystemPath.h adds two function declarations. CreatedWorldArtifacts.h changes only its _WIN32 block and routes existing path probes through the native path adapter. SavedInputFile.h adds a link_count accessor and a Windows-only path spelling. ActivationResidencyIndex.h adds a collision-candidate set maintained in two existing inline methods. PublicationFilesystem.h is a new header included only by persistence sources, and test/support/NativeFileIdentity.h is a new test-only header. Remove this file once the batch has landed."
 }
