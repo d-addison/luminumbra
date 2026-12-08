@@ -182,6 +182,32 @@ class Win32MacroIdentifiers(unittest.TestCase):
         self.assertEqual(offenders, [], "Zero-based directory pins need FILE_LIST_DIRECTORY; "
                          "attribute access does not register share-mode denials")
 
+    def test_unreadable_manifest_fixture_uses_a_mandatory_lock(self):
+        source = (ROOT / "test/tools/Lumpack_test.cpp").read_text(encoding="utf-8")
+        body = source.split("TEST(LumpackTest, WindowsUnreadableManifestRefusesWhileOwningHandleRemainsOpen)", 1)[1]
+        body = " ".join(body.split("#else", 1)[0].split())
+        # Backup-intent readers can bypass share denial with a privileged
+        # token. A byte-range lock must instead deny reads by other handles.
+        self.assertIn("LockFileEx(", body)
+        self.assertIn("LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY", body)
+        self.assertIn("ReadFile(", body)
+        self.assertIn("FILE_SHARE_READ", body)
+        self.assertIn("std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle)", body)
+        self.assertIn('ExpectRefusal(Invoke({"validate", tree.root}), "manifest_read")', body)
+        self.assertLess(body.index("LockFileEx("), body.index("ReadFile("))
+        self.assertLess(body.index("ReadFile("), body.index("ExpectRefusal("))
+        self.assertLess(body.index("ExpectRefusal("), body.index("owner.reset()"))
+        self.assertIn('EXPECT_EQ(Invoke({"validate", tree.root}).status, 0)', body)
+
+    def test_privileged_posix_manifest_fixture_still_asserts_read_refusal(self):
+        source = (ROOT / "test/tools/Lumpack_test.cpp").read_text(encoding="utf-8")
+        body = source.split("TEST(LumpackTest, UnreadableManifestRefusesWhenOperatingSystemEnforcesPermissions)", 1)[1]
+        body = " ".join(body.split("#endif", 1)[0].split())
+        self.assertIn("if (readable) {", body)
+        self.assertIn("ASSERT_TRUE(fs::create_directory(manifest))", body)
+        self.assertIn('ExpectRefusal(Invoke({"validate", tree.root}), "manifest_read")', body)
+        self.assertLess(body.index("probe.close()"), body.index("fs::remove(manifest)"))
+
     def test_diagnostic_json_strings_are_extracted_before_comparing_views(self):
         source = (ROOT / "test/rendering/diagnostic_capture_test.cpp").read_text(encoding="utf-8")
         source = " ".join(source.split())
