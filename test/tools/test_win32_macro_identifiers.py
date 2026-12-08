@@ -32,7 +32,156 @@ def banned_identifiers(text):
             yield text.count("\n", 0, match.start()) + 1, word
 
 
+def _native_code(text):
+    """Blank comments/literals without changing offsets or line numbers."""
+    return TOKENS.sub(lambda match: match[0] if re.fullmatch(r"[A-Za-z_]\w*", match[0])
+                      else re.sub(r"[^\n]", " ", match[0]), text)
+
+
+def _balanced_end(code, start, opening="(", closing=")"):
+    depth = 0
+    for offset in range(start, len(code)):
+        if code[offset] == opening:
+            depth += 1
+        elif code[offset] == closing:
+            depth -= 1
+            if depth == 0:
+                return offset
+    return len(code)
+
+
+def _native_calls(code, name):
+    """Read balanced call arguments, including parent_path() and ternaries."""
+    for match in re.finditer(rf"\b{re.escape(name)}\s*\(", code):
+        start = match.end() - 1
+        end = _balanced_end(code, start)
+        if end == len(code):
+            continue
+        arguments = []
+        argument_start = start + 1
+        depth = 0
+        for offset in range(argument_start, end):
+            char = code[offset]
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+            elif char == "," and depth == 0:
+                arguments.append(code[argument_start:offset].strip())
+                argument_start = offset + 1
+        arguments.append(code[argument_start:end].strip())
+        yield match.start(), arguments
+
+
+def _local_zero_names(code, end):
+    # Track straight-line zero initializers/assignments in lexical scopes. A
+    # later assignment or shadowing declaration invalidates the earlier value.
+    scopes = [{}]
+    statements = re.compile(r"[{}]|\b(?P<name>[A-Za-z_]\w*)\s*=\s*(?P<value>[^;{}]+);")
+    for match in statements.finditer(code, 0, end):
+        if match[0] == "{":
+            scopes.append({})
+        elif match[0] == "}":
+            if len(scopes) > 1:
+                scopes.pop()
+        else:
+            scopes[-1][match["name"]] = bool(re.fullmatch(r"0[uUlL]*", match["value"].strip()))
+    visible = {}
+    for scope in scopes:
+        visible.update(scope)
+    return {name for name, zero in visible.items() if zero}
+
+
+def computed_attribute_only_pins(text):
+    """Find zero-based access masks, including local directory-open lambdas.
+
+    This deliberately small source detector recognizes OR masks and zero
+    locals/arguments; it does not attempt general C++ constant evaluation.
+    """
+    if "CreateFileW" not in text:
+        return []
+    code = _native_code(text)
+    metadata = {"FILE_READ_ATTRIBUTES", "FILE_WRITE_ATTRIBUTES", "FILE_READ_EA",
+                "SYNCHRONIZE", "READ_CONTROL"}
+
+    def attribute_only(expression, zeros):
+        parts = re.split(r"[\s|()]+", expression.strip())
+        return bool(parts) and all(not part or part in metadata or part in zeros or
+                                   re.fullmatch(r"0[uUlL]*", part) for part in parts)
+
+    def denies_delete(arguments):
+        return len(arguments) == 7 and all(
+            not part or part in {"FILE_SHARE_READ", "FILE_SHARE_WRITE"} or
+            re.fullmatch(r"0[uUlL]*", part)
+            for part in re.split(r"[\s|()]+", arguments[2].strip()))
+
+    offenders = set()
+    for offset, arguments in _native_calls(code, "CreateFileW"):
+        zeros = _local_zero_names(code, offset)
+        if denies_delete(arguments) and zeros and attribute_only(arguments[1], zeros):
+            offenders.add(text.count("\n", 0, offset) + 1)
+
+    # A local lambda parameter can be zero at its caller even though the access
+    # expression inside CreateFileW contains only the parameter's identifier.
+    lambdas = re.compile(r"\bauto\s+(\w+)\s*=\s*\[[^]]*\]\s*\(([^)]*)\)\s*\{")
+    for wrapper in lambdas.finditer(code):
+        body_start = wrapper.end() - 1
+        body_end = _balanced_end(code, body_start, "{", "}")
+        parameters = []
+        for part in wrapper[2].split(","):
+            if part.strip():
+                names = re.findall(r"[A-Za-z_]\w*", part)
+                parameters.append(names[-1] if names else "")
+        for call_offset, values in _native_calls(code[body_end + 1:], wrapper[1]):
+            zeros = _local_zero_names(code, body_end + 1 + call_offset)
+            zero_parameters = {parameter for parameter, value in zip(parameters, values)
+                               if value in zeros or re.fullmatch(r"0[uUlL]*", value)}
+            for offset, arguments in _native_calls(code[body_start:body_end], "CreateFileW"):
+                if (denies_delete(arguments) and zero_parameters and
+                        attribute_only(arguments[1], zero_parameters)):
+                    offenders.add(text.count("\n", 0, body_start + offset) + 1)
+    return sorted(offenders)
+
+
 class Win32MacroIdentifiers(unittest.TestCase):
+    def test_computed_attribute_only_pin_scanner(self):
+        call = ("CreateFileW(path.parent_path().c_str(), access | FILE_READ_ATTRIBUTES, "
+                "FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, "
+                "FILE_FLAG_BACKUP_SEMANTICS, nullptr);")
+        for declaration in ("DWORD access = 0;", "const auto access = 0U;"):
+            with self.subTest(declaration=declaration):
+                self.assertEqual(computed_attribute_only_pins(
+                    "void f() {\n" + declaration + "\n" + call + "\n}"), [3])
+        wrapper = ("void f() {\nauto open_directory = [](const Path& path, DWORD access) {\n"
+                   "return " + call + "\n};\nopen_directory(source.parent_path(), 0);\n}")
+        self.assertEqual(computed_attribute_only_pins(wrapper), [3])
+        for permitted in (
+                "",
+                call[:-2],
+                "void f() { auto variadic = [](...) {}; " + call.replace(
+                    "access |", "FILE_LIST_DIRECTORY |") + "}",
+                wrapper.replace("parent_path(), 0", "parent_path(), FILE_LIST_DIRECTORY"),
+                "void f() { DWORD access = 0; access = FILE_LIST_DIRECTORY; " + call + "}",
+                "void f() { DWORD access = 0; { DWORD access = FILE_READ_DATA; " + call + "}}",
+                "void f() { DWORD access = 0; } void g(DWORD access) {" + call + "}",
+                "// " + call + "\nconst char* literal = R\"x(" + wrapper + ")x\";",
+                "void f() { DWORD access = 0; " + call.replace(
+                    "access |", "FILE_LIST_DIRECTORY | access |") + "}",
+                "void f() { DWORD access = 0; " + call.replace(
+                    "FILE_SHARE_WRITE", "FILE_SHARE_WRITE | FILE_SHARE_DELETE") + "}"):
+            with self.subTest(permitted=permitted):
+                self.assertEqual(computed_attribute_only_pins(permitted), [])
+
+    def test_share_mode_denials_with_computed_zero_access_request_data_access(self):
+        offenders = []
+        for path in sorted((ROOT / "src").rglob("*")):
+            if path.suffix in SOURCE_SUFFIXES and path.is_file():
+                source = path.read_text(encoding="utf-8", errors="replace")
+                offenders.extend(f"{path.relative_to(ROOT).as_posix()}:{line}"
+                                 for line in computed_attribute_only_pins(source))
+        self.assertEqual(offenders, [], "Zero-based directory pins need FILE_LIST_DIRECTORY; "
+                         "attribute access does not register share-mode denials")
+
     def test_diagnostic_json_strings_are_extracted_before_comparing_views(self):
         source = (ROOT / "test/rendering/diagnostic_capture_test.cpp").read_text(encoding="utf-8")
         source = " ".join(source.split())

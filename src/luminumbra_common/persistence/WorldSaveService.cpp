@@ -7862,7 +7862,10 @@ bool WorldSaveService::retain_owned_directory(const std::filesystem::path& sourc
                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                              nullptr);
     };
-    const Filesystem::NativeFileOwner parent(open_directory(source.parent_path(), 0));
+    // Data access activates denied delete sharing; write sharing above permits
+    // the retained journal's child-directory rename beneath this parent.
+    const Filesystem::NativeFileOwner parent(
+        open_directory(source.parent_path(), FILE_LIST_DIRECTORY));
     const auto matches = [](HANDLE file, const ArtifactIdentity& identity) {
         BY_HANDLE_FILE_INFORMATION info{};
         return file != INVALID_HANDLE_VALUE && ::GetFileType(file) == FILE_TYPE_DISK &&
@@ -7878,6 +7881,7 @@ bool WorldSaveService::retain_owned_directory(const std::filesystem::path& sourc
         open_directory(Detail::WindowsPublicationPath(parent.get()) / source.filename(), DELETE));
     if (!matches(directory.get(), expected))
         return false;
+    report_snapshot_step("retained-journal-parent-bound", source);
     // Rename the verified handle relative to the pinned parent. No path reopen,
     // replacement, or deletion occurs, including when stable metadata is unknown.
     alignas(FILE_RENAME_INFO) std::array<std::byte, sizeof(FILE_RENAME_INFO) + 256> storage{};

@@ -62,10 +62,12 @@ bool LockParents(const std::filesystem::path& path, std::vector<NativeFileOwner>
     auto parent = spelling.substr(0, std::max(root_length, spelling.find_last_of(L'\\')));
     // A pathological directory chain is refused before more than 256 opens.
     for (std::size_t depth = 0; depth < 256; ++depth) {
+        // Directory data access makes denied delete sharing effective. Allow
+        // child writes while keeping every ancestor's own name fixed.
         NativeFileOwner directory(
             CreateFileW(parent.c_str(),
-                        FILE_READ_ATTRIBUTES,
-                        FILE_SHARE_READ,
+                        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
                         nullptr,
                         OPEN_EXISTING,
                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,

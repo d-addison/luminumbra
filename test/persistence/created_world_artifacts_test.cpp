@@ -142,6 +142,7 @@ int InterceptRename(int from, const char* source, int to, const char* destinatio
 
 namespace NativeRace {
 enum class Boundary : std::uint8_t {
+    PublicationParentPin,
     AfterValidation,
     AfterBinding,
     BeforeIdentification,
@@ -221,6 +222,8 @@ struct Replacement {
     bool source_retired = false;
     bool vacancy_hidden = false;
 #if defined(_WIN32)
+    unsigned source_parent_pins = 0;
+    unsigned destination_parent_pins = 0;
     BY_HANDLE_FILE_INFORMATION identity{};
     HANDLE pending_close = INVALID_HANDLE_VALUE;
 #endif
@@ -731,7 +734,43 @@ HANDLE WINAPI Open(LPCWSTR path,
     if (active && !active->fired && active->boundary == Boundary::BeforePublication &&
         (access & FILE_ADD_SUBDIRECTORY) != 0 && active->target.parent_path() == path)
         Replace(*active);
-    return ::CreateFileW(path, access, share, security, disposition, flags, template_file);
+    const auto file =
+        ::CreateFileW(path, access, share, security, disposition, flags, template_file);
+    if (file != INVALID_HANDLE_VALUE && active &&
+        active->boundary == Boundary::PublicationParentPin && (share & FILE_SHARE_DELETE) == 0 &&
+        (flags & FILE_FLAG_BACKUP_SEMANTICS) != 0) {
+        // Probe the actual product handle without retaining another pin that
+        // could mask an ineffective attribute-only open.
+        const auto deletion = ::CreateFileW(path,
+                                            DELETE,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            nullptr,
+                                            OPEN_EXISTING,
+                                            FILE_FLAG_BACKUP_SEMANTICS,
+                                            nullptr);
+        const auto deletion_error = ::GetLastError();
+        EXPECT_EQ(deletion, INVALID_HANDLE_VALUE);
+        EXPECT_EQ(deletion_error, static_cast<DWORD>(ERROR_SHARING_VIOLATION));
+        if (deletion != INVALID_HANDLE_VALUE)
+            EXPECT_TRUE(::CloseHandle(deletion));
+        const auto writer = ::CreateFileW(path,
+                                          FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr,
+                                          OPEN_EXISTING,
+                                          FILE_FLAG_BACKUP_SEMANTICS,
+                                          nullptr);
+        EXPECT_NE(writer, INVALID_HANDLE_VALUE);
+        if (writer != INVALID_HANDLE_VALUE)
+            EXPECT_TRUE(::CloseHandle(writer));
+        if (std::filesystem::equivalent(opened, active->publication_source.parent_path()))
+            ++active->source_parent_pins;
+        else if (std::filesystem::equivalent(opened, active->target.parent_path()))
+            ++active->destination_parent_pins;
+        else
+            ADD_FAILURE() << "Unexpected publication parent pin";
+    }
+    return file;
 }
 
 BOOL WINAPI Close(HANDLE file) {
@@ -1334,6 +1373,54 @@ TEST_F(CreatedWorldCleanup, ReplacedPublicationSourceNeverTransfersAnotherOwners
     EXPECT_EQ(Read(temp), "protected bytes\n");
     EXPECT_EQ(Read(Race().moved), "owned bytes\n");
 }
+
+#if defined(_WIN32)
+TEST_F(CreatedWorldCleanup, PublicationParentPinsDenyDeletionAndPermitChildPublication) {
+    for (const bool bound_file : {false, true}) {
+        SCOPED_TRACE(bound_file);
+        CreatedWorldArtifacts artifacts;
+        const auto save = Root() / "created-world";
+        const auto source_parent = save / "source";
+        const auto destination_parent = save / "destination";
+        const auto source = source_parent / "payload.tmp";
+        const auto destination = destination_parent / "payload.json";
+        artifacts.create_root(save);
+        artifacts.create_directory(source_parent);
+        artifacts.create_directory(destination_parent);
+        artifacts.write_file(source, "owned bytes\n");
+        Arm(destination, NativeRace::Boundary::PublicationParentPin);
+        Race().publication_source = source;
+        if (bound_file) {
+            const Luminumbra::Persistence::Detail::WindowsPublicationHandle file(
+                ::CreateFileW(source.c_str(),
+                              GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr,
+                              OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT,
+                              nullptr));
+            ASSERT_NE(file.get(), INVALID_HANDLE_VALUE);
+            EXPECT_NO_THROW(
+                CreatedWorldArtifacts::publish_bound_file(source, destination, file.get()));
+        } else {
+            artifacts.reserve_file(destination);
+            EXPECT_NO_THROW(artifacts.publish_file(source, destination));
+        }
+        // Both the artifact binding and the hard-link operation pin each parent.
+        EXPECT_EQ(Race().source_parent_pins, 2u);
+        EXPECT_EQ(Race().destination_parent_pins, 2u);
+        EXPECT_FALSE(std::filesystem::exists(source));
+        EXPECT_EQ(Read(destination), "owned bytes\n");
+        NativeRace::Active() = nullptr;
+        Race() = {};
+        // The bound-file facade leaves ownership with its caller.
+        if (bound_file)
+            EXPECT_TRUE(std::filesystem::remove(destination));
+        EXPECT_TRUE(artifacts.rollback().empty());
+        EXPECT_FALSE(std::filesystem::exists(save));
+    }
+}
+#endif
 
 TEST_F(CreatedWorldCleanup, ReplacedPublicationParentCannotReceiveOwnedBytesAndRollbackCanRetry) {
     for (const unsigned layout : {0u, 1u, 2u, 3u}) {
