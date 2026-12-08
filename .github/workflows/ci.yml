@@ -134,8 +134,8 @@ jobs:
       - name: Install standalone Python test dependencies
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil python3-jsonschema
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends python3-numpy python3-pil python3-jsonschema
       - name: Run standalone Python contracts (including CTest-registered suites)
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
         run: python3 -B tools/ci/ci_paths.py python-tests
@@ -218,8 +218,8 @@ jobs:
       - name: Install build and test dependencies
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
             build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
             libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
             ninja-build pkg-config python3-numpy python3-pil wayland-protocols \
@@ -379,8 +379,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install configure and GNS dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
             build-essential cmake extra-cmake-modules libabsl-dev \
             libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libprotobuf-dev \
             libssl-dev libwayland-dev libxkbcommon-dev ninja-build pkg-config \
@@ -429,14 +429,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install build and test dependencies
         run: |
-          sudo apt-get update
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
           # mesa-vulkan-drivers supplies lavapipe, Mesa's software Vulkan driver.
           # A hosted runner has no GPU and ships no Vulkan ICD at all, so without
           # it vkCreateInstance fails outright and the Vulkan half of this lane
           # can only ever report a null device. Discovery finds the ICD on its
           # own; the file name carries an architecture suffix on some Mesa
           # releases and not others, so do not pin a path to it.
-          sudo apt-get install -y --no-install-recommends \
+          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
             build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
             libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
             mesa-vulkan-drivers ninja-build pkg-config python3-numpy \
@@ -629,8 +629,8 @@ jobs:
           fetch-depth: 0
       - name: Install formatting tool
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-format
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends clang-format
       - name: Check formatting
         run: scripts/lint.sh --format-only
 
@@ -695,7 +695,7 @@ jobs:
         # and retry fetches. This refresh also serves the dependency step below.
         run: |
           sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends glslang-tools
+          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends glslang-tools
       - name: Validate shader compiler contracts and all shader permutations
         run: |
           python3 -I -B tools/ci/test_compile_shaders.py --validator glslangValidator
@@ -703,7 +703,7 @@ jobs:
       - name: Install fast validation dependencies
         if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         run: |
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
             build-essential ccache clang-18 clang-tidy-18 cmake extra-cmake-modules \
             libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev \
             libxkbcommon-dev ninja-build pkg-config python3-numpy python3-pil \
@@ -840,8 +840,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install analysis dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
             build-essential clang clang-tidy cmake extra-cmake-modules \
             libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev \
             libxkbcommon-dev ninja-build pkg-config python3-numpy python3-pil \
