@@ -68,13 +68,6 @@ anim::Skeleton g_skinned_test_skeleton;
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 anim::AnimationClip g_skinned_test_clip;
 
-// Sky predicate for the diff gate: blue-led bright pixels (sky and drifting
-// clouds). The test mesh renders with the warm sand material, which this
-// never matches.
-bool IsSkinnedSkyPixel(unsigned char r, unsigned char, unsigned char b) {
-    return b > 110 && static_cast<int>(b) > static_cast<int>(r) + 12;
-}
-
 // Warm-toned opaque geometry pixel (the rig's sand material renders in the
 // same dim olive band as the surrounding terrain under the current tone
 // mapping, measured r/g/b ~ 64/60/33). Counts rig AND terrain — recorded as
@@ -368,16 +361,15 @@ double SkinnedMeshVisualAnimationTime(Luminumbra::world::GameSession* game_sessi
 
 SkinnedMeshDiffStats AnalyzeSkinnedMeshCaptures(const std::vector<unsigned char>& pixels_a,
                                                 const std::vector<unsigned char>& pixels_b,
+                                                const SkyPixelMask& mask_a,
+                                                const SkyPixelMask& mask_b,
                                                 int width,
                                                 int height) {
     SkinnedMeshDiffStats stats;
     stats.width = width;
     stats.height = height;
-    const std::size_t expected =
-        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3u;
-    if (width <= 0 || height <= 0 || pixels_a.size() < expected || pixels_b.size() < expected) {
-        return stats;
-    }
+    ValidateScenarioPixelBuffers(pixels_a, mask_a, width, height);
+    ValidateScenarioPixelBuffers(pixels_b, mask_b, width, height);
 
     // Central ROI around the framed rig; the top band is excluded so open
     // sky never dominates the diff.
@@ -413,7 +405,7 @@ SkinnedMeshDiffStats AnalyzeSkinnedMeshCaptures(const std::vector<unsigned char>
                                         std::abs(static_cast<int>(ga) - static_cast<int>(gb)),
                                         std::abs(static_cast<int>(ba) - static_cast<int>(bb))});
             if (delta >= kChangedChannelDelta &&
-                !(IsSkinnedSkyPixel(ra, ga, ba) && IsSkinnedSkyPixel(rb, gb, bb))) {
+                !(mask_a.pixels[offset / 3u] && mask_b.pixels[offset / 3u])) {
                 ++stats.changed_pixels;
             }
         }
@@ -539,6 +531,7 @@ void WriteSkinnedMeshVisualAnalysis(const std::filesystem::path& artifact_dir,
         {"schema", "luminumbra.skinned_mesh_visual_analysis.v1"},
         {"timestamp_utc", TimestampUtc()},
         {"scenario", "skinned_mesh_visual_smoke"},
+        {"sky_classifier", "reversed_z_depth_water"},
         {"rig",
          {
              {"spawned", target.spawned},

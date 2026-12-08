@@ -17413,6 +17413,85 @@ TEST(ScenarioGeometryMask, RemainingClassifiersRefusePartialColourEvidence) {
     }
 }
 
+TEST(ScenarioGeometryMask, SkinnedTemporalDiffUsesBothFrameMasks) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    constexpr int width = 20;
+    constexpr int height = 20;
+    std::vector<unsigned char> pixels_a(width * height * 3, 0);
+    std::vector<unsigned char> pixels_b(width * height * 3, 0);
+    const auto clear = BuildSkyPixelMask(std::vector<float>(width * height, 0.0f), width, height);
+    const auto solid = BuildSkyPixelMask(std::vector<float>(width * height, 0.5f), width, height);
+    const auto water = BuildSkyPixelMask(std::vector<float>(width * height, 0.0f),
+                                         width,
+                                         height,
+                                         std::vector<unsigned char>(width * height, 255));
+    for (const auto colour : {std::array<unsigned char, 3>{25, 70, 150},
+                              std::array<unsigned char, 3>{200, 150, 80},
+                              std::array<unsigned char, 3>{0, 0, 0}}) {
+        for (std::size_t index = 0; index < pixels_a.size(); ++index) {
+            pixels_a[index] = colour[index % 3];
+            pixels_b[index] = static_cast<unsigned char>(pixels_a[index] + 20);
+        }
+        const auto sky =
+            AnalyzeSkinnedMeshCaptures(pixels_a, pixels_b, clear, clear, width, height);
+        EXPECT_EQ(sky.roi_pixels, 140);
+        EXPECT_EQ(sky.changed_pixels, 0);
+        for (const auto* covered : {&solid, &water}) {
+            for (const auto* mask_a : {&clear, covered}) {
+                for (const auto* mask_b : {&clear, covered}) {
+                    const auto diff = AnalyzeSkinnedMeshCaptures(
+                        pixels_a, pixels_b, *mask_a, *mask_b, width, height);
+                    EXPECT_EQ(diff.changed_pixels, mask_a == &clear && mask_b == &clear ? 0 : 140);
+                }
+            }
+        }
+    }
+    // Asymmetric, single-pixel coverage also verifies the bottom-up mask index.
+    auto one = clear;
+    one.pixels[2 * width + width / 2] = 0;
+    EXPECT_EQ(
+        AnalyzeSkinnedMeshCaptures(pixels_a, pixels_b, one, clear, width, height).changed_pixels,
+        1);
+    EXPECT_EQ(
+        AnalyzeSkinnedMeshCaptures(pixels_a, pixels_b, clear, one, width, height).changed_pixels,
+        1);
+}
+
+TEST(ScenarioGeometryMask, SkinnedTemporalDiffRefusesEitherInvalidFrame) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    constexpr int width = 20;
+    constexpr int height = 20;
+    const std::vector<unsigned char> pixels(width * height * 3, 100);
+    const auto valid = BuildSkyPixelMask(std::vector<float>(width * height, 0.5f), width, height);
+    auto resized = valid;
+    --resized.width;
+    auto partial = valid;
+    partial.pixels.pop_back();
+    const SkyPixelMask missing;
+    for (const auto* invalid : std::array<const SkyPixelMask*, 3>{&missing, &resized, &partial}) {
+        EXPECT_THROW(AnalyzeSkinnedMeshCaptures(pixels, pixels, *invalid, valid, width, height),
+                     std::invalid_argument);
+        EXPECT_THROW(AnalyzeSkinnedMeshCaptures(pixels, pixels, valid, *invalid, width, height),
+                     std::invalid_argument);
+    }
+    auto partial_pixels = pixels;
+    partial_pixels.pop_back();
+    auto extra_pixels = pixels;
+    extra_pixels.push_back(0);
+    for (const auto* invalid_pixels : {&partial_pixels, &extra_pixels}) {
+        EXPECT_THROW(
+            AnalyzeSkinnedMeshCaptures(*invalid_pixels, pixels, valid, valid, width, height),
+            std::invalid_argument);
+        EXPECT_THROW(
+            AnalyzeSkinnedMeshCaptures(pixels, *invalid_pixels, valid, valid, width, height),
+            std::invalid_argument);
+    }
+    for (const int extent : {0, -1, 4097, std::numeric_limits<int>::max()}) {
+        EXPECT_THROW(AnalyzeSkinnedMeshCaptures(pixels, pixels, valid, valid, extent, height),
+                     std::invalid_argument);
+    }
+}
+
 TEST(RenderSmokeTest, GpuPassTimingRingProducesNonNegativeValuesOrUnavailable) {
     HiddenGlContext context;
     if (!context.ready()) {

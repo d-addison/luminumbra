@@ -95,6 +95,44 @@ SkyPixelMask ReadScenarioSkyMask(const Luminumbra::Rendering::RenderPipeline& pi
     return BuildSkyPixelMask(depth, width, height);
 }
 
+// Additive sidecar: existing capture manifests and their readers stay compatible.
+// The lower third uses top-down PPM coordinates; depth storage is bottom-up.
+bool WriteIsolationCoverage(const std::filesystem::path& image_path, const SkyPixelMask& mask) {
+    if (!mask.valid_for(mask.width, mask.height)) {
+        return false;
+    }
+    const int y0_from_top = 2 * mask.height / 3;
+    const auto roi_pixels =
+        static_cast<std::size_t>(mask.width) * static_cast<std::size_t>(mask.height - y0_from_top);
+    std::size_t covered_pixels = 0;
+    // At most 4096 x 1366 mask samples per capture, with no additional pixel buffer.
+    for (std::size_t index = 0; index < roi_pixels; ++index) {
+        covered_pixels += mask.pixels[index] == 0;
+    }
+    const nlohmann::json artifact = {
+        {"schema", "luminumbra.capture_coverage.v1"},
+        {"file", image_path.filename().generic_string()},
+        {"width", mask.width},
+        {"height", mask.height},
+        {"classifier", "reversed_z_depth_water"},
+        {"geometry_roi",
+         {{"x0", 0},
+          {"y0_from_top", y0_from_top},
+          {"x1", mask.width},
+          {"y1_from_top", mask.height},
+          {"pixels", roi_pixels},
+          {"covered_pixels", covered_pixels}}},
+    };
+    auto coverage_path = image_path;
+    coverage_path += ".coverage.json";
+    std::ofstream output(coverage_path, std::ios::binary);
+    output << artifact << '\n';
+    output.flush();
+    const bool written = output.good();
+    output.close();
+    return written && !output.fail();
+}
+
 // Projects a world point into capture pixel coordinates using the same
 // projection the render pipeline builds. Returns false when the point is
 // behind the camera or too close to the frame edge for a full patch.
@@ -575,7 +613,8 @@ void ScenarioRunnerImpl::onPreRenderCapturePins() {
     if (scenario_config.player_view_smoke() || scenario_config.farlod_horizon_smoke() ||
         scenario_config.creature_slice_smoke() || scenario_config.lod_ground_smoke() ||
         scenario_config.lod_seam_arrival_smoke() || scenario_config.water_visual_smoke() ||
-        scenario_config.material_visual_smoke() || scenario_config.window_mode_stress_smoke()) {
+        scenario_config.material_visual_smoke() || scenario_config.window_mode_stress_smoke() ||
+        scenario_config.skinned_mesh_visual_smoke()) {
         renderPipeline.set_water_visibility_capture_enabled(true);
     }
 
@@ -2226,6 +2265,14 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels);
+                    // The coverage sidecar reads the distant-ON mask, so it is written with the
+                    // image, before the paired replay.
+                    if (far_on_published && renderPipeline.isolation_config().active() &&
+                        !WriteIsolationCoverage(scenario_config.artifact_dir / relative_path,
+                                                sky_mask)) {
+                        (void)refuseScenarioCapture("isolation_coverage_publication_failed");
+                        return;
+                    }
                     // PAIRED far-OFF
                     // baseline at the EXACT same camera/frame. The
                     // current back buffer was rendered far-ON; render
@@ -2313,7 +2360,16 @@ void ScenarioRunnerImpl::captureSkinnedMeshVisual(std::chrono::steady_clock::tim
             int screenshot_width = 0;
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
-            if (screenshot_width > 0 && screenshot_height > 0) {
+            {
+                auto sky_mask =
+                    ReadScenarioSkyMask(renderPipeline, screenshot_width, screenshot_height);
+                if (!sky_mask.valid_for(screenshot_width, screenshot_height) ||
+                    (want_capture_b &&
+                     !skinned_mesh_mask_a.valid_for(screenshot_width, screenshot_height))) {
+                    (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
+                    return;
+                }
+                // Matching masks bound each colour allocation to 4096 x 4096 x 3 bytes.
                 std::vector<unsigned char> frame_pixels(
                     static_cast<std::size_t>(screenshot_width) *
                     static_cast<std::size_t>(screenshot_height) * 3u);
@@ -2327,6 +2383,15 @@ void ScenarioRunnerImpl::captureSkinnedMeshVisual(std::chrono::steady_clock::tim
                              GL_UNSIGNED_BYTE,
                              frame_pixels.data());
 
+                SkinnedMeshDiffStats diff;
+                if (want_capture_b) {
+                    diff = AnalyzeSkinnedMeshCaptures(skinned_mesh_pixels_a,
+                                                      frame_pixels,
+                                                      skinned_mesh_mask_a,
+                                                      sky_mask,
+                                                      screenshot_width,
+                                                      screenshot_height);
+                }
                 SkinnedMeshVisualCapture capture;
                 capture.elapsed_seconds = elapsed_play_seconds;
                 capture.animation_time_seconds =
@@ -2343,13 +2408,9 @@ void ScenarioRunnerImpl::captureSkinnedMeshVisual(std::chrono::steady_clock::tim
                     if (want_capture_a) {
                         skinned_mesh_capture_a = capture;
                         skinned_mesh_pixels_a = std::move(frame_pixels);
+                        skinned_mesh_mask_a = std::move(sky_mask);
                         skinned_mesh_capture_a_written = true;
                     } else {
-                        const SkinnedMeshDiffStats diff =
-                            AnalyzeSkinnedMeshCaptures(skinned_mesh_pixels_a,
-                                                       frame_pixels,
-                                                       screenshot_width,
-                                                       screenshot_height);
                         WriteSkinnedMeshVisualAnalysis(scenario_config.artifact_dir,
                                                        skinned_mesh_visual_target,
                                                        skinned_mesh_capture_a,

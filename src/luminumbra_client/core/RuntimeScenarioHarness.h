@@ -1216,7 +1216,7 @@ struct SkinnedMeshDiffStats {
     int roi_y1 = 0;
     std::uint64_t roi_pixels = 0;
     // Pixels whose max channel delta >= threshold AND that are not
-    // sky-colored in both captures.
+    // clear-depth, uncovered sky in both captures.
     std::uint64_t changed_pixels = 0;
     double changed_ratio = 0.0;
     // Warm-toned opaque-geometry pixels (rig + terrain band) inside the ROI;
@@ -1233,6 +1233,8 @@ struct SkinnedMeshDiffStats {
 
 SkinnedMeshDiffStats AnalyzeSkinnedMeshCaptures(const std::vector<unsigned char>& pixels_a,
                                                 const std::vector<unsigned char>& pixels_b,
+                                                const SkyPixelMask& mask_a,
+                                                const SkyPixelMask& mask_b,
                                                 int width,
                                                 int height);
 
