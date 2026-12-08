@@ -19,9 +19,12 @@ effective transport listing (credentials, proxies, certificates; the selected re
 proxy and upload-pack renamed to origin's), together with fetch object-integrity policy,
 is replayed at command scope. System and global configuration are disabled where Git
 supports it. On older Git, an inherited prefix is subtracted from the replay; if
-conditional includes change the order, inherited headers and helpers are reset before
-the full replay. Every scope and include is resolved by Git in the clone, empty resets
-included, preserving effective transport behaviour. Config values are never printed.
+conditional includes change the order, inherited helpers are reset before the full
+replay. HTTP headers are replayed at the fetch URL's specificity so inherited URL
+matches cannot discard generic authentication headers. First-match proxy settings
+that cannot retain their order are refused. Every scope and include is resolved by
+Git in the clone, empty resets included, preserving effective transport behaviour.
+Config values are never printed.
 Object probes never fetch implicitly, including in partial clones.
 Every path handed to Git is a literal pathspec, never a glob or magic pattern.
 """
@@ -109,7 +112,7 @@ def local_environment_names(refresh=False):
     return _local_environment
 
 
-def git(root, *arguments, network=False, alternate=None, config=(), scratch=False, cwd=None):
+def git(root, *arguments, network=False, alternate=None, config=(), scratch=False, cwd=None, input=None):
     """Run Git in root (or in cwd, when given).
 
     scratch=True is for the temporary store: every repository-selection variable
@@ -150,7 +153,7 @@ def git(root, *arguments, network=False, alternate=None, config=(), scratch=Fals
             environment[f"GIT_CONFIG_KEY_{count + offset}"] = key
             environment[f"GIT_CONFIG_VALUE_{count + offset}"] = value
         environment["GIT_CONFIG_COUNT"] = str(count + len(config))
-    return subprocess.run(["git", *arguments], cwd=cwd or root, env=environment,
+    return subprocess.run(["git", *arguments], cwd=cwd or root, env=environment, input=input,
                           capture_output=True, check=False)
 
 
@@ -176,6 +179,7 @@ class ScratchStore:
         self.root = root
         self.remote = remote
         self.path = None
+        self.address = None
 
     @property
     def objects(self):
@@ -194,6 +198,7 @@ class ScratchStore:
         candidate = Path(self.root, address)
         if candidate.exists():
             address = str(candidate.resolve())  # a relative path is relative to the clone
+        self.address = address
         self.path = tempfile.mkdtemp(prefix="pinned-links-")
         if (self._git("init", "-q", "--bare").returncode != 0
                 or self._git("remote", "add", "origin", address).returncode != 0):
@@ -227,8 +232,9 @@ class ScratchStore:
         worktree configuration resolved by Git itself, no scope reporting needed)
         includes empty resets. Probe the scratch listing because Git before 2.32
         ignores GIT_CONFIG_GLOBAL. An exact inherited prefix can stay in place.
-        Otherwise reset all inherited multivalued headers/helpers before replay,
-        so conditional includes cannot reorder them or invoke helpers twice.
+        Otherwise reset inherited multivalued headers/helpers before replay,
+        normalize HTTP headers at the fetch URL, and refuse first-match proxy
+        reordering, so conditional includes cannot change transport behaviour.
         """
         wanted = list(self._transport(git(self.root, "config", "-z", "--list"), self.remote))
         inherited = list(self._transport(self._git("config", "-z", "--list"), "origin"))
@@ -239,10 +245,62 @@ class ScratchStore:
             # A scratch-only conditional scalar cannot be unset at command scope.
             raise OSError("scratch fetch inherits a transport setting absent from the clone; "
                           "cannot safely replay configuration")
+        inherited_proxies = [pair for pair in inherited if pair[0] == "core.gitproxy"]
+        wanted_proxies = [pair for pair in wanted if pair[0] == "core.gitproxy"]
+        if wanted_proxies[:len(inherited_proxies)] != inherited_proxies:
+            # Unlike scalar settings, core.gitProxy uses the first matching value.
+            # Neither an empty reset nor appending the clone's list can undo it.
+            raise OSError("scratch fetch changes first-match proxy order; cannot safely replay configuration")
         # Only the inherited keys need clearing. Preserve first-seen order and
         # intentional repetitions in wanted; never deduplicate entries by value.
         resets = dict.fromkeys(key for key, _ in inherited if self.RESETTABLE.fullmatch(key))
-        return [(key, "") for key in resets] + wanted
+        replay = [(key, "") for key in resets] + wanted
+        if self.address and self.address.lower().startswith(("https://", "http://")):
+            headers = self._http_headers(wanted)
+            # The full fetch URL is at least as specific as every matching inherited
+            # key. Reset and replay there, preserving generic headers and empty resets.
+            key = f"http.{self.address}.extraheader"
+            replay.extend([(key, "")] + [(key, value) for value in headers])
+        return replay
+
+    def _http_headers(self, settings):
+        """HTTP's ordered header callbacks, using Git itself for URL matching.
+
+        HTTP keeps headers already collected when a more specific key matches,
+        and ignores less specific keys afterwards. A pairwise URL-match query
+        selects each callback without reimplementing Git's normalization, wildcard
+        hosts, ports, paths or user matching. Each query contains at most two keys
+        and fixed marker values; authentication values never enter its input.
+        """
+        best = None
+        headers = []
+
+        def entry(key, marker):
+            if key == "http.extraheader":
+                section = "http"
+            else:
+                scope = key[len("http."):-len(".extraheader")]
+                scope = scope.replace("\\", "\\\\").replace('"', '\\"')
+                section = f'http "{scope}"'
+            return f"[{section}]\nextraheader = {marker}\n"
+
+        for key, value in settings:
+            if key != "http.extraheader" and not (key.startswith("http.") and key.endswith(".extraheader")):
+                continue
+            probe = (entry(best, "previous") if best else "") + entry(key, "current")
+            reply = self._git("config", "--file=-", "--get-urlmatch", "http.extraheader", self.address,
+                              input=probe.encode("utf-8"))
+            if reply.returncode == 1 and not reply.stdout and best is None and key != "http.extraheader":
+                continue  # Neither key matches this URL.
+            if reply.returncode != 0:
+                raise OSError("cannot safely replay configuration: HTTP URL match failed")
+            selected = reply.stdout.splitlines()  # Native Git may write CRLF to a text pipe.
+            if selected == [b"current"]:
+                best = key
+                headers.append(value)
+            elif selected != [b"previous"]:
+                raise OSError("cannot safely replay configuration: incomplete HTTP URL match")
+        return headers
 
     def fetch(self, commit):
         """Fetch one commit and its trees; True only when Git reports success."""
