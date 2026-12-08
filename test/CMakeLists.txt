@@ -3991,6 +3991,9 @@ add_test(NAME GraphicsUiSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
 # Win32 headers turn far/near/interface/... into macros; Windows-only build breaks.
 add_test(NAME Win32MacroIdentifierContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_win32_macro_identifiers.py)
+add_test(NAME FixtureShebangContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_fixture_shebangs.py)
+set_tests_properties(FixtureShebangContract PROPERTIES TIMEOUT 60)
 # MSYS2 brace-expands native argv, so Python-launched Git arguments stay brace-free.
 add_test(NAME GitArgvBraceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_git_argv_braces.py)

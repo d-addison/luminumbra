@@ -92,10 +92,10 @@ class ShardShellTests(unittest.TestCase):
         self.bin.mkdir()
         stub = self.bin / "clang-tidy-18"
         stub.write_text(
-            f"#!{sys.executable}\nimport json, os, sys\n"
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
             "with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as log:\n"
             "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-            "sys.exit(int(os.environ.get('STUB_EXIT', '0')))\n", encoding="utf-8",
+            "sys.exit(int(os.environ.get('STUB_EXIT', '0')))\n", encoding="utf-8", newline="\n",
         )
         stub.chmod(0o755)
         self.log = self.root / "calls.jsonl"
