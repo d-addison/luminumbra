@@ -3969,6 +3969,18 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
 
 namespace {
 
+float ClampProceduralStormComponent(float value) {
+    // Ambient replay permits finite centres outside the regional domain. Seal them only
+    // at handover, preserving in-domain bits; non-finite centres remain malformed state.
+    if (!std::isfinite(value))
+        throw std::invalid_argument("Invalid simulation anchor");
+    if (value < -16777216.0f)
+        return -16777216.0f;
+    if (value >= 16777216.0f)
+        return 16777215.0f;
+    return value;
+}
+
 bool HasDueWeatherBoundary(RegionKey owner,
                            const FieldPageState& fields,
                            const std::map<RegionKey, ActiveRegionRecord>& records,
@@ -4135,12 +4147,13 @@ void GameSession::StageProceduralStorms(FieldPageState& fields, std::uint64_t ti
     for (const auto& storm : storms) {
         if (storm.spawn_tick >= tick || tick - 1 - storm.spawn_tick >= storm.lifetime_ticks)
             throw std::runtime_error("Procedural storm age refused");
-        const auto owner =
-            ActiveRegionLedger::region_at(Vec3(storm.center_world.x, 0.0f, storm.center_world.y));
+        const float x = ClampProceduralStormComponent(storm.center_world.x);
+        const float z = ClampProceduralStormComponent(storm.center_world.y);
+        const auto owner = ActiveRegionLedger::region_at(Vec3(x, 0.0f, z));
         fields.stage_weather_owner(owner).storms.push_back(
             {owner,
-             std::bit_cast<std::uint32_t>(storm.center_world.x),
-             std::bit_cast<std::uint32_t>(storm.center_world.y),
+             std::bit_cast<std::uint32_t>(x),
+             std::bit_cast<std::uint32_t>(z),
              std::bit_cast<std::uint32_t>(storm.velocity.x),
              std::bit_cast<std::uint32_t>(storm.velocity.y),
              std::bit_cast<std::uint32_t>(storm.intensity),
