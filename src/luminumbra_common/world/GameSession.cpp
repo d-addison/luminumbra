@@ -69,13 +69,13 @@
 #include "../core/JobSystem.h"
 #include "../core/Log.h"
 #include "../fields/EnergyFieldState.h"
-#include "../game/WorldClockAuthorityAdapter.h"
 #include "../persistence/CreatedWorldArtifacts.h"
 #include "../persistence/PlantPersistence.h"
 #include "../persistence/SaveTransaction.h"
 #include "../persistence/SavedEnergyInput.h"
 #include "../persistence/SavedJsonAdmission.h"
 #include "../persistence/SavedWorldCatalog.h"
+#include "../persistence/WorldClockAuthority.h"
 #include "../persistence/WorldPersistenceRoundtrip.h" // Persistence::StableChecksum (ComputeScentSubHash)
 #include "../persistence/WorldSaveService.h"
 #include "../scripting/LuaState.h"
@@ -5590,7 +5590,7 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json) {
 std::string GameSession::FoldClockIntoEcologyHash(const std::string& ecology_hash) const {
     return m_activeRegionsEnabled
                ? Persistence::StableChecksum(
-                     ecology_hash + Game::WorldClockAuthorityAdapter::CanonicalBytes(m_worldClock) +
+                     ecology_hash + Persistence::WorldClockAuthority::CanonicalBytes(m_worldClock) +
                      m_activeRegionLedger.canonical_bytes() + m_groundObjects.canonical_bytes() +
                      CaptureGroundNotifications().canonical_bytes() +
                      m_fieldPages.canonical_bytes())
@@ -6193,7 +6193,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     if (!m_activeRegionsEnabled && m_renderCalendar)
         metadata_json["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
     if (m_activeRegionsEnabled) {
-        Game::WorldClockAuthorityAdapter::WriteMetadata(m_worldClock, metadata_json);
+        Persistence::WorldClockAuthority::WriteMetadata(m_worldClock, metadata_json);
         metadata_json["ambientFieldAnchor"] = {{"x", m_ambientFieldAnchor.x},
                                                {"y", m_ambientFieldAnchor.y},
                                                {"z", m_ambientFieldAnchor.z}};

@@ -56,18 +56,35 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                               .read_text(encoding="utf-8"))
         self.assertNotIn("world::WorldClock::from_metadata(", service)
         self.assertNotIn("clock.write_metadata(metadata)", service)
-        self.assertIn("Game::WorldClockAuthorityAdapter::ReadMetadata(metadata,clock,error)", service)
-        self.assertIn("Game::WorldClockAuthorityAdapter::WriteMetadata(clock,metadata)", service)
+        self.assertIn("Persistence::WorldClockAuthority::ReadMetadata(metadata,clock,error)", service)
+        self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(clock,metadata)", service)
         fold = cpp_block(session, "GameSession::FoldClockIntoEcologyHash(")
-        self.assertIn("Game::WorldClockAuthorityAdapter::CanonicalBytes(m_worldClock)", fold)
-        self.assertIn("Game::WorldClockAuthorityAdapter::WriteMetadata(m_worldClock,metadata_json)", session)
-        adapter = compact_cpp((ROOT / "src/luminumbra_common/game/WorldClockAuthorityAdapter.h")
+        self.assertIn("Persistence::WorldClockAuthority::CanonicalBytes(m_worldClock)", fold)
+        self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(m_worldClock,metadata_json)", session)
+        adapter = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldClockAuthority.h")
                               .read_text(encoding="utf-8"))
         self.assertIn("contributors.RegisterMetadata(adapter,kModuleId)", adapter)
         self.assertIn("modules.register_module(", adapter)
         self.assertIn("contributors.RestoreMetadata(modules,kRequiredModules,metadata,error)", adapter)
         self.assertIn("contributors.WriteMetadata(modules,kRequiredModules,metadata)", adapter)
         self.assertIn("contributors.LegacyCanonicalState(modules,kRequiredModules,kContributorId)", adapter)
+
+    def test_clock_contributor_registration_stays_in_game_source(self):
+        for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp"):
+            with self.subTest(source=relative):
+                source = (ROOT / "src/luminumbra_common" / relative).read_text(encoding="utf-8")
+                self.assertNotIn("WorldClockAuthorityAdapter", source)
+        source = (ROOT / "src/luminumbra_common/game/WorldClockAuthorityAdapter.cpp").read_text(
+            encoding="utf-8")
+        for header in re.findall(r'^\s*#\s*include\s*["<]([^">]+)', source, re.MULTILINE):
+            with self.subTest(header=header):
+                self.assertNotRegex(header, r"(?:^|/)game/")
+        self.assertIn("MakeWorldClockContributor(world::WorldClock&clock)", compact_cpp(source))
+        authority = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldClockAuthority.h")
+                                .read_text(encoding="utf-8"))
+        self.assertIn("autoadapter=MakeWorldClockContributor(clock);", authority)
+        self.assertIn("autoadapter=MakeWorldClockContributor(snapshot);", authority)
+        self.assertIn("Register(*adapter,modules,contributors)", authority)
 
     def test_strict_numeric_input_sites_share_the_checked_parser(self):
         sites = {
@@ -1289,7 +1306,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         metadata = service[start:service.index("boolWorldSaveService::save_metadata_and_active_regions(", start)]
         reclaim = metadata.index("ReclaimAbandonedStaging(destination);")
         for validation in ("validate_save(save_dir,errors)",
-                           "Game::WorldClockAuthorityAdapter::ReadMetadata(metadata,clock,clock_error)",
+                           "Persistence::WorldClockAuthority::ReadMetadata(metadata,clock,clock_error)",
                            "ReadAmbientAnchor(metadata,ambient_anchor,clock_error)",
                            "read_clock_metadata(save_dir,previous_clock,requires_active_regions,errors)",
                            "if(requires_active_regions&&!has_clock)"):
