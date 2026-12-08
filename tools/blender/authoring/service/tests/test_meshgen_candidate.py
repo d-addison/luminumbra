@@ -20,6 +20,9 @@ from luminumbra_author.meshgen_config import resolve
 from luminumbra_author.meshgen_provenance import build_evidence
 from test_meshgen_config import project_fixture
 from luminumbra_author import file_io
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 JOB = digest(b'job')[:32]
@@ -321,18 +324,18 @@ class CandidateStorage(unittest.TestCase):
                 def hold_after_admission(incoming, byte_limit):
                     quota(incoming, byte_limit)
                     admitted.set()
-                    self.assertTrue(resume.wait(5), 'Publication was not released.')
+                    self.assertTrue(resume.wait(HANG_GUARD_SECONDS), 'Publication was not released.')
 
                 try:
                     with patch.object(stores[0], '_quota', side_effect=hold_after_admission):
                         with ThreadPoolExecutor(max_workers=1) as pool:
                             first = pool.submit(mutate, 0)
                             try:
-                                self.assertTrue(admitted.wait(5), 'First document did not reach quota admission.')
+                                self.assertTrue(admitted.wait(HANG_GUARD_SECONDS), 'First document did not reach quota admission.')
                                 self.refusal('busy', lambda: mutate(1))
                             finally:
                                 resume.set()
-                            first.result(timeout=5)
+                            first.result(timeout=HANG_GUARD_SECONDS)
                     self.refusal('candidate.limit', lambda: mutate(1))
                     if operation == 'import':
                         self.assertEqual(destinations[0].read_bytes(), evidence['candidate.glb'])

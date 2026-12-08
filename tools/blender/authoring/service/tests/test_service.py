@@ -28,6 +28,8 @@ from luminumbra_author.formats import mesh_info, clip_info, validate_glb
 from luminumbra_author.locking import ProjectLock, WindowsFileLock
 from luminumbra_author.service import BuildService, TERMINAL
 from package import build as package_build
+sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 def glb(document=None):
@@ -109,7 +111,7 @@ class Locking(unittest.TestCase):
         thread = threading.Thread(target=close, daemon=True)
         self.addCleanup(thread.join, 5)
         thread.start()
-        thread.join(timeout=5)
+        thread.join(timeout=HANG_GUARD_SECONDS)
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         marker.close()
@@ -171,7 +173,7 @@ class Locking(unittest.TestCase):
         ready = threading.Barrier(count + 1)
         def close():
             try:
-                ready.wait(timeout=5)
+                ready.wait(timeout=HANG_GUARD_SECONDS)
                 lock.close()
             except Exception as error:
                 errors.append(error)
@@ -181,14 +183,14 @@ class Locking(unittest.TestCase):
             for thread in threads:
                 thread.start()
                 started.append(thread)
-            ready.wait(timeout=5)
+            ready.wait(timeout=HANG_GUARD_SECONDS)
             released = True
         finally:
             if not released:
                 ready.abort()
             with ExitStack() as cleanup:
                 def join(thread):
-                    thread.join(timeout=5)
+                    thread.join(timeout=HANG_GUARD_SECONDS)
                     self.assertFalse(thread.is_alive())
                 for thread in started:
                     cleanup.callback(join, thread)
@@ -400,7 +402,7 @@ class Project(unittest.TestCase):
         (outputs / "asset.lmesh").write_bytes(triangle())
 
     def wait(self, service, job):
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
         while time.monotonic() < deadline:
             result = service.status(job["job_id"])
             if result["status"] in TERMINAL:
@@ -504,7 +506,7 @@ class Project(unittest.TestCase):
                 with ExitStack() as cleanup:
                     if os.name == 'nt': cleanup.callback(worker._handle.Close)
                     cleanup.callback(worker.stdin.close)
-                    cleanup.callback(worker.wait, timeout=5)
+                    cleanup.callback(worker.wait, timeout=HANG_GUARD_SECONDS)
                     if worker.poll() is None:
                         worker.kill()
 
@@ -582,7 +584,7 @@ class Project(unittest.TestCase):
         def reap(*, timeout):
             self.assertTrue(worker.stdin.closed)
             waiting.set()
-            self.assertTrue(release.wait(5))
+            self.assertTrue(release.wait(HANG_GUARD_SECONDS))
             worker.returncode = 0
             return 0
 
@@ -609,9 +611,9 @@ class Project(unittest.TestCase):
              patch.object(service.executor, "shutdown", side_effect=stop_executor):
             try:
                 job = service.submit("asset.json", 1)
-                self.assertTrue(waiting.wait(5), "Supervisor cleanup never acquired ownership")
+                self.assertTrue(waiting.wait(HANG_GUARD_SECONDS), "Supervisor cleanup never acquired ownership")
                 closer.start()
-                self.assertTrue(shutdown.wait(5))
+                self.assertTrue(shutdown.wait(HANG_GUARD_SECONDS))
                 self.assertTrue(closer.is_alive())
                 self.assertFalse(service.project_lock.closed)
                 self.assertIsNone(worker.returncode)
@@ -621,7 +623,7 @@ class Project(unittest.TestCase):
             finally:
                 release.set()
                 if closer.ident is not None:
-                    closer.join(timeout=5)
+                    closer.join(timeout=HANG_GUARD_SECONDS)
                 service.close()
         self.assertFalse(closer.is_alive())
         self.assertEqual(errors, [])
@@ -1175,13 +1177,13 @@ class Project(unittest.TestCase):
             original = getattr(service, phase)
             def blocked(*args, **kwargs):
                 entered.set()
-                self.assertTrue(release.wait(5))
+                self.assertTrue(release.wait(HANG_GUARD_SECONDS))
                 if phase == "_compile":
                     return self.compile_valid(*args, **kwargs)
                 return original(*args, **kwargs)
             with patch.object(service, phase, side_effect=blocked):
                 job = service.submit("asset.json", 1)
-                self.assertTrue(entered.wait(5))
+                self.assertTrue(entered.wait(HANG_GUARD_SECONDS))
                 service.cancel(job["job_id"])
                 release.set()
                 result = self.wait(service, job)
@@ -1249,11 +1251,11 @@ class Project(unittest.TestCase):
             change(job_id, **values)
             if values.get("status") == "publishing":
                 ready.set()
-                self.assertTrue(release.wait(5))
+                self.assertTrue(release.wait(HANG_GUARD_SECONDS))
         with patch.object(service, "_change", side_effect=pause), \
              patch.object(service, "_compile", side_effect=self.compile_valid):
             job = service.submit("asset.json", 1)
-            self.assertTrue(ready.wait(5))
+            self.assertTrue(ready.wait(HANG_GUARD_SECONDS))
             service.cancel(job["job_id"])
             release.set()
             result = self.wait(service, job)
@@ -1956,7 +1958,7 @@ class Supervisor(unittest.TestCase):
                      patch.object(process_module.subprocess, "Popen") as spawn, \
                      patch.object(process_module.threading, "Event", side_effect=failure):
                     with self.assertRaises(RuntimeError) as caught:
-                        process_module.run_owned(["unused"], b"", timeout=1, cancel=Mock())
+                        process_module.run_owned(["unused"], b"", timeout=HANG_GUARD_SECONDS, cancel=Mock())
                 self.assertIs(caught.exception, failure)
                 spawn.assert_not_called()
                 command.assert_not_called()
@@ -1979,7 +1981,7 @@ class Supervisor(unittest.TestCase):
              patch.object(process_module.subprocess, "Popen", return_value=worker), \
              patch.object(process_module, "ProcessTree") as tree:
             with self.assertRaises(OSError) as caught:
-                process_module.run_owned(["unused"], b"", timeout=1)
+                process_module.run_owned(["unused"], b"", timeout=HANG_GUARD_SECONDS)
         self.assertIs(caught.exception, failure)
         self.assertEqual(closed, [11, 12])
         tree.assert_not_called()
@@ -2008,7 +2010,7 @@ class Supervisor(unittest.TestCase):
             self.test_thread_start_error_survives_all_compiler_cleanup_failures()
             self.test_supervisor_cleanup_failure_still_reaps_joins_and_closes()
 
-    def run_child(self, script, timeout=5, cancel=False):
+    def run_child(self, script, timeout=HANG_GUARD_SECONDS, cancel=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             output = root / "result.json"
@@ -2041,7 +2043,7 @@ process.supervise([sys.executable,'-I','-B','-c',sys.argv[5]],sys.argv[2],float(
                                      stderr=subprocess.PIPE, close_fds=True)
             try:
                 if cancel:
-                    until = time.monotonic() + 5
+                    until = time.monotonic() + HANG_GUARD_SECONDS
                     while not ready.exists():
                         self.assertLess(time.monotonic(), until, "Compiler did not enter fixture")
                         time.sleep(.005)
@@ -2074,7 +2076,7 @@ process.supervise([sys.executable,'-I','-B','-c',sys.argv[5]],sys.argv[2],float(
         self.assertGreater(result["log_bytes"], 200000)
 
     def test_timeout_kills_compiler(self):
-        result = self.run_child("import time; time.sleep(60)", timeout=0.1)
+        result = self.run_child("import time; time.sleep(60)", timeout=0.1)  # short-wait: the child sleeps 60 s and must be killed at the 0.1 s timeout under test
         self.assertTrue(result["timed_out"])
         self.assertNotEqual(result["returncode"], 0)
 
