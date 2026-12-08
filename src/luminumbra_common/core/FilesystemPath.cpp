@@ -675,9 +675,12 @@ struct VerifiedFileInput::State {
         if (path.native().size() > 32767)
             throw std::runtime_error("workload path exceeds bounds");
 #if defined(_WIN32) && !defined(__CYGWIN__)
+        // Directory verification pins its name, not its children. Hard-link
+        // publication opens the destination directory for child writes. Keep
+        // file contents protected and deny directory deletion/renaming in both cases.
         handle_ = CreateFileW(NativeFilePath(path).c_str(),
                               GENERIC_READ,
-                              FILE_SHARE_READ,
+                              FILE_SHARE_READ | (kind == Kind::Directory ? FILE_SHARE_WRITE : 0u),
                               nullptr,
                               OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,

@@ -1,3 +1,4 @@
+#include "../support/NativeFileIdentity.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -342,7 +343,7 @@ bool BeforePublish(const std::filesystem::path& source, const std::filesystem::p
         active->boundary == Boundary::PublicationHiddenLinkedOccupant) {
         active->fired = true;
         std::filesystem::create_hard_link(source, destination);
-        EXPECT_TRUE(std::filesystem::equivalent(source, destination));
+        EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(source, destination));
     }
 #if defined(_WIN32)
     if (active->boundary == Boundary::PublicationLateLinkedOccupant) {
@@ -351,7 +352,7 @@ bool BeforePublish(const std::filesystem::path& source, const std::filesystem::p
         std::filesystem::create_hard_link(source, destination, error);
         EXPECT_FALSE(error);
         EXPECT_TRUE(std::filesystem::exists(destination));
-        EXPECT_TRUE(std::filesystem::equivalent(source, destination));
+        EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(source, destination));
     }
 #endif
     if (active->boundary == Boundary::PublicationSourceMissing) {
@@ -1042,6 +1043,26 @@ private:
     NativeRace::Replacement m_race{};
 };
 
+TEST_F(CreatedWorldCleanup, VerifiedDirectoryReaderAllowsChildPublication) {
+    CreatedWorldArtifacts artifacts;
+    const auto save = Root() / "created-world";
+    const auto source = save / "sequence.json.tmp";
+    const auto destination = save / "sequence.json";
+    artifacts.create_root(save);
+    artifacts.write_file(source, "manifest bytes\n");
+    artifacts.reserve_file(destination);
+    {
+        const Luminumbra::Filesystem::VerifiedFileInput parent(
+            save / ".", Luminumbra::Filesystem::VerifiedFileInput::Kind::Directory);
+        EXPECT_NO_THROW(artifacts.publish_file(source, destination));
+        EXPECT_FALSE(std::filesystem::exists(source));
+        EXPECT_EQ(Read(destination), "manifest bytes\n");
+        EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(parent.resolved_path(), save));
+    }
+    EXPECT_TRUE(artifacts.rollback().empty());
+    EXPECT_FALSE(std::filesystem::exists(save));
+}
+
 TEST_F(CreatedWorldCleanup, CreatingHandlesRemainOpenUntilReleaseOrDestruction) {
     const NativeRace::HandleCapture handles;
     const auto save = Root() / "created-world";
@@ -1327,7 +1348,7 @@ TEST_F(CreatedWorldCleanup, RefusedPublicationNeverClaimsARacingHardLinkToTheSou
     ASSERT_TRUE(Race().fired);
     ASSERT_TRUE(std::filesystem::exists(temp));
     ASSERT_TRUE(std::filesystem::exists(destination));
-    ASSERT_TRUE(std::filesystem::equivalent(temp, destination));
+    ASSERT_TRUE(Luminumbra::TestSupport::SameFileIdentity(temp, destination));
     EXPECT_NE(artifacts.rollback().find("changed identity"), std::string::npos);
     EXPECT_EQ(Read(temp), "owned bytes\n");
     EXPECT_EQ(Read(destination), "owned bytes\n");
@@ -1585,7 +1606,7 @@ TEST_F(CreatedWorldCleanup, LinkCreationAfterTheVacancyCheckIsNeverOverwrittenOr
     EXPECT_EQ(Read(destination), "owned bytes\n");
     EXPECT_TRUE(std::filesystem::exists(temp));
     EXPECT_EQ(Read(temp), "owned bytes\n");
-    EXPECT_TRUE(std::filesystem::equivalent(temp, destination));
+    EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(temp, destination));
     EXPECT_EQ(std::filesystem::hard_link_count(temp), 2u);
     EXPECT_NE(artifacts.rollback().find("changed identity"), std::string::npos);
     EXPECT_EQ(Read(destination), "owned bytes\n");
@@ -1608,7 +1629,7 @@ TEST_F(CreatedWorldCleanup, HiddenSameFileAliasIsRefusedWithoutConsumingEitherLi
     ASSERT_TRUE(Race().fired);
     ASSERT_TRUE(Race().vacancy_hidden);
     ASSERT_FALSE(Race().publication_completed);
-    ASSERT_TRUE(std::filesystem::equivalent(temp, destination));
+    ASSERT_TRUE(Luminumbra::TestSupport::SameFileIdentity(temp, destination));
     EXPECT_EQ(Read(temp), "owned bytes\n");
     EXPECT_EQ(Read(destination), "owned bytes\n");
     EXPECT_NE(artifacts.rollback().find("changed identity"), std::string::npos);
@@ -1739,7 +1760,7 @@ TEST_F(CreatedWorldCleanup, InterruptedLinkedPublicationRetainsBothNamesUntilRol
         }
         ASSERT_TRUE(Race().fired);
         ASSERT_TRUE(Race().publication_completed);
-        EXPECT_TRUE(std::filesystem::equivalent(temp, destination));
+        EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(temp, destination));
         EXPECT_EQ(Read(temp), "owned bytes\n");
         EXPECT_EQ(Read(destination), "owned bytes\n");
         EXPECT_EQ(std::filesystem::hard_link_count(temp), 2u);
