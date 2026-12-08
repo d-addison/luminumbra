@@ -28,6 +28,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_release as verifier  # noqa: E402
 import resolve_release_target as resolver  # noqa: E402
+import generate_sbom as generator  # noqa: E402
 
 
 REPO = "example-owner/example-repo"
@@ -50,7 +51,7 @@ WINDOWS_SUMS = "SHA256SUMS-windows"
 PLATFORM_PACKAGES = {"linux": LINUX_PACKAGE, "windows": WINDOWS_PACKAGE}
 PLATFORM_SPDX = {"linux": LINUX_SPDX, "windows": WINDOWS_SPDX}
 PLATFORM_SUMS = {"linux": LINUX_SUMS, "windows": WINDOWS_SUMS}
-CHECK_COUNT = 25
+CHECK_COUNT = 27
 SIGNER = f"https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/{TAG}"
 SLSA_PRED = verifier.SLSA_PREDICATE
 SIGNER_CHECKS = ("attestation-provenance-archive", "attestation-provenance-spdx",
@@ -102,9 +103,19 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
     sums = (f"{hashlib.sha256(archive).hexdigest()}  {archive_name}\n"
             f"{hashlib.sha256(spdx).hexdigest()}  {spdx_name}\n").encode("utf-8")
     linux_package, windows_package = b"linux package bytes", b"windows package bytes"
-    linux_doc, windows_doc = {"name": "luminumbra-linux"}, {"name": "luminumbra-windows"}
-    linux_spdx = (json.dumps(linux_doc) + "\n").encode("utf-8")
-    windows_spdx = (json.dumps(windows_doc) + "\n").encode("utf-8")
+    inventory = {"bin/luminumbra": generator.checksums(io.BytesIO(b"staged executable"))}
+
+    def binary_document(platform, package, data):
+        document = generator.make_document(inventory, f"luminumbra-{platform}", version,
+                                           "2026-09-07T12:34:56Z", "Test timestamp.",
+                                           package_file_name=package,
+                                           package_checksum=hashlib.sha256(data).hexdigest())
+        return document
+
+    linux_doc = binary_document("linux", LINUX_PACKAGE, linux_package)
+    windows_doc = binary_document("windows", WINDOWS_PACKAGE, windows_package)
+    linux_spdx = generator.canonical_text(linux_doc).encode("utf-8")
+    windows_spdx = generator.canonical_text(windows_doc).encode("utf-8")
     # Both platform manifests cover the package and its SPDX sidecar.
     linux_sums = (f"{hashlib.sha256(linux_package).hexdigest()}  {LINUX_PACKAGE}\n"
                   f"{hashlib.sha256(linux_spdx).hexdigest()}  {LINUX_SPDX}\n").encode("utf-8")
@@ -268,6 +279,8 @@ class FakeRunner(verifier.Runner):
             return rc, body, "" if rc == 0 else "verification failed"
         if len(argv) > 1 and Path(argv[1]).name in ("validate_package.py", "validate_sbom.py"):
             key = Path(argv[1]).name
+            if key == "validate_sbom.py" and "--package" in argv:
+                return verifier.Runner().run(argv, cwd=cwd)
             if key == "validate_package.py" and Path(argv[2]).name in self.s["validators"]:
                 return self.s["validators"][Path(argv[2]).name]
             return self.s["validators"].get(key, (0, "ok", ""))
@@ -363,7 +376,7 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertFailed(results, "release-assets")
         self.assertFailed(results, "download-assets")
         for platform in PLATFORM_PACKAGES:
-            for check in ("checksum", "package-validation", "attestation", "sbom-attestation",
+            for check in ("checksum", "package-validation", "sbom-validation", "attestation", "sbom-attestation",
                           "sbom-predicate-matches-spdx"):
                 self.assertFailed(results, f"binary-{platform}-{check}")
 
@@ -506,8 +519,11 @@ class VerifyReleaseTests(unittest.TestCase):
                                     "--out", str(self.out)])
         plan = verifier.plan_commands(args)
         planned = [cmd for cmd in plan if len(cmd) > 1 and Path(cmd[1]).name == "validate_sbom.py"]
-        self.assertEqual(len(planned), 1)
-        self.assertEqual(planned[0][planned[0].index("--package-version") + 1], "1.2.3")
+        self.assertEqual(len(planned), 3)
+        for command in planned:
+            self.assertEqual(command[command.index("--package-version") + 1], "1.2.3")
+        self.assertEqual(sum("--archive" in command for command in planned), 1)
+        self.assertEqual(sum("--package" in command for command in planned), 2)
 
     def test_epoch_lookup_failure_or_invalid_output_fails_sbom_validation(self) -> None:
         for answer in ((1, "", "lookup failed"), (0, "not an integer\n", ""),
@@ -889,6 +905,7 @@ class VerifyReleaseTests(unittest.TestCase):
                 results = self.run_with(scenario)
                 for check in ("release-assets", "download-assets", f"binary-{platform}-checksum",
                               f"binary-{platform}-package-validation",
+                              f"binary-{platform}-sbom-validation",
                               f"binary-{platform}-attestation", f"binary-{platform}-sbom-attestation",
                               f"binary-{platform}-sbom-predicate-matches-spdx"):
                     self.assertFailed(results, check)
@@ -940,7 +957,10 @@ class VerifyReleaseTests(unittest.TestCase):
                                              if line.endswith(spdx.encode()))
                     else:
                         del assets[spdx]
-                    self.assertFailed(self.run_with(scenario), f"binary-{platform}-checksum")
+                    results = self.run_with(scenario)
+                    self.assertFailed(results, f"binary-{platform}-checksum")
+                    if mutation == "missing asset":
+                        self.assertFailed(results, f"binary-{platform}-sbom-validation")
 
     def test_invalid_binary_package_fails(self) -> None:
         scenario = copy.deepcopy(self.scenario)
@@ -954,6 +974,55 @@ class VerifyReleaseTests(unittest.TestCase):
         scenario["attest"][(LINUX_PACKAGE, SLSA_PRED)] = (1, "")
         self.assertFailed(self.run_with(scenario), "binary-linux-attestation")
 
+    def replace_binary_sbom(self, scenario, platform, raw):
+        package, spdx, sums = (PLATFORM_PACKAGES[platform], PLATFORM_SPDX[platform],
+                               PLATFORM_SUMS[platform])
+        scenario["assets"][spdx] = raw
+        scenario["assets"][sums] = (
+            f"{hashlib.sha256(scenario['assets'][package]).hexdigest()}  {package}\n"
+            f"{hashlib.sha256(raw).hexdigest()}  {spdx}\n").encode("utf-8")
+        try:
+            predicate = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            predicate = {}
+        scenario["attest"][(package, verifier.SPDX_PREDICATE)] = (
+            0, attestation_json(verifier.SPDX_PREDICATE, predicate))
+
+    def test_binary_sbom_validation_refuses_even_with_matching_manifest_and_predicate(self):
+        for platform in PLATFORM_PACKAGES:
+            for defect in ("arbitrary bytes", "non SPDX JSON", "name", "version", "checksum",
+                           "missing checksum", "filename"):
+                with self.subTest(platform=platform, defect=defect):
+                    scenario = copy.deepcopy(self.scenario)
+                    document = json.loads(scenario["assets"][PLATFORM_SPDX[platform]])
+                    package = document["packages"][0]
+                    if defect == "arbitrary bytes":
+                        raw = b"arbitrary bytes\x00\xff"
+                    elif defect == "non SPDX JSON":
+                        raw = generator.canonical_text({"name": "foreign"}).encode()
+                    else:
+                        if defect == "name":
+                            package["name"] = "luminumbra-foreign"
+                            document["name"] = f"{package['name']}-{VERSION}"
+                        elif defect == "version":
+                            package["versionInfo"] = "1.2.3"
+                            document["name"] = f"{package['name']}-1.2.3"
+                        elif defect == "checksum":
+                            package["checksums"][0]["checksumValue"] = "0" * 64
+                        elif defect == "missing checksum":
+                            del package["checksums"]
+                        else:
+                            package["packageFileName"] = "foreign.zip"
+                        document["documentNamespace"] = generator.document_namespace(document)
+                        raw = generator.canonical_text(document).encode()
+                    self.replace_binary_sbom(scenario, platform, raw)
+                    results = self.run_with(scenario)
+                    self.assertEqual(results[f"binary-{platform}-checksum"].status, "PASS")
+                    if defect != "arbitrary bytes":
+                        self.assertEqual(results[f"binary-{platform}-sbom-predicate-matches-spdx"].status, "PASS")
+                    self.assertFailed(results, f"binary-{platform}-sbom-validation")
+                    self.assertFalse(all(check.status == "PASS" for check in results.values()))
+
     def test_binary_sbom_attestation_must_exist_and_verify(self):
         for platform, package in PLATFORM_PACKAGES.items():
             with self.subTest(platform=platform, case="missing"):
@@ -963,6 +1032,8 @@ class VerifyReleaseTests(unittest.TestCase):
                 results = self.run_with(scenario)
                 self.assertFailed(results, f"binary-{platform}-sbom-attestation")
                 self.assertFailed(results, f"binary-{platform}-sbom-predicate-matches-spdx")
+                self.assertEqual(results[f"binary-{platform}-sbom-validation"].status, "PASS")
+                self.assertFalse(all(check.status == "PASS" for check in results.values()))
                 # Provenance for the same package is independent and still passes.
                 self.assertEqual(results[f"binary-{platform}-attestation"].status, "PASS")
             with self.subTest(platform=platform, case="wrong signer"):
@@ -1008,6 +1079,21 @@ class VerifyReleaseTests(unittest.TestCase):
         for package in PLATFORM_PACKAGES.values():
             self.assertIn(verifier.cmd_attest(REPO, Path(args.out) / package, verifier.SPDX_PREDICATE,
                                               False, COMMIT), plan)
+
+    def test_dry_run_plan_validates_binary_sbom_with_independent_identity(self):
+        for tag in (TAG, "v9.9.9-rc.1"):
+            for source_only in (False, True):
+                with self.subTest(tag=tag, source_only=source_only):
+                    args = verifier.parse_args([
+                        "--repo", REPO, "--tag", tag, "--expected-commit", COMMIT,
+                        "--out", str(self.out), "--python", "sbom-python",
+                        *(["--source-only"] if source_only else [])])
+                    plan = verifier.plan_commands(args)
+                    for platform, package in PLATFORM_PACKAGES.items():
+                        command = verifier.cmd_validate_binary_sbom(
+                            "sbom-python", self.out / PLATFORM_SPDX[platform], self.out / package,
+                            verifier.BINARY_SBOM_PACKAGES[platform], tag[1:])
+                        self.assertEqual(command in plan, not source_only)
 
     def test_dry_run_plan_covers_binary_packages(self) -> None:
         args = verifier.parse_args([
