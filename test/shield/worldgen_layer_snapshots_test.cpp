@@ -1365,9 +1365,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     default_params.height_offset = 20.0f;
     default_params.caves_enabled = true;
     default_params.cave_frequency = 0.02f;
-    fixtures.push_back({"default",
-                        default_params,
-                        0xaec140c43a735f9eull});
+    fixtures.push_back({"default", default_params, 0xaec140c43a735f9eull});
 
     TerrainGenParams flat_params = SyntheticTerrainParams();
     flat_params.base_frequency = 0.02f;
@@ -1378,9 +1376,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     flat_params.height_offset = 5.0f;
     flat_params.caves_enabled = false;
     flat_params.cave_frequency = 0.0f;
-    fixtures.push_back({"flat_lands",
-                        flat_params,
-                        0x6b50de342336674aull});
+    fixtures.push_back({"flat_lands", flat_params, 0x6b50de342336674aull});
 
     TerrainGenParams mountains_params = SyntheticTerrainParams();
     mountains_params.base_frequency = 0.008f;
@@ -1391,9 +1387,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     mountains_params.height_offset = 20.0f;
     mountains_params.caves_enabled = true;
     mountains_params.cave_frequency = 0.03f;
-    fixtures.push_back({"mountains",
-                        mountains_params,
-                        0xd8f3adb6564f52d4ull});
+    fixtures.push_back({"mountains", mountains_params, 0xd8f3adb6564f52d4ull});
 
     TerrainGenParams archipelago_params = SyntheticTerrainParams();
     archipelago_params.base_frequency = 0.009f;
@@ -1406,9 +1400,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     archipelago_params.island_mask_frequency = 0.004f;
     archipelago_params.caves_enabled = true;
     archipelago_params.cave_frequency = 0.03f;
-    fixtures.push_back({"archipelago",
-                        archipelago_params,
-                        0xc4110e0446935b91ull});
+    fixtures.push_back({"archipelago", archipelago_params, 0xc4110e0446935b91ull});
 
     TerrainGenParams forest_params = SyntheticTerrainParams();
     forest_params.base_frequency = 0.008f;
@@ -1419,9 +1411,7 @@ std::vector<DefaultShapingHeightFixture> DefaultShapingHeightFixtures() {
     forest_params.height_offset = 32.0f;
     forest_params.caves_enabled = true;
     forest_params.cave_frequency = 0.025f;
-    fixtures.push_back({"temperate_forest",
-                        forest_params,
-                        0xd656d367f306b8f3ull});
+    fixtures.push_back({"temperate_forest", forest_params, 0xd656d367f306b8f3ull});
 
     return fixtures;
 }
@@ -1485,8 +1475,7 @@ TEST(WorldGenLayerSnapshotTest, CurrentShippedArchipelagoPresetHeightHash) {
     // MSVC before: 0x1bc4be90440f9130; after: 0x6fa5f56b0a31f91d (CI log).
     // Authority revision 14 makes MSVC terrain arithmetic canonical, so MSVC
     // 14.50 and 14.52 now produce the GCC/Clang value; one golden covers all.
-    constexpr std::uint64_t kArchipelagoShapedHash =
-        0x0fcae21e66b660eaull;
+    constexpr std::uint64_t kArchipelagoShapedHash = 0x0fcae21e66b660eaull;
     EXPECT_EQ(hash, kArchipelagoShapedHash)
         << "shipped archipelago preset terrain drifted; if intentional, bump "
         << "kArchipelagoShapedHash deliberately and document before/after in "

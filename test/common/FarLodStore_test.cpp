@@ -983,8 +983,7 @@ TEST(FarLodStoreTest, PristineTileBuildIsDeterministic) {
     EXPECT_EQ(ComputeFarLodTileHash(first), ComputeFarLodTileHash(replay));
     // v0.3.0 FSD3 metadata now hashes zero-brick tiles on every compiler.
     // Re-pinned from measured terrain bytes plus the current payload metadata.
-    EXPECT_EQ(ComputeFarLodTileHash(first),
-              0xa217e66441cc964bull)
+    EXPECT_EQ(ComputeFarLodTileHash(first), 0xa217e66441cc964bull)
         << "pristine far-LOD tile bytes changed";
     std::printf("farlod fixture tile hash (seed %d, F1, r0.0): %016llx\n",
                 kFixtureSeed,
@@ -1301,8 +1300,7 @@ TEST(FarLodRegionMesher, FixtureRegionMeshIsDeterministic) {
 
     EXPECT_EQ(HashMeshBytes(first), HashMeshBytes(second));
     // Re-pinned for cave_style/shaping_enabled retirement. Every toolchain shares this golden.
-    EXPECT_EQ(HashMeshBytes(first), 0x7291723bda29eb0cull)
-        << "pristine F1 mesh bytes changed";
+    EXPECT_EQ(HashMeshBytes(first), 0x7291723bda29eb0cull) << "pristine F1 mesh bytes changed";
     std::printf("farlod fixture region mesh hash (seed %d, F1, r0.0): %016llx\n",
                 kFixtureSeed,
                 static_cast<unsigned long long>(HashMeshBytes(first)));
@@ -1335,8 +1333,7 @@ TEST(FarLodRegionMesher, FixtureRegionMeshIsDeterministic) {
     EXPECT_EQ(HashMeshBytes(mesh_f2), HashMeshBytes(mesh_f2_repeat))
         << "zero-brick F2 mesh bytes must remain deterministic";
     // Re-pinned for cave_style/shaping_enabled retirement. Every toolchain shares this golden.
-    EXPECT_EQ(HashMeshBytes(mesh_f2), 0x48568b20f7fdbca1ull)
-        << "zero-brick F2 mesh bytes changed";
+    EXPECT_EQ(HashMeshBytes(mesh_f2), 0x48568b20f7fdbca1ull) << "zero-brick F2 mesh bytes changed";
 }
 
 TEST(FarLodRegionMesher, AdjacentRegionsShareBorderVertexPositions) {
