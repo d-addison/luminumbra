@@ -267,7 +267,7 @@ def main():
             ),
         }
         out = os.path.join(FIXTURE_DIR, f"{name}.json")
-        with open(out, "w") as f:
+        with open(out, "w", encoding="utf-8") as f:
             json.dump(fixture, f, indent=2)
             f.write("\n")
         print(f"[write] {out}  HI={hyp['integral']} measured_beta={spec_beta['measured_beta']} "
@@ -342,7 +342,7 @@ def write_provenance(summary):
         "( erosion target); the same tiles/fixtures already serve it.",
         "",
     ]
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     print(f"[write] {path}")
 
