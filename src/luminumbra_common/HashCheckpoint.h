@@ -29,8 +29,9 @@ inline std::string_view WaterHashDifferenceSection(std::string_view a, std::stri
         return true;
     };
     if (envelope_shape(a) && envelope_shape(b)) {
-        return a.substr(16 + kWaterScheduleHashLabel.size()) !=
-                       b.substr(16 + kWaterScheduleHashLabel.size())
+        return a.substr(0, 16) == b.substr(0, 16) &&
+                       a.substr(16 + kWaterScheduleHashLabel.size()) !=
+                           b.substr(16 + kWaterScheduleHashLabel.size())
                    ? "water/schedule"
                    : "water";
     }

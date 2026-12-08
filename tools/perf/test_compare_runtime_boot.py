@@ -303,6 +303,39 @@ class CompareRuntimeBootTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         self.assertIn("python tools/perf/test_compare_runtime_boot.py", workflow)
 
+    def test_runner_normalizes_cache_role_before_building_argument(self):
+        runner = (ROOT / "test/performance/run_runtime_boot_metrics.ps1").read_text(encoding="utf-8")
+        runner = "\n".join(line for line in runner.splitlines() if not line.lstrip().startswith("#"))
+        normalization = "$CacheRole = $CacheRole.ToLowerInvariant()"
+        self.assertIn(normalization, runner)
+        self.assertLess(runner.index(normalization), runner.index('"--$CacheRole"'))
+
+    def test_runner_resolves_output_before_any_paths_or_child_arguments(self):
+        runner = (ROOT / "test/performance/run_runtime_boot_metrics.ps1").read_text(encoding="utf-8")
+        runner = "\n".join(line for line in runner.splitlines() if not line.lstrip().startswith("#"))
+        resolution = "$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)"
+        self.assertIn(resolution, runner)
+        for use in ("New-Item -ItemType Directory -Force -Path $OutputDir",
+                    "Split-Path -Parent $OutputDir", "Join-Path $OutputDir", "$arguments = @("):
+            with self.subTest(use=use):
+                self.assertLess(runner.index(resolution), runner.index(use))
+
+    def test_runner_resolves_executable_and_quotes_output_for_windows_child(self):
+        runner = (ROOT / "test/performance/run_runtime_boot_metrics.ps1").read_text(encoding="utf-8")
+        runner = "\n".join(line for line in runner.splitlines() if not line.lstrip().startswith("#"))
+        resolution = "$ExePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExePath)"
+        self.assertIn(resolution, runner)
+        for use in ("Test-Path -LiteralPath $ExePath", "-FilePath $ExePath",
+                    "-WorkingDirectory (Split-Path -Parent $ExePath)"):
+            self.assertLess(runner.index(resolution), runner.index(use))
+        # Start-Process joins ArgumentList with spaces. Quote the directory and
+        # double trailing backslashes so drive roots survive the closing quote.
+        quoting = r"""$quotedOutputDir = '"' + ($OutputDir -replace '(\\+)$', '$1$1') + '"'"""
+        self.assertIn(quoting, runner)
+        self.assertLess(runner.index(quoting), runner.index("$arguments = @("))
+        arguments = runner.split("$arguments = @(", 1)[1].split("\n)", 1)[0]
+        self.assertIn("\n    $quotedOutputDir\n", arguments + "\n")
+
     def test_schema_and_field_order_match_cpp_literal(self):
         module = runpy.run_path(str(TOOL))
         source = (ROOT / "test/rendering/ProgramBinaryCache_test.cpp").read_text(encoding="utf-8")
