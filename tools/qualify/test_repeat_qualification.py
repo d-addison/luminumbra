@@ -46,7 +46,7 @@ def load_harness() -> ModuleType:
 
 rq = load_harness()
 
-FAKE_CHILD_SOURCE = r'''
+FAKE_CHILD_SOURCE = """
 import json
 import os
 import signal
@@ -98,12 +98,12 @@ if kind == "segv_core":
     os.kill(os.getpid(), signal.SIGSEGV)
 if kind == "hang":
     grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
-    (crash_dir / "grandchild.pid").write_text(str(grandchild.pid))
+    (crash_dir / "grandchild.pid").write_text(str(grandchild.pid), encoding="utf-8")
     if "LUMINUMBRA_FIXTURE_READY_FILE" in os.environ:
         Path(os.environ["LUMINUMBRA_FIXTURE_READY_FILE"]).write_text("ready", encoding="utf-8")
     time.sleep(600)
 if kind == "probe":
-    receipt = json.loads(Path(os.environ["LUMINUMBRA_TEST_RECEIPT"]).read_text())
+    receipt = json.loads(Path(os.environ["LUMINUMBRA_TEST_RECEIPT"]).read_text(encoding="utf-8"))
     print(f"receipt_iterations={len(receipt['iterations'])}", flush=True)
     write_gtest_json(1, 0, "COMPLETED")
     sys.exit(0)
@@ -128,7 +128,7 @@ if kind == "envcheck":
     sys.exit(0)
 write_gtest_json(1, 0, "COMPLETED")
 sys.exit(0)
-'''
+"""
 
 POSIX_LAUNCHER = "#!{python}\n"
 WINDOWS_LAUNCHER = '@"{python}" -I "{child}" %*\r\n'
@@ -268,7 +268,7 @@ def pid_alive(pid: int, timeout: float = 30) -> bool:
         return True
     try:
         # A zombie still answers kill(pid, 0) but is already dead.
-        fields = stat.read_text().rsplit(")", 1)[-1].split()
+        fields = stat.read_text(encoding="utf-8").rsplit(")", 1)[-1].split()
     except (FileNotFoundError, ProcessLookupError):
         # The process was reaped between kill(pid, 0) and reading its status.
         return False
@@ -604,7 +604,7 @@ class RepeatQualificationTest(HarnessTestCase):
             self.assertTrue(log.is_file(), log)
             self.assertIn(f"fake child iteration={index}", log.read_text(encoding="utf-8"))
             gtest_json = Path(receipt["iterations"][index - 1]["gtest_json"])
-            self.assertEqual(json.loads(gtest_json.read_text())["tests"], 1)
+            self.assertEqual(json.loads(gtest_json.read_text(encoding="utf-8"))["tests"], 1)
 
     def test_nonzero_exit_is_a_failure(self) -> None:
         result = self.run_script(count=3, mode="exit3@2")
@@ -633,7 +633,7 @@ class RepeatQualificationTest(HarnessTestCase):
 
         grandchild_file = Path(iteration["crash_dir"]) / "grandchild.pid"
         self.assertTrue(grandchild_file.is_file())
-        grandchild_pid = int(grandchild_file.read_text())
+        grandchild_pid = int(grandchild_file.read_text(encoding="utf-8"))
         deadline = time.monotonic() + 5
         while pid_alive(grandchild_pid) and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -1129,7 +1129,7 @@ class FixtureWatchdogTest(HarnessTestCase):
                              diagnostic_dir=Path(destination))
             retained = list(Path(destination).glob("fixture-watchdog-*/fixture"))
             self.assertEqual(len(retained), 1)
-            receipt = json.loads((retained[0] / "out dir" / "receipt.json").read_text())
+            receipt = json.loads((retained[0] / "out dir" / "receipt.json").read_text(encoding="utf-8"))
             # POSIX iteration groups are stopped before their outer owner; it
             # may truthfully record their signal failure before outer cleanup.
             self.assertIn(receipt["status"], ("running", "failed", "aborted"))
@@ -1137,12 +1137,12 @@ class FixtureWatchdogTest(HarnessTestCase):
             self.assertLessEqual(len(receipt["iterations"]), 1)
             pid_files = list(retained[0].rglob("grandchild.pid"))
             self.assertEqual(len(pid_files), 1)
-            grandchild_pid = int(pid_files[0].read_text())
+            grandchild_pid = int(pid_files[0].read_text(encoding="utf-8"))
             # Cleanup, not the assertion, must wait for inherited log handles.
             self.assertFalse(pid_alive(grandchild_pid), "fixture descendant survived outer watchdog")
             logs = list(retained[0].rglob("iter-1.log"))
             self.assertEqual(len(logs), 1)
-            self.assertIn("fake child iteration=1 mode hang", logs[0].read_text())
+            self.assertIn("fake child iteration=1 mode hang", logs[0].read_text(encoding="utf-8"))
             self.assertFalse(list(retained[0].rglob("iter-2.log")), "harness launched during cleanup")
 
     def test_fixture_runner_keeps_separate_output_streams(self) -> None:
@@ -1184,7 +1184,7 @@ class InterruptCleanupTest(HarnessTestCase):
                         if time.monotonic() >= deadline:
                             self.fail("interrupt fixture did not become ready")
                         time.sleep(0.01)
-                    grandchild_pid = int((crash / "grandchild.pid").read_text())
+                    grandchild_pid = int((crash / "grandchild.pid").read_text(encoding="utf-8"))
                     self.assertGreater(grandchild_pid, 0)
                     self.assertIsNone(process.poll())
                     injected = True
@@ -3918,7 +3918,7 @@ class QualificationSafetyTest(HarnessTestCase):
         self.assertEqual(code, 0)
         receipt = self.assert_finalized("passed")
         self.assertEqual(launched, [Path(receipt["exe"]["snapshot_path"])])
-        self.assertIn("fake child iteration=1", Path(receipt["iterations"][0]["log_path"]).read_text())
+        self.assertIn("fake child iteration=1", Path(receipt["iterations"][0]["log_path"]).read_text(encoding="utf-8"))
 
     def test_replacement_during_copy_fails_preflight_and_cleans_snapshot(self) -> None:
         original_copy = rq.shutil.copy2
@@ -4580,7 +4580,7 @@ class CorePatternTest(unittest.TestCase):
         self.assertFalse(check["writable"])
 
     def test_core_directory_that_cannot_be_created_fails(self) -> None:
-        (self.work / "blocker").write_text("a file, not a directory")
+        (self.work / "blocker").write_text("a file, not a directory", encoding="utf-8")
         check = rq.core_directory_preflight(self.work / "blocker" / "cores", self.work)
         self.assertIn("could not be created", check["problem"])
 
@@ -4635,9 +4635,9 @@ class CorePatternTest(unittest.TestCase):
         run_dir.mkdir(parents=True)
         skip = rq.harness_output_skip(run_dir, receipt)
         before = rq.snapshot_files(cores, recursive=True, skip=skip)
-        (run_dir / "iter-1.log").write_text("log")
-        (cores / "out" / receipt.name).write_text("{}")
-        (cores / "out" / f".{receipt.name}.abc.tmp").write_text("{}")
+        (run_dir / "iter-1.log").write_text("log", encoding="utf-8")
+        (cores / "out" / receipt.name).write_text("{}", encoding="utf-8")
+        (cores / "out" / f".{receipt.name}.abc.tmp").write_text("{}", encoding="utf-8")
         self.assertEqual(rq.copy_changed_files(cores, before, self.root / "dest", True, skip), [])
 
 
