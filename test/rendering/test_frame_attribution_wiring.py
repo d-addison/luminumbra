@@ -4113,6 +4113,23 @@ class TaauReplayLifetimeWiring(unittest.TestCase):
         self.assertNotIn("taau_replay_output", block(taau, "void TaauPass::init("))
 
 
+def flash_upload_pairs(lighting):
+    """Return (generated uniform, setter, value) for each flash slot in LightingPass."""
+    loop = compact(block(lighting, "for (std::size_t i = 0; i < flash_count; ++i)"))
+    generated = re.search(r"::Names\{(.*?)\};", loop)
+    assert generated, "flash names are no longer generated as one Names initializer"
+    names = []
+    for element in generated[1].split(","):
+        parsed = re.fullmatch(r'\s*"(\w+)" \+ suffix\s*', element)
+        assert parsed, f"unexpected generated flash name: {element!r}"
+        names.append(parsed[1])
+    uploads = re.findall(r"->set(Vec2|Float|Int)\(names\[(\d+)\], ([^;]+)\);", loop)
+    assert sorted(int(slot) for _setter, slot, _value in uploads) == list(range(len(names))), \
+        "every generated flash name needs exactly one upload"
+    by_slot = {int(slot): (setter, value) for setter, slot, value in uploads}
+    return [(name, *by_slot[slot]) for slot, name in enumerate(names)]
+
+
 class StormLightningWiring(unittest.TestCase):
     def test_every_scenario_projects_world_geometry_without_screen_remapping(self):
         sweep = read(CLIENT / "core/scenarios/WorldVisualSweep.cpp")
@@ -4369,11 +4386,35 @@ class StormLightningWiring(unittest.TestCase):
         self.assertIn("for (std::size_t i = 0; i < flash_count; ++i)", lighting)
         self.assertIn("const auto& flash = lit.flashes.entries[i];", lighting)
         # Indexed names are built once per shader generation, then uploaded by slot.
-        for slot, (uniform, value) in enumerate((("u_flashNdc", "flash.strike_ndc"),
-                                                 ("u_flashPulse", "flash.pulse"),
-                                                 ("u_flashOnscreen", "flash.onscreen ? 1 : 0"))):
-            self.assertIn('"' + uniform + '" + suffix', lighting)
-            self.assertIn("(names[" + str(slot) + "], " + value + ")", lighting)
+        # Pair each generated name with the setter and value that uploads it, so a
+        # swapped name order cannot pass while every separate fragment still matches.
+        self.assertEqual(
+            flash_upload_pairs(lighting),
+            [("u_flashNdc", "Vec2", "flash.strike_ndc"),
+             ("u_flashPulse", "Float", "flash.pulse"),
+             ("u_flashOnscreen", "Int", "flash.onscreen ? 1 : 0")])
+        for uniform, setter, _value in flash_upload_pairs(lighting):
+            declared = re.search(r"uniform (\w+)\s+" + uniform + r"\[MAX_STRIKE_FLASHES\];", shader)
+            self.assertIsNotNone(declared, uniform)
+            self.assertEqual({"vec2": "Vec2", "float": "Float", "int": "Int"}[declared[1]],
+                             setter, uniform)
+
+    def test_flash_upload_pairing_rejects_swapped_generated_names(self):
+        lighting = read(CLIENT / "rendering/passes/LightingPass.cpp")
+        expected = flash_upload_pairs(lighting)
+        swapped = ('"u_flashNdc" + suffix, "u_flashPulse" + suffix, "u_flashOnscreen" + suffix')
+        self.assertIn(swapped, lighting)
+        mutated = lighting.replace(
+            swapped,
+            '"u_flashPulse" + suffix, "u_flashNdc" + suffix, "u_flashOnscreen" + suffix')
+        self.assertNotEqual(flash_upload_pairs(mutated), expected)
+        # A fourth uploaded slot without a generated name is refused outright.
+        extra = lighting.replace(
+            "m_lightning_overlay_shader->setInt(names[2], flash.onscreen ? 1 : 0);",
+            "m_lightning_overlay_shader->setInt(names[2], flash.onscreen ? 1 : 0);\n"
+            "        m_lightning_overlay_shader->setFloat(names[3], flash.pulse);")
+        with self.assertRaises(AssertionError):
+            flash_upload_pairs(extra)
         for path in ("core/ScenarioRunnerDrive.cpp", "core/scenarios/WorldVisualSweep.cpp"):
             source = read(CLIENT / path)
             self.assertEqual(source.count("lstate.flashes = composed.flashes;"),

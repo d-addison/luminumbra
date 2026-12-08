@@ -1927,27 +1927,30 @@ int main(int argc, char* argv[]) {
     g_app.capture.render_benchmark_screenshot =
         GetCommandLineOption(argc, argv, "--render-benchmark-screenshot", "");
     {
-        const std::string cp = GetCommandLineOption(argc, argv, "--cam-pos", "");
-        if (!cp.empty()) {
-            float x = 0, y = 0, z = 0;
-            if (std::sscanf(cp.c_str(), "%f,%f,%f", &x, &y, &z) == 3) {
-                g_app.capture.fixed_cam_pos = glm::vec3(x, y, z);
+        try {
+            if (const auto cp = ParseCommandLineFloat3Option(argc, argv, "--cam-pos")) {
+                g_app.capture.fixed_cam_pos = glm::vec3((*cp)[0], (*cp)[1], (*cp)[2]);
                 g_app.capture.fixed_cam = true;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --cam-pos value; refusing capture: {}", error.what());
+            return 2;
         }
-        const std::string cy = GetCommandLineOption(argc, argv, "--cam-yaw", "");
-        if (!cy.empty()) {
-            if (!Luminumbra::Core::ParseNumber(cy, g_app.capture.fixed_cam_yaw)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --cam-yaw value; refusing capture");
-                return 2;
+        try {
+            if (const auto cy = ParseCommandLineFloatOption(argc, argv, "--cam-yaw")) {
+                g_app.capture.fixed_cam_yaw = *cy;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --cam-yaw value; refusing capture: {}", error.what());
+            return 2;
         }
-        const std::string cpi = GetCommandLineOption(argc, argv, "--cam-pitch", "");
-        if (!cpi.empty()) {
-            if (!Luminumbra::Core::ParseNumber(cpi, g_app.capture.fixed_cam_pitch)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --cam-pitch value; refusing capture");
-                return 2;
+        try {
+            if (const auto cpi = ParseCommandLineFloatOption(argc, argv, "--cam-pitch")) {
+                g_app.capture.fixed_cam_pitch = *cpi;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --cam-pitch value; refusing capture: {}", error.what());
+            return 2;
         }
     }
     // --scene-config <json>: compose a full scene to match a reference, then capture.
@@ -2221,25 +2224,29 @@ int main(int argc, char* argv[]) {
                    : 2;
     };
     {
-        const std::string ds = GetCommandLineOption(argc, argv, "--timelapse-daystep", "");
-        if (!ds.empty()) {
-            if (!Luminumbra::Core::ParseNumber(ds, g_app.capture.timelapse_daystep)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-daystep value; refusing capture");
-                if (capture_verdict) {
-                    return refuse_verdict_run("invalid --timelapse-daystep value");
-                }
-                return 2;
+        try {
+            if (const auto ds = ParseCommandLineFloatOption(argc, argv, "--timelapse-daystep")) {
+                g_app.capture.timelapse_daystep = *ds;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --timelapse-daystep value; refusing capture: {}",
+                                  error.what());
+            if (capture_verdict) {
+                return refuse_verdict_run("invalid --timelapse-daystep value");
+            }
+            return 2;
         }
-        const std::string t0 = GetCommandLineOption(argc, argv, "--timelapse-tod", "");
-        if (!t0.empty()) {
-            if (!Luminumbra::Core::ParseNumber(t0, g_app.capture.timelapse_tod)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture");
-                if (capture_verdict) {
-                    return refuse_verdict_run("invalid --timelapse-tod value");
-                }
-                return 2;
+        try {
+            if (const auto t0 = ParseCommandLineFloatOption(argc, argv, "--timelapse-tod")) {
+                g_app.capture.timelapse_tod = *t0;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture: {}",
+                                  error.what());
+            if (capture_verdict) {
+                return refuse_verdict_run("invalid --timelapse-tod value");
+            }
+            return 2;
         }
         const std::string td = GetCommandLineOption(argc, argv, "--timelapse-dir", "");
         g_app.capture.timelapse_dir = !td.empty()
