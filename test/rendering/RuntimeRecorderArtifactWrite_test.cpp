@@ -177,44 +177,41 @@ TEST(RuntimeRecorderArtifactWrite, StateRecorderWritesCompleteRecords) {
 
 TEST(RuntimeRecorderArtifactWrite, StateRecorderReportsLastKnownWriteFailure) {
     const ScopedDirectory directory;
-    if (!LinkArtifactToFullDevice(directory.path() / "last-known-runtime.json")) {
-        GTEST_SKIP() << "A full-device symlink is unavailable on this platform";
-    }
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     RuntimeStateRecorder recorder(ConfigWithArtifactDir(directory.path()), camera);
-    EXPECT_FALSE(recorder.capture("startup_requested", nullptr, nullptr, nullptr, 0, {}));
-    EXPECT_FALSE(recorder.mark_unhandled_exception(7));
+    // Both writers must refuse to report success; `||` reports success if either one does.
+    ExpectArtifactWriteFailure(directory.path() / "last-known-runtime.json", [&recorder] {
+        return recorder.capture("startup_requested", nullptr, nullptr, nullptr, 0, {}) ||
+               recorder.mark_unhandled_exception(7);
+    });
 }
 
 TEST(RuntimeRecorderArtifactWrite, StateRecorderReportsMemoryWatermarkWriteFailure) {
     const ScopedDirectory directory;
-    if (!LinkArtifactToFullDevice(directory.path() / "memory-watermark.json")) {
-        GTEST_SKIP() << "A full-device symlink is unavailable on this platform";
-    }
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     RuntimeStateRecorder recorder(ConfigWithArtifactDir(directory.path()), camera);
-    EXPECT_FALSE(recorder.write_memory_watermark("main_loop", ProcessMemoryStats{}, 4096));
+    ExpectArtifactWriteFailure(directory.path() / "memory-watermark.json", [&recorder] {
+        return recorder.write_memory_watermark("main_loop", ProcessMemoryStats{}, 4096);
+    });
 }
 
 TEST(RuntimeRecorderArtifactWrite, StateRecorderReportsShutdownWriteFailure) {
     const ScopedDirectory directory;
-    if (!LinkArtifactToFullDevice(directory.path() / "shutdown.json")) {
-        GTEST_SKIP() << "A full-device symlink is unavailable on this platform";
-    }
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     RuntimeStateRecorder recorder(ConfigWithArtifactDir(directory.path()), camera);
     const Luminumbra::JobSystem::RuntimeStats job_stats;
-    EXPECT_FALSE(recorder.write_shutdown({"job_system_shutdown"}, job_stats));
+    ExpectArtifactWriteFailure(directory.path() / "shutdown.json", [&recorder, &job_stats] {
+        return recorder.write_shutdown({"job_system_shutdown"}, job_stats);
+    });
 }
 
 TEST(RuntimeRecorderArtifactWrite, StateRecorderReportsShutdownProgressWriteFailure) {
     const ScopedDirectory directory;
-    if (!LinkArtifactToFullDevice(directory.path() / "shutdown.json")) {
-        GTEST_SKIP() << "A full-device symlink is unavailable on this platform";
-    }
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     RuntimeStateRecorder recorder(ConfigWithArtifactDir(directory.path()), camera);
-    EXPECT_FALSE(recorder.write_shutdown_progress({"query_cleanup_started"}));
+    ExpectArtifactWriteFailure(directory.path() / "shutdown.json", [&recorder] {
+        return recorder.write_shutdown_progress({"query_cleanup_started"});
+    });
 }
 
 } // namespace
