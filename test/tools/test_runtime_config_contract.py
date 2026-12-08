@@ -709,16 +709,16 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("{constSaveGuardguard;", rename)
         self.assertLess(rename.index("contents!=expected_bytes"),
                         rename.index("ReclaimAbandonedStaging(destination)"))
-        self.assertLess(rename.index("std::filesystem::equivalent(source,destination,error)"),
+        self.assertLess(rename.index("PublicationFilesystem::equivalent(source,destination,error)"),
                         rename.index("WriteFileDurably(destination,bytes,destination,errors,&published_identity)"))
         self.assertIn('AddError(errors,"renamedestinationisoccupiedorcannotbeinspected");'
                       'returnfalse;', rename)
         self.assertLess(rename.index("publication.Publish(errors)"),
-                        rename.rindex("std::filesystem::remove(source,error)"))
-        self.assertLess(rename.rindex("std::filesystem::remove(source,error)"),
+                        rename.rindex("PublicationFilesystem::remove(source,error)"))
+        self.assertLess(rename.rindex("PublicationFilesystem::remove(source,error)"),
                         rename.index("publication.Commit()"))
         self.assertIn("returnFlushRemovalDirectory(source,errors);", rename)
-        self.assertIn("std::filesystem::create_hard_link(destination,candidate,error)", rename)
+        self.assertIn("PublicationFilesystem::create_hard_link(destination,candidate,error)", rename)
         self.assertIn("MatchesFileIdentity(destination,published_identity)", rename)
         self.assertIn("ReplaceRegionFileAtomically(backup,destination,errors)", rename)
 
@@ -734,7 +734,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("::FlushFileBuffers(m_handle)", publish)
         journal = compact_cpp((ROOT / "src/luminumbra_common/persistence/CreatedWorldArtifacts.h")
                               .read_text(encoding="utf-8"))
-        self.assertIn("::CreateHardLinkW(bound_destination.c_str(),original_name.c_str(),nullptr)",
+        self.assertIn("::CreateHardLinkW(Filesystem::NativeFilePath(bound_destination).c_str(),Filesystem::NativeFilePath(original_name).c_str(),nullptr)",
                       journal)
         self.assertIn("link->ReplaceIfExists=FALSE", journal)
         self.assertIn("WindowsVacantPublicationNameError(bound_destination)", journal)
@@ -935,9 +935,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
         cleanup = cleanup[:cleanup.index("#ifdefined(_WIN32)")]
         self.assertIn('if(StagingNameEquals(destination.filename(),"active-regions.arl"))', cleanup)
-        self.assertIn('elseif(ReclaimOwnedLedgerStaging(entry.path()))', cleanup)
+        self.assertIn('elseif(ReclaimOwnedLedgerStaging(entry_path))', cleanup)
         self.assertLess(cleanup.index('StagingNameEquals(destination.filename(),"active-regions.arl")'),
-                        cleanup.index('StagingFileabandoned(entry.path(),StagingFile::Mode::Inspect)'))
+                        cleanup.index('StagingFileabandoned(entry_path,StagingFile::Mode::Inspect)'))
         self.assertIn("abandoned.identity(identity)&&abandoned.remove_bound()", cleanup)
         owned = service[service.index("boolReclaimOwnedLedgerStaging("):service.index("std::filesystem::pathNextLedgerTempPath(")]
         self.assertLess(owned.index("ValidStagingOwnership(staging,payload,record)"),
@@ -970,7 +970,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
                               .read_text(encoding="utf-8"))
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
-        self.assertIn('if(StagingNameEquals(entry.path().extension(),".owner"))', cleanup)
+        self.assertIn('if(StagingNameEquals(entry_path.extension(),".owner"))', cleanup)
         self.assertIn('staging.replace_extension();if(ReclaimOrphanedLedgerStaging(staging))', cleanup)
         validator = service[service.index("boolValidOrphanedStagingOwnership("):
                             service.index("boolStagingPathMissing(")]
@@ -1038,7 +1038,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         missing = service[service.index("boolStagingPathMissing("):
                           service.index("boolReclaimOrphanedLedgerStaging(")]
         windows, posix = missing.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
-        self.assertIn('constHANDLEleaf=::CreateFileW(staging.c_str(),FILE_READ_ATTRIBUTES,'
+        self.assertIn('constHANDLEleaf=::CreateFileW(Filesystem::NativeFilePath(staging).c_str(),FILE_READ_ATTRIBUTES,'
                       'FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,'
                       'FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);', windows)
         ordered = ('if(leaf!=INVALID_HANDLE_VALUE){', 'if(!::CloseHandle(leaf))',
@@ -1105,7 +1105,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                               .read_text(encoding="utf-8"))
         finish = service[service.index("boolfinish_write("):service.index("boolread_record(")]
         ordered = ("identity(before)", "::CloseHandle(m_handle)",
-                   "m_handle=INVALID_HANDLE_VALUE", "::CreateFileW(m_path.c_str(),",
+                   "m_handle=INVALID_HANDLE_VALUE", "::CreateFileW(Filesystem::NativeFilePath(m_path).c_str(),",
                    "access==RetainedAccess::Read?GENERIC_READ:FILE_READ_ATTRIBUTES",
                    "FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE", "identity(after)")
         positions = [finish.index(value) for value in ordered]
@@ -1127,9 +1127,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         publication = service.split("boolReplaceRegionFileAtomically(", 2)[1]
         self.assertIn("constDWORDflags=MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH;", publication)
         ordered = ("if(artifacts){artifacts->publish_file(temp,destination);returntrue;}",
-                   "::MoveFileExW(temp.c_str(),destination.c_str(),flags)", "constDWORDattributes_error=::GetLastError()",
+                   "::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),flags)", "constDWORDattributes_error=::GetLastError()",
                    "if(retained_payload)retained_payload->retain_publication_identity();",
-                   "autofile=::CreateFileW(temp.c_str(),",
+                   "autofile=::CreateFileW(Filesystem::NativeFilePath(temp).c_str(),",
                    "Detail::WindowsPublishWithoutReplacement(")
         positions = []
         offset = 0
@@ -1137,7 +1137,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             position = publication.index(value, offset)
             positions.append(position)
             offset = position + len(value)
-        replacement = publication.index("::MoveFileExW(temp.c_str(),destination.c_str(),flags)")
+        replacement = publication.index("::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),flags)")
         self.assertIn("if(retained_payload)retained_payload->retain_publication_identity();",
                       publication[:replacement])
         self.assertEqual(positions, sorted(positions))
@@ -1186,7 +1186,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         promotion = service[service.index("boolpromote_seed("):
                             service.index("booltruncate_payload(")]
         windows, posix = promotion.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
-        self.assertIn("::MoveFileExW(m_path.c_str(),destination.c_str(),MOVEFILE_WRITE_THROUGH)", windows)
+        self.assertIn("::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),Filesystem::NativeFilePath(destination).c_str(),MOVEFILE_WRITE_THROUGH)", windows)
         self.assertNotIn("MOVEFILE_REPLACE_EXISTING", windows)
         self.assertIn("occupied=error==ERROR_FILE_EXISTS||error==ERROR_ALREADY_EXISTS;", windows)
         self.assertEqual(posix.count("occupied=errno==EEXIST;"), 3)
@@ -1227,7 +1227,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("ReclaimOrphanedLedgerStaging(staging)", reclaim)
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
-        self.assertIn('if(StagingNameEquals(entry.path().extension(),".claim"))', cleanup)
+        self.assertIn('if(StagingNameEquals(entry_path.extension(),".claim"))', cleanup)
         self.assertIn("staging.replace_extension();if(ReclaimClaimedLedgerStaging(staging))", cleanup)
         native = service[service.index("classStagingFile{"):
                          service.index("std::filesystem::pathOwnershipPath(")]
@@ -1293,11 +1293,11 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("returnfold(left)==fold(right);#elsereturnleft==right;", matching)
         self.assertIn("name.native().size()==expected.native().size()&&StagingNameHasPrefix(name,expected)", matching)
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
-        for call in ('StagingNameHasPrefix(entry.path().filename(),prefix)',
+        for call in ('StagingNameHasPrefix(entry_path.filename(),prefix)',
                      'StagingNameEquals(destination.filename(),"active-regions.arl")',
-                     'StagingNameEquals(entry.path().extension(),".owner")'):
+                     'StagingNameEquals(entry_path.extension(),".owner")'):
             self.assertLess(cleanup.index(call),
-                            cleanup.index("StagingFileabandoned(entry.path(),StagingFile::Mode::Inspect)"))
+                            cleanup.index("StagingFileabandoned(entry_path,StagingFile::Mode::Inspect)"))
 
     def test_metadata_cleanup_fixture_exercises_validated_clock_bytes(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
@@ -1574,7 +1574,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                         ledger.index("if(!has_ledger)"))
         remove = service[service.index("boolWorldSaveService::remove_file_and_staging("):]
         self.assertLess(remove.index("ReclaimAbandonedStaging(destination);"),
-                        remove.index("std::filesystem::remove(destination,error);"))
+                        remove.index("PublicationFilesystem::remove(destination,error);"))
 
     def test_roundtrip_export_requests_a_complete_snapshot(self):
         scenario = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/PersistenceRoundtrip.cpp")
@@ -1599,9 +1599,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         start = service.index("if(m_empty){")
         end = service.index("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", start)
         empty_roster = service[start:end]
-        self.assertIn("std::filesystem::remove(path,ec);}if(ec){", empty_roster)
+        self.assertIn("PublicationFilesystem::remove(path,ec);}if(ec){", empty_roster)
         self.assertLess(empty_roster.index("LockPublication(path)"),
-                        empty_roster.index("std::filesystem::remove(path,ec)"))
+                        empty_roster.index("PublicationFilesystem::remove(path,ec)"))
         self.assertIn("if(!AllowPublication(path,true,errors)){", empty_roster)
         self.assertIn("returnfalse;", empty_roster)
         self.assertIn("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", service[end:])
@@ -1908,7 +1908,15 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         ready = cpp_block(self.world, "boolSHIELD_WorldSystem::EnsureSurfaceReadyNear(")
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Meshing)", ready)
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Ready)", ready)
-        self.assertNotIn("observe_lifecycle", ready)
+        worker = cpp_block(ready, "build_jobs.emplace_back([this,build_chunk,seed_inputs]()")
+        self.assertNotIn("observe_lifecycle", worker)
+        # Collision publication refreshes the candidate index on the host thread,
+        # after the workers finish; workers must still only enqueue state changes.
+        self.assertEqual(ready.count("m_activation_index.observe_lifecycle(*chunk);"), 1)
+        self.assertLess(ready.index("for(auto&job:build_jobs){job();}"),
+                        ready.index("m_activation_index.observe_lifecycle(*chunk);"))
+        collision = ready[ready.index("std::size_tcollision_count=0;"):]
+        self.assertIn("m_activation_index.observe_lifecycle(*chunk);", collision)
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("common/ActivationResidencyIndex_test.cpp", cmake)
 

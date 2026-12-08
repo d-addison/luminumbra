@@ -23,9 +23,188 @@ def body(text, marker):
     raise AssertionError(f"Unclosed function: {marker}")
 
 
+def filesystem_path_calls(text):
+    """Find direct path I/O, including aliases and iterator constructors.
+
+    The sole approved adapter is checked separately, including its value-only
+    status predicates. Default end iterators have no path and are allowed here.
+    Scanning is bounded by the persistence sources' lengths.
+    """
+    masked = re.sub(
+        r'//[^\n]*|/\*.*?\*/|R"(?P<delimiter>[^ ()\\\t\r\n]{0,16})\(.*?\)(?P=delimiter)"|'
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        lambda match: " " * len(match.group()), text, flags=re.S,
+    )
+    aliases = {"std::filesystem"}
+    declarations = re.findall(r"namespace\s+(\w+)\s*=\s*([\w\s:]+)\s*;", masked)
+    for alias, target in declarations:
+        if re.sub(r"\s+", "", target).removeprefix("::") in aliases:
+            aliases.add(alias)
+    namespace = "(?:" + "|".join(re.escape(alias).replace("::", r"\s*::\s*")
+                                 for alias in sorted(aliases)) + ")"
+    operations = (r"create_directories|create_directory|create_hard_link|create_symlink|"
+                  r"create_directory_symlink|rename|remove|remove_all|copy|copy_file|copy_symlink|"
+                  r"resize_file|permissions|last_write_time|exists|symlink_status|status|"
+                  r"is_directory|is_regular_file|is_symlink|is_empty|file_size|hard_link_count|"
+                  r"equivalent|directory_iterator|recursive_directory_iterator|canonical|weakly_canonical")
+    sites = []
+    if re.search(r"using\s+namespace\s+" + namespace + r"\s*;", masked):
+        sites.append((1, "unqualified filesystem namespace import"))
+    for match in re.finditer(namespace + r"\s*::\s*(" + operations + r")\b", masked):
+        # Iterator declarations have a variable name between the type and '('.
+        arguments = re.match(r"\s*(?:\w+\s*)?[({]\s*([^;]*)", masked[match.end():])
+        if not arguments:
+            if match[1] not in {"directory_iterator", "recursive_directory_iterator"}:
+                sites.append((text.count("\n", 0, match.start()) + 1, match[1]))
+            continue
+        argument = arguments[1]
+        if argument.startswith((")", "}")) and match[1] in {
+                "directory_iterator", "recursive_directory_iterator"}:
+            continue  # Default end iterator, with no path.
+        sites.append((text.count("\n", 0, match.start()) + 1, match[1]))
+    return sites
+
+
 class WorldEntryFilesystemWiring(unittest.TestCase):
     def setUp(self):
         self.journal = (PERSISTENCE / "CreatedWorldArtifacts.h").read_text(encoding="utf-8")
+
+    def test_native_path_identity_assertions_use_the_shared_handle_helper(self):
+        for path in ("test/common/FilesystemPath_test.cpp",
+                     "test/persistence/created_world_artifacts_test.cpp"):
+            with self.subTest(path=path):
+                source = (ROOT / path).read_text(encoding="utf-8")
+                self.assertIsNone(re.search(r"\b(?:fs|std::filesystem)::equivalent\s*\(", source))
+                self.assertIn('support/NativeFileIdentity.h"', source)
+                self.assertIn("SameFileIdentity(", source)
+
+    def test_verified_directory_readers_share_child_writes_but_keep_names_bound(self):
+        source = (ROOT / "src/luminumbra_common/core/FilesystemPath.cpp").read_text(encoding="utf-8")
+        reader = body(source, "explicit State(const std::filesystem::path& path, Kind kind")
+        windows = reader.split("#else", 1)[0]
+        self.assertIn("kind == Kind::Directory ? FILE_SHARE_WRITE : 0u", windows)
+        self.assertNotIn("FILE_SHARE_DELETE", windows)
+        native = (ROOT / "test/persistence/created_world_artifacts_test.cpp").read_text(encoding="utf-8")
+        regression = body(native, "TEST_F(CreatedWorldCleanup, VerifiedDirectoryReaderAllowsChildPublication)")
+        self.assertLess(regression.index("VerifiedFileInput parent("),
+                        regression.index("artifacts.publish_file("))
+
+    def test_shared_identity_helper_pins_both_objects_and_checks_metadata(self):
+        source = (ROOT / "test/support/NativeFileIdentity.h").read_text(encoding="utf-8")
+        helper = body(source, "inline bool SameFileIdentity(")
+        self.assertIn("::CreateFileW(path.c_str()", helper)
+        self.assertNotIn("NativeFilePath(", helper)
+        self.assertIn("FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE", helper)
+        self.assertIn("FILE_FLAG_BACKUP_SEMANTICS", helper)
+        self.assertIn("file.get() == INVALID_HANDLE_VALUE", helper)
+        self.assertIn("!::GetFileInformationByHandle(file.get(), &info)", helper)
+        self.assertIn("info.nFileIndexHigh == 0 && info.nFileIndexLow == 0", helper)
+        self.assertIn("::fstat(file.get(), &info) != 0", helper)
+        self.assertIn("const auto first = inspect(left)", helper)
+        self.assertIn("const auto second = inspect(right)", helper)
+        self.assertIn("return std::pair(std::move(file), info)", helper)
+        for field in ("dwVolumeSerialNumber", "nFileIndexHigh", "nFileIndexLow", "st_dev", "st_ino"):
+            self.assertIn(f"first.second.{field} == second.second.{field}", helper)
+
+    def test_long_path_fixture_uses_bounded_native_directory_operations(self):
+        source = (ROOT / "test/common/FilesystemPath_test.cpp").read_text(encoding="utf-8")
+        fixture = body(source, "TEST(FilesystemPath, NativeReadersAndCanonicalizationAcceptLongPaths)")
+        self.assertNotIn("InputFileRoot root", fixture)
+        self.assertNotIn("create_directories(", fixture)
+        self.assertIn("create_directory(paths::NativeFilePath(", fixture)
+        cleanup = body(source, "struct LongInputFileTree")
+        self.assertNotIn("remove_all(", cleanup)
+        self.assertIn("std::array<fs::path, 4>", cleanup)
+
+    def test_persistence_path_io_uses_native_path_adapter(self):
+        violations = []
+        for path in sorted(PERSISTENCE.rglob("*")):
+            if path.suffix not in {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp",
+                                   ".c", ".cc", ".cpp", ".cxx"} or path.name == "PublicationFilesystem.h":
+                continue
+            violations.extend(f"{path.relative_to(ROOT)}:{line}: {operation}"
+                              for line, operation in filesystem_path_calls(
+                                  path.read_text(encoding="utf-8")))
+        self.assertEqual(violations, [], "Plain persistence path I/O:\n" + "\n".join(violations))
+
+    def test_save_root_callers_use_native_path_adapter(self):
+        session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(encoding="utf-8")
+        for function in ("AdoptCreatedWorld", "ReconcileWorldStateMetadataTo", "SaveWorldMetadataTo"):
+            with self.subTest(function=function):
+                self.assertEqual(filesystem_path_calls(
+                    "namespace fs = std::filesystem;\n" + body(session, "GameSession::" + function + "(")), [])
+        runtime = (ROOT / "src/luminumbra_client/core/RuntimeScenarioConfig.cpp").read_text(
+            encoding="utf-8")
+        self.assertEqual(filesystem_path_calls(body(runtime, "ParseRuntimePathOptions(")), [])
+
+    def test_path_detector_covers_mutations_queries_aliases_and_constructors(self):
+        for namespace in ("std::filesystem", "fs", "renamed"):
+            declaration = f"namespace {namespace} = std::filesystem;\n" if "::" not in namespace else ""
+            for operation in ("create_directories", "create_directory", "rename", "remove", "exists",
+                              "symlink_status", "directory_iterator", "create_hard_link"):
+                with self.subTest(namespace=namespace, operation=operation):
+                    self.assertTrue(filesystem_path_calls(
+                        declaration + f"{namespace}::{operation}(publication, error);"))
+            self.assertTrue(filesystem_path_calls(
+                declaration + f"{namespace}::directory_iterator it(publication, error);"))
+            self.assertTrue(filesystem_path_calls(
+                declaration + f"{namespace}::directory_iterator it{{publication}};"))
+            self.assertTrue(filesystem_path_calls(declaration + f"using {namespace}::remove;"))
+        self.assertTrue(filesystem_path_calls("using namespace std::filesystem; remove(path);"))
+        self.assertTrue(filesystem_path_calls(
+            "namespace fs = std::filesystem; namespace chained = fs; chained::remove(path);"))
+        self.assertTrue(filesystem_path_calls(
+            "namespace fs = ::std::filesystem; fs::create_directories(path);"))
+        self.assertEqual(filesystem_path_calls('''
+            // std::filesystem::remove(path);
+            const char* literal = R"tag(std::filesystem::exists(path))tag";
+            PublicationFilesystem::exists(status);
+            PublicationFilesystem::is_directory(leaf);
+            fs::directory_iterator end;
+            PublicationFilesystem::remove(path, error);
+        '''), [])
+
+    def test_approved_adapter_converts_before_io_and_preserves_conversion_errors(self):
+        adapter = (PERSISTENCE / "PublicationFilesystem.h").read_text(encoding="utf-8")
+        expected = {}
+        for operation, failure in (
+                ("create_directories", "false"), ("create_directory", "false"),
+                ("remove", "false"), ("remove_all", "static_cast<std::uintmax_t>(-1)"),
+                ("exists", "false"), ("is_directory", "false"), ("is_empty", "false"),
+                ("is_symlink", "false"), ("symlink_status", "std::filesystem::file_status{}"),
+                ("hard_link_count", "static_cast<std::uintmax_t>(-1)"),
+                ("DirectoryEntries", "{}")):
+            callee = "directory_iterator" if operation == "DirectoryEntries" else operation
+            expected[operation, True, False] = (
+                "const auto native = Filesystem::NativeFilePath(path, error); "
+                f"if (error) return {failure}; return std::filesystem::{callee}(native, error);")
+            expected[operation, False, False] = (
+                f"return std::filesystem::{callee}(Filesystem::NativeFilePath(path));")
+        for operation in ("exists", "is_directory", "is_symlink", "is_regular_file"):
+            # Explicit exceptions: file_status overloads inspect values, never paths.
+            expected[operation, False, True] = f"return std::filesystem::{operation}(status);"
+        for operation, failure in (("equivalent", "false"), ("create_hard_link", "")):
+            expected[operation, True, False] = (
+                "const auto native_source = Filesystem::NativeFilePath(source, error); "
+                f"if (error) return {failure}; "
+                "const auto native_destination = Filesystem::NativeFilePath(destination, error); "
+                f"if (error) return {failure}; "
+                f"return std::filesystem::{operation}(native_source, native_destination, error);")
+        expected["EntryPath", False, False] = "return directory / entry.path().filename();"
+        actual = {}
+        outside_functions = adapter
+        for declaration in re.finditer(r"inline\s+[\w:]+\s+(\w+)\s*\(([^{}]*?)\)\s*\{", adapter):
+            key = declaration[1], "error_code" in declaration[2], "file_status" in declaration[2]
+            self.assertNotIn(key, actual)
+            actual[key] = body(adapter, declaration[0])
+            start = declaration.start()
+            end = declaration.end() + len(actual[key]) + 1
+            outside_functions = (outside_functions[:start] + " " * (end - start) +
+                                 outside_functions[end:])
+        compact = lambda value: re.sub(r"\s+", "", value)
+        self.assertEqual({key: compact(value) for key, value in actual.items()},
+                         {key: compact(value) for key, value in expected.items()})
+        self.assertEqual(filesystem_path_calls(outside_functions), [])
 
     def test_conflicting_legacy_water_uses_validated_surface_before_copy_budget(self):
         service = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
@@ -78,7 +257,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertIn("::OpenFileById(volume.get(),", retention)
         self.assertNotRegex(retention, r"::(?:ReOpenFile|DuplicateHandle)\(")
         self.assertIn("VOLUME_NAME_GUID | FILE_NAME_NORMALIZED", retention)
-        self.assertRegex(retention, r"const ScopedFile volume\(\s*::CreateFileW\(volume_path.c_str\(\),")
+        self.assertRegex(retention, r"const ScopedFile volume\(\s*::CreateFileW\(Filesystem::NativeFilePath\(volume_path\).c_str\(\),")
         self.assertIn("volume_path.resize(separator)", retention)
         self.assertIn("volume.get() == INVALID_HANDLE_VALUE", retention)
         self.assertIn("length == 0 || length >= volume_name.size()", retention)
@@ -112,7 +291,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertRegex(publication[flush:], r"throw std::system_error")
         service = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
         protected = body(service, "bool PublishProtectedMember(")
-        self.assertIn("source.publish_bound(destination, source_stage)", protected)
+        self.assertIn("source.publish_bound(destination, source_stage, &failure)", protected)
         transaction = (PERSISTENCE / "SaveTransaction.cpp").read_text(encoding="utf-8")
         commit = body(transaction, "bool SaveTransaction::commit(")
         self.assertLess(commit.index("if (!published)"), commit.index("m_state = State::Committed"))
@@ -155,7 +334,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertNotRegex(publication, r"::(?:MoveFileExW|ReplaceFileW)\(|FileRenameInfo")
         self.assertIn("retained_info.nFileIndexLow != published_info.nFileIndexLow", publication)
         check = body(self.journal, "inline DWORD WindowsVacantPublicationNameError(")
-        for token in ("::CreateFileW(destination.c_str()", "FILE_READ_ATTRIBUTES",
+        for token in ("::CreateFileW(Filesystem::NativeFilePath(destination).c_str()", "FILE_READ_ATTRIBUTES",
                       "FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE",
                       "FILE_FLAG_OPEN_REPARSE_POINT", "occupant != INVALID_HANDLE_VALUE",
                       "return ERROR_ALREADY_EXISTS", "error == ERROR_FILE_NOT_FOUND"):
@@ -171,8 +350,9 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertEqual(writer.count("Detail::WindowsPublishWithoutReplacement("), 2)
         promotion = body(writer, "bool promote_seed(")
         self.assertEqual(writer.count("::MoveFileExW("), 2)
-        self.assertIn("::MoveFileExW(m_path.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)",
-                      promotion)
+        self.assertIn("::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),"
+                      "Filesystem::NativeFilePath(destination).c_str(),MOVEFILE_WRITE_THROUGH)",
+                      re.sub(r"\s+", "", promotion))
         self.assertNotIn("MOVEFILE_REPLACE_EXISTING", promotion)
         replacing = body(writer, "bool ReplaceRegionFileAtomically(").split("#else", 1)[0]
         removing = body(writer, "bool WorldSaveService::durable_remove(")
@@ -212,15 +392,15 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertLess(collision, opening.index("return ::CreateFileW("))
         hook = body(native, "bool BeforePublish(")
         self.assertIn("std::filesystem::create_hard_link(source, destination)", hook)
-        self.assertIn("EXPECT_TRUE(std::filesystem::equivalent(source, destination))", hook)
+        self.assertIn("EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(source, destination))", hook)
         regression = body(native, "TEST_F(CreatedWorldCleanup, "
                           "RefusedPublicationNeverClaimsARacingHardLinkToTheSource)")
-        self.assertLess(regression.index("std::filesystem::equivalent(temp, destination)"),
+        self.assertLess(regression.index("Luminumbra::TestSupport::SameFileIdentity(temp, destination)"),
                         regression.index("artifacts.rollback()"))
         late = body(native, "TEST_F(CreatedWorldCleanup, "
                     "LinkCreationAfterTheVacancyCheckIsNeverOverwrittenOrClaimed)")
         for token in ("ERROR_ALREADY_EXISTS", "EXPECT_FALSE(Race().publication_completed)",
-                      "std::filesystem::equivalent(temp, destination)",
+                      "Luminumbra::TestSupport::SameFileIdentity(temp, destination)",
                       'EXPECT_EQ(Read(temp), "owned bytes\\n")', "artifacts.rollback()"):
             self.assertIn(token, late)
         self.assertIn("#define CreateHardLinkW NativeRace::Link", native)
@@ -253,8 +433,9 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         # CreateHardLinkW consumes the paths' own null-terminated wide strings;
         # publication no longer constructs a variable-sized rename record.
         linking = body(self.journal, "inline HANDLE WindowsPublishWithoutReplacement(")
-        self.assertIn("::CreateHardLinkW(bound_destination.c_str(), original_name.c_str(), nullptr)",
-                      linking)
+        self.assertIn("::CreateHardLinkW(Filesystem::NativeFilePath(bound_destination).c_str(),"
+                      "Filesystem::NativeFilePath(original_name).c_str(),nullptr)",
+                      re.sub(r"\s+", "", linking))
         self.assertNotIn("FILE_RENAME_INFO", linking)
 
     def test_publication_requires_the_exact_destination_and_rolls_back_through_its_handle(self):
@@ -344,7 +525,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
                       session)
         reclaim = body(writer, "std::size_t ReclaimAbandonedStaging(")
         self.assertIn("destination.filename().native()", reclaim)
-        self.assertIn("StagingNameHasPrefix(entry.path().filename(), prefix)", reclaim)
+        self.assertIn("StagingNameHasPrefix(entry_path.filename(), prefix)", reclaim)
 
     def test_journal_metadata_keeps_calendar_normalization_and_serialized_writers(self):
         writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
@@ -561,6 +742,13 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
                     "SetFileInformationByHandle"):
             self.assertIn(f"#define {api} NativeRace::", native)
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        service_tests = (ROOT / "test/persistence/world_save_service_test.cpp").read_text(
+            encoding="utf-8")
+        for name in ("LongPathsRetainExclusiveStagingPublicationAndReadback",
+                     "LongDirectoryPublicationRenameDiscoveryAndRollback",
+                     "PublicationPathErrorsNeverFallBackToAnotherPath"):
+            self.assertIn("TEST(WorldSaveService, " + name + ")", service_tests)
+        self.assertIn("    persistence/world_save_service_test.cpp\n", cmake)
         self.assertIn("    created_world_artifacts_test\n", cmake)
         self.assertIn("    world_entry_test\n", cmake)
         target = cmake.split("add_executable(created_world_artifacts_test", 1)[1].split(")", 1)[0]

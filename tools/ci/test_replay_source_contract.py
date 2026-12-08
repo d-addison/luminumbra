@@ -612,9 +612,9 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertRegex(creation, r'BoundedJsonDump\(\s*resolved,\s*'
                          r'Persistence::SavedInputLimits::kPresetBytes - 1,\s*saved_preset_json,\s*-1,\s*false\)')
         self.assertLess(creation.index("BoundedJsonDump("),
-                        creation.index("fs::create_directories(worldPath.parent_path())"))
+                        creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
         self.assertLess(creation.index("requiredPresetContentHash"),
-                        creation.index("fs::create_directories(worldPath.parent_path())"))
+                        creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
         self.assertLess(creation.index("LoadTerrainPresetFromJson(resolved"),
                         creation.index("ResetWorldSystems();"))
         self.assertIn("m_savedPresetJson = std::move(saved_preset_json);", creation)
@@ -835,7 +835,7 @@ class ReplaySourceContract(unittest.TestCase):
             "RuntimeScenarioConfig\nParseRuntimeScenarioConfig", 1)[0]
         self.assertIn("ParseSurfaceRadiusOptions(", paths)
         self.assertLess(paths.index("ParseSurfaceRadiusOptions("),
-                        paths.index("std::filesystem::create_directories"))
+                        paths.index("Persistence::PublicationFilesystem::create_directories"))
         main = read_source("src/luminumbra_client/main_client.cpp")
         self.assertIn("RuntimeScenarioConfig scenario_config;", main)
         main = main.split(
@@ -1790,7 +1790,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn('if (kNeedsFileReceipts)', finish)
         recovery = self.function(source, "recover_pending_journal", "")
         self.assertLess(recovery.index('RecoverReceiptCarriers(save_dir, errors, admission_blocked)'),
-                        recovery.index('fs::symlink_status(journal, ec)'))
+                        recovery.index('PublicationFilesystem::symlink_status(journal, ec)'))
         rollback = self.function(source, "RollbackEntries", "")
         self.assertIn('const auto identity = missing ? entry->rollback_retired_identity : current;', rollback)
         self.assertIn('CompleteRemoval(save_dir,', rollback)
@@ -1952,12 +1952,12 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                         publication.index('source.publish_bound('))
         staging = self.function(source, "ReclaimAbandonedStaging", "")
         self.assertIn('if (world_owned)', staging)
-        self.assertIn('SaveTransaction::complete_owned_removal(entry.path(), nullptr, false)', staging)
+        self.assertIn('SaveTransaction::complete_owned_removal(entry_path, nullptr, false)', staging)
         self.assertLess(staging.index('ReclaimClaimedLedgerStaging('),
                         staging.index('if (world_owned)'))
         shared = self.function(source, "remove_file_and_staging", "WorldSaveService::")
         self.assertLess(shared.index('SaveTransaction::publication_identity('),
-                        shared.index('std::filesystem::remove(destination, error)'))
+                        shared.index('PublicationFilesystem::remove(destination, error)'))
         self.assertIn('return durable_remove(destination, errors);', shared)
         reclaim = self.function(source, "reclaim_file_staging", "WorldSaveService::")
         self.assertIn('SaveTransaction::publication_identity(destination, expected, incoming)', reclaim)
@@ -1969,7 +1969,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       'const bool recorded_restoration = source_stage || retired_stage;',
                       'const auto completed = recorded_restoration',
                       'SaveTransaction::complete_owned_removal(destination, errors)',
-                      'SaveTransaction::complete_owned_removal(entry.path(), nullptr, false)',
+                      'SaveTransaction::complete_owned_removal(entry_path, nullptr, false)',
                       'return durable_remove(destination, errors);'):
             with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
                 self.assert_world_cleanup_consumers(source.replace(token, 'removed', 1))
@@ -2012,8 +2012,8 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         registered = self.function(registry, "complete_files", "")
         self.assertLess(registered.index('if (!complete(files))'),
                         registered.index('artifact.identity.reset();'))
-        self.assertIn('!tracked(child.path()) && child.path() != control_directory &&', registered)
-        self.assertIn('!admitted(child.path())', registered)
+        self.assertIn('!tracked(child_path) && child_path != control_directory &&', registered)
+        self.assertIn('!admitted(child_path)', registered)
         self.assertIn('creation_inventory.contains(path)', abort)
         self.assertNotIn('directory = true', complete)
 
@@ -2747,7 +2747,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         source = read_source("src/luminumbra_common/persistence/SyntheticSaveFixture.cpp")
         writer = self.function(source, "WriteSyntheticSave", "SyntheticSaveReport ")
         self.assertLess(writer.index("save already exists"), writer.index("SavedInputFile input("))
-        self.assertLess(writer.index("SavedInputFile input("), writer.index("fs::create_directories("))
+        self.assertLess(writer.index("SavedInputFile input("), writer.index("PublicationFilesystem::create_directories("))
         self.assertRegex(writer, r'write_file_durably\(\s*report.save_dir / "preset.json", '
                          r'preset_bytes, &save_errors\)')
         self.assertIn('save_errors.empty() ? "cannot persist preset" : save_errors.front()', writer)
@@ -2898,7 +2898,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         source = read_source("src/luminumbra_common/world/GameSession.cpp")
         creation = (self.function(source, "PrepareWorldCreation") +
                     self.function(source, "AdoptCreatedWorld"))
-        directory = creation.index("fs::create_directories(worldPath.parent_path())")
+        directory = creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())")
         for validation in ("nlohmann::json::parse(*customPresetJson)",
                            "ResolveEffectivePreset(resolved, presetUse)",
                            "RuntimeRoot(options.root_path)",

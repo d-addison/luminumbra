@@ -2,13 +2,6 @@
   "schema": 1,
   "entries": [
     {
-      "tu": "src/luminumbra_client/audio/MiniaudioManager.cpp",
-      "compiler": "clang",
-      "file": "src/luminumbra_client/audio/MiniaudioManager.cpp",
-      "option": "shorten-64-to-32",
-      "count": 6
-    },
-    {
       "tu": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",
       "compiler": "clang",
       "file": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",

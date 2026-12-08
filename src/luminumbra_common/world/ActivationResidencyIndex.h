@@ -143,6 +143,7 @@ public:
     }
 
     void erase(const Chunk& chunk) {
+        m_collision_candidates.erase(chunk.get_id());
         if (const auto previous = m_lifecycle_states.find(chunk.get_id());
             previous != m_lifecycle_states.end()) {
             adjust_lifecycle(previous->second.mask, false);
@@ -205,6 +206,18 @@ public:
             previous->second = LifecycleState{&chunk, mask};
         }
         adjust_lifecycle(mask, true);
+        // Match the LOD0 availability predicate used by the collision publisher.
+        // Maintain only changed residents, so body allocation can follow ID order
+        // without scanning or copying the resident world every tick.
+        if ((mask & 2u) != 0 && chunk.current_lod.load(std::memory_order_acquire) == 0 &&
+            !chunk.has_collision.load(std::memory_order_acquire))
+            m_collision_candidates.insert(chunk.get_id());
+        else
+            m_collision_candidates.erase(chunk.get_id());
+    }
+
+    const std::set<ChunkID>& collision_candidates() const {
+        return m_collision_candidates;
     }
 
     const LifecycleCounts& lifecycle_counts() {
@@ -313,6 +326,7 @@ public:
         m_lifecycle_changes->take(m_pending_lifecycle);
         m_pending_lifecycle.clear();
         m_lifecycle_states.clear();
+        m_collision_candidates.clear();
         m_lifecycle_counts = {};
         m_columns.clear();
         m_resident_columns.clear();
@@ -400,6 +414,7 @@ private:
         std::make_shared<ChunkLifecycleChanges>();
     std::unordered_set<ChunkID> m_pending_lifecycle;
     std::unordered_map<ChunkID, LifecycleState> m_lifecycle_states;
+    std::set<ChunkID> m_collision_candidates;
     LifecycleCounts m_lifecycle_counts;
     Counters m_counters;
 };

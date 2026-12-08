@@ -5,6 +5,7 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/persistence/PublicationFilesystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 #include "rendering/DiagnosticCapture.h"
@@ -351,8 +352,9 @@ RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
     }
     if (!options.save_root.empty()) {
         std::error_code error;
-        std::filesystem::create_directories(options.save_root, error);
-        if (error || !std::filesystem::is_directory(options.save_root, error) || error)
+        Persistence::PublicationFilesystem::create_directories(options.save_root, error);
+        if (error || !Persistence::PublicationFilesystem::is_directory(options.save_root, error) ||
+            error)
             throw std::invalid_argument("--save-root cannot be created: " +
                                         options.save_root.string());
     }

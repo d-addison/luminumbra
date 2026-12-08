@@ -252,7 +252,14 @@ inline void add_distributions(nlohmann::json& report, SampleRing& ring) {
             if (value)
                 metrics[metric].push_back(*value);
         }
+        row["gpu_timer_unavailable"] = nlohmann::json::object();
+        if (!sample.gpu)
+            row["gpu_timer_unavailable"]["frame"] = sample.gpu_unavailable;
         for (std::size_t pass = 0; pass < kPassCount; ++pass) {
+            if (sample.issued[pass] && !sample.passes[pass])
+                row["gpu_timer_unavailable"][kPassNames[pass]] = sample.pass_unavailable[pass]
+                                                                     ? sample.pass_unavailable[pass]
+                                                                     : "unsupported_or_unresolved";
             row["passes"][kPassNames[pass]] = {{"issued", sample.issued[pass]},
                                                {"ms", optional_value(sample.passes[pass])}};
             const auto& value = sample.passes[pass];

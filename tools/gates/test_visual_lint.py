@@ -5,7 +5,7 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import tempfile
 import subprocess
 import sys
@@ -311,20 +311,31 @@ class VisualLint(unittest.TestCase):
         api.GetFinalPathNameByHandleW.side_effect = final_path
         adapter = SimpleNamespace(open_osfhandle=mock.Mock(
             side_effect=lambda _handle, _flags: os.open(payload_path, os.O_RDONLY)))
-        path = PureWindowsPath("C:/Long captures/frame.png")
+        # MSYS2 can render even Windows paths with forward slashes. Exercise
+        # that spelling independently of pathlib's host-dependent flavour.
+        class ForwardWindowsPath:
+            def __init__(self, spelling="C:/Long captures/frame.png"):
+                self.spelling = spelling
+                self.parent = ntpath.dirname(spelling.replace("/", "\\")).replace("\\", "/")
+
+            def __str__(self):
+                return self.spelling
+
+        path = ForwardWindowsPath()
         # Native handles are emulated; all actual byte reads still use a regular
         # temporary descriptor, including the denied/escaped handle paths.
         with mock.patch.object(ctypes, "WinDLL", return_value=api, create=True), \
                 mock.patch.object(ctypes, "WinError", side_effect=lambda _error: OSError("win32 error"), create=True), \
                 mock.patch.object(ctypes, "get_last_error", return_value=5, create=True), \
                 mock.patch.dict(sys.modules, msvcrt=adapter), \
-                mock.patch.object(TOOL.os, "name", "nt"), mock.patch.object(TOOL.os, "path", ntpath):
+                mock.patch.object(TOOL.os, "name", "nt"), mock.patch.object(TOOL.os, "path", ntpath), \
+                mock.patch.object(TOOL.os, "sep", "/"), mock.patch.object(ntpath, "sep", "/"):
             self.assertEqual(TOOL.read_regular(path, 1024), payload)
             self.assertEqual(api.CreateFileW.call_args.args[0], r"\\?\C:\Long captures\frame.png")
             api.CloseHandle.assert_not_called()
-            self.assertEqual(TOOL.read_regular(PureWindowsPath(r"\\?\C:\Long captures\frame.png"), 1024), payload)
+            self.assertEqual(TOOL.read_regular(ForwardWindowsPath("//?/C:/Long captures/frame.png"), 1024), payload)
             final_name[0] = r"\\?\C:\Long captures\CON.png"
-            self.assertEqual(TOOL.read_regular(PureWindowsPath("C:/Long captures/CON.png"), 1024), payload)
+            self.assertEqual(TOOL.read_regular(ForwardWindowsPath("C:/Long captures/CON.png"), 1024), payload)
             self.assertEqual(api.CreateFileW.call_args.args[0], r"\\?\C:\Long captures\CON.png")
             final_name[0] = r"\\?\C:\elsewhere\frame.png"
             with self.assertRaisesRegex(ValueError, "escapes"):
@@ -333,8 +344,11 @@ class VisualLint(unittest.TestCase):
             final_name[0] = ""
             with self.assertRaisesRegex(OSError, "resolve"):
                 TOOL.read_regular(path, 1024)
+            with mock.patch.object(api, "GetFinalPathNameByHandleW", return_value=TOOL.T["max_handle_path"]):
+                with self.assertRaisesRegex(OSError, "resolve"):
+                    TOOL.read_regular(path, 1024)
             final_name[0] = r"\\?\UNC\server\captures\frame.png"
-            self.assertEqual(TOOL.read_regular(PureWindowsPath(r"\\server\captures\frame.png"), 1024), payload)
+            self.assertEqual(TOOL.read_regular(ForwardWindowsPath("//server/captures/frame.png"), 1024), payload)
             self.assertEqual(api.CreateFileW.call_args.args[0], final_name[0])
             final_name[0] = r"\\?\C:\Long captures\frame.png"
             with mock.patch.object(TOOL.os, "fstat", return_value=SimpleNamespace(

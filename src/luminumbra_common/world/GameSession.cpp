@@ -8,6 +8,7 @@
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
+#include "../persistence/PublicationFilesystem.h"
 #include "../persistence/WorkerBoundary.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "ActiveRegionLedger.h"
@@ -3492,10 +3493,10 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     const auto worldPath = prepared.options.save_root / "worlds/saves" / metadata.worldId;
     if (!transient) {
         try {
-            fs::create_directories(worldPath.parent_path());
+            Persistence::PublicationFilesystem::create_directories(worldPath.parent_path());
             if (artifacts)
                 artifacts->create_root(worldPath);
-            else if (!fs::create_directory(worldPath))
+            else if (!Persistence::PublicationFilesystem::create_directory(worldPath))
                 throw std::runtime_error("Refusing to reuse an existing world save directory.");
         } catch (const std::exception& e) {
             m_worldOpenError = "Could not create world save directory: " + std::string(e.what());
@@ -5934,7 +5935,7 @@ bool GameSession::ReconcileWorldStateMetadataTo(const fs::path& save_dir,
         return true;
     // This session operation may create a new metadata-only destination.
     std::error_code directory_error;
-    fs::create_directories(save_dir, directory_error);
+    Persistence::PublicationFilesystem::create_directories(save_dir, directory_error);
     return !directory_error && Persistence::WorldSaveService::save_metadata(bytes, save_dir);
 }
 
@@ -6033,7 +6034,7 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
     if (!Persistence::WorldSaveService::validate_save(save_dir))
         return false;
     std::error_code directory_error;
-    fs::create_directories(save_dir, directory_error);
+    Persistence::PublicationFilesystem::create_directories(save_dir, directory_error);
     if (directory_error)
         return false;
     if (!PersistSavedPreset(save_dir, m_savedPresetJson, artifacts))

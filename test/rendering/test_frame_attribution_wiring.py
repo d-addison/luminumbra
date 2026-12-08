@@ -982,6 +982,9 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertIn('Measurement::kPassNames[Measurement::kLegacyPassCount + stage]', self.main)
         report = read(CLIENT / 'app/RenderBenchmarkReport.h')
         self.assertIn('row["passes"][kPassNames[pass]]', report)
+        self.assertIn('row["gpu_timer_unavailable"]["frame"] = sample.gpu_unavailable;', report)
+        self.assertIn('row["gpu_timer_unavailable"][kPassNames[pass]]', report)
+        self.assertIn('sample.pass_unavailable[pass]', report)
         self.assertIn('report["avg_ms"][kPassNames[pass]]', report)
 
     def test_appended_gpu_stages_preserve_legacy_and_exclude_cloud_substages(self):
@@ -1105,7 +1108,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
                         collect.index('if (!duration)'))
         header = read(CLIENT / 'app/GpuPassTiming.h')
         measurement = read(CLIENT / 'app/RenderMeasurement.h')
-        self.assertIn('pair_ms(begin, end)', block(header, 'void poll()'))
+        self.assertIn('begin, end, counter_bits_, frame_advances', compact(block(header, 'void poll()')))
         self.assertIn('gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_)', header)
         self.assertIn('counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);',
                       block(header, 'void initialize(bool enabled)'))
@@ -1118,10 +1121,12 @@ class GpuStageAttributionWiring(unittest.TestCase):
 
     def test_benchmark_query_ring_uses_the_shared_width_aware_pair(self):
         measurement = read(CLIENT / 'app/RenderMeasurement.h')
-        interval = block(measurement, 'std::optional<double> read_interval(')
-        self.assertIn('gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_)', interval)
-        self.assertNotIn('end <= begin', interval)
-        self.assertNotIn('end - begin', interval)
+        resolve = block(measurement, 'void resolve(Slot& slot, bool wait)')
+        self.assertIn('gpu_timestamp_backend_pair_ms<Backend>(frame_begin, frame_end, counter_bits_)', resolve)
+        self.assertIn('slot.equal_pair[pass] && !sample.gpu', resolve)
+        accumulate = block(measurement, 'void accumulate_passes(Slot& slot)')
+        self.assertIn('gpu_timestamp_backend_pass_ms<Backend>(begin, end, counter_bits_, true)', compact(accumulate))
+        self.assertIn('equal_pair_without_advancing_frame', measurement)
         initialize = block(block(measurement, 'class GpuQueryRing'), 'void initialize()')
         self.assertIn('counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);', initialize)
         self.assertLess(initialize.index('backend_.supported()'),
@@ -1184,11 +1189,12 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn(forbidden, header)
         poll = block(header, 'void poll()')
         reads = list(re.finditer(r'backend_\.result\((\w+)\)', poll))
-        self.assertEqual(len(reads), 2)
+        self.assertEqual(len(reads), 4)
         for result in reads:
             checked = poll.index(f'backend_.available({result.group(1)})')
             self.assertLess(checked, result.start())
-            self.assertIn('continue;', poll[checked:result.start()])
+            if result.group(1) in ('begin_query', 'end_query'):
+                self.assertIn('continue;', poll[checked:result.start()])
 
     def test_cached_presentations_end_at_every_swap(self):
         capture = read(CLIENT / 'core/ScenarioRunnerCapture.cpp')
@@ -7214,7 +7220,7 @@ class DiagnosticScenarioCaptureWiring(unittest.TestCase):
         self.assertIn('if ((!scenario.empty() && (frame_scan || render_benchmark)) || '
                       '(frame_scan && render_benchmark)) { throw std::invalid_argument('
                       '"capture diagnostics refuse multiple capture drivers"); }', compact(admission))
-        self.assertLess(config.index(admission), config.index("std::filesystem::create_directories("))
+        self.assertLess(config.index(admission), config.index("Persistence::PublicationFilesystem::create_directories("))
 
     def test_every_scenario_writer_uses_the_completed_frame_adapter(self):
         capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
