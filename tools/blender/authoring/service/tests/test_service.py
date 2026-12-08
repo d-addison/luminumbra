@@ -303,7 +303,7 @@ lock.close()
 """
         command = [sys.executable, "-I", "-B", "-c", script,
                    str(Path(__file__).resolve().parents[1]), str(self.project)]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(result.returncode, 2, result.stderr)
         legacy_script = """
 import ctypes
@@ -331,19 +331,19 @@ kernel.CloseHandle(handle)
 sys.exit(2 if error == 183 else 0)
 """
         legacy_command = [sys.executable, "-I", "-B", "-c", legacy_script, command[-2], command[-1]]
-        result = subprocess.run(legacy_command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(legacy_command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(result.returncode, 2, result.stderr)
         lock.close()
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
-        result = subprocess.run(legacy_command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(legacy_command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         # Hold the exact older service mutex and probe from a new process.
         marker = locking_module.WindowsMigrationLock(self.project)
         handle = marker.kernel.CreateMutexW(None, True, marker.name)
         self.assertTrue(handle)
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
             self.assertEqual(result.returncode, 2, result.stderr)
         finally:
             marker.kernel.ReleaseMutex.argtypes = [locking_module.wintypes.HANDLE]
@@ -366,7 +366,7 @@ os._exit(7)
 """
         result = subprocess.run([sys.executable, "-I", "-B", "-c", script,
                                  str(Path(__file__).resolve().parents[1]), str(self.project)],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(result.returncode, 7, result.stderr)
         self.open(WindowsFileLock(self.project))
 
@@ -1775,7 +1775,7 @@ class Project(unittest.TestCase):
         env.pop("PYTHONPATH", None)
         command = [sys.executable, str(archive), "--project", str(self.project), "--toolchain", str(self.toolchain)]
         result = subprocess.run(command + ["capabilities"], cwd=self.root, env=env,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         capabilities = json.loads(result.stdout)["result"]
         self.assertTrue(capabilities["engine_compilation"])
@@ -1786,13 +1786,13 @@ class Project(unittest.TestCase):
                 document["settings"] = settings
             atomic_json(self.project / "asset.json", document)
             result = subprocess.run(command + ["validate", "asset.json"], cwd=self.root, env=env,
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
             with self.subTest(settings=settings):
                 self.assertEqual(result.returncode, 1 if settings == {"max_tris": True} else 0, result.stderr)
                 if result.returncode:
                     self.assertEqual(json.loads(result.stdout)["findings"][0]["rule_id"], "settings.invalid")
         result = subprocess.run(command + ["validate", "missing.json"], cwd=self.root, env=env,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(json.loads(result.stdout)["ok"])
 
@@ -1808,7 +1808,7 @@ class Project(unittest.TestCase):
                    "--toolchain", str(self.toolchain), "serve"]
         result = subprocess.run(command, input="\n".join(json.dumps(r) for r in requests) + "\n",
                                 env={**os.environ, "LUMINUMBRA_AUTHOR_TOKEN": token},
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual([r["ok"] for r in rows], [False, True, False])

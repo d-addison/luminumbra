@@ -536,7 +536,7 @@ class Service(unittest.TestCase):
         env = {**os.environ, "LUMINUMBRA_MOCK_TOKEN": self.token}
         with subprocess.Popen([sys.executable, str(Path(__file__).with_name("mock_service.py")),
                                "--project", str(self.root)], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as process:
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="strict", env=env) as process:
             try:
                 process.stdin.write(json.dumps({"token": self.token, "op": "build",
                                                 "params": {"source": "asset.json", "revision": 1}}) + "\n")

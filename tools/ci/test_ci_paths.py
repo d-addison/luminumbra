@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -47,6 +48,23 @@ def run_block(workflow: str, step: str) -> str:
 
 
 class PathGateTests(unittest.TestCase):
+    def test_runner_regressions_are_registered_in_shared_lanes(self):
+        suite = "tools/ci/test_ci_paths.py"
+        self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
+        self.assertIn((suite,), gate.python_test_commands(ROOT))
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        methods = re.search(r"foreach\(test_method IN ITEMS\s+"
+                            r"(interrupt_at_report_flush_publishes_each_result_once.*?)\)",
+                            cmake, re.S)
+        self.assertIsNotNone(methods)
+        self.assertCountEqual(methods.group(1).split(), (
+            "interrupt_at_report_flush_publishes_each_result_once",
+            "report_write_failure_restores_interrupt_handler",
+            "buffer_conversion_holds_at_most_two_payload_copies",
+            "buffer_conversion_preserves_utf8_and_replaces_partial_data"))
+        self.assertIn('"${CMAKE_SOURCE_DIR}/' + suite + '" PythonTestsRunnerTests.test_${test_method}', cmake)
+        self.assertIn("set_tests_properties(CiPythonRunner_${test_method} PROPERTIES TIMEOUT 30)", cmake)
+
     def test_python_text_encoding_ratchet_is_registered_and_routed(self):
         suite = "tools/ci/test_check_python_text_encoding.py"
         self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
@@ -1648,6 +1666,61 @@ print('{me} saw {other}')
         self.assertEqual(code, 130)
         self.assertEqual(out.getvalue().count("completed output"), 1)
 
+    def test_interrupt_at_report_flush_publishes_each_result_once(self):
+        previous = signal.getsignal(signal.SIGINT)
+        for phase in ("batch", "tail", "shutdown"):
+            with self.subTest(phase=phase):
+                futures = [Future(), Future()]
+                for future, payload in zip(futures, ("first output\n", "second output\n")):
+                    future.set_result((0, payload, 0.1))
+
+                class InterruptingOutput(io.StringIO):
+                    interrupted = False
+
+                    def flush(self):
+                        if not self.interrupted:
+                            self.interrupted = True
+                            # Deliver twice at the exact flush point without a race
+                            # or an OS-specific console/terminal requirement.
+                            for _ in range(2):
+                                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                        super().flush()
+
+                out = InterruptingOutput()
+                with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    executor.return_value.submit.side_effect = futures
+                    if phase == "shutdown":
+                        completion = patch.object(gate, "as_completed", side_effect=KeyboardInterrupt)
+                    else:
+                        completion = contextlib.nullcontext()
+                    with completion:
+                        if phase == "shutdown":
+                            with self.assertRaises(KeyboardInterrupt):
+                                gate.run_python_tests(self.root, [("first",), ("second",)], 2)
+                        else:
+                            tail = (("first",), ("second",)) if phase == "tail" else ()
+                            code = gate.run_python_tests(self.root, [("first",), ("second",)],
+                                                         2, serial_only=tail)
+                            self.assertEqual(code, 130)
+                self.assertEqual(out.getvalue().count("first output"), 1)
+                self.assertEqual(out.getvalue().count("second output"), int(phase != "tail"))
+                self.assertIs(signal.getsignal(signal.SIGINT), previous)
+
+    def test_report_write_failure_restores_interrupt_handler(self):
+        previous = signal.getsignal(signal.SIGINT)
+        future = Future()
+        future.set_result((0, "output\n", 0.1))
+        for operation in ("write", "flush"):
+            with self.subTest(operation=operation), \
+                    patch.object(gate, "ThreadPoolExecutor") as executor, \
+                    patch.object(gate, "as_completed", return_value=[future]), \
+                    contextlib.redirect_stdout(Mock(**{operation + ".side_effect": OSError("closed")})), \
+                    self.assertRaisesRegex(OSError, "closed"):
+                executor.return_value.submit.return_value = future
+                gate.run_python_tests(self.root, [("first",)], 2)
+            self.assertIs(signal.getsignal(signal.SIGINT), previous)
+
     def test_empty_parallel_lane_has_no_output_blocks(self):
         code, out, err = self.run_lane([], "--jobs", "2")
         self.assertEqual(code, 0, out + err)
@@ -2172,6 +2245,47 @@ print('{me} saw {other}')
         self.assertEqual(code, 3)
         self.assertIn("[output truncated: buffer limit reached]", out)
         self.assertLessEqual(len(out), 4096 + 100)
+
+    def test_buffer_conversion_holds_at_most_two_payload_copies(self):
+        size = 4 * 1024 * 1024
+        process = Mock(returncode=0, _ci_start_error="")
+        process.poll.return_value = 0
+
+        def drain(stream, chunks, *args):
+            # Allocate inside the measurement; distinct chunks prevent interning
+            # or join's single-element optimization from hiding a retained copy.
+            for index in range(size // 65536):
+                chunks.append(bytes([65 + index % 26]) * 65536)
+
+        with patch.object(gate, "_start_python_test", return_value=process), \
+                patch.object(gate, "_stop_tree"), patch.object(gate, "_drain", drain):
+            tracemalloc.start()
+            try:
+                code, output, _ = gate._run_python_test_buffered(self.root, ("output",), Mock())
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(output), size)
+        self.assertTrue(output.startswith("A" * 65536))
+        # Two payloads plus bounded thread, list and allocator bookkeeping.
+        self.assertLess(peak, 2 * size + 512 * 1024)
+
+    def test_buffer_conversion_preserves_utf8_and_replaces_partial_data(self):
+        for blocks, expected in (([], ""), ([b"\xc3", b"\xa9\r\n"], "é\r\n"),
+                                 ([b"\xff", b"\xe2\x82"], "\ufffd\ufffd")):
+            with self.subTest(blocks=blocks):
+                process = Mock(returncode=0, _ci_start_error="")
+                process.poll.return_value = 0
+
+                def drain(stream, chunks, *args):
+                    chunks.extend(blocks)
+
+                with patch.object(gate, "_start_python_test", return_value=process), \
+                        patch.object(gate, "_stop_tree"), patch.object(gate, "_drain", drain):
+                    code, output, _ = gate._run_python_test_buffered(self.root, ("output",), Mock())
+                self.assertEqual(code, 0)
+                self.assertEqual(output, expected)
 
     def test_drain_discards_after_abandonment_and_limit(self):
         for abandon_at in (0, 1, None):

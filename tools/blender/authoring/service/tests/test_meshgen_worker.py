@@ -263,7 +263,7 @@ class WorkerSupervision(unittest.TestCase):
                   'from luminumbra_author.meshgen_worker import run_simulated; '
                   'print(run_simulated(sys.argv[2],sys.argv[3],sys.argv[4])["simulated"])')
         result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', source, str(app), str(self.config),
-                                 self.resolved.stored_sha256, self.resolved.config_digest], capture_output=True, text=True, timeout=10)
+                                 self.resolved.stored_sha256, self.resolved.config_digest], capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertEqual(result.stdout.strip(), 'True')
         workflow = (service.parents[3]/'.github/workflows/blender-authoring.yml').read_text(encoding="utf-8")

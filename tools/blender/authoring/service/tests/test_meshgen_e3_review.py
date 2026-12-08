@@ -477,8 +477,8 @@ class LedgerReviewTests(RuleAssertions, unittest.TestCase):
         code = "import sys; sys.path.insert(0, " + repr(str(SERVICE)) + "); " + source
         args = [sys.executable, "-I", "-S", "-B", "-c", code, str(self.project), *arguments]
         if interactive:
-            return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        return subprocess.run(args, capture_output=True, text=True, timeout=10)
+            return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="strict")
+        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
 
     def test_separate_process_lock_contention(self):
         owner = self.child('from luminumbra_author.meshgen_jobs import RequestLedger; from luminumbra_author.contracts import digest; '

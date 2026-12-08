@@ -1,5 +1,6 @@
 """Installed header contracts; --consume also builds and runs the C/C++ fixture."""
 
+import ast
 from pathlib import Path
 import re
 import shutil
@@ -80,6 +81,31 @@ def probe(root, prefix, name, package_request, assertions=""):
 
 
 class InstalledSdkPackage(unittest.TestCase):
+    def test_ctest_timeouts_cover_internal_subprocess_allowances(self):
+        # Scope this check to the SDK contract and all sixteen of its entries.
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        allowances = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "run":
+                defaults = dict(zip((arg.arg for arg in node.args.args[-len(node.args.defaults):]),
+                                    node.args.defaults))
+                defaults.update(zip((arg.arg for arg in node.args.kwonlyargs), node.args.kw_defaults))
+                allowances.append(ast.literal_eval(defaults["timeout"]))
+            elif isinstance(node, ast.Call):
+                for keyword in node.keywords:
+                    if keyword.arg == "timeout":
+                        if isinstance(keyword.value, ast.Name):
+                            self.assertEqual(keyword.value.id, "timeout", "unknown timeout allowance")
+                        else:
+                            allowances.append(ast.literal_eval(keyword.value))
+        self.assertTrue(allowances)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        for partition in range(16):
+            name = "InstalledSdkPackageContract" + (str(partition + 1) if partition else "")
+            timeout = re.search(r"set_tests_properties\(" + name + r"\s+PROPERTIES TIMEOUT (\d+)\)", cmake)
+            self.assertIsNotNone(timeout, name)
+            self.assertGreaterEqual(int(timeout.group(1)), max(allowances), name)
+
     def test_isolated_relocated_install_and_components(self):
         with tempfile.TemporaryDirectory(prefix="installed-sdk-") as temporary:
             root = Path(temporary)

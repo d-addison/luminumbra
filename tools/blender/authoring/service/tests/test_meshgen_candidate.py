@@ -648,7 +648,7 @@ ledger.commit_success(job, lambda: store.publish(job, members()))
 """
         bootstrap = 'import sys; sys.path[:0]='+repr([str(service), str(tests)])+'; exec('+repr(source)+')'
         completed = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project)],
-                                   capture_output=True, text=True, timeout=10)
+                                   capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
         self.assertEqual(completed.returncode, 23, completed.stderr)
         job = completed.stdout.strip()
         from luminumbra_author.meshgen_candidate import CandidateLedger
@@ -857,7 +857,7 @@ store.append_attestation(job, 'metrics', '20261013T123456000001Z', {'score': 1})
         bootstrap = 'import sys; sys.path[:0]='+repr([str(service), str(tests)])+'; exec('+repr(source)+')'
         for mode in modes:
             with self.subTest(mode=mode):
-                result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project), JOB, mode], capture_output=True, text=True, timeout=10)
+                result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project), JOB, mode], capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
                 self.assertEqual(result.returncode, 23, result.stderr)
                 store = CandidateStore(self.project, mode)
                 self.assertEqual(len(store.recover_attestation(JOB)), 1)
@@ -970,7 +970,7 @@ store.append_attestation(job, 'metrics', '20261013T123456000001Z', {'score': 1})
         for mode in ('candidate_first', 'head_first', 'head_committed'):
             with self.subTest(mode=mode):
                 result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project), mode, JOB],
-                                        capture_output=True, text=True, timeout=10)
+                                        capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
                 self.assertEqual(result.returncode, 23, result.stderr)
                 fresh = CandidateStore(self.project, mode)
                 recovered = fresh.recover_attestation(JOB)
