@@ -4491,14 +4491,25 @@ TEST_F(ForwardRefusalGl, GlassUnavailableAccumulationRefusesSubmittedPanes) {
     glGenTextures(1, &depth_reveal);
     glBindTexture(GL_TEXTURE_2D, depth_reveal);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, 32, 32);
+    // A renderbuffer with no storage has zero size, so attaching it as the shared depth leaves the
+    // OIT framebuffer incomplete on every driver.
+    GLuint empty_depth = 0;
+    glGenRenderbuffers(1, &empty_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, empty_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    const RenderbufferHandle shared_depth = ctx_.lit_scene_depth;
     enum class Case {
         MissingProgram,
         IncompleteTarget,
+        MismatchedBorrow,
         Control,
         NoPanes
     };
-    for (const auto which :
-         {Case::MissingProgram, Case::IncompleteTarget, Case::Control, Case::NoPanes}) {
+    for (const auto which : {Case::MissingProgram,
+                             Case::IncompleteTarget,
+                             Case::MismatchedBorrow,
+                             Case::Control,
+                             Case::NoPanes}) {
         SCOPED_TRACE(static_cast<int>(which));
         GlassOitPass glass;
         GlassOitPassInput input{
@@ -4506,14 +4517,19 @@ TEST_F(ForwardRefusalGl, GlassUnavailableAccumulationRefusesSubmittedPanes) {
             .glass_vao = pane_vao_,
             .root_path = which == Case::MissingProgram ? root / "missing-glass-root" : root};
         if (which == Case::IncompleteTarget) {
-            // A depth-format texture is not color-renderable, so the OIT framebuffer is incomplete.
+            ctx_.lit_scene_depth = RenderbufferHandle{empty_depth};
+        }
+        if (which == Case::MismatchedBorrow) {
+            // A borrowed reveal texture of the wrong format and size is refused, and the pass falls
+            // back to its own target instead of attaching it.
             glass.set_borrowed_reveal_target(depth_reveal);
         }
         auto capture = BeginCapture();
         SetEntryState(true);
         EXPECT_NO_THROW(glass.execute_accum(ctx_, input));
+        ctx_.lit_scene_depth = shared_depth;
         const bool refused = which == Case::MissingProgram || which == Case::IncompleteTarget;
-        EXPECT_EQ(glass.has_targets(), which == Case::Control);
+        EXPECT_EQ(glass.has_targets(), which == Case::Control || which == Case::MismatchedBorrow);
         EXPECT_EQ(capture->complete(), !refused);
         EXPECT_EQ(table_.complete_coverage(), !refused);
         EXPECT_EQ(table_.json().find("glass_accumulation_unavailable") != std::string::npos,
@@ -4535,6 +4551,7 @@ TEST_F(ForwardRefusalGl, GlassUnavailableAccumulationRefusesSubmittedPanes) {
     EXPECT_NO_THROW(glass.execute_accum(ctx_, input));
     EXPECT_EQ(table_.json().find("glass_accumulation_unavailable"), std::string::npos);
     glDeleteTextures(1, &depth_reveal);
+    glDeleteRenderbuffers(1, &empty_depth);
 }
 
 TEST_F(DiagnosticAttributionGl, CombinedProducerSetFitsTheVariantBudgetWithoutFallback) {
