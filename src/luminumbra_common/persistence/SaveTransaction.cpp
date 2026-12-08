@@ -351,6 +351,9 @@ struct JournalDocument {
     // Live forward cleanup must preserve the already admitted rollback budget.
     std::size_t append_reserve = 0;
     std::uint64_t pending_receipt_bytes = 0;
+    // Recovery only: byte offset where a torn multi-record append begins. Zero when the
+    // journal has no discarded newline-terminated suffix.
+    std::size_t torn_batch_offset = 0;
     SavedInputFile::Version version{};
     // Live cache only: exact admitted control bytes, bounded by kMaxSnapshotIndexBytes.
     std::optional<std::string> cached_bytes;
@@ -696,16 +699,47 @@ bool ParseJournalRecord(std::string_view bytes, JournalDocument& out, std::strin
     return true;
 }
 
+// A multi-record append is one write and one flush, so a power loss can persist a later
+// page before an earlier one and leave zero-filled bytes inside a newline-terminated line.
+// Single-record appends flush each body before its delimiter and never leave that shape.
+// `suffix` starts at the first line that failed to parse. It is an unpublished torn batch
+// only if that line contains a NUL byte (zero fill; real corruption of a flushed record
+// does not) and no later complete line is a valid record. A bad line followed by a valid
+// record is never a tear, so recovery must refuse it rather than skip to the later record.
+// Nothing in a torn batch can have authorized a member mutation: the batch flush completes
+// before any dependent mutation starts.
+bool IsTornBatchSuffix(std::string_view suffix) {
+    const auto first_end = suffix.find('\n');
+    if (first_end == std::string_view::npos ||
+        suffix.substr(0, first_end).find('\0') == std::string_view::npos)
+        return false;
+    suffix.remove_prefix(first_end + 1);
+    while (!suffix.empty()) {
+        const auto end = suffix.find('\n');
+        if (end == std::string_view::npos)
+            break; // An unpublished partial tail is ignored like any other.
+        JournalDocument record;
+        std::string ignored;
+        if (ParseJournalRecord(suffix.substr(0, end), record, ignored))
+            return false;
+        suffix.remove_prefix(end + 1);
+    }
+    return true;
+}
+
 // Only newline-terminated records publish ownership. Writers flush the body before
-// the delimiter; an interrupted tail cannot authorize any member mutation.
+// the delimiter; an interrupted tail cannot authorize any member mutation. Recovery
+// (`allow_torn_batch`) also discards a torn multi-record append, see IsTornBatchSuffix.
 bool ApplyJournalRecords(std::string_view bytes,
                          JournalDocument& out,
                          std::string& error,
-                         bool first = false) {
+                         bool first = false,
+                         bool allow_torn_batch = false) {
     if (bytes.empty() || bytes.size() > kMaxSnapshotIndexBytes) {
         error = "incomplete or oversized journal";
         return false;
     }
+    const auto total = bytes.size();
     auto& entries = out.entry_indices;
     while (!bytes.empty()) {
         const auto end = bytes.find('\n');
@@ -713,8 +747,13 @@ bool ApplyJournalRecords(std::string_view bytes,
             break; // An unpublished tail follows the last complete ownership record.
         }
         JournalDocument record;
-        if (!ParseJournalRecord(bytes.substr(0, end), record, error))
-            return false;
+        if (!ParseJournalRecord(bytes.substr(0, end), record, error)) {
+            if (!allow_torn_batch || first || !IsTornBatchSuffix(bytes))
+                return false;
+            out.torn_batch_offset = total - bytes.size();
+            error.clear();
+            break;
+        }
         record.parsed_records = 1;
         bytes.remove_prefix(end + 1);
         if (first) {
@@ -878,6 +917,13 @@ bool ApplyJournalRecords(std::string_view bytes,
 bool ParseJournal(std::string_view bytes, JournalDocument& out, std::string& error) {
     out = {};
     return ApplyJournalRecords(bytes, out, error, true);
+}
+
+// Recovery only: a torn final group-commit append is discarded and reported through
+// `out.torn_batch_offset` instead of refusing the journal.
+bool ParseRecoveryJournal(std::string_view bytes, JournalDocument& out, std::string& error) {
+    out = {};
+    return ApplyJournalRecords(bytes, out, error, true, true);
 }
 
 std::string EncodeJournal(std::uint64_t txn_id,
@@ -3231,14 +3277,36 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
         }
         JournalDocument document;
         std::string error;
-        if (!ParseJournal(bytes, document, error)) {
+        if (!ParseRecoveryJournal(bytes, document, error)) {
             AddError(errors, "corrupt snapshot journal: " + error);
             return fail();
         }
-        if (document.cleanup)
+        // Validate the applicable ownership and snapshot checks before discarding evidence.
+        // Truncation preserves the control identity and must precede every recovery append.
+        const auto discard_torn_batch = [&] {
+            return document.torn_batch_offset == 0 ||
+                   WorldSaveService::truncate_journal_tail(
+                       txn_path, control, bytes.size(), document.torn_batch_offset, errors);
+        };
+        // Journals without a torn tail keep their existing checks, including legacy ones.
+        const bool torn = document.torn_batch_offset != 0;
+        if (document.cleanup) {
+            if (torn) {
+                std::map<fs::path, ArtifactIdentity> inventory;
+                if (!JournalInventory(save_dir, document, control, inventory, errors, true))
+                    return fail();
+                if (document.control_identity != control ||
+                    !MatchesIdentity(save_dir, document.root_identity, true)) {
+                    AddError(errors, "snapshot receipt carrier ownership changed");
+                    return fail();
+                }
+                if (!discard_torn_batch())
+                    return fail();
+            }
             return FinishJournal(save_dir, document, control, errors)
                        ? RecoveryOutcome::DiscardedStale
                        : fail();
+        }
         SnapshotIndex committed;
         if (!read_snapshot_index(save_dir, committed, errors)) {
             return fail();
@@ -3266,6 +3334,12 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
             committed.txn_id != document.txn_id) {
             AddError(errors, "journal does not belong to committed transaction");
             return fail();
+        }
+        if (torn) {
+            std::map<fs::path, ArtifactIdentity> checked;
+            if (!JournalInventory(save_dir, document, control, checked, errors) ||
+                !discard_torn_batch())
+                return fail();
         }
         if (committed.generation != 0 && committed.generation == document.new_generation) {
             // The commit point was reached; only the cleanup is left.
