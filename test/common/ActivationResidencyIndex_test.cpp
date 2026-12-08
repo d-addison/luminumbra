@@ -602,6 +602,119 @@ TEST(ActivationResidencyIndex, LifecycleCensusWorkAtResidentLimitIsDeltaBounded)
     EXPECT_EQ(index.counters().lifecycle_chunk_visits - before, 2u);
 }
 
+TEST(ActivationResidencyIndex, CollisionCandidatesTrackOnlyCurrentEligibleResidentsInIdOrder) {
+    Index index;
+    EXPECT_TRUE(index.collision_candidates().empty());
+    std::vector<std::shared_ptr<Chunk>> chunks;
+    // Reverse insertion must not determine body allocation order. Include every
+    // mesh-presence, LOD, state and installed-body eligibility combination.
+    for (int x = 31; x >= 0; --x) {
+        auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+        chunk->set_state(ChunkState::Ready);
+        chunk->current_lod.store(0);
+        chunk->mesh_vertices.resize(1);
+        chunk->mesh_indices.resize(1);
+        index.insert(chunk);
+        chunks.push_back(chunk);
+    }
+    ASSERT_EQ(index.collision_candidates().size(), chunks.size());
+    EXPECT_TRUE(
+        std::is_sorted(index.collision_candidates().begin(), index.collision_candidates().end()));
+    const auto before = index.counters().lifecycle_chunk_visits;
+    for (int frame = 0; frame < 8; ++frame) {
+        (void)index.lifecycle_counts();
+        EXPECT_EQ(index.collision_candidates().size(), chunks.size());
+    }
+    EXPECT_EQ(index.counters().lifecycle_chunk_visits, before);
+    for (const auto& chunk : chunks) {
+        for (const auto state : {ChunkState::Ready, ChunkState::Idle}) {
+            for (const int lod : {-1, 0, 1}) {
+                for (unsigned geometry = 0; geometry < 4; ++geometry) {
+                    for (const bool installed : {false, true}) {
+                        chunk->set_state(state);
+                        chunk->current_lod.store(lod);
+                        chunk->mesh_vertices.resize((geometry & 1u) != 0u ? 1u : 0u);
+                        chunk->mesh_indices.resize((geometry & 2u) != 0u ? 1u : 0u);
+                        chunk->has_collision.store(installed);
+                        index.observe_lifecycle(*chunk);
+                        EXPECT_EQ(index.collision_candidates().contains(chunk->get_id()),
+                                  state == ChunkState::Ready && lod == 0 && geometry == 3u &&
+                                      !installed);
+                    }
+                }
+            }
+        }
+    }
+    auto replacement = std::make_shared<Chunk>(chunks.front()->get_coords());
+    index.insert(replacement);
+    chunks.front()->set_state(ChunkState::Ready);
+    chunks.front()->current_lod.store(0);
+    chunks.front()->has_collision.store(false);
+    index.observe_lifecycle(*chunks.front()); // stale producer cannot enqueue work
+    EXPECT_TRUE(index.collision_candidates().empty());
+    for (const auto& chunk : chunks)
+        index.erase(*chunk);
+    index.clear();
+    EXPECT_TRUE(index.collision_candidates().empty());
+}
+
+TEST(ActivationResidencyIndex, CollisionBodyIdsDoNotDependOnResidentInsertionOrder) {
+    std::vector<std::pair<ChunkID, JPH::BodyID>> expected;
+    std::vector<std::pair<ChunkID, JPH::BodyID>> expected_reused;
+    // Two batches exercise the 16-attempt tick bound without generation jobs.
+    for (const bool reverse : {false, true}) {
+        Systems::PhysicsSystem physics;
+        physics.startup();
+        SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 42);
+        entt::registry registry;
+        for (int item = 0; item < 18; ++item) {
+            const int x = reverse ? 17 - item : item;
+            auto chunk = std::make_shared<Chunk>(IVec3(x % 6, 0, x / 6));
+            chunk->set_state(ChunkState::Ready);
+            chunk->current_lod.store(0);
+            chunk->mesh_vertices.resize(1);
+            chunk->mesh_indices.resize(1);
+            chunk->heightmap_data.assign((CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1), 5.0f);
+            ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+        }
+        std::vector<std::pair<ChunkID, JPH::BodyID>> actual;
+        world.update(registry, std::vector<Vec3>{}, &physics, false);
+        ASSERT_TRUE(physics.capture_chunk_collision_owners(actual));
+        ASSERT_EQ(actual.size(), 16u);
+        world.update(registry, std::vector<Vec3>{}, &physics, false);
+        ASSERT_TRUE(physics.capture_chunk_collision_owners(actual));
+        ASSERT_EQ(actual.size(), 18u);
+        if (reverse)
+            EXPECT_EQ(actual, expected);
+        else
+            expected = actual;
+
+        world.clear_world(&physics);
+        ASSERT_TRUE(physics.capture_chunk_collision_owners(actual));
+        ASSERT_TRUE(actual.empty());
+        // Reuse also observes retirement order and an already drained dirty flag.
+        auto next = std::make_shared<Chunk>(IVec3(0, 0, 0));
+        next->set_state(ChunkState::Ready);
+        next->current_lod.store(0);
+        next->mesh_vertices.resize(1);
+        next->mesh_indices.resize(1);
+        ASSERT_TRUE(world.adopt_streamed_chunk(next));
+        // Incomplete collision data must retain eligible work across updates.
+        world.update(registry, std::vector<Vec3>{}, &physics, false);
+        EXPECT_FALSE(next->has_collision.load());
+        ASSERT_TRUE(physics.capture_chunk_collision_owners(actual));
+        EXPECT_TRUE(actual.empty());
+        next->heightmap_data.assign((CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1), 5.0f);
+        world.update(registry, std::vector<Vec3>{}, &physics, false);
+        ASSERT_TRUE(physics.capture_chunk_collision_owners(actual));
+        ASSERT_EQ(actual.size(), 1u);
+        if (reverse)
+            EXPECT_EQ(actual, expected_reused);
+        else
+            expected_reused = actual;
+    }
+}
+
 TEST(ActivationResidencyIndex, EveryContentVersionInvalidatesItsSpan) {
     Index index;
     int samples = 0;
