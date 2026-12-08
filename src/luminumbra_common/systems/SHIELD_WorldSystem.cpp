@@ -38,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
@@ -3994,14 +3995,22 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
         m_dbg_stream.meshing_pass); // runtime telemetry: Step 3 meshing-candidate pass + dispatch
 
     // Step 4. Time-slice expensive physics collider creation on the main thread.
-    // Gate the O(N) eligibility scan on m_collision_pass_dirty so a settled world skips it.
+    // Lifecycle publication indexes eligible residents in ID order. Unordered
+    // residency iteration would assign different body IDs after save/reload.
     // Remesh/LOD0 promotion and synchronous rebuilds set the flag. Keep it set while
     // eligible work hits the attempt cap or the body pool refuses creation, so later ticks retry.
-    if (physics_system && m_collision_pass_dirty) {
+    if (physics_system &&
+        (m_collision_pass_dirty || !m_activation_index.collision_candidates().empty())) {
         int collision_meshes_attempted_this_frame = 0;
         bool collision_refused = false;
-        bool hit_frame_cap = false;
-        for (auto const& [id, chunk_ptr] : m_streaming_state.chunks) {
+        const auto& candidates = m_activation_index.collision_candidates();
+        for (auto candidate = candidates.begin();
+             candidate != candidates.end() &&
+             collision_meshes_attempted_this_frame < MAX_COLLISION_MESHES_PER_FRAME;) {
+            const auto id = *candidate;
+            ++candidate; // Publication below may erase the current candidate.
+            ++collision_meshes_attempted_this_frame;
+            const auto& chunk_ptr = m_streaming_state.chunks.at(id);
             if (chunk_ptr->get_state() == ChunkState::Ready && !chunk_ptr->has_collision.load()) {
                 // Only create collision once the chunk is sim-available at
                 // LOD0 ( : predicate centralized — collision is
@@ -4009,18 +4018,13 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                 // place the availability definition lives).
                 if (sim_available_lod0(*chunk_ptr)) {
                     collision_refused |= !replace_chunk_collision(*physics_system, *chunk_ptr);
-
-                    collision_meshes_attempted_this_frame++;
-                    if (collision_meshes_attempted_this_frame >= MAX_COLLISION_MESHES_PER_FRAME) {
-                        hit_frame_cap = true;
-                        break;
-                    }
                 }
             }
+            m_activation_index.observe_lifecycle(*chunk_ptr);
         }
         // Both refused attempts and successful creations consume the frame budget.
-        // Only a complete scan without refusals drains all eligible collision work.
-        m_collision_pass_dirty = hit_frame_cap || collision_refused;
+        // Only draining the candidate index without refusals completes this pass.
+        m_collision_pass_dirty = !candidates.empty() || collision_refused;
     }
     _dbg_split(m_dbg_stream.collision); // runtime telemetry
 
@@ -4410,7 +4414,7 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
     }
 
     // 5. Unload chunks that are now out of range.
-    std::unordered_set<ChunkID> to_unload;
+    std::set<ChunkID> to_unload;
 
     // Add a small buffer (hysteresis) to the render distance to prevent rapid
     // loading/unloading of chunks at the very edge of the view distance.
@@ -4505,16 +4509,12 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
     };
     m_last_streaming_budget_stats.unloaded_chunks = to_unload.size();
     if (!to_unload.empty()) {
-        m_activation_index.note_column_scan(m_activation_index.resident_columns().size());
-        // Preserve the full-scan removal order: physics stores may swap the
-        // final collider into an erased slot. Only actual eviction work pays
-        // this traversal; unchanged residency never walks the chunk map here.
-        for (auto it = m_streaming_state.chunks.begin(); it != m_streaming_state.chunks.end();) {
-            const auto id = it->first;
-            if (!to_unload.contains(id)) {
-                ++it;
+        // Release only eviction candidates, in ID order. Jolt reuses released
+        // body slots in order, so resident hash-table layout cannot choose IDs.
+        for (const auto id : to_unload) {
+            const auto it = m_streaming_state.chunks.find(id);
+            if (it == m_streaming_state.chunks.end())
                 continue;
-            }
             if (m_durable_residency) {
                 const auto found = m_streaming_state.chunks.find(id);
                 if (found != m_streaming_state.chunks.end() && found->second &&
@@ -4538,7 +4538,6 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                     if (!quiescent) {
                         ++m_parking_deferred;
                         m_activation_index.content_changed(chunk->get_coords());
-                        ++it;
                         continue;
                     }
                     const bool dirty =
@@ -4553,14 +4552,13 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                         chunk->invalidate_near_terrain_snapshot();
                         m_admitted_water_columns.erase(id);
                         m_water_column_reservations.erase(id);
-                        it = m_streaming_state.chunks.erase(it);
+                        m_streaming_state.chunks.erase(it);
                         shadow_note_evicted(id);
                         continue;
                     }
                     if (dirty && m_evictions_suspended) {
                         ++m_parking_deferred;
                         m_activation_index.content_changed(chunk->get_coords());
-                        ++it;
                         continue;
                     }
                     const std::size_t bytes = chunk->estimated_sim_bytes();
@@ -4581,7 +4579,6 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                         // later dirty transition (renewed pressure request) from the next pass.
                         ++m_parking_deferred;
                         m_activation_index.content_changed(chunk->get_coords());
-                        ++it;
                         continue;
                     }
                     if (physics_system) {
@@ -4595,7 +4592,7 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                     invalidate_column_water_mesh(*chunk);
                     note_digest_chunk(it->second, false, false);
                     invalidate_renderable_chunks();
-                    it = m_streaming_state.chunks.erase(it);
+                    m_streaming_state.chunks.erase(it);
                     shadow_note_evicted(id);
                     continue;
                 }
@@ -4610,7 +4607,7 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
             m_admitted_water_columns.erase(id);
             m_water_column_reservations.erase(id);
             const auto retired_coords = it->second->get_coords();
-            it = m_streaming_state.chunks.erase(it);
+            m_streaming_state.chunks.erase(it);
             if (!m_durable_chunks.contains(id))
                 invalidate_collision_samples(retired_coords);
             shadow_note_evicted(id);
@@ -5132,6 +5129,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
             } else {
                 collision_refused = true;
             }
+            m_activation_index.observe_lifecycle(*chunk);
         }
     }
 
@@ -5537,8 +5535,10 @@ bool SHIELD_WorldSystem::TryCompleteBootWaterSettle(entt::registry& registry,
         m_durable_read_failed || anchors != m_last_anchor_positions ||
         m_dirty_generation != m_last_serviced_generation || !m_last_pass_drained ||
         m_streaming_state.chunks.size() != m_last_chunk_count ||
-        (physics_system && m_collision_pass_dirty) || generation_batch_outstanding() ||
-        meshing_batch_outstanding() || promotion_pipeline_pending() || deferred_meshing_pending() ||
+        (physics_system &&
+         (m_collision_pass_dirty || !m_activation_index.collision_candidates().empty())) ||
+        generation_batch_outstanding() || meshing_batch_outstanding() ||
+        promotion_pipeline_pending() || deferred_meshing_pending() ||
         m_deferred_generation_candidates != 0 || m_unadmitted_meshing_candidates != 0 ||
         !m_water_system->mesh_invalidations().empty())
         return false;
@@ -5908,8 +5908,10 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                 for (int cx = lo.x; cx <= hi.x; ++cx) {
                     const auto span = column_surface_span(cx, cz);
                     const auto owner = find_streamed_chunk({cx, span.center_y, cz});
-                    if (owner)
+                    if (owner) {
                         (void)replace_chunk_collision(*physics_system, *owner);
+                        m_activation_index.observe_lifecycle(*owner);
+                    }
                 }
             }
         }
@@ -7526,7 +7528,16 @@ void SHIELD_WorldSystem::clear_world(PhysicsSystem* physics_system) {
 
     if (physics_system) {
         physics_system->clear_simulation_collisions();
+        // Explicit reset retires every resident; preserve allocator history in
+        // ID order just as eviction does, including subsequent world reuse.
+        std::vector<ChunkID> collision_ids;
+        collision_ids.reserve(m_streaming_state.chunks.size());
         for (const auto& [id, chunk] : m_streaming_state.chunks) {
+            (void)chunk;
+            collision_ids.push_back(id);
+        }
+        std::sort(collision_ids.begin(), collision_ids.end());
+        for (const auto id : collision_ids) {
             physics_system->remove_chunk_collision(id);
         }
     }
