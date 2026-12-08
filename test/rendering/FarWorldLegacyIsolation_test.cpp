@@ -371,7 +371,15 @@ TEST(FarWorldLegacyIsolation, TerrainCoverageLegacyRetainsPayloadFieldValuesAndO
 
 TEST(FarWorldLegacyIsolation, LegacyRangesAndHistoricalThresholdStayInsideCompatibility) {
     const auto legacy = Source("src/luminumbra_client/rendering/FarLodSystem.h");
-    EXPECT_NE(legacy.find("kF1OuterRangeMeters = 768.0f"), std::string::npos);
+    // The F1 range and the live inner clip are single-sourced in the common store, which
+    // the renderer and the CPU anomaly sweep share; the legacy class only aliases them.
+    const auto shared = Source("src/luminumbra_common/world/FarLodStore.h");
+    EXPECT_NE(shared.find("kFarLodF1OuterRangeMeters = 768.0f"), std::string::npos);
+    EXPECT_NE(shared.find("kFarLodLiveInnerClipMeters = 176.0f"), std::string::npos);
+    EXPECT_NE(legacy.find("kF1OuterRangeMeters = World::kFarLodF1OuterRangeMeters"),
+              std::string::npos);
+    EXPECT_NE(legacy.find("kFarClipInnerRadiusMeters = World::kFarLodLiveInnerClipMeters"),
+              std::string::npos);
     EXPECT_NE(legacy.find("kF2OuterRangeMeters = 3000.0f"), std::string::npos);
     EXPECT_NE(legacy.find("kFarClipOuterRadiusMeters = 3050.0f"), std::string::npos);
     EXPECT_EQ(FarWorldPlane(FarWorldMode::Legacy), 3200.0f);
