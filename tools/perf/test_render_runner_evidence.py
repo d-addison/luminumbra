@@ -1118,6 +1118,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/gl-targets.txt" "${{LUMINUMBRA_GL_GTEST_TARGET
                         'ui_smoke_test', 'ui_page_load_test', 'worldgen_preview_test',
                         'runtime_world_visual_validation_test',
                         'gamepad_player_controller_test',
+                        'input_capture_one_shot_test',
                     }
                     # Membership includes optional targets even when discovery omits them.
                     expected_gl = required_gl_targets | optional_targets

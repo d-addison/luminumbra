@@ -2154,6 +2154,21 @@ target_link_libraries(client_policy_test PRIVATE
     glm::glm
 )
 
+# Real key callback + ownership router + developer console + PlayerController: a one-shot
+# Jump/Crouch queued before a capture opens must never replay after it closes. Uses a
+# hidden no-API window (no GL context) and the shared client library.
+add_executable(input_capture_one_shot_test
+    client/input_capture_one_shot_test.cpp
+)
+target_include_directories(input_capture_one_shot_test PRIVATE
+../src
+../src/luminumbra_client
+)
+target_link_libraries(input_capture_one_shot_test PRIVATE
+    gtest_main
+    luminumbra_client
+)
+
 # edge-triggered physics binding log. Compiles MiniaudioManager.cpp
 # and AudioSpatialCluster.cpp directly (constructor only; Init() never opens a device);
 # needs miniaudio + nlohmann_json for the manager's link interface.
@@ -2799,6 +2814,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     gamepad_input_test
     gamepad_player_controller_test
     engine_version_scan_test
+    input_capture_one_shot_test
     audio_physics_binding_test
     hang_watchdog_test
     crash_report_test
@@ -2820,6 +2836,7 @@ set(LUMINUMBRA_GTEST_TARGETS
 # memory use, while keeping CPU-only tests parallel.
 set(LUMINUMBRA_GL_GTEST_TARGETS
     render_smoke_test
+    input_capture_one_shot_test
     render_capture_test
     async_readback_ring_test
     dual_backend_flip_test
