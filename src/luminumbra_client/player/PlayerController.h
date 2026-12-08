@@ -3,6 +3,7 @@
 #define GLFW_INCLUDE_NONE
 #include "InputActions.h"
 #include "SaveAnchor.h"
+#include "input/GamepadInput.h"
 #include <GLFW/glfw3.h>
 #include <array>
 #include <cstddef>
@@ -35,6 +36,9 @@ struct PlayerReplayInputFrame {
     bool jumpPressed = false;
     bool crouchPressed = false;
     bool sprintHeld = false;
+    // Scales the normalised wish direction: analog stick deflection below full tilt walks
+    // slower. Keyboard input always leaves this at 1, which leaves the direction unchanged.
+    float moveScale = 1.0f;
 };
 
 struct PlayerReplaySnapshot {
@@ -63,6 +67,10 @@ public:
     PlayerReplaySnapshot CaptureReplaySnapshot() const;
     void ResetReplayFrameCounter(std::uint64_t frame = 0);
     void ProcessKeyInput(int key, int action);
+    // Applies one polled gamepad frame (already gated by input ownership): newly pressed
+    // actions take the same handlers as key presses, held actions and the left stick feed
+    // the next Update, and the right stick turns the camera. Call once per frame, before Update.
+    void ApplyGamepadFrame(const Input::GamepadFrame& frame, float deltaTime);
 
     MovementMode GetMovementMode() const {
         return m_mode;
@@ -150,7 +158,11 @@ public:
 
 private:
     std::function<bool(int)> m_liveInputGate;
+    Input::GamepadFrame m_gamepad;
     PlayerReplayInputFrame ReadLiveInputFrame() const;
+    // Shared by key presses and gamepad presses: `matches(action)` says whether the event
+    // targets that action.
+    void ApplyInputEvent(const std::function<bool(InputAction)>& matches, int action);
     void UpdateWalking(float deltaTime,
                        const glm::vec3& wishDir,
                        bool jumpPressed,
@@ -180,6 +192,9 @@ private:
     float m_standingHeight = 1.8f;
     float m_noclipBaseSpeed = 5.0f;
     float m_noclipSpeedMultiplier = 3.0f;
+    // Right-stick camera turn rate at full deflection, in mouse-pixel equivalents per second
+    // (the camera applies its own mouse sensitivity).
+    float m_gamepadLookRate = 900.0f;
 
     bool m_wantsToJump = false;
     bool m_isCrouching = false;

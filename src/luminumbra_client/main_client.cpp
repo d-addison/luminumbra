@@ -64,6 +64,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "debug/widgets/DeveloperWidgetUi.h"
 #include "debug/widgets/PassiveDeveloperWidgets.h"
 #include "debug/widgets/RenderControlWidgets.h"
+#include "input/GamepadGate.h"
+#include "input/GlfwGamepadBackend.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" // species id -> display name for the codex/discovery HUD
 #include "luminumbra_common/ai/EcologyTuningConfig.h" //  resolve sim.ecology brain tuning
 #include "luminumbra_common/ai/SimTuningConfig.h" // full-control: resolve per-system creature tuning
@@ -1557,6 +1559,10 @@ int main(int argc, char* argv[]) {
     Luminumbra::Client::Debug::DeveloperLogAttachment developerLogAttachment(
         developerConsole.Log());
     UiInputRouter uiInputRouter;
+    // Gamepad seam: GLFW is the baseline backend; it is only polled in the live in-game
+    // branch below, through the same ownership gate as keyboard gameplay input.
+    Luminumbra::Client::Input::GlfwGamepadBackend gamepadBackend;
+    Luminumbra::Client::Input::GamepadInput gamepadInput(gamepadBackend);
     RuntimePathOptions path_options;
     std::filesystem::path root_dir;
     try {
@@ -5819,6 +5825,21 @@ int main(int argc, char* argv[]) {
                            g_playerController && !benchmark_v4 && advance_frame_simulation) {
                     g_playerController->SetLiveInputGate(
                         [&](int key) { return uiInputRouter.GameplayKeyAllowed(key); });
+                    const auto gamepadFrame =
+                        gamepadInput.Poll(Luminumbra::Client::Input::MakeGamepadGate(
+                            uiInputRouter, g_app.hud.codexOpen));
+                    if (gamepadFrame.dismiss_screen && g_app.hud.codexOpen) {
+                        // The Codex owns input, so gameplay presses are suppressed; the pad
+                        // closes it through the same UI-owner path as the keyboard.
+                        CloseCodexScreen(g_app, g_uiManager.get());
+                        RefreshInputOwnership(window);
+                    }
+                    if (gamepadFrame.connected_event)
+                        LUMINUMBRA_CORE_INFO("Gamepad connected ({} backend)",
+                                             gamepadInput.BackendName());
+                    if (gamepadFrame.disconnected_event)
+                        LUMINUMBRA_CORE_INFO("Gamepad disconnected");
+                    g_playerController->ApplyGamepadFrame(gamepadFrame, deltaTime);
                     g_playerController->Update(deltaTime); // live input uses current ownership
                 }
                 if (g_app.capture.timelapse_frames > 0 && g_camera && gameSession) {
