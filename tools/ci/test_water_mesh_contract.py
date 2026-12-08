@@ -16,6 +16,58 @@ def source(path):
     return re.sub(r"\s+", " ", text)
 
 
+class DurableResidencyWaterContract(unittest.TestCase):
+    @staticmethod
+    def retry_body(text, name):
+        marker = f"TEST(WorldDurableResidency, {name}) {{"
+        before, remaining = text.split(marker, 1)
+        depth = 1
+        for end, char in enumerate(remaining):
+            depth += (char == "{") - (char == "}")
+            if depth == 0:
+                return before + marker, remaining[:end], remaining[end:]
+        raise AssertionError(f"Unclosed residency test: {name}")
+
+    def assert_retry_freezes_water(self, body):
+        save = body.rindex("ASSERT_TRUE(fx.session->SaveWorldState());")
+        # Streaming updates also step saved water bookkeeping. A save followed
+        # by an eviction assertion needs frozen authority, regardless of which
+        # edited chunk an unordered resident snapshot happens to select.
+        self.assertIn("water->SetBootPaused(true);", body[:save])
+        self.assertIn("ASSERT_NE(water, nullptr);", body[:save])
+        after = body[save:]
+        settle = after.index("fx.Settle(")
+        self.assertIn("ASSERT_FALSE(edited->is_voxel_data_dirty());", after[:settle])
+        self.assertIn("ASSERT_FALSE(edited->is_water_state_dirty());", after[:settle])
+        self.assertIn("EXPECT_FALSE(fx.world->find_streamed_chunk(coords));", after[settle:])
+
+    def test_post_save_eviction_retries_freeze_water(self):
+        text = source("test/common/WorldDurableResidency_test.cpp")
+        for name in ("ByteLimitKeepsDirtyChunkResidentAndRequestsSave",
+                     "FailedSessionSaveRearmsDirtyChunkForRetry"):
+            with self.subTest(test=name):
+                self.assert_retry_freezes_water(self.retry_body(text, name)[1])
+
+    def test_detector_rejects_missing_or_late_pause_and_missing_clean_checks(self):
+        text = source("test/common/WorldDurableResidency_test.cpp")
+        for name in ("ByteLimitKeepsDirtyChunkResidentAndRequestsSave",
+                     "FailedSessionSaveRearmsDirtyChunkForRetry"):
+            body = self.retry_body(text, name)[1]
+            self.assert_retry_freezes_water(body)
+            for removed in ("water->SetBootPaused(true);",
+                            "ASSERT_FALSE(edited->is_voxel_data_dirty());",
+                            "ASSERT_FALSE(edited->is_water_state_dirty());"):
+                with self.subTest(test=name, removed=removed):
+                    self.assertIn(removed, body)
+                    with self.assertRaises(AssertionError):
+                        self.assert_retry_freezes_water(body.replace(removed, ""))
+            late = body.replace("water->SetBootPaused(true);", "")
+            save = "ASSERT_TRUE(fx.session->SaveWorldState());"
+            late = late.replace(save, save + " water->SetBootPaused(true);")
+            with self.subTest(test=name, late_pause=True), self.assertRaises(AssertionError):
+                self.assert_retry_freezes_water(late)
+
+
 class WaterSpecularContract(unittest.TestCase):
     def setUp(self):
         shader = source("res/shaders/water.frag")
