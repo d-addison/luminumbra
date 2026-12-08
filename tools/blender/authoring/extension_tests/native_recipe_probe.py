@@ -21,7 +21,7 @@ def main():
 
     def check(name, passed, **details):
         report["checks"].append({"name": name, "passed": bool(passed), **details})
-        (args.output / "receipt.json").write_text(json.dumps(report, indent=2))
+        (args.output / "receipt.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         if not passed:
             raise AssertionError(name + ": " + str(details))
 
@@ -119,7 +119,7 @@ def main():
           and assigned[0] != original_id)
     receipt = recipes.state.receipts[request]
     receipt_path = recipes.receipt_directory(scene) / (request + ".json")
-    check("durable receipt matches live result", json.loads(receipt_path.read_text()) == receipt)
+    check("durable receipt matches live result", json.loads(receipt_path.read_text(encoding="utf-8")) == receipt)
     document_id, revision = recipes.state.document, recipes.state.revision
     window = bpy.context.window_manager.windows[0]
     area = next(area for area in window.screen.areas if area.type == "VIEW_3D")
@@ -133,7 +133,7 @@ def main():
           and duplicate.get("luminumbra.object_id") == original_id
           and "luminumbra.asset_id" not in obj.data)
     check("undo advances revision and retains receipt", recipes.state.document == document_id
-          and recipes.state.revision > revision and json.loads(receipt_path.read_text()) == receipt)
+          and recipes.state.revision > revision and json.loads(receipt_path.read_text(encoding="utf-8")) == receipt)
     # Duplicate delivery after undo must not reapply the changes.
     replay = recipes.run(scene, collection, planned["plan_sha256"], request)
     check("request replay does not reapply undone data", replay == receipt and "luminumbra.asset_id" not in obj.data)
@@ -186,7 +186,7 @@ def main():
     check("extension unload removes recipe and timer", not hasattr(bpy.types, "LUMINUMBRA_OT_review_id_repairs")
           and not bpy.app.timers.is_registered(extension.timer) and recipes.before_apply is None)
     report["passed"] = all(row["passed"] for row in report["checks"])
-    (args.output / "receipt.json").write_text(json.dumps(report, indent=2))
+    (args.output / "receipt.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
