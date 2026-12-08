@@ -1441,7 +1441,6 @@ TEST_P(ClientReplayProducerTest, AutomaticDumpMatchesCliBootAndReconstructsStart
     Client::ScenarioHarness::NetworkedSessionDriver::Config config;
     config.seed = GetParam() ? 4294967297ull : 424242ull;
     config.root_path = root.root_string();
-    config.systems_config_override = systems;
     config.surface_radius = 0;
     config.collision_radius = 0;
     config.test_streaming_radius_cap = options.test_streaming_radius_cap;
@@ -1605,6 +1604,60 @@ TEST(NetworkedSessionDriverTest, PresentationPreloadPreservesBothStartingAuthori
     EXPECT_EQ(client.GetWorldClock().tick(), 0u);
 }
 
+// The driver forwards the client's effective simulation configuration to the host before
+// either world exists. Every tuning override sits inside its params object, where
+// SystemConfig reads it, so the configuration differs from the runtime defaults the host
+// would otherwise load; a host that does not receive it fails the identity handshake.
+TEST(NetworkedSessionDriverTest, ForwardsEffectiveConfigurationToHostThroughProductionSetup) {
+    const TestSupport::HeadlessRoot root;
+    const auto defaults = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(root.root_string());
+    const auto effective = luminumbra::core::SystemConfig::FromJsonString(R"({"sim":{
+        "active_regions":{"enabled":true},
+        "ecology":{"enabled":true,"params":{"herd_weight":0.9,"catch_radius":2.5}},
+        "plant_growth":{"enabled":true,"params":{"mutation_rate":0.2}}}})");
+    JobSystem jobs;
+    jobs.startup(1);
+    world::GameSession baseline;
+    baseline.ApplySystemConfig(defaults);
+    world::GameSession client;
+    client.SetJobSystem(&jobs);
+    client.SetRootPath(root.root_string());
+    client.ApplySystemConfig(effective);
+    // The override applied: the client no longer matches the defaults a host would load.
+    ASSERT_TRUE(client.ActiveRegionsEnabled());
+    ASSERT_NE(client.SystemConfigIdentity(), baseline.SystemConfigIdentity());
+    ASSERT_TRUE(client.CreateWorld("Forwarded", "424242", "default"));
+    ASSERT_TRUE(client.LoadWorldState());
+    Client::ScenarioHarness::NetworkedSessionDriver::Config config;
+    config.root_path = root.root_string();
+    config.surface_radius = 0;
+    config.collision_radius = 0;
+    config.test_streaming_radius_cap = 1;
+    config.hash_cadence_ticks = 1;
+    config.budget_ticks = 2;
+    client.GetWorldSystem()->debug_set_streaming_radius_cap(config.test_streaming_radius_cap);
+    ASSERT_TRUE(client.PrepareInitialSimulation(config.surface_radius, config.collision_radius));
+    Client::ScenarioHarness::NetworkedSessionDriver driver;
+    ASSERT_TRUE(driver.Begin(&client, config)) << driver.failure_reason();
+    while (driver.StepAgreedTick()) {}
+    EXPECT_TRUE(driver.failure_reason().empty()) << driver.failure_reason();
+    EXPECT_FALSE(driver.desynced());
+    EXPECT_EQ(driver.agreed_ticks(), config.budget_ticks);
+    const TestSupport::ScopedTempFile artifact_file("networked-session-forwarding", ".json");
+    const auto artifact_dir = artifact_file.Path().parent_path();
+    EXPECT_TRUE(driver.WriteArtifact(artifact_dir, 0.0));
+    std::ifstream input(artifact_dir / "networked-session-analysis.json");
+    ASSERT_TRUE(input.is_open());
+    nlohmann::json artifact;
+    input >> artifact;
+    // Every tick was a checkpoint, compared through the real lockstep hooks.
+    EXPECT_GE(artifact.at("hash_exchanges").get<std::uint64_t>(), 1u);
+    EXPECT_TRUE(artifact.at("in_sync_every_cadence").get<bool>());
+    EXPECT_TRUE(artifact.at("end_hashes_equal").get<bool>());
+    EXPECT_FALSE(artifact.at("host").at("world_hash").get<std::string>().empty());
+    EXPECT_EQ(artifact.at("host").at("world_hash"), artifact.at("client").at("world_hash"));
+}
+
 namespace {
 
 class NetworkedSessionDriverPreparationTest : public testing::Test {
@@ -1614,9 +1667,7 @@ protected:
         client.SetJobSystem(&jobs);
         client.SetRootPath(root.root_string());
         config.root_path = root.root_string();
-        const auto systems = luminumbra::core::SystemConfig::Defaults();
-        config.systems_config_override = systems;
-        client.ApplySystemConfig(systems);
+        client.ApplySystemConfig(luminumbra::core::SystemConfig::Defaults());
         ASSERT_TRUE(client.CreateWorld("Preparation retries", "424242", "default"));
         ASSERT_TRUE(client.LoadWorldState());
         config.surface_radius = 0;
