@@ -4005,6 +4005,9 @@ set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 120)
 add_test(NAME ShaderReferenceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_shader_refs.py)
 set_tests_properties(ShaderReferenceContract PROPERTIES TIMEOUT 60)
+add_test(NAME CcacheReportContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_ccache_report.py)
+set_tests_properties(CcacheReportContract PROPERTIES TIMEOUT 60)
 # A C++ test or source change alone skips the Python lane, so CTest runs the
 # range-for temporary scan too (#1826).
 add_test(NAME RangeForTemporaryContract COMMAND "${Python3_EXECUTABLE}" -I -B

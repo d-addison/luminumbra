@@ -152,23 +152,31 @@ def check_opened_inside(root: Path, relative: str, descriptor: int) -> None:
             f"{relative}: symlink resolves outside the repository; not read")
 
 
-def listed(root: Path) -> tuple[list[str], list[str]]:
-    """Return existing in-scope files and containment errors, both sorted."""
+def listed(root: Path) -> tuple[list[str], list[str], set[str]]:
+    """Return existing files, errors and paths whose metadata could not be read."""
     output = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root)
     files, errors = [], []
+    unreadable: set[str] = set()
     for relative in sorted({os.fsdecode(raw) for raw in output.split(b"\0") if raw}):
         if "/" in relative and relative.split("/", 1)[0] not in ROOTS:
             continue
+        path = root / relative
         try:
-            if contained_path(root, relative).is_file():
+            path = contained_path(root, relative)
+            # Path.is_file() suppresses some stat failures (all on Python 3.14).
+            if stat.S_ISREG(path.stat().st_mode):
                 files.append(relative)
         except OutsideRepositoryError as error:
             errors.append(str(error))
-        except (OSError, RuntimeError):
-            continue  # Unreadable paths and symlink loops cannot supply shaders.
-    return files, errors
+        except RuntimeError:
+            continue  # Symlink loops on older Python versions cannot supply shaders.
+        except OSError as error:
+            if not ignored_path_error(path, error):
+                errors.append(str(ReadFailureError(relative, error)))
+                unreadable.add(relative)
+    return files, errors, unreadable
 
 
 class ReadFailureError(Exception):
@@ -202,13 +210,27 @@ def is_symlink_loop(path: Path) -> bool:
     return False
 
 
+def ignored_path_error(path: Path, error: OSError) -> bool:
+    """Classify a failed lookup/open without letting a failed probe hide its error."""
+    if error.errno in IGNORED_ERRNOS:
+        return True
+    if error.errno == errno.EINVAL and is_symlink_loop(path):
+        return True
+    # Windows refuses to open a directory with PermissionError. This metadata
+    # probe only classifies the failed operation; it never authorizes a read.
+    try:
+        return path.is_dir()
+    except (OSError, RuntimeError):
+        return False
+
+
 def read_text(root: Path, relative: str) -> str | None:
     """Return the file's text, or None for content that is ignored on purpose.
 
     Raises ReadFailureError when the file exists but the operating system refused or
     failed the read, and OutsideRepositoryError when the path leaves the checkout.
     """
-    path = None
+    path = root / relative
     try:
         path = contained_path(root, relative)
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
@@ -223,10 +245,7 @@ def read_text(root: Path, relative: str) -> str | None:
     except RuntimeError:
         return None  # symlink loops on Python versions that raise instead of resolving
     except OSError as error:
-        if error.errno == errno.EINVAL and is_symlink_loop(root / relative):
-            return None
-        # Windows refuses to open a directory with PermissionError; that is still not a file.
-        if error.errno in IGNORED_ERRNOS or (path is not None and path.is_dir()):
+        if ignored_path_error(path, error):
             return None
         raise ReadFailureError(relative, error) from error
     if len(data) > MAX_INPUT or b"\0" in data:
@@ -320,7 +339,7 @@ def load_allowlist(root: Path) -> dict[str, dict[str, str]]:
 
 def scan(root: Path) -> tuple[list[str], dict[str, int]]:
     """Return (errors, statistics). Errors are sorted, one per line."""
-    files, errors = listed(root)
+    files, errors, unreadable = listed(root)
     shaders = Shaders(files)
     try:
         allowed = load_allowlist(root)
@@ -331,7 +350,6 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
     used: set[tuple[str, str]] = set()
     checked = count = 0
     aborted = False
-    unreadable: set[str] = set()
     for relative in files:
         if relative == ALLOWLIST:
             continue
