@@ -3085,6 +3085,87 @@ class ExecutionNormalizationTests(unittest.TestCase):
             shards.execution_inventory(rows)
 
 
+class AsanTimingsDriftTests(unittest.TestCase):
+    """The warn-only drift report flags stale, unlisted-slow and dead timings keys."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("GITHUB_STEP_SUMMARY", None)
+
+    def write(self, measured, timings):
+        root = ET.Element("testsuite")
+        for name, seconds in measured.items():
+            ET.SubElement(root, "testcase", name=name, status="run", time=str(seconds))
+        junit = self.root / "ctest.junit.xml"
+        ET.ElementTree(root).write(junit)
+        path = self.root / "asan_timings.json"
+        path.write_text(json.dumps(timings), encoding="utf-8")
+        return junit, path
+
+    def findings(self, measured, timings, selection=None):
+        return shards.drift_findings(shards.measured_times(self.write(measured, timings)[0]), timings, selection)
+
+    def test_pre_refresh_shape_is_flagged_in_all_three_classes(self):
+        # Mirrors the stale file the 12-02 refresh replaced.
+        measured = {"Render.Traversal": 50, "Sim.Parity": 288, "Under.Recorded": 200, "New.Slow": 45, "Fast.Case": 2}
+        timings = {"Render.Traversal": 660, "Sim.Parity": 1209, "Under.Recorded": 20, "Fast.Case": 2,
+                   "Renamed.Away": 12}
+        stale, slow, dead = self.findings(measured, timings)
+        self.assertEqual([row[0] for row in stale], ["Sim.Parity", "Render.Traversal", "Under.Recorded"])
+        self.assertEqual(stale[0], ("Sim.Parity", 1209.0, 288.0))
+        self.assertEqual(slow, [("New.Slow", 1.0, 45.0)])
+        self.assertEqual(dead, ["Renamed.Away"])
+        count, text = shards.drift_report(measured, timings)
+        self.assertEqual(count, 5)
+        for name in ("Sim.Parity", "Render.Traversal", "Under.Recorded", "New.Slow", "Renamed.Away"):
+            self.assertIn(f"`{name}`", text)
+        self.assertNotIn("Fast.Case", text)
+
+    def test_fresh_file_is_quiet(self):
+        measured = {"A.One": 40, "A.Two": 3, "A.Three": 0.2, "A.Four": 100}
+        timings = {"A.One": 55, "A.Two": 5, "A.Four": 90}
+        self.assertEqual(self.findings(measured, timings), ([], [], []))
+        count, text = shards.drift_report(measured, timings)
+        self.assertEqual(count, 0)
+        self.assertIn("No drift", text)
+
+    def test_thresholds_need_both_the_absolute_gap_and_the_ratio(self):
+        # 25 s apart and 6x: below the 30 s gap. 40 s apart but only 1.5x: below 3x.
+        timings = {"Small.Gap": 5, "Small.Ratio": 120}
+        self.assertEqual(self.findings({"Small.Gap": 30, "Small.Ratio": 80}, timings), ([], [], []))
+        stale, _, _ = self.findings({"Small.Gap": 36, "Small.Ratio": 20}, timings)
+        self.assertEqual([row[0] for row in stale], ["Small.Ratio", "Small.Gap"])
+        # An unlisted test counts as 1 s, so only >= 30 s is flagged.
+        self.assertEqual(self.findings({"New.Fast": 29.9}, {}), ([], [], []))
+        self.assertEqual(self.findings({"New.Slow": 30}, {})[1], [("New.Slow", 1.0, 30.0)])
+
+    def test_light_runs_do_not_call_the_omitted_heavy_keys_dead(self):
+        heavy = sorted(shards.HEAVY_NAMES)
+        timings = {"A.One": 5, **{name: 800 for name in heavy}}
+        self.assertEqual(self.findings({"A.One": 5}, timings, "light")[2], [])
+        self.assertEqual(self.findings({"A.One": 5}, timings, "full")[2], heavy)
+
+    def test_cli_is_warn_only_writes_the_step_summary_and_never_fails(self):
+        junit, timings = self.write({"Sim.Parity": 288, "New.Slow": 45}, {"Sim.Parity": 1209, "Gone.Key": 9})
+        summary = self.root / "summary.md"
+        for argv in (["drift", "--junit", str(junit), "--timings", str(timings)],
+                     ["drift", "--junit", str(self.root / "missing.xml"), "--timings", str(timings)],
+                     ["drift", "--junit", str(junit), "--timings", str(self.root / "missing.json")]):
+            with self.subTest(argv=argv), patch.object(sys, "argv", ["ctest_shards.py", *argv]), \
+                    patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)), \
+                    patch.object(sys, "stdout", new_callable=io.StringIO), patch.object(sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(shards.main("asan"), 0)
+        text = summary.read_text(encoding="utf-8")
+        self.assertEqual(text.count("ASan shard timings drift"), 1)
+        for name in ("Sim.Parity", "New.Slow", "Gone.Key"):
+            self.assertIn(f"`{name}`", text)
+
+
 class CaseProgressResult(unittest.TextTestResult):
     @staticmethod
     def _clock():
@@ -3163,9 +3244,9 @@ class GateArgumentTests(unittest.TestCase):
         self.assertEqual((status, stdout, stderr), (0, "route: sharded\n", ""))
         self.assertEqual([parser.prog for parser in parsers],
                          ["shards.py", "shards.py plan", "shards.py run", "shards.py merge",
-                          "shards.py collect", "shards.py gate"])
-        self.assertEqual([len(parser._actions) for parser in parsers], [2, 1, 1, 1, 1, 9])
-        self.assertEqual(list(parsers[0]._actions[1].choices), ["plan", "run", "merge", "collect", "gate"])
+                          "shards.py collect", "shards.py drift", "shards.py gate"])
+        self.assertEqual([len(parser._actions) for parser in parsers], [2, 1, 1, 1, 1, 1, 9])
+        self.assertEqual(list(parsers[0]._actions[1].choices), ["plan", "run", "merge", "collect", "drift", "gate"])
         self.assertEqual([action.option_strings for action in parsers[-1]._actions],
                          [["-h", "--help"], *[[self.arguments()[index]] for index in range(0, 16, 2)]])
 
@@ -3173,10 +3254,10 @@ class GateArgumentTests(unittest.TestCase):
         for profile in shards.PROFILES:
             for argv in (["shards.py"], ["shards.py", "--help", "gate"],
                          ["shards.py", "gate ", "--help"], ["shards.py", "gat", "--help"],
-                         *[["shards.py", mode, "--help"] for mode in ("plan", "run", "merge", "collect")]):
+                         *[["shards.py", mode, "--help"] for mode in ("plan", "run", "merge", "collect", "drift")]):
                 with self.subTest(profile=profile, argv=argv):
                     _, _, _, parsers = self.invoke(argv, default_profile=profile, legacy_evidence=True)
-                    self.assertEqual([len(parser._actions) for parser in parsers], [2, 8, 3, 8, 5, 9])
+                    self.assertEqual([len(parser._actions) for parser in parsers], [2, 8, 3, 8, 5, 5, 9])
                     for parser in parsers[1:4]:
                         self.assertEqual(parser.get_default("profile"), profile)
         with self.assertRaises(IndexError):
@@ -3231,6 +3312,7 @@ CTEST_SHARD_CLASS_PARTITIONS = {
     "ExecutionNormalizationTests": "1",
     "GateArgumentTests": "1",
     "CTestShardPartitionSelectionTests": "1",
+    "AsanTimingsDriftTests": "1",
 }
 CTEST_SHARD_CASE_PARTITIONS = {
     "CTestShardTests.test_policy_cli_publication_and_resolved_execution_preserve_fixture_contract": "2",
