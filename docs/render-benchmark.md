@@ -232,6 +232,7 @@ heuristic. The additive keys have these meanings:
 | Row `frame`, `gpu_frame` | Integer originating frame IDs, equal even when queries resolve late |
 | Row `frame_wall_ms`, `cpu_submit_ms`, `present_ms`, `gpu_frame_ms`, `gpu_pass_sum_ms` | Finite nonnegative milliseconds, or JSON `null` for unavailable measurements |
 | Row `passes` | Objects for `shadow`, `gbuffer`, `ssao`, `ssao_blur`, `lighting`, `water`, `skybox`, `particle`, `foliage`, `aerial`, `final_blit`; each contains boolean `issued` and number-or-null `ms` |
+| Row `gpu_timer_unavailable` | Additive object mapping `frame` and each issued pass with null `ms` to its rejection rule; empty when all issued timers resolve. Older captures may omit it. Qualification failures print these names and rules in the CI log. |
 | `distribution` | One object for each of the five row metrics, with `unit: "ms"`, `sample_count`, `unavailable_count`, `p50`, `p95`, `p99`, `max`, `mad` |
 | `adapter` | Nonempty `vendor`, `renderer`, `version`, read from `GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`; unavailable strings are `null` |
 | `profile` | `name` (`legacy`, `quality`, `performance`), actual `render_scale`, output `width`, `height`; consistent with legacy dimensions, scale, and rounded internal extent |
@@ -252,7 +253,18 @@ The measured sample ring has an explicit capacity equal to the requested window
 and attaches them by originating frame ID. Reusing a still-pending query slot
 blocks to drain it rather than discarding the result; this wait is included in
 CPU and wall time. Every pending query is drained before serialization and before
-query destruction. An unsupported timer or reversed timestamp remains `null`.
+query destruction. An unsupported timer remains `null`. Timestamp pairs use the
+reported counter width (1–64 bits); narrow counters may wrap, while reversed
+64-bit or unknown-width pairs remain unavailable. An equal nonzero pass pair is
+measured as 0 ms only if that same frame's independent, wrap-aware interval
+advances. Zero/zero pairs, invalid widths, out-of-width values and equal pairs
+inside a frozen or invalid frame remain unavailable. Reload checkpoint segments
+defer this decision until the enclosing frame resolves. Legacy rolling HUD timers
+have no independent frame interval and retain strict non-advancing-pair rejection.
+The `gpu_timer_unavailable` rules are `unsupported_or_unresolved`,
+`invalid_counter_width`, `timestamp_out_of_width`, `zero_pair`,
+`equal_pair_without_advancing_frame`, `reversed_pair`, `accumulated_non_finite`,
+`repeated_endpoint` and `missing_endpoint`.
 An unissued optional pass has `issued: false, ms: null`; its known absence of work
 contributes nothing to attribution. An issued pass without a valid result makes
 the pass sum unavailable and the capture invalid. Reissuing the same pass timer
@@ -1287,8 +1299,11 @@ The process writes two files to `logs/` in its working directory:
 
 A pass cell is a number only when its measurement is complete. `unavailable` means the
 timestamps were unsupported, not ready, incomplete, repeated within the presentation,
-or did not advance (the end timestamp was less than or equal to the begin timestamp)
-(it is never written as 0). `not_run` means no instrumented submission of that pass occurred
+or failed the same timestamp-pair rules as benchmark captures. The ring records an
+independent enclosing presentation interval: an equal nonzero pass pair is 0 ms
+only when that interval advances, including a valid narrow-counter wrap. A frozen
+counter or zero/zero pass pair remains `unavailable` and never becomes a zero sample.
+`not_run` means no instrumented submission of that pass occurred
 between the previous present and this present. Cached menu presentations and upload-settling
 or hidden-entry drain presentations still produce a row: every covered pass is `not_run`
 when no passes execute and the row status is `ok`. Passes skipped inside a rendered frame
