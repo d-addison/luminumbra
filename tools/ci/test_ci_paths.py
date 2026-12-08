@@ -525,6 +525,29 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
             self.assertIn('echo "$message" >> "$GITHUB_STEP_SUMMARY"', body)
             self.assertIn("native build skipped by Classify changed paths", body)
 
+    def test_windows_python_contract_failure_keeps_native_results_and_fails_the_job(self):
+        workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        body = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc:\n", 1)[1])[0]
+        steps = re.split(r"\n(?=      - name: )", body)
+        names = [step.split("\n", 1)[0].removeprefix("      - name: ") for step in steps[1:]]
+        python_name = "Run standalone Python contracts (including CTest-registered suites)"
+        fail_name = "Fail when standalone Python contracts failed"
+        python_step = steps[1 + names.index(python_name)]
+        fail_step = steps[1 + names.index(fail_name)]
+        # The contract step reports its outcome without ending the job, so CTest still runs.
+        self.assertIn("\n        id: python-contracts\n", python_step)
+        self.assertIn("\n        continue-on-error: true\n", python_step)
+        self.assertLess(names.index(python_name), names.index("Configure, build, and test"))
+        # The job still fails, after every native and evidence step.
+        self.assertEqual(names[-1], fail_name)
+        self.assertIn("if: ${{ always() && steps.python-contracts.outcome == 'failure' }}", fail_step)
+        self.assertIn("exit 1", fail_step)
+        self.assertNotIn("continue-on-error", fail_step)
+        for name, step in zip(names, steps[1:]):
+            if name != fail_name:
+                with self.subTest(step=name):
+                    self.assertNotIn("steps.python-contracts", step)
+
     def test_linux_python_contracts_have_an_independent_required_lane(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
