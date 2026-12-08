@@ -79,6 +79,18 @@ class PathGateTests(unittest.TestCase):
             self.assertNotIn(paths, commands)
             self.assertIn(("tools/timelapse.py", "--selftest"), commands)
 
+    def test_frame_defect_detectors_are_registered(self):
+        suite = "tools/test_frame_defects.py"
+        self.assertEqual(gate.PYTHON_SELF_CHECKS["tools/frame_defects.py"], (suite,))
+        self.assertEqual(gate.PYTHON_SELF_CHECKS[suite], (suite,))
+        self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        for source in ("tools/frame_defects.py", suite):
+            self.assertTrue(gate.needs_python(source))
+        test_cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME FrameDefectDetectors', test_cmake)
+        self.assertIn('${CMAKE_SOURCE_DIR}/' + suite, test_cmake)
+
     def test_deferred_evidence_is_registered_in_every_python_entrypoint(self):
         path = "tools/perf/test_capture_deferred_stack.py"
         self.assertEqual(gate.python_test_commands(ROOT).count((path,)), 1)

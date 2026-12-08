@@ -1342,6 +1342,38 @@ pixels and participating items, never a fresh whole-world scan; run analysis is
 O(frames × pixels × fixed metric count). Preflight bounds include readiness and
 all simulation/presentation substeps, not just saved frames.
 
+### Pixel defect detectors for captured frames
+
+`tools/frame_defects.py` holds deterministic, numpy-only detectors that run on a
+single RGB frame plus scene labels (weather, sun elevation). They are wired into
+`tools/visual_critique.py` (sweep cells and a `scene` subcommand for one
+`--scene-config` capture) and `tools/timelapse_critique.py` (per-frame flags and
+the frame JSON). Every flag blocks under `--strict`.
+
+| Flag | Defect | Runs when | Threshold state |
+| --- | --- | --- | --- |
+| `EDGE_BLACK_WEDGE` | near-black region touching the frame edge | always | native constants copied from the frame-health check |
+| `BRIGHT_SPECKS` | isolated bright dots | dry weather only | native constants; red on two committed real capture crops |
+| `SNOW_RAIN_STREAKS` | elongated thin streaks under snow | weather snow, no rain | provisional |
+| `DUSK_FOG_WEDGE` | large hard-edged triangular dark region in lit ground or fog | sun elevation -6 to 12 degrees | provisional |
+| `CANOPY_SHADOW_ORANGE` | shadows markedly warmer than the lit ground | sun elevation at least 20 degrees, not storm | provisional |
+
+Provisional thresholds sit with headroom between synthetic defect fixtures and
+synthetic clean and hard-negative fixtures (soft vignette, round blob, thin
+trunks, cool or neutral shade, snowflakes). They have no native recapture yet.
+The first native recapture of each defect is the calibration step: retune
+`THRESHOLDS` only together with a fixture in `tools/test_frame_defects.py`. Known
+limits: dark soil under a canopy can mimic orange shade, and the fog wedge
+detector assumes a lit ground band in the lower frame. Sun elevation comes from
+the sweep label or the capture's solar time (0 is noon, 0.25 is dusk, 0.5 is
+midnight); a frame with no known sun elevation skips the sun-gated detectors.
+
+`frame_defects.py compare A.json B.json` reports the edge-wedge bounding-box
+overlap per frame between two time-lapse analyses, so a wedge that keeps the same
+shape in a depth or normal debug view can be told apart from a shading-only one.
+`visual_critique.py scene <image> --config scene.json --strict` checks one
+scene capture with the weather and solar time from its config.
+
 ### E2: temporal metrics and qualification
 
 Implemented offline measurements and qualification machinery: `tools/gates/check-temporal-capture.py
