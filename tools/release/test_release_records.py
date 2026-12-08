@@ -70,7 +70,7 @@ class RecordsFixture:
         self.assertFalse(self.out.exists())
         for gate in gates.GATE_IDS:
             self.assertIn(gate, result[1])
-            self.assertIn(gate, self.summary.read_text())
+            self.assertIn(gate, self.summary.read_text(encoding="utf-8"))
 
 
 class RecordsTests(RecordsFixture, unittest.TestCase):
@@ -151,14 +151,14 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
                 path = self.inputs / "timelapse.json"
                 report = json.loads(path.read_bytes())
                 mutate(report)
-                path.write_text(json.dumps(report))
+                path.write_text(json.dumps(report), encoding="utf-8")
                 self.assert_refused(self.assemble(), message)
-                self.assertIn(message, self.summary.read_text())
+                self.assertIn(message, self.summary.read_text(encoding="utf-8"))
         self.write_verdicts()
         value = json.loads((self.inputs / "timelapse.json").read_bytes())
         value["checks"][0]["status"] = "fail"
         value["checks"][1]["status"] = "unmeasured"
-        (self.inputs / "timelapse.json").write_text(json.dumps(value))
+        (self.inputs / "timelapse.json").write_text(json.dumps(value), encoding="utf-8")
         result = self.assemble()
         self.assert_refused(result, "twilight_cliff")
         self.assertIn("clear_moon_night_underexposed", result[2])
@@ -177,7 +177,7 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
         (self.inputs / "timelapse.json").unlink()
         (self.inputs / "smoke.json").unlink()
         self.assert_refused(self.assemble(), "no native verdict")
-        (self.inputs / "stray.txt").write_text("stray")
+        (self.inputs / "stray.txt").write_text("stray", encoding="utf-8")
         self.assert_refused(self.assemble(), "non-JSON verdict")
 
     def test_smoke_missing_failed_duplicate_misnamed_and_malformed_refuse(self):
@@ -350,7 +350,7 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
                         value = verdict()
                         if kind == "check":
                             value["checks"][0]["status"] = "unmeasured"
-                        Path(command[command.index("--verdict-out") + 1]).write_text(json.dumps(value))
+                        Path(command[command.index("--verdict-out") + 1]).write_text(json.dumps(value), encoding="utf-8")
                     return subprocess.CompletedProcess(command, 2 if kind == "exit" else 0)
                 with mock.patch.object(records.subprocess, "run", side_effect=client) as run:
                     result = self.invoke("capture", "--client", "client", "--out", Path(directory) / "verdicts")
@@ -363,11 +363,11 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
         output = self.root / "raw"
         output.mkdir()
         for recipe in records.CAPTURE_RECIPES:
-            (output / (recipe["name"] + ".json")).write_text("stale")
+            (output / (recipe["name"] + ".json")).write_text("stale", encoding="utf-8")
         def client(command, **kwargs):
             path = Path(command[command.index("--verdict-out") + 1])
-            self.assertEqual(path.read_text(), "stale")
-            path.write_text(json.dumps(verdict()))
+            self.assertEqual(path.read_text(encoding="utf-8"), "stale")
+            path.write_text(json.dumps(verdict()), encoding="utf-8")
             return subprocess.CompletedProcess(command, 0)
         with mock.patch.object(records.subprocess, "run", side_effect=client):
             result = self.invoke("capture", "--client", "client", "--out", output)
@@ -387,7 +387,7 @@ class GitRecordsTests(RecordsFixture, unittest.TestCase):
                         GIT_AUTHOR_DATE="2000-01-01T00:00:00+00:00", GIT_COMMITTER_DATE="2000-01-01T00:00:00+00:00")
         self.git("init", "-q", "--template=")
         self.git("symbolic-ref", "HEAD", "refs/heads/main")
-        (self.repo / "shipping.txt").write_text("qualified\n")
+        (self.repo / "shipping.txt").write_text("qualified\n", encoding="utf-8")
         self.base = self.commit()
         self.git("update-ref", "refs/remotes/origin/main", self.base)
         self.write_verdicts(self.base)
@@ -451,11 +451,11 @@ class GitRecordsTests(RecordsFixture, unittest.TestCase):
         self.assembled()
         source = self.out / records.paths(VERSION)[0]
         value = json.loads(source.read_bytes())
-        source.write_text(json.dumps(dict(value, version="0.0.1")))
+        source.write_text(json.dumps(dict(value, version="0.0.1")), encoding="utf-8")
         result = self.invoke("apply", "--repo-root", self.repo, "--version", VERSION, "--from", self.out)
         self.assertEqual(result[0], 1)
         self.assertFalse((self.repo / "docs").exists())
-        source.write_text(json.dumps(value))
+        source.write_text(json.dumps(value), encoding="utf-8")
         guard = records.guard
         def check(root, version):
             guard(root, version)
@@ -577,13 +577,13 @@ class GitRecordsTests(RecordsFixture, unittest.TestCase):
             with self.subTest(path=path):
                 target = self.repo / path
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text("stray")
+                target.write_text("stray", encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "outside records-only"):
                     records.guard(self.repo, VERSION)
                 target.unlink()
                 source = self.out / path
                 source.parent.mkdir(parents=True, exist_ok=True)
-                source.write_text("hostile")
+                source.write_text("hostile", encoding="utf-8")
                 result = self.invoke("apply", "--repo-root", self.repo, "--version", VERSION, "--from", self.out)
                 self.assertEqual(result[0], 1, result)
                 self.assertFalse((self.repo / records.paths(VERSION)[0]).exists())

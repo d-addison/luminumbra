@@ -18,7 +18,7 @@ OBJECT = re.compile(r"CMakeFiles/([^/]+)\.dir/.*\.(?:o|obj)$")
 def validate(source, manifest, dependencies, expected_objects):
     source = source.resolve()
     inputs = {}
-    for line in manifest.read_text().splitlines():
+    for line in manifest.read_text(encoding="utf-8").splitlines():
         name, digest = line.rsplit(":", 1)
         path = source / name
         if name in inputs or not re.fullmatch(r"[0-9a-f]{64}", digest):
