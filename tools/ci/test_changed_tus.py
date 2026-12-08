@@ -604,6 +604,20 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
             self.select([sibling])
 
+    def test_power_loss_shim_uses_excluded_source_full_selection(self):
+        fixture = self.root / "tools/persistence/powerloss_shim.c"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text("/* compiled by the recovery qualification runner only */\n", encoding="utf-8")
+        selected, report = self.select([fixture])
+        self.assertEqual({entry["file"] for entry in selected}, {self.a, self.b})
+        self.assertTrue(report["full_selection"])
+        self.assertEqual(report["included_sources"], [])
+        # Exemption is exact: a sibling source still needs a database command.
+        sibling = fixture.with_name("other_shim.c")
+        sibling.write_text("/* needs a database command */\n", encoding="utf-8")
+        with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
+            self.select([sibling])
+
     def test_native_python_generators_invalidate_selection(self):
         selected, report = self.select([self.root / "tools/config_codegen.py"])
         self.assertEqual(len(selected), 2)

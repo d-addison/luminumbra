@@ -225,6 +225,7 @@ _PCH_SEARCH_CACHE: dict[tuple, tuple[dict, Path | None, int]] = {}
 _CONFIGURATION_ONLY_SOURCES = frozenset({
     "test/core/profiler_enabled_compile.cpp",
     "test/static_scene/static_scene_test.cpp",
+    "tools/persistence/powerloss_shim.c",
 })
 
 
@@ -232,7 +233,9 @@ def first_party(relative: Path) -> bool:
     # The profiler fixture requires the Tracy-enabled configuration, qualified
     # by the existing profile compile probe. The static-scene test only builds
     # in the standalone tools/static_scene project, so the repository compile
-    # database never lists it. Like the GL3 backend, changes to either still
+    # database never lists it. The power-loss shim is a Linux LD_PRELOAD library
+    # that the recovery qualification runner compiles itself, so CMake never
+    # lists it either. Like the GL3 backend, changes to any of them still
     # force full selection instead of claiming coverage in the default build.
     return (relative.parts[0] in {"src", "include", "test", "tools"}
             and relative.parts[:4] != ("src", "luminumbra_client", "ui", "gl3")
