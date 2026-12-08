@@ -1067,8 +1067,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     run: |
                       [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
                       git fetch --no-tags --depth=1 origin "+${HEAD_SHA}:refs/pr-head"
-                      mkdir -p "$RUNNER_TEMP/pr-tree"
-                      git archive refs/pr-head .github/workflows | tar -x -C "$RUNNER_TEMP/pr-tree"
+                      mkdir -p "$RUNNER_TEMP/pr-tree/.github/workflows"
+                      git ls-tree -rz --full-tree refs/pr-head -- .github/workflows > "$RUNNER_TEMP/workflow-tree"
+                      while IFS= read -r -d '' entry; do
+                        metadata=${entry%%$'\\t'*}
+                        path=${entry#*$'\\t'}
+                        [[ "$path" =~ ^\\.github/workflows/[^/]+\\.ya?ml$ ]] || continue
+                        [[ "$metadata" =~ ^100(644|755)\\ blob\\ ([0-9a-f]{40})$ ]]
+                        object=${BASH_REMATCH[2]}
+                        git cat-file blob "$object" > "$RUNNER_TEMP/pr-tree/$path"
+                      done < "$RUNNER_TEMP/workflow-tree"
+                      [[ -z "$entry" ]]
                       python3 -I -B "$GITHUB_WORKSPACE/tools/ci/check_workflow_trusted_checkout.py" --root "$RUNNER_TEMP/pr-tree"
             '''))
 
@@ -1083,30 +1092,37 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                   [ "$#" = 5 ] && [ "$2" = --no-tags ] && [ "$3" = --depth=1 ] &&
                     [ "$4" = origin ] && [ "$5" = "+${HEAD_SHA}:refs/pr-head" ] || return 20
                   [ "$MODE" != fetch-error ] || return 21 ;;
-                archive)
-                  [ "$#" = 3 ] && [ "$2" = refs/pr-head ] && [ "$3" = .github/workflows ] || return 22
+                ls-tree)
+                  [ "$#" = 6 ] && [ "$2" = -rz ] && [ "$3" = --full-tree ] &&
+                    [ "$4" = refs/pr-head ] && [ "$5" = -- ] && [ "$6" = .github/workflows ] || return 22
+                  [ "$MODE" != tree-error ] || return 23
+                  case "$MODE" in
+                    empty) ;;
+                    partial) printf '100644 blob %s\\t.github/workflows/a.yml' "$(printf '%040d' 1)" ;;
+                    wrong-mode) printf '120000 blob %s\\t.github/workflows/a.yml\\0' "$(printf '%040d' 1)" ;;
+                    malformed) printf 'bad\\t.github/workflows/a.yml\\0' ;;
+                    *) printf '100644 blob %s\\t.github/workflows/a.yml\\0' "$(printf '%040d' 1)" ;;
+                  esac ;;
+                cat-file)
+                  [ "$#" = 3 ] && [ "$2" = blob ] && [ "$3" = "$(printf '%040d' 1)" ] || return 24
                   printf workflow-data
-                  [ "$MODE" != archive-error ] || return 23 ;;
-                *) return 24 ;;
+                  [ "$MODE" != blob-error ] || return 25 ;;
+                *) return 26 ;;
               esac
-            }
-            tar() {
-              [ "$#" = 3 ] && [ "$1" = -x ] && [ "$2" = -C ] &&
-                [ "$3" = "$RUNNER_TEMP/pr-tree" ] || return 25
-              cat > /dev/null
-              [ "$MODE" != tar-error ] || return 26
             }
             python3() {
               [ "$#" = 5 ] && [ "$1" = -I ] && [ "$2" = -B ] &&
                 [ "$3" = "$GITHUB_WORKSPACE/tools/ci/check_workflow_trusted_checkout.py" ] &&
                 [ "$4" = --root ] && [ "$5" = "$RUNNER_TEMP/pr-tree" ] || return 27
+              [ "$MODE" != empty ] || return 2
               printf checked
               [ "$MODE" != checker-error ] || return 28
             }
             ''')
         with tempfile.TemporaryDirectory(prefix="workflow data ") as directory:
-            for mode, expected in (("ok", 0), ("fetch-error", 21), ("archive-error", 23),
-                                   ("tar-error", 26), ("checker-error", 28), ("bad-destination", 1)):
+            for mode, expected in (("ok", 0), ("fetch-error", 21), ("tree-error", 23), ("blob-error", 25),
+                                   ("partial", 1), ("wrong-mode", 1), ("malformed", 1), ("empty", 2),
+                                   ("checker-error", 28), ("bad-destination", 1)):
                 root = Path(directory) / mode
                 root.mkdir()
                 if mode == "bad-destination":
@@ -1114,13 +1130,13 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 with self.subTest(mode=mode):
                     result = run_bash_script(stub + script, env=dict(os.environ, MODE=mode,
                         HEAD_SHA="a" * 40, RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(ROOT)),
-                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
+                        capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertEqual(result.stdout, "checked" if mode in ("ok", "checker-error") else "")
             for sha in ("", "main", "a" * 39, "a" * 41, "g" * 40, "$(exit 0)", "a" * 40 + "\n"):
                 with self.subTest(sha=sha):
                     result = run_bash_script(stub + script, env=dict(os.environ, MODE="ok", HEAD_SHA=sha,
-                        RUNNER_TEMP=directory, GITHUB_WORKSPACE=str(ROOT)), capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
+                        RUNNER_TEMP=directory, GITHUB_WORKSPACE=str(ROOT)), capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
 

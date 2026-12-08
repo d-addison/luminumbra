@@ -6,6 +6,8 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,7 @@ from unittest import mock
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parent))
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+from ci_shell import bash_executable
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -268,7 +271,7 @@ class ReaderTests(unittest.TestCase):
         )
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", program, str(HERE / "check_workflow_trusted_checkout.py"), text],
-            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+            capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1572,6 +1575,193 @@ class ReleaseCutGuardShapeTests(unittest.TestCase):
                               if item.job == "cut"]), 1)
 
 
+class ReviewFollowupTests(unittest.TestCase):
+    def candidate_run(self, root):
+        document = checker.load_yaml((ROOT / ".github/workflows/workflow-trust-check.yml").read_text(encoding="utf-8"))
+        script = document["jobs"]["workflow-trust"]["steps"][1]["run"]
+        # Only the network fetch is replaced; enumeration, blob reads and the base checker run for real.
+        script = 'git() { if [ "$1" = fetch ]; then return 0; fi; command git "$@"; }\n' + script
+        script = script.replace("python3 -I -B", shlex.quote(Path(sys.executable).as_posix()) + " -I -B")
+        path = root / "run.sh"
+        path.write_bytes(script.encode("utf-8"))
+        return subprocess.run([bash_executable(), "-e", "-o", "pipefail", path.as_posix()], cwd=root,
+                              env=dict(os.environ, HEAD_SHA="a" * 40, RUNNER_TEMP=root.as_posix(),
+                                       GITHUB_WORKSPACE=ROOT.as_posix()),
+                              capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+
+    def test_export_ignore_cannot_hide_candidate_workflows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workflows = root / ".github/workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "visible.yml").write_text(workflow(privileged_job("main")), encoding="utf-8")
+            (workflows / "hidden.yml").write_text(workflow(privileged_job("${{ inputs.commit }}")), encoding="utf-8")
+            (root / ".gitattributes").write_text(".github/workflows/hidden.yml export-ignore\n", encoding="utf-8")
+            for arguments in (("init", "-q"), ("add", ".")):
+                subprocess.run(["git", *arguments], cwd=root, check=True, capture_output=True)
+            tree = subprocess.run(["git", "write-tree"], cwd=root, check=True, capture_output=True,
+                                  text=True, encoding="utf-8").stdout.strip()
+            subprocess.run(["git", "update-ref", "refs/pr-head", tree], cwd=root, check=True, capture_output=True)
+            result = self.candidate_run(root)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("hidden.yml", result.stdout)
+
+    def test_output_helpers_cannot_overwrite_a_recognized_write(self):
+        helper = UnprovenStepOutputTests()
+        for shell, write, command in (
+            ("bash", 'echo "sha=main" >> "$GITHUB_OUTPUT"', "python3 choose.py"),
+            ("pwsh", '"sha=main" >> $env:GITHUB_OUTPUT', "python3 choose.py"),
+        ):
+            for script in (write + "\n" + command, command + "\n" + write):
+                with self.subTest(shell=shell, script=script):
+                    self.assertEqual(len(helper.checkout_of(script + "\n", shell=shell)), 1)
+        validation = ("if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') {\n"
+                      "  throw 'Git failed'\n}\n")
+        checkout = "    - uses: actions/checkout@v4\n      with:\n        ref: devel\n"
+        for partial in (validation.splitlines(keepends=True)[:count] for count in (1, 2)):
+            script = '$sha = git rev-parse HEAD\n' + "".join(partial) + '"sha=$sha" >> $env:GITHUB_OUTPUT\n'
+            with self.subTest(partial=partial):
+                self.assertEqual(len(WorkspaceDerivedOutputTests().result(
+                    prepare_job(script, checkout=checkout, shell="pwsh"), on=DISPATCH)), 1)
+
+    def test_producing_step_mutations_taint_workspace_revision(self):
+        checkout = "    - uses: actions/checkout@v4\n      with:\n        ref: devel\n"
+        for mutation in ('git checkout "$REQUESTED"', 'git switch "$REQUESTED"', 'git reset --hard "$REQUESTED"',
+                         'git -C "source tree" --no-pager checkout "$REQUESTED"'):
+            prepare = prepare_job(mutation + '\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n', checkout=checkout)
+            document = checker.load_yaml(workflow(prepare) + consumer_of_prepared())
+            taint = checker._Taint(document)
+            source = document["jobs"]["prep"]["steps"][-1]
+            with self.subTest(mutation=mutation):
+                self.assertTrue(taint._workspace_atoms("steps.rev.outputs.sha", "prep", source))
+                self.assertEqual(len(checker.analyze("wf.yml", document).findings), 1)
+
+    def test_transformed_head_output_never_gets_label_credit(self):
+        helper = WorkspaceDerivedOutputTests()
+        for value in ("${{ github.event.pull_request.head.sha && 'other-branch' }}",
+                      "prefix-${{ github.event.pull_request.head.sha }}",
+                      "${{ format('{0}x', github.event.pull_request.head.sha) }}"):
+            prepare = prepare_job(f'echo "sha={value}" >> "$GITHUB_OUTPUT"\n', condition=WINDOWS_PROOF_IF)
+            with self.subTest(value=value):
+                self.assertEqual(len(helper.result(prepare, job_if=WINDOWS_PROOF_IF)), 1)
+
+    def test_custom_runner_labels_are_privileged_in_every_form(self):
+        helper = PrivilegeTests()
+        for header in ("runs-on: lum-windows", "runs-on: [windows, x64, lum-windows]",
+                       "runs-on: {labels: lum-windows}",
+                       "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    os: [ubuntu-24.04, lum-windows]",
+                       "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    include:\n      - os: lum-windows"):
+            with self.subTest(header=header):
+                self.assertEqual(len(helper.run_job(header)), 1)
+
+    def test_unknown_runner_metadata_does_not_disappear(self):
+        helper = PrivilegeTests()
+        for runner in (None, "", [], ["ubuntu-24.04", None], {"labels": []},
+                       {"labels": "ubuntu-24.04", "unknown": "ubuntu-24.04"}):
+            job = {"runs-on": runner, "steps": [{"uses": "actions/checkout@v4",
+                   "with": {"ref": "${{ inputs.commit }}"}}]}
+            with self.subTest(runner=runner):
+                self.assertEqual(len(checker.analyze("wf.yml", {"permissions": {}, "jobs": {"build": job}}).findings), 1)
+        for matrix in ("os: [ubuntu-24.04, null]", "os: []", "os: [ubuntu-24.04, {}]",
+                       "os: [ubuntu-24.04]\ninclude: [null]", "include: [{other: ubuntu-24.04}]",
+                       "include: [{os: []}]", "os: [ubuntu-24.04]\ninclude: unknown",
+                       "os: null\ninclude: [{os: ubuntu-24.04}]", "os: [ubuntu-24.04]\ninclude: null"):
+            with self.subTest(matrix=matrix):
+                self.assertEqual(len(helper.run_job("runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n"
+                                                   + textwrap.indent(matrix, "    "))), 1)
+        for header in ("runs-on: {labels: ubuntu-24.04}",
+                       "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    os: [[ubuntu-24.04], [windows-2025]]",
+                       "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    os: [ubuntu-24.04]\n    include: [{arch: x64}]"):
+            with self.subTest(header=header):
+                self.assertEqual(helper.run_job(header), [])
+
+    def test_head_identity_is_preserved_at_every_alias_edge(self):
+        direct = "${{ github.event.pull_request.head.sha }}"
+        changed = "${{ github.event.pull_request.head.sha && 'other-branch' }}"
+        for edge in ("step", "job", "env", "matrix", "repeated"):
+            for value in (direct, changed):
+                document = checker.load_yaml(workflow(prepare_job(f'echo "sha={direct}" >> "$GITHUB_OUTPUT"\n',
+                                                                  condition=WINDOWS_PROOF_IF), on=PULL_REQUEST)
+                                             + consumer_of_prepared(WINDOWS_PROOF_IF))
+                producer = document["jobs"]["prep"]
+                source = producer["steps"][-1]
+                if edge == "step":
+                    source["run"] = f'echo "sha={value}" >> "$GITHUB_OUTPUT"\n'
+                elif edge == "job":
+                    producer["outputs"]["sha"] = value
+                elif edge == "env":
+                    source["env"] = {"SHA": value}
+                    source["run"] = 'echo "sha=$SHA" >> "$GITHUB_OUTPUT"\n'
+                elif edge == "matrix":
+                    producer["strategy"] = {"matrix": {"sha": [value]}}
+                    source["run"] = 'echo "sha=${{ matrix.sha }}" >> "$GITHUB_OUTPUT"\n'
+                else:
+                    source["run"] += f'echo "sha={value}" >> "$GITHUB_OUTPUT"\n'
+                with self.subTest(edge=edge, value=value):
+                    result = checker.analyze("wf.yml", document).findings
+                    self.assertEqual(len(result), int(value == changed or edge == "repeated"))
+        for checkout in (HEAD_CHECKOUT + "    - uses: actions/checkout@v4\n      with:\n        ref: devel\n",
+                         HEAD_CHECKOUT + "        Ref: devel\n",
+                         HEAD_CHECKOUT.replace("ref: " + direct, "ref: main\n        repository: " + direct),
+                         "    - uses: actions/checkout@v4\n      with: unknown\n"):
+            with self.subTest(checkout=checkout):
+                prepare = prepare_job(checkout=checkout, condition=WINDOWS_PROOF_IF)
+                self.assertEqual(len(WorkspaceDerivedOutputTests().result(prepare, job_if=WINDOWS_PROOF_IF)), 1)
+        for edge in ("step-id", "job-output", "env"):
+            document = checker.load_yaml(workflow(prepare_job(f'echo "sha={direct}" >> "$GITHUB_OUTPUT"\n',
+                                                              condition=WINDOWS_PROOF_IF), on=PULL_REQUEST)
+                                         + consumer_of_prepared(WINDOWS_PROOF_IF))
+            producer = document["jobs"]["prep"]
+            source = producer["steps"][-1]
+            if edge == "step-id":
+                producer["steps"].append({"id": "REV", "run": 'echo "sha=other-branch" >> "$GITHUB_OUTPUT"'})
+            elif edge == "job-output":
+                producer["outputs"]["SHA"] = "other-branch"
+            else:
+                source["env"] = {"SHA": direct, "sha": "other-branch"}
+                source["run"] = 'echo "sha=$SHA" >> "$GITHUB_OUTPUT"\n'
+            with self.subTest(edge=edge):
+                self.assertEqual(len(checker.analyze("wf.yml", document).findings), 1)
+        for block in (None, "unknown", []):
+            document = checker.load_yaml(workflow(privileged_job("main")))
+            document["jobs"]["build"]["steps"][0]["with"] = block
+            with self.subTest(block=block):
+                self.assertEqual(len(checker.analyze("wf.yml", document).findings), 1)
+
+    def test_privileged_git_fetch_and_checkout_cannot_select_untrusted_refs(self):
+        for shell, requested in (("bash", "$REQUESTED"), ("pwsh", "$env:REQUESTED")):
+            for command in (f'git checkout "{requested}"', f'git switch --detach "{requested}"',
+                            f'git reset --hard "{requested}"', 'git checkout FETCH_HEAD',
+                            f'git -C "source tree" -c advice.detachedHead=false --no-pager checkout "{requested}"',
+                            f'git.exe --git-dir="source tree/.git" checkout "{requested}"',
+                            f'git clone "{requested}"', f'git worktree add other "{requested}"',
+                            f'git merge "{requested}"', f'git "checkout" "{requested}"',
+                            f'git \\\n checkout "{requested}"', f'git `\n checkout "{requested}"',
+                            'git checkout "unterminated', 'git "$COMMAND" "$REQUESTED"',
+                            'git fetch origin "unterminated; git checkout "$REQUESTED"'):
+                job = {"runs-on": "self-hosted", "steps": [{"shell": shell,
+                       "env": {"REQUESTED": "${{ inputs.commit }}"},
+                       "run": f'git fetch origin "{requested}"\n{command}\n'}]}
+                with self.subTest(shell=shell, command=command):
+                    result = checker.analyze("wf.yml", {"permissions": {"contents": "read"}, "jobs": {"build": job}})
+                    self.assertEqual(len(result.findings), 1)
+                    job["runs-on"] = "ubuntu-24.04"
+                    self.assertEqual(checker.analyze("wf.yml", {"permissions": {}, "jobs": {"build": job}}).findings, [])
+        for command in ("restore --source", "read-tree -mu", "submodule update --remote"):
+            job = {"runs-on": "self-hosted", "steps": [{"run": f'git {command} "$REQUESTED"'}]}
+            with self.subTest(command=command):
+                self.assertEqual(len(checker.analyze("wf.yml", {"permissions": {}, "jobs": {"build": job}}).findings), 1)
+        for script in ('git fetch origin "$REQUESTED"', 'git rev-parse HEAD', '# git checkout "$REQUESTED"',
+                       'git checkout-index --force -- file', 'git merge-base --is-ancestor main devel', "", "git -C"):
+            job = {"runs-on": "self-hosted", "steps": [{"run": script}]}
+            with self.subTest(script=script):
+                self.assertEqual(checker.analyze("wf.yml", {"permissions": {}, "jobs": {"build": job}}).findings, [])
+        # Empty or incomplete read-only commands are harmless; a long option list
+        # must not turn command recognition into an exponential regex search.
+        job = {"runs-on": "self-hosted", "steps": [{"run": "git " + "-c x=y " * 2000 + "checkout main"}]}
+        self.assertEqual(len(checker.analyze("wf.yml", {"permissions": {}, "jobs": {"build": job}}).findings), 1)
+
+
 class CommandLineTests(unittest.TestCase):
     def test_malformed_flow_is_a_named_cli_parse_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1581,7 +1771,7 @@ class CommandLineTests(unittest.TestCase):
                     path.write_text(text, encoding="utf-8")
                     result = subprocess.run(
                         [sys.executable, "-I", "-B", str(HERE / "check_workflow_trusted_checkout.py"), str(path)],
-                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+                        capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS,
                     )
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn(path.name, result.stderr)
@@ -1618,7 +1808,7 @@ class CommandLineTests(unittest.TestCase):
                 with self.subTest(source=source):
                     result = subprocess.run(
                         [sys.executable, "-I", "-B", str(script), "--root", str(workspace)],
-                        cwd=root, capture_output=True, text=True, timeout=10,
+                        cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=10,
                     )
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertIn("1 privileged checkout" if expected == 0 else ".github/workflows/fixture.yml",
@@ -1642,6 +1832,9 @@ class CommandLineTests(unittest.TestCase):
 
         self.assertEqual(ci_paths.PYTHON_TESTS.count("tools/ci/test_check_workflow_trusted_checkout.py"), 1)
         self.assertIn("tools/ci/check_workflow_trusted_checkout.py", ci_paths.PYTHON_MODULES)
+        cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('NAME WorkflowTrustedCheckoutContract', cmake)
+        self.assertIn('"${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_workflow_trusted_checkout.py"', cmake)
         workflow_path = ROOT / ".github" / "workflows" / "ci.yml"
         document = checker.load_yaml(workflow_path.read_text(encoding="utf-8"))
         steps = {step["name"]: step for step in document["jobs"]["public-tree"]["steps"]}
