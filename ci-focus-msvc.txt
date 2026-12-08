@@ -1,0 +1,4 @@
+^WorldSaveService\.
+^NativeFileOwnership\.
+^Win32MacroIdentifierContract$
+^Render(Traversal|WorkloadSaveLoad|WorkloadNoAudio)Integrated$
