@@ -1,6 +1,7 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
 #include "rendering/CaptureManifest.h"
+#include "rendering/DiagnosticReadback.h"
 #include "rendering/FarWorldReplay.h"
 
 #include <gtest/gtest.h>
@@ -10,8 +11,10 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 using namespace Luminumbra::Rendering;
@@ -402,5 +405,55 @@ TEST_F(CaptureManifestTest, SidecarNamingUsesTheCaptureStemForEveryFormat) {
     EXPECT_EQ(CaptureManifestPath(directory / "scene.json"), directory / "scene.manifest.json");
     EXPECT_EQ(CaptureManifestPath(directory / "scene.with.dots.ppm"),
               directory / "scene.with.dots.manifest.json");
+}
+
+TEST_F(CaptureManifestTest, CaptureSidecarsAreNamedFromTheirCapture) {
+    EXPECT_EQ(FrameScanHealthPath(directory / "scene.json"), directory / "scene.health.json");
+    EXPECT_EQ(FrameScanCaptureSidecars(directory / "scene.json"),
+              (std::vector<std::filesystem::path>{directory / "scene.json",
+                                                  directory / "scene.health.json"}));
+    EXPECT_EQ(BenchmarkScreenshotFailureReport(directory / "view.ppm"),
+              directory / "view.ppm.json");
+}
+
+TEST_F(CaptureManifestTest, DestinationAdmissionRefusesEveryCaptureSidecar) {
+    const DiagnosticCaptureOptions options{.enabled = true, .probe = std::nullopt};
+    const auto report = directory / "scan.json";
+    const auto image = directory / "scan.ppm";
+    const auto scan_sidecars = FrameScanCaptureSidecars(report);
+    const std::vector<std::filesystem::path> benchmark_sidecars{
+        BenchmarkScreenshotFailureReport(image)};
+    for (const auto& sidecars : {scan_sidecars, benchmark_sidecars}) {
+        EXPECT_TRUE(DiagnosticCaptureDestinationAvailable(image, options, false, sidecars));
+        for (const auto& sidecar : sidecars) {
+            const std::string bytes = "existing evidence " + sidecar.filename().string();
+            {
+                std::ofstream file(sidecar, std::ios::binary);
+                file << bytes;
+            }
+            // An otherwise vacant destination must not admit a writer that would
+            // truncate this sidecar, with or without a held reservation.
+            EXPECT_FALSE(DiagnosticCaptureDestinationAvailable(image, options, false, sidecars))
+                << sidecar;
+            EXPECT_FALSE(DiagnosticCaptureDestinationAvailable(image, options, true, sidecars))
+                << sidecar;
+            EXPECT_EQ(Read(sidecar), bytes);
+            // Disabled capture and capture without sidecars keep their old verdicts.
+            EXPECT_TRUE(DiagnosticCaptureDestinationAvailable(image, {}, false, sidecars));
+            EXPECT_TRUE(DiagnosticCaptureDestinationAvailable(image, options));
+            std::filesystem::remove(sidecar);
+            EXPECT_TRUE(DiagnosticCaptureDestinationAvailable(image, options, false, sidecars))
+                << sidecar;
+        }
+    }
+    // A dangling link occupies the name too.
+    std::error_code error;
+    std::filesystem::create_symlink(directory / "missing", scan_sidecars[1], error);
+    if (!error) {
+        EXPECT_FALSE(DiagnosticCaptureDestinationAvailable(image, options, false, scan_sidecars));
+        std::filesystem::remove(scan_sidecars[1]);
+    }
+    EXPECT_FALSE(DiagnosticCaptureDestinationAvailable(
+        image, options, false, std::vector<std::filesystem::path>{std::filesystem::path{}}));
 }
 } // namespace
