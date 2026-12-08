@@ -7705,6 +7705,49 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertLess(off_refusal, off_analysis)
         self.assertIn("return;", paired[off_refusal:off_analysis])
 
+    def test_far_on_bundle_is_published_before_the_paired_replay_rewrites_the_gbuffer(self):
+        capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
+        paired = block(capture, "void ScenarioRunnerImpl::captureFarLodHorizon(")
+        self.assertEqual(paired.count("writeScenarioPixels("), 1)
+        replay = paired.index("render_far_world_off_pair(")
+        # The distant-ON RGB read, then its diagnostic publication, then the replay.
+        self.assertLess(paired.index("glReadPixels("), paired.index("writeScenarioPixels("))
+        self.assertLess(paired.index("writeScenarioPixels("), replay)
+        self.assertIn("far_on_published", paired[:replay])
+        self.assertIn("if (far_on_published)", paired[replay:])
+        self.assertNotIn("writeScenarioPixels(", paired[replay:])
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        pair = block(pipeline, "bool RenderPipeline::render_far_world_off_pair(")
+        retire = block(pair, "const ReplayRollback retire_diagnostics(")
+        self.assertIn("end_diagnostic_capture();", retire)
+        self.assertIn("if (gbuffer_rewritten)", retire)
+        self.assertLess(pair.index("const ReplayRollback retire_diagnostics("),
+                        pair.index("RunFarWorldReplay("))
+        run = compact(pair[pair.index("RunFarWorldReplay("):])
+        self.assertIn("gbuffer_rewritten = true; dispatch_stages(camera);", run)
+
+    def test_scenario_captures_pin_native_render_scale_over_every_other_source(self):
+        main = read(CLIENT / "main_client.cpp")
+        self.assertIn("const bool pin_native_render_scale = scenario_config.requires_pinned_capture();",
+                      main)
+        self.assertIn("perf_profile, environment_render_scale, volumetric_override, "
+                      "pin_native_render_scale);", main)
+        header = read(CLIENT / "app/GraphicsSessionOverrides.h")
+        function = compact(block(header, "GraphicsSessionOverrides("))
+        self.assertIn("bool pin_native_scale = false", compact(header))
+        self.assertLess(function.index("environment_scale"),
+                        function.index('if (pin_native_scale) overrides["render_scale"] = 1.0;'))
+        # Startup re-reads LUMIN_RENDER_SCALE, so the pin is restored before any capture frame.
+        startup = main.index("renderPipeline.startup(")
+        restore = main.index("renderPipeline.set_render_scale(1.0f);")
+        self.assertLess(startup, restore)
+        self.assertLess(restore, main.index("glfwSwapBuffers(window)"))
+        self.assertIn("if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f)",
+                      main[restore - 200:restore])
+        config = read(CLIENT / "core/RuntimeScenarioConfig.h")
+        self.assertEqual(compact(block(config, "bool requires_pinned_capture() const")),
+                         "return active();")
+
     def test_producers_identify_geometry_and_water_replay_uses_active_program(self):
         for filename in ("PlayerViewSmoke", "FarLodHorizonSmoke", "CreatureSliceSmoke"):
             source = read(CLIENT / ("core/scenarios/" + filename + ".cpp"))
