@@ -409,7 +409,7 @@ def run(args, report, check, owned):
     held_generation = generation
     generation = yield from build(held_generation)
     check('new current pointer differs from held generation',
-          json.loads((project / '.luminumbra-author/current.json').read_text())['job_id'] == generation and
+          json.loads((project / '.luminumbra-author/current.json').read_text(encoding="utf-8"))['job_id'] == generation and
           scene.lum_author_generation == held_generation)
     remember(owned)
     with bpy.context.temp_override(window=window, area=area, region=region):
