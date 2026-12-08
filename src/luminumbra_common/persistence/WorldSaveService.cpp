@@ -1867,7 +1867,7 @@ std::size_t ReclaimAbandonedStaging(const std::filesystem::path& destination,
     auto it = PublicationFilesystem::DirectoryEntries(directory, list_error);
     if (list_error)
         return 0;
-    for (const std::filesystem::directory_iterator end; !list_error && it != end;
+    for (const PublicationFilesystem::DirectoryIterator end; !list_error && it != end;
          it.increment(list_error)) {
         const auto entry_path = PublicationFilesystem::EntryPath(directory, *it);
         if (!StagingNameHasPrefix(entry_path.filename(), prefix))

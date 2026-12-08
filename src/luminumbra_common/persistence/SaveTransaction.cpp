@@ -273,7 +273,7 @@ bool ValidateTemporaryInventory(const fs::path& save_dir) {
         }
         std::size_t count = 0;
         // The snapshot member ceiling also caps recovery inventory work.
-        for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+        for (const PublicationFilesystem::DirectoryIterator end; it != end; it.increment(ec)) {
             if (ec || count++ == kMaxSnapshotMembers)
                 return false;
             if (Filesystem::GenericUtf8PathString(it->path().filename()).find(".tmp.") !=
@@ -2723,7 +2723,8 @@ bool RecoverReceiptCarriers(const fs::path& save_dir,
     if (iterator_error)
         return false;
     std::size_t inspected = 0;
-    for (const fs::directory_iterator end; iterator != end; iterator.increment(iterator_error)) {
+    for (const PublicationFilesystem::DirectoryIterator end; iterator != end;
+         iterator.increment(iterator_error)) {
         if (iterator_error || inspected++ == kMaxSnapshotMembers)
             return false;
         const auto name = Filesystem::GenericUtf8PathString(iterator->path().filename());
@@ -3149,7 +3150,8 @@ bool journal_pending(const fs::path& save_dir) {
     if (ec)
         return true;
     std::size_t inspected = 0;
-    for (const fs::directory_iterator end; iterator != end; iterator.increment(ec)) {
+    for (const PublicationFilesystem::DirectoryIterator end; iterator != end;
+         iterator.increment(ec)) {
         if (ec || inspected++ == kMaxSnapshotMembers ||
             IsReceiptCarrierName(Filesystem::GenericUtf8PathString(iterator->path().filename())))
             return true;
@@ -4402,7 +4404,7 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
             };
             std::error_code ec;
             auto it = PublicationFilesystem::DirectoryEntries(m_save_dir / "chunks" / "region", ec);
-            const fs::directory_iterator end;
+            const PublicationFilesystem::DirectoryIterator end;
             if (ec == std::errc::no_such_file_or_directory)
                 ec.clear();
             std::size_t inspected = 0;
