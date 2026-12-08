@@ -242,19 +242,29 @@ struct DebugViewPass::Snapshot {
     std::uint64_t frame = 0;
     std::array<float, 16> view{};
     std::array<float, 16> projection{};
-    void reset_sample() {
-        glDeleteBuffers(1, &sample_buffer);
+    // Zoom target only: the bounded sample buffer survives so later inspections still work.
+    void reset_zoom() {
         glDeleteFramebuffers(1, &sample_fbo);
         glDeleteTextures(1, &sample_texture);
-        sample_buffer = 0;
         sample_fbo = 0;
         sample_texture = 0;
+    }
+    void reset_sample() {
+        glDeleteBuffers(1, &sample_buffer);
+        sample_buffer = 0;
+        reset_zoom();
+    }
+    // Retained AOV copies (up to 448 MiB with the identity target); the identity snapshot stays.
+    void release_images() {
+        glDeleteTextures(static_cast<GLsizei>(images.size()), images.data());
+        images.fill(0);
+        images_ready = false;
     }
     ~Snapshot() {
         glDeleteBuffers(1, &metadata);
         glDeleteTextures(1, &metadata_texture);
         reset_sample();
-        glDeleteTextures(static_cast<GLsizei>(images.size()), images.data());
+        release_images();
     }
 };
 
@@ -689,6 +699,15 @@ std::shared_ptr<DebugViewPass::Frame> DebugViewPass::begin_frame(const RenderCon
     if (m_surface) {
         m_surface->ready = false;
     }
+    if (!control.inspector_open) {
+        // Single pass-owned close path: no frozen preview, borrowed handle or retained AOV
+        // storage outlives the inspector, whichever caller closed it.
+        control.frozen = false;
+        control.image_texture = control.zoom_texture = 0;
+        if (m_snapshot) {
+            m_snapshot->release_images();
+        }
+    }
     if (geometry_requested()) {
         if (geometry_view() == Overdraw) {
             const DiagnosticExtent render{ctx.internal_w(), ctx.internal_h()};
@@ -1014,13 +1033,17 @@ void DebugViewPass::inspect_snapshot(const RenderContext& ctx) {
     }
     auto& shader = *m_snapshot->shader;
     const auto& table = m_snapshot->table;
+    // A frozen frame skips begin_frame's live admission, so an earlier failure that deleted
+    // the sample buffer must be repaired here before any readback.
+    if (m_snapshot->sample_buffer == 0 && !prepare_inspector_storage()) {
+        return;
+    }
     InspectorBindings bindings;
     if (m_snapshot->sample_fbo == 0) {
         glGenFramebuffers(1, &m_snapshot->sample_fbo);
         glGenTextures(1, &m_snapshot->sample_texture);
-        if (m_snapshot->sample_buffer == 0 || m_snapshot->sample_fbo == 0 ||
-            m_snapshot->sample_texture == 0) {
-            m_snapshot->reset_sample();
+        if (m_snapshot->sample_fbo == 0 || m_snapshot->sample_texture == 0) {
+            m_snapshot->reset_zoom();
             control.result = "Inspector storage unavailable";
             return;
         }
@@ -1045,7 +1068,7 @@ void DebugViewPass::inspect_snapshot(const RenderContext& ctx) {
     }
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_snapshot->sample_fbo);
     if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        m_snapshot->reset_sample();
+        m_snapshot->reset_zoom();
         control.result = "Inspector target unavailable";
         return;
     }
@@ -1318,6 +1341,28 @@ void DebugViewPass::bind_sources(const RenderContext& ctx, Shader& shader) {
     glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_depth.id);
     shader.setInt("gDepth", 3);
 
+    // The frozen inspection program must read its own retained attachments and identity
+    // table whatever overlay is displayed, so this branch precedes every mode branch.
+    if (m_snapshot && &shader == m_snapshot->shader.get()) {
+        if (m_snapshot->images_ready) {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, m_snapshot->images[0]);
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, m_snapshot->images[1]);
+            glActiveTexture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, m_snapshot->images[2]);
+        }
+        const bool ready = controls().enabled && m_snapshot->ready;
+        shader.setInt("u_identityReady", ready ? 1 : 0);
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_2D, ready ? m_snapshot->targets.texture() : 0);
+        shader.setInt("gIdentity", 4);
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_BUFFER, ready ? m_snapshot->metadata_texture : 0);
+        shader.setInt("gDrawMetadata", 5);
+        return;
+    }
+
     if (DiagnosticContributions::surface_mode(mode()) || replay_mode(mode())) {
         const bool ready = (controls().enabled || controls().wireframe) && !ctx.frozen_replay &&
                            m_surface && m_surface->ready && m_surface->view == mode() &&
@@ -1351,25 +1396,6 @@ void DebugViewPass::bind_sources(const RenderContext& ctx, Shader& shader) {
         glBindTexture(GL_TEXTURE_2D, ready ? control.contribution_texture : 0);
         return;
     }
-    if (!m_snapshot || &shader != m_snapshot->shader.get()) {
-        return;
-    }
-    if (m_snapshot->images_ready) {
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, m_snapshot->images[0]);
-        glActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, m_snapshot->images[1]);
-        glActiveTexture(GL_TEXTURE3);
-        glBindTexture(GL_TEXTURE_2D, m_snapshot->images[2]);
-    }
-    const bool ready = controls().enabled && m_snapshot && m_snapshot->ready;
-    shader.setInt("u_identityReady", ready ? 1 : 0);
-    glActiveTexture(GL_TEXTURE4);
-    glBindTexture(GL_TEXTURE_2D, ready ? m_snapshot->targets.texture() : 0);
-    shader.setInt("gIdentity", 4);
-    glActiveTexture(GL_TEXTURE5);
-    glBindTexture(GL_TEXTURE_BUFFER, ready ? m_snapshot->metadata_texture : 0);
-    shader.setInt("gDrawMetadata", 5);
 }
 
 } // namespace Luminumbra::Rendering

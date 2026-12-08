@@ -245,6 +245,21 @@ public:
             control.refresh = true;
         }
     }
+    // UI half of the single inspector close path: drops the frozen preview, the borrowed image
+    // and zoom handles and any pending request at once. begin_frame completes it on the GL
+    // side by releasing the retained AOV storage, so a closed inspector retains nothing.
+    static void close_inspector(Controls& control) {
+        if (control.frozen) {
+            control.probe_json.clear();
+            control.result.clear();
+        }
+        control.inspector_open = false;
+        control.armed = false;
+        control.frozen = false;
+        control.inspect_requested = false;
+        control.zoom_texture = 0;
+        control.image_texture = 0;
+    }
     // Resize callers invalidate immediately, before deferred target recreation.
     static void invalidate_selection(Controls& control);
     void invalidate();

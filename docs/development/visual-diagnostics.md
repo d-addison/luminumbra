@@ -457,7 +457,11 @@ invalid-coordinate and frozen-replay paths perform no inspector readback.
 **Freeze frame** retains one deferred albedo image, normal/material and depth
 textures together with that frame's IDs, camera and draw table. Frozen inspection
 uses only these retained attachments and metadata, even as the live camera and
-scene change. The panel previews the retained albedo image. Unfrozen inspection
+scene change, including while a contribution overlay is displayed. The panel previews
+the retained albedo image. Closing the inspector clears the frozen state and the
+preview, and the pass releases the retained attachments on the next frame. A failed
+zoom-target allocation keeps the sample buffer, so the next frozen inspection can
+recover. Unfrozen inspection
 captures a new frame only on request; **Refresh snapshot / inspect selected pixel**
 releases freeze and requests a new capture. Output resizing or render-scale changes
 clear the selected pixel, pending request and frozen frame, with a visible status.
