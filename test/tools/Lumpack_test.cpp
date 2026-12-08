@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <streambuf>
@@ -371,14 +372,26 @@ TEST(LumpackTest, WindowsUnreadableManifestRefusesWhileOwningHandleRemainsOpen) 
     tree.Manifest(Manifest());
     const HANDLE handle = CreateFileW((tree.root / "mod.json").c_str(),
                                       GENERIC_READ,
-                                      0,
+                                      FILE_SHARE_READ,
                                       nullptr,
                                       OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL,
                                       nullptr);
     ASSERT_NE(handle, INVALID_HANDLE_VALUE);
-    ExpectRefusal(Invoke({"validate", tree.root}), "content");
-    EXPECT_NE(CloseHandle(handle), 0);
+    std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
+    // Backup-intent opens may bypass sharing checks for privileged users.
+    // Mandatory locks still deny other handles; only the owning handle reads.
+    OVERLAPPED lock{};
+    ASSERT_NE(
+        LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &lock), 0);
+    char byte = 0;
+    DWORD count = 0;
+    ASSERT_NE(ReadFile(handle, &byte, 1, &count, nullptr), 0);
+    ASSERT_EQ(count, 1u);
+    EXPECT_EQ(byte, '{');
+    ExpectRefusal(Invoke({"validate", tree.root}), "manifest_read");
+    owner.reset(); // Closing the owning handle releases the byte-range lock.
+    EXPECT_EQ(Invoke({"validate", tree.root}).status, 0);
 }
 #else
 TEST(LumpackTest, SymlinkFilesDirectoriesRootsAndDanglingLinksRefuse) {
@@ -418,13 +431,22 @@ TEST(LumpackTest, UnreadableManifestRefusesWhenOperatingSystemEnforcesPermission
     tree.Manifest(Manifest());
     const auto manifest = tree.root / "mod.json";
     fs::permissions(manifest, fs::perms::none);
-    // Privileged processes may still read; keep the type/symlink refusals unconditional.
     std::ifstream probe(manifest);
-    if (!probe) {
+    const bool readable = static_cast<bool>(probe);
+    probe.close();
+    if (!readable) {
         ExpectRefusal(Invoke({"validate", tree.root}), "content");
     }
-    probe.close();
     fs::permissions(manifest, fs::perms::owner_all);
+    if (readable) {
+        // A privileged user can bypass mode bits. Still assert a manifest read
+        // refusal by presenting a directory in place of a regular manifest.
+        ASSERT_TRUE(fs::remove(manifest));
+        ASSERT_TRUE(fs::create_directory(manifest));
+        ExpectRefusal(Invoke({"validate", tree.root}), "manifest_read");
+        ASSERT_TRUE(fs::remove(manifest));
+        tree.Manifest(Manifest());
+    }
     EXPECT_EQ(Invoke({"validate", tree.root}).status, 0);
 }
 #endif

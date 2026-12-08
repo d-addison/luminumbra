@@ -1,3 +1,4 @@
+#include "../support/NativeFileIdentity.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/app/RuntimeRoot.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
@@ -5,6 +6,8 @@
 #include "luminumbra_common/core/FilesystemPathDiagnostics.h"
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -15,7 +18,16 @@
 #include <system_error>
 #include <utility>
 
-#if !defined(_WIN32) || defined(__CYGWIN__)
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#else
 #include <sys/stat.h>
 #endif
 
@@ -30,7 +42,226 @@ struct InputFileRoot {
         fs::remove_all(path, error);
     }
 };
+
+struct LongInputFileTree {
+    fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("long-input-file-");
+    std::array<fs::path, 4> directories{};
+    fs::path file;
+    ~LongInputFileTree() {
+        std::error_code error;
+        if (!file.empty())
+            fs::remove(file, error);
+        // Exactly four fixture directories, removed deepest first. Avoid CRT
+        // recursive traversal of names beyond MAX_PATH, including on failure.
+        for (auto directory = directories.rbegin(); directory != directories.rend(); ++directory) {
+            if (!directory->empty())
+                fs::remove(*directory, error);
+        }
+        fs::remove(path, error);
+    }
+};
+
+void CreateDirectoryAlias(const fs::path& alias, const fs::path& target) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    // Junction creation works without symbolic-link privilege or enabled 8.3 names.
+    const auto resolved = paths::CanonicalPath(target).native();
+    const auto substitute =
+        resolved.starts_with(LR"(\\)") ? L"\\??\\UNC\\" + resolved.substr(2) : L"\\??\\" + resolved;
+    ASSERT_TRUE(fs::create_directory(alias));
+    const HANDLE handle = CreateFileW(alias.c_str(),
+                                      GENERIC_WRITE,
+                                      0,
+                                      nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                                      nullptr);
+    ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+    struct JunctionData {
+        DWORD tag;
+        WORD data_length;
+        WORD reserved;
+        WORD substitute_offset;
+        WORD substitute_length;
+        WORD print_offset;
+        WORD print_length;
+        std::array<wchar_t, 2048> names;
+    } data{};
+    // Fixed junction fixture buffer, including both name terminators.
+    if (substitute.size() > data.names.size() - 2) {
+        CloseHandle(handle);
+        FAIL() << "directory alias fixture exceeds name buffer";
+    }
+    std::copy(substitute.begin(), substitute.end(), data.names.begin());
+    data.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    data.substitute_length = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+    data.print_offset = static_cast<WORD>(data.substitute_length + sizeof(wchar_t));
+    data.data_length = static_cast<WORD>(8 + data.print_offset + sizeof(wchar_t));
+    DWORD returned = 0;
+    const BOOL result = DeviceIoControl(handle,
+                                        FSCTL_SET_REPARSE_POINT,
+                                        &data,
+                                        static_cast<DWORD>(8 + data.data_length),
+                                        nullptr,
+                                        0,
+                                        &returned,
+                                        nullptr);
+    const DWORD failure = GetLastError();
+    CloseHandle(handle);
+    ASSERT_NE(result, 0) << failure;
+#else
+    fs::create_directory_symlink(target, alias);
+#endif
+}
 } // namespace
+
+TEST(FilesystemPath, NativeFilePathsPreserveLocationsAndBoundInvalidWindowsNames) {
+    const InputFileRoot root;
+    const auto file = root.path / "file";
+    std::ofstream(file, std::ios::binary) << "content";
+    for (const fs::path& input : {file, root.path / "." / "file", fs::path(".")}) {
+        auto error = std::make_error_code(std::errc::permission_denied);
+        const auto native = paths::NativeFilePath(input, error);
+        ASSERT_FALSE(error);
+        EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(native, input));
+        EXPECT_EQ(paths::NativeFilePath(native), native);
+        error = std::make_error_code(std::errc::permission_denied);
+        EXPECT_EQ(paths::NativeFilePath(native, error), native);
+        EXPECT_FALSE(error);
+    }
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    for (const fs::path& input : {fs::path{},
+                                  fs::path(std::wstring(32768, L'x')),
+                                  fs::path(L"C:\\" + std::wstring(32761, L'x')),
+                                  fs::path(LR"(\\server\share\)" + std::wstring(32750, L'x')),
+                                  fs::path(std::wstring(L"file\0suffix", 11))}) {
+        std::error_code error;
+        EXPECT_TRUE(paths::NativeFilePath(input, error).empty());
+        EXPECT_TRUE(error);
+        EXPECT_THROW(paths::NativeFilePath(input), fs::filesystem_error);
+    }
+    for (const auto* input : {LR"(C:\missing\file)",
+                              LR"(\\server\share\missing)",
+                              LR"(\\?\C:\missing\file)",
+                              LR"(\\.\C:\missing\file)"}) {
+        const auto native = paths::NativeFilePath(input).native();
+        EXPECT_TRUE(native.starts_with(LR"(\\?\)") || native.starts_with(LR"(\\.\)"));
+        EXPECT_EQ(paths::NativeFilePath(native).native(), native);
+    }
+#endif
+}
+
+TEST(FilesystemPath, NativeReadersAndCanonicalizationAcceptLongPaths) {
+    LongInputFileTree tree;
+    auto directory = paths::CanonicalPath(tree.path) / "literal~directory";
+    tree.directories[0] = paths::NativeFilePath(directory);
+    ASSERT_TRUE(fs::create_directory(paths::NativeFilePath(directory)));
+    for (unsigned component = 0; component < 3; ++component) {
+        directory /= std::string(96, static_cast<char>('a' + component));
+        tree.directories[component + 1] = paths::NativeFilePath(directory);
+        ASSERT_TRUE(fs::create_directory(paths::NativeFilePath(directory)));
+    }
+    const auto file = directory / "file";
+    tree.file = paths::NativeFilePath(file);
+    {
+        std::ofstream output(paths::NativeFilePath(file), std::ios::binary);
+        output << "content";
+        output.close();
+        ASSERT_TRUE(output.good());
+    }
+    paths::ReplacementSafeInputFile input;
+    ASSERT_TRUE(input.open(file));
+    char bytes[7]{};
+    ASSERT_TRUE(input.read(bytes, sizeof(bytes)));
+    EXPECT_EQ(std::string(bytes, sizeof(bytes)), "content");
+    const paths::VerifiedFileInput verified(file);
+    EXPECT_TRUE(paths::PathSpellingEqual(verified.resolved_path(), paths::CanonicalPath(file)));
+    std::error_code error;
+    const auto expanded = paths::LongNamePath(file, error);
+    EXPECT_FALSE(error);
+    EXPECT_TRUE(paths::PathSpellingEqual(expanded, paths::CanonicalPath(file)));
+    EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(paths::NativeFilePath(expanded),
+                                                          paths::NativeFilePath(file)));
+}
+
+TEST(FilesystemPath, NativeIdentityDistinguishesObjectsAndRefusesMissingInputs) {
+    const InputFileRoot root;
+    const auto file = root.path / "file";
+    const auto other = root.path / "other";
+    const auto link = root.path / "link";
+    ASSERT_TRUE(static_cast<bool>(std::ofstream(file) << "identical bytes"));
+    ASSERT_TRUE(static_cast<bool>(std::ofstream(other) << "identical bytes"));
+    fs::create_hard_link(file, link);
+    const paths::VerifiedFileInput held(file);
+    EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(paths::NativeFilePath(file), link));
+    EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(root.path / "." / "file", file));
+    EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(root.path, root.path / "."));
+    EXPECT_FALSE(Luminumbra::TestSupport::SameFileIdentity(file, other));
+    EXPECT_FALSE(Luminumbra::TestSupport::SameFileIdentity(file, root.path));
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(file, root.path / "missing"),
+                 std::system_error);
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(root.path / "missing", file),
+                 std::system_error);
+    EXPECT_THROW(
+        Luminumbra::TestSupport::SameFileIdentity(root.path / "missing", root.path / "missing"),
+        std::system_error);
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(file, fs::path{}), std::system_error);
+    const auto invalid = root.path / std::string("file\0suffix", 11);
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(file, invalid), std::system_error);
+    EXPECT_THROW(Luminumbra::TestSupport::SameFileIdentity(invalid, file), std::system_error);
+}
+
+TEST(FilesystemPath, CanonicalPathRequiresExistingComponentsAndReportsFilesystemErrors) {
+    const InputFileRoot root;
+    const auto file = root.path / "file";
+    std::ofstream(file, std::ios::binary) << "content";
+    for (const fs::path& input : {fs::path{},
+                                  root.path / "missing",
+                                  root.path / "missing/child",
+                                  file / "child",
+                                  root.path / std::string(32768, 'x')}) {
+        SCOPED_TRACE(input);
+        std::error_code error;
+        EXPECT_TRUE(paths::CanonicalPath(input, error).empty());
+        EXPECT_TRUE(error);
+        EXPECT_THROW(paths::CanonicalPath(input), fs::filesystem_error);
+    }
+    for (const fs::path& input : {fs::path("."), root.path, file}) {
+        auto error = std::make_error_code(std::errc::permission_denied);
+        const auto resolved = paths::CanonicalPath(input, error);
+        EXPECT_FALSE(error);
+        EXPECT_TRUE(paths::IsAbsolutePath(resolved));
+        EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(resolved, fs::canonical(input)));
+        EXPECT_EQ(paths::CanonicalPath(input), resolved);
+    }
+}
+
+TEST(FilesystemPath, CanonicalPathResolvesDirectoryAliasesAndRefusesTheirMissingSuffixes) {
+    const InputFileRoot root;
+    const auto target = root.path / "long directory name";
+    // LONGDI~1 may already name the target on volumes with 8.3 generation.
+    const auto alias = root.path / "directory-alias";
+    ASSERT_TRUE(fs::create_directory(target));
+    ASSERT_NO_FATAL_FAILURE(CreateDirectoryAlias(alias, target));
+    std::ofstream(target / "file", std::ios::binary) << "content";
+    for (const auto* suffix : {"", "file"}) {
+        auto error = std::make_error_code(std::errc::permission_denied);
+        const auto resolved = paths::CanonicalPath(alias / suffix, error);
+        ASSERT_FALSE(error);
+        EXPECT_TRUE(paths::PathSpellingEqual(resolved, paths::CanonicalPath(target / suffix)));
+    }
+    for (const auto* suffix : {"missing", "missing/child", "file/child"}) {
+        std::error_code error;
+        EXPECT_TRUE(paths::CanonicalPath(alias / suffix, error).empty());
+        EXPECT_TRUE(error);
+        EXPECT_THROW(paths::CanonicalPath(alias / suffix), fs::filesystem_error);
+    }
+    ASSERT_EQ(fs::remove_all(target), 2u);
+    std::error_code error;
+    EXPECT_TRUE(paths::CanonicalPath(alias, error).empty());
+    EXPECT_TRUE(error);
+    EXPECT_THROW(paths::CanonicalPath(alias), fs::filesystem_error);
+    EXPECT_TRUE(fs::remove(alias));
+}
 
 TEST(FilesystemPath, InputFileRetainsOpenedImageAcrossReplacementAndMove) {
     const InputFileRoot root;

@@ -46,6 +46,22 @@ def artifact() -> dict:
 
 
 class SimBudgetCaptureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # This shipping document is read-only in these synthetic artifact cases.
+        cls.shipping_gates = capture.shipping_simulation_gates()
+
+    def setUp(self):
+        # Keep the loader contracts live, including their deliberately changed
+        # document. Other cases test validation against the same shipping gates.
+        if self._testMethodName in (
+                "test_artifact_reports_every_shipping_gate_and_all_on_passes",
+                "test_new_shipping_gate_is_automatically_required"):
+            return
+        gates = mock.patch.object(capture, "shipping_simulation_gates", return_value=self.shipping_gates)
+        gates.start()
+        self.addCleanup(gates.stop)
+
     def test_invalid_selected_preset_refuses_before_launch_or_evidence(self):
         for preset in capture.PRESETS:
             for invalid in (None, b'{', b'{"schema_rev":6,"schema_rev":7}', b'[]',
@@ -450,6 +466,16 @@ class SimBudgetCaptureTests(unittest.TestCase):
 
 
 class SimBudgetNeutralityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.shipping_gates = capture.shipping_simulation_gates()
+
+    def setUp(self):
+        # Like the artifact suite, this matrix never changes the shipping file.
+        gates = mock.patch.object(capture, "shipping_simulation_gates", return_value=self.shipping_gates)
+        gates.start()
+        self.addCleanup(gates.stop)
+
     def capture_run(self, evidence, *, enabled=True, mutate=None, fixture_changed=False):
         binary = evidence.parent / "server"
         binary.write_bytes(b"synthetic server; never executed")
@@ -613,6 +639,15 @@ class SimBudgetNeutralityTests(unittest.TestCase):
                         self.assertEqual(path.with_suffix(".log").read_bytes(), b"synthetic diagnostic\n")
 
     def test_neutrality_rejects_hash_or_gate_mismatch(self):
+        self.assert_neutrality_mismatch(0, 7)
+
+    def test_neutrality_rejects_invalid_smoke_identity(self):
+        self.assert_neutrality_mismatch(7, 13)
+
+    def test_neutrality_rejects_invalid_run_matrix(self):
+        self.assert_neutrality_mismatch(13, 20)
+
+    def assert_neutrality_mismatch(self, start, end):
         mutations = (
             {"world_hash": "fedcba9876543210"},
             {"world_hash_replay": "fedcba9876543210"},
@@ -628,7 +663,8 @@ class SimBudgetNeutralityTests(unittest.TestCase):
                 [{"ticks_executed": 1}, {"ticks_executed": 2}],
                 [{"ticks_executed": 2}, {"ticks_executed": True}]))
         )
-        for changes in mutations:
+        self.assertEqual(len(mutations), 20)
+        for changes in mutations[start:end]:
             with self.subTest(changes=changes), tempfile.TemporaryDirectory() as temp:
                 def mutate(data, argv):
                     if "--sim-budget" not in argv:
@@ -656,8 +692,14 @@ class SimBudgetNeutralityTests(unittest.TestCase):
                 self.assertFalse((evidence / "capture.json").exists())
 
     def test_failed_neutrality_does_not_publish_success_manifest(self):
-        for failure in ("launch", "missing", "partial", "non-object", "unreadable", "incomplete-trace",
-                        "invalid-trace", "invalid-gate-type", "fixture-change", "inside-checkout"):
+        self.assert_failed_neutrality(("launch", "missing", "partial", "non-object", "unreadable"))
+
+    def test_invalid_neutrality_does_not_publish_success_manifest(self):
+        self.assert_failed_neutrality(("incomplete-trace", "invalid-trace", "invalid-gate-type",
+                                       "fixture-change", "inside-checkout"))
+
+    def assert_failed_neutrality(self, failures):
+        for failure in failures:
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
                 evidence = Path(temp).resolve() / "evidence"
 

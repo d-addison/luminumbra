@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "selection": "90fbb6461666f43e937beb4a45a3be83a98463a99dda483327ba35b447a3f260",
-  "reason": "TemporalAudit.h changes only the type of one private member (TemporalAuditSequence::refusal_ from std::string_view to an owned std::string), and only TemporalAudit.cpp reads or writes it. Every translation unit that transitively includes TemporalAudit.h is selected, which is 132 compiler-unit pairs; their code is unchanged. Remove this file once the change has landed."
+  "selection": "988b432d96e7b256a91f834d0e657480b939bc30d2c34d3c91acc5093fdd8abe",
+  "reason": "The selection is the union of four Windows fixes in this batch, each adding header changes that every including translation unit compiles unchanged on Linux. GpuPassTiming.h, RenderMeasurement.h and RenderBenchmarkReport.h add header-only GPU timestamp classification used by scenario and benchmark units. FilesystemPath.h adds two function declarations. CreatedWorldArtifacts.h changes only its _WIN32 block and routes existing path probes through the native path adapter. SavedInputFile.h adds a link_count accessor and a Windows-only path spelling. ActivationResidencyIndex.h adds a collision-candidate set maintained in two existing inline methods. PublicationFilesystem.h is a new header included only by persistence sources, and test/support/NativeFileIdentity.h is a new test-only header. Remove this file once the batch has landed."
 }
