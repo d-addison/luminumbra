@@ -27,6 +27,22 @@ OBJECTS = re.compile(r'\$<TARGET_OBJECTS:([^$<>:;\s]+)>')
 INCLUDE = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]', re.MULTILINE)
 
 
+STDERR_WRITE = re.compile(r'\bf(?:printf|puts|write)\([^;]*\bstderr\b|\bstd::cerr\b')
+
+
+def stderr_writes_after_logger_init(source):
+    """Return lines that write stderr directly after a Log::Init() call."""
+    init = re.search(r'\bLog::Init\(\)\s*;', source)
+    if init is None:
+        return []
+    lines = []
+    for match in STDERR_WRITE.finditer(source, init.end()):
+        line_start = source.rfind('\n', 0, match.start()) + 1
+        if not source[line_start:match.start()].lstrip().startswith('//'):
+            lines.append(source.count('\n', 0, match.start()) + 1)
+    return lines
+
+
 def cmake_commands(body):
     """Read whole commands, including quoted parentheses and bracket arguments."""
     commands = []
@@ -832,8 +848,23 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         block = source[refusal:exit_site]
         self.assertIn('constexpr int kExitScenarioUnavailable = 6;', block)
         self.assertIn('"error: --scenario is not available in luminumbra_client_app; "', block)
-        self.assertIn('"use luminumbra_client_qa_app (exit %d)\\n"', block)
+        self.assertIn('"use luminumbra_client_qa_app (exit {})"', block)
         self.assertIn('scenario_runner_factory && scenario_config.active()', source)
+
+    def test_no_direct_stderr_writes_after_logger_initialization(self):
+        # The redirected console sink writes on its own thread, so a direct stderr
+        # write after Log::Init() can land inside a queued log line in a merged log.
+        fixture = 'int main() {\n  std::fprintf(stderr, "early\\n");\n  Log::Init();\n' \
+                  '  LUMINUMBRA_CORE_ERROR("x");\n  std::fprintf(stderr, "late\\n");\n' \
+                  '  std::cerr << "late";\n  std::fputs("late", stderr);\n}\n'
+        self.assertEqual(stderr_writes_after_logger_init(fixture), [5, 6, 7])
+        self.assertEqual(stderr_writes_after_logger_init(fixture.replace('Log::Init();', '')), [])
+        offenders = []
+        for path in sorted((ROOT / 'src').rglob('*.cpp')):
+            source = path.read_text(encoding='utf-8', errors='replace')
+            offenders.extend(f'{path.relative_to(ROOT).as_posix()}:{line}'
+                             for line in stderr_writes_after_logger_init(source))
+        self.assertEqual(offenders, [], 'log through LUMINUMBRA_CORE_* once Log::Init() has run')
 
     def test_real_imgui_sources_and_platform_loop_are_resolved(self):
         imgui = self.targets[(Path('test/CMakeLists.txt'), 'developer_console_imgui_test')]
