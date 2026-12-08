@@ -170,6 +170,7 @@ PYTHON_TESTS = (
     "tools/persistence/test_recovery_cell_validator.py",
     "tools/persistence/test_recovery_qualification_runner.py",
     "tools/rendering/acceptance/test_scene_matrix.py",
+    "tools/ci/test_vendor_hermetic.py",
 )
 PYTHON_MODULES = {
     "tools/gates/build-visual-sweep-montages.py",
