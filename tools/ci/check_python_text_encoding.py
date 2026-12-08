@@ -154,11 +154,13 @@ def parse_baseline(source):
     return Counter(data["files"])
 
 
-def committed_baseline(root):
-    entry = subprocess.check_output(["git", "ls-tree", "-z", "HEAD", "--", BASELINE], cwd=root)
+def committed_baseline(root, target="HEAD"):
+    # CI passes the PR base as target: a baseline committed in the PR itself
+    # must not be able to raise its own allowances.
+    entry = subprocess.check_output(["git", "ls-tree", "-z", target, "--", BASELINE], cwd=root)
     if not entry:
         return None  # First introduction; subsequent changes can only shrink.
-    raw = subprocess.check_output(["git", "show", f"HEAD:{BASELINE}"], cwd=root)
+    raw = subprocess.check_output(["git", "show", f"{target}:{BASELINE}"], cwd=root)
     return parse_baseline(raw.decode("utf-8"))
 
 
@@ -170,10 +172,14 @@ def compare(observed, allowed):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--target", default="HEAD",
+                        help="revision whose committed baseline may not grow (default HEAD)")
     args = parser.parse_args(argv)
+    if args.target.startswith("-"):
+        parser.error("--target must name a revision")
     try:
         allowed = parse_baseline(read_source(args.root / BASELINE))
-        committed = committed_baseline(args.root)
+        committed = committed_baseline(args.root, args.target)
         errors = [] if committed is None else ["baseline grew: " + item for item in compare(allowed, committed)]
         errors.extend(compare(scan(args.root), allowed))
         if errors:

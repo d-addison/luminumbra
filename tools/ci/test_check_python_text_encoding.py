@@ -157,6 +157,42 @@ paths.Path.read_text(p, 'utf-8')
                     self.assertRaises((subprocess.CalledProcessError, ValueError)):
                 check.committed_baseline(check.ROOT)
 
+    def test_allowance_growth_committed_in_the_change_fails_against_its_base(self):
+        # A PR that commits a raised allowance and the matching calls passed when
+        # the committed baseline came from HEAD; CI checks against the PR base.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@invalid",
+                                       "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.devnull,
+                                       *args], cwd=root, check=True, capture_output=True).stdout
+            def commit(count):
+                (root / "tools").mkdir(exist_ok=True)
+                (root / "tools/ci").mkdir(exist_ok=True)
+                (root / "tools/sample.py").write_text("open('a')\n" * count, encoding="utf-8")
+                (root / check.BASELINE).write_text(
+                    json.dumps({"schema": 1, "files": {"tools/sample.py": count}}), encoding="utf-8")
+                git("add", "-A")
+                git("commit", "-q", "-m", f"allow {count}")
+                return git("rev-parse", "HEAD").decode().strip()
+            git("init", "-q")
+            base = commit(1)
+            commit(2)
+            quiet = contextlib.redirect_stderr(io.StringIO())
+            with quiet:
+                self.assertEqual(check.main(["--root", str(root)]), 0)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(check.main(["--root", str(root), "--target", base]), 1)
+            self.assertIn("baseline grew: tools/sample.py", errors.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                check.main(["--root", str(root), "--target", "--output=x"])
+
+    def test_ci_checks_the_baseline_against_the_pull_request_base(self):
+        workflow = (check.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn('git show "$BASE:tools/ci/check_python_text_encoding.py"', workflow)
+        self.assertIn('check_python_text_encoding_base.py" --root "$GITHUB_WORKSPACE" --target "$BASE"', workflow)
+
     def test_repository_does_not_exceed_committed_allowances(self):
         self.assertEqual(check.main([]), 0)
         allowed = check.parse_baseline(check.read_source(check.ROOT / check.BASELINE))
