@@ -3,6 +3,7 @@
 from pathlib import Path
 from itertools import product
 from concurrent.futures import Future
+import ast
 import contextlib
 import io
 import json
@@ -1278,6 +1279,31 @@ class PythonTestsRunnerTests(unittest.TestCase):
         with patch.object(signal, "SIGBREAK", signal.SIGUSR1, create=True), \
                 patch.object(gate.subprocess, "Popen", spawn):
             yield
+
+    def test_break_launcher_wakes_blocking_waits_with_sigint(self):
+        # #2141: a Python SIGBREAK handler never wakes CPython's Windows waits
+        # (time.sleep wakes only on the SIGINT event), so a child blocked in one
+        # was killed at the grace deadline without cleanup. The launcher must turn
+        # CTRL_BREAK_EVENT into raise(SIGINT) from a console control handler.
+        with patch.object(signal, "SIGBREAK", getattr(signal, "SIGBREAK", signal.SIGTERM), create=True):
+            argv = gate._python_test_argv(("test_x.py",))
+        self.assertEqual(argv[2], "-c")
+        tree = ast.parse(argv[3])
+        windows = [node for node in ast.walk(tree) if isinstance(node, ast.If)
+                   and ast.unparse(node.test) == "os.name == 'nt'"]
+        self.assertEqual(len(windows), 1, argv[3])
+        body = ast.Module(body=windows[0].body, type_ignores=[])
+        handlers = [node for node in ast.walk(body) if isinstance(node, ast.FunctionDef)]
+        self.assertEqual(len(handlers), 1, argv[3])
+        handler = ast.unparse(handlers[0])
+        self.assertIn("ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)", handler)
+        self.assertIn("if kind != signal.CTRL_BREAK_EVENT:\n        return 0", handler)
+        self.assertIn("signal.raise_signal(signal.SIGINT)\n    return 1", handler)
+        registration = ast.unparse(body)
+        self.assertIn(f"SetConsoleCtrlHandler({handlers[0].name}, 1)", registration)
+        self.assertIn(f"sys._ci_break_to_sigint = {handlers[0].name}", registration)
+        source = argv[3]
+        self.assertLess(source.index("SetConsoleCtrlHandler("), source.index("runpy.run_path("))
 
     def test_break_interrupt_runs_finally_in_real_buffered_child(self):
         command = self.script("test_break.py", (

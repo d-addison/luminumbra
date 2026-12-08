@@ -30,4 +30,4 @@ jobs:
         shell: pwsh
         continue-on-error: true
         run: |
-          python -B tools/ci/test_ci_paths.py -v PythonTestsRunnerTests.test_break_interrupt_runs_finally_in_real_buffered_child PythonTestsRunnerTests.test_interrupted_lane_reports_real_child_cleanup_output
+          python -B tools/ci/test_ci_paths.py -v PythonTestsRunnerTests.test_break_interrupt_runs_finally_in_real_buffered_child PythonTestsRunnerTests.test_interrupted_lane_reports_real_child_cleanup_output PythonTestsRunnerTests.test_break_launcher_wakes_blocking_waits_with_sigint PythonTestsRunnerTests.test_break_launcher_preserves_script_arguments_and_exit_codes

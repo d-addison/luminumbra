@@ -540,9 +540,15 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
 
     Every registered command is a script path followed by its arguments. Ctrl+Break
     delivers SIGBREAK, whose default action would terminate Python without cleanup.
-    POSIX keeps its original argv and default SIGINT handler. The child retains -B,
-    its script's import directory, and the caller's remaining arguments; run_path
-    supplies __main__ and lets SystemExit propagate unchanged.
+    A Python SIGBREAK handler alone is not enough: CPython's Windows waits (time.sleep
+    and friends) wake only on the SIGINT event, so a child blocked in one sleeps
+    through the break and is killed at the grace deadline without running cleanup
+    (#2141). The child therefore also registers a console control handler that turns
+    CTRL_BREAK_EVENT into SIGINT via raise(), which wakes those waits and raises
+    KeyboardInterrupt on the main thread. POSIX keeps its original argv and default
+    SIGINT handler. The child retains -B, its script's import directory, and the
+    caller's remaining arguments; run_path supplies __main__ and lets SystemExit
+    propagate unchanged.
     """
     if not hasattr(signal, "SIGBREAK"):
         return [sys.executable, "-B", *command]
@@ -550,6 +556,16 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
         "import os, runpy, signal, sys\n"
         "if hasattr(signal, 'SIGBREAK'):\n"
         "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
+        "if os.name == 'nt':\n"
+        "    import ctypes\n"
+        "    @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)\n"
+        "    def _break_to_sigint(kind):\n"
+        "        if kind != signal.CTRL_BREAK_EVENT:\n"
+        "            return 0\n"
+        "        signal.raise_signal(signal.SIGINT)\n"
+        "        return 1\n"
+        "    sys._ci_break_to_sigint = _break_to_sigint\n"
+        "    ctypes.WinDLL('kernel32').SetConsoleCtrlHandler(_break_to_sigint, 1)\n"
         "del sys.argv[0]\n"
         "if not getattr(sys.flags, 'safe_path', False):\n"
         "    sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))\n"
