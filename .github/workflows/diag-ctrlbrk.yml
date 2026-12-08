@@ -1,0 +1,31 @@
+name: diag-ctrlbrk
+on:
+  push:
+    branches: [diag/ctrlbrk-2141]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+      - name: Probe Ctrl+Break delivery
+        shell: pwsh
+        continue-on-error: true
+        run: python -B diag/ctrlbrk_diag.py
+      - name: Failing cases directly
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          python -B tools/ci/test_ci_paths.py -v PythonTestsRunnerTests.test_break_interrupt_runs_finally_in_real_buffered_child PythonTestsRunnerTests.test_interrupted_lane_reports_real_child_cleanup_output
