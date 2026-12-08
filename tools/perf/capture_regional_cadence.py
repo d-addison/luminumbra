@@ -14,6 +14,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import capture_sim_budget as budget
+from capture_identity import source_dirty
 from fixture_paths import decode_text, open_regular, read_bytes
 from resolved_fixture import PRESETS, resolved_fixture_hash, unique_object
 import render_runner_process as process
@@ -289,7 +290,7 @@ def identities(repository, root, binary, runner):
                       text=True, timeout=30).stdout.strip()
     revision = git("rev-parse", "HEAD")
     require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "invalid source revision")
-    return {"revision": revision, "source_dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+    return {"revision": revision, "source_dirty": source_dirty(git),
             "binary_sha256": file_digest(binary), "content_sha256": resolved_fixture_hash(root)}
 
 

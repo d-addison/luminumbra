@@ -3487,6 +3487,18 @@ add_test(NAME SimBudgetNeutralityContract_invalid_neutrality_does_not_publish_su
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
         SimBudgetNeutralityTests.test_invalid_neutrality_does_not_publish_success_manifest)
 set_tests_properties(SimBudgetNeutralityContract_invalid_neutrality_does_not_publish_success_manifest PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetNeutralityContract_all_capture_identities_include_untracked_sources_with_two_git_processes
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
+        SimBudgetNeutralityTests.test_all_capture_identities_include_untracked_sources_with_two_git_processes)
+set_tests_properties(SimBudgetNeutralityContract_all_capture_identities_include_untracked_sources_with_two_git_processes PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetNeutralityContract_binary_change_or_unreadable_binary_refuses_publication
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
+        SimBudgetNeutralityTests.test_binary_change_or_unreadable_binary_refuses_publication)
+set_tests_properties(SimBudgetNeutralityContract_binary_change_or_unreadable_binary_refuses_publication PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetNeutralityContract_source_state_handles_nul_paths_outputs_and_git_failure
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
+        SimBudgetNeutralityTests.test_source_state_handles_nul_paths_outputs_and_git_failure)
+set_tests_properties(SimBudgetNeutralityContract_source_state_handles_nul_paths_outputs_and_git_failure PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
 # Keep every unittest method in one registration; the roster test pins this list.
 add_test(NAME SimBudgetReportContract_report_bounds_manifest_and_both_artifact_paths
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"

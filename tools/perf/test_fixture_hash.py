@@ -124,6 +124,37 @@ class FixtureReferenceTests(unittest.TestCase):
                     self.assertEqual(reference_parts(reference),
                                      PureWindowsPath(ntpath.normpath(reference)).parts)
 
+    def test_selected_root_with_parent_components_preserves_its_authority(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp).resolve()
+            root = parent / "root"
+            (root / "branch").mkdir(parents=True)
+            for selected in (root / "branch" / "..", Path("root/branch/..")):
+                with self.subTest(root=selected), mock.patch.object(Path, "cwd", return_value=parent):
+                    self.assertEqual(fixture_paths.contain_path(selected, selected / "file"), root / "file")
+
+    def test_native_parent_traversal_is_refused_before_absolute_normalization(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp).resolve()
+            root, outside = parent / "root", parent / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (root / "file").write_text("in-root decoy", encoding="utf-8")
+            link = root / "link"
+            directory_link(link, outside)
+            try:
+                path = link / ".." / "file"
+                with self.assertRaisesRegex(ValueError, "escapes root"):
+                    fixture_paths.contain_path(root, path)
+                # Also exercise hosts whose absolute() collapses parent parts.
+                original = Path.absolute
+                def absolute(candidate):
+                    return Path(os.path.abspath(candidate)) if candidate == path else original(candidate)
+                with mock.patch.object(Path, "absolute", absolute), self.assertRaisesRegex(ValueError, "escapes root"):
+                    fixture_paths.contain_path(root, path)
+            finally:
+                remove_directory_link(link)
+
     def test_native_prefixes_stream_in_order_without_collecting_ancestors(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

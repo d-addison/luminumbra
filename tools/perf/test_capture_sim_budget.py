@@ -7,6 +7,7 @@ import copy
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -514,6 +515,91 @@ class SimBudgetNeutralityTests(unittest.TestCase):
             except SystemExit as exc:
                 code = exc.code
         return code, commands, error.getvalue()
+
+    def test_binary_change_or_unreadable_binary_refuses_publication(self):
+        for failure in ("replace", "missing", "unreadable"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                evidence = Path(temp).resolve() / "evidence"
+                binary = evidence.parent / "server"
+                original = os.open
+                def mutate(data, argv):
+                    if data["preset"] == capture.PRESETS[-1]:
+                        if failure == "replace":
+                            binary.write_bytes(b"replacement build")
+                        elif failure == "missing":
+                            binary.unlink()
+                    return data
+                def open_binary(path, *args, **kwargs):
+                    if (failure == "unreadable" and Path(path).name == binary.name
+                            and (evidence / (capture.PRESETS[-1] + ".json")).exists()):
+                        raise PermissionError("binary unreadable")
+                    return original(path, *args, **kwargs)
+                with mock.patch.object(os, "open", open_binary):
+                    code, _, error = self.capture_run(evidence, enabled=False, mutate=mutate)
+                self.assertEqual(code, 1, error)
+                self.assertFalse((evidence / "capture.json").exists())
+
+    def test_source_state_handles_nul_paths_outputs_and_git_failure(self):
+        from capture_identity import source_dirty
+        cases = (("", False), ("?? generated-report.json\0", False),
+                 ("?? build/report.json\0?? out/result.json\0", False),
+                 ("?? src/a space\r\nquoted\".cpp\0", True),
+                 ("?? CMakePresets.json\0", True), ("?? tools/new.py\0", True),
+                 (" M README.md\0", True), ("R  build/report\0src/old.cpp\0", True))
+        for status, expected in cases:
+            git = mock.Mock(return_value=status)
+            with self.subTest(status=status):
+                self.assertEqual(source_dirty(git), expected)
+                git.assert_called_once_with("status", "--porcelain", "--untracked-files=all", "-z")
+        with self.assertRaises(subprocess.CalledProcessError):
+            source_dirty(mock.Mock(side_effect=subprocess.CalledProcessError(1, ["git", "status"])))
+
+    def test_all_capture_identities_include_untracked_sources_with_two_git_processes(self):
+        import active_region_scale as scale
+        import capture_regional_cadence as regional
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "server"
+            binary.write_bytes(b"server")
+            for consumer in ("simulation", "scale", "regional"):
+                for state in ("clean", "tracked", "untracked", "generated"):
+                    calls = []
+                    def git(argv, **kwargs):
+                        calls.append(argv)
+                        if argv[1] == "rev-parse":
+                            return "a" * 40
+                        if state == "tracked":
+                            return " M src/a.cpp\0"
+                        if "--untracked-files=all" not in argv:
+                            return ""
+                        return {"untracked": "?? src/new.cpp\0",
+                                "generated": "?? generated-report.json\0"}.get(state, "")
+                    def runner(argv, **kwargs):
+                        return subprocess.CompletedProcess(argv, 0, stdout=git(argv, **kwargs))
+                    with self.subTest(consumer=consumer, state=state), \
+                            mock.patch.object(capture.subprocess, "check_output", side_effect=git), \
+                            mock.patch.object(scale, "resolved_fixture_hash", return_value="c" * 64), \
+                            mock.patch.object(regional, "resolved_fixture_hash", return_value="c" * 64):
+                        if consumer == "simulation":
+                            # Exercise the same helper at its simulation caller
+                            # through the capture's complete publication path.
+                            evidence = root / (consumer + state)
+                            with mock.patch("sys.argv", ["capture_sim_budget.py", "--binary", str(binary),
+                                                       "--evidence-dir", str(evidence), "--ticks", "2"]), \
+                                    mock.patch.object(capture, "capture_fixture_hash", return_value="c" * 64), \
+                                    mock.patch.object(capture, "fixture_hash", return_value="c" * 64), \
+                                    mock.patch.object(capture, "validate_artifact"), \
+                                    mock.patch.object(capture, "read_text", return_value="{}"), \
+                                    mock.patch.object(capture.subprocess, "run"), \
+                                    contextlib.redirect_stdout(io.StringIO()):
+                                self.assertEqual(capture.main(), 0)
+                            identity = json.loads((evidence / "capture.json").read_text(encoding="utf-8"))
+                        elif consumer == "scale":
+                            identity = scale.measurement_identity(root, binary)
+                        else:
+                            identity = regional.identities(root, root, binary, runner)
+                        self.assertEqual(identity["source_dirty"], state in ("tracked", "untracked"))
+                        self.assertEqual(len(calls), 2)
 
     def test_neutrality_changes_only_telemetry_and_output_arguments(self):
         import sim_budget_io
