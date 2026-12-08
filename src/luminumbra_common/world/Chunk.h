@@ -386,6 +386,28 @@ public:
         std::vector<u8>().swap(pending_material_data);
         set_state(ChunkState::Idle);
     }
+    // Drops the terrain mesh and queues the chunk for a fresh mesh through the normal
+    // streaming pass (Idle with no pending LOD is what that pass collects). The water mesh
+    // belongs to a different generator and is kept. A chunk with no terrain authority has
+    // nothing to rebuild and is left alone. Call only after workers have drained.
+    // Returns true when the chunk was queued.
+    bool discard_terrain_mesh_for_remesh() {
+        if (sdf_data.empty() && heightmap_data.empty()) {
+            return false;
+        }
+        invalidate_near_terrain_snapshot();
+        std::vector<VoxelVertex>().swap(mesh_vertices);
+        std::vector<u32>().swap(mesh_indices);
+        std::vector<VoxelVertex>().swap(pending_mesh_vertices);
+        std::vector<u32>().swap(pending_mesh_indices);
+        pending_mesh_ready.store(false, std::memory_order_release);
+        pending_mesh_failed.store(false, std::memory_order_release);
+        pending_lod.store(-1, std::memory_order_release);
+        current_lod.store(-1, std::memory_order_release);
+        applied_transition_faces.store(0, std::memory_order_release);
+        set_state(ChunkState::Idle);
+        return true;
+    }
     // Call only after workers have drained, when adopting persisted authority.
     // Serialized staging flags cannot represent a job in the current process.
     void reset_pending_jobs() {
