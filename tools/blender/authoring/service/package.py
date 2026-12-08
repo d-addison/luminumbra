@@ -45,7 +45,7 @@ def build(destination):
         shutil.copyfile(Path(__file__).resolve().parents[4] / "LICENSE", root / "LICENSE")
         shutil.copyfile(Path(__file__).parent / "launch.py", root / "launch.py")
         (root / "__main__.py").write_text(
-            "from luminumbra_author.__main__ import main\nraise SystemExit(main())\n")
+            "from luminumbra_author.__main__ import main\nraise SystemExit(main())\n", encoding="utf-8")
         zipapp.create_archive(root, destination, interpreter="/usr/bin/env python3",
                               compressed=True)
     destination.chmod(destination.stat().st_mode | 0o111)

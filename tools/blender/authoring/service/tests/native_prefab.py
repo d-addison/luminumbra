@@ -24,14 +24,14 @@ def main():
     project.mkdir()
     sys.path.insert(0, str(args.service))
     from luminumbra_author.prefab import encode_glb
-    toolchain = json.loads(args.toolchain.read_text())
+    toolchain = json.loads(args.toolchain.read_text(encoding="utf-8"))
     before = {name: sha(args.toolchain.parent / name) for name in toolchain["files"]}
     assert before == toolchain["files"]
     report = {"mode": "NATIVE_PREFAB", "engine_rendered": False, "checks": [],
               "service_sha256": sha(args.service), "toolchain": before}
     def check(name, condition, **details):
         report["checks"].append({"name": name, "passed": bool(condition), **details})
-        (args.output / "receipt.json").write_text(json.dumps(report, indent=2))
+        (args.output / "receipt.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         if not condition:
             raise AssertionError(name + ": " + str(details))
     def publish_source(document, binary, revision):
@@ -39,26 +39,26 @@ def main():
         asset = {"schema": "luminumbra.authoring.asset.v1", "profile": "glb-static-prefab-v1",
                  "asset_id": "fixture.prefab", "revision": revision, "source": "prefab.glb", "dependencies": [],
                  "exporter": {"id": "fixture.prefab.v1", "sha256": sha(Path(__file__).with_name("prefab_fixture.py"))}}
-        (project / "asset.json").write_text(json.dumps(asset))
+        (project / "asset.json").write_text(json.dumps(asset), encoding="utf-8")
     commands = []
     def build(revision, success=True):
         command = [sys.executable, str(args.service), "--project", str(project), "--toolchain", str(args.toolchain),
                    "build", "asset.json", "--revision", str(revision)]
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
-        (args.output / f"build-{len(commands)}.log").write_text(result.stdout + result.stderr)
+        (args.output / f"build-{len(commands)}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         commands.append({"argv": command, "returncode": result.returncode})
         check("native build success" if success else "unsupported build refused", (result.returncode == 0) == success,
               output=result.stdout[-3000:] if result.returncode == 0 else result.stderr[-3000:])
         if not success:
             return None
-        pointer = json.loads((project / ".luminumbra-author/current.json").read_text())
+        pointer = json.loads((project / ".luminumbra-author/current.json").read_text(encoding="utf-8"))
         directory = project / ".luminumbra-author/generations" / pointer["job_id"]
-        return directory, json.loads((directory / "manifest.json").read_text())
+        return directory, json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
 
     document, binary = fixture()
     publish_source(document, binary, 1)
     first, manifest = build(1)
-    descriptor = json.loads((first / "prefab.json").read_text())
+    descriptor = json.loads((first / "prefab.json").read_text(encoding="utf-8"))
     nodes = {n["id"]: n for n in descriptor["nodes"]}
     check("shared geometry retains two instances and parent placement", len(nodes) == 3
           and nodes["fixture.first"]["mesh"] == nodes["fixture.second"]["mesh"]
@@ -106,7 +106,7 @@ def main():
     struct.pack_into("<f",changed_binary,12,3)
     publish_source(document, bytes(changed_binary), 2)
     third, changed = build(2)
-    changed_descriptor = json.loads((third / "prefab.json").read_text())
+    changed_descriptor = json.loads((third / "prefab.json").read_text(encoding="utf-8"))
     check("new geometry and material values publish without rebuilding tools",
           changed["outputs"][draws[0]["file"]]["sha256"] != manifest["outputs"][draws[0]["file"]]["sha256"]
           and changed_descriptor["materials"]["fixture.paint"]["roughness"] == .9)
@@ -119,7 +119,7 @@ def main():
     after = {name: sha(args.toolchain.parent / name) for name in toolchain["files"]}
     check("installed executables and libraries unchanged", before == after)
     report.update(passed=True, outputs=manifest["outputs"], coverage=coverage, commands=commands)
-    (args.output / "receipt.json").write_text(json.dumps(report,indent=2)+"\n")
+    (args.output / "receipt.json").write_text(json.dumps(report,indent=2)+"\n", encoding="utf-8")
     print(json.dumps({"passed":True,"checks":len(report["checks"]),"outputs":manifest["outputs"]},indent=2))
 
 
