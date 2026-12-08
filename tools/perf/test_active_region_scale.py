@@ -140,6 +140,36 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
                 measure.assert_not_called()
                 self.assertFalse((path / "evidence").exists())
 
+    def test_generated_untracked_outputs_do_not_change_measurement_identity(self):
+        # Simulate a Windows CTest neighbour publishing an untracked report while
+        # the producer runs. Input bytes are bound separately, regardless of Git.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "bench.EXE"
+            binary.write_bytes(b"executable")
+            generated = False
+            tracked = False
+
+            def git(command, **options):
+                if command[1] == "rev-parse":
+                    return "a" * 40
+                return (" M source.cpp\n" if tracked else "") + (
+                    "?? generated-report.json\n" if generated and "--untracked-files=no" not in command else "")
+
+            with mock.patch.object(scale.subprocess, "check_output", side_effect=git), \
+                    mock.patch.object(scale, "resolved_fixture_hash", return_value="c" * 64) as content:
+                before = scale.measurement_identity(root, binary)
+                generated = True
+                self.assertEqual(scale.measurement_identity(root, binary), before)
+                tracked = True
+                self.assertNotEqual(scale.measurement_identity(root, binary), before)
+                tracked = False
+                binary.write_bytes(b"changed executable")
+                self.assertNotEqual(scale.measurement_identity(root, binary), before)
+                binary.write_bytes(b"executable")
+                content.return_value = "d" * 64
+                self.assertNotEqual(scale.measurement_identity(root, binary), before)
+
     def test_capture_commands_and_final_identity_check(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -153,7 +183,7 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
                              [str(root / "bench"), "--root", str(root / "source"), "--work-dir",
                               str(evidence / "fixture-8-1"), "--records", "8", "--chunks", "4"])
             self.assertTrue(launch.call_args.kwargs["check"])
-            self.assertEqual(json.loads((evidence / "report.json").read_text()), report)
+            self.assertEqual(json.loads((evidence / "report.json").read_text(encoding="utf-8")), report)
             self.assertEqual(len(list(evidence.glob("sample-*.json"))), 2)
             with mock.patch.object(scale, "measurement_identity", return_value=identity()), \
                     mock.patch.object(scale.subprocess, "run") as launch, \
@@ -176,8 +206,11 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
                     "return_value": failure}
                 with mock.patch.object(scale, "measurement_identity", side_effect=[identity(), changed]), \
                         mock.patch.object(scale.subprocess, "run", **result), \
-                        self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                        self.assertRaises((ValueError, subprocess.CalledProcessError)) as caught:
                     scale.capture(root / "bench", root / "source", root / "evidence", [8], 4, 1)
+                if isinstance(failure, SimpleNamespace) and failure.stdout == json.dumps(sample()):
+                    self.assertEqual(str(caught.exception),
+                                     "measurement identity changed during capture: fixture_hash")
                 self.assertFalse((root / "evidence/report.json").exists())
 
     def test_evidence_inside_source_tree_refuses_before_identity_or_launch(self):

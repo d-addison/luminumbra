@@ -375,7 +375,7 @@ class SharedFileIOTests(unittest.TestCase):
                 sys.modules.pop('file_io', None)
             else:
                 sys.modules['file_io'] = previous
-        (self.root / 'file_io.py').write_text('raise ImportError("inside chosen helper")\n')
+        (self.root / 'file_io.py').write_text('raise ImportError("inside chosen helper")\n', encoding="utf-8")
         with self.assertRaisesRegex(ImportError, 'inside chosen helper'):
             load(path, 'shared_wire_broken')
 
