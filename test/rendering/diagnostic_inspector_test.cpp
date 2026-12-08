@@ -738,20 +738,36 @@ TEST_F(DiagnosticInspectorFrameGl, UnsafeVariantAndWriterFallbacksRefusePartialS
         } else if (refusal == 5) {
             EXPECT_EQ(capture->variant(&original, false, {"missing_output"}, true), &original);
         } else if (refusal == 6) {
-            // The existing identity variant plus these five exhaust the six-program budget.
-            for (const auto& feedback : {std::vector<std::string>{},
-                                         std::vector<std::string>{"vQuadUV"},
-                                         std::vector<std::string>{"vViewDir"}}) {
-                for (const bool ladder : {false, true}) {
-                    if (feedback.empty() && ladder) {
-                        continue;
+            // The existing identity variant plus the zero-id variants below exhaust the bounded
+            // budget. Every key is distinct, so none is served from the cache.
+            std::vector<std::vector<std::string>> feedbacks{{}};
+            const std::vector<std::string> names{"vQuadUV", "vViewDir", "vWorldPos", "vViewPos"};
+            for (const auto& first : names) {
+                feedbacks.push_back({first});
+            }
+            for (const auto& first : names) {
+                for (const auto& second : names) {
+                    if (first != second) {
+                        feedbacks.push_back({first, second});
                     }
-                    ASSERT_NE(capture->variant(&original, ladder, feedback, true), &original);
                 }
             }
-            // A cache hit remains valid at capacity, but a seventh program refuses.
+            std::size_t cached = 1;
+            for (const auto& feedback : feedbacks) {
+                for (const bool ladder : {false, true}) {
+                    if (cached == GBufferDiagnosticCapture::kMaxVariants) {
+                        break;
+                    }
+                    ASSERT_NE(capture->variant(&original, ladder, feedback, true), &original);
+                    ++cached;
+                }
+            }
+            ASSERT_EQ(cached, GBufferDiagnosticCapture::kMaxVariants);
+            // A cache hit remains valid at capacity, but one more distinct program refuses.
             EXPECT_NE(capture->variant(&original, false, {}, true), &original);
-            EXPECT_EQ(capture->variant(&original, true, {}, true), &original);
+            EXPECT_EQ(
+                capture->variant(&original, false, {"vWorldPos", "vViewPos", "vViewDir"}, true),
+                &original);
         } else if (refusal == 7) {
             auto* zero = capture->variant(&original, false, {}, true);
             ASSERT_NE(zero, &original);

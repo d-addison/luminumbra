@@ -34,6 +34,31 @@ std::string LayoutRejectionReason(const Shader& shader, const ExpectedLayout& la
     const std::string detail = ValidateReflectedLayout(shader.Reflected(), layout).diagnostic;
     return detail.empty() ? std::string("layout rejected") : "layout rejected: " + detail;
 }
+
+// Submitted panes the accumulation draw never reached are missing contributor coverage. Every
+// return before the capture scope opens (unbuilt programs, a failed OIT target, replay) leaves
+// this armed, so the omitted glass is recorded as unsupported instead of passing silently.
+class PaneCoverageRefusal {
+public:
+    PaneCoverageRefusal()
+        : m_capture(GBufferDiagnosticCapture::Current()) {}
+    ~PaneCoverageRefusal() {
+        if (m_capture) {
+            m_capture->unsupported("glass_accumulation_unavailable",
+                                   0,
+                                   DiagnosticOwnership::Live,
+                                   DiagnosticPass::Forward);
+        }
+    }
+    PaneCoverageRefusal(const PaneCoverageRefusal&) = delete;
+    PaneCoverageRefusal& operator=(const PaneCoverageRefusal&) = delete;
+    void disarm() {
+        m_capture = nullptr;
+    }
+
+private:
+    GBufferDiagnosticCapture* m_capture;
+};
 } // namespace
 
 GlassOitPass::GlassOitPass() = default;
@@ -209,6 +234,7 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
     if (!input.glass_items || input.glass_items->empty() || input.glass_vao == 0) {
         return;
     }
+    PaneCoverageRefusal pane_coverage;
     if (!m_shaders_built) {
         if (ctx.frozen_replay)
             return;
@@ -252,6 +278,7 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
     Shader* draw_shader = m_accum_shader.get();
     std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;
     if (auto* capture = GBufferDiagnosticCapture::Current()) {
+        pane_coverage.disarm();
         if (!m_resolve_shader || !m_resolve_shader->IsValid() || ctx.screen_quad_vao == 0) {
             capture->unsupported(
                 "glass_resolve_unavailable", 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
