@@ -28,9 +28,11 @@ no longer matches anything fails too, so the allowlist can only shrink. The one
 wildcard, ``"names": ["*"]``, is permitted only for
 tools/ci/test_check_shader_refs.py, whose subject is shader names themselves.
 
-A listed file that cannot be read (permissions, a sharing violation, an I/O error) is
-an error naming the file and the operating system's reason, not ignored content, and
-its exemptions are not judged stale because nothing was compared against them.
+A listed file that cannot be read or cannot even be stat-ed (permissions on the file or
+on a parent directory, a sharing violation, an I/O error) is an error naming the file and
+the operating system's reason, not ignored content, and its exemptions are not judged
+stale because nothing was compared against them. A file that is truly gone (ENOENT,
+ENOTDIR and similar) is still ignored, so its exemptions are stale as before.
 """
 
 from __future__ import annotations
@@ -152,23 +154,43 @@ def check_opened_inside(root: Path, relative: str, descriptor: int) -> None:
             f"{relative}: symlink resolves outside the repository; not read")
 
 
-def listed(root: Path) -> tuple[list[str], list[str]]:
-    """Return existing in-scope files and containment errors, both sorted."""
+def listed(root: Path) -> tuple[list[str], list[str], set[str]]:
+    """Return (existing in-scope files, errors, unreadable files); errors are sorted.
+
+    A path whose stat fails for a reason other than "no such file" (permissions on the
+    file or a parent directory, an I/O error) is not dropped silently: it is reported
+    like a read failure and returned in the unreadable set, so its allowlist entries
+    are not called stale.
+    """
     output = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root)
-    files, errors = [], []
+    files, errors, unreadable = [], [], set()
     for relative in sorted({os.fsdecode(raw) for raw in output.split(b"\0") if raw}):
         if "/" in relative and relative.split("/", 1)[0] not in ROOTS:
             continue
+        path = None
         try:
-            if contained_path(root, relative).is_file():
+            path = contained_path(root, relative)
+            if path.is_file():
                 files.append(relative)
         except OutsideRepositoryError as error:
             errors.append(str(error))
-        except (OSError, RuntimeError):
-            continue  # Unreadable paths and symlink loops cannot supply shaders.
-    return files, errors
+        except OSError as error:
+            # The allowlist itself is read, and any failure reported, by load_allowlist.
+            if error.errno in IGNORED_ERRNOS or relative == ALLOWLIST:
+                continue
+            try:
+                # Windows refuses to stat a directory with PermissionError; still not a file.
+                if path is not None and path.is_dir():
+                    continue
+            except OSError:
+                pass
+            errors.append(str(ReadFailureError(relative, error)))
+            unreadable.add(relative)
+        except RuntimeError:
+            continue  # Symlink loops cannot supply shaders.
+    return files, errors, unreadable
 
 
 class ReadFailureError(Exception):
@@ -320,7 +342,7 @@ def load_allowlist(root: Path) -> dict[str, dict[str, str]]:
 
 def scan(root: Path) -> tuple[list[str], dict[str, int]]:
     """Return (errors, statistics). Errors are sorted, one per line."""
-    files, errors = listed(root)
+    files, errors, unreadable = listed(root)
     shaders = Shaders(files)
     try:
         allowed = load_allowlist(root)
@@ -331,7 +353,6 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
     used: set[tuple[str, str]] = set()
     checked = count = 0
     aborted = False
-    unreadable: set[str] = set()
     for relative in files:
         if relative == ALLOWLIST:
             continue
