@@ -105,14 +105,12 @@ def relative_path(name: str) -> PurePosixPath | None:
     return PurePosixPath(portable)
 
 
-def manifest_paths(archive, name: str) -> list[PurePosixPath]:
+def manifest_paths(archive, member) -> list[PurePosixPath]:
     # Only the manifest payload is read: at most 1 MiB, matching acquire.py.
     limit = 1024 * 1024
     if isinstance(archive, zipfile.ZipFile):
-        member = archive.getinfo(name)
         size = member.file_size
     else:
-        member = archive.getmember(name)
         size = member.size
     if not 0 < size <= limit:
         raise ValueError("asset manifest must be nonempty and at most 1 MiB")
@@ -174,6 +172,12 @@ def runtime_layout_errors(members: list[tuple[str, str]], archive) -> list[str]:
     if not executables:
         return []  # Source archives have no packaged applications.
     sentinels = runtime_sentinels()
+    # Policy uses archive spellings, while payload reads retain member identity.
+    # ZipInfo.filename (and NameToInfo) can differ from orig_filename on Windows.
+    # One metadata index keeps each later lookup O(1) for both archive formats.
+    archive_members = ({member.orig_filename: member for member in archive.infolist()}
+                       if isinstance(archive, zipfile.ZipFile) else
+                       {member.name: member for member in archive.getmembers()}) if archive else {}
 
     def regular_file(path: PurePosixPath, windows: bool) -> bool:
         selected = windows_indexed if windows else indexed
@@ -203,7 +207,7 @@ def runtime_layout_errors(members: list[tuple[str, str]], archive) -> list[str]:
             lookup = PurePosixPath(manifest.as_posix().lower()) if windows else manifest
             try:
                 names_index = windows_original_names if windows else original_names
-                required.extend(manifest_paths(archive, names_index[lookup]))
+                required.extend(manifest_paths(archive, archive_members[names_index[lookup]]))
             except (OSError, EOFError, ValueError, KeyError, TypeError, RuntimeError, RecursionError,
                     tarfile.TarError, zipfile.BadZipFile) as error:
                 errors.append(f"{manifest}: invalid packaged asset manifest: {error}")

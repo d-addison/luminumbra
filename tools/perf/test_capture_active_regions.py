@@ -891,18 +891,34 @@ class ActiveRegionCaptureContract(unittest.TestCase):
                 self.assertTrue(kw["stdout"].closed)
 
     def test_failed_and_incomplete_captures_never_publish_manifest(self):
-        for failure in ("record", "replay", "moving", "recording", "trace", "completion", "replay-output", "moving-output"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
-                args, runner = fixture(Path(temp))
-                if failure in ("record", "replay", "moving"):
-                    runner.fail = failure
-                else:
-                    runner.omit = failure.replace("-output", "")
-                before = dict(os.environ)
-                with self.assertRaises((OSError, ValueError)):
-                    run_capture(args, runner)
-                self.assertTrue(before == dict(os.environ), "failed capture mutated caller environment")
-                self.assertFalse((args.evidence_dir / "capture.json").exists())
+        self.assert_failed_captures(("record", "replay", "moving", "recording"))
+
+    def test_incomplete_artifact_captures_never_publish_manifest(self):
+        self.assert_failed_captures(("trace", "completion", "replay-output", "moving-output"))
+
+    def assert_failed_captures(self, failures):
+        # All failures consume the same read-only source inputs. Each capture
+        # still owns a fresh evidence leaf and a fresh synthetic runner.
+        with tempfile.TemporaryDirectory() as temp:
+            args, template = fixture(Path(temp))
+            for failure in failures:
+                with self.subTest(failure=failure):
+                    runner = FakeRunner(template.dump)
+                    args.evidence_dir = Path(temp) / ("evidence-" + failure)
+                    if failure in ("record", "replay", "moving"):
+                        runner.fail = failure
+                    else:
+                        runner.omit = failure.replace("-output", "")
+                    before = dict(os.environ)
+                    with self.assertRaises((OSError, ValueError)):
+                        run_capture(args, runner)
+                    self.assertTrue(before == dict(os.environ), "failed capture mutated caller environment")
+                    self.assertFalse((args.evidence_dir / "capture.json").exists())
+                    flag = {"record": "--record", "recording": "--record", "trace": "--record",
+                            "completion": "--record", "replay": "--replay", "replay-output": "--replay",
+                            "moving": "--smoke-moving", "moving-output": "--smoke-moving"}[failure]
+                    self.assertTrue(any(flag in command for command, _ in runner.calls),
+                                    "capture refused before reaching the injected failure")
 
     def test_refuses_timeout_dirty_source_changed_identity_and_export_mismatch(self):
         for failure in ("timeout", "dirty", "identity", "dump"):
@@ -1003,7 +1019,10 @@ class ActiveRegionCaptureContract(unittest.TestCase):
                                ("ActiveRegionEvidenceContract", "test_check_active_regions.py"),
                                ("ActiveRegionRecordEvidenceContract", "test_check_active_region_records.py")):
             arguments = ("\n        ActiveRegionCaptureContract.test_capture_complete_and_environment_unchanged"
-                         if name == "ActiveRegionCaptureContract" else "")
+                         if name == "ActiveRegionCaptureContract" else
+                         "\n        " + ("ActiveRegionEvidenceContract.test_valid_deterministic_output_and_convergent_availability"
+                                         if name == "ActiveRegionEvidenceContract" else
+                                         "ActiveRegionRecordEvidenceContract.test_edit_survives_other_chunk_and_water_changes_at_each_boundary"))
             self.assertIn(f'add_test(NAME {name}\n    COMMAND "${{Python3_EXECUTABLE}}" -I -B '
                           f'"${{CMAKE_SOURCE_DIR}}/tools/perf/{filename}"{arguments})', cmake)
             self.assertIn(f'"tools/perf/{filename}",', standalone.split("PYTHON_MODULES =", 1)[0])
