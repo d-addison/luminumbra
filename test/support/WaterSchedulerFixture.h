@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -64,9 +65,9 @@ InstallSchedulerChunks(world::GameSession& session, int resolution, std::size_t 
 
 class SchedulerWorld {
 public:
-    SchedulerWorld(bool regions, int resolution, std::size_t count)
+    SchedulerWorld(bool regions, int resolution, std::size_t count, JobSystem* jobs = nullptr)
         : world(nullptr, nullptr, Systems::TerrainGenParams{}, 1337)
-        , water(nullptr, &world)
+        , water(jobs, &world)
         , active_regions(regions) {
         world.SetWaterSystem(&water);
         water.SetSimResolution(resolution);
