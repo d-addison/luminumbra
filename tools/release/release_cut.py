@@ -3,19 +3,28 @@
 
 import argparse
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
+import time
 
 
 # main (RC and final cuts) needs the validator's release record and the native
 # verdicts. devel only reports CI readiness for promotion: its record and verdicts
 # cannot exist before the version change reaches main.
-REQUIRED_GATES = ("release-gates", "native-evidence")
-PROMOTE_GATES = ("release-gates",)
+REQUIRED_GATES = ("release-gates", "native-evidence", "windows-hosted")
+PROMOTE_GATES = ("release-gates", "windows-self-hosted", "windows-hosted")
+# Three days tolerates two missed daily runs without hiding a multi-week gap.
+WINDOWS_MAX_AGE_DAYS = 3
+# Discover delayed/queued runs too; freshness is measured at job completion.
+WINDOWS_DISCOVERY_DAYS = 35
+WINDOWS_WORKFLOW = "398983695"
+WINDOWS_PATH = ".github/workflows/windows-daily.yml"
 VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-dev|-rc\.([1-9]\d*))?")
 SHA = re.compile(r"[0-9a-fA-F]{40}")
 MILESTONE = re.compile(r"^v?(\d+\.\d+\.\d+)(?=$|\s|[:—–-])")
@@ -385,6 +394,141 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
                     "Milestone is empty and every required gate passed for main.")
 
 
+def _windows_time(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
+        raise ValueError("Invalid Windows evidence timestamp")
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _windows_pages(api, endpoint, field):
+    pages = api(endpoint)
+    # GitHub limits filtered workflow searches to 1000 runs. Refuse truncation;
+    # jobs/artifacts use the same explicit bound, across every returned page.
+    if not isinstance(pages, list) or not 1 <= len(pages) <= 10:
+        raise ValueError("Incomplete Windows API pages")
+    rows = []
+    total = None
+    for page in pages:
+        if (not isinstance(page, dict) or type(page.get("total_count")) is not int
+                or not 0 <= page["total_count"] <= 1000
+                or not isinstance(page.get(field), list) or len(page[field]) > 100):
+            raise ValueError("Malformed Windows API page")
+        if total is not None and total != page["total_count"]:
+            raise ValueError("Windows API changed during pagination")
+        total = page["total_count"]
+        rows.extend(page[field])
+    if len(rows) != total or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("Partial Windows API response")
+    ids = [row.get("id") for row in rows]
+    if any(type(identity) is not int or identity <= 0 for identity in ids) or len(set(ids)) != len(ids):
+        raise ValueError("Invalid or duplicate Windows API identity")
+    return rows
+
+
+def windows_gates(repository, head, now, api, is_ancestor):
+    """Evaluate captured API pages and ancestry, with an explicit UTC decision time.
+
+    Artifact names bind the actual checkout SHA, not the scheduled run's main SHA.
+    Only the current attempt's green jobs on the expected runners qualify. All
+    scans are bounded to 1000 runs, each with at most 1000 jobs/artifacts.
+    """
+    if (not isinstance(repository, str) or not isinstance(head, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            or any(part in (".", "..") for part in repository.split("/")) or not SHA.fullmatch(head)):
+        raise ValueError("Invalid Windows repository or candidate")
+    head = head.lower()
+    current = _windows_time(now)
+    cutoff = current - timedelta(days=WINDOWS_MAX_AGE_DAYS)
+    discovery = current - timedelta(days=WINDOWS_DISCOVERY_DAYS)
+    prefix = f"repos/{repository}/actions"
+    runs = _windows_pages(api, f"{prefix}/workflows/{WINDOWS_WORKFLOW}/runs?"
+                          f"created={discovery.strftime('%Y-%m-%dT%H:%M:%SZ')}..{now}&per_page=100", "workflow_runs")
+    results = {"windows-self-hosted": "fail", "windows-hosted": "fail"}
+    for run in runs:
+        if (run.get("workflow_id") != int(WINDOWS_WORKFLOW) or run.get("path") != WINDOWS_PATH
+                or run.get("event") not in ("schedule", "workflow_dispatch")
+                or run.get("head_branch") not in ("main", "devel")):
+            continue
+        attempt = run.get("run_attempt")
+        created = _windows_time(run.get("created_at"))
+        if type(attempt) is not int or attempt <= 0 or not discovery <= created <= current:
+            raise ValueError("Invalid Windows run metadata")
+        workflow_sha = run.get("head_sha")
+        if not isinstance(workflow_sha, str) or not SHA.fullmatch(workflow_sha):
+            raise ValueError("Invalid Windows workflow revision")
+        # head_branch alone cannot distinguish a branch from a same-named tag.
+        # The workflow code must itself belong to fetched trusted history.
+        if not any(is_ancestor(workflow_sha, ref) for ref in
+                   ("refs/remotes/origin/main", "refs/remotes/origin/devel")):
+            continue
+        run_id = run["id"]
+        jobs = _windows_pages(api, f"{prefix}/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", "jobs")
+        artifacts = _windows_pages(api, f"{prefix}/runs/{run_id}/artifacts?per_page=100", "artifacts")
+        green = {}
+        names = set()
+        for job in jobs:
+            name, labels = job.get("name"), job.get("labels")
+            if not isinstance(name, str) or not isinstance(labels, list) or any(not isinstance(label, str) for label in labels):
+                raise ValueError("Invalid Windows job metadata")
+            if name in names:
+                raise ValueError("Duplicate Windows job name")
+            names.add(name)
+            if job.get("status") == "completed" and job.get("conclusion") == "success":
+                completed = _windows_time(job.get("completed_at"))
+                if max(cutoff, created) <= completed <= current:
+                    green[name] = {label.lower() for label in labels}
+        proofs = {}
+        hosted = False
+        for artifact in artifacts:
+            if not isinstance(artifact.get("name"), str) or type(artifact.get("expired")) is not bool:
+                raise ValueError("Invalid Windows artifact metadata")
+            if artifact["expired"]:
+                continue
+            name = artifact["name"]
+            if name == f"hosted-msvc-compile-{head}-{run_id}-{attempt}":
+                hosted = True
+            match = re.fullmatch(r"(msvc|ucrt64)-junit-([0-9a-f]{40})-" + str(run_id)
+                                 + r"-shard-([012])-attempt-" + str(attempt), name)
+            if match:
+                proofs.setdefault(match[2], {}).setdefault(match[1], set()).add(match[3])
+        hosted_labels = green.get("Windows / Hosted MSVC compile", set())
+        if hosted and "windows-2025" in hosted_labels and "self-hosted" not in hosted_labels:
+            results["windows-hosted"] = "pass"
+        self_labels = {"self-hosted", "windows", "x64", "lum-windows"}
+        if all(self_labels <= green.get(f"build / Windows / {lane}", set())
+               for lane in ("MSVC", "MSYS2 UCRT64")):
+            for sha, lanes in proofs.items():
+                if all(lanes.get(lane) in ({"0"}, {"1", "2"}) for lane in ("msvc", "ucrt64")) and is_ancestor(sha, head):
+                    results["windows-self-hosted"] = "pass"
+    return results
+
+
+def capture_windows_gates(repository, head, now):
+    # One deadline bounds all pagination, API requests and ancestry subprocesses.
+    deadline = time.monotonic() + 120
+
+    def command(arguments):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("Windows evidence deadline expired")
+        return subprocess.run(arguments, capture_output=True, text=True, encoding="utf-8",
+                              timeout=remaining, check=False)
+
+    def api(endpoint):
+        response = command(["gh", "api", "--paginate", "--slurp", endpoint])
+        if response.returncode:
+            raise ValueError("Windows API request failed")
+        return json.loads(response.stdout)
+
+    def ancestor(sha, candidate):
+        response = command(["git", "merge-base", "--is-ancestor", sha, candidate])
+        if response.returncode not in (0, 1):
+            raise ValueError("Windows evidence ancestry unavailable")
+        return response.returncode == 0
+
+    return windows_gates(repository, head, now, api, ancestor)
+
+
 def required_contexts(rules, branch=None):
     """Return the status-check contexts a branch ruleset or classic protection requires.
 
@@ -752,7 +896,18 @@ def main(argv=None):
         resume_parser.add_argument("--" + argument, required=True)
     for argument in ("run-status", "run-conclusion"):
         resume_parser.add_argument("--" + argument)
+    windows_parser = commands.add_parser("windows-ready")
+    for argument in ("repository", "head", "now"):
+        windows_parser.add_argument("--" + argument, required=True)
     args = parser.parse_args(argv)
+    if args.command == "windows-ready":
+        try:
+            results = capture_windows_gates(args.repository, args.head, args.now)
+        except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+            print("Windows evidence refused: " + " ".join(str(exc).splitlines()), file=sys.stderr)
+            return 1
+        print(json.dumps(results, sort_keys=True))
+        return 0
     if args.command == "resume-build":
         try:
             if (args.run_status is None) != (args.run_conclusion is None):

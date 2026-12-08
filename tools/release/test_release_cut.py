@@ -32,7 +32,8 @@ def inputs(**changes):
     result = dict(version_text="0.3.2-dev", branch="devel", head_sha=HEAD,
                   milestones=[dict(title="v0.3.2 — Engine/SDK foundations and separation",
                                    state="open", open_issues=0, closed_issues=4)],
-                  gates=dict(commit=HEAD, results={name: "pass" for name in cut.REQUIRED_GATES}),
+                  gates=dict(commit=HEAD, results={name: "pass" for name in
+                             ("release-gates", "native-evidence", "windows-self-hosted", "windows-hosted")}),
                   tags={})
     result.update(changes)
     return result
@@ -270,12 +271,27 @@ class DecisionTests(unittest.TestCase):
         values = self.promotion()
         values["gates"]["results"]["release-gates"] = "fail"
         self.noop(values, "release-gates")
-        # Only CI readiness gates devel: native evidence cannot exist before main carries the RC.
+        # Native evidence cannot exist before main carries the RC; Windows proof is still required.
         values = self.promotion()
-        values["gates"]["results"] = {"release-gates": "pass"}
+        values["gates"]["results"] = {name: "pass" for name in cut.PROMOTE_GATES}
         self.assertEqual(cut.decide(**values).action, "PROMOTE")
         self.noop(self.promotion(gates={"commit": OTHER, "results": {n: "pass" for n in cut.REQUIRED_GATES}}), "stale")
         self.noop(self.promotion(milestones=[]), "no milestone")
+
+    def test_windows_evidence_is_required_for_promotion_and_hosted_for_cuts(self):
+        for name in ("windows-self-hosted", "windows-hosted"):
+            for value in (None, "fail", "skipped", "neutral", "success", True):
+                with self.subTest(gate=name, value=value):
+                    values = self.promotion()
+                    if value is None:
+                        del values["gates"]["results"][name]
+                    else:
+                        values["gates"]["results"][name] = value
+                    self.noop(values, name)
+                    if name == "windows-hosted":
+                        values = main_inputs()
+                        values["gates"]["results"][name] = value
+                        self.noop(values, name)
 
     def test_promotion_fails_closed_on_missing_or_bad_inputs(self):
         self.noop(self.promotion(main_version_text=None), "main version input is missing")
@@ -548,6 +564,313 @@ class DecisionTests(unittest.TestCase):
             with self.subTest(version=version, branch=branch):
                 self.assertEqual(cut.candidate_version(version, branch, HEAD), expected)
         self.assertIsNone(cut.candidate_version("0.3.2", "main", HEAD[:-1]))
+
+
+class WindowsEvidenceTests(unittest.TestCase):
+    NOW = "2026-12-08T04:00:00Z"
+    # Recorded schedule API snapshot from issue #2073 (before the first run):
+    GAP_RUNS = json.loads('{"total_count":0,"workflow_runs":[]}')
+    # Recorded API fields from the first scheduled run, December 7. Tests below
+    # replay its shape with explicit green/red jobs and commit-bound artifacts.
+    RUN = json.loads('''{"id":47947880951,"workflow_id":398983695,
+      "path":".github/workflows/windows-daily.yml","event":"schedule",
+      "head_branch":"main","head_sha":"5d2bdba72ad2f2f1ccf0a9279e4a187a445a8b57",
+      "status":"completed","conclusion":"cancelled","run_attempt":1,
+      "created_at":"2026-12-07T23:48:24Z"}''')
+
+    def setUp(self):
+        self.run = copy.deepcopy(self.RUN)
+        self.jobs = [dict(id=index, name=name, status="completed", conclusion="success",
+                          completed_at=self.NOW, labels=labels)
+                     for index, (name, labels) in enumerate((
+                         ("build / Windows / MSVC", ["self-hosted", "windows", "x64", "lum-windows"]),
+                         ("build / Windows / MSYS2 UCRT64", ["self-hosted", "windows", "x64", "lum-windows"]),
+                         ("Windows / Hosted MSVC compile", ["windows-2025"])), 1)]
+        self.artifacts = [dict(id=index, name=name, expired=False) for index, name in enumerate([
+            *(f"{lane}-junit-{HEAD}-{self.run['id']}-shard-{shard}-attempt-1"
+              for lane in ("msvc", "ucrt64") for shard in (1, 2)),
+            f"hosted-msvc-compile-{HEAD}-{self.run['id']}-1"], 1)]
+        self.runs = [self.run]
+        self.ancestors = {HEAD}
+        self.trusted_workflows = {self.RUN["head_sha"]}
+        self.trusted_refs = {"refs/remotes/origin/main"}
+        self.calls = []
+
+    @staticmethod
+    def pages(field, rows):
+        return [dict(total_count=len(rows), **{field: rows})]
+
+    def api(self, endpoint):
+        self.calls.append(endpoint)
+        if "/workflows/" in endpoint:
+            return self.pages("workflow_runs", self.runs)
+        if endpoint.endswith("/attempts/1/jobs?per_page=100"):
+            return self.pages("jobs", self.jobs)
+        if endpoint.endswith("/artifacts?per_page=100"):
+            return self.pages("artifacts", self.artifacts)
+        self.fail(endpoint)
+
+    def evaluate(self, api=None):
+        def ancestor(sha, candidate):
+            if candidate in ("refs/remotes/origin/main", "refs/remotes/origin/devel"):
+                return sha in self.trusted_workflows and candidate in self.trusted_refs
+            return sha in self.ancestors and candidate == HEAD
+        return cut.windows_gates("d-addison/luminumbra", HEAD, self.NOW, api or self.api,
+                                 ancestor)
+
+    def test_gap_snapshot_refuses_promotion_and_old_dispatch_is_outside_window(self):
+        self.runs = []
+        results = self.evaluate(lambda endpoint: [self.GAP_RUNS])
+        self.assertEqual(results, {"windows-self-hosted": "fail", "windows-hosted": "fail"})
+        values = DecisionTests().promotion()
+        values["gates"]["results"].update(results)
+        self.assertEqual(cut.decide(**values).action, "NOOP")
+        # A successful November 17 dispatch cannot bridge the subsequent gap.
+        self.run.update(event="workflow_dispatch", created_at="2026-11-17T10:17:00Z")
+        self.runs = [self.run]
+        for job in self.jobs:
+            job["completed_at"] = "2026-11-17T20:00:00Z"
+        self.assertEqual(set(self.evaluate().values()), {"fail"})
+        values["gates"]["results"].update(self.evaluate())
+        self.assertEqual(cut.decide(**values).action, "NOOP")
+
+    def test_green_exact_commit_promotes_and_qualifies_main(self):
+        results = self.evaluate()
+        self.assertEqual(set(results.values()), {"pass"})
+        values = DecisionTests().promotion()
+        values["gates"]["results"].update(results)
+        self.assertEqual(cut.decide(**values).action, "PROMOTE")
+        values = main_inputs()
+        values["gates"]["results"].update(results)
+        self.assertEqual(cut.decide(**values).action, "CUT-RC")
+        # A schedule's main head SHA differs from its devel checkout. Run SHA
+        # alone is never evidence of the compiled commit.
+        self.assertNotEqual(self.run["head_sha"], HEAD)
+
+    def test_hosted_missing_red_skipped_running_and_wrong_runner_are_refused(self):
+        for mode in ("missing", "failure", "cancelled", "skipped", "neutral", "running", "runner", "self-hosted"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                if mode == "missing":
+                    self.jobs.pop()
+                elif mode == "running":
+                    self.jobs[-1]["status"] = "in_progress"
+                elif mode == "runner":
+                    self.jobs[-1]["labels"] = ["self-hosted", "windows"]
+                elif mode == "self-hosted":
+                    self.jobs[-1]["labels"] = ["self-hosted", "windows-2025"]
+                else:
+                    self.jobs[-1]["conclusion"] = mode
+                results = self.evaluate()
+                self.assertEqual(results["windows-hosted"], "fail")
+                for values in (DecisionTests().promotion(), main_inputs()):
+                    values["gates"]["results"].update(results)
+                    self.assertEqual(cut.decide(**values).action, "NOOP")
+
+    def test_hosted_marker_missing_expired_wrong_commit_run_or_attempt(self):
+        for mode in ("missing", "expired", "commit", "run", "attempt"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                marker = self.artifacts[-1]
+                if mode == "missing":
+                    self.artifacts.pop()
+                elif mode == "expired":
+                    marker["expired"] = True
+                else:
+                    marker["name"] = marker["name"].replace(
+                        {"commit": HEAD, "run": str(self.run["id"]), "attempt": "-1"}[mode],
+                        {"commit": OTHER, "run": "123", "attempt": "-2"}[mode])
+                self.assertEqual(self.evaluate()["windows-hosted"], "fail")
+
+    def test_self_hosted_ancestor_is_accepted_but_hosted_requires_exact_commit(self):
+        for artifact in self.artifacts:
+            artifact["name"] = artifact["name"].replace(HEAD, OTHER)
+        self.ancestors = {OTHER}
+        self.assertEqual(self.evaluate(), {"windows-self-hosted": "pass", "windows-hosted": "fail"})
+        self.ancestors = set()
+        self.assertEqual(set(self.evaluate().values()), {"fail"})
+
+    def test_self_hosted_requires_both_green_aggregates_and_complete_shards(self):
+        for lane in (0, 1):
+            for mode in ("missing", "failure", "skipped", "runner", "artifact", "expired", "mixed-sha", "attempt"):
+                with self.subTest(lane=lane, mode=mode):
+                    self.setUp()
+                    if mode == "missing":
+                        self.jobs.pop(lane)
+                    elif mode in ("failure", "skipped"):
+                        self.jobs[lane]["conclusion"] = mode
+                    elif mode == "runner":
+                        self.jobs[lane]["labels"].remove("self-hosted")
+                    elif mode == "artifact":
+                        self.artifacts.pop(lane * 2)
+                    elif mode == "expired":
+                        self.artifacts[lane * 2]["expired"] = True
+                    else:
+                        artifact = self.artifacts[lane * 2]
+                        artifact["name"] = artifact["name"].replace(HEAD, OTHER) if mode == "mixed-sha" else artifact["name"][:-1] + "2"
+                    self.assertEqual(self.evaluate()["windows-self-hosted"], "fail")
+
+    def test_full_qualification_and_dispatch_on_devel_are_accepted(self):
+        self.run.update(event="workflow_dispatch", head_branch="devel")
+        self.trusted_refs = {"refs/remotes/origin/devel"}
+        self.artifacts = [artifact for artifact in self.artifacts if "shard-2" not in artifact["name"]]
+        for artifact in self.artifacts:
+            artifact["name"] = artifact["name"].replace("shard-1", "shard-0")
+        self.assertEqual(set(self.evaluate().values()), {"pass"})
+
+    def test_three_day_boundary_future_and_invalid_time(self):
+        for stamp, accepted in (("2026-11-03T04:00:00Z", True), ("2026-11-03T03:59:59Z", False),
+                                 ("2026-12-08T04:00:01Z", False), ("bad", False), (None, False)):
+            with self.subTest(stamp=stamp):
+                self.run["created_at"] = stamp
+                if accepted:
+                    self.assertEqual(set(self.evaluate().values()), {"pass"})
+                else:
+                    with self.assertRaises(ValueError):
+                        self.evaluate()
+        self.run["created_at"] = "2026-11-17T10:17:00Z"
+        for stamp, expected in (("2026-12-05T04:00:00Z", "pass"), ("2026-12-05T03:59:59Z", "fail"),
+                                ("2026-12-08T04:00:01Z", "fail")):
+            for job in self.jobs:
+                job["completed_at"] = stamp
+            self.assertEqual(set(self.evaluate().values()), {expected})
+        self.run["created_at"] = self.NOW
+        for job in self.jobs:
+            job["completed_at"] = "2026-12-07T23:59:59Z"
+        self.assertEqual(set(self.evaluate().values()), {"fail"})
+
+    def test_untrusted_events_refs_and_workflows_never_qualify(self):
+        for key, value in (("event", "pull_request"), ("event", "push"), ("head_branch", "feature"),
+                           ("path", "other.yml"), ("workflow_id", 123)):
+            with self.subTest(key=key):
+                self.run = {**self.RUN, key: value}
+                self.runs = [self.run]
+                self.assertEqual(set(self.evaluate().values()), {"fail"})
+                self.assertNotIn("/jobs?", "".join(self.calls))
+        self.setUp()
+        self.run.update(event="workflow_dispatch", head_branch="devel")
+        self.trusted_workflows = set()
+        self.assertEqual(set(self.evaluate().values()), {"fail"})
+        self.assertEqual(len(self.calls), 1)
+
+    def test_every_page_is_read_and_partial_changed_duplicate_or_oversized_pages_refuse(self):
+        original = self.api
+        def paginated(endpoint):
+            page, = original(endpoint)
+            field = next(key for key in page if key != "total_count")
+            rows = page[field]
+            return [dict(total_count=len(rows), **{field: rows[:1]}),
+                    dict(total_count=len(rows), **{field: rows[1:]})]
+        self.assertEqual(set(self.evaluate(paginated).values()), {"pass"})
+        for field, rows in (("workflow_runs", self.runs), ("jobs", self.jobs), ("artifacts", self.artifacts)):
+            good = self.pages(field, rows)
+            for pages in (None, [], [{}], [{"total_count": True, field: []}],
+                          [{"total_count": len(rows)+1, field: rows}],
+                          [{"total_count": 1001, field: rows}],
+                          [{"total_count": 101, field: rows * 101}],
+                          good * 11, good + [{"total_count": 0, field: []}],
+                          [{"total_count": 2, field: [rows[0], rows[0]]}],
+                          [{"total_count": 1, field: [None]}],
+                          [{"total_count": 1, field: [{"id": True}]}]):
+                with self.subTest(field=field, pages=pages):
+                    with self.assertRaises(ValueError):
+                        cut._windows_pages(lambda endpoint: pages, "endpoint", field)
+
+    def test_malformed_metadata_refuses(self):
+        for repository, head, now in ((None, HEAD, self.NOW), ("", HEAD, self.NOW),
+                                      ("owner/../repo", HEAD, self.NOW),
+                                      ("../repo", HEAD, self.NOW), ("owner/..", HEAD, self.NOW),
+                                      ("owner/.", HEAD, self.NOW),
+                                      ("owner/repo", None, self.NOW), ("owner/repo", "short", self.NOW),
+                                      ("owner/repo", HEAD, "bad"), ("owner/repo", HEAD, "2026-13-01T00:00:00Z")):
+            with self.subTest(repository=repository, head=head, now=now), self.assertRaises(ValueError):
+                cut.windows_gates(repository, head, now, self.api, lambda sha, candidate: True)
+        for target, key, value in (("run", "run_attempt", None), ("run", "run_attempt", True),
+                                   ("run", "head_sha", None), ("run", "head_sha", "short"),
+                                   ("job", "name", None), ("job", "labels", "windows"),
+                                   ("job", "labels", [None]), ("job", "completed_at", None),
+                                   ("artifact", "expired", None), ("artifact", "name", None)):
+            with self.subTest(target=target, key=key):
+                self.setUp()
+                {"run": self.run, "job": self.jobs[0], "artifact": self.artifacts[0]}[target][key] = value
+                with self.assertRaises(ValueError):
+                    self.evaluate()
+        self.setUp()
+        self.jobs.append({**self.jobs[0], "id": 99})
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.evaluate()
+
+    def test_capture_commands_pagination_crlf_deadline_and_failures(self):
+        def command(arguments, **kwargs):
+            self.assertGreater(kwargs["timeout"], 0)
+            self.assertLessEqual(kwargs["timeout"], 120)
+            if arguments[0] == "gh":
+                self.assertEqual(arguments[1:5], ["api", "--paginate", "--slurp", arguments[4]])
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(self.api(arguments[-1])) + "\r\n", "")
+            self.assertIn(arguments, (["git", "merge-base", "--is-ancestor", HEAD, HEAD],
+                                     ["git", "merge-base", "--is-ancestor", self.RUN["head_sha"], "refs/remotes/origin/main"]))
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+        with patch.object(cut.subprocess, "run", side_effect=command):
+            self.assertEqual(set(cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW).values()), {"pass"})
+        for status in (1, 128):
+            def failed_ancestry(arguments, **kwargs):
+                if arguments[0] == "git" and arguments[-1] == HEAD:
+                    return subprocess.CompletedProcess(arguments, status, "", "")
+                return command(arguments, **kwargs)
+            with patch.object(cut.subprocess, "run", side_effect=failed_ancestry):
+                if status == 1:
+                    self.assertEqual(cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW),
+                                     {"windows-self-hosted": "fail", "windows-hosted": "pass"})
+                else:
+                    with self.assertRaisesRegex(ValueError, "ancestry"):
+                        cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW)
+        for response in (subprocess.CompletedProcess([], 1, "", ""),
+                         subprocess.CompletedProcess([], 0, "{partial", "")):
+            with patch.object(cut.subprocess, "run", return_value=response), self.assertRaises(ValueError):
+                cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW)
+        for exception in (OSError("unreadable"), subprocess.TimeoutExpired("gh", 1)):
+            with patch.object(cut.subprocess, "run", side_effect=exception), self.assertRaises(type(exception)):
+                cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW)
+        with patch.object(cut.time, "monotonic", side_effect=[0, 121]), self.assertRaisesRegex(ValueError, "deadline"):
+            cut.capture_windows_gates("d-addison/luminumbra", HEAD, self.NOW)
+
+    def test_workflow_capture_preserves_red_on_failed_or_partial_capture(self):
+        workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        shell = job_blocks(workflow)["decide"].split("        run: |\n", 1)[1]
+        capture = shell.split('            windows_gates=', 1)[1].split('            if [[ "$version"', 1)[0]
+        capture = textwrap.dedent('            windows_gates=' + capture)
+        self.assertIn('--head "$head" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"', capture)
+        self.assertIn('--argjson windows "$windows_gates"', shell)
+        self.assertIn('"native-evidence":$native} + $windows)', shell)
+        stub = '''set -euo pipefail
+python3() { printf '%s\\n' "$CAPTURE_JSON"; return "$CAPTURE_STATUS"; }
+date() { printf '%s\\n' '2026-12-08T04:00:00Z'; }
+'''
+        for status, data, expected in ((0, self.evaluate(), "PROMOTE"),
+                                       (0, {}, "NOOP"),
+                                       (0, {"windows-hosted": "fail", "windows-self-hosted": "pass"}, "NOOP"),
+                                       (1, self.evaluate(), "NOOP"), (1, "{partial", "NOOP")):
+            with self.subTest(status=status, data=data):
+                environment = dict(os.environ, CAPTURE_JSON=json.dumps(data), CAPTURE_STATUS=str(status),
+                                   head=HEAD, GITHUB_REPOSITORY="d-addison/luminumbra")
+                result = subprocess.run(["bash", "-c", stub + capture + 'printf "%s\\n" "$windows_gates"'],
+                    capture_output=True, text=True, timeout=15,
+                    env=environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                values = DecisionTests().promotion()
+                values["gates"]["results"] = {"release-gates": "pass", **json.loads(result.stdout)}
+                self.assertEqual(cut.decide(**values).action, expected)
+
+    def test_cli_fails_closed_without_partial_output(self):
+        args = ["windows-ready", "--repository", "d-addison/luminumbra", "--head", HEAD, "--now", self.NOW]
+        import io
+        for error in (OSError("unreadable"), ValueError("partial"), subprocess.TimeoutExpired("gh", 1)):
+            with patch.object(cut, "capture_windows_gates", side_effect=error), patch.object(sys, "stdout", new_callable=io.StringIO) as output, patch.object(sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(cut.main(args), 1)
+                self.assertEqual(output.getvalue(), "")
+        with patch.object(cut, "capture_windows_gates", return_value=self.evaluate()), patch.object(sys, "stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(cut.main(args), 0)
+            self.assertEqual(json.loads(output.getvalue()), self.evaluate())
 
 
 class DevelReadinessTests(unittest.TestCase):
@@ -1336,7 +1659,7 @@ class HistoryRuleTests(unittest.TestCase):
             head = self.head(branch)
             version = self.git("show", f"{head}:VERSION")
             values = inputs(branch=branch, version_text=version, head_sha=head, tags=dict(self.tags),
-                            gates=dict(commit=head, results={name: "pass" for name in cut.REQUIRED_GATES}))
+                            gates=dict(commit=head, results={name: "pass" for name in (*cut.REQUIRED_GATES, *cut.PROMOTE_GATES)}))
             values.update(main_version_text=main_version, branches=[], open_prs=[],
                           devel_in_main=devel_in_main, devel_version_text=self.git("show", "devel:VERSION"), **extra)
             decision = cut.decide(**values)
@@ -1424,7 +1747,7 @@ class WorkflowTests(unittest.TestCase):
         permissions = decision.split("    permissions:\n", 1)[1].split("    outputs:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)),
                          {"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "statuses": "read",
-                          "attestations": "read"})  # the gate validator verifies native record attestations
+                          "attestations": "read", "actions": "read"})  # the gate validator verifies native record attestations
         self.assertNotIn("secrets.", decision)
         self.assertIn("          ref: devel", decision)
         self.assertIn("          fetch-depth: 0", decision)
