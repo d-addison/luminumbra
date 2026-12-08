@@ -23,6 +23,48 @@ def body(text, marker):
     raise AssertionError(f"Unclosed function: {marker}")
 
 
+def filesystem_path_calls(text):
+    """Find direct path I/O, including aliases and iterator constructors.
+
+    The sole approved adapter is checked separately, including its value-only
+    status predicates. Default end iterators have no path and are allowed here.
+    Scanning is bounded by the persistence sources' lengths.
+    """
+    masked = re.sub(
+        r'//[^\n]*|/\*.*?\*/|R"(?P<delimiter>[^ ()\\\t\r\n]{0,16})\(.*?\)(?P=delimiter)"|'
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        lambda match: " " * len(match.group()), text, flags=re.S,
+    )
+    aliases = {"std::filesystem"}
+    declarations = re.findall(r"namespace\s+(\w+)\s*=\s*([\w\s:]+)\s*;", masked)
+    for alias, target in declarations:
+        if re.sub(r"\s+", "", target).removeprefix("::") in aliases:
+            aliases.add(alias)
+    namespace = "(?:" + "|".join(re.escape(alias).replace("::", r"\s*::\s*")
+                                 for alias in sorted(aliases)) + ")"
+    operations = (r"create_directories|create_directory|create_hard_link|create_symlink|"
+                  r"create_directory_symlink|rename|remove|remove_all|copy|copy_file|copy_symlink|"
+                  r"resize_file|permissions|last_write_time|exists|symlink_status|status|"
+                  r"is_directory|is_regular_file|is_symlink|is_empty|file_size|hard_link_count|"
+                  r"equivalent|directory_iterator|recursive_directory_iterator|canonical|weakly_canonical")
+    sites = []
+    if re.search(r"using\s+namespace\s+" + namespace + r"\s*;", masked):
+        sites.append((1, "unqualified filesystem namespace import"))
+    for match in re.finditer(namespace + r"\s*::\s*(" + operations + r")\b", masked):
+        # Iterator declarations have a variable name between the type and '('.
+        arguments = re.match(r"\s*(?:\w+\s*)?[({]\s*([^;]*)", masked[match.end():])
+        if not arguments:
+            if match[1] not in {"directory_iterator", "recursive_directory_iterator"}:
+                sites.append((text.count("\n", 0, match.start()) + 1, match[1]))
+            continue
+        argument = arguments[1]
+        if argument.startswith((")", "}")) and match[1] in {
+                "directory_iterator", "recursive_directory_iterator"}:
+            continue  # Default end iterator, with no path.
+        sites.append((text.count("\n", 0, match.start()) + 1, match[1]))
+    return sites
+
+
 class WorldEntryFilesystemWiring(unittest.TestCase):
     def setUp(self):
         self.journal = (PERSISTENCE / "CreatedWorldArtifacts.h").read_text(encoding="utf-8")
@@ -73,6 +115,96 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         cleanup = body(source, "struct LongInputFileTree")
         self.assertNotIn("remove_all(", cleanup)
         self.assertIn("std::array<fs::path, 4>", cleanup)
+
+    def test_persistence_path_io_uses_native_path_adapter(self):
+        violations = []
+        for path in sorted(PERSISTENCE.rglob("*")):
+            if path.suffix not in {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp",
+                                   ".c", ".cc", ".cpp", ".cxx"} or path.name == "PublicationFilesystem.h":
+                continue
+            violations.extend(f"{path.relative_to(ROOT)}:{line}: {operation}"
+                              for line, operation in filesystem_path_calls(
+                                  path.read_text(encoding="utf-8")))
+        self.assertEqual(violations, [], "Plain persistence path I/O:\n" + "\n".join(violations))
+
+    def test_save_root_callers_use_native_path_adapter(self):
+        session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(encoding="utf-8")
+        for function in ("AdoptCreatedWorld", "ReconcileWorldStateMetadataTo", "SaveWorldMetadataTo"):
+            with self.subTest(function=function):
+                self.assertEqual(filesystem_path_calls(
+                    "namespace fs = std::filesystem;\n" + body(session, "GameSession::" + function + "(")), [])
+        runtime = (ROOT / "src/luminumbra_client/core/RuntimeScenarioConfig.cpp").read_text(
+            encoding="utf-8")
+        self.assertEqual(filesystem_path_calls(body(runtime, "ParseRuntimePathOptions(")), [])
+
+    def test_path_detector_covers_mutations_queries_aliases_and_constructors(self):
+        for namespace in ("std::filesystem", "fs", "renamed"):
+            declaration = f"namespace {namespace} = std::filesystem;\n" if "::" not in namespace else ""
+            for operation in ("create_directories", "create_directory", "rename", "remove", "exists",
+                              "symlink_status", "directory_iterator", "create_hard_link"):
+                with self.subTest(namespace=namespace, operation=operation):
+                    self.assertTrue(filesystem_path_calls(
+                        declaration + f"{namespace}::{operation}(publication, error);"))
+            self.assertTrue(filesystem_path_calls(
+                declaration + f"{namespace}::directory_iterator it(publication, error);"))
+            self.assertTrue(filesystem_path_calls(
+                declaration + f"{namespace}::directory_iterator it{{publication}};"))
+            self.assertTrue(filesystem_path_calls(declaration + f"using {namespace}::remove;"))
+        self.assertTrue(filesystem_path_calls("using namespace std::filesystem; remove(path);"))
+        self.assertTrue(filesystem_path_calls(
+            "namespace fs = std::filesystem; namespace chained = fs; chained::remove(path);"))
+        self.assertTrue(filesystem_path_calls(
+            "namespace fs = ::std::filesystem; fs::create_directories(path);"))
+        self.assertEqual(filesystem_path_calls('''
+            // std::filesystem::remove(path);
+            const char* literal = R"tag(std::filesystem::exists(path))tag";
+            PublicationFilesystem::exists(status);
+            PublicationFilesystem::is_directory(leaf);
+            fs::directory_iterator end;
+            PublicationFilesystem::remove(path, error);
+        '''), [])
+
+    def test_approved_adapter_converts_before_io_and_preserves_conversion_errors(self):
+        adapter = (PERSISTENCE / "PublicationFilesystem.h").read_text(encoding="utf-8")
+        expected = {}
+        for operation, failure in (
+                ("create_directories", "false"), ("create_directory", "false"),
+                ("remove", "false"), ("remove_all", "static_cast<std::uintmax_t>(-1)"),
+                ("exists", "false"), ("is_directory", "false"), ("is_empty", "false"),
+                ("is_symlink", "false"), ("symlink_status", "std::filesystem::file_status{}"),
+                ("hard_link_count", "static_cast<std::uintmax_t>(-1)"),
+                ("DirectoryEntries", "{}")):
+            callee = "directory_iterator" if operation == "DirectoryEntries" else operation
+            expected[operation, True, False] = (
+                "const auto native = Filesystem::NativeFilePath(path, error); "
+                f"if (error) return {failure}; return std::filesystem::{callee}(native, error);")
+            expected[operation, False, False] = (
+                f"return std::filesystem::{callee}(Filesystem::NativeFilePath(path));")
+        for operation in ("exists", "is_directory", "is_symlink", "is_regular_file"):
+            # Explicit exceptions: file_status overloads inspect values, never paths.
+            expected[operation, False, True] = f"return std::filesystem::{operation}(status);"
+        for operation, failure in (("equivalent", "false"), ("create_hard_link", "")):
+            expected[operation, True, False] = (
+                "const auto native_source = Filesystem::NativeFilePath(source, error); "
+                f"if (error) return {failure}; "
+                "const auto native_destination = Filesystem::NativeFilePath(destination, error); "
+                f"if (error) return {failure}; "
+                f"return std::filesystem::{operation}(native_source, native_destination, error);")
+        expected["EntryPath", False, False] = "return directory / entry.path().filename();"
+        actual = {}
+        outside_functions = adapter
+        for declaration in re.finditer(r"inline\s+[\w:]+\s+(\w+)\s*\(([^{}]*?)\)\s*\{", adapter):
+            key = declaration[1], "error_code" in declaration[2], "file_status" in declaration[2]
+            self.assertNotIn(key, actual)
+            actual[key] = body(adapter, declaration[0])
+            start = declaration.start()
+            end = declaration.end() + len(actual[key]) + 1
+            outside_functions = (outside_functions[:start] + " " * (end - start) +
+                                 outside_functions[end:])
+        compact = lambda value: re.sub(r"\s+", "", value)
+        self.assertEqual({key: compact(value) for key, value in actual.items()},
+                         {key: compact(value) for key, value in expected.items()})
+        self.assertEqual(filesystem_path_calls(outside_functions), [])
 
     def test_conflicting_legacy_water_uses_validated_surface_before_copy_budget(self):
         service = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
@@ -393,7 +525,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
                       session)
         reclaim = body(writer, "std::size_t ReclaimAbandonedStaging(")
         self.assertIn("destination.filename().native()", reclaim)
-        self.assertIn("StagingNameHasPrefix(entry.path().filename(), prefix)", reclaim)
+        self.assertIn("StagingNameHasPrefix(entry_path.filename(), prefix)", reclaim)
 
     def test_journal_metadata_keeps_calendar_normalization_and_serialized_writers(self):
         writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
@@ -610,6 +742,13 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
                     "SetFileInformationByHandle"):
             self.assertIn(f"#define {api} NativeRace::", native)
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        service_tests = (ROOT / "test/persistence/world_save_service_test.cpp").read_text(
+            encoding="utf-8")
+        for name in ("LongPathsRetainExclusiveStagingPublicationAndReadback",
+                     "LongDirectoryPublicationRenameDiscoveryAndRollback",
+                     "PublicationPathErrorsNeverFallBackToAnotherPath"):
+            self.assertIn("TEST(WorldSaveService, " + name + ")", service_tests)
+        self.assertIn("    persistence/world_save_service_test.cpp\n", cmake)
         self.assertIn("    created_world_artifacts_test\n", cmake)
         self.assertIn("    world_entry_test\n", cmake)
         target = cmake.split("add_executable(created_world_artifacts_test", 1)[1].split(")", 1)[0]

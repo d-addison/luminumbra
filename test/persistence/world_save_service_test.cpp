@@ -15,6 +15,7 @@
 #include "luminumbra/core/Types.h"
 #include "persistence/CreatedWorldArtifacts.h"
 #include "persistence/PlantPersistence.h"
+#include "persistence/PublicationFilesystem.h"
 #include "persistence/RecoveryDurability.h"
 #include "persistence/SaveTransaction.h"
 #include "persistence/SavedInputFile.h"
@@ -92,7 +93,7 @@ public:
         : m_path(MakeTempSaveDir(tag)) {}
     ~TempSaveDir() {
         std::error_code remove_error;
-        std::filesystem::remove_all(m_path, remove_error);
+        std::filesystem::remove_all(Luminumbra::Filesystem::NativeFilePath(m_path), remove_error);
     }
 
     const std::filesystem::path& path() const {
@@ -257,7 +258,7 @@ TEST(WorldSaveService, LongPathsRetainExclusiveStagingPublicationAndReadback) {
     ASSERT_TRUE(
         WorldSaveService::publish_restoration(temporary, destination, expected, incoming, &errors))
         << (errors.empty() ? "" : errors.front());
-    EXPECT_FALSE(std::filesystem::exists(temporary));
+    EXPECT_FALSE(std::filesystem::exists(Luminumbra::Filesystem::NativeFilePath(temporary)));
     {
         const Luminumbra::Persistence::SavedInputFile input(destination);
         std::string bytes;
@@ -270,6 +271,117 @@ TEST(WorldSaveService, LongPathsRetainExclusiveStagingPublicationAndReadback) {
     ledger.pin({0, 0}, true, clock);
     ASSERT_TRUE(WorldSaveService::save_active_regions(ledger, clock, directory, &errors))
         << (errors.empty() ? "" : errors.front());
+}
+
+TEST(WorldSaveService, LongDirectoryPublicationRenameDiscoveryAndRollback) {
+    namespace publication = Luminumbra::Persistence::PublicationFilesystem;
+    const TempSaveDir save_dir("long_directory_lifecycle");
+    auto directory = save_dir.path();
+    // Three bounded components exceed MAX_PATH without requiring a long TEMP.
+    for (unsigned component = 0; component < 3; ++component)
+        directory /= std::string(96, static_cast<char>('a' + component));
+    const auto source = directory / "source";
+    const auto destination = directory / "new-parent" / "destination";
+    std::vector<std::string> errors;
+    // Neither payload directory exists; the public writers must create them.
+    ASSERT_TRUE(WorldSaveService::create_file_durably(source, "original", &errors))
+        << (errors.empty() ? "" : errors.front());
+    ASSERT_TRUE(
+        WorldSaveService::rename_file_durably(source, destination, "original", "renamed", &errors))
+        << (errors.empty() ? "" : errors.front());
+    EXPECT_FALSE(publication::exists(source));
+    {
+        const Luminumbra::Persistence::SavedInputFile input(destination);
+        std::string bytes;
+        ASSERT_TRUE(input.read(bytes, 64));
+        EXPECT_EQ(bytes, "renamed");
+    }
+    const auto alias = destination.parent_path() / "alias";
+    std::error_code error;
+    publication::create_hard_link(destination, alias, error);
+    ASSERT_FALSE(error) << error.message();
+    EXPECT_TRUE(publication::equivalent(destination, alias, error));
+    ASSERT_FALSE(error) << error.message();
+    EXPECT_EQ(publication::hard_link_count(destination), 2u);
+    ASSERT_TRUE(
+        WorldSaveService::rename_file_durably(destination, alias, "renamed", "updated", &errors))
+        << (errors.empty() ? "" : errors.front());
+    EXPECT_FALSE(publication::exists(destination));
+    ASSERT_TRUE(WorldSaveService::remove_file_and_staging(alias, &errors));
+    EXPECT_TRUE(publication::is_empty(alias.parent_path()));
+
+    // Inventory and journal iteration must compare the caller's unprefixed names.
+    const auto world = directory / "world";
+    const nlohmann::json metadata = {
+        {"container_version", WorldSaveService::kIndexedMetadataVersion}, {"snapshotFormat", 1}};
+    ASSERT_TRUE(WorldSaveService::save_metadata(metadata.dump(), world, &errors))
+        << (errors.empty() ? "" : errors.front());
+    ASSERT_TRUE(WorldSaveService::validate_save(world, &errors))
+        << (errors.empty() ? "" : errors.front());
+    Luminumbra::Persistence::SnapshotIndex index;
+    ASSERT_TRUE(Luminumbra::Persistence::read_snapshot_index(world, index, &errors));
+    EXPECT_GT(index.generation, 0u);
+    EXPECT_FALSE(Luminumbra::Persistence::journal_pending(world));
+
+    // Creation vacancy/type checks and rollback scans share the same long root.
+    Luminumbra::Persistence::CreatedWorldArtifacts artifacts;
+    const auto created = directory / "created";
+    artifacts.create_root(created);
+    artifacts.create_directory(created / "chunks");
+    EXPECT_TRUE(publication::is_directory(created / "chunks"));
+    EXPECT_TRUE(artifacts.rollback().empty());
+    EXPECT_FALSE(publication::exists(created));
+}
+
+TEST(WorldSaveService, PublicationPathErrorsNeverFallBackToAnotherPath) {
+    namespace publication = Luminumbra::Persistence::PublicationFilesystem;
+    const TempSaveDir save_dir("publication_path_errors");
+    const auto original = save_dir.path() / "original";
+    ASSERT_TRUE(WorldSaveService::create_file_durably(original, "unchanged"));
+    // One component beyond the native 32767-character bound also fails on POSIX.
+    // The fixed 32768-byte test allocation is independent of external input.
+    const auto invalid = save_dir.path() / std::string(32768, 'x');
+    std::error_code error;
+    EXPECT_FALSE(publication::create_directories(invalid, error));
+    EXPECT_TRUE(error);
+    EXPECT_FALSE(publication::create_directory(invalid, error));
+    EXPECT_TRUE(error);
+    EXPECT_FALSE(publication::remove(invalid, error));
+    EXPECT_TRUE(error);
+    EXPECT_EQ(publication::remove_all(invalid, error), static_cast<std::uintmax_t>(-1));
+    EXPECT_TRUE(error);
+    EXPECT_FALSE(publication::exists(invalid, error));
+    EXPECT_TRUE(error);
+    EXPECT_FALSE(publication::is_directory(invalid, error));
+    EXPECT_TRUE(error);
+    EXPECT_FALSE(publication::is_symlink(invalid, error));
+    EXPECT_TRUE(error);
+    EXPECT_FALSE(publication::is_empty(invalid, error));
+    EXPECT_TRUE(error);
+    EXPECT_EQ(publication::symlink_status(invalid, error).type(), std::filesystem::file_type::none);
+    EXPECT_TRUE(error);
+    EXPECT_EQ(publication::hard_link_count(invalid, error), static_cast<std::uintmax_t>(-1));
+    EXPECT_TRUE(error);
+    EXPECT_EQ(publication::DirectoryEntries(invalid, error), std::filesystem::directory_iterator{});
+    EXPECT_TRUE(error);
+    // Both conversion positions must refuse before inspecting or mutating a leaf.
+    for (const bool invalid_source : {false, true}) {
+        const auto& from = invalid_source ? invalid : original;
+        const auto& to = invalid_source ? original : invalid;
+        EXPECT_FALSE(publication::equivalent(from, to, error));
+        EXPECT_TRUE(error);
+        publication::create_hard_link(from, to, error);
+        EXPECT_TRUE(error);
+    }
+    EXPECT_THROW(publication::create_directories(invalid), std::filesystem::filesystem_error);
+    EXPECT_THROW(publication::DirectoryEntries(invalid), std::filesystem::filesystem_error);
+    EXPECT_FALSE(publication::create_directories(original / "child", error));
+    EXPECT_TRUE(error);
+    EXPECT_FALSE(publication::exists(save_dir.path() / "missing", error));
+    EXPECT_FALSE(error);
+    EXPECT_FALSE(publication::remove(save_dir.path() / "missing", error));
+    EXPECT_FALSE(error);
+    EXPECT_EQ(ReadFileBytes(original), "unchanged");
 }
 
 TEST(WorldSaveService, ConcurrentNoReplacePublicationHasExactlyOneWinner) {

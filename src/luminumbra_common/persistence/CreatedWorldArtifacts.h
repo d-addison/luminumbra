@@ -2,6 +2,7 @@
 
 #include "../core/FilesystemPath.h"
 #include "ExclusiveRename.h"
+#include "PublicationFilesystem.h"
 
 #include <algorithm>
 #include <array>
@@ -442,7 +443,7 @@ public:
         auto root = artifact_path(path);
         Artifact artifact{
             .path = std::move(root), .directory = true, .identity = {}, .retained = {}};
-        if (std::filesystem::exists(std::filesystem::symlink_status(artifact.path)))
+        if (PublicationFilesystem::exists(PublicationFilesystem::symlink_status(artifact.path)))
             throw std::runtime_error("Refusing to reuse an existing world save directory.");
         create_owned_directory(std::move(artifact));
     }
@@ -536,7 +537,8 @@ public:
             bound.m_artifacts[bound.m_count++] = std::move(parent.m_artifacts[0]);
             parent.m_count = 0;
         }
-        if (!validate(from) || std::filesystem::exists(std::filesystem::symlink_status(to.path)))
+        if (!validate(from) ||
+            PublicationFilesystem::exists(PublicationFilesystem::symlink_status(to.path)))
             throw std::runtime_error("Publication source or vacant destination changed.");
 #if defined(_WIN32)
         bound.publish_windows(from, to, stage);
@@ -590,7 +592,7 @@ public:
         validate_parents(source);
         validate_parents(target);
         if (!validate(source) || !source.identity || target.directory || target.identity ||
-            std::filesystem::exists(std::filesystem::symlink_status(target.path)))
+            PublicationFilesystem::exists(PublicationFilesystem::symlink_status(target.path)))
             throw std::runtime_error("Refusing to replace a world artifact destination.");
         target.retained = duplicate_file(source.retained.get());
 #if defined(_WIN32)
@@ -691,11 +693,12 @@ public:
                 continue;
             validate_parents(artifact);
             if (artifact.directory && !(m_borrowed_root && index == 0)) {
-                for (const auto& child : std::filesystem::directory_iterator(artifact.path)) {
-                    if (!tracked(child.path()) && child.path() != control_directory &&
-                        !admitted(child.path()))
+                for (const auto& child : PublicationFilesystem::DirectoryEntries(artifact.path)) {
+                    const auto child_path = PublicationFilesystem::EntryPath(artifact.path, child);
+                    if (!tracked(child_path) && child_path != control_directory &&
+                        !admitted(child_path))
                         throw std::runtime_error("Untracked world artifact: " +
-                                                 Filesystem::GenericUtf8PathString(child.path()));
+                                                 Filesystem::GenericUtf8PathString(child_path));
                 }
             }
         }
@@ -754,11 +757,13 @@ public:
                     continue;
                 validate_parents(artifact);
                 if (artifact.directory && !(m_borrowed_root && index == 0)) {
-                    for (const auto& child : std::filesystem::directory_iterator(artifact.path)) {
-                        if (!tracked(child.path()))
-                            throw std::runtime_error(
-                                "Untracked world artifact: " +
-                                Filesystem::GenericUtf8PathString(child.path()));
+                    for (const auto& child :
+                         PublicationFilesystem::DirectoryEntries(artifact.path)) {
+                        const auto child_path =
+                            PublicationFilesystem::EntryPath(artifact.path, child);
+                        if (!tracked(child_path))
+                            throw std::runtime_error("Untracked world artifact: " +
+                                                     Filesystem::GenericUtf8PathString(child_path));
                     }
                 }
             }
@@ -1390,11 +1395,11 @@ private:
     }
 
     static bool validate(const Artifact& artifact) {
-        const auto status = std::filesystem::symlink_status(artifact.path);
-        if (!std::filesystem::exists(status))
+        const auto status = PublicationFilesystem::symlink_status(artifact.path);
+        if (!PublicationFilesystem::exists(status))
             return false;
-        if (artifact.directory ? !std::filesystem::is_directory(status)
-                               : !std::filesystem::is_regular_file(status))
+        if (artifact.directory ? !PublicationFilesystem::is_directory(status)
+                               : !PublicationFilesystem::is_regular_file(status))
             throw std::runtime_error("World artifact changed type: " +
                                      Filesystem::GenericUtf8PathString(artifact.path));
         if (!artifact.identity || identity_at(artifact.path) != *artifact.identity)
@@ -1456,7 +1461,7 @@ private:
 
     Artifact vacant_artifact(const std::filesystem::path& path, bool directory) const {
         auto artifact = untracked_artifact(path, directory);
-        if (std::filesystem::exists(std::filesystem::symlink_status(artifact.path)))
+        if (PublicationFilesystem::exists(PublicationFilesystem::symlink_status(artifact.path)))
             throw std::runtime_error("Refusing to claim a world artifact: " +
                                      Filesystem::GenericUtf8PathString(artifact.path));
         return artifact;
