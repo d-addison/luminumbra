@@ -152,7 +152,8 @@ struct Plan {
 // Nonrepresentable int64 volume throws invalid_argument and discards pending work.
 // Accepted ticks are consumed even by Rollback; repeated/backward Begin refuses.
 // Begin costs O(P log P + P*1024 + D log N); Publish costs O(P*1024 + D log N).
-// Storage is O(P*1024 + D), never O(world).
+// Pending work adds O(W log(N + W) + A log N) publication time for W entries and A adoptions.
+// Storage is O(P*1024 + D + U), with U distinct pending owners bounded by kMaxRegions.
 class Transaction {
 public:
     Transaction() = default;
@@ -175,7 +176,8 @@ public:
     void FinishInterior(ChunkID id);
     // Mesh additions share the water commit; refusal retains the caller's existing IDs.
     void Publish(SHIELD_WorldSystem* shield = nullptr,
-                 std::unordered_set<ChunkID>* mesh_invalidations = nullptr);
+                 std::unordered_set<ChunkID>* mesh_invalidations = nullptr,
+                 std::span<const world::RegionWork> pending_work = {});
     void Rollback() noexcept;
     [[nodiscard]] bool pending() const noexcept {
         return m_ledger != nullptr;
