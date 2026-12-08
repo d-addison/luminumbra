@@ -638,8 +638,8 @@ void RenderPipeline::end_diagnostic_capture() {
 }
 
 bool RenderPipeline::diagnostic_capture_destination_available(
-    const std::filesystem::path& capture) const {
-    return DiagnosticCaptureDestinationAvailable(capture, m_capture_diagnostics);
+    const std::filesystem::path& capture, std::span<const std::filesystem::path> sidecars) const {
+    return DiagnosticCaptureDestinationAvailable(capture, m_capture_diagnostics, false, sidecars);
 }
 
 struct RenderPipeline::CaptureDestinationReservation::State {
@@ -650,7 +650,9 @@ struct RenderPipeline::CaptureDestinationReservation::State {
 };
 
 RenderPipeline::CaptureDestinationReservation::CaptureDestinationReservation(
-    const RenderPipeline& pipeline, const std::filesystem::path& capture)
+    const RenderPipeline& pipeline,
+    const std::filesystem::path& capture,
+    std::span<const std::filesystem::path> sidecars)
     : disabled_(!pipeline.capture_diagnostics_enabled()) {
     if (disabled_ || capture.empty() || capture.filename().empty()) {
         return;
@@ -673,7 +675,8 @@ RenderPipeline::CaptureDestinationReservation::CaptureDestinationReservation(
         // CREATE_NEW on Windows and exclusive fopen on POSIX; no payload write
         // can precede this reservation. Rollback removes only its bound identity.
         pending->journal.write_file(marker, "");
-        if (DiagnosticCaptureDestinationAvailable(capture, pipeline.m_capture_diagnostics, true)) {
+        if (DiagnosticCaptureDestinationAvailable(
+                capture, pipeline.m_capture_diagnostics, true, sidecars)) {
             state_ = std::move(pending);
         }
     } catch (const std::exception&) {
@@ -747,6 +750,16 @@ private:
     }
     Persistence::CreatedWorldArtifacts journal_;
 };
+
+// Removes the manifest this capture published under its destination reservation.
+// An absent manifest needs no cleanup; a failed removal has nothing further to
+// report beyond the refusal the caller already returns.
+void RetractPublishedCaptureManifest(const std::filesystem::path& capture) noexcept {
+    try {
+        std::error_code error;
+        (void)std::filesystem::remove(CaptureManifestPath(capture), error);
+    } catch (...) {}
+}
 } // namespace
 
 CaptureManifestInput RenderPipeline::diagnostic_capture_manifest() const {
@@ -796,8 +809,19 @@ bool RenderPipeline::capture_diagnostics(const std::filesystem::path& capture) {
     if (capture.empty() || capture.filename().empty()) {
         return false;
     }
+    // The caller published this capture's manifest before reaching here, and the
+    // rollback can only take ownership of an already published file. If taking
+    // it fails (descriptor exhaustion, an unreadable manifest), the destructor
+    // below never exists to retract it, so retract directly instead of leaving a
+    // complete manifest that has no diagnostics behind it.
+    std::optional<DiagnosticManifestRollback> manifest_rollback;
     try {
-        DiagnosticManifestRollback manifest_rollback(capture);
+        manifest_rollback.emplace(capture);
+    } catch (const std::exception&) {
+        RetractPublishedCaptureManifest(capture);
+        return false;
+    }
+    try {
         if (!diagnostic_capture_ready()) {
             return false;
         }
@@ -812,7 +836,7 @@ bool RenderPipeline::capture_diagnostics(const std::filesystem::path& capture) {
         const bool captured =
             m_diagnostic_capture->finish(capture, m_capture_diagnostics, frame, gbuffer());
         if (captured) {
-            manifest_rollback.preserve();
+            manifest_rollback->preserve();
             cleanup.retain();
         }
         return captured;

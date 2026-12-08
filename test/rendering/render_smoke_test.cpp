@@ -16060,6 +16060,91 @@ TEST(RenderSmokeTest, DiagnosticDestinationReservationExcludesOverlappingWriters
     EXPECT_TRUE(RenderPipeline::CaptureDestinationReservation(first, {}).acquired());
 }
 
+TEST(RenderSmokeTest, DiagnosticReservationRefusesCaptureSidecarsBeforeAnyWriter) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("diagnostic-sidecar-", ".ppm");
+    const auto capture = temporary.Path();
+    auto report = capture;
+    report.replace_extension(".json");
+    auto marker = CaptureManifestPath(capture);
+    marker += ".lck";
+    const auto sidecars = FrameScanCaptureSidecars(report);
+    RenderPipeline pipeline;
+    pipeline.set_capture_diagnostics({.enabled = true, .probe = std::nullopt});
+    EXPECT_TRUE(pipeline.diagnostic_capture_destination_available(capture, sidecars));
+    for (const auto& sidecar : sidecars) {
+        const std::string bytes = "existing evidence " + sidecar.filename().string();
+        {
+            std::ofstream file(sidecar, std::ios::binary);
+            file << bytes;
+        }
+        EXPECT_FALSE(pipeline.diagnostic_capture_destination_available(capture, sidecars))
+            << sidecar;
+        {
+            const RenderPipeline::CaptureDestinationReservation reservation(
+                pipeline, capture, sidecars);
+            EXPECT_FALSE(reservation.acquired()) << sidecar;
+        }
+        // The refusal leaves the sidecar byte-identical and retires its marker.
+        EXPECT_EQ(ReadTextFile(sidecar), bytes);
+        EXPECT_FALSE(fs::exists(marker));
+        // The unmodified reservation contract is unaffected by unrelated sidecars.
+        EXPECT_TRUE(RenderPipeline::CaptureDestinationReservation(pipeline, capture).acquired());
+        fs::remove(sidecar);
+        EXPECT_TRUE(
+            RenderPipeline::CaptureDestinationReservation(pipeline, capture, sidecars).acquired());
+    }
+    EXPECT_FALSE(fs::exists(capture));
+    EXPECT_FALSE(fs::exists(CaptureManifestPath(capture)));
+}
+
+TEST(RenderSmokeTest, DiagnosticRollbackAcquisitionFailureRetractsPublishedManifest) {
+#if defined(_WIN32)
+    GTEST_SKIP() << "requires a symbolic link that the rollback refuses to follow";
+#else
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("diagnostic-rollback-", ".ppm");
+    const auto capture = temporary.Path();
+    const auto manifest = CaptureManifestPath(capture);
+    auto preserved = manifest;
+    preserved += ".kept";
+    RenderPipeline pipeline;
+    pipeline.set_capture_diagnostics({.enabled = true, .probe = std::nullopt});
+    CaptureManifestInput input;
+    input.width = 2;
+    input.height = 2;
+    input.build_id.value = "capture-test";
+    input.asset_hash.unavailable = "test";
+    input.shader_hash.unavailable = "test";
+    input.world_hash.unavailable = "test";
+    const RenderPipeline::CaptureDestinationReservation reservation(pipeline, capture);
+    ASSERT_TRUE(reservation.acquired());
+    ASSERT_TRUE(WithCaptureManifest(capture, input, [&] {
+        std::ofstream image(capture);
+        image << "completed image";
+        return image.good();
+    }));
+    ASSERT_EQ(nlohmann::json::parse(ReadTextFile(manifest)).at("status"), "complete");
+    // The rollback cannot take ownership of a manifest it may not open without
+    // following links, standing in for any failure while acquiring its resources.
+    const auto complete_bytes = ReadTextFile(manifest);
+    fs::rename(manifest, preserved);
+    std::error_code link_error;
+    fs::create_symlink(preserved, manifest, link_error);
+    if (link_error) {
+        fs::rename(preserved, manifest);
+        GTEST_SKIP() << "symbolic links are unavailable";
+    }
+    EXPECT_FALSE(pipeline.capture_diagnostics(capture));
+    // No complete manifest may remain published without diagnostics behind it.
+    EXPECT_EQ(fs::symlink_status(manifest).type(), fs::file_type::not_found);
+    EXPECT_EQ(ReadTextFile(preserved), complete_bytes);
+    EXPECT_EQ(ReadTextFile(capture), "completed image");
+#endif
+}
+
 TEST(RenderSmokeTest, DiagnosticRefusalPrecedesManifestAndRetractsLateCompletion) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
