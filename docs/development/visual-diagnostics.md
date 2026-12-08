@@ -581,7 +581,9 @@ means zero participating fragments, blue-to-yellow bands mean 1..15, and cyan me
 >=16 (saturation, never an exact count). Authored/impostor coverage refuses the view;
 forward and sky remain explicitly unavailable. The live inspector reads one selected
 top-left render texel on request through its fixed 48-byte record; it does not freeze
-counts or infer coverage from final colour. The last requested count stays visible
+counts or infer coverage from final colour. An explicitly selected `overdraw` view takes
+precedence over the global wireframe toggle, so the toggle never swaps the count replay
+for a wireframe mask; a pending request is dropped when the inspector closes. The last requested count stays visible
 until the next inspection or invalidation. Registered source and hidden-GL fixtures
 cover 0..17 overlapping quads, saturation, unavailable producers, state restoration
 and unchanged production colour/depth; native execution remains pending.
