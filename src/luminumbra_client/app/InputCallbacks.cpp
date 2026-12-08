@@ -55,6 +55,13 @@ void InstallInputCallbacks(GLFWwindow* window) {
     glfwSetCursorEnterCallback(window, cursor_enter_callback);
 }
 
+void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::Rml_UIManager* uiManager) {
+    app.hud.codexOpen = false;
+    app.hud.photoModeUiShown = false;
+    if (uiManager)
+        uiManager->RequestLoadDocument("hud.rml");
+}
+
 void RefreshInputOwnership(GLFWwindow* window) {
     auto& b = CallbackBindings(window);
     auto& app = *b.app;
@@ -223,10 +230,7 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
                  (key == playerController->key(Luminumbra::Client::InputAction::ToggleCodex) ||
                   key == GLFW_KEY_ESCAPE)) {
             // Closing a gameplay screen belongs to that UI, without releasing gameplay actions.
-            app.hud.codexOpen = false;
-            app.hud.photoModeUiShown = false;
-            if (uiManager)
-                uiManager->RequestLoadDocument("hud.rml");
+            CloseCodexScreen(app, uiManager);
         } else if (uiManager)
             uiManager->KeyCallback(window, key, scancode, action, mods);
         RefreshInputOwnership(window);

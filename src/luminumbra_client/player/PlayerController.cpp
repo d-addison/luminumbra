@@ -80,6 +80,21 @@ void PlayerController::ClearQueuedLiveInput() {
     m_codexToggleRequested = false;
     m_apertureNudge = m_focusNudge = m_shutterSpeedNudge = m_isoNudge = m_todNudge = 0.0f;
     m_weatherCycle = 0;
+    m_gamepad = {};
+}
+
+void PlayerController::ApplyGamepadFrame(const Input::GamepadFrame& frame, float deltaTime) {
+    m_gamepad = frame;
+    for (std::size_t i = 0; i < kInputActionCount; ++i) {
+        if (!frame.pressed.test(i))
+            continue;
+        const auto pressed = static_cast<InputAction>(i);
+        ApplyInputEvent([pressed](InputAction a) { return a == pressed; }, GLFW_PRESS);
+    }
+    if (m_camera && deltaTime > 0.0f && (frame.look_x != 0.0f || frame.look_y != 0.0f)) {
+        m_camera->ProcessMouseMovement(frame.look_x * m_gamepadLookRate * deltaTime,
+                                       frame.look_y * m_gamepadLookRate * deltaTime);
+    }
 }
 
 void PlayerController::Update(float deltaTime) {
@@ -92,8 +107,9 @@ PlayerReplayInputFrame PlayerController::ReadLiveInputFrame() const {
     PlayerReplayInputFrame input{};
     const auto held = [&](InputAction action) {
         const int code = key(action);
-        return (!m_liveInputGate || m_liveInputGate(code)) &&
-               glfwGetKey(m_window, code) == GLFW_PRESS;
+        return m_gamepad.held.test(static_cast<std::size_t>(action)) ||
+               ((!m_liveInputGate || m_liveInputGate(code)) &&
+                glfwGetKey(m_window, code) == GLFW_PRESS);
     };
 
     glm::vec3 wishDir(0.0f);
@@ -122,6 +138,15 @@ PlayerReplayInputFrame PlayerController::ReadLiveInputFrame() const {
         }
     }
 
+    // The left stick adds an analog direction. Alone, it also scales walking speed by its
+    // deflection; any digital movement input keeps full speed.
+    const glm::vec3 stickWish = forward * m_gamepad.move_y + right * m_gamepad.move_x;
+    if (glm::length(stickWish) > 0.0f) {
+        if (glm::length(wishDir) == 0.0f)
+            input.moveScale = glm::min(glm::length(stickWish), 1.0f);
+        wishDir += stickWish;
+    }
+
     input.wishDirection = wishDir;
     input.jumpPressed = m_wantsToJump;
     input.crouchPressed = m_wantsToCrouch;
@@ -132,7 +157,7 @@ PlayerReplayInputFrame PlayerController::ReadLiveInputFrame() const {
 void PlayerController::ApplyReplayInput(float deltaTime, const PlayerReplayInputFrame& inputFrame) {
     glm::vec3 wishDir = inputFrame.wishDirection;
     if (glm::length(wishDir) > 0.0f) {
-        wishDir = glm::normalize(wishDir);
+        wishDir = glm::normalize(wishDir) * glm::clamp(inputFrame.moveScale, 0.0f, 1.0f);
     }
 
     if (m_mode == MovementMode::Walking) {
@@ -179,8 +204,13 @@ void PlayerController::UpdateCameraFromControllerPosition() {
 }
 
 void PlayerController::ProcessKeyInput(int key, int action) {
+    ApplyInputEvent([&](InputAction a) { return key == this->key(a); }, action);
+}
+
+void PlayerController::ApplyInputEvent(const std::function<bool(InputAction)>& matches,
+                                       int action) {
     // --- Global Controls (work in any mode) ---
-    if (key == this->key(InputAction::ToggleNoclip) && action == GLFW_PRESS) {
+    if (matches(InputAction::ToggleNoclip) && action == GLFW_PRESS) {
         if (m_mode == MovementMode::Walking) {
             m_mode = MovementMode::Noclip;
             // When entering noclip, the camera now leads.
@@ -215,56 +245,56 @@ void PlayerController::ProcessKeyInput(int key, int action) {
     // Toggle photo mode on/off; while active the shutter + lens nudges are armed.
     // None of these touch the physics body, the registry, or a tick — they only set
     // client-only flags the main loop reads after render.
-    if (key == this->key(InputAction::TogglePhotoMode) && action == GLFW_PRESS) {
+    if (matches(InputAction::TogglePhotoMode) && action == GLFW_PRESS) {
         m_photoModeActive = !m_photoModeActive;
         LUMINUMBRA_CORE_INFO(m_photoModeActive
                                  ? "Photo mode ON. [/] aperture, -/= focus, Enter to shutter."
                                  : "Photo mode OFF.");
     }
     // Codex screen toggle (client-only overlay): edge-triggered, consumed by the main loop.
-    if (key == this->key(InputAction::ToggleCodex) && action == GLFW_PRESS) {
+    if (matches(InputAction::ToggleCodex) && action == GLFW_PRESS) {
         m_codexToggleRequested = true;
     }
     if (m_photoModeActive) {
-        if (key == this->key(InputAction::Shutter) && action == GLFW_PRESS) {
+        if (matches(InputAction::Shutter) && action == GLFW_PRESS) {
             m_shutterRequested = true;
         }
         // Lens nudges fire on press AND repeat so holding ramps the value.
         const bool pressed = (action == GLFW_PRESS || action == GLFW_REPEAT);
-        if (pressed && key == this->key(InputAction::LensApertureUp))
+        if (pressed && matches(InputAction::LensApertureUp))
             m_apertureNudge += 0.3f;
-        if (pressed && key == this->key(InputAction::LensApertureDown))
+        if (pressed && matches(InputAction::LensApertureDown))
             m_apertureNudge -= 0.3f;
-        if (pressed && key == this->key(InputAction::LensFocusUp))
+        if (pressed && matches(InputAction::LensFocusUp))
             m_focusNudge += 0.25f;
-        if (pressed && key == this->key(InputAction::LensFocusDown))
+        if (pressed && matches(InputAction::LensFocusDown))
             m_focusNudge -= 0.25f;
         // Manual exposure: shutter speed + ISO in 1/3-stop steps.
-        if (pressed && key == this->key(InputAction::LensShutterUp))
+        if (pressed && matches(InputAction::LensShutterUp))
             m_shutterSpeedNudge += 0.333f;
-        if (pressed && key == this->key(InputAction::LensShutterDown))
+        if (pressed && matches(InputAction::LensShutterDown))
             m_shutterSpeedNudge -= 0.333f;
-        if (pressed && key == this->key(InputAction::LensIsoUp))
+        if (pressed && matches(InputAction::LensIsoUp))
             m_isoNudge += 0.333f;
-        if (pressed && key == this->key(InputAction::LensIsoDown))
+        if (pressed && matches(InputAction::LensIsoDown))
             m_isoNudge -= 0.333f;
         // photo-mode environment scrub. TOD ramps on press+repeat (smooth scrub);
         // weather cycles once per discrete PRESS (not repeat).
-        if (pressed && key == this->key(InputAction::PhotoTodBack))
+        if (pressed && matches(InputAction::PhotoTodBack))
             m_todNudge -= 0.02f;
-        if (pressed && key == this->key(InputAction::PhotoTodForward))
+        if (pressed && matches(InputAction::PhotoTodForward))
             m_todNudge += 0.02f;
-        if (action == GLFW_PRESS && key == this->key(InputAction::PhotoWeatherCycle))
+        if (action == GLFW_PRESS && matches(InputAction::PhotoWeatherCycle))
             ++m_weatherCycle;
     }
 
     // --- Mode-Specific Controls ---
     if (m_mode == MovementMode::Walking) {
         // These actions are events; they set a flag that is consumed in the Update loop.
-        if (key == this->key(InputAction::Jump) && action == GLFW_PRESS) {
+        if (matches(InputAction::Jump) && action == GLFW_PRESS) {
             m_wantsToJump = true;
         }
-        if (key == this->key(InputAction::Crouch) && action == GLFW_PRESS) {
+        if (matches(InputAction::Crouch) && action == GLFW_PRESS) {
             m_wantsToCrouch = true;
         }
     }
