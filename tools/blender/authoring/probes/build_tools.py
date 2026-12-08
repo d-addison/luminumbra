@@ -20,7 +20,7 @@ def main():
         result = subprocess.run([str(x) for x in command], cwd=ROOT, text=True, capture_output=True, timeout=180)
         receipt['commands'].append({'argv': [str(x) for x in command], 'returncode': result.returncode,
                                     'stdout': result.stdout, 'stderr': result.stderr})
-        output.write_text(json.dumps(receipt, indent=2))
+        output.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
         if result.returncode:
             raise RuntimeError(result.stdout + result.stderr)
         return result.stdout.strip()
@@ -50,7 +50,7 @@ def main():
     receipt['binaries'] = {str(path.relative_to(ROOT)): file_digest(path) for path in (install / 'bin').iterdir()}
     receipt['source_commit'] = PIN
     receipt['passed'] = True
-    output.write_text(json.dumps(receipt, indent=2))
+    output.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     print(json.dumps({'passed': True, 'receipt': str(output), 'binaries': receipt['binaries']}, indent=2))
 
 

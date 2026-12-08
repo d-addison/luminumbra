@@ -37,28 +37,28 @@ class RuntimeInstallContract(unittest.TestCase):
         for member in NOTICES:
             path = self.compiler_bin.parent / "share/licenses" / member
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("notice fixture: " + member)
+            path.write_text("notice fixture: " + member, encoding="utf-8")
         self.compiler.write_text(
             f"#!{sys.executable}\n"
             "import json,pathlib,sys\n"
-            "responses=json.loads(pathlib.Path(__file__).with_name('responses.json').read_text())\n"
+            "responses=json.loads(pathlib.Path(__file__).with_name('responses.json').read_text(encoding='utf-8'))\n"
             "name=sys.argv[1].removeprefix('-print-file-name=')\n"
             "print(responses[name])\n"
-            "sys.exit(responses.get('exit_code',0))\n")
+            "sys.exit(responses.get('exit_code',0))\n", encoding="utf-8")
         self.compiler.chmod(0o755)
 
     def configure(self, *, mingw=True, expected=0):
-        self.responses.write_text(json.dumps(self.files))
+        self.responses.write_text(json.dumps(self.files), encoding="utf-8")
         source = self.root / "source"
         source.mkdir()
-        (source / "marker.txt").write_text("unrelated install survives")
+        (source / "marker.txt").write_text("unrelated install survives", encoding="utf-8")
         (source / "CMakeLists.txt").write_text(
             "cmake_minimum_required(VERSION 3.24)\nproject(RuntimeInstallContract NONE)\n"
             f"set(MINGW {'TRUE' if mingw else 'FALSE'})\n"
             f"set(CMAKE_CXX_COMPILER [==[{self.compiler}]==])\n"
             f"include([==[{HELPER}]==])\n"
             "luminumbra_install_static_preview_mingw_runtime()\n"
-            "install(FILES marker.txt DESTINATION share COMPONENT StaticPreview)\n")
+            "install(FILES marker.txt DESTINATION share COMPONENT StaticPreview)\n", encoding="utf-8")
         result = subprocess.run([shutil.which("cmake"), "-S", str(source), "-B", str(self.root / "build")],
                                 cwd=self.root, capture_output=True, text=True, timeout=25)
         if expected == 0:

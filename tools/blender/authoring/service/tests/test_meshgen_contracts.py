@@ -70,7 +70,7 @@ def receipt_fixture():
 class Requests(unittest.TestCase):
     def test_packaged_overrides_schema_matches_python_partial_objects(self):
         schema = json.loads((Path(__file__).resolve().parents[1] / "luminumbra_author" /
-                             "schemas/meshgen.request.v1.schema.json").read_text())
+                             "schemas/meshgen.request.v1.schema.json").read_text(encoding="utf-8"))
         for overrides in ({"unknown": 1}, {"finish": {"decimate": {"unknown": 1}}},
                           {"backends": {"mock": {"unknown": 1}}}):
             value = {**request_fixture(), "overrides": overrides}
@@ -155,7 +155,7 @@ class Requests(unittest.TestCase):
 class CandidateEvidence(unittest.TestCase):
     def test_packaged_manifest_schema_matches_required_optional_and_closed_members(self):
         schema = json.loads((Path(__file__).resolve().parents[1] / "luminumbra_author" /
-                             "schemas/meshgen.candidate.v1.schema.json").read_text())
+                             "schemas/meshgen.candidate.v1.schema.json").read_text(encoding="utf-8"))
         value = {"schema": CANDIDATE, "members": {name: HASH for name in SEALED_REQUIRED}}
         for validator in (lambda v: validate_schema(v, schema), validate_manifest):
             validator(value)

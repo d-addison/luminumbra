@@ -352,8 +352,8 @@ class CaptureContract(unittest.TestCase):
             self.assertEqual(capture.read_json(args.output)["status"], "incomplete")
         args.output.unlink()
         record_path = self.root / "shard-1/qualification-shard.json"
-        record_path.write_text(json.dumps({**capture.read_json(record_path), "run_attempt": 1}))
-        (self.root / "shard-1/ctest.junit.xml").write_text("changed")
+        record_path.write_text(json.dumps({**capture.read_json(record_path), "run_attempt": 1}), encoding="utf-8")
+        (self.root / "shard-1/ctest.junit.xml").write_text("changed", encoding="utf-8")
         with patch.object(capture, "source_identity", return_value=self.asan_binding()), \
                 patch.dict(capture.os.environ, {"QUALIFICATION_PRODUCERS": '{"tests":"success"}'}), \
                 self.assertRaisesRegex(ValueError, "JUnit digest differs"):
