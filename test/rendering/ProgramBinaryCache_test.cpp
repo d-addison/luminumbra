@@ -11,11 +11,25 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+namespace Luminumbra::Rendering::ProgramBinaryCache::Detail {
+using RenameOperation = BOOL(WINAPI*)(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD);
+RenameOperation& CacheRenameOperation();
+} // namespace Luminumbra::Rendering::ProgramBinaryCache::Detail
+#else
 #include <sys/stat.h>
 #endif
 
@@ -232,6 +246,93 @@ TEST(ProgramBinaryCache, DirectoryPrecedenceEmptyValuesAndSwitch) {
         EXPECT_TRUE(Cache::CacheEnabled(value)) << value;
     }
 }
+
+#if defined(_WIN32)
+struct RenameProbeState {
+    DWORD extended_error = ERROR_INVALID_PARAMETER;
+    bool fail_legacy = false;
+    unsigned extended_calls = 0;
+    unsigned legacy_calls = 0;
+    HANDLE retained_handle = INVALID_HANDLE_VALUE;
+};
+
+RenameProbeState& RenameProbe() {
+    static RenameProbeState state;
+    return state;
+}
+
+BOOL WINAPI ProbeRename(HANDLE handle, FILE_INFO_BY_HANDLE_CLASS kind, LPVOID data, DWORD size) {
+    auto& state = RenameProbe();
+    if (kind == static_cast<FILE_INFO_BY_HANDLE_CLASS>(22)) {
+        ++state.extended_calls;
+        state.retained_handle = handle;
+        SetLastError(state.extended_error);
+        return FALSE;
+    }
+    ++state.legacy_calls;
+    EXPECT_EQ(kind, FileRenameInfo);
+    EXPECT_EQ(handle, state.retained_handle);
+    const auto* information = static_cast<const FILE_RENAME_INFO*>(data);
+    EXPECT_TRUE(information->ReplaceIfExists);
+    if (state.fail_legacy) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return SetFileInformationByHandle(handle, kind, data, size);
+}
+
+TEST_F(ProgramBinaryCacheFiles, UnsupportedExtendedRenameRetriesSameHandleAndReplacesExisting) {
+    const auto key = Cache::Sha256("legacy rename");
+    for (const auto error : {ERROR_INVALID_PARAMETER,
+                             ERROR_NOT_SUPPORTED,
+                             ERROR_INVALID_FUNCTION,
+                             ERROR_ACCESS_DENIED}) {
+        for (const bool existing : {false, true}) {
+            for (const bool fail_legacy : {false, true}) {
+                // Cover first publication and replacement with the same retained handle.
+                const auto old_bytes = Cache::EncodeEntry(key, 7, kPayload);
+                Cache::RemoveEntryFile(Cache::EntryPath(directory, key));
+                if (existing) {
+                    ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, old_bytes));
+                }
+                auto& state = RenameProbe();
+                state = {.extended_error = static_cast<DWORD>(error),
+                         .fail_legacy = fail_legacy,
+                         .extended_calls = 0,
+                         .legacy_calls = 0,
+                         .retained_handle = INVALID_HANDLE_VALUE};
+                struct RestoreRename {
+                    Cache::Detail::RenameOperation previous = Cache::Detail::CacheRenameOperation();
+                    ~RestoreRename() {
+                        Cache::Detail::CacheRenameOperation() = previous;
+                    }
+                };
+                const auto new_bytes = Cache::EncodeEntry(key, 9, kPayload);
+                const bool fallback = error != ERROR_ACCESS_DENIED;
+                bool published = false;
+                {
+                    const RestoreRename restore;
+                    Cache::Detail::CacheRenameOperation() = &ProbeRename;
+                    published = Cache::WriteEntryAtomically(directory, key, new_bytes);
+                }
+                EXPECT_EQ(published, fallback && !fail_legacy);
+                EXPECT_EQ(state.extended_calls, 1U);
+                EXPECT_EQ(state.legacy_calls, fallback ? 1U : 0U);
+                std::vector<std::uint8_t> actual;
+                ASSERT_EQ(Cache::ReadEntryFile(Cache::EntryPath(directory, key), actual),
+                          published || existing ? Cache::ReadStatus::Ok
+                                                : Cache::ReadStatus::Missing);
+                if (published || existing) {
+                    EXPECT_EQ(actual, published ? new_bytes : old_bytes);
+                }
+                EXPECT_EQ(
+                    std::distance(fs::directory_iterator(directory), fs::directory_iterator()),
+                    published || existing ? 1 : 0);
+            }
+        }
+    }
+}
+#endif
 
 TEST_F(ProgramBinaryCacheFiles, AtomicWriteCreatesOverwritesAndLeavesNoTemporaryFiles) {
     const auto key = Cache::Sha256("key");

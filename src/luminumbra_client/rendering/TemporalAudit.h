@@ -176,7 +176,8 @@ public:
     // A failed publication leaves no newly published complete manifest.
     bool publishCompletionManifest(const std::filesystem::path& path);
     [[nodiscard]] std::string_view refusal() const {
-        return refusal_;
+        return static_publication_refusal_ ? std::string_view("publish failed")
+                                           : std::string_view(refusal_);
     }
     [[nodiscard]] bool complete() const {
         return stage_ == TemporalSequenceAction::Complete;
@@ -205,6 +206,7 @@ private:
     std::optional<TemporalSequenceStep> pending_;
     // Owned: refusals may be built at runtime (publication failures carry their exception text).
     std::string refusal_;
+    bool static_publication_refusal_ = false;
     std::uint64_t current_tick_ = 0;
     std::uint64_t phase_60_ = 0; // elapsed tick numerator; denominator is 60
     std::uint64_t next_phase_60_ = 0;
