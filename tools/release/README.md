@@ -46,8 +46,12 @@ are refused. The root check uses Git's worktree status and relative prefix, so
 MSYS Git and native Windows Python need not share an absolute path spelling.
 This is not the source-release path: Git text normalization and export attributes
 can make checkout files differ from the archive. The binary package jobs retain
-their staged-directory inventory; exact binary archive membership is outside
-the source validation gate.
+their staged-directory inventory and pass `--package-file` with the released archive.
+This adds the archive basename and SHA-256 to the SPDX package. Binary validation uses
+`validate_sbom.py SBOM --package PACKAGE --package-name NAME --package-version VERSION`:
+it checks canonical JSON, the pinned schema, inventory semantics, a non-empty inventory,
+the caller's expected name and version, and exactly one package SHA-256 matching the
+downloaded archive. Exact binary archive membership is outside this validation gate.
 
 The validator combines the [pinned official schema](spdx/README.md) with checks
 for this tool's single-package profile: timestamps, SHA-1/SHA-256, unique IDs and
@@ -360,7 +364,12 @@ a checksum mismatch, an entry that is not a
 release asset, a package that `validate_package.py` refuses, or a missing or foreign
 provenance attestation is a FAIL, never a skip. Each package also needs a verified SPDX
 SBOM attestation, and its attested predicate must equal the downloaded SPDX sidecar, so a
-replaced sidecar with a rewritten checksum file fails. Pass `--verdicts DIR` with the native
+replaced sidecar with a rewritten checksum file fails. The per-platform
+`binary-linux-sbom-validation` and `binary-windows-sbom-validation` checks validate
+each sidecar's schema and semantics, require the corresponding `luminumbra-linux` or
+`luminumbra-windows` package name and the tag version, and bind its package filename
+and SHA-256 to the downloaded package. Missing package or SPDX assets fail these checks.
+Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
 
 Before a package is attested or uploaded, each binary job in `release.yml` runs
