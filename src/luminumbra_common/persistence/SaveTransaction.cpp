@@ -65,9 +65,10 @@ constexpr bool kNeedsFileReceipts = false;
 
 // File timestamps come from a coarse kernel clock: two writes inside one tick can leave
 // identical change times. A digest recorded for a file whose stamp is not older than this
-// window (or lies in the future) cannot be bound to the file by its version, because a later
-// same-size write with a restored mtime could keep the version unchanged. Such digests are
-// never kept; commit re-reads the file instead. Wider than any supported timestamp granularity.
+// window at transaction construction (or lies in the future) cannot be bound to the file by
+// its version: a later same-size write with a restored mtime could keep the version unchanged.
+// Such digests are never kept; commit re-reads the file instead. The window is wider than
+// any supported timestamp granularity.
 constexpr std::int64_t kWrittenDigestRacyWindowNs = 2'000'000'000;
 
 std::atomic<std::int64_t>& WrittenDigestClockOffsetNs() {
@@ -3388,6 +3389,7 @@ SaveTransaction::SaveTransaction(std::filesystem::path save_dir,
     , m_tick(tick)
     , m_anchors(std::move(anchors))
     , m_digest_fn(digest_fn)
+    , m_digest_validation_started_at_ns(WrittenDigestNowNs())
     , m_artifacts(artifacts) {
     if (ActiveTransaction() == nullptr) {
         ActiveTransaction() = this;
@@ -4332,8 +4334,8 @@ void SaveTransaction::defer_until_commit(std::function<void()> action) {
 }
 
 namespace detail {
-// Test seam (declared only in the test support header): shifts the clock that dates a
-// recorded digest, so racy and settled files are reproduced on any filesystem.
+// Test seam (declared only in the test support header): shifts the digest clock,
+// so racy and settled files are reproduced on any filesystem.
 void set_written_digest_clock_offset_for_testing(std::int64_t nanoseconds) {
     WrittenDigestClockOffsetNs().store(nanoseconds, std::memory_order_release);
 }
@@ -4349,7 +4351,12 @@ void SaveTransaction::remember_written_digest(const fs::path& destination,
         !m_protected.contains(relative))
         return;
     // A newer write supersedes any earlier record, trusted or not.
-    if (WrittenDigestIsRacy(version, WrittenDigestNowNs()))
+    // Construction precedes every admitted byte validation/write. Sampling here instead
+    // would let a pause after validation age a same-tick overwrite into a settled version.
+    // A later sample may only tighten admission, including when the clock moves backward.
+    const auto validation_started_at =
+        std::min(m_digest_validation_started_at_ns, WrittenDigestNowNs());
+    if (WrittenDigestIsRacy(version, validation_started_at))
         m_written_digests.erase(relative);
     else
         m_written_digests.insert_or_assign(relative, WrittenDigest{digest, version});

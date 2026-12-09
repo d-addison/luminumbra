@@ -252,9 +252,9 @@ public:
                                   std::vector<std::string>* errors);
     // A writer may supply a digest of its admitted output, bound to the installed native
     // version. Commit reuses it only for the standard member validator and an unchanged file.
-    // A version whose timestamps are not safely older than the moment of recording (the coarse
-    // timestamp clock cannot tell a later same-tick write apart) is not remembered, so commit
-    // re-reads and re-hashes that file.
+    // A version whose timestamps are not safely older than transaction construction (before
+    // any byte validation or write) is not remembered: the coarse timestamp clock cannot tell
+    // a later same-tick write apart. Commit re-reads and re-hashes that file.
     void remember_written_digest(const std::filesystem::path& destination,
                                  const MemberDigest& digest,
                                  const std::array<std::uint64_t, 8>& version);
@@ -342,6 +342,7 @@ private:
     std::uint64_t m_tick = 0;
     std::vector<std::array<float, 3>> m_anchors;
     MemberDigestFn m_digest_fn = nullptr;
+    const std::int64_t m_digest_validation_started_at_ns;
     CreatedWorldArtifacts* m_artifacts = nullptr;
     State m_state = State::Idle;
     SnapshotIndex m_previous;
