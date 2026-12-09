@@ -413,6 +413,49 @@ def synthetic_capture(directory):
 
 
 class FarBudgetTests(unittest.TestCase):
+    def test_verified_low_content_hash_is_not_a_placeholder(self):
+        for identity in ('0', '1', str(2**32 - 1), str(2**32), str(2**64 - 1)):
+            matrix = budget.load_matrix()
+            matrix['worlds'][0]['content_identity'] = identity
+            with self.subTest(identity=identity):
+                budget.validate_matrix(matrix)
+                with tempfile.TemporaryDirectory() as directory:
+                    data, matrix, cell, world, script = synthetic_capture(Path(directory))
+                    original = world['content_identity']
+                    world['content_identity'] = identity
+                    data['workload']['content_identity'] = identity
+                    text = data['workload']['script'].replace(
+                        'content_identity ' + original, 'content_identity ' + identity)
+                    data['workload']['script'] = text
+                    script.write_text(text, encoding='utf-8')
+                    self.assertEqual(budget.evaluate(data, matrix, cell, world, script)['state'],
+                                     'complete')
+
+    def test_unknown_content_identity_remains_incomplete_with_legacy_script_pin(self):
+        for key in ('content_identity', 'preset_identity'):
+            with self.subTest(key=key):
+                matrix = budget.load_matrix()
+                world = matrix['worlds'][1]
+                world[key] = None
+                cell = next(c for c in budget.cells(matrix)
+                            if c['world'] == world['id'] and c['workload'] == 'traversal')
+                reasons = budget.dependencies(world, cell)
+                self.assertIn('native preset/content identity unavailable', reasons)
+                # An absent identity never relaxes the remaining known bindings.
+                world['seed'] = 1
+                with self.assertRaisesRegex(ValueError, 'traversal fixture differs: seed'):
+                    budget.dependencies(world, cell)
+
+    def test_independently_sampled_memory_peak_may_lag_current_total(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, matrix, cell, world, script = synthetic_capture(Path(directory))
+            for phase_row in (0, -1):
+                for peak in (0, 1):
+                    with self.subTest(row=phase_row, peak=peak):
+                        data['far_budget']['frames'][phase_row]['tiers'][0]['memory']['peak_bytes'] = peak
+                        self.assertEqual(budget.evaluate(data, matrix, cell, world, script)['state'],
+                                         'complete')
+
     def test_matrix_requires_every_world_profile_display(self):
         matrix = budget.load_matrix()
         cells = budget.cells(matrix)
@@ -444,7 +487,7 @@ class FarBudgetTests(unittest.TestCase):
         matrix = budget.load_matrix()
         placeholders = set()
         for world in matrix['worlds']:
-            if world['content_identity'] is not None and int(world['content_identity']) < 2**32:
+            if world['blocked_by'] is not None and world['id'] in ('mountains', 'cave-dense'):
                 placeholders.add(world['id'])
                 self.assertIsNotNone(world['blocked_by'], world['id'])
                 self.assertIn('content identity unverified', world['blocked_by'])
@@ -455,19 +498,20 @@ class FarBudgetTests(unittest.TestCase):
                 with self.subTest(cell=cell['id']):
                     self.assertTrue(budget.dependencies(world, cell))
 
-    def test_matrix_refuses_unblocked_placeholder_content_identity(self):
+    def test_matrix_keeps_legacy_placeholder_pins_blocked(self):
         matrix = budget.load_matrix()
         for world_id in ('mountains', 'cave-dense'):
             broken = copy.deepcopy(matrix)
             world = next(w for w in broken['worlds'] if w['id'] == world_id)
             self.assertEqual(world['content_identity'], '1')
+            # Explicit dependency metadata keeps unverified pins blocked.
+            budget.validate_matrix(broken)
+            cell = next(c for c in budget.cells(broken) if c['world'] == world_id)
+            self.assertIn(world['blocked_by'], budget.dependencies(world, cell))
+            # Clearing the explicit blocker accepts a verified low numeric pin.
             world['blocked_by'] = None
-            with self.subTest(world=world_id), self.assertRaisesRegex(ValueError, 'placeholder'):
-                budget.validate_matrix(broken)
-            world['blocked_by'] = 'issue #1877 native content identity unverified'
             budget.validate_matrix(broken)
             world['content_identity'] = '14922126372934891479'
-            world['blocked_by'] = None
             with self.subTest(world=world_id, real=True):
                 budget.validate_matrix(broken)
 
@@ -611,7 +655,7 @@ class FarBudgetTests(unittest.TestCase):
                 lambda d: d['workload'].update(seed=1), lambda d: d.pop('far_world'),
                 lambda d: d.pop('far_budget'), lambda d: d['frame_samples'].pop(),
                 lambda d: d['far_budget']['frames'][0]['tiers'][0]['memory'].update(total_bytes=99),
-                lambda d: d['far_budget']['frames'][0]['tiers'][0]['memory'].update(peak_bytes=1)]
+                lambda d: d['far_budget']['frames'][0]['tiers'][0]['memory'].update(peak_bytes=-1)]
             for mutate in mutations:
                 broken = copy.deepcopy(data)
                 mutate(broken)

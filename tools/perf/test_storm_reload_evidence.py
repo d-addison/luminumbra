@@ -37,7 +37,89 @@ class StormReloadEvidenceContract(unittest.TestCase):
 
     def cli(self, *arguments):
         return subprocess.run([sys.executable, "-I", "-B", str(MODULE_PATH), *map(str, arguments)],
-                              capture_output=True, text=True, check=False)
+                              capture_output=True, text=True, encoding="utf-8", check=False)
+
+    def test_continuation_accepts_distinct_float_bits_within_each_bound(self):
+        for key in evidence.FLOAT_FIELDS:
+            with self.subTest(key=key):
+                loaded = copy.deepcopy(self.loaded)
+                pair = loaded['captures']['after_resume']['storms'][0][key]
+                pair['bits'] += 1
+                pair['value'] = struct.unpack('<f', struct.pack('<I', pair['bits']))[0]
+                self.assertEqual(evidence.validate(self.saved, loaded), [])
+                pair['value'] += 1
+                self.assertEqual(checks(evidence.validate(self.saved, loaded)), ['resume_diverged'])
+                # A self-consistent binary32 pair outside the bound also fails.
+                encoded = struct.pack('<f', pair['value'])
+                pair['bits'] = struct.unpack('<I', encoded)[0]
+                pair['value'] = struct.unpack('<f', encoded)[0]
+                self.assertEqual(checks(evidence.validate(self.saved, loaded)), ['resume_diverged'])
+                loaded = copy.deepcopy(self.loaded)
+                pair = loaded['captures']['at_load']['storms'][0][key]
+                pair['bits'] += 1
+                pair['value'] = struct.unpack('<f', struct.pack('<I', pair['bits']))[0]
+                self.assertIn('storm_state_changed', checks(evidence.validate(self.saved, loaded)))
+                loaded = copy.deepcopy(self.loaded)
+                pair = loaded['captures']['after_resume']['storms'][0][key]
+                pair['bits'] += 1
+                pair['value'] = struct.unpack('<f', struct.pack('<I', pair['bits']))[0]
+                self.assertEqual(checks(evidence.validate(self.saved, loaded,
+                    {name: 0 for name in ('position', 'velocity', 'intensity')})),
+                    ['resume_diverged'])
+
+    def test_continuation_probe_positions_use_position_tolerance(self):
+        for delta, accepted in ((0.025, True), (0.05, True), (0.051, False)):
+            for axis in range(3):
+                with self.subTest(delta=delta, axis=axis):
+                    saved = copy.deepcopy(self.saved)
+                    loaded = copy.deepcopy(self.loaded)
+                    # Start at zero so the exact boundary is not rounded up by
+                    # addition to a much larger coordinate.
+                    saved['captures']['after_continuation']['probes'][0]['position'][axis] = 0
+                    loaded['captures']['after_resume']['probes'][0]['position'][axis] = 0
+                    loaded['captures']['after_resume']['probes'][0]['position'][axis] += delta
+                    self.assertEqual(checks(evidence.validate(saved, loaded)),
+                                     [] if accepted else ['resume_diverged'])
+                    loaded['captures']['at_load']['probes'][0]['position'][axis] += delta
+                    self.assertIn('probe_changed', checks(evidence.validate(self.saved, loaded)))
+
+    def test_continuation_strike_float_tolerances_keep_identity_exact(self):
+        strike = dict(owner=[0, 0], strike_tick=123, storm_salt=1, active_age=1,
+                      **{key: dict(bits=0x3f000000, value=0.5)
+                         for key in ('world_x', 'world_z', 'magnitude')})
+        for artifact, name in ((self.saved, 'after_continuation'), (self.loaded, 'after_resume')):
+            artifact['captures'][name]['strikes'] = [copy.deepcopy(strike)]
+        for key in ('world_x', 'world_z', 'magnitude'):
+            with self.subTest(key=key):
+                loaded = copy.deepcopy(self.loaded)
+                pair = loaded['captures']['after_resume']['strikes'][0][key]
+                pair['bits'] += 1
+                pair['value'] = struct.unpack('<f', struct.pack('<I', pair['bits']))[0]
+                self.assertEqual(evidence.validate(self.saved, loaded), [])
+                self.assertEqual(checks(evidence.validate(self.saved, loaded,
+                    {'position': 0, 'intensity': 0})), ['resume_diverged'])
+                pair['value'] += 1
+                self.assertEqual(checks(evidence.validate(self.saved, loaded)), ['resume_diverged'])
+                encoded = struct.pack('<f', pair['value'])
+                pair['bits'] = struct.unpack('<I', encoded)[0]
+                pair['value'] = struct.unpack('<f', encoded)[0]
+                self.assertEqual(checks(evidence.validate(self.saved, loaded)), ['resume_diverged'])
+                # Persisted strikes retain the exact load contract.
+                saved = copy.deepcopy(self.saved)
+                loaded = copy.deepcopy(self.loaded)
+                saved['captures']['at_save']['strikes'] = [copy.deepcopy(strike)]
+                loaded['captures']['at_load']['strikes'] = [copy.deepcopy(strike)]
+                pair = loaded['captures']['at_load']['strikes'][0][key]
+                pair['bits'] += 1
+                pair['value'] = struct.unpack('<f', struct.pack('<I', pair['bits']))[0]
+                self.assertIn('strike_changed', checks(evidence.validate(saved, loaded)))
+        for key in ('owner', 'strike_tick', 'storm_salt', 'active_age'):
+            loaded = copy.deepcopy(self.loaded)
+            loaded['captures']['after_resume']['strikes'][0][key] = [1, 0] if key == 'owner' else 2
+            self.assertEqual(checks(evidence.validate(self.saved, loaded)), ['resume_diverged'])
+        self.loaded['captures']['after_resume']['strikes'] = []
+        self.assertEqual(checks(evidence.validate(self.saved, self.loaded)), ['resume_diverged'])
+
 
     def test_correct_pair_and_required_keys(self):
         self.assertNotEqual(self.saved["captures"]["at_save"]["world_id"],

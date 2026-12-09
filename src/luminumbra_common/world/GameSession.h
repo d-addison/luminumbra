@@ -688,8 +688,6 @@ public:
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
-    // Scenario/test-only clock priming; authority changes only when explicitly called.
-    bool PrimeRegionalStormEpochForScenario(RegionKey owner, std::uint64_t epoch);
     // Const diagnostic of the persisted ambient sampling position.
     [[nodiscard]] const Vec3& GetAmbientFieldAnchor() const {
         return m_ambientFieldAnchor;
