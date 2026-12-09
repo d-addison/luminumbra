@@ -28,6 +28,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_release as verifier  # noqa: E402
 import resolve_release_target as resolver  # noqa: E402
+import generate_sbom as generator  # noqa: E402
+import validate_sbom as sbom_validator  # noqa: E402
 
 
 REPO = "example-owner/example-repo"
@@ -50,11 +52,47 @@ WINDOWS_SUMS = "SHA256SUMS-windows"
 PLATFORM_PACKAGES = {"linux": LINUX_PACKAGE, "windows": WINDOWS_PACKAGE}
 PLATFORM_SPDX = {"linux": LINUX_SPDX, "windows": WINDOWS_SPDX}
 PLATFORM_SUMS = {"linux": LINUX_SUMS, "windows": WINDOWS_SUMS}
-CHECK_COUNT = 25
+CHECK_COUNT = 27
 SIGNER = f"https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/{TAG}"
 SLSA_PRED = verifier.SLSA_PREDICATE
 SIGNER_CHECKS = ("attestation-provenance-archive", "attestation-provenance-spdx",
                  "attestation-provenance-sha256sums", "attestation-sbom")
+
+# Recorded generate_sbom.py --root output, with identity adapted below for each platform/tag.
+BINARY_SPDX_FIXTURE = {
+    "SPDXID": "SPDXRef-DOCUMENT", "spdxVersion": "SPDX-2.3", "dataLicense": "CC0-1.0",
+    "name": "luminumbra-linux-9.9.9",
+    "creationInfo": {"comment": "Creation timestamp is the generation wall clock in UTC.",
+                     "created": "2026-09-07T12:34:56Z",
+                     "creators": ["Tool: luminumbra-generate-sbom-2"]},
+    "comment": "File inventory of the supplied package bytes. No dependency resolution or "
+               "per-file license audit was performed. MIT is the project's declared license; "
+               "bundled third-party files retain their own licenses.",
+    "packages": [{"SPDXID": "SPDXRef-Package", "name": "luminumbra-linux", "versionInfo": VERSION,
+                  "downloadLocation": "NOASSERTION", "filesAnalyzed": True,
+                  "licenseConcluded": "NOASSERTION", "licenseDeclared": "MIT",
+                  "licenseInfoFromFiles": ["NOASSERTION"], "copyrightText": "NOASSERTION",
+                  "packageVerificationCode": {
+                      "packageVerificationCodeValue": "32917fa7bc70d2855d246a4f5ce81f95e5fad291"}}],
+    "files": [{"SPDXID": "SPDXRef-File-1", "fileName": "./bin/luminumbra_server_app",
+               "checksums": [{"algorithm": "SHA1", "checksumValue": "24b2c127158791df872bbfcb5f71c34ae2c8799b"},
+                             {"algorithm": "SHA256", "checksumValue":
+                              "a6c12f479dd1b4cc225f316ec635cdda0abcb8bbdd7b115acd4b43b6771235e2"}],
+               "copyrightText": "NOASSERTION", "licenseConcluded": "NOASSERTION",
+               "licenseInfoInFiles": ["NOASSERTION"]}],
+    "relationships": [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
+                       "relatedSpdxElement": "SPDXRef-Package"},
+                      {"spdxElementId": "SPDXRef-Package", "relationshipType": "CONTAINS",
+                       "relatedSpdxElement": "SPDXRef-File-1"}],
+}
+
+
+def binary_spdx_document(platform, version):
+    document = copy.deepcopy(BINARY_SPDX_FIXTURE)
+    document["name"] = f"luminumbra-{platform}-{version}"
+    document["packages"][0].update(name=f"luminumbra-{platform}", versionInfo=version)
+    document["documentNamespace"] = generator.document_namespace(document)
+    return document
 
 
 def certificate(signer: str = SIGNER, source: str = COMMIT, build: str = COMMIT) -> dict:
@@ -102,9 +140,9 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
     sums = (f"{hashlib.sha256(archive).hexdigest()}  {archive_name}\n"
             f"{hashlib.sha256(spdx).hexdigest()}  {spdx_name}\n").encode("utf-8")
     linux_package, windows_package = b"linux package bytes", b"windows package bytes"
-    linux_doc, windows_doc = {"name": "luminumbra-linux"}, {"name": "luminumbra-windows"}
-    linux_spdx = (json.dumps(linux_doc) + "\n").encode("utf-8")
-    windows_spdx = (json.dumps(windows_doc) + "\n").encode("utf-8")
+    linux_doc, windows_doc = (binary_spdx_document(platform, version) for platform in ("linux", "windows"))
+    linux_spdx = generator.canonical_text(linux_doc).encode("utf-8")
+    windows_spdx = generator.canonical_text(windows_doc).encode("utf-8")
     # Both platform manifests cover the package and its SPDX sidecar.
     linux_sums = (f"{hashlib.sha256(linux_package).hexdigest()}  {LINUX_PACKAGE}\n"
                   f"{hashlib.sha256(linux_spdx).hexdigest()}  {LINUX_SPDX}\n").encode("utf-8")
@@ -113,6 +151,12 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
 
     def attestation(predicate_type: str, predicate: object) -> str:
         return attestation_json(predicate_type, predicate, cert)
+
+    def binary_attestation(predicate, package, data):
+        results = json.loads(attestation(verifier.SPDX_PREDICATE, predicate))
+        results[0]["verificationResult"]["statement"]["subject"] = [
+            {"name": package, "digest": {"sha256": hashlib.sha256(data).hexdigest()}}]
+        return json.dumps(results)
 
     return {
         "record": json.dumps({
@@ -143,8 +187,10 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
             (archive_name, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, spdx_doc)),
             (LINUX_PACKAGE, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
             (WINDOWS_PACKAGE, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
-            (LINUX_PACKAGE, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, linux_doc)),
-            (WINDOWS_PACKAGE, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, windows_doc)),
+            (LINUX_PACKAGE, verifier.SPDX_PREDICATE): (
+                0, binary_attestation(linux_doc, LINUX_PACKAGE, linux_package)),
+            (WINDOWS_PACKAGE, verifier.SPDX_PREDICATE): (
+                0, binary_attestation(windows_doc, WINDOWS_PACKAGE, windows_package)),
         },
     }
 
@@ -268,6 +314,16 @@ class FakeRunner(verifier.Runner):
             return rc, body, "" if rc == 0 else "verification failed"
         if len(argv) > 1 and Path(argv[1]).name in ("validate_package.py", "validate_sbom.py"):
             key = Path(argv[1]).name
+            if key == "validate_sbom.py" and "--binary" in argv:
+                if Path(argv[2]).name in self.s["validators"]:
+                    return self.s["validators"][Path(argv[2]).name]
+                # Exercise the real CLI and identity/semantics checks offline. The official
+                # schema has its own dependency-bearing suite; this suite remains stdlib-only.
+                output, error = io.StringIO(), io.StringIO()
+                with mock.patch.object(sbom_validator, "validate_schema"), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                    rc = sbom_validator.main(argv[2:])
+                return rc, output.getvalue(), error.getvalue()
             if key == "validate_package.py" and Path(argv[2]).name in self.s["validators"]:
                 return self.s["validators"][Path(argv[2]).name]
             return self.s["validators"].get(key, (0, "ok", ""))
@@ -364,7 +420,7 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertFailed(results, "download-assets")
         for platform in PLATFORM_PACKAGES:
             for check in ("checksum", "package-validation", "attestation", "sbom-attestation",
-                          "sbom-predicate-matches-spdx"):
+                          "sbom-predicate-matches-spdx", "sbom-validation"):
                 self.assertFailed(results, f"binary-{platform}-{check}")
 
     def test_source_only_accepts_exact_source_assets(self):
@@ -505,7 +561,8 @@ class VerifyReleaseTests(unittest.TestCase):
         args = verifier.parse_args(["--repo", REPO, "--tag", "v1.2.3", "--expected-commit", COMMIT,
                                     "--out", str(self.out)])
         plan = verifier.plan_commands(args)
-        planned = [cmd for cmd in plan if len(cmd) > 1 and Path(cmd[1]).name == "validate_sbom.py"]
+        planned = [cmd for cmd in plan if len(cmd) > 1 and Path(cmd[1]).name == "validate_sbom.py"
+                   and "--binary" not in cmd]
         self.assertEqual(len(planned), 1)
         self.assertEqual(planned[0][planned[0].index("--package-version") + 1], "1.2.3")
 
@@ -974,6 +1031,111 @@ class VerifyReleaseTests(unittest.TestCase):
                         scenario["assets"][PLATFORM_SPDX[platform]]), other))
                 self.assertFailed(self.run_with(scenario), f"binary-{platform}-sbom-attestation")
 
+    def replace_binary_document(self, scenario, platform, document):
+        package, spdx, sums = (PLATFORM_PACKAGES[platform], PLATFORM_SPDX[platform], PLATFORM_SUMS[platform])
+        payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        scenario["assets"][spdx] = payload
+        scenario["assets"][sums] = (
+            f"{hashlib.sha256(scenario['assets'][package]).hexdigest()}  {package}\n"
+            f"{hashlib.sha256(payload).hexdigest()}  {spdx}\n").encode("utf-8")
+        results = json.loads(scenario["attest"][(package, verifier.SPDX_PREDICATE)][1])
+        results[0]["verificationResult"]["statement"]["predicate"] = document
+        scenario["attest"][(package, verifier.SPDX_PREDICATE)] = (0, json.dumps(results))
+
+    def test_binary_sbom_wrong_identity_or_schema_is_refused_even_when_attested(self):
+        for platform in PLATFORM_PACKAGES:
+            for defect in ("version", "name", "schema", "empty packages", "missing creation", "file digest",
+                           "package checksum", "empty package checksums", "unknown package algorithm"):
+                with self.subTest(platform=platform, defect=defect):
+                    scenario = copy.deepcopy(self.scenario)
+                    document = json.loads(scenario["assets"][PLATFORM_SPDX[platform]])
+                    if defect in ("version", "name"):
+                        field = "versionInfo" if defect == "version" else "name"
+                        document["packages"][0][field] = "wrong"
+                        package = document["packages"][0]
+                        document["name"] = f"{package['name']}-{package['versionInfo']}"
+                    elif defect == "schema":
+                        document["spdxVersion"] = "SPDX-2.2"
+                    elif defect == "empty packages":
+                        document["packages"] = []
+                    elif defect == "missing creation":
+                        del document["creationInfo"]
+                    elif defect in ("package checksum", "empty package checksums", "unknown package algorithm"):
+                        document["packages"][0]["checksums"] = (
+                            [] if defect == "empty package checksums" else
+                            [{"algorithm": "SHA1" if defect == "unknown package algorithm" else "SHA256",
+                              "checksumValue": "0" * (40 if defect == "unknown package algorithm" else 64)}])
+                    else:
+                        document["files"][0]["checksums"][1]["checksumValue"] = "invalid"
+                    document["documentNamespace"] = generator.document_namespace(document)
+                    self.replace_binary_document(scenario, platform, document)
+                    results = self.run_with(scenario)
+                    self.assertEqual(results[f"binary-{platform}-checksum"].status, "PASS")
+                    self.assertEqual(results[f"binary-{platform}-sbom-predicate-matches-spdx"].status, "PASS")
+                    self.assertFailed(results, f"binary-{platform}-sbom-validation")
+
+    def test_binary_sbom_attestation_binds_package_checksum_and_predicate_type(self):
+        for platform, package in PLATFORM_PACKAGES.items():
+            for defect in ("wrong digest", "missing subject", "empty subjects", "wrong algorithm",
+                           "partial subject", "wrong type", "second result", "wrong subjects shape",
+                           "wrong digest shape", "missing digest"):
+                with self.subTest(platform=platform, defect=defect):
+                    scenario = copy.deepcopy(self.scenario)
+                    results = json.loads(scenario["attest"][(package, verifier.SPDX_PREDICATE)][1])
+                    statement = results[0]["verificationResult"]["statement"]
+                    if defect == "wrong digest":
+                        statement["subject"][0]["digest"]["sha256"] = "0" * 64
+                    elif defect == "missing subject":
+                        del statement["subject"]
+                    elif defect == "empty subjects":
+                        statement["subject"] = []
+                    elif defect == "wrong algorithm":
+                        statement["subject"][0]["digest"] = {"sha512": "a" * 128}
+                    elif defect == "partial subject":
+                        statement["subject"] = [None]
+                    elif defect == "wrong type":
+                        statement["predicateType"] = verifier.SLSA_PREDICATE
+                    elif defect == "wrong subjects shape":
+                        statement["subject"] = {}
+                    elif defect == "wrong digest shape":
+                        statement["subject"][0]["digest"] = []
+                    elif defect == "missing digest":
+                        del statement["subject"][0]["digest"]
+                    else:
+                        results.append(copy.deepcopy(results[0]))
+                        results[1]["verificationResult"]["statement"]["subject"] = []
+                    scenario["attest"][(package, verifier.SPDX_PREDICATE)] = (0, json.dumps(results))
+                    checks = self.run_with(scenario)
+                    self.assertFailed(checks, f"binary-{platform}-sbom-attestation")
+
+    def test_binary_sbom_validator_failure_or_deadline_is_refused(self):
+        for platform, spdx in PLATFORM_SPDX.items():
+            for failure in ((1, "", "SPDX schema: invalid"), (124, "", "command timed out"),
+                            (127, "", "validator unavailable")):
+                with self.subTest(platform=platform, failure=failure):
+                    scenario = copy.deepcopy(self.scenario)
+                    scenario["validators"][spdx] = failure
+                    checks = self.run_with(scenario)
+                    self.assertFailed(checks, f"binary-{platform}-sbom-validation")
+
+    def test_binary_predicate_comparison_refuses_unreadable_inventory(self):
+        for platform, spdx in PLATFORM_SPDX.items():
+            with self.subTest(platform=platform):
+                scenario = copy.deepcopy(self.scenario)
+                # Keep the external validator successful to exercise the comparison's own
+                # descriptor-based read refusal, independently of schema validation.
+                scenario["validators"][spdx] = (0, "ok", "")
+                with mock.patch.object(sbom_validator, "open_regular_file", side_effect=PermissionError("denied")):
+                    checks = self.run_with(scenario)
+                self.assertFailed(checks, f"binary-{platform}-sbom-predicate-matches-spdx")
+
+    def test_source_sbom_attestation_requires_spdx_predicate_type(self):
+        scenario = copy.deepcopy(self.scenario)
+        results = json.loads(scenario["attest"][(ARCHIVE, verifier.SPDX_PREDICATE)][1])
+        results[0]["verificationResult"]["statement"]["predicateType"] = verifier.SLSA_PREDICATE
+        scenario["attest"][(ARCHIVE, verifier.SPDX_PREDICATE)] = (0, json.dumps(results))
+        self.assertFailed(self.run_with(scenario), "attestation-sbom")
+
     def test_replaced_binary_spdx_sidecar_with_preserved_attestation_fails(self):
         # An asset-replacing attacker swaps the sidecar and rewrites the checksum manifest to
         # match, while the attested package and its original SBOM attestation stay in place.
@@ -1008,6 +1170,9 @@ class VerifyReleaseTests(unittest.TestCase):
         for package in PLATFORM_PACKAGES.values():
             self.assertIn(verifier.cmd_attest(REPO, Path(args.out) / package, verifier.SPDX_PREDICATE,
                                               False, COMMIT), plan)
+        for platform, spdx in PLATFORM_SPDX.items():
+            self.assertIn(verifier.cmd_validate_binary_sbom(
+                sys.executable, Path(args.out) / spdx, platform, VERSION, "<package-sha256>"), plan)
 
     def test_dry_run_plan_covers_binary_packages(self) -> None:
         args = verifier.parse_args([
@@ -1475,6 +1640,91 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertTrue(report.is_file())
         self.assertFalse(report.is_symlink())
         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["overall"], "PASS")
+
+
+class BinarySbomValidatorTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "binary.spdx.json"
+        self.document = binary_spdx_document("windows", VERSION)
+        self.digest = hashlib.sha256(b"windows package bytes").hexdigest()
+        self.argv = [str(self.path), "--binary", "--package-name", "luminumbra-windows",
+                     "--package-version", VERSION, "--package-sha256", self.digest]
+        self.write_document()
+
+    def write_document(self):
+        self.document["documentNamespace"] = generator.document_namespace(self.document)
+        self.path.write_text(generator.canonical_text(self.document), encoding="utf-8", newline="\n")
+
+    def invoke(self, expected, argv=None, schema_error=None):
+        with mock.patch.object(sbom_validator, "validate_schema", side_effect=schema_error) as schema, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(sbom_validator.main(self.argv if argv is None else argv), expected, error.getvalue())
+        return schema, error.getvalue()
+
+    def test_binary_cli_validates_recorded_profile_and_optional_package_sha256(self):
+        schema, _ = self.invoke(0)
+        schema.assert_called_once_with(self.document)
+        with mock.patch.object(sbom_validator, "BINARY_SBOM_LIMIT", self.path.stat().st_size):
+            self.invoke(0)
+        self.document["packages"][0]["checksums"] = [{"algorithm": "SHA256", "checksumValue": self.digest}]
+        self.write_document()
+        self.invoke(0)
+
+    def test_binary_cli_refuses_schema_errors(self):
+        schema, error = self.invoke(1, schema_error=ValueError("SPDX schema: invalid metadata"))
+        schema.assert_called_once_with(self.document)
+        self.assertIn("SPDX schema", error)
+
+    def test_binary_cli_refuses_partial_duplicate_noncanonical_and_unknown_json(self):
+        original = self.path.read_bytes()
+        payloads = (b"", b"{", b"\xff", b"null", b"[]", b"true", b'{"name":NaN}',
+                    original[:-1], original.replace(b"\n", b"\r\n"),
+                    original.replace(b'"spdxVersion": "SPDX-2.3"',
+                                     b'"spdxVersion": "SPDX-2.3", "spdxVersion": "SPDX-2.3"'),
+                    b"[" * 33 + b"0" + b"]" * 33)
+        for payload in payloads:
+            with self.subTest(payload=payload[:80]):
+                self.path.write_bytes(payload)
+                self.invoke(1)
+
+    def test_binary_cli_refuses_unreadable_oversized_and_changed_input(self):
+        self.invoke(1, [self.temp.name, *self.argv[1:]])
+        link = Path(self.temp.name) / "linked.spdx.json"
+        with report_symlink(link, self.path):
+            self.invoke(1, [str(link), *self.argv[1:]])
+        for failure in (PermissionError("denied"), FileNotFoundError("missing")):
+            with self.subTest(failure=failure), \
+                    mock.patch.object(sbom_validator, "open_regular_file", side_effect=failure):
+                self.invoke(1)
+        with mock.patch.object(sbom_validator, "BINARY_SBOM_LIMIT", 10):
+            self.invoke(1)
+        for size in (self.path.stat().st_size - 1, self.path.stat().st_size + 1):
+            with self.subTest(size=size), self.path.open("rb") as stream:
+                opened = contextlib.nullcontext((stream, mock.Mock(st_size=size)))
+                with mock.patch.object(sbom_validator, "open_regular_file", return_value=opened):
+                    self.invoke(1)
+
+    def test_binary_cli_refuses_invalid_digest_and_checksum_metadata(self):
+        for digest in ("", "0" * 63, "A" * 64, "unknown"):
+            with self.subTest(digest=digest):
+                self.invoke(1, self.argv[:-1] + [digest])
+        for checksums in (None, [], [{"algorithm": "SHA256", "checksumValue": "0" * 64}],
+                          [{"algorithm": "SHA1", "checksumValue": "0" * 40}],
+                          [{"algorithm": "SHA256", "checksumValue": self.digest}] * 2):
+            with self.subTest(checksums=checksums):
+                self.document["packages"][0]["checksums"] = checksums
+                self.write_document()
+                self.invoke(1)
+
+    def test_binary_cli_refuses_incompatible_or_missing_mode_arguments(self):
+        for argv in (self.argv + ["--archive", "source.tar"], self.argv + ["--source-date-epoch", "0"],
+                     self.argv[:-2], [item for item in self.argv if item != "--binary"],
+                     [item for item in self.argv if item != "--binary"]
+                     + ["--archive", "source.tar", "--source-date-epoch", "0"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                sbom_validator.main(argv)
 
 
 class TargetRunner(verifier.Runner):
