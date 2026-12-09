@@ -2041,7 +2041,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
             "windows-msvc": "7cbade899fadf06a518464bed9ebde94ff931a0b8578fd112b22f23c6d3ca480",
-            "windows-ucrt64": "47dba8c62a53b79ac435b87466207faa83a7db14fd4eb98111560a86e781c520",
+            "windows-ucrt64": "f73b9b2b3467df64f57f589c09b337c1843a5a9a67aba62e706aed85e5212d54",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -2731,6 +2731,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn(rebind, script)
         self.assertLess(script.index(guard), script.index(rebind))
         self.assertLess(script.index(rebind), script.index("ctest "))
+        # Tests run MSYS2 git on a Git for Windows checkout; without one refresh
+        # before CTest, the first test status re-hashes the tree inside its timeout.
+        refresh = "git status --porcelain --untracked-files=no > /dev/null"
+        self.assertIn(refresh, script)
+        self.assertLess(script.index(refresh), script.index("ctest "))
         prefix = script.split("# Deploy the staged Mesa3D", 1)[0]
         for temporary in ("C:/Users/RUNNER~1/AppData/Local/Temp/Luminumbra-tests",
                           "C:/Users/Runner Account/AppData/Local/Temp/Luminumbra-tests", "", None):

@@ -51,6 +51,10 @@ void UpdateListenerEnvironment(GameState currentState,
         // day/night bed crossfade (internally throttled to 10 Hz).
         envAudio->SetSunElevation(-renderPipeline.sun_direction().y);
         envAudio->Update(camera->Position, static_cast<float>(deltaTime));
+    } else if (audioManager) {
+        // Outside IN_GAME nothing rebinds the physics world, and GameSession may destroy it
+        // (load/reset). Never leave the cluster holding a dangling PhysicsSystem*.
+        audioManager->DetachPhysicsSystem();
     }
 }
 
