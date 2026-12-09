@@ -7,6 +7,7 @@ import copy
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -474,6 +475,7 @@ class SimBudgetNeutralityTests(unittest.TestCase):
         gates = mock.patch.object(capture, "shipping_simulation_gates", return_value=self.shipping_gates)
         gates.start()
         self.addCleanup(gates.stop)
+        self.launch_envs = []
 
     def capture_run(self, evidence, *, enabled=True, mutate=None, fixture_changed=False):
         binary = evidence.parent / "server"
@@ -485,6 +487,7 @@ class SimBudgetNeutralityTests(unittest.TestCase):
             self.assertIs(kwargs["check"], True)
             self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
             commands.append(argv)
+            self.launch_envs.append(kwargs.get("env"))
             kwargs["stdout"].write(b"synthetic diagnostic\n")
             data = artifact()
             data["preset"] = argv[argv.index("--preset") + 1]
@@ -514,6 +517,27 @@ class SimBudgetNeutralityTests(unittest.TestCase):
             except SystemExit as exc:
                 code = exc.code
         return code, commands, error.getvalue()
+
+    def test_server_crash_reports_stay_out_of_checkout_and_evidence(self):
+        # Each server start writes a crash-<pid>.txt header even on a clean run. Under the
+        # default logs/crash, relative to the checkout working directory, qualification
+        # refused the checkout as dirty; inside the capture directory it is an unexpected entry.
+        root = Path(capture.__file__).resolve().parents[2]
+        for enabled, inherited in ((False, None), (True, str(root / "logs" / "crash"))):
+            with self.subTest(enabled=enabled, inherited=inherited), tempfile.TemporaryDirectory() as temp, \
+                    mock.patch.dict(os.environ, {"LUMINUMBRA_CRASH_DIR": inherited} if inherited else {}):
+                evidence = Path(temp).resolve() / "evidence"
+                self.launch_envs = []
+                code, commands, error = self.capture_run(evidence, enabled=enabled)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(len(self.launch_envs), len(commands))
+                for env in self.launch_envs:
+                    self.assertIsNotNone(env, "server launched with the default crash directory")
+                    crash = Path(env["LUMINUMBRA_CRASH_DIR"])
+                    self.assertEqual(crash, evidence.parent / "evidence-crash")
+                    self.assertFalse(crash.is_relative_to(root))
+                    self.assertFalse(crash.is_relative_to(evidence))
+                    self.assertEqual(env.get("PATH"), os.environ.get("PATH"))
 
     def test_neutrality_changes_only_telemetry_and_output_arguments(self):
         import sim_budget_io

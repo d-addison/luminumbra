@@ -101,7 +101,9 @@ def identity(lane, expected, environment, checkout):
 
 def source_identity(lane, expected):
     result = identity(lane, expected, os.environ, command(["git", "-C", str(ROOT), "rev-parse", "HEAD"]))
-    require(not command(["git", "-C", str(ROOT), "status", "--porcelain"]), "source checkout is dirty")
+    dirty = command(["git", "-C", str(ROOT), "status", "--porcelain"]).splitlines()
+    # Name the paths: a step that writes into the checkout is otherwise hard to find.
+    require(not dirty, "source checkout is dirty: " + "; ".join(line.strip() for line in dirty[:8]))
     result["source_dirty"] = False
     result["fixture_scope"] = "headless-server"
     result["fixture_hash"] = module("fixture_hash").fixture_hash(ROOT / "data/common", scope="headless-server")
