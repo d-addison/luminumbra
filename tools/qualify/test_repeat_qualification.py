@@ -27,6 +27,9 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 SCRIPT = Path(__file__).resolve().with_name("repeat_qualification.py")
 FIXTURE_DIAGNOSTIC_ENV = "LUMINUMBRA_RQ_CONTRACT_DIAGNOSTIC_DIR"
 FIXTURE_MAX_WAIT_SECONDS = 120.0
@@ -248,12 +251,12 @@ def posix_crash_capture_ready(cwd: Path) -> bool:
     )
 
 
-def pid_alive(pid: int, timeout: float = 30) -> bool:
+def pid_alive(pid: int, timeout: float = HANG_GUARD_SECONDS) -> bool:
     if os.name == "nt":
         listing = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
             check=False,
             timeout=timeout,
         ).stdout
@@ -473,7 +476,7 @@ class HarnessTestCase(unittest.TestCase):
                         process.stdin.write(b"!")
                         process.stdin.close()
                     if ready_file is not None:
-                        startup_deadline = time.monotonic() + 30
+                        startup_deadline = time.monotonic() + HANG_GUARD_SECONDS
                         while not ready_file.is_file():
                             if process.poll() is not None:
                                 startup_failure = "fixture exited before readiness"
@@ -634,7 +637,7 @@ class RepeatQualificationTest(HarnessTestCase):
         grandchild_file = Path(iteration["crash_dir"]) / "grandchild.pid"
         self.assertTrue(grandchild_file.is_file())
         grandchild_pid = int(grandchild_file.read_text(encoding="utf-8"))
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
         while pid_alive(grandchild_pid) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse(pid_alive(grandchild_pid), "grandchild survived the timeout kill")
@@ -827,7 +830,7 @@ class WindowsFixtureJobTest(unittest.TestCase):
             command = [sys.executable, "-I", "-B", "-c", FIXTURE_BOOTSTRAP, str(script), str(marker)]
             for gate in (b"", b"?", b"!"):
                 with self.subTest(gate=gate):
-                    result = subprocess.run(command, input=gate, capture_output=True, timeout=5)
+                    result = subprocess.run(command, input=gate, capture_output=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(marker.exists(), gate == b"!")
 
@@ -1073,7 +1076,7 @@ class FixtureWatchdogTest(HarnessTestCase):
         child = subprocess.Popen([sys.executable, "-I", "-B", "-c", source, str(log), str(ready)],
                                  stdin=subprocess.PIPE)
         try:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while not ready.exists():
                 self.assertIsNone(child.poll(), "handle owner exited before readiness")
                 self.assertLess(time.monotonic(), deadline, "handle owner never became ready")
@@ -1177,7 +1180,7 @@ class InterruptCleanupTest(HarnessTestCase):
                     nonlocal grandchild_pid, injected
                     if injected:
                         return original_wait(timeout=timeout)
-                    deadline = time.monotonic() + 30
+                    deadline = time.monotonic() + HANG_GUARD_SECONDS
                     while not ready.exists():
                         if process.poll() is not None:
                             self.fail("interrupt fixture exited before readiness")
@@ -1200,7 +1203,7 @@ class InterruptCleanupTest(HarnessTestCase):
             self.assertTrue(injected)
             process = owned[0][0]
             self.assertIsNotNone(process.poll(), "direct child was not reaped")
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while pid_alive(grandchild_pid, timeout=max(0.01, deadline - time.monotonic())):
                 if time.monotonic() >= deadline:
                     self.fail("fixture grandchild survived interruption cleanup")
@@ -1215,7 +1218,7 @@ class InterruptCleanupTest(HarnessTestCase):
             for process, original_wait in owned:
                 process.wait = original_wait
                 rq.terminate_process_tree(process)
-            if grandchild_pid is not None and pid_alive(grandchild_pid, timeout=5):
+            if grandchild_pid is not None and pid_alive(grandchild_pid, timeout=HANG_GUARD_SECONDS):
                 if os.name == "nt":
                     subprocess.run(["taskkill", "/T", "/F", "/PID", str(grandchild_pid)],
                                    capture_output=True, check=False, timeout=rq.CLEANUP_TIMEOUT_SECONDS)
@@ -3625,7 +3628,7 @@ class WindowsDumpLockTest(unittest.TestCase):
                     raise PermissionError(errno.EACCES, "transient initialization denial")
                 if pause:
                     test.initializing.set()
-                    if not test.finish_initialization.wait(5):
+                    if not test.finish_initialization.wait(HANG_GUARD_SECONDS):
                         raise RuntimeError("initialization hook was not released")
                 with test.guard:
                     if test.owner is not None and test.owner != fd:
@@ -3659,30 +3662,30 @@ class WindowsDumpLockTest(unittest.TestCase):
             with rq.shared_dump_directory_locks(self.folder):
                 if first:
                     first_in_body.set()
-                    if not release_first.wait(5):
+                    if not release_first.wait(HANG_GUARD_SECONDS):
                         raise RuntimeError("first lock owner was not released")
                 else:
                     second_in_body.set()
-                    if not release_second.wait(5):
+                    if not release_second.wait(HANG_GUARD_SECONDS):
                         raise RuntimeError("second lock owner was not released")
 
         with self.patches(), ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(contender, True)
             try:
-                self.assertTrue(self.initializing.wait(5), "first initializer never reached its hook")
+                self.assertTrue(self.initializing.wait(HANG_GUARD_SECONDS), "first initializer never reached its hook")
                 second = workers.submit(contender, False)
-                self.assertTrue(self.second_lock_attempted.wait(5), "second contender never tried byte zero")
+                self.assertTrue(self.second_lock_attempted.wait(HANG_GUARD_SECONDS), "second contender never tried byte zero")
                 self.assertEqual((self.folder / rq.DUMP_LOCK_NAME).read_bytes(), b"")
                 self.assertFalse(second_in_body.is_set())
                 self.finish_initialization.set()
-                self.assertTrue(first_in_body.wait(5))
+                self.assertTrue(first_in_body.wait(HANG_GUARD_SECONDS))
                 self.assertFalse(second_in_body.is_set())
             finally:
                 self.finish_initialization.set()
                 release_first.set()
                 release_second.set()
-            first.result(timeout=5)
-            second.result(timeout=5)
+            first.result(timeout=HANG_GUARD_SECONDS)
+            second.result(timeout=HANG_GUARD_SECONDS)
         self.assertTrue(second_in_body.is_set())
         self.assertEqual(self.initialization_writes, 1)
         self.assertEqual(self.verified_reads, 2)
@@ -4116,7 +4119,7 @@ class QualificationSafetyTest(HarnessTestCase):
             (folder / names[owner]).write_bytes(owner.encode("ascii"))
             if owner == "first":
                 first_in_child.set()
-                if not release_first.wait(10):
+                if not release_first.wait(HANG_GUARD_SECONDS):
                     raise RuntimeError("first synthetic child was not released")
             else:
                 second_in_child.set()
@@ -4139,14 +4142,14 @@ class QualificationSafetyTest(HarnessTestCase):
                 ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(qualify, "first")
             try:
-                self.assertTrue(first_in_child.wait(10), "first invocation never launched")
+                self.assertTrue(first_in_child.wait(HANG_GUARD_SECONDS), "first invocation never launched")
                 second = workers.submit(qualify, "second")
-                self.assertTrue(second_at_lock.wait(10), "second invocation never attempted its lock")
-                self.assertFalse(second_in_child.wait(0.2), "shared dump writers overlapped")
+                self.assertTrue(second_at_lock.wait(HANG_GUARD_SECONDS), "second invocation never attempted its lock")
+                self.assertFalse(second_in_child.wait(0.2), "shared dump writers overlapped")  # short-wait: negative assertion that the serialization barrier is still held
             finally:
                 release_first.set()
-            self.assertEqual(first.result(timeout=10), 0)
-            self.assertEqual(second.result(timeout=10), 0)
+            self.assertEqual(first.result(timeout=HANG_GUARD_SECONDS), 0)
+            self.assertEqual(second.result(timeout=HANG_GUARD_SECONDS), 0)
 
         self.assertTrue(second_in_child.is_set())
         for owner, name in names.items():
