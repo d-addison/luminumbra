@@ -1,0 +1,17 @@
+{
+  "id": "ci.msvc-qualification-split",
+  "source": "docs/ci-qualification-capture.md#manual-ac2ac4-ci-capture",
+  "statement": "Manual MSVC qualification captures split the full shard-0 native build, CTest, headroom check and binary-bound evidence from standalone Python contracts into two jobs, each with an unchanged 90-minute deadline. The companion runs no C++ build. Chain validation requires exactly one completed successful Python contracts companion with the reusable caller prefix and the same run ID and attempt; missing, unsuccessful, unfinished, ambiguous or mismatched companions refuse. Routine PR and daily shards [1,2], required check names and UCRT64 remain unchanged. Windows execution and measured runtime qualification remain pending.",
+  "status": "covered",
+  "evidence": [
+    {
+      "kind": "script",
+      "ref": "tools/ci/test_qualification_capture.py"
+    },
+    {
+      "kind": "script",
+      "ref": "tools/ci/test_workflow_policy.py"
+    }
+  ],
+  "requirements": []
+}

@@ -1582,6 +1582,147 @@ TEST(SaveTransaction, CollidingJournalStripeAllowsMemberUpdateAndRemoval) {
     }
 }
 
+TEST(SaveTransaction, RepeatedPublicationsFlushOnlyChangingDirectories) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+    reset_durability_counts_for_testing();
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "aether_state.efs", "second"));
+    // Only the source/retirement staging directory and the save directory changed.
+    // Windows persists these namespace transitions through file operations instead.
+    EXPECT_LE(read_durability_counts_for_testing().directory_flushes, 2u);
+    transaction.abort(nullptr);
+    EXPECT_FALSE(journal_pending(save.path()));
+    EXPECT_FALSE(fs::exists(save.path() / "world_info.json"));
+    EXPECT_FALSE(fs::exists(save.path() / "aether_state.efs"));
+}
+
+TEST(SaveTransaction, RepeatedPublicationInterruptionRestoresBothMembers) {
+    const std::array<SnapshotStepHook, 2> interruptions{
+        +[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "before-replace" && path.filename() == "aether_state.efs")
+                throw std::runtime_error("publication interrupted before replacement");
+        },
+        +[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "after-replace" && path.filename() == "aether_state.efs")
+                throw std::runtime_error("publication interrupted after replacement");
+        }};
+    for (std::size_t phase = 0; phase < interruptions.size(); ++phase) {
+        SCOPED_TRACE(phase);
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+        {
+            const HookGuard hook(interruptions[phase]);
+            EXPECT_THROW(
+                WorldSaveService::write_member_bytes(save.path(), "aether_state.efs", "second"),
+                std::runtime_error);
+        }
+        transaction.abort(nullptr);
+        EXPECT_FALSE(journal_pending(save.path()));
+        EXPECT_EQ(Tree(save.path()), baseline);
+    }
+}
+
+TEST(SaveTransaction, PublicationCallbacksInvalidateAncestorDurability) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+    reset_durability_counts_for_testing();
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+    const auto first = read_durability_counts_for_testing();
+    reset_durability_counts_for_testing();
+    {
+        const HookGuard hook(+[](const char*, const fs::path&) {});
+        ASSERT_TRUE(
+            WorldSaveService::write_member_bytes(save.path(), "aether_state.efs", "second"));
+    }
+    // Callback execution invalidates filesystem observations even when this
+    // particular callback leaves names alone. Windows has no directory flushes.
+    EXPECT_GE(read_durability_counts_for_testing().directory_flushes, first.directory_flushes);
+    transaction.abort(nullptr);
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(SaveTransaction, DeferredAncestorFlushesDoNotSupplyCompletedProofs) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+    invalidate_snapshot_observations();
+    {
+        detail::DirectoryFlushBatch directories;
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+        // Destruction cancels deferral; it does not establish a durability barrier.
+    }
+    reset_durability_counts_for_testing();
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "aether_state.efs", "second"));
+#if !defined(_WIN32)
+    // The second publication must still establish every strict ancestor, in
+    // addition to flushing the save directory whose member entries changed.
+    EXPECT_GT(read_durability_counts_for_testing().directory_flushes, 2u);
+#else
+    EXPECT_EQ(read_durability_counts_for_testing().directory_flushes, 0u);
+#endif
+    transaction.abort(nullptr);
+    EXPECT_FALSE(journal_pending(save.path()));
+    EXPECT_FALSE(fs::exists(save.path() / "world_info.json"));
+    EXPECT_FALSE(fs::exists(save.path() / "aether_state.efs"));
+}
+
+TEST(SaveTransaction, JournalCountersIncludeBothSingleRecordBarriersAndBatchBarrier) {
+    TempSave save;
+    ASSERT_TRUE(fs::create_directory(save.path() / "journal"));
+    const auto control = save.path() / "journal/txn.json";
+    WorldSaveService::ArtifactIdentity identity{};
+    ASSERT_TRUE(WorldSaveService::append_journal_record(control, "{}\n", identity, nullptr));
+    for (const bool batch : {false, true}) {
+        reset_durability_counts_for_testing();
+        ASSERT_TRUE(WorldSaveService::append_journal_record(
+            control, batch ? "{}\n{}\n" : "{}\n", identity, nullptr));
+        const auto counts = read_durability_counts_for_testing();
+        EXPECT_EQ(counts.journal_appends, 1u);
+        EXPECT_EQ(counts.file_flushes, batch ? 1u : 2u);
+        EXPECT_EQ(counts.journal_file_flushes, counts.file_flushes);
+        EXPECT_EQ(counts.directory_flushes, 0u);
+        EXPECT_EQ(counts.write_through_moves, 0u);
+    }
+}
+
+TEST(SaveTransaction, ConsecutiveImplicitPreparedPublicationsReleaseDurabilityOwnership) {
+    for (const bool indexed : {false, true}) {
+        SCOPED_TRACE(indexed);
+        TempSave save;
+        if (indexed) {
+            ASSERT_TRUE(PublishRegionGroup(save.path(), 1, true));
+        }
+        WorldStreamingState state;
+        const auto chunk = state.get_or_create_chunk({0, 0, 0});
+        chunk->set_state(ChunkState::Ready);
+        constexpr std::size_t lattice =
+            static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
+        for (unsigned publication = 0; publication < 2; ++publication) {
+            chunk->sdf_data.assign(lattice, static_cast<float>(publication));
+            chunk->mark_voxel_data_dirty();
+            WorldSaveService::PreparedWorldWrite prepared;
+            ASSERT_TRUE(prepared.prepare(state, save.path(), true, nullptr));
+            ASSERT_TRUE(prepared.publish(nullptr));
+            EXPECT_FALSE(journal_pending(save.path()));
+            SnapshotIndex index;
+            ASSERT_TRUE(read_snapshot_index(save.path(), index, nullptr));
+            EXPECT_EQ(snapshot_index_exists(save.path()), indexed);
+            EXPECT_EQ(index.generation, indexed ? publication + 2u : 0u);
+        }
+    }
+}
+
 TEST(SaveTransaction, PreparedRegionGroupDurabilityCountsScaleWithDataOnly) {
     TempSave baseline;
     ASSERT_TRUE(PublishRegionGroup(baseline.path(), 12, true));
@@ -1597,13 +1738,16 @@ TEST(SaveTransaction, PreparedRegionGroupDurabilityCountsScaleWithDataOnly) {
                   << " journal_appends=" << counts[index].journal_appends
                   << " directory_flushes=" << counts[index].directory_flushes
                   << " file_flushes=" << counts[index].file_flushes << '\n';
+        ASSERT_LE(counts[index].journal_file_flushes, counts[index].file_flushes);
+        const auto payload_flushes =
+            counts[index].file_flushes - counts[index].journal_file_flushes;
 #if !defined(_WIN32)
         // Undo and incoming data once per region; index/control/envelope are fixed.
-        EXPECT_LE(counts[index].file_flushes, 2u * static_cast<std::size_t>(sizes[index]) + 8u);
+        EXPECT_LE(payload_flushes, 2u * static_cast<std::size_t>(sizes[index]) + 8u);
 #else
         // Windows flushes published undo/incoming handles and completes each
         // undo file again; directories cannot provide a POSIX namespace barrier.
-        EXPECT_LE(counts[index].file_flushes, 5u * static_cast<std::size_t>(sizes[index]) + 16u);
+        EXPECT_LE(payload_flushes, 5u * static_cast<std::size_t>(sizes[index]) + 16u);
 #endif
     }
     EXPECT_EQ(counts[0].directory_flushes, counts[1].directory_flushes);

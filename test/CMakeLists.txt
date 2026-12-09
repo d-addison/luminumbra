@@ -3122,6 +3122,14 @@ add_test(NAME ActiveRegionEvidenceContract_missing_trace_dump_receipt_logs_and_i
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
         ActiveRegionEvidenceContract.test_missing_trace_dump_receipt_logs_and_inventory)
 set_tests_properties(ActiveRegionEvidenceContract_missing_trace_dump_receipt_logs_and_inventory PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME ActiveRegionEvidenceContract_missing_moving_dump_and_ledger_refused
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
+        ActiveRegionEvidenceContract.test_missing_moving_dump_and_ledger_refused)
+set_tests_properties(ActiveRegionEvidenceContract_missing_moving_dump_and_ledger_refused PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME ActiveRegionEvidenceContract_missing_save_receipts_and_moving_log_refused
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
+        ActiveRegionEvidenceContract.test_missing_save_receipts_and_moving_log_refused)
+set_tests_properties(ActiveRegionEvidenceContract_missing_save_receipts_and_moving_log_refused PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 add_test(NAME ActiveRegionEvidenceContract_trace_refuses_partial_reordered_duplicate_and_corrupt_samples
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
         ActiveRegionEvidenceContract.test_trace_refuses_partial_reordered_duplicate_and_corrupt_samples)
@@ -3158,6 +3166,10 @@ add_test(NAME ActiveRegionEvidenceContract_tour_stage_identity_receipts_and_dump
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
         ActiveRegionEvidenceContract.test_tour_stage_identity_receipts_and_dump_are_required)
 set_tests_properties(ActiveRegionEvidenceContract_tour_stage_identity_receipts_and_dump_are_required PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME ActiveRegionEvidenceContract_tour_payload_exporter_dump_and_ledger_are_required
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
+        ActiveRegionEvidenceContract.test_tour_payload_exporter_dump_and_ledger_are_required)
+set_tests_properties(ActiveRegionEvidenceContract_tour_payload_exporter_dump_and_ledger_are_required PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 add_test(NAME ActiveRegionEvidenceContract_save_receipt_failure_inputs
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
         ActiveRegionEvidenceContract.test_save_receipt_failure_inputs)
@@ -3166,6 +3178,10 @@ add_test(NAME ActiveRegionEvidenceContract_replay_and_moving_refuse_partial_succ
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
         ActiveRegionEvidenceContract.test_replay_and_moving_refuse_partial_success_claims)
 set_tests_properties(ActiveRegionEvidenceContract_replay_and_moving_refuse_partial_success_claims PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME ActiveRegionEvidenceContract_moving_refuses_partial_success_claims
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
+        ActiveRegionEvidenceContract.test_moving_refuses_partial_success_claims)
+set_tests_properties(ActiveRegionEvidenceContract_moving_refuses_partial_success_claims PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 add_test(NAME ActiveRegionEvidenceContract_consecutive_noop_setups_never_rewrite_clean_evidence
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_regions.py"
         EvidenceFixtureContract.test_consecutive_noop_setups_never_rewrite_clean_evidence)

@@ -584,6 +584,11 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
     POSIX keeps its original argv and default SIGINT handler. The child retains -B,
     its script's import directory, and the caller's remaining arguments; run_path
     supplies __main__ and lets SystemExit propagate unchanged.
+
+    On Windows CPython wakes blocking waits (time.sleep, lock and process waits) only
+    for SIGINT, so a SIGBREAK handler alone would not run until such a wait returned.
+    A console control handler therefore turns Ctrl+Break into SIGINT itself; the
+    SIGBREAK handler remains the fallback if that handler cannot be registered.
     """
     if not hasattr(signal, "SIGBREAK"):
         return [sys.executable, "-B", *command]
@@ -591,6 +596,15 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
         "import os, runpy, signal, sys\n"
         "if hasattr(signal, 'SIGBREAK'):\n"
         "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
+        "if os.name == 'nt':\n"
+        "    import ctypes\n"
+        "    def _ci_break_to_sigint(event):\n"
+        "        if event != signal.CTRL_BREAK_EVENT:\n"
+        "            return False\n"
+        "        signal.raise_signal(signal.SIGINT)\n"
+        "        return True\n"
+        "    _ci_break_handler = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)(_ci_break_to_sigint)\n"
+        "    ctypes.WinDLL('kernel32').SetConsoleCtrlHandler(_ci_break_handler, 1)\n"
         "del sys.argv[0]\n"
         "if not getattr(sys.flags, 'safe_path', False):\n"
         "    sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))\n"

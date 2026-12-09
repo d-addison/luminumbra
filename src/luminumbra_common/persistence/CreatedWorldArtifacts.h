@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../core/FilesystemPath.h"
+#include "DurabilityDiagnostics.h"
 #include "ExclusiveRename.h"
 #include "PublicationFilesystem.h"
 
@@ -56,6 +57,12 @@ struct BoundPublicationStage {
 
 #if defined(_WIN32)
 namespace Detail {
+// Flush the supplied bound file and record the attempt in durability diagnostics.
+inline bool FlushSavedFile(HANDLE file) {
+    ++detail::DurabilityCounters().file_flushes;
+    return ::FlushFileBuffers(file) != 0;
+}
+
 inline std::error_code WindowsStatusError(NTSTATUS status) {
     using TranslateFunction = ULONG(WINAPI*)(NTSTATUS);
     const auto library = ::GetModuleHandleW(L"ntdll.dll");
@@ -1047,7 +1054,7 @@ private:
                 GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
                 stage));
             target.identity = source.identity;
-            if (!::FlushFileBuffers(published.get()))
+            if (!Detail::FlushSavedFile(published.get()))
                 throw std::system_error(static_cast<int>(::GetLastError()),
                                         std::system_category(),
                                         "Could not flush published world artifact");

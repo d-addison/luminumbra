@@ -708,9 +708,8 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                          "Run standalone Python contracts (including CTest-registered suites)"):
                 condition = body.split(f"      - name: {step}\n", 1)[1].splitlines()[0].strip()
                 expression = condition.removeprefix("if: ${{ ").removesuffix(" }}")
-                # Windows retains the standalone suite on shard-0 qualification.
+                # Routine MSVC runs contracts on shard 2; qualification uses its companion.
                 shard_bound = job == "windows-msvc" and step.startswith("Run standalone")
-                excluded_shard = 1
                 for shard in (0, 1, 2):
                     for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
                         expected = cpp == "false" or python != "false"
@@ -719,13 +718,18 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                         ).replace("matrix.shard", repr(shard)).replace("||", "or").replace("&&", "and")
                         with self.subTest(job=job, step=step, shard=shard, cpp=cpp, python=python):
                             self.assertEqual(eval(actual, {"__builtins__": {}}),
-                                             expected and (shard != excluded_shard or not shard_bound))
+                                             expected and (shard == 2 or not shard_bound))
             self.assertIn("tools/ci/ci_paths.py python-tests", body)
             if job == "python-contracts":
                 continue
             self.assertIn("route: ${{ steps.route.outputs.route }}", body)
             self.assertIn('echo "$message" >> "$GITHUB_STEP_SUMMARY"', body)
             self.assertIn("native build skipped by Classify changed paths", body)
+        companion = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc-python-contracts:\n", 1)[1])[0]
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.qualification_capture", companion)
+        self.assertIn("python -B tools/ci/ci_paths.py python-tests", companion)
+        self.assertNotIn("continue-on-error", companion)
+        self.assertNotRegex(companion, r"\bcmake\b|\bctest\b|matrix\.shard")
 
     def test_windows_python_contract_failure_keeps_native_results_and_fails_the_job(self):
         workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
@@ -1426,6 +1430,45 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 code, out, _ = gate._run_python_test_buffered(self.root, (name,), processes)
                 self.assertNotEqual(code, 0, out)
                 self.assertIn("SyntaxError" if name == "invalid.py" else "No such file", out)
+
+    def test_break_launcher_turns_ctrl_break_into_sigint_on_windows(self):
+        # CPython on Windows wakes time.sleep and other blocking waits only for SIGINT;
+        # a SIGBREAK handler alone runs only after the wait returns, long after the
+        # lane's grace period. Run the Windows bootstrap with recorded Win32 and signal
+        # calls: it must register a console handler that raises SIGINT for Ctrl+Break.
+        registered, raised = [], []
+
+        class Kernel32:
+            def SetConsoleCtrlHandler(self, handler, add):
+                registered.append((handler, add))
+                return 1
+
+        def windll(name):
+            self.assertEqual(name, "kernel32")
+            return Kernel32()
+
+        fake_ctypes = SimpleNamespace(c_int=object(), c_ulong=object(), WinDLL=windll,
+                                      WINFUNCTYPE=lambda *types: (lambda function: function))
+        fake_signal = SimpleNamespace(
+            SIGINT=signal.SIGINT, SIGBREAK=21, CTRL_C_EVENT=0, CTRL_BREAK_EVENT=1,
+            default_int_handler=signal.default_int_handler,
+            signal=lambda number, handler: None, raise_signal=raised.append)
+        with patch.object(gate.signal, "SIGBREAK", 21, create=True):
+            argv = gate._python_test_argv(("test_script.py", "--flag"))
+        self.assertEqual(argv[:3], [sys.executable, "-B", "-c"])
+        with patch.dict(sys.modules, ctypes=fake_ctypes, signal=fake_signal), \
+                patch.object(os, "name", "nt"), patch.object(sys, "path", list(sys.path)), \
+                patch.object(sys, "argv", ["-c", "test_script.py", "--flag"]), \
+                patch("runpy.run_path") as run_path:
+            exec(compile(argv[3], "<bootstrap>", "exec"), {"__name__": "__main__"})
+        run_path.assert_called_once_with("test_script.py", run_name="__main__")
+        self.assertEqual(len(registered), 1, "no console control handler was registered")
+        handler, add = registered[0]
+        self.assertTrue(add)
+        self.assertFalse(handler(fake_signal.CTRL_C_EVENT))
+        self.assertEqual(raised, [])
+        self.assertTrue(handler(fake_signal.CTRL_BREAK_EVENT))
+        self.assertEqual(raised, [signal.SIGINT])
 
     @unittest.skipUnless(hasattr(sys.flags, "safe_path"),
                          "sys.flags.safe_path and PYTHONSAFEPATH need Python 3.11+")

@@ -30,7 +30,17 @@ done
 Record the resulting run IDs and attempts explicitly. The CI run produces
 `linux-gcc`; Daily Windows produces `windows-msvc` and `windows-ucrt64` through
 `windows-build.yml`; ASan produces `asan`; Performance
-produces `server-capture`. Artifact names have this form:
+produces `server-capture`.
+
+For qualification captures, MSVC splits work into two jobs with unchanged
+90-minute job deadlines. `build / Windows / MSVC full qualification` skips the
+standalone Python contracts, builds once, runs the full CTest selection (shard 0)
+and the CTest headroom check, and writes the binary-bound `windows-msvc` manifest.
+`build / Windows / MSVC Python contracts qualification` runs the standalone
+Python contracts with the selected Python runtime, dependencies, jq and MSVC
+developer shell, without a C++ build. Routine PR and daily runs retain shards
+`[1,2]`, their existing job names and standalone contracts on shard 2. UCRT64 and
+required check names are unchanged. Artifact names have this form:
 
 ```text
 qualification-LANE-FULL_SHA-RUN_ID-RUN_ATTEMPT
@@ -44,6 +54,12 @@ to GitHub's recorded artifact SHA-256, size and originating run. Missing digests
 expired artifacts, ambiguous names or changing pagination fail closed. Windows
 job identities include the reusable caller prefix `build / `; the workflow identity
 is `windows-daily.yml`. Evidence from `ci.yml` cannot substitute for a daily capture.
+For `windows-msvc`, `validate-chain` also requires exactly one prefixed Python
+contracts companion from the same run ID and attempt, completed with conclusion
+`success`. Missing, ambiguous, failed, cancelled, skipped, unfinished or mismatched
+companions refuse the lane, including older captures without the companion.
+The native manifest can be uploaded before the companion finishes; a complete
+native manifest alone does not satisfy chain validation.
 
 List artifacts for each recorded run and select the exact name above. Download
 its original ZIP without unpacking or repacking it. Replace `/path/to/captures`

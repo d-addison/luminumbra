@@ -93,7 +93,7 @@ public:
         : m_path(MakeTempSaveDir(tag)) {}
     ~TempSaveDir() {
         std::error_code remove_error;
-        std::filesystem::remove_all(Luminumbra::Filesystem::NativeFilePath(m_path), remove_error);
+        Luminumbra::Persistence::PublicationFilesystem::remove_all(m_path, remove_error);
     }
 
     const std::filesystem::path& path() const {
@@ -333,6 +333,68 @@ TEST(WorldSaveService, LongDirectoryPublicationRenameDiscoveryAndRollback) {
     EXPECT_FALSE(publication::exists(created));
 }
 
+TEST(WorldSaveService, LongDirectoryEnumerationAndRemovalKeepNamesAndExternalLinks) {
+    namespace publication = Luminumbra::Persistence::PublicationFilesystem;
+    const TempSaveDir save_dir("long_directory_scan");
+    auto directory = save_dir.path();
+    for (unsigned component = 0; component < 3; ++component)
+        directory /= std::string(96, static_cast<char>('a' + component));
+    ASSERT_TRUE(publication::create_directories(directory));
+    std::error_code error = std::make_error_code(std::errc::permission_denied);
+    EXPECT_EQ(publication::DirectoryEntries(directory, error), publication::DirectoryIterator{});
+    ASSERT_FALSE(error) << error.message();
+    EXPECT_TRUE(publication::is_empty(directory));
+    EXPECT_EQ(publication::DirectoryEntries(directory / "missing", error),
+              publication::DirectoryIterator{});
+    EXPECT_TRUE(error);
+    EXPECT_EQ(publication::remove_all(directory / "missing", error), 0u);
+    EXPECT_FALSE(error);
+
+    const auto external = save_dir.path() / "external";
+    ASSERT_TRUE(WorldSaveService::create_file_durably(external, "retained"));
+    publication::create_hard_link(external, directory / "link", error);
+    ASSERT_FALSE(error) << error.message();
+    ASSERT_TRUE(publication::create_directory(directory / "nested"));
+    const auto payload = directory / "nested" / Luminumbra::Filesystem::PathFromUtf8("caf\xc3\xa9");
+    ASSERT_TRUE(WorldSaveService::create_file_durably(payload, "payload"));
+    std::vector<std::filesystem::path> names;
+    for (const auto& entry : publication::DirectoryEntries(directory))
+        names.push_back(publication::EntryPath(directory, entry));
+    std::sort(names.begin(), names.end());
+    const std::vector<std::filesystem::path> expected{directory / "link", directory / "nested"};
+    EXPECT_EQ(names, expected);
+    EXPECT_FALSE(publication::is_empty(directory));
+    EXPECT_EQ(publication::DirectoryEntries(payload, error), publication::DirectoryIterator{});
+    EXPECT_TRUE(error);
+    EXPECT_FALSE(publication::is_empty(payload));
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    // A public native handle denies deletion. Cleanup must report that first
+    // failure without retrying or removing the object through another spelling.
+    // Windows ignores the share mode of an attribute-only handle, so the handle
+    // requests read data access for its FILE_SHARE_READ to deny deletion.
+    const HANDLE locked = ::CreateFileW(Luminumbra::Filesystem::NativeFilePath(payload).c_str(),
+                                        GENERIC_READ,
+                                        FILE_SHARE_READ,
+                                        nullptr,
+                                        OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL,
+                                        nullptr);
+    ASSERT_NE(locked, INVALID_HANDLE_VALUE);
+    EXPECT_EQ(publication::remove_all(payload, error), static_cast<std::uintmax_t>(-1));
+    EXPECT_TRUE(error);
+    ::CloseHandle(locked);
+    EXPECT_TRUE(publication::exists(payload));
+#endif
+    EXPECT_EQ(publication::remove_all(directory, error), 4u);
+    EXPECT_FALSE(error) << error.message();
+    EXPECT_FALSE(publication::exists(directory));
+    const Luminumbra::Persistence::SavedInputFile input(external);
+    std::string bytes;
+    ASSERT_TRUE(input.read(bytes, 64));
+    EXPECT_EQ(bytes, "retained");
+    EXPECT_EQ(publication::remove_all(directory), 0u);
+}
+
 TEST(WorldSaveService, PublicationPathErrorsNeverFallBackToAnotherPath) {
     namespace publication = Luminumbra::Persistence::PublicationFilesystem;
     const TempSaveDir save_dir("publication_path_errors");
@@ -362,7 +424,7 @@ TEST(WorldSaveService, PublicationPathErrorsNeverFallBackToAnotherPath) {
     EXPECT_TRUE(error);
     EXPECT_EQ(publication::hard_link_count(invalid, error), static_cast<std::uintmax_t>(-1));
     EXPECT_TRUE(error);
-    EXPECT_EQ(publication::DirectoryEntries(invalid, error), std::filesystem::directory_iterator{});
+    EXPECT_EQ(publication::DirectoryEntries(invalid, error), publication::DirectoryIterator{});
     EXPECT_TRUE(error);
     // Both conversion positions must refuse before inspecting or mutating a leaf.
     for (const bool invalid_source : {false, true}) {
