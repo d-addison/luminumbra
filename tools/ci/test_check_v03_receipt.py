@@ -295,7 +295,7 @@ class V03AcceptanceReceiptContract(unittest.TestCase):
     def test_isolated_entrypoint_from_other_directory(self) -> None:
         result = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
                                  "V03AcceptanceReceiptContract.test_valid_receipt_passes_overall_with_exit_zero"],
-                                cwd=self.base, capture_output=True, text=True, timeout=10)
+                                cwd=self.base, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_audio_driver_collects_observed_sessions_and_both_flag_orders(self) -> None:
@@ -855,7 +855,7 @@ class FarBudgetReceiptContract(unittest.TestCase):
             self.assertNotEqual(code, tool.EXIT_PASS, out + err)
         result = subprocess.run([sys.executable, "-I", "-B", str(Path(tool.__file__)),
                                  str(receipt_path), "--require-version", "v0.3.2"],
-                                cwd=self.root, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
+                                cwd=self.root, capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, tool.EXIT_FAIL, result.stderr)
 
     def test_invalid_or_unreadable_source_becomes_failed_verdict(self):

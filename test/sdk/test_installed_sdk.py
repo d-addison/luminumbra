@@ -7,6 +7,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS, HANG_GUARD_SECONDS
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,8 +26,8 @@ PACKAGE_FILES = {
 }
 
 
-def run(*args, cwd, timeout=15):
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+def run(*args, cwd, timeout=HANG_GUARD_SECONDS):
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
     if result.returncode:
         # Report the tool's own diagnosis; CalledProcessError alone hides stderr.
         raise AssertionError(f"{args!r} exited {result.returncode}:\n"
@@ -56,7 +60,8 @@ def install_relocated(root):
     build = root / "producer build"
     original = root / "original prefix"
     relocated = root / "relocated prefix"
-    run("cmake", "-S", str(source / "tools/sdk"), "-B", str(build), cwd=root)
+    run("cmake", "-S", str(source / "tools/sdk"), "-B", str(build), cwd=root,
+        timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
     run("cmake", "--install", str(build), "--prefix", str(original),
         "--component", "SDK", cwd=root)
     original.rename(relocated)
@@ -76,10 +81,24 @@ def probe(root, prefix, name, package_request, assertions=""):
     return subprocess.run(
         ["cmake", "-S", str(source), "-B", str(root / (name + " build")),
          f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}"], cwd=root, capture_output=True, text=True,
-        timeout=15)
+        timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
 
 
 class InstalledSdkPackage(unittest.TestCase):
+    def test_relocated_configure_and_install_use_shared_guards(self):
+        def tool(args, **kwargs):
+            if "--install" in args:
+                Path(args[args.index("--prefix") + 1]).mkdir()
+            else:
+                Path(args[args.index("-B") + 1]).mkdir()
+            return subprocess.CompletedProcess(args, 0)
+
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(subprocess, "run", side_effect=tool) as child:
+            root = Path(temporary)
+            self.assertEqual(install_relocated(root), root / "relocated prefix")
+        self.assertEqual([call.kwargs["timeout"] for call in child.call_args_list], [120, 60])
+
     def test_isolated_relocated_install_and_components(self):
         with tempfile.TemporaryDirectory(prefix="installed-sdk-") as temporary:
             root = Path(temporary)
@@ -173,7 +192,8 @@ class EngineVersionContract(unittest.TestCase):
             'project(VersionProbe VERSION "${LUMINUMBRA_VERSION_NUMERIC}" LANGUAGES NONE)\n'
             'luminumbra_configure_engine_version()\n', encoding="utf-8")
         options = ("-DCMAKE_DISABLE_FIND_PACKAGE_Git=TRUE",) if without_git else ()
-        run("cmake", "-S", str(source), "-B", str(build), *options, cwd=source.parent)
+        run("cmake", "-S", str(source), "-B", str(build), *options, cwd=source.parent,
+            timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
         header = build / "generated/luminumbra_common/core/EngineVersion.h"
         return dict(re.findall(r'kEngine(\w+)\s*=\s*"([^"\n]*)";',
                                header.read_text(encoding="utf-8")))
@@ -197,7 +217,7 @@ class EngineVersionContract(unittest.TestCase):
                         build = portable_dir(root, f"build {index} {Path(entry).name or 'root'}")
                         result = subprocess.run(
                             ["cmake", "-S", str(source / entry), "-B", str(build)],
-                            cwd=root, capture_output=True, text=True, timeout=15)
+                            cwd=root, capture_output=True, text=True, timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
                         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertIn("VERSION must contain", result.stderr)
                         self.assertFalse((build / "generated").exists())
@@ -217,7 +237,7 @@ class EngineVersionContract(unittest.TestCase):
                 with self.subTest(entry=entry):
                     result = subprocess.run(
                         ["cmake", "-S", str(source / entry), "-B", str(root / f"build {index}")],
-                        cwd=root, capture_output=True, text=True, timeout=15)
+                        cwd=root, capture_output=True, text=True, timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("VERSION", result.stderr)
                     self.assertIn("file failed to open for reading", result.stderr)
@@ -308,7 +328,8 @@ def consume():
         shutil.copytree(ROOT / "test/sdk/installed_consumer", source)
         build = root / "consumer build"
         run("cmake", "-S", str(source), "-B", str(build),
-            f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}", "-DCMAKE_BUILD_TYPE=Release", cwd=root)
+            f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}", "-DCMAKE_BUILD_TYPE=Release", cwd=root,
+            timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
         run("cmake", "--build", str(build), "--config", "Release", "--parallel", "2", cwd=root)
         result = run("ctest", "--test-dir", str(build), "-C", "Release",
                      "--output-on-failure", cwd=root)

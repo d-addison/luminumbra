@@ -20,6 +20,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS, HANG_GUARD_SECONDS
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("changed_tus", ROOT / "tools/ci/changed_tus.py")
 tus = importlib.util.module_from_spec(SPEC)
@@ -74,7 +77,7 @@ class DependencyIncludesTests(unittest.TestCase):
                         'CONTENT "$<TARGET_PROPERTY:first_party,INTERFACE_SYSTEM_INCLUDE_DIRECTORIES>")']
             (source / "CMakeLists.txt").write_text("\n".join(project) + "\n", encoding="utf-8")
             subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja"],
-                           check=True, capture_output=True, text=True, timeout=10)
+                           check=True, capture_output=True, text=True, timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
             for name in dependencies:
                 with self.subTest(dependency=name):
                     self.assertEqual((build / f"{name}.txt").read_text(encoding="utf-8").split(";"),
@@ -934,7 +937,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                         ["cmake", f"-DFIXTURE_WINDOWS={'ON' if platform == 'Windows' else 'OFF'}",
                          f"-DFIXTURE_APPLE={'ON' if platform == 'Apple' else 'OFF'}",
                          f"-DOPTIONAL_SLANGC={tool}", "-P", str(fixture)],
-                        cwd=work, capture_output=True, text=True, timeout=10)
+                        cwd=work, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     sources_file = work / "sources.txt"
                     self.assertTrue(sources_file.is_file(), "optional tool removed the compile target")
@@ -3715,7 +3718,7 @@ class BaseRefProcessTests(unittest.TestCase):
                             [sys.executable, "-I", "-B", str(ROOT / "tools/ci/changed_tus.py"),
                              command, "--root", str(ROOT), "--build-dir", str(build),
                              "--no-worktree", "--no-include-untracked", *options],
-                            env=environment, capture_output=True, text=True, check=False)
+                            env=environment, capture_output=True, text=True, encoding="utf-8", check=False)
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertIn(str(["git", "merge-base", "--", "--octopus", "HEAD"]), result.stderr)
                         self.assertEqual(result.stdout, "")
@@ -3734,7 +3737,7 @@ class BaseRefProcessTests(unittest.TestCase):
                             [sys.executable, "-I", "-B", str(ROOT / "tools/ci/changed_tus.py"),
                              command, "--root", str(ROOT), "--build-dir", str(build),
                              "--no-worktree", "--no-include-untracked", *options],
-                            env=environment, capture_output=True, text=True, check=False)
+                            env=environment, capture_output=True, text=True, encoding="utf-8", check=False)
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         report = json.loads(result.stdout.splitlines()[0])
                         self.assertEqual(report["selected"], [])
@@ -3777,7 +3780,7 @@ class BaseRefProcessTests(unittest.TestCase):
                         if explicit is not None:
                             arguments += ["--base-ref", explicit]
                         result = subprocess.run(arguments, cwd=root, env=child_environment,
-                                                capture_output=True, text=True, check=False)
+                                                capture_output=True, text=True, encoding="utf-8", check=False)
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertIn(str(["git", "merge-base", "--", expected, "HEAD"]), result.stderr)
                         self.assertEqual(result.stdout, "")

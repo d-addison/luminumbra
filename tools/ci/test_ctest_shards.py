@@ -19,6 +19,9 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS, HANG_GUARD_SECONDS
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("ctest_shards", Path(__file__).with_name("ctest_shards.py"))
 shards = importlib.util.module_from_spec(SPEC)
@@ -78,7 +81,7 @@ class CTestShardTests(unittest.TestCase):
                         [sys.executable, "-I", "-B", str(Path(__file__).with_name(script)), "plan",
                          "--directory", str(self.root), "--profile", profile, "--shard", str(shard)],
                         env=dict(os.environ, GITHUB_OUTPUT=str(output)),
-                        capture_output=True, text=True, timeout=10)
+                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     published = f"prefab={str(expected).lower()}{os.linesep}".encode("utf-8")
                     self.assertEqual(output.read_bytes(), sentinel + published)
@@ -92,7 +95,7 @@ class CTestShardTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(Path(__file__).with_name("ctest_shards.py")),
              "plan", "--directory", str(self.root), "--shard", "0", "--require-suite", "PrefabRuntimeTest."],
-            env=environment, capture_output=True, text=True, timeout=10)
+            env=environment, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         expected = b"sentinel=retained\n" + f"prefab=true{os.linesep}".encode("utf-8")
         self.assertEqual(output.read_bytes(), expected)
@@ -102,7 +105,7 @@ class CTestShardTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-I", "-B", str(Path(__file__).with_name(script)),
                      case + ".test_synthetic_plans_do_not_publish_workflow_outputs"],
-                    env=environment, capture_output=True, text=True, timeout=10)
+                    env=environment, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(output.read_bytes(), expected)
 
@@ -116,7 +119,7 @@ class CTestShardTests(unittest.TestCase):
             if value is not None:
                 environment["GITHUB_OUTPUT"] = value
             with self.subTest(output=value):
-                result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=10)
+                result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 1 if value else 0, result.stdout + result.stderr)
                 self.assertFalse(output.exists())
                 if value:
@@ -131,7 +134,7 @@ class CTestShardTests(unittest.TestCase):
                     inventory.write_text(document, encoding="utf-8")
                 output.write_bytes(sentinel)
                 result = subprocess.run(command, env=dict(os.environ, GITHUB_OUTPUT=str(output)),
-                                        capture_output=True, text=True, timeout=10)
+                                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("CTest plan refused:", result.stderr)
                 self.assertEqual(output.read_bytes(), sentinel)
@@ -203,7 +206,7 @@ class CTestShardTests(unittest.TestCase):
                                  "plan", "--directory", str(self.root), "--profile", profile,
                                  "--shard", str(shard), "--selection", selection],
                                 env=dict(os.environ, GITHUB_OUTPUT=str(output)),
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                             CaseProgressResult._phase(profile, selection, shard, "positive-finish")
                             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                             manifest = shards.read_json(self.root / "ctest.partition.json")
@@ -242,7 +245,7 @@ class CTestShardTests(unittest.TestCase):
                                  "plan", "--directory", str(self.root), "--profile", profile,
                                  "--shard", str(shard), "--selection", selection],
                                 env=dict(os.environ, GITHUB_OUTPUT=str(output)),
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                             CaseProgressResult._phase(profile, selection, shard, "negative-finish")
                             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                             for name, content in before.items():
@@ -493,7 +496,7 @@ class CTestShardTests(unittest.TestCase):
                         result = subprocess.run([sys.executable, "-I", "-B", script, "plan", "--directory", str(directory),
                                                  "--profile", profile, "--shard", "1"],
                                                 env=dict(os.environ, GITHUB_OUTPUT=str(outputs[-1])),
-                                                capture_output=True, text=True, timeout=10)
+                                                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertIn("execution inventory differs" if change == "command" else "non-finite", result.stderr)
                         self.assertEqual(result.stdout, "")
@@ -580,11 +583,11 @@ class CTestShardTests(unittest.TestCase):
         configured = subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
                         "--trace-expand", "--trace-format=json-v1",
                         f"-DPython3_EXECUTABLE={sys.executable}"],
-                       check=True, capture_output=True, text=True, encoding="utf-8", timeout=10)
+                       check=True, capture_output=True, text=True, encoding="utf-8", timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
         cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
         self.assertNotRegex(cache, r"(?m)^CMAKE_(?:C|CXX)_COMPILER:")
         result = subprocess.run(["ctest", "--test-dir", str(build), "--show-only=json-v1"],
-                                check=True, capture_output=True, text=True, encoding="utf-8", timeout=10)
+                                check=True, capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
         rows = shards.inventory(json.loads(result.stdout))
         declarations = [json.loads(line) for line in configured.stderr.splitlines() if line.startswith("{")]
         self.assert_registration_inventory(rows, declarations)
@@ -751,7 +754,7 @@ class CTestShardTests(unittest.TestCase):
             (build / "CTestTestfile.cmake").write_text("\n".join(declarations) + "\n", encoding="utf-8")
             result = subprocess.run(["ctest", "--test-dir", str(build), "--parallel", str(parallel),
                                      "--no-tests=error", "--output-on-failure"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((build / "order").read_text(encoding="utf-8").splitlines(), names)
             self.assertFalse((build / "active").exists())
@@ -902,7 +905,7 @@ class CTestShardTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-I", "-B", str(ROOT / command[1]), "plan", "--profile", "asan",
                      "--shard", str(shard), "--directory", str(self.root), "--timings", str(timing_path)],
-                    capture_output=True, text=True, timeout=10)
+                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 manifest = shards.read_json(self.root / "ctest.partition.json")
                 self.assertEqual(manifest, {**shards.evidence_for(
@@ -1034,7 +1037,7 @@ class CTestShardTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-I", "-B", str(Path(__file__).with_name(script)), "plan",
                      "--directory", str(self.root), "--profile", profile, "--shard", "1"],
-                    capture_output=True, text=True, timeout=10)
+                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 manifest = shards.read_json(self.root / "ctest.partition.json")
                 shards.validate_union([row["name"] for row in selected], manifest["partitions"])
@@ -1639,7 +1642,7 @@ class CTestShardTests(unittest.TestCase):
                                     (["--shard", "3"], 1),
                                     (["--shard", "4"], 2)):
             result = subprocess.run([sys.executable, "-I", "-B", script, "plan", "--directory", str(self.root),
-                                     *arguments], capture_output=True, text=True, timeout=10)
+                                     *arguments], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
             self.assertFalse((self.root / "ctest.partition.json").exists())
             self.assertFalse((self.root / "ctest.shard-index.txt").exists())
@@ -1711,7 +1714,7 @@ class CTestShardTests(unittest.TestCase):
                     shards.merge(self.root, output, profile=profile, selection=selection)
                     arguments[1] = str(minimum)
                     result = subprocess.run([sys.executable, "-I", "-B", checker, str(output), *arguments],
-                                            capture_output=True, text=True, timeout=10)
+                                            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(len(list(ET.parse(output).iter("testcase"))), minimum)
                     complete = output.read_bytes()
@@ -1721,7 +1724,7 @@ class CTestShardTests(unittest.TestCase):
                             "name", "Unrelated.Replacement")
                         ET.ElementTree(report).write(output)
                         result = subprocess.run([sys.executable, "-I", "-B", checker, str(output), *arguments],
-                                                capture_output=True, text=True, timeout=10)
+                                                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertIn(f"Required CTest cases are missing:\n  - {missing}\n", result.stderr)
 
@@ -1860,8 +1863,7 @@ class CTestShardTests(unittest.TestCase):
         def discover(*filters):
             return subprocess.run(
                 [ctest, "--test-dir", str(fixture), "--show-only=json-v1", *filters],
-                capture_output=True, text=True, timeout=30,
-            )
+                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
 
         before = discover()
         self.assertEqual(before.returncode, 0, before.stdout + before.stderr)
@@ -1918,8 +1920,7 @@ class CTestShardTests(unittest.TestCase):
         def discover(*filters):
             return subprocess.run(
                 [ctest, "--test-dir", str(fixture), "--show-only=json-v1", *filters],
-                capture_output=True, text=True, timeout=30,
-            )
+                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
 
         return testfile, includes, discover
 
@@ -2056,7 +2057,7 @@ class CTestShardTests(unittest.TestCase):
                                      (["--needs-heavy", "false"], "light"),
                                      (["--selection", "heavy"], "heavy")):
             result = subprocess.run([sys.executable, "-I", "-B", script, "plan", "--directory", str(self.root),
-                                     "--shard", "1", *arguments], capture_output=True, text=True, timeout=10)
+                                     "--shard", "1", *arguments], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, 0, result.stderr)
             manifest = shards.read_json(self.root / "ctest.partition.json")
             self.assertEqual(manifest["selection"], selection)
@@ -2065,7 +2066,7 @@ class CTestShardTests(unittest.TestCase):
             (self.root / name).write_text(json.dumps({"tests": tests[1:]}), encoding="utf-8")
         before = (self.root / "ctest.partition.json").read_bytes()
         result = subprocess.run([sys.executable, "-I", "-B", script, "plan", "--directory", str(self.root),
-                                 "--shard", "1", "--needs-heavy", "false"], capture_output=True, text=True, timeout=10)
+                                 "--shard", "1", "--needs-heavy", "false"], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(result.returncode, 1)
         self.assertIn("full discovered inventory below floor", result.stderr)
         self.assertEqual((self.root / "ctest.partition.json").read_bytes(), before)
@@ -2222,7 +2223,7 @@ class CTestShardTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, "-I", "-B", script, "merge", "--directory", str(self.root),
                  "--output", str(args[1]), "--selection", "light"],
-                capture_output=True, text=True, timeout=10)
+                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("CTest merge refused:", result.stderr)
             try:
@@ -2371,7 +2372,7 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
                         with log.open("wb") as stream, ready.open("wb") as signal:
                             process = subprocess.Popen(argv, stdout=signal, stderr=stream)
                             try:
-                                deadline = time.monotonic() + 10
+                                deadline = time.monotonic() + HANG_GUARD_SECONDS
                                 while not ready.stat().st_size:
                                     if process.poll() is not None or time.monotonic() >= deadline:
                                         self.fail("owned child did not reach its waiting case")
@@ -2387,7 +2388,7 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
                                 process.communicate()
                         data = log.read_bytes()
                     else:
-                        result = subprocess.run(argv, capture_output=True, timeout=10)
+                        result = subprocess.run(argv, capture_output=True, timeout=HANG_GUARD_SECONDS)
                         self.assertEqual(result.returncode, 1 if outcome == "failure" else 0)
                         self.assertEqual(result.stdout, b"")
                         data = result.stderr

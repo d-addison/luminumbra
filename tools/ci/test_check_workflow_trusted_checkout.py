@@ -268,7 +268,7 @@ class ReaderTests(unittest.TestCase):
         )
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", program, str(HERE / "check_workflow_trusted_checkout.py"), text],
-            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+            capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1581,7 +1581,7 @@ class CommandLineTests(unittest.TestCase):
                     path.write_text(text, encoding="utf-8")
                     result = subprocess.run(
                         [sys.executable, "-I", "-B", str(HERE / "check_workflow_trusted_checkout.py"), str(path)],
-                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+                        capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS,
                     )
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn(path.name, result.stderr)
@@ -1618,8 +1618,8 @@ class CommandLineTests(unittest.TestCase):
                 with self.subTest(source=source):
                     result = subprocess.run(
                         [sys.executable, "-I", "-B", str(script), "--root", str(workspace)],
-                        cwd=root, capture_output=True, text=True, timeout=10,
-                    )
+                        cwd=root, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS,
+                     encoding="utf-8")
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertIn("1 privileged checkout" if expected == 0 else ".github/workflows/fixture.yml",
                                   result.stdout)

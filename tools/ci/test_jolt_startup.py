@@ -17,6 +17,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS, HANG_GUARD_SECONDS
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("jolt_startup", ROOT / "tools/ci/jolt_startup.py")
 MODULE = importlib.util.module_from_spec(SPEC)
@@ -80,10 +83,10 @@ class PatchIntegrationTests(unittest.TestCase):
         subprocess.run(
             ["cmake", "-S", str(project), "-B", str(build), "-G", "Ninja",
              f"-DPython3_EXECUTABLE={sys.executable}"],
-            check=True, capture_output=True, text=True, timeout=10)
+            check=True, capture_output=True, text=True, timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
         result = subprocess.run(
             ["ctest", "--test-dir", str(build), "--show-only=json-v1"],
-            check=True, capture_output=True, text=True, timeout=10)
+            check=True, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         discovery = json.loads(result.stdout)
         self.assertEqual(len(discovery["tests"]), 1)
         test = discovery["tests"][0]
@@ -171,7 +174,7 @@ class PatchIntegrationTests(unittest.TestCase):
         def git(*arguments):
             return subprocess.run(
                 ["git", "-C", str(project), *arguments], check=True,
-                capture_output=True, text=True, timeout=10)
+                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
 
         git("init")
         git("config", "core.autocrlf", "true")
@@ -239,7 +242,7 @@ class PatchIntegrationTests(unittest.TestCase):
                 result = subprocess.run(
                     ["cmake", "-S", str(self.root), "-B", str(build), "-G", "Ninja",
                      "-DBUILD_TESTING=OFF", f"-DPython3_EXECUTABLE={interpreter}"],
-                    capture_output=True, text=True, timeout=10)
+                    capture_output=True, text=True, timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
                 if label == "supported":
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((self.output / self.name).read_bytes(), self.after)
@@ -317,7 +320,7 @@ class PatchIntegrationTests(unittest.TestCase):
                 result = subprocess.run(
                     ["cmake", "-S", str(self.root), "-B", str(build), "-G", "Ninja",
                      f"-DPython3_EXECUTABLE={sys.executable}"],
-                    capture_output=True, text=True, timeout=10)
+                    capture_output=True, text=True, timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
                 if refusal is None:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((build / "sources.txt").read_text(encoding="utf-8"), (output / self.name).as_posix())
@@ -376,7 +379,7 @@ class PatchIntegrationTests(unittest.TestCase):
         for command in commands:
             for repeat in range(2):
                 with self.subTest(command=command[0], repeat=repeat):
-                    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                    result = subprocess.run(command, capture_output=True, text=True, timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((self.output / self.name).read_bytes(), self.after)
                     self.assertEqual(target.read_bytes(), encoded)
@@ -389,7 +392,7 @@ class PatchIntegrationTests(unittest.TestCase):
         target.write_bytes(corrupted)
         output_metadata = (self.output / self.name).lstat()
         for command in commands:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=CMAKE_CONFIGURE_GUARD_SECONDS, encoding="utf-8")
             self.assertNotEqual(result.returncode, 0)
             self.assertRegex(result.stdout + result.stderr, r"wrong pinned\s+preimage")
             self.assertEqual(target.read_bytes(), corrupted)
@@ -798,7 +801,7 @@ class PatchIntegrationTests(unittest.TestCase):
     def test_cli_missing_source_returns_failure_without_output(self):
         result = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools/ci/jolt_startup.py"),
                                  "--source", str(self.base / "missing"), "--output", str(self.output)],
-                                capture_output=True, text=True, check=False)
+                                capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("refused", result.stderr)
         self.assertFalse(self.output.exists())
