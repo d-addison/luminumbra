@@ -207,10 +207,9 @@ jobs:
           Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
           & (Join-Path $jqRoot 'jq.exe') --version
           $jqRoot >> $env:GITHUB_PATH
-      # One Windows shard is enough: the contracts do not depend on the shard's test partition.
-      # Shard 2 carries them: with a warm compiler cache its build and test partition is the shorter one.
+      # Routine shard 2 carries the standalone contracts; captures use the companion job.
       - name: Run standalone Python contracts (including CTest-registered suites)
-        if: ${{ matrix.shard != 1 && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') }}
+        if: ${{ matrix.shard == 2 && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') }}
         id: python-contracts
         # A contract failure must not hide this shard's native results: the build and CTest
         # still run, and the final step below fails the job.
@@ -499,6 +498,94 @@ jobs:
         run: |
           Write-Output '::error::Standalone Python contracts failed; see the Run standalone Python contracts step.'
           exit 1
+
+  windows-msvc-python-contracts:
+    name: Windows / MSVC Python contracts qualification
+    needs: changes
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture && needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled()) }}
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          ref: ${{ needs.changes.outputs.head_sha }}
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+      - name: Select Python runtime
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+          architecture: x64
+          check-latest: false
+          allow-prereleases: false
+          freethreaded: false
+          update-environment: true
+      - name: Select test temporary directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $localData = [Environment]::GetFolderPath('LocalApplicationData')
+          $testTemp = (Join-Path $localData 'Temp/Luminumbra-tests').Replace('\', '/')
+          New-Item -ItemType Directory -Force -Path $testTemp | Out-Null
+          foreach ($variable in 'WINDOWS_TEST_TEMP', 'TMPDIR', 'TMP', 'TEMP') {
+            "$variable=$testTemp" >> $env:GITHUB_ENV
+          }
+          Write-Host "Test temporary directory: $testTemp"
+      - name: Verify runner prerequisites
+        shell: pwsh
+        run: '& "${{ steps.python.outputs.python-path }}" -I -B tools/ci/windows_runner_preflight.py --lane host-msvc'
+      - name: Install standalone Python test dependencies
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: |
+          & "$env:CI_PYTHON_EXECUTABLE" -m pip install --disable-pip-version-check numpy Pillow jsonschema
+      - name: Stage jq
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '1.8.1'
+          $asset = 'jq-windows-amd64.exe'
+          $release = "https://github.com/jqlang/jq/releases/download/jq-$version"
+          $jqRoot = Join-Path $env:RUNNER_TEMP 'jq-bin'
+          New-Item -ItemType Directory -Force -Path $jqRoot | Out-Null
+          $pending = Join-Path $jqRoot 'jq.pending'
+          $checksums = Join-Path $jqRoot 'sha256sum.txt'
+          Invoke-WebRequest -Uri "$release/$asset" -OutFile $pending
+          Invoke-WebRequest -Uri "$release/sha256sum.txt" -OutFile $checksums
+          # Match exactly one entry from this pinned release's published manifest.
+          $entries = @(Get-Content -Encoding utf8 $checksums | Where-Object { $_ -match '^[0-9a-f]{64}  jq-windows-amd64\.exe$' })
+          if ($entries.Count -ne 1) { throw 'jq checksum manifest has no unique Windows asset' }
+          $expected = $entries[0].Substring(0, 64)
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $pending).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "jq sha256 mismatch: expected $expected, got $actual" }
+          Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
+          & (Join-Path $jqRoot 'jq.exe') --version
+          $jqRoot >> $env:GITHUB_PATH
+      - name: Run standalone Python contracts (including CTest-registered suites)
+        id: python-contracts
+        shell: pwsh
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: |
+          $pythonExecutable = $env:CI_PYTHON_EXECUTABLE
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          # Developer-shell setup can change PATH; retain the selected runtime.
+          Set-Alias -Name python -Value $pythonExecutable
+          python -B tools/ci/ci_paths.py python-tests
 
   windows-ucrt64:
     name: ${{ matrix.shard == 0 && 'Windows / MSYS2 UCRT64 full qualification' || format('Windows / MSYS2 UCRT64 shard {0}/2', matrix.shard) }}
