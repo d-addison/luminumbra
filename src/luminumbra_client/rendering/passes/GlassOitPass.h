@@ -59,10 +59,12 @@ public:
     // Releases the targets and the shaders.
     void destroy();
 
-    // Offers an existing R16F texture of the internal extent as the reveal target. It is
-    // used only when the targets are next created, belongs to its owner (this pass never
-    // deletes it), and must be offered again after destroy_targets(). Zero, or never
-    // calling this, keeps a private reveal texture.
+    // Offers an existing 2D R16F texture of the internal extent with nearest filtering
+    // as the reveal target. Invalid donors and incomplete borrowed attachments fall
+    // back to a private texture. The donor is used only when the targets are next
+    // created, belongs to its owner (this pass never deletes it), and must be offered
+    // again after destroy_targets(). Zero, or never calling this, keeps a private
+    // reveal texture.
     void set_borrowed_reveal_target(u32 texture) {
         m_borrowed_reveal_tex = texture;
     }

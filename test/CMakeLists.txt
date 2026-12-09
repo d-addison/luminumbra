@@ -876,6 +876,7 @@ target_link_libraries(shader_uniform_lookup_test PRIVATE luminumbra_client gtest
 add_executable(render_capture_test
     rendering/render_capture_test.cpp
     rendering/capture_forward_presence_test.cpp
+    rendering/glass_reveal_target_test.cpp
     # the capture-hooks TU under test (GL-free; direct source, same as
     # shader_reflection_test's ShaderReflection.cpp -- render_capture_test links
     # luminumbra_common, not luminumbra_client, so no duplicate symbols).
