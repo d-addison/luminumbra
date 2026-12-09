@@ -514,6 +514,15 @@ class CaptureContract(unittest.TestCase):
         with patch.object(capture, "command", return_value=OTHER), self.assertRaisesRegex(ValueError, "same candidate"):
             capture.validate_chain(HEAD, [])
 
+    def test_dirty_source_refusal_names_the_paths(self):
+        # The server-capture lane refused three dispatches as dirty without saying why;
+        # a server run had written logs/crash/ into the checkout.
+        status = "?? logs/\n M tools/perf/capture_sim_budget.py"
+        with patch.object(capture, "identity", return_value={}), \
+                patch.object(capture, "command", side_effect=[HEAD, status]):
+            with self.assertRaisesRegex(ValueError, r"dirty: \?\? logs/; M tools/perf/capture_sim_budget\.py$"):
+                capture.source_identity("server-capture", HEAD)
+
     def test_server_capture_wrong_revision_dirty_parameters_and_command_refuse(self):
         source = self.root.resolve()
         manifest = {"revision": HEAD, "source_dirty": False, "fixture_hash": HASH,

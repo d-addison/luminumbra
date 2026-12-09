@@ -3503,6 +3503,10 @@ add_test(NAME SimBudgetNeutralityContract_invalid_neutrality_does_not_publish_su
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
         SimBudgetNeutralityTests.test_invalid_neutrality_does_not_publish_success_manifest)
 set_tests_properties(SimBudgetNeutralityContract_invalid_neutrality_does_not_publish_success_manifest PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetNeutralityContract_server_crash_reports_stay_out_of_checkout_and_evidence
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
+        SimBudgetNeutralityTests.test_server_crash_reports_stay_out_of_checkout_and_evidence)
+set_tests_properties(SimBudgetNeutralityContract_server_crash_reports_stay_out_of_checkout_and_evidence PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
 # Keep every unittest method in one registration; the roster test pins this list.
 add_test(NAME SimBudgetReportContract_report_bounds_manifest_and_both_artifact_paths
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
