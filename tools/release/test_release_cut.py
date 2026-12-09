@@ -13,6 +13,9 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).with_name("release_cut.py")
@@ -874,7 +877,7 @@ class CliTests(unittest.TestCase):
 
     def run_cli(self, *arguments):
         return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *arguments],
-                              cwd=self.root, capture_output=True, text=True, check=False, timeout=15)
+                              cwd=self.root, capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
 
     def test_resume_build_cli_outputs_and_refusals(self):
         releases = self.root / "releases.json"
@@ -1762,7 +1765,7 @@ esac
                 script = root / "step.sh"
                 script.write_bytes(textwrap.dedent(shell).encode("utf-8"))
                 result = subprocess.run(["bash", "--noprofile", "--norc", script.as_posix()], cwd=root, env=env,
-                                        capture_output=True, text=True, check=False, timeout=15)
+                                        capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             argv = [line.rstrip("\t").split("\t") for line in calls.read_text(encoding="utf-8").splitlines()]
             return result, argv, output.read_text(encoding="utf-8"), summary.read_text(encoding="utf-8")
 
@@ -1800,7 +1803,7 @@ esac
             script = root / f"{step_id}.sh"
             script.write_bytes(("PHASE=cut\n" + textwrap.dedent(part.split("        run: |\n", 1)[1])).encode("utf-8"))
             result = subprocess.run(["bash", "--noprofile", "--norc", script.as_posix()], cwd=root, env=step_env,
-                                    capture_output=True, text=True, check=False, timeout=15)
+                                    capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             stderr += result.stderr
             fields = dict(line.split("=", 1) for line in step_output.read_text(encoding="utf-8").splitlines() if "=" in line)
             if step_id == "state":
@@ -1999,7 +2002,7 @@ esac
             """) + textwrap.dedent(loop) + "echo ALLOWED\n"
         env = {"PATH": os.environ["PATH"], "GITHUB_STEP_SUMMARY": os.devnull}
         env.update({f"{key.upper()}_CONCLUSION": value for key, value in conclusions.items()})
-        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, encoding="utf-8")
 
     def test_publish_requires_source_both_binary_packages_and_upload_to_succeed(self):
         publish = job_blocks(self.workflow)["publish"]

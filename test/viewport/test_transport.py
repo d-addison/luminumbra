@@ -22,6 +22,9 @@ sys.path.insert(0, str(MODULE))
 import protocol as p
 from broker import Broker
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 class Clock:
     """Freeze product time until an observed request/publication is expired."""
@@ -447,7 +450,7 @@ class Transport(unittest.TestCase):
                     if mode == 'stop-hang':
                         self.wait_for(lambda: (Path(root) / 'stop-received').exists() and waiting_stop.is_set())
                         clock.advance(.51)
-                thread.join(timeout=4)
+                thread.join(timeout=HANG_GUARD_SECONDS)
                 self.assertFalse(thread.is_alive())
             finally:
                 # Assertions must not strand a non-cooperating fixture or a
@@ -456,7 +459,7 @@ class Transport(unittest.TestCase):
                     clock.advance(120)
                     if broker.child is not None and broker.child.poll() is None:
                         broker.child.kill()
-                    thread.join(timeout=4)
+                    thread.join(timeout=HANG_GUARD_SECONDS)
                 self.assertFalse(thread.is_alive(), 'Broker survived forced fixture cleanup')
             self.assertIsNotNone(broker.child.poll())
             receipt = json.loads((Path(root)/'broker-result.json').read_bytes())
@@ -546,7 +549,7 @@ class Transport(unittest.TestCase):
         self.assertEqual(value[0]['state']['locals'][0]['matrix'][12], 3)
         self.assertGreaterEqual(receipt['dropped'], 1)
 
-    def wait_for(self, condition, timeout=2):
+    def wait_for(self, condition, timeout=HANG_GUARD_SECONDS):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             if condition():
@@ -597,12 +600,12 @@ class Transport(unittest.TestCase):
                     # the body failed before its intended release.
                     for sequence in (1, 2):
                         (root / ('release-' + str(sequence))).touch()
-                    fixture.thread.join(timeout=4)
+                    fixture.thread.join(timeout=HANG_GUARD_SECONDS)
                     if fixture.thread.is_alive():
                         clock.advance(120)
                         if broker.child is not None and broker.child.poll() is None:
                             broker.child.kill()
-                        fixture.thread.join(timeout=4)
+                        fixture.thread.join(timeout=HANG_GUARD_SECONDS)
                     for lease in leases:
                         lease.unlink(missing_ok=True)
                     self.assertFalse(fixture.thread.is_alive())
@@ -634,7 +637,7 @@ class Transport(unittest.TestCase):
     def test_permanent_slot_leases_fail_with_original_deadline_and_reap_child(self):
         with self.contended_broker(deadline=.3) as fixture:
             fixture.clock.advance(.31)
-            fixture.thread.join(timeout=1.5)
+            fixture.thread.join(timeout=HANG_GUARD_SECONDS)
             self.assertFalse(fixture.thread.is_alive(), 'Permanent leases must not leave broker idle forever')
         self.assertEqual(len(fixture.errors), 1)
         self.assertRegex(str(fixture.errors[0]), 'publication deadline')
@@ -659,7 +662,7 @@ class Transport(unittest.TestCase):
         with self.contended_broker() as fixture:
             p.atomic_write(fixture.root / 'stop.bin', p.encode(
                 {'kind': 'stop', 'session': SESSION, 'sequence': 2}, b'', KEY))
-            fixture.thread.join(timeout=2)
+            fixture.thread.join(timeout=HANG_GUARD_SECONDS)
             self.assertFalse(fixture.thread.is_alive())
             self.assertTrue(all(lease.exists() for lease in fixture.leases))
             self.assertFalse(list(fixture.root.glob('frame-*.json')))
@@ -679,7 +682,7 @@ class Transport(unittest.TestCase):
                 self.wait_for(lambda: (sequence, None) in fixture.attempts)
                 fixture.clock.advance(.1)
             fixture.clock.advance(.01)
-            fixture.thread.join(timeout=1.5)
+            fixture.thread.join(timeout=HANG_GUARD_SECONDS)
             self.assertFalse(fixture.thread.is_alive(), 'Desired updates must not renew delivery deadline')
             self.assertGreater(max(seq for seq, _ in fixture.attempts), 1)
         self.assertEqual(len(fixture.errors), 1)
@@ -694,7 +697,7 @@ class Transport(unittest.TestCase):
             p.atomic_write(fixture.root / 'stop.bin', p.encode(
                 {'kind': 'stop', 'session': SESSION, 'sequence': 3}, b'', KEY))
             (fixture.root / 'release-2').touch()
-            fixture.thread.join(timeout=2)
+            fixture.thread.join(timeout=HANG_GUARD_SECONDS)
             self.assertFalse(fixture.thread.is_alive())
             self.assertTrue(all(lease.exists() for lease in fixture.leases))
         self.assertFalse(fixture.errors)

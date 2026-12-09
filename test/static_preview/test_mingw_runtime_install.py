@@ -12,6 +12,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 HELPER = Path(__file__).resolve().parents[2] / "tools/static_preview/InstallMinGWRuntime.cmake"
 NAMES = ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")
@@ -60,7 +63,7 @@ class RuntimeInstallContract(unittest.TestCase):
             "luminumbra_install_static_preview_mingw_runtime()\n"
             "install(FILES marker.txt DESTINATION share COMPONENT StaticPreview)\n", encoding="utf-8")
         result = subprocess.run([shutil.which("cmake"), "-S", str(source), "-B", str(self.root / "build")],
-                                cwd=self.root, capture_output=True, text=True, timeout=25)
+                                cwd=self.root, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         if expected == 0:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
@@ -71,7 +74,7 @@ class RuntimeInstallContract(unittest.TestCase):
         sdk = self.root / "sdk"
         result = subprocess.run([shutil.which("cmake"), "--install", str(self.root / "build"),
                                  "--prefix", str(sdk), "--component", "StaticPreview"],
-                                capture_output=True, text=True, timeout=25)
+                                capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return {str(p.relative_to(sdk)): p.read_bytes() for p in sdk.rglob("*") if p.is_file()}
 

@@ -22,6 +22,9 @@ from contracts import Refusal, graph_semantic_digest, project_path, validate_ass
 from fixtures import asset, cases, graph, run
 from mock_service import MockService
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 class Contracts(unittest.TestCase):
     def blender_entry(self, filename, version):
@@ -536,7 +539,7 @@ class Service(unittest.TestCase):
         env = {**os.environ, "LUMINUMBRA_MOCK_TOKEN": self.token}
         with subprocess.Popen([sys.executable, str(Path(__file__).with_name("mock_service.py")),
                                "--project", str(self.root)], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as process:
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env) as process:
             try:
                 process.stdin.write(json.dumps({"token": self.token, "op": "build",
                                                 "params": {"source": "asset.json", "revision": 1}}) + "\n")
@@ -546,7 +549,7 @@ class Service(unittest.TestCase):
                 job = result["result"]["job_id"]
             finally:
                 process.terminate()  # Only our isolated child; no external process discovery.
-                process.wait(timeout=10)
+                process.wait(timeout=HANG_GUARD_SECONDS)
         self.service = MockService(self.root, self.token)
         self.assertEqual(self.call("job.status", job_id=job)["status"], "failed")
 

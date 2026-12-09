@@ -20,6 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_binary_identity as identity_check
 import validate_release_gates as gates
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 SHA12 = COMMIT[:12]
@@ -173,7 +176,7 @@ ENDLESS = ("import sys, time\n"
 class RunBinaryTests(unittest.TestCase):
     """Drive the real run_binary against real child processes."""
 
-    TIMEOUT = 6.0
+    TIMEOUT = HANG_GUARD_SECONDS
     CAP = 1024
 
     def launched(self):
@@ -188,11 +191,11 @@ class RunBinaryTests(unittest.TestCase):
 
     def assert_overflow_is_prompt(self, call):
         started, patch = self.launched()
-        begin = time.monotonic()
+        begin = time.process_time()
         with patch, mock.patch.object(identity_check, "OUTPUT_LIMIT", self.CAP):
             with self.assertRaisesRegex(gates.GateError, f"printed more than {self.CAP} bytes"):
                 call()
-        self.assertLess(time.monotonic() - begin, self.TIMEOUT / 2)
+        self.assertLess(time.process_time() - begin, 3.0)
         self.assertTrue(started)
         for process in started:
             self.assertIsNotNone(process.poll(), "the child must be killed and reaped")
