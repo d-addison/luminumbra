@@ -90,18 +90,18 @@ public:
                  uint64_t frame_count,
                  const RuntimeReadinessReport& readiness);
 
-    void write_memory_watermark(const std::string& phase,
+    bool write_memory_watermark(const std::string& phase,
                                 const ProcessMemoryStats& memory,
                                 uint64_t measured_bytes);
 
-    void write_shutdown(const std::vector<std::string>& milestones,
+    bool write_shutdown(const std::vector<std::string>& milestones,
                         const Luminumbra::JobSystem::RuntimeStats& job_stats);
 
     void mark_unhandled_exception(uint32_t exception_code);
 
     // Incremental shutdown record: rewrites shutdown.json after every milestone with
     // "complete": false so a hang during teardown localizes to the last stage reached.
-    void write_shutdown_progress(const std::vector<std::string>& milestones);
+    bool write_shutdown_progress(const std::vector<std::string>& milestones);
 
 private:
     static nlohmann::json MemoryToJson(const ProcessMemoryStats& memory);
@@ -126,7 +126,7 @@ private:
                                     const RuntimeReadinessReport& readiness) const;
 
     nlohmann::json audio_acceptance_json() const;
-    void write_last_known() const;
+    bool write_last_known() const;
 
     const std::unique_ptr<IAudioManager>* m_audio = nullptr;
     const luminumbra::core::SystemConfig* m_audio_settings = nullptr;
@@ -135,7 +135,7 @@ private:
     bool m_enable_audio_requested = false;
     std::uint64_t m_audio_document_generation = 0;
 
-    // True once an incremental shutdown record has been written (watchdog armed), so
+    // True once incremental shutdown recording starts (watchdog armed), so
     // the final record adds "complete" only in that mode and is otherwise unchanged.
     bool m_wrote_shutdown_progress = false;
 
