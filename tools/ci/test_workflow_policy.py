@@ -70,6 +70,8 @@ def write_bash_script(path, script):
 
 
 def run_bash_script(script, *, flags=("-e", "-o", "pipefail"), executable=BASH, arguments=(), **kwargs):
+    if kwargs.get("text") or kwargs.get("universal_newlines"):
+        kwargs.setdefault("encoding", "utf-8")
     # Close the LF-only file before Bash opens it; keep scripts out of Windows argv.
     with tempfile.TemporaryDirectory(prefix="workflow shell ") as directory:
         path = write_bash_script(Path(directory) / "script.sh", script)
@@ -3648,7 +3650,7 @@ class WorkflowRequiredAggregatePolicyTests(WorkflowPolicyFixture, unittest.TestC
                 path = Path(directory) / f"{job_id}.sh"
                 write_bash_script(path, "\n".join(driver) + "\n")
                 process = subprocess.run([BASH, "--noprofile", "--norc", path.as_posix()],
-                                         cwd=directory, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
+                                         cwd=directory, capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
                 observed = process.stdout.splitlines()
                 self.assertEqual(len(observed), sum(len(key[-1]) for key in observations))
@@ -4713,7 +4715,7 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
                     self.assertIn(action, output.getvalue())
             api_path.write_text(json.dumps({"total_count": 1, "workflow_runs": [self.base_run("main")]}), encoding="utf-8")
             process = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools/ci/base_match.py"), *argv],
-                                     capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
+                                     capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
             self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
             for payload in ("{", "null", "{}", json.dumps(self.base_event(base="devel")["pull_request"])):
                 pr_path.write_text(payload, encoding="utf-8")
@@ -4980,7 +4982,7 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
 
             def git(*arguments):
                 return subprocess.run(["git", "-C", str(repo), *arguments], env=environment, check=True,
-                                      capture_output=True, text=True).stdout.strip()
+                                      capture_output=True, text=True, encoding="utf-8").stdout.strip()
 
             git("init", "-q")
             (repo / "README").write_text("no verdicts\n", encoding="utf-8")
@@ -5385,7 +5387,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                     f"{main} refs/heads/main; }}")
         result = subprocess.run([BASH, "-c", f"set -euo pipefail\n{fake_git}\n{line}\n"
                                  f"printf '%s' \"${{remote%%[[:space:]]*}}\""],
-                                capture_output=True, text=True, check=True)
+                                capture_output=True, text=True, encoding="utf-8", check=True)
         self.assertEqual(result.stdout, main)
 
     def test_plan_qualifies_trigger_and_skips_complete_records(self):
@@ -5413,7 +5415,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 script = value(step, "run", 8)
                 self.assertTrue(script.startswith("set -euo pipefail"))
                 result = subprocess.run([BASH, "--noprofile", "--norc", "-n"], input=script,
-                                        text=True, capture_output=True, check=False, timeout=HANG_GUARD_SECONDS)
+                                        text=True, encoding="utf-8", capture_output=True, check=False, timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
 
     def test_least_privilege_and_secret_boundary(self):
@@ -5576,7 +5578,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 run = subprocess.run([BASH, "--noprofile", "--norc", "-c",
                                       'set -euo pipefail\nevidence=()\nurl=https://github.com/owner/repository/actions/runs/123\n'
                                       + script + '\nprintf "%s\\n" "${evidence[@]}"\n'],
-                                     cwd=ROOT, env=environment, text=True, capture_output=True,
+                                     cwd=ROOT, env=environment, text=True, encoding="utf-8", capture_output=True,
                                      check=False, timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual("owner-native-windows-smoke=" in run.stdout, accepted, run)
@@ -5613,7 +5615,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
 
             def git(*arguments, cwd, **kwargs):
                 return subprocess.run(["git", "-c", "commit.gpgsign=false", *arguments], cwd=cwd, env=environment,
-                                      check=True, capture_output=True, text=True, timeout=30, **kwargs).stdout.strip()
+                                      check=True, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, **kwargs, encoding="utf-8").stdout.strip()
 
             origin, work = base / "origin.git", base / "work"
             git("init", "--bare", "-b", "main", str(origin), cwd=base)
@@ -5658,7 +5660,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 (base / "temp").mkdir(exist_ok=True)
                 result = subprocess.run(
                     [BASH, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], cwd=work, capture_output=True,
-                    text=True, timeout=60, env=dict(
+                    text=True, encoding="utf-8", timeout=60, env=dict(
                         environment, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", GH_CALLS=str(calls),
                         GH_OPEN=str(open_pull_requests), GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=str(base / "temp"),
                         VERSION=version, QUALIFIED_COMMIT=qualified, RELEASE_PR_TOKEN="", RELEASE_SIGNING_KEY="",
@@ -6671,7 +6673,7 @@ class PolicyRouteCase(NamedTuple):
 
 def policy_run_route_case(case):
     return subprocess.run(case.command, cwd=case.cwd, env=dict(case.environment),
-                          capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
+                          capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
 
 
 def policy_route_results(cases, workers):
@@ -7540,7 +7542,7 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
         # outcome transport, not the runtime of the workflow grid.
         def launch(case):
             return subprocess.run(case.command, cwd=case.cwd, env=dict(case.environment),
-                                  capture_output=True, text=True, timeout=.2 if case.parameters == ("2",) else HANG_GUARD_SECONDS)
+                                  capture_output=True, text=True, encoding="utf-8", timeout=.2 if case.parameters == ("2",) else HANG_GUARD_SECONDS)
         for workers in (1, 2):
             with self.subTest(workers=workers), tempfile.TemporaryDirectory() as directory:
                 cases = [self.route_fixture(directory, 0, "import sys; print('refused'); sys.exit(7)"),

@@ -14,6 +14,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 PATH = Path(__file__).with_name('check-temporal-capture.py')
 C = runpy.run_path(str(PATH))
 D = C['D']
@@ -515,12 +518,12 @@ class TemporalCapture(unittest.TestCase):
             frame['light'][0] = .75
         self.seq.write()
         command = [sys.executable, '-I', '-B', str(PATH), str(self.seq.path), '--rois', str(self.seq.rois)]
-        first = subprocess.run(command, capture_output=True, text=True, timeout=20)
-        second = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        first = subprocess.run(command, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
+        second = subprocess.run(command, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(first.returncode, 0, first.stderr)
         diagnostic = subprocess.run([sys.executable, '-I', '-B', str(PATH.with_name('check-diagnostic-capture.py')),
             str(self.seq.root / 'frame-0.ppm.diagnostics.json'), '--rois', str(self.seq.rois)],
-            capture_output=True, text=True, timeout=20)
+            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(diagnostic.returncode, 0, diagnostic.stderr)
         self.assertEqual(first.stdout, second.stdout)
         report = json.loads(first.stdout)
@@ -532,7 +535,7 @@ class TemporalCapture(unittest.TestCase):
         self.assertLessEqual(sum(len(r['events']) for r in report['results']), 40)
         self.assertEqual(first.stdout.strip(), json.dumps(report, sort_keys=True, allow_nan=False, separators=(',', ':')))
         self.seq.path.write_bytes(b'partial')
-        failed = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        failed = subprocess.run(command, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(failed.stdout, '')
         self.assertEqual(json.loads(failed.stderr)['status'], 'invalid')
@@ -730,7 +733,7 @@ class TemporalCapture(unittest.TestCase):
         self.assertIsNone(record['values'])
         self.assertEqual(record['events'], [])
         process = subprocess.run([sys.executable, '-I', '-B', str(PATH), str(self.seq.path),
-                                  '--rois', str(self.seq.rois)], capture_output=True, text=True, timeout=20)
+                                  '--rois', str(self.seq.rois)], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertEqual(json.loads(process.stdout)['status'], 'fail')
         seq = Sequence(self.new_root(), 4)

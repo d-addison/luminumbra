@@ -469,7 +469,7 @@ raise SystemExit(module["main"](sys.argv[3:]))
 """
         child = subprocess.run([sys.executable, "-I", "-B", "-c", program,
                                 str(MODULE_PATH), str(count), *self.base_args(), *options],
-                               capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                               capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
         self.remember_custody(child.stderr)
         self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
 
@@ -1829,13 +1829,13 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
                                   str(self.root), str(self.matrix_path), str(ready),
                                   "publish" if during_publication else "prepare", self.base_args()[-1]],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True)
+                                 stderr=subprocess.PIPE, text=True, encoding="utf-8")
         def cleanup() -> None:
             if child.poll() is None:
                 child.kill()
-            child.communicate(timeout=_CHILD_TIMEOUT)
+            child.communicate(timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
         self.addCleanup(cleanup)
-        child._acceptance_deadline = time.monotonic() + _CHILD_TIMEOUT
+        child._acceptance_deadline = time.monotonic() + _CHILD_TIMEOUT  # short-wait: the registered entry has a hard 30 s budget; readiness shares its child deadline
         deadline = child._acceptance_deadline
         while not ready.exists():
             if child.poll() is not None:
@@ -2138,7 +2138,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
         lock = MODULE._refresh_lock_path(self.root)
         identity = os.stat(lock)
         child.kill()
-        child.communicate(timeout=_CHILD_TIMEOUT)
+        child.communicate(timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
         self.assertTrue(lock.exists())
         code, _, err = self.run_main(*self.base_args(), "--refresh-inventory")
         self.assertEqual(code, 0, err)
@@ -2185,7 +2185,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
         self.assertIn("lock open denied", err)
         # A real Git listing excludes private metadata even with untracked files.
         subprocess.run(["git", "init", "--quiet", str(self.root)], check=True, capture_output=True,
-                       timeout=_CHILD_TIMEOUT)
+                       timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
         self.assertNotIn(".git/acceptance-refresh.lock", PUBLIC_TREE.tracked_paths(self.root))
         self.assertEqual(PUBLIC_TREE.validate(self.root), [])
 
@@ -2580,7 +2580,7 @@ script.write_text('changed input', encoding='utf-8')
 """
         child = subprocess.run([sys.executable, "-I", "-B", "-c", program,
                                 str(self.root), str(args.write_doc)],
-                               capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                               capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
         self.assertEqual(child.returncode, 0, (child.stdout, child.stderr))
         self.assertIn("ExternalContract", MODULE.index_tests(self.root).ctest_names)
         self.assertErrorContains(baseline_matrix(), "file not found: tools/run.ps1")
@@ -6013,7 +6013,7 @@ raise SystemExit(module["main"](sys.argv[5:]))
         with self.subTest(denied=denied), self.retargetable_path(inventory, denied=denied) as (first, second, retarget):
             child = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(MODULE_PATH),
                                     str(inventory), str(first), str(second), *self.base_args(),
-                                    "--refresh-inventory"], capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                                    "--refresh-inventory"], capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
             self.remember_custody(child.stderr)
             self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
             journal = MODULE._refresh_lock_path(self.root).with_suffix(".transaction")
@@ -6371,7 +6371,7 @@ raise SystemExit(module["main"](sys.argv[3:]))
             self.interrupted_refresh(3)
             child = subprocess.run([sys.executable, "-I", "-B", "-c", program,
                                     str(MODULE_PATH), str(count), *self.base_args()],
-                                   capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
             self.remember_custody(child.stderr)
             self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
             with mock.patch.object(MODULE, "load_matrix",
@@ -7473,7 +7473,7 @@ options = ["--enroll-preparation"] if mode == "enroll" else (["--refresh-invento
 raise SystemExit(checker.main(sys.argv[4:] + options))
 '''
         child = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(MODULE_PATH), mode, boundary, *args],
-                               capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                               capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
         self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
         self.assertNotIn("preparation custody receipt:", child.stderr)
         self.assertEqual(child.stdout, "")
@@ -7630,14 +7630,14 @@ g["_replace_outputs"]([(journal.parent / "output", "candidate\r\n")], journal=jo
             output.write_bytes(b"original\r\n")
             receipt = MODULE._PreparationCustody.create(journal)
             child = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(MODULE_PATH),
-                                    str(journal), receipt, phase], capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                                    str(journal), receipt, phase], capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
             self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
             self.assertTrue(list(base.glob(".acceptance-*")))
             restart = subprocess.run([sys.executable, "-I", "-B", "-c",
                 'import importlib.util,pathlib,sys;spec=importlib.util.spec_from_file_location("acceptance_child",sys.argv[1]);'
                 'checker=importlib.util.module_from_spec(spec);sys.modules[spec.name]=checker;spec.loader.exec_module(checker);'
                 'checker._recover_outputs(pathlib.Path(sys.argv[2]),sys.argv[3])',
-                str(MODULE_PATH), str(journal), receipt], capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                str(MODULE_PATH), str(journal), receipt], capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
             self.assertEqual(restart.returncode, 0, (restart.stdout, restart.stderr))
             self.assertEqual(output.read_bytes(), b"candidate\r\n" if phase == "commit" else b"original\r\n")
             self.assertEqual(list(base.glob(".acceptance-*")), [])
@@ -8923,7 +8923,7 @@ raise SystemExit("termination boundary was not reached")
             try:
                 child = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(MODULE_PATH),
                                         str(base), phase, boundary, str(int(after)), "2" if candidate else "1", str(output_count)],
-                                       capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                                       capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
             except subprocess.TimeoutExpired as error:
                 # subprocess.run has killed/reaped the child. Keep the original
                 # exception and streams; expose bounded stderr in hosted logs.
@@ -8966,7 +8966,7 @@ except (g["MatrixError"], OSError) as error:
     raise SystemExit(2)
 '''
             resumed = subprocess.run([sys.executable, "-I", "-B", "-c", restart, str(MODULE_PATH), str(journal), phase, str(output_count)],
-                                     capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                                     capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
             if any(path.exists() for path in markers):
                 self.assertEqual(resumed.returncode, 2, (resumed.stdout, resumed.stderr))
                 self.assertIn("uncertain recovery preparation", resumed.stderr)
@@ -9030,7 +9030,7 @@ watchdog.start()
 watchdog.join()
 '''
         bounded = run([sys.executable, "-I", "-B", "-c", control],
-                      capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                      capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
         self.assertEqual(bounded.returncode, 0, bounded.stderr)
         self.assertEqual(bounded.stdout, "")
         records = bounded.stderr.encode("ascii").splitlines(keepends=True)
@@ -9054,7 +9054,7 @@ watchdog.join()
                                  "atexit.register(watchdog.cancel)")
         control += "main_thread = -1\ndump_stack()\n"
         normal = run([sys.executable, "-I", "-B", "-c", control],
-                     capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                     capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
         self.assertEqual(normal.returncode, 0, normal.stderr)
         self.assertEqual(normal.stdout, "")
         self.assertEqual(normal.stderr, "phase=imports\nstack-main-limit6=\ncancelled\n")
@@ -9537,7 +9537,7 @@ watchdog.join()
         with self.subTest(value=value):
             child = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
                                     "--contract-partition", value],
-                                   capture_output=True, text=True, timeout=_CHILD_TIMEOUT)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_TIMEOUT)  # short-wait: the registered entry has a hard 30 s budget and at most 24 s of child allowances
             self.assertEqual(child.returncode, 1)
             self.assertIn("invalid contract partition" if value != "unknown" else
                           "invalid literal for int()", child.stderr)
