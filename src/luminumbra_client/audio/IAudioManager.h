@@ -104,6 +104,11 @@ public:
     virtual bool SetEventVolume(AudioEventHandle handle, float volume) = 0;
     virtual bool
     SetEventParameter(AudioEventHandle handle, const AudioParamID& paramID, float value) = 0;
+
+    // Drop any non-owning reference to the live physics world. Called at every world
+    // replacement / exit boundary (FrameAudioState::Reset) so Update() can never ray-cast
+    // against a PhysicsSystem that GameSession already destroyed. Default: nothing bound.
+    virtual void DetachPhysicsSystem() {}
 };
 
 // Factory function to create the concrete instance based on config/build flags
