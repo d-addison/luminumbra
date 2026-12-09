@@ -262,6 +262,58 @@ TEST_F(NativePluginLoaderTest, LoadsRelativeUnicodePathAndRetainsVerifiedImage) 
 }
 
 #if defined(_WIN32)
+TEST_F(NativePluginLoaderTest, ParentPinsDenyDeletionWhileLoadingAndChildWritesSucceed) {
+    const auto directory = std::filesystem::current_path() / "native-plugin-parent-pin";
+    ASSERT_TRUE(std::filesystem::create_directory(directory));
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } cleanup{directory};
+    const auto file = directory / Plugin().filename();
+    std::filesystem::copy_file(Plugin(), file);
+    {
+        NativePluginLoader loader;
+        ASSERT_EQ(loader.load(file, Pin(file), true, Host()), Result::Loaded);
+        EXPECT_TRUE(loader.active());
+        EXPECT_EQ(Recorded().initialized, 1);
+        const Luminumbra::Filesystem::NativeFileOwner deletion(
+            CreateFileW(directory.c_str(),
+                        DELETE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS,
+                        nullptr));
+        const auto deletion_error = GetLastError();
+        EXPECT_EQ(deletion.get(), INVALID_HANDLE_VALUE);
+        EXPECT_EQ(deletion_error, static_cast<DWORD>(ERROR_SHARING_VIOLATION));
+        // Parent pins allow writes beneath the directory, including a second
+        // loader's initialization, without releasing the first loader's pin.
+        const auto sibling = directory / "sibling.dll";
+        std::filesystem::copy_file(Plugin(), sibling);
+        NativePluginLoader other;
+        ASSERT_EQ(other.load(sibling, Pin(sibling), true, Host()), Result::Loaded);
+        EXPECT_EQ(Recorded().initialized, 2);
+        const auto child = directory / "child";
+        ASSERT_TRUE(std::filesystem::create_directory(child));
+        const auto moved = directory / "moved-child";
+        std::filesystem::rename(child, moved);
+        EXPECT_TRUE(std::filesystem::remove(moved));
+    }
+    const Luminumbra::Filesystem::NativeFileOwner deletion(
+        CreateFileW(directory.c_str(),
+                    DELETE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    nullptr));
+    EXPECT_NE(deletion.get(), INVALID_HANDLE_VALUE);
+}
+
 TEST_F(NativePluginLoaderTest, RefusesAnExistingWriterAndDevicePath) {
     NativePluginLoader loader;
     const auto path = Plugin("writer");

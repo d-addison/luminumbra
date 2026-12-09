@@ -247,11 +247,13 @@ inline HANDLE WindowsPublishWithoutReplacement(HANDLE file,
                                                DWORD access,
                                                const BoundPublicationStage* stage = nullptr) {
     WindowsPublicationHandle original(file);
+    // Data access registers denied delete sharing for both directory names.
+    // Write sharing permits link creation, source retirement and recovery below.
     const WindowsPublicationHandle parent(
         ::CreateFileW(destination.parent_path().empty()
                           ? L"."
                           : Filesystem::NativeFilePath(destination.parent_path()).c_str(),
-                      FILE_READ_ATTRIBUTES,
+                      FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
                       FILE_SHARE_READ | FILE_SHARE_WRITE,
                       nullptr,
                       OPEN_EXISTING,
@@ -264,7 +266,7 @@ inline HANDLE WindowsPublishWithoutReplacement(HANDLE file,
     const WindowsPublicationHandle source_parent(::CreateFileW(
         source.parent_path().empty() ? L"."
                                      : Filesystem::NativeFilePath(source.parent_path()).c_str(),
-        FILE_READ_ATTRIBUTES,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
         OPEN_EXISTING,
@@ -984,8 +986,9 @@ private:
     }
 
     ScopedFile bind_publication_parent(const std::filesystem::path& path) {
+        // Pin this name with data access, while allowing publication's child writes.
         ScopedFile parent(::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
-                                        FILE_READ_ATTRIBUTES,
+                                        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE,
                                         nullptr,
                                         OPEN_EXISTING,

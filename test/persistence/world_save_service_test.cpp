@@ -3182,7 +3182,84 @@ struct RemovalHookReset {
         Luminumbra::Persistence::set_snapshot_step_hook_for_testing(nullptr);
     }
 };
+
+#if defined(_WIN32)
+bool& RetainedParentPinObserved() {
+    static bool observed = false;
+    return observed;
+}
+
+void VerifyRetainedParentPin(const char* step, const std::filesystem::path& source) {
+    if (std::string_view(step) != "retained-journal-parent-bound")
+        return;
+    RetainedParentPinObserved() = true;
+    const auto parent = source.parent_path();
+    const auto deletion = ::CreateFileW(parent.c_str(),
+                                        DELETE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr,
+                                        OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS,
+                                        nullptr);
+    const auto deletion_error = ::GetLastError();
+    EXPECT_EQ(deletion, INVALID_HANDLE_VALUE);
+    EXPECT_EQ(deletion_error, static_cast<DWORD>(ERROR_SHARING_VIOLATION));
+    if (deletion != INVALID_HANDLE_VALUE) {
+        EXPECT_TRUE(::CloseHandle(deletion));
+    }
+    const auto writer = ::CreateFileW(parent.c_str(),
+                                      FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_FLAG_BACKUP_SEMANTICS,
+                                      nullptr);
+    EXPECT_NE(writer, INVALID_HANDLE_VALUE);
+    if (writer != INVALID_HANDLE_VALUE) {
+        EXPECT_TRUE(::CloseHandle(writer));
+    }
+}
+#endif
 } // namespace
+
+#if defined(_WIN32)
+TEST(WorldSaveService, RetainedJournalParentPinDeniesDeletionAndPermitsChildRename) {
+    const TempSaveDir save("retained_parent_pin");
+    const auto source = save.path() / "journal";
+    const auto destination = save.path() / "retained-journal";
+    ASSERT_TRUE(std::filesystem::create_directory(source));
+    ASSERT_TRUE(WorldSaveService::create_file_durably(source / "payload", "owned bytes"));
+    WorldSaveService::ArtifactIdentity parent_identity{}, source_identity{};
+    bool missing = false;
+    ASSERT_TRUE(WorldSaveService::artifact_identity(save.path(), parent_identity, missing, true));
+    ASSERT_FALSE(missing);
+    ASSERT_TRUE(WorldSaveService::artifact_identity(source, source_identity, missing, true));
+    ASSERT_FALSE(missing);
+    RetainedParentPinObserved() = false;
+    const RemovalHookReset reset;
+    Luminumbra::Persistence::set_snapshot_step_hook_for_testing(&VerifyRetainedParentPin);
+    ASSERT_TRUE(WorldSaveService::retain_owned_directory(
+        source, destination, source_identity, parent_identity, nullptr));
+    EXPECT_TRUE(RetainedParentPinObserved());
+    EXPECT_FALSE(std::filesystem::exists(source));
+    EXPECT_EQ(ReadFileBytes(destination / "payload"), "owned bytes");
+    WorldSaveService::ArtifactIdentity moved_identity{};
+    ASSERT_TRUE(WorldSaveService::artifact_identity(destination, moved_identity, missing, true));
+    EXPECT_FALSE(missing);
+    EXPECT_EQ(moved_identity, source_identity);
+    const auto deletion = ::CreateFileW(save.path().c_str(),
+                                        DELETE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr,
+                                        OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS,
+                                        nullptr);
+    EXPECT_NE(deletion, INVALID_HANDLE_VALUE);
+    if (deletion != INVALID_HANDLE_VALUE) {
+        EXPECT_TRUE(::CloseHandle(deletion));
+    }
+}
+#endif
 
 TEST(WorldSaveService, RemovalCompletionFailureRemainsRetryable) {
     using namespace Luminumbra::Persistence;
