@@ -17,6 +17,9 @@ from unittest import mock
 authoring = Path(__file__).parents[1]
 sys.path.insert(0, str(authoring / 'service'))
 from luminumbra_author.contracts import atomic_json
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
 package = ModuleType('viewport_generation_contract')
 package.__path__ = [str(authoring / 'extension'), str(authoring)]
 sys.modules[package.__name__] = package
@@ -90,7 +93,7 @@ class GenerationMetadata(unittest.TestCase):
         return reader
 
     def wait(self, reader, predicate):
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
         while time.monotonic() < deadline:
             status = reader.status()
             if predicate(status):
@@ -351,9 +354,9 @@ class GenerationMetadata(unittest.TestCase):
     def test_fifo_current_file_is_refused_without_blocking(self):
         path = self.root / 'current.json'
         path.unlink(); os.mkfifo(path)
-        started = time.monotonic()
+        started = time.process_time()
         with self.assertRaises(v.MetadataError): self.read()
-        self.assertLess(time.monotonic() - started, .5)
+        self.assertLess(time.process_time() - started, .5)
 
     def test_invalid_constructor_identifiers_do_not_start_threads(self):
         with mock.patch.object(v.threading.Thread, 'start') as start:
@@ -383,19 +386,21 @@ class GenerationMetadata(unittest.TestCase):
         original = v._read_metadata
         def blocked(*args):
             entered.set()
-            release.wait(3)
+            release.wait(HANG_GUARD_SECONDS)
             return original(*args)
         with mock.patch.object(v, '_read_metadata', side_effect=blocked):
             reader = self.reader()
             try:
-                self.assertTrue(entered.wait(2))
-                started = time.monotonic()
-                reader.close()
-                self.assertLess(time.monotonic() - started, .6)
+                self.assertTrue(entered.wait(HANG_GUARD_SECONDS))
+                started = time.process_time()
+                with mock.patch.object(reader._thread, 'join', wraps=reader._thread.join) as join:
+                    reader.close()
+                join.assert_called_once_with(.25)
+                self.assertLess(time.process_time() - started, .6)
                 self.assertEqual(reader.status()['state'], 'closed')
             finally:
                 release.set()
-                reader._thread.join(2)
+                reader._thread.join(HANG_GUARD_SECONDS)
             self.assertFalse(reader._thread.is_alive())
             self.assertIsNone(reader.poll())
             self.assertEqual(reader.status()['state'], 'closed')

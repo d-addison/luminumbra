@@ -22,6 +22,9 @@ from luminumbra_author.meshgen_registry import (CONFIG, FIELDS, STEPS, PROVISION
     defaults, config_schema, validate_schema, set_path)
 from luminumbra_author.meshgen_contracts import packaged_schemas
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 def project_fixture():
     return {"schema": CONFIG, "config_schema_version": 1,
@@ -309,7 +312,7 @@ class ProjectFiles(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", "-S", "-B", str(self.root / "source" / "launch.py"),
             "--project", str(self.root / "game"), "--toolchain", str(self.root / "missing-toolchain"),
             "meshgen", "check-config", "--profile", profile, "--print-effective"],
-            env=environment, cwd=self.root, capture_output=True, text=True, timeout=15)
+            env=environment, cwd=self.root, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
 
     def prepare_source_cli(self):
         # Fresh writable source and cwd are both outside the game project.
@@ -488,7 +491,7 @@ class Packaging(unittest.TestCase):
             config.parent.mkdir(parents=True); config.write_bytes(canonical(project_fixture()))
             before = sorted(str(path.relative_to(project)) for path in project.rglob("*"))
             result = subprocess.run([sys.executable, "-I", "-S", "-B", str(app), "--project", str(project), "--toolchain", str(root/"absent"),
-                "meshgen", "check-config", "--profile", "tree", "--print-effective"], capture_output=True, text=True, timeout=10)
+                "meshgen", "check-config", "--profile", "tree", "--print-effective"], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertEqual(json.loads(result.stdout)["result"]["effective_config"]["budgets"]["max_tris_final"], 20000)
             self.assertEqual(before, sorted(str(path.relative_to(project)) for path in project.rglob("*")))

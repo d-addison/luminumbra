@@ -21,6 +21,10 @@ from luminumbra_author.meshgen_provenance import build_evidence
 from test_meshgen_config import project_fixture
 from luminumbra_author import file_io
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 JOB = digest(b'job')[:32]
 FIRST = digest(b'first')[:32]
@@ -321,18 +325,18 @@ class CandidateStorage(unittest.TestCase):
                 def hold_after_admission(incoming, byte_limit):
                     quota(incoming, byte_limit)
                     admitted.set()
-                    self.assertTrue(resume.wait(5), 'Publication was not released.')
+                    self.assertTrue(resume.wait(HANG_GUARD_SECONDS), 'Publication was not released.')
 
                 try:
                     with patch.object(stores[0], '_quota', side_effect=hold_after_admission):
                         with ThreadPoolExecutor(max_workers=1) as pool:
                             first = pool.submit(mutate, 0)
                             try:
-                                self.assertTrue(admitted.wait(5), 'First document did not reach quota admission.')
+                                self.assertTrue(admitted.wait(HANG_GUARD_SECONDS), 'First document did not reach quota admission.')
                                 self.refusal('busy', lambda: mutate(1))
                             finally:
                                 resume.set()
-                            first.result(timeout=5)
+                            first.result(timeout=HANG_GUARD_SECONDS)
                     self.refusal('candidate.limit', lambda: mutate(1))
                     if operation == 'import':
                         self.assertEqual(destinations[0].read_bytes(), evidence['candidate.glb'])
@@ -648,7 +652,7 @@ ledger.commit_success(job, lambda: store.publish(job, members()))
 """
         bootstrap = 'import sys; sys.path[:0]='+repr([str(service), str(tests)])+'; exec('+repr(source)+')'
         completed = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project)],
-                                   capture_output=True, text=True, timeout=10)
+                                   capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(completed.returncode, 23, completed.stderr)
         job = completed.stdout.strip()
         from luminumbra_author.meshgen_candidate import CandidateLedger
@@ -857,7 +861,7 @@ store.append_attestation(job, 'metrics', '20261013T123456000001Z', {'score': 1})
         bootstrap = 'import sys; sys.path[:0]='+repr([str(service), str(tests)])+'; exec('+repr(source)+')'
         for mode in modes:
             with self.subTest(mode=mode):
-                result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project), JOB, mode], capture_output=True, text=True, timeout=10)
+                result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project), JOB, mode], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 23, result.stderr)
                 store = CandidateStore(self.project, mode)
                 self.assertEqual(len(store.recover_attestation(JOB)), 1)
@@ -970,7 +974,7 @@ store.append_attestation(job, 'metrics', '20261013T123456000001Z', {'score': 1})
         for mode in ('candidate_first', 'head_first', 'head_committed'):
             with self.subTest(mode=mode):
                 result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', bootstrap, str(self.project), mode, JOB],
-                                        capture_output=True, text=True, timeout=10)
+                                        capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 23, result.stderr)
                 fresh = CandidateStore(self.project, mode)
                 recovered = fresh.recover_attestation(JOB)

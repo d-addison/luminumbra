@@ -95,7 +95,7 @@ class SessionCleanup(unittest.TestCase):
                 if stage == "stdin":
                     process.stdin.close.side_effect = error
                 else:
-                    expected.append(call.wait(timeout=0.3))
+                    expected.append(call.wait(timeout=0.3))  # short-wait: mock call records assert the cleanup policy; no process waits here
                     process.wait.side_effect = [error]
                     if stage != "first wait":
                         expected.append(call.terminate())
@@ -103,14 +103,14 @@ class SessionCleanup(unittest.TestCase):
                         if stage == "terminate":
                             process.terminate.side_effect = error
                         else:
-                            expected.append(call.wait(timeout=0.3))
+                            expected.append(call.wait(timeout=0.3))  # short-wait: mock call records assert the cleanup policy; no process waits here
                             if stage != "second wait":
                                 expected.append(call.kill())
                                 process.wait.side_effect = [self.timeout(), self.timeout(), error]
                                 if stage == "kill":
                                     process.kill.side_effect = error
                                 else:
-                                    expected.append(call.wait(timeout=0.3))
+                                    expected.append(call.wait(timeout=0.3))  # short-wait: mock call records assert the cleanup policy; no process waits here
                 with self.assertRaises(RuntimeError) as raised:
                     session.close()
                 self.assertIs(raised.exception, error)
