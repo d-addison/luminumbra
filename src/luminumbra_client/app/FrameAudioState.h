@@ -48,6 +48,11 @@ struct FrameAudioState {
                 audioManager->StopAmbientLoop("ambient_stream");
             if (waterfallRoarOn)
                 audioManager->StopAmbientLoop("waterfall_roar");
+            // The audio spatial cluster holds a raw PhysicsSystem* that is only rebound once
+            // the NEXT in-game frame reaches UpdateListenerEnvironment, AFTER the main loop's
+            // audioManager->Update(). GameSession destroys the old physics world during a
+            // reload, so unbind here, at the world-replacement boundary.
+            audioManager->DetachPhysicsSystem();
         }
         *this = FrameAudioState{};
     }

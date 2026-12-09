@@ -2,11 +2,13 @@
 #include "../support/GameSessionTestWorld.h"
 
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/persistence/SaveTransaction.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstdint>
+#include <iostream>
 #include <string>
 
 namespace {
@@ -119,4 +121,62 @@ TEST(ActiveRegionScale, InvalidFixtureSizesRefuseBeforeConstruction) {
     ActiveRegionLedger empty;
     EXPECT_THROW(Measure::MeasurePhase(empty, 0), std::invalid_argument);
 }
+
+class ActiveRegionDurability : public ::testing::TestWithParam<std::uint32_t> {};
+
+TEST_P(ActiveRegionDurability, ProducerPhasesHaveBoundedDurableWork) {
+    namespace Persistence = Luminumbra::Persistence;
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetSaveRootPath(root.path());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(true);
+    session.SetWaterHighResEnabled(false);
+    session.SetWeatherRainEnabled(false);
+    Persistence::reset_durability_counts_for_testing();
+    ASSERT_TRUE(session.CreateWorld("Durability regression", "1337", "default"));
+    const auto creation = Persistence::read_durability_counts_for_testing();
+    std::size_t depth = 0;
+    // Native paths bound the number of components; no member inventory is scanned.
+    for (const auto& component : session.GetWorldSaveDir()) {
+        (void)component;
+        ++depth;
+    }
+    const auto check = [&](const char* phase,
+                           const Persistence::DurabilityCounts& counts,
+                           std::size_t directory_budget) {
+        SCOPED_TRACE(phase);
+        std::cout << phase << " directory_flushes=" << counts.directory_flushes
+                  << " file_flushes=" << counts.file_flushes
+                  << " journal_file_flushes=" << counts.journal_file_flushes
+                  << " journal_appends=" << counts.journal_appends
+                  << " write_through_moves=" << counts.write_through_moves << '\n';
+        // Ancestors may be established once per transaction, plus the initial
+        // preset publication. Directory budgets vary only with path depth.
+        EXPECT_LE(counts.directory_flushes, directory_budget);
+        EXPECT_LE(counts.file_flushes, 160u);
+        EXPECT_LE(counts.write_through_moves, 16u);
+        EXPECT_LE(counts.journal_file_flushes, counts.file_flushes);
+        EXPECT_GT(counts.journal_appends, 0u);
+    };
+    check("create_world", creation, 60u + 2u * depth);
+    const auto chunks = Measure::PopulateSave(session, 1, GetParam());
+    const std::array<std::size_t, 3> directory_budgets{72u + depth, 66u + depth, 72u + depth};
+    for (std::size_t phase = 0; phase < Measure::kSavePhases.size(); ++phase) {
+        if (phase == 2) {
+            chunks.front()->sdf_data.front() -= 0.25f;
+            chunks.front()->mark_voxel_data_dirty();
+        }
+        Persistence::reset_durability_counts_for_testing();
+        EXPECT_NO_THROW(Measure::MeasureSave(session, 1));
+        check(Measure::kSavePhases[phase],
+              Persistence::read_durability_counts_for_testing(),
+              directory_budgets[phase]);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Producer, ActiveRegionDurability, ::testing::Values(1u, 8u));
 } // namespace

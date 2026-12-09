@@ -49,6 +49,61 @@ def tracked_sources():
             yield path
 
 
+class ReplayPairLockOwnershipContract(unittest.TestCase):
+    def assert_native_lock_ownership(self, source):
+        mutex = source.split("struct PairDirectoryMutex {", 1)[1].split(
+            "struct PairDirectoryLocks {", 1)[0]
+        self.assertIn("#if defined(_WIN32)", mutex)
+        windows, posix = mutex.split("#else", 1)
+        self.assertRegex(windows, r"Filesystem::NativeFileOwner\s+mutex\{"
+                         r"::CreateMutexW\(nullptr, FALSE, nullptr\)\};")
+        self.assertNotIn("std::recursive_timed_mutex", windows)
+        self.assertIn("std::recursive_timed_mutex mutex;", posix)
+        lock = source.split("class PairDirectoryLock {", 1)[1].split(
+            "bool FlushPairDirectory(", 1)[0]
+        self.assertIn("locks.directories.insert_or_assign(identity, m_mutex);", lock)
+        self.assertIn("::WaitForSingleObject(m_mutex->mutex.get(), 1000)", lock)
+        self.assertRegex(lock, r"if \(acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED\)"
+                         r"\s*return;")
+        self.assertIn("m_lock.try_lock_for(std::chrono::seconds(1))", lock)
+        self.assertRegex(lock, r"if \(m_mutex->active\)\s*\{\s*unlock\(\);\s*return;")
+        self.assertRegex(lock, r"if \(m_admitted\)\s*\{\s*m_mutex->active = false;\s*unlock\(\);")
+        self.assertIn("::ReleaseMutex(m_mutex->mutex.get());", lock)
+        self.assertIn("m_lock.unlock();", lock)
+        self.assertLess(lock.index("m_mutex.reset();"),
+                        lock.index("locks.directories.erase(found);"))
+
+    def test_windows_per_directory_lock_owns_its_kernel_resource_before_registry_growth(self):
+        # A process-wide warm-up cannot cover new synchronization objects on
+        # each call. Pin explicit native ownership even on POSIX contract jobs.
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        self.assert_native_lock_ownership(source)
+
+    def test_contract_rejects_unowned_locks_and_incomplete_release_paths(self):
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        for original, replacement in (
+                ("Filesystem::NativeFileOwner mutex{::CreateMutexW(nullptr, FALSE, nullptr)};",
+                 "HANDLE mutex{::CreateMutexW(nullptr, FALSE, nullptr)};"),
+                ("acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED", "false"),
+                ("m_mutex->active = false;", "m_mutex->active = true;"),
+                ("::ReleaseMutex(m_mutex->mutex.get());", ""),
+                ("m_lock.unlock();", "")):
+            with self.subTest(original=original), self.assertRaises(AssertionError):
+                self.assert_native_lock_ownership(source.replace(original, replacement, 1))
+
+    def test_success_and_fault_injection_regressions_remain_registered(self):
+        source = read_source("test/common/native_file_ownership_test.cpp")
+        for name in ("ReplayPairLockClosesOnAllocationFailure",
+                     "ReplayPairLockClosesAfterEverySuccessfulAcquisition",
+                     "ReplayPairLockRefusesMissingOrNonDirectoryParent"):
+            self.assertIn(f"TEST(NativeFileOwnership, {name})", source)
+        self.assertIn("ASSERT_EQ(HandleCount(), baseline)", source)
+        self.assertIn("ASSERT_EQ(NextDescriptor(), baseline)", source)
+        cmake = read_source("test/CMakeLists.txt")
+        self.assertIn("add_executable(native_file_ownership_test common/native_file_ownership_test.cpp)",
+                      cmake)
+
+
 class NamedFnvBasisContract(unittest.TestCase):
     def test_basis_scan_ignores_generated_and_untracked_files(self):
         basis = b"146959810" b"3934665603"
@@ -1716,7 +1771,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn('next_phase == previous_phase + 1', stream)
         flush = self.function(source, "FlushReceiptCarrier", "")
         self.assertIn('actual == expected', flush)
-        self.assertLess(flush.index('::FlushFileBuffers(file)'),
+        self.assertLess(flush.index('Detail::FlushSavedFile(file)'),
                         flush.index('::GetVolumeInformationByHandleW(file,'))
         self.assertIn('serial == actual.front()', flush)
         self.assertIn('detail::VolumeIdentityFromHandle(file)', flush)

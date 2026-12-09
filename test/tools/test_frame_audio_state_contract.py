@@ -63,6 +63,27 @@ class FrameAudioOwnershipContract(unittest.TestCase):
             self.assertTrue("g_app.audio.Reset(" in surrounding or
                             "release_player_controller();" in surrounding)
 
+    def test_world_replacement_unbinds_audio_physics(self):
+        # The audio spatial cluster keeps a raw PhysicsSystem*; GameSession destroys the old
+        # world on load. Update() runs before the next rebind, so every replacement/exit
+        # boundary must unbind (Windows RenderWorkloadSaveLoadIntegrated 0xC0000005).
+        state = read(APP / "FrameAudioState.h")
+        reset = body(state, "void Reset(")
+        self.assertRegex(reset, r"(?s)if \(audioManager\) \{.*audioManager->DetachPhysicsSystem\(\);.*\}\s*\*this",
+                         "Reset must detach physics from the audio manager before clearing state")
+        frame = read(APP / "FrameAudio.cpp")
+        listener = body(frame, "void UpdateListenerEnvironment(")
+        self.assertRegex(listener, r"else if \(audioManager\) \{\s*audioManager->DetachPhysicsSystem\(\);",
+                         "outside IN_GAME nothing rebinds the physics world, so it must be detached")
+        self.assertRegex(read(ROOT / "src/luminumbra_client/audio/IAudioManager.h"),
+                         r"virtual void DetachPhysicsSystem\(\) \{\}")
+        self.assertRegex(read(ROOT / "src/luminumbra_client/audio/MiniaudioManager.h"),
+                         r"void DetachPhysicsSystem\(\) override \{\s*SetPhysicsSystem\(nullptr\);")
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("    audio_physics_binding_test\n", cmake)
+        native = (ROOT / "test/audio/audio_physics_binding_test.cpp").read_text(encoding="utf-8")
+        self.assertIn("WorldReplacementResetUnbindsPhysicsBeforeNextUpdate", native)
+
     def test_native_and_source_regressions_are_registered(self):
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("add_executable(frame_audio_state_test audio/frame_audio_state_test.cpp)", cmake)
