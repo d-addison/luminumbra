@@ -140,6 +140,30 @@ jobs:
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
         run: python3 -B tools/ci/ci_paths.py python-tests
 
+  # Advisory runtime qualification at the same minimum used by CMake.
+  python-floor:
+    name: Linux / Python floor
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read the supported Python floor
+        id: floor
+        run: |
+          version=$(python3 -I -B tools/ci/check_python_floor.py --print-floor)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Select the floor interpreter
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ steps.floor.outputs.version }}
+      - name: Install standalone Python test dependencies
+        run: python3 -m pip install numpy Pillow jsonschema
+      - name: Run standalone Python contracts at the floor
+        run: python3 -B tools/ci/ci_paths.py python-tests
+
   linux:
     name: ${{ matrix.shard == 0 && 'Linux / GCC full qualification' || format('Linux / GCC shard {0}/2', matrix.shard) }}
     # The required-name aggregate and the producer guard both reject drafts.

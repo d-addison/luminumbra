@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import installed_viewport as probe
 
 
@@ -95,7 +96,7 @@ class RuntimeClosureTests(unittest.TestCase):
     def test_windows_snapshot_enumerates_only_owned_live_child(self):
         child = subprocess.Popen([sys.executable, '-c',
                                   'import sys,time; print("ready",flush=True); time.sleep(20)'],
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
         try:
             # A separate reader avoids a blocking readiness read on a failed child.
             import queue

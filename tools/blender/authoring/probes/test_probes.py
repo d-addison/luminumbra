@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import configparser
 import importlib
 import io
 import json
@@ -11,10 +12,11 @@ import runpy
 import subprocess
 import sys
 import tempfile
-import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from common import atomic_json, canonical, digest, parse_json, read_json
 from compare_exports import compare
@@ -185,7 +187,13 @@ class Contracts(unittest.TestCase):
 
     def test_blender_manifest_exact_profile(self):
         manifest = Path(__file__).parent / "extension/blender_manifest.toml"
-        value = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        # These assertions inspect string fields; ConfigParser preserves the TOML
+        # string literals without requiring Python 3.11's TOML parser.
+        fields = configparser.ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#",))
+        fields.optionxform = str
+        fields.read_string("[manifest]\n" + manifest.read_text(encoding="utf-8"))
+        value = {key: json.loads(fields["manifest"][key])
+                 for key in ("blender_version_min", "blender_version_max")}
         self.assertEqual(value["blender_version_min"], "5.2.4")
         self.assertEqual(value["blender_version_max"], "5.2.5")
 
@@ -536,7 +544,7 @@ class Service(unittest.TestCase):
         env = {**os.environ, "LUMINUMBRA_MOCK_TOKEN": self.token}
         with subprocess.Popen([sys.executable, str(Path(__file__).with_name("mock_service.py")),
                                "--project", str(self.root)], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as process:
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env) as process:
             try:
                 process.stdin.write(json.dumps({"token": self.token, "op": "build",
                                                 "params": {"source": "asset.json", "revision": 1}}) + "\n")

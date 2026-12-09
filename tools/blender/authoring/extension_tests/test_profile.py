@@ -1,11 +1,11 @@
 """Portable regressions for the qualified Blender authoring profile."""
 import ast
+import configparser
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import sys
-import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -19,14 +19,20 @@ EXPORTER_PIN = "06723e7f58aa29513f951b67f1a5788d74693066c0cae6432da7230b162172fd
 
 class ProfileContracts(unittest.TestCase):
     def test_manifest_version_range(self):
-        with (EXTENSION / "blender_manifest.toml").open("rb") as stream:
-            manifest = tomllib.load(stream)
+        fields = configparser.ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#",))
+        fields.optionxform = str
+        fields.read_string("[manifest]\n" + (EXTENSION / "blender_manifest.toml").read_text(encoding="utf-8"))
+        manifest = {key: json.loads(value) for key, value in fields["manifest"].items()}
+        manifest["permissions"] = {key: json.loads(value) for key, value in fields["permissions"].items()}
         self.assertEqual(manifest["blender_version_min"], "5.2.4")
         self.assertEqual(manifest["blender_version_max"], "5.2.5")
 
     def test_manifest_permission_and_tagline_lengths(self):
-        with (EXTENSION / "blender_manifest.toml").open("rb") as stream:
-            manifest = tomllib.load(stream)
+        fields = configparser.ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#",))
+        fields.optionxform = str
+        fields.read_string("[manifest]\n" + (EXTENSION / "blender_manifest.toml").read_text(encoding="utf-8"))
+        manifest = {key: json.loads(value) for key, value in fields["manifest"].items()}
+        manifest["permissions"] = {key: json.loads(value) for key, value in fields["permissions"].items()}
         values = {"tagline": manifest["tagline"], **manifest["permissions"]}
         for name, value in values.items():
             with self.subTest(field=name):

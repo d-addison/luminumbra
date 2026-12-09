@@ -47,6 +47,114 @@ def run_block(workflow: str, step: str) -> str:
 
 
 class PathGateTests(unittest.TestCase):
+    def test_previously_unregistered_suites_have_standalone_commands(self):
+        for path in ("test/static_preview/test_runtime_closure.py",
+                     "test/tools/test_region_authority_wiring.py",
+                     "tools/blender/authoring/probes/test_probes.py"):
+            with self.subTest(path=path):
+                self.assertIn((path,), gate.python_test_commands(ROOT))
+
+    def test_every_tracked_python_test_has_a_runner(self):
+        self.assertEqual(gate.unrunnable_python_tests(ROOT), [])
+
+    def test_runner_inventory_rejects_comments_and_unrelated_basenames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test").mkdir()
+            (root / "test/CMakeLists.txt").write_text(
+                '# test/new/test_missing.py\nadd_test(NAME Other COMMAND python '
+                '${CMAKE_SOURCE_DIR}/other/test_missing.py)\n', encoding="utf-8")
+            (root / ".github/workflows").mkdir(parents=True)
+            workflow = root / ".github/workflows/check.yml"
+            workflow.write_text('jobs:\n  tests:\n    steps:\n      - run: echo test/new/test_missing.py\n',
+                                encoding="utf-8")
+            paths = ["test/new/test_missing.py", "test/empty/test_none.py"]
+            with patch.object(gate, "tracked_paths", return_value=paths), \
+                    patch.object(gate, "PYTHON_TESTS", ()), \
+                    patch.object(gate, "PYTHON_SELF_CHECKS", {}):
+                self.assertEqual(gate.unrunnable_python_tests(root), paths)
+                workflow.write_text('jobs:\n  tests:\n    steps:\n'
+                                    '      - run: python -B -m unittest discover -s test/new -v\n',
+                                    encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), paths[1:])
+                (root / "test/CMakeLists.txt").write_text(
+                    'add_test(NAME Real COMMAND "${Python3_EXECUTABLE}" -I -B\n'
+                    ' "${CMAKE_SOURCE_DIR}/test/empty/test_none.py")\n', encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), [])
+
+    def test_runner_inventory_only_counts_executed_scripts_and_discovered_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test").mkdir()
+            (root / ".github/workflows").mkdir(parents=True)
+            workflow = root / ".github/workflows/check.yaml"
+            paths = ["test/test_missing.py", "test/nested/test_missing.py"]
+            with patch.object(gate, "tracked_paths", return_value=paths), \
+                    patch.object(gate, "PYTHON_TESTS", ()), \
+                    patch.object(gate, "PYTHON_SELF_CHECKS", {}):
+                for command in ("echo test/test_missing.py", "python tool.py test/test_missing.py",
+                                "python -m unrelated test/test_missing.py",
+                                "python -m unittest discover -s test -p check_*.py",
+                                "python 'unterminated"):
+                    workflow.write_text("jobs:\n  tests:\n    steps:\n      - run: " + command + "\n",
+                                        encoding="utf-8")
+                    self.assertEqual(gate.unrunnable_python_tests(root), paths, command)
+                workflow.write_text("jobs:\n  tests:\n    steps:\n"
+                                    "      - run: |\n          python -I -B test/test_missing.py\n",
+                                    encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), paths[1:])
+                workflow.write_text("jobs:\n  tests:\n    steps:\n"
+                                    "      - run: python -m unittest discover -s test\n", encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), paths[1:])
+                paths.append("test/nested/__init__.py")
+                self.assertEqual(gate.unrunnable_python_tests(root), [])
+                workflow.unlink()
+                (root / "test/CMakeLists.txt").write_text(
+                    "add_test(NAME Other COMMAND python tool.py test/test_missing.py)\n", encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), paths[:2])
+
+    def test_runner_command_options_and_incomplete_commands(self):
+        for argv in ([], ["echo", "test/test_missing.py"], ["python"],
+                     ["python", "-c", "test/test_missing.py"],
+                     ["python", "-m", "unittest", "discover", "-s"],
+                     ["python", "-m", "unittest", "discover", "-p"],
+                     ["python", "-X"], ["python", "--"],
+                     ["python", "--help", "test/test_missing.py"],
+                     ["python", "--version", "test/test_missing.py"],
+                     ["python", "--unknown", "test/test_missing.py"],
+                     ["python", "-m", "unittest", "discover", "--help"]):
+            self.assertEqual(gate._python_runner(argv), (set(), []), argv)
+        self.assertEqual(gate._python_runner(
+            ["python3.10", "-I", "-B", "-W", "error", "-X", "utf8", "test/test_present.py"]),
+            ({"test/test_present.py"}, []))
+        self.assertEqual(gate._workflow_run_lines(
+            "steps:\n  - run: |-\n      python test/test_present.py\n"
+            "    env:\n      VALUE: python test/test_missing.py\n"), ["python test/test_present.py"])
+
+    def test_runner_inventory_honors_workflow_scalars_and_cmake_block_comments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test").mkdir()
+            (root / ".github/workflows").mkdir(parents=True)
+            workflow = root / ".github/workflows/check.yml"
+            paths = ["test/test_present.py"]
+            with patch.object(gate, "tracked_paths", return_value=paths), \
+                    patch.object(gate, "PYTHON_TESTS", ()), \
+                    patch.object(gate, "PYTHON_SELF_CHECKS", {}):
+                for scalar in ("'python -I -B test/test_present.py'", '"python -B test/test_present.py"',
+                               ">-\n          python -I\n          -B test/test_present.py",
+                               "|+\n          python -B test/test_present.py"):
+                    with self.subTest(scalar=scalar):
+                        workflow.write_text("jobs:\n  tests:\n    steps:\n      - run: " + scalar + "\n",
+                                            encoding="utf-8")
+                        self.assertEqual(gate.unrunnable_python_tests(root), [])
+                workflow.unlink()
+                for delimiter in ("", "="):
+                    (root / "test/CMakeLists.txt").write_text(
+                        "#[" + delimiter + "[\nadd_test(NAME Comment COMMAND python test/test_present.py)\n]" +
+                        delimiter + "]\n", encoding="utf-8")
+                    self.assertEqual(gate.unrunnable_python_tests(root), paths)
+
     def test_python_text_encoding_ratchet_is_registered_and_routed(self):
         suite = "tools/ci/test_check_python_text_encoding.py"
         self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
@@ -255,7 +363,7 @@ class PathGateTests(unittest.TestCase):
             sys.executable, "-I", "-B", str(ROOT / "tools/perf/test_prepare_server_comparison.py"),
             "ComparisonFixtureTest.test_tree_contents_records_real_directory_links_and_cleanup",
             "ComparisonFixtureTest.test_dependency_status_errors_refuse_before_any_preparation_write",
-        ], cwd=ROOT, capture_output=True, text=True, check=False)
+        ], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Ran 2 tests", result.stderr)
 
@@ -420,7 +528,7 @@ class PathGateTests(unittest.TestCase):
                            FAKE_PYTHON=Path(sys.executable).as_posix(),
                            FAKE_MISSING=str(missing).lower(), FAKE_SENSITIVE=str(sensitive).lower())
                 result = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", fixtures + script],
-                                        env=env, capture_output=True, text=True, timeout=10)
+                                        env=env, capture_output=True, text=True, encoding="utf-8", timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(marker.exists())
                 self.assertEqual(output.read_text(encoding="utf-8"), f"needs_server_perf={expected}\n")
@@ -616,7 +724,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                                FAKE_SENSITIVE=str(sensitive).lower(),
                                FAKE_MISSING=str(missing).lower(), FAKE_FAILED=str(failed).lower())
                     subprocess.run([BASH, "-e", "-o", "pipefail", "-c", fixtures + script], env=env, check=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
                     self.assertFalse(marker.exists())
                     # The two-field base fixture predates heavy policy; every
                     # consumer must fail open instead of publishing partial data.
@@ -731,7 +839,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                     env = dict(os.environ, NEEDS_CPP=cpp, GITHUB_OUTPUT=(root / "output").as_posix(),
                                GITHUB_STEP_SUMMARY=(root / "summary").as_posix())
                     result = subprocess.run([BASH, "-e", "-c", script], env=env, check=True,
-                                            stdout=subprocess.PIPE, text=True)
+                                            stdout=subprocess.PIPE, text=True, encoding="utf-8")
                     self.assertEqual((root / "output").read_text(encoding="utf-8"), f"route={route}\n")
                     self.assertEqual((root / "summary").read_text(encoding="utf-8"), result.stdout)
                     self.assertIn(f"route: {route}", result.stdout)
@@ -932,7 +1040,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                     ROOT, "pull_request", "base", "head", "owner/repo", "owner/repo",
                 ), (True, True))
                 self.history.assert_called_with(
-                    ["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT, text=True,
+                    ["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT, text=True, encoding="utf-8",
                 )
                 diff.assert_not_called()
 
@@ -1402,7 +1510,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
         ))
         with patch.dict(os.environ, PYTHONSAFEPATH="1"):
             baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
-                                      capture_output=True, text=True, check=False)
+                                      capture_output=True, text=True, encoding="utf-8", check=False)
             self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
             expected = json.loads((self.root / "safe-path.json").read_text(encoding="utf-8"))
             for jobs in (1, 2):
