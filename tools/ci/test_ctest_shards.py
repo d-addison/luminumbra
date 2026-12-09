@@ -2457,6 +2457,25 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
         self.assertEqual((self.root / "shard-1/receipt").read_text(encoding="utf-8"), "1")
         self.assertEqual((self.root / "shard-2/receipt").read_text(encoding="utf-8"), "2")
 
+    def test_full_collect_adopts_a_lone_artifact_extracted_without_its_directory(self):
+        # download-artifact extracts a single pattern match directly into the path; the
+        # full qualification route has exactly one producer, so its aggregate saw bare files.
+        files = {"ctest.junit.xml": "<testsuites/>", "ctest.partition.json": "{}", "netsoak.junit.xml": "x"}
+        for name, text in files.items():
+            (self.root / name).write_text(text, encoding="utf-8")
+        shards.collect(self.root, "gcc-junit-sha-run", 1, full=True)
+        for name, text in files.items():
+            self.assertEqual((self.root / "shard-0" / name).read_text(encoding="utf-8"), text)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), sorted([*files, "shard-0"]))
+        for full, names in ((False, files), (True, {"ctest.junit.xml": "<testsuites/>"})):
+            with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                root = Path(directory)
+                for name, text in names.items():
+                    (root / name).write_text(text, encoding="utf-8")
+                with self.subTest(full=full), self.assertRaises(ValueError):
+                    shards.collect(root, "gcc-junit-sha-run", 1, full=full)
+                self.assertFalse((root / "shard-0").exists())
+
     def test_collect_refuses_missing_wrong_route_foreign_and_future_artifacts(self):
         for suffix in ("shard-1-attempt-1", "shard-0-attempt-1", "shard-2-attempt-4", "foreign"):
             with tempfile.TemporaryDirectory(dir=self.root) as directory:
