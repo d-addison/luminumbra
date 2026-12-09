@@ -3999,6 +3999,18 @@ set_tests_properties(GitArgvBraceContract PROPERTIES TIMEOUT 60)
 add_test(NAME NamingConventionContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_naming.py)
 set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
+add_test(NAME PythonFloorContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_floor.py)
+set_tests_properties(PythonFloorContract PROPERTIES TIMEOUT 120)
+add_test(NAME StaticPreviewRuntimeClosureContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/static_preview/test_runtime_closure.py)
+set_tests_properties(StaticPreviewRuntimeClosureContract PROPERTIES TIMEOUT 30)
+add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
+set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
+add_test(NAME BlenderProbeContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py)
+set_tests_properties(BlenderProbeContract PROPERTIES TIMEOUT 60)
 add_test(NAME PythonTextEncodingContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_text_encoding.py)
 set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 120)

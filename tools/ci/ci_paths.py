@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -17,6 +20,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # Only reviewed, test-backed files may skip native builds. New files require
 # an explicit coverage decision; directory membership never grants an exemption.
 PYTHON_TESTS = (
+    "tools/ci/test_check_python_floor.py",
+    "test/static_preview/test_runtime_closure.py",
+    "test/tools/test_region_authority_wiring.py",
+    "tools/blender/authoring/probes/test_probes.py",
     "tools/test_visual_critique.py",
     "tools/test_timelapse_critique.py",
     "tools/test_visual_critique_gate.py",
@@ -165,6 +172,7 @@ PYTHON_TESTS = (
     "tools/rendering/acceptance/test_scene_matrix.py",
 )
 PYTHON_MODULES = {
+    "tools/ci/check_python_floor.py",
     "tools/gates/build-visual-sweep-montages.py",
     "tools/gates/shader-scenes.py",
     "tools/gates/visual_lint.py",
@@ -416,7 +424,7 @@ def needs_python(path: str) -> bool:
 
 def changed_paths(root: Path, base: str, head: str) -> list[str]:
     merge_base = subprocess.check_output(
-        ["git", "merge-base", base, head], cwd=root, text=True
+        ["git", "merge-base", base, head], cwd=root, text=True, encoding="utf-8"
     ).strip()
     # Disable rename detection so both the deleted source and added destination
     # are classified. NUL separation also preserves unusual filenames.
@@ -436,7 +444,7 @@ def classify(root: Path, event: str, base: str, head: str,
         if not repository or not head_repository or repository != head_repository:
             raise ValueError("fork PR or missing repository identity")
         shallow = subprocess.check_output(
-            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True
+            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8"
         ).strip()
         if shallow != "false":
             raise ValueError("shallow repository or unknown history depth")
@@ -464,7 +472,7 @@ def classify_performance(root: Path, event: str, base: str, head: str,
         if not repository or repository != head_repository or not base or not head:
             raise ValueError("missing or untrusted PR identity")
         shallow = subprocess.check_output(
-            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True,
+            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8",
         ).strip()
         if shallow != "false":
             raise ValueError("shallow repository or unknown history depth")
@@ -502,6 +510,132 @@ def python_test_commands(root: Path) -> list[tuple[str, ...]]:
     commands = [(test,) for test in PYTHON_TESTS]
     commands.extend(sorted(python_self_check_commands() - set(commands)))
     return commands
+
+
+def tracked_paths(root: Path) -> list[str]:
+    """Include new working-tree tests so coverage fails before they are staged."""
+    raw = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        cwd=root, stdout=subprocess.PIPE, check=True).stdout
+    return sorted({os.fsdecode(path) for path in raw.split(b"\0") if path})
+
+
+def _python_runner(argv: list[str]) -> tuple[set[str], list[tuple[PurePosixPath, str]]]:
+    """Recognize script execution and unittest discovery, not arbitrary .py arguments."""
+    if not argv or not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?|\$\{Python3?_EXECUTABLE\}", argv[0]):
+        return set(), []
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "-m":
+            if argv[index + 1:index + 3] != ["unittest", "discover"]:
+                return set(), []
+            options = argv[index + 3:]
+            if any(option in {"-h", "--help"} for option in options):
+                return set(), []
+            directory, pattern = ".", "test*.py"
+            for flag, destination in (("-s", "directory"), ("-p", "pattern")):
+                if flag in options:
+                    position = options.index(flag) + 1
+                    if position == len(options):
+                        return set(), []
+                    if destination == "directory":
+                        directory = options[position]
+                    else:
+                        pattern = options[position]
+            return set(), [(PurePosixPath(directory), pattern)]
+        if arg in {"-c", "--"}:
+            return set(), []
+        if arg in {"-W", "-X"}:
+            index += 2
+        elif re.fullmatch(r"-[bBdEiIOPqsSuvxR]+|-W.+|-X.+", arg):
+            index += 1
+        elif arg.startswith("-"):
+            return set(), []
+        else:
+            return ({PurePosixPath(arg).as_posix()} if arg.endswith(".py") else set()), []
+    return set(), []
+
+
+def _workflow_run_lines(source: str) -> list[str]:
+    """Read run scalars, with the same YAML layout as the workflow policy suite."""
+    commands = []
+    for match in re.finditer(r"^( *)(- )?run: *(.*)$", source, re.MULTILINE):
+        indent = len(match[1]) + len(match[2] or "")
+        scalar = match[3]
+        if scalar in ("|", "|-", "|+", ">", ">-", ">+"):
+            lines = []
+            for line in source[match.end():].splitlines()[1:]:
+                if line.strip() and len(line) - len(line.lstrip()) <= indent:
+                    break
+                lines.append(line.strip())
+            if scalar.startswith(">"):
+                commands.append(" ".join(lines))
+            else:
+                commands.extend(lines)
+        else:
+            commands.append(scalar[1:-1] if scalar.startswith(("'", '"')) else scalar)
+    return commands
+
+
+def unrunnable_python_tests(root: Path) -> list[str]:
+    """Inventory the finite tracked roster against script and discovery runners.
+
+    This recognizes the repository's literal CMake/YAML command layouts. It does
+    not interpret either build language. Unknown commands grant no coverage.
+    """
+    paths = tracked_paths(root)
+    path_set = set(paths)
+    covered = {command[0] for command in python_test_commands(root)}
+    cmakes = {path for path in paths if path.endswith(("CMakeLists.txt", ".cmake"))}
+    cmakes.update(("CMakeLists.txt", "test/CMakeLists.txt", "tools/CMakeLists.txt"))
+    for path in sorted(cmakes):
+        try:
+            source = (root / path).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        source = re.sub(r"#\[(=*)\[.*?\]\1\]", "", source, flags=re.S)
+        source = re.sub(r"(?m)#.*$", "", source)
+        for block in re.findall(r"add_test\((.*?)\)\s*", source, re.S | re.I):
+            if not re.search(r"\bCOMMAND\b", block):
+                continue
+            block = block.split("COMMAND", 1)[1]
+            for prefix, base in (("${CMAKE_SOURCE_DIR}/", ""),
+                                 ("${PROJECT_SOURCE_DIR}/", ""),
+                                 ("${STATIC_PREVIEW_ROOT}/", ""),
+                                 ("${CMAKE_CURRENT_LIST_DIR}/", str(PurePosixPath(path).parent) + "/"),
+                                 ("${CMAKE_CURRENT_SOURCE_DIR}/", str(PurePosixPath(path).parent) + "/")):
+                block = block.replace(prefix, base.removeprefix("./"))
+            try:
+                scripts, _ = _python_runner(shlex.split(block))
+            except ValueError:
+                continue
+            covered.update(scripts)
+    discovery = []
+    workflows = sorted((root / ".github/workflows").glob("*.y*ml"))
+    for workflow in workflows:
+        for command in _workflow_run_lines(workflow.read_text(encoding="utf-8")):
+            try:
+                scripts, directories = _python_runner(shlex.split(command, comments=True))
+            except ValueError:
+                continue
+            covered.update(scripts)
+            discovery.extend(directories)
+
+    def discovered(path):
+        item = PurePosixPath(path)
+        for directory, pattern in discovery:
+            if not item.is_relative_to(directory) or not fnmatch.fnmatchcase(item.name, pattern):
+                continue
+            # unittest does not descend into non-package subdirectories on 3.10.
+            relative = item.relative_to(directory)
+            if all((directory / parent / "__init__.py").as_posix() in path_set
+                   for parent in relative.parents if parent != PurePosixPath(".")):
+                return True
+        return False
+
+    return [path for path in paths if PurePosixPath(path).match("test_*.py")
+            and path not in covered and not discovered(path)]
 
 
 # Test commands that must not overlap other test files when python-tests runs
