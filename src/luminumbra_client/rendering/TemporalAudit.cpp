@@ -13,6 +13,16 @@
 #include <utility>
 
 namespace Luminumbra::Rendering {
+namespace Detail {
+// Narrow publication fault probe. Kept out of production headers; tests restore
+// the null default on scope exit.
+using TemporalPublicationProbe = void (*)(bool recording_failure);
+TemporalPublicationProbe& PublicationProbe() {
+    static TemporalPublicationProbe probe = nullptr;
+    return probe;
+}
+} // namespace Detail
+
 namespace {
 constexpr std::uint32_t kMaxTickRate = 1000;
 constexpr std::size_t kMaxFramePayloads = 12;
@@ -300,7 +310,8 @@ TemporalAuditSequence::TemporalAuditSequence(const TemporalAuditPlan& plan,
 }
 
 void TemporalAuditSequence::fail(std::string_view reason) {
-    if (stage_ != TemporalSequenceAction::Refused || refusal_.empty()) {
+    if (stage_ != TemporalSequenceAction::Refused ||
+        (refusal_.empty() && !static_publication_refusal_)) {
         refusal_ = reason;
     }
     stage_ = TemporalSequenceAction::Refused;
@@ -611,6 +622,9 @@ bool TemporalAuditSequence::publishCompletionManifest(const std::filesystem::pat
         fail("sequence invalid manifest name");
         return false;
     }
+    if (const auto probe = Detail::PublicationProbe()) {
+        probe(false);
+    }
     const auto text = completionManifest();
     if (text.empty()) {
         fail("sequence manifest missing acknowledgements or exceeds reservation");
@@ -647,7 +661,19 @@ bool TemporalAuditSequence::publishCompletionManifest(const std::filesystem::pat
     acknowledge(current_tick_, true, true, text.size());
     return complete();
 } catch (const std::exception& error) {
-    fail(std::string("sequence manifest publication failed: ") + error.what());
+    try {
+        if (const auto probe = Detail::PublicationProbe()) {
+            probe(true);
+        }
+        fail(std::string("sequence manifest publication failed: ") + error.what());
+    } catch (...) {
+        // Recording an allocation failure must itself require no allocation.
+        // refusal() exposes static text; leave the sticky refusal fully set.
+        refusal_.clear();
+        static_publication_refusal_ = true;
+        stage_ = TemporalSequenceAction::Refused;
+        pending_.reset();
+    }
     return false;
 }
 } // namespace Luminumbra::Rendering
