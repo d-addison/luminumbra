@@ -2,6 +2,9 @@
 
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 
@@ -169,11 +172,10 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         expected = {}
         for operation, failure in (
                 ("create_directories", "false"), ("create_directory", "false"),
-                ("remove", "false"), ("remove_all", "static_cast<std::uintmax_t>(-1)"),
-                ("exists", "false"), ("is_directory", "false"), ("is_empty", "false"),
+                ("remove", "false"),
+                ("exists", "false"), ("is_directory", "false"),
                 ("is_symlink", "false"), ("symlink_status", "std::filesystem::file_status{}"),
-                ("hard_link_count", "static_cast<std::uintmax_t>(-1)"),
-                ("DirectoryEntries", "{}")):
+                ("hard_link_count", "static_cast<std::uintmax_t>(-1)")):
             callee = "directory_iterator" if operation == "DirectoryEntries" else operation
             expected[operation, True, False] = (
                 "const auto native = Filesystem::NativeFilePath(path, error); "
@@ -195,16 +197,203 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         outside_functions = adapter
         for declaration in re.finditer(r"inline\s+[\w:]+\s+(\w+)\s*\(([^{}]*?)\)\s*\{", adapter):
             key = declaration[1], "error_code" in declaration[2], "file_status" in declaration[2]
-            self.assertNotIn(key, actual)
-            actual[key] = body(adapter, declaration[0])
+            function = body(adapter, declaration[0])
+            if declaration[1] not in {"DirectoryEntries", "BoundDirectoryPath", "RemoveTree", "remove_all", "is_empty"}:
+                self.assertNotIn(key, actual)
+                actual[key] = function
             start = declaration.start()
-            end = declaration.end() + len(actual[key]) + 1
+            end = declaration.end() + len(function) + 1
             outside_functions = (outside_functions[:start] + " " * (end - start) +
                                  outside_functions[end:])
         compact = lambda value: re.sub(r"\s+", "", value)
         self.assertEqual({key: compact(value) for key, value in actual.items()},
                          {key: compact(value) for key, value in expected.items()})
+        iterator = body(adapter, "class DirectoryIterator")
+        # The iterator class is checked separately; mask it at its original offsets.
+        class_start = adapter.index("class DirectoryIterator")
+        class_end = adapter.index("{", class_start) + len(iterator) + 2
+        outside_functions = (outside_functions[:class_start] + " " * (class_end - class_start) +
+                             outside_functions[class_end:])
+        entry_start = adapter.index("class DirectoryEntry")
+        entry = body(adapter, "class DirectoryEntry")
+        self.assertIn("m_path(directory / data.cFileName)", adapter)
+        self.assertIn("std::filesystem::is_regular_file(m_path, error)", entry)
+        self.assertIn("std::filesystem::file_size(m_path, error)", entry)
+        entry_end = adapter.index("{", entry_start) + len(entry) + 2
+        outside_functions = (outside_functions[:entry_start] + " " * (entry_end - entry_start) +
+                             outside_functions[entry_end:])
         self.assertEqual(filesystem_path_calls(outside_functions), [])
+
+    def test_directory_backends_bypass_crt_and_bound_every_read(self):
+        adapter = (PERSISTENCE / "PublicationFilesystem.h").read_text(encoding="utf-8")
+        self.assertIn("struct State", adapter, "publication scans must use the bounded native backend")
+        state = body(adapter, "struct State")
+        windows, posix = state.split("#else", 1)
+        self.assertNotIn("std::filesystem::directory_iterator", windows)
+        for token in ("Filesystem::NativeFilePath(native / L\"*\", error)",
+                      "::FindFirstFileW(pattern.c_str(), &data)",
+                      "::FindNextFileW(search, &data)", "::FindClose(search)",
+                      "ERROR_FILE_NOT_FOUND", "ERROR_NO_MORE_FILES", "INVALID_FILE_ATTRIBUTES",
+                      'name == L"." || name == L".."', "Detail::DirectoryStep::Ignored"):
+            self.assertIn(token, windows)
+        for backend in (windows, posix):
+            self.assertIn("remaining = kDirectoryScanLimit", backend)
+            self.assertIn("Detail::ScanDirectory(remaining,", backend)
+            self.assertIn("Detail::DirectoryStep::Failed", backend)
+            self.assertIn("Detail::DirectoryStep::End", backend)
+            self.assertIn("step == Detail::DirectoryStep::Exhausted", backend)
+            self.assertIn("std::make_error_code(std::errc::value_too_large)", backend)
+        scan = (PERSISTENCE / "PublicationDirectoryScan.h").read_text(encoding="utf-8")
+        loop = body(scan, "constexpr DirectoryStep ScanDirectory(")
+        self.assertLess(loop.index("--remaining;"), loop.index("read();"))
+        self.assertIn("while (remaining != 0)", loop)
+        self.assertIn("if (step != DirectoryStep::Ignored)", loop)
+        self.assertIn("return DirectoryStep::Exhausted;", loop)
+        listing = body(adapter, "inline DirectoryIterator DirectoryEntries(")
+        self.assertLess(listing.index("if (error)"), listing.index("DirectoryIterator(native, error)"))
+        empty = body(adapter, "inline bool is_empty(const std::filesystem::path& path,")
+        self.assertLess(empty.index("Filesystem::NativeFilePath(path, error)"), empty.index("if (error)"))
+        self.assertIn("DirectoryEntries(native, error)", empty)
+        self.assertIn("!error && entries == DirectoryIterator{}", empty)
+        for operation, signature, call in (
+                ("listing", "inline DirectoryIterator DirectoryEntries(const std::filesystem::path& path)",
+                 "DirectoryEntries(path, error)"),
+                ("emptiness", "inline bool is_empty(const std::filesystem::path& path)",
+                 "PublicationFilesystem::is_empty(path, error)"),
+                ("cleanup", "inline std::uintmax_t remove_all(const std::filesystem::path& path)",
+                 "PublicationFilesystem::remove_all(path, error)")):
+            with self.subTest(operation=operation):
+                throwing = body(adapter, signature)
+                self.assertIn(call, throwing)
+                self.assertIn("if (error)", throwing)
+                self.assertIn("throw std::filesystem::filesystem_error", throwing)
+        native_source = (ROOT / "src/luminumbra_common/core/FilesystemPath.cpp").read_text(encoding="utf-8")
+        native = body(native_source, "std::filesystem::path NativeFilePath(const std::filesystem::path& path,")
+        self.assertIn("#if defined(_WIN32) && !defined(__CYGWIN__)", native)
+        self.assertIn("if (!native_prefix)", native)
+        self.assertNotIn("_MSC_VER", native)
+        self.assertNotIn("__MINGW", native)
+
+    def test_recursive_cleanup_is_bound_and_stops_on_the_first_error(self):
+        adapter = (PERSISTENCE / "PublicationFilesystem.h").read_text(encoding="utf-8")
+        self.assertIn("inline std::uintmax_t RemoveTree(", adapter,
+                      "Windows recursive cleanup must bypass the CRT directory stream")
+        removal = body(adapter, "inline std::uintmax_t RemoveTree(")
+        for token in ("depth == 128 || remaining == 0", "--remaining;",
+                      "FILE_FLAG_OPEN_REPARSE_POINT", "::GetFileInformationByHandle(bound.file,",
+                      "FILE_ATTRIBUTE_REPARSE_POINT) == 0", "ScanDirectory(remaining,",
+                      "::SetFileInformationByHandle(", "FileDispositionInfo",
+                      "return error ? DirectoryStep::Failed : DirectoryStep::Ignored;",
+                      "if (error)\n            return removed;"):
+            self.assertIn(token, removal)
+        binding = removal.split("BY_HANDLE_FILE_INFORMATION information", 1)[0]
+        self.assertNotIn("FILE_SHARE_DELETE", binding)
+        self.assertNotIn("FILE_SHARE_WRITE", binding)
+        self.assertNotIn("FILE_LIST_DIRECTORY", binding)
+        for token in ("FILE_SHARE_DELETE", "FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES",
+                      "::GetFileInformationByHandle(listing.file, &listed)",
+                      "information.nFileIndexHigh == 0 && information.nFileIndexLow == 0",
+                      "listed.dwVolumeSerialNumber != information.dwVolumeSerialNumber",
+                      "listed.nFileIndexHigh != information.nFileIndexHigh",
+                      "listed.nFileIndexLow != information.nFileIndexLow",
+                      "FileFullDirectoryInfo", "buffer.fill(std::byte{})",
+                      "alignas(FILE_FULL_DIR_INFO)", "std::array<std::byte, 1024>",
+                      "record->FileNameLength", "record->NextEntryOffset",
+                      "WindowsDirectoryRecordFits(available,", "available < header",
+                      "32767 - separator - name.size()"):
+            self.assertIn(token, removal)
+        self.assertIn("BoundDirectoryPath(bound.file, error)", removal)
+        self.assertIn("RemoveTree(directory / name,", removal)
+        final_name = body(adapter, "inline std::filesystem::path BoundDirectoryPath(")
+        for token in ("std::wstring name(32768,", "::GetFinalPathNameByHandleW(",
+                      "FILE_NAME_NORMALIZED", "length == 0 || length >= name.size()"):
+            self.assertIn(token, final_name)
+        self.assertLess(removal.index("WindowsDirectoryRecordFits("),
+                        removal.index("std::wstring_view name("))
+        self.assertNotIn("std::filesystem::remove_all", removal)
+        wrapper = body(adapter, "inline std::uintmax_t remove_all(const std::filesystem::path& path,")
+        windows = wrapper.split("#else", 1)[0]
+        self.assertIn("Filesystem::NativeFilePath(path, error)", windows)
+        self.assertLess(windows.index("if (error)"), windows.index("Detail::RemoveTree("))
+        self.assertIn("Detail::RemoveTree(native, 0, remaining, error)", windows)
+        self.assertIn("error ? static_cast<std::uintmax_t>(-1) : removed", windows)
+        self.assertIn("return std::filesystem::remove_all(native, error);", wrapper.split("#else", 1)[1])
+        fixture = (ROOT / "test/persistence/world_save_service_test.cpp").read_text(encoding="utf-8")
+        for distance in re.findall(r"std::distance\([^;]*", fixture):
+            self.assertNotRegex(distance, r"(?:publication|PublicationFilesystem)::DirectoryIterator",
+                                "standard iterators require standard end sentinels")
+        cleanup = body(fixture, "~TempSaveDir()")
+        self.assertIn("PublicationFilesystem::remove_all(m_path, remove_error)", cleanup)
+        self.assertNotIn("std::filesystem::remove_all", cleanup)
+
+    def test_scan_faults_and_budget_are_checked_by_compile_time_execution(self):
+        # Compile static assertions against the production algorithm. No linked
+        # executable is produced or run, and no platform filesystem is mocked.
+        compiler = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++") or shutil.which("cl")
+        self.assertIsNotNone(compiler, "a C++20 compiler is required for the scan contract")
+        source = r'''#include "PublicationDirectoryScan.h"
+#include <limits>
+using namespace Luminumbra::Persistence::PublicationFilesystem::Detail;
+constexpr bool terminal(DirectoryStep result) {
+    std::size_t remaining = 4;
+    unsigned calls = 0;
+    const auto actual = ScanDirectory(remaining, [&] { ++calls; return result; });
+    return actual == result && calls == 1 && remaining == 3;
+}
+constexpr bool ignored_forever() {
+    std::size_t remaining = 4;
+    unsigned calls = 0;
+    const auto actual = ScanDirectory(remaining, [&] { ++calls; return DirectoryStep::Ignored; });
+    return actual == DirectoryStep::Exhausted && calls == 4 && remaining == 0;
+}
+constexpr bool zero_budget() {
+    std::size_t remaining = 0;
+    unsigned calls = 0;
+    const auto actual = ScanDirectory(remaining, [&] { ++calls; return DirectoryStep::Entry; });
+    return actual == DirectoryStep::Exhausted && calls == 0;
+}
+constexpr bool partial_then_failure() {
+    std::size_t remaining = 4;
+    unsigned calls = 0;
+    const auto read = [&] { return ++calls == 1 ? DirectoryStep::Entry : DirectoryStep::Failed; };
+    return ScanDirectory(remaining, read) == DirectoryStep::Entry &&
+           ScanDirectory(remaining, read) == DirectoryStep::Failed && calls == 2 && remaining == 2;
+}
+static_assert(terminal(DirectoryStep::Failed));
+static_assert(terminal(DirectoryStep::End));
+static_assert(terminal(DirectoryStep::Entry));
+static_assert(ignored_forever());
+static_assert(zero_budget());
+static_assert(partial_then_failure());
+static_assert(WindowsDirectoryRecordFits(1024, 68, 2, 0, 8));
+static_assert(WindowsDirectoryRecordFits(1024, 68, 2, 72, 8));
+static_assert(WindowsDirectoryRecordFits(1024, 68, 956, 0, 8));
+static_assert(!WindowsDirectoryRecordFits(0, 68, 2, 0, 8));
+static_assert(!WindowsDirectoryRecordFits(67, 68, 2, 0, 8));
+static_assert(!WindowsDirectoryRecordFits(1024, 68, 0, 0, 8));
+static_assert(!WindowsDirectoryRecordFits(1024, 68, 3, 0, 8));
+static_assert(!WindowsDirectoryRecordFits(1024, 68, 958, 0, 8));
+static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, 71, 8));
+static_assert(!WindowsDirectoryRecordFits(1024, 68, 8, 72, 8));
+static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, 1024, 8));
+static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, 64, 8));
+static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, 0, 0));
+static_assert(!WindowsDirectoryRecordFits(1024, 0, 2, 0, 8));
+constexpr auto maximum = std::numeric_limits<std::size_t>::max();
+static_assert(!WindowsDirectoryRecordFits(1024, 68, maximum - 1, 0, 8));
+static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
+'''
+        with tempfile.TemporaryDirectory(prefix="publication-scan-") as directory:
+            unit = Path(directory) / "scan.cpp"
+            unit.write_text(source, encoding="utf-8")
+            if Path(compiler).stem.lower() == "cl":
+                command = [compiler, "/nologo", "/std:c++20", "/Zs", "/W4", "/WX",
+                           "/I" + str(PERSISTENCE), str(unit)]
+            else:
+                command = [compiler, "-std=c++20", "-fsyntax-only", "-Wall", "-Wextra", "-Wshadow",
+                           "-Wmissing-field-initializers", "-Werror", "-I", str(PERSISTENCE), str(unit)]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_conflicting_legacy_water_uses_validated_surface_before_copy_budget(self):
         service = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
@@ -283,7 +472,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
     def test_windows_bound_publication_flushes_before_success(self):
         publication = body(self.journal, "void publish_windows(")
         link = publication.index("Detail::WindowsPublishWithoutReplacement(")
-        flush = publication.index("::FlushFileBuffers(published.get())")
+        flush = publication.index("Detail::FlushSavedFile(published.get())")
         self.assertIn("GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE", publication[:link])
         self.assertIn("GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE", publication[link:flush])
         self.assertLess(link, publication.index("target.identity = source.identity;"))
@@ -376,7 +565,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         for marker in ("bool ReplaceRegionFileAtomically(", "bool Publish("):
             publishing = body(writer, marker).split("#else", 1)[0]
             linking = publishing.index("Detail::WindowsPublishWithoutReplacement(")
-            flush = publishing.index("::FlushFileBuffers(", linking)
+            flush = publishing.index("Detail::FlushSavedFile(", linking)
             self.assertLess(linking, flush)
             binding = publishing.index("::CreateFileW(")
             self.assertNotIn("FILE_SHARE_DELETE", publishing[binding:linking])
@@ -746,6 +935,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
             encoding="utf-8")
         for name in ("LongPathsRetainExclusiveStagingPublicationAndReadback",
                      "LongDirectoryPublicationRenameDiscoveryAndRollback",
+                     "LongDirectoryEnumerationAndRemovalKeepNamesAndExternalLinks",
                      "PublicationPathErrorsNeverFallBackToAnotherPath"):
             self.assertIn("TEST(WorldSaveService, " + name + ")", service_tests)
         self.assertIn("    persistence/world_save_service_test.cpp\n", cmake)

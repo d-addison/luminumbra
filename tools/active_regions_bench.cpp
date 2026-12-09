@@ -5,6 +5,7 @@
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/persistence/SaveTransaction.h"
 
 #include <exception>
 #include <filesystem>
@@ -30,6 +31,15 @@ json SchedulerJson(const Measure::LedgerObservation& sample) {
             {"transitions", sample.transitions},
             {"evicted", sample.evicted},
             {"digest", sample.digest}};
+}
+
+json DurabilityJson() {
+    const auto counts = Luminumbra::Persistence::read_durability_counts_for_testing();
+    return {{"directory_flushes", counts.directory_flushes},
+            {"file_flushes", counts.file_flushes},
+            {"journal_file_flushes", counts.journal_file_flushes},
+            {"journal_appends", counts.journal_appends},
+            {"write_through_moves", counts.write_through_moves}};
 }
 
 json SaveJson(const Measure::SaveObservation& sample) {
@@ -114,17 +124,21 @@ int Run(int argc, Arguments::ArgumentChar** argv) {
     session.SetActiveRegionsEnabled(true);
     session.SetWaterHighResEnabled(false);
     session.SetWeatherRainEnabled(false);
+    Luminumbra::Persistence::reset_durability_counts_for_testing();
     if (!session.CreateWorld("Region measurements", "1337", "default")) {
         throw std::runtime_error("measurement world creation refused");
     }
+    result["durability"]["create_world"] = DurabilityJson();
     const auto payloads = Measure::PopulateSave(session, chunks, records);
     for (std::size_t index = 0; index < Measure::kSavePhases.size(); ++index) {
         if (index == 2) {
             payloads.front()->sdf_data.front() -= 0.25f;
             payloads.front()->mark_voxel_data_dirty();
         }
+        Luminumbra::Persistence::reset_durability_counts_for_testing();
         result["saves"][Measure::kSavePhases[index]] =
             SaveJson(Measure::MeasureSave(session, chunks));
+        result["durability"][Measure::kSavePhases[index]] = DurabilityJson();
     }
     std::cout << result.dump() << '\n' << std::flush;
     if (!std::cout) {

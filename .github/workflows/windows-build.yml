@@ -681,6 +681,16 @@ jobs:
           mesa_root="$(cygpath -u "$RUNNER_TEMP")/mesa3d/x64"
           cp "$mesa_root/opengl32.dll" "$mesa_root/libgallium_wgl.dll" build/release/bin/
           export GALLIUM_DRIVER=llvmpipe
+          # Tests call MSYS2 git on a tree that Git for Windows checked out. The
+          # two record different index stat data, so the first status re-hashes
+          # every tracked file. Refresh the index once here, outside every test
+          # timeout, and report both the refresh and a repeat status.
+          git_started=$SECONDS
+          git status --porcelain --untracked-files=no > /dev/null
+          printf 'MSYS2 git index refresh: %ss\n' "$((SECONDS - git_started))"
+          git_started=$SECONDS
+          git status --porcelain --untracked-files=no > /dev/null
+          printf 'MSYS2 git status after refresh: %ss\n' "$((SECONDS - git_started))"
           # UCRT64 is a portability lane, not a machine-speed gate. World
           # generation is materially slower here than on GCC/MSVC runners.
           # Leash sized from the promotion-run evidence: the slowest cases

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_paths import open_regular
@@ -170,12 +171,16 @@ def measurement_identity(root, binary):
             "fixture_hash": resolved_fixture_hash(root), "recipe": RECIPE}
 
 
-def capture(binary, root, evidence, sizes, chunks, repeats):
+def capture(binary, root, evidence, sizes, chunks, repeats, progress=None):
     # Validate the entire bounded matrix and content identity before creating evidence.
     validate_matrix(sizes, chunks, repeats)
     if evidence.resolve().is_relative_to(root.resolve()):
         raise ValueError("evidence must be outside the source tree")
+    # progress(step, seconds) reports where a slow capture spends its time.
+    report_step = progress or (lambda step, seconds: None)
+    started = time.monotonic()
     identity = measurement_identity(root, binary)
+    report_step("identity", time.monotonic() - started)
     validate_identity(identity)
     evidence.mkdir()  # Exclusive leaf; never reuse or clean someone else's directory.
     runs = []
@@ -184,20 +189,26 @@ def capture(binary, root, evidence, sizes, chunks, repeats):
             command = [str(binary), "--root", str(root), "--work-dir",
                        str(evidence / f"fixture-{size}-{repeat}"),
                        "--records", str(size), "--chunks", str(chunks)]
+            started = time.monotonic()
             completed = subprocess.run(command, cwd=root, check=True, capture_output=True,
                                        text=True, encoding="utf-8")
+            elapsed = time.monotonic() - started
             # Producer output is bounded by nine fixed phase rows, independent of ledger size.
             if len(completed.stdout) > 65536:
                 raise ValueError("oversized measurement output")
             sample = json.loads(completed.stdout, object_pairs_hook=unique_object)
             validate_sample(sample, size, chunks)
+            saves = " ".join(f"{phase}={sample['saves'][phase]['elapsed_ms']:.0f}ms" for phase in SAVES)
+            report_step(f"launch records={size} repeat={repeat} {saves}", elapsed)
             run = {"identity": identity, "records": size, "repeat": repeat,
                    "command": command, "sample": sample}
             runs.append(run)
             with (evidence / f"sample-{size}-{repeat}.json").open("x", encoding="utf-8") as output:
                 json.dump(run, output, sort_keys=True, allow_nan=False)
                 output.write("\n")
+    started = time.monotonic()
     final_identity = measurement_identity(root, binary)
+    report_step("final identity", time.monotonic() - started)
     changed = [key for key in IDENTITY_KEYS if final_identity[key] != identity[key]]
     if changed:
         raise ValueError("measurement identity changed during capture: " + ", ".join(changed))

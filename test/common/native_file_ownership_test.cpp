@@ -37,7 +37,12 @@ struct AllocationFault {
     bool file_open_at_failure = false;
     bool wait_for_file = false;
     const std::filesystem::path* required_file = nullptr;
+    std::size_t allocation_size = 0;
 #if defined(_WIN32)
+    // Capture at most 24 frames while the heap is faulted. Format only
+    // after injection is disabled and a handle-count assertion has failed.
+    std::array<void*, 24> frames{};
+    unsigned short frame_count = 0;
     DWORD baseline = 0;
 #else
     int baseline = -1;
@@ -93,7 +98,7 @@ bool RequiredFileExists(const std::filesystem::path& path) noexcept {
     return exists;
 }
 
-void FailAllocation() {
+void FailAllocation(std::size_t size) {
     auto& fault = Fault();
     if (!fault.enabled || (fault.wait_for_file && !FileOpenedSinceBaseline()))
         return;
@@ -105,15 +110,42 @@ void FailAllocation() {
     }
     fault.enabled = false;
     fault.fired = true;
+    fault.allocation_size = size;
     fault.file_open_at_failure = FileOpenedSinceBaseline();
+#if defined(_WIN32)
+    fault.frame_count = ::CaptureStackBackTrace(
+        0, static_cast<DWORD>(fault.frames.size()), fault.frames.data(), nullptr);
+#endif
     throw std::bad_alloc();
 }
+
+#if defined(_WIN32)
+std::string AllocationTrace(const AllocationFault& fault) {
+    ::testing::Message message;
+    message << " bytes " << fault.allocation_size;
+    for (unsigned short frame = 0; frame < fault.frame_count; ++frame) {
+        MEMORY_BASIC_INFORMATION memory{};
+        message << "\nframe " << frame << ": " << fault.frames[frame];
+        if (::VirtualQuery(fault.frames[frame], &memory, sizeof(memory)) != 0) {
+            message << " module " << memory.AllocationBase << " offset "
+                    << reinterpret_cast<std::uintptr_t>(fault.frames[frame]) -
+                           reinterpret_cast<std::uintptr_t>(memory.AllocationBase);
+        }
+    }
+    return message.GetString();
+}
+#endif
 
 class FaultScope {
 public:
     explicit FaultScope(std::size_t ordinal,
                         bool wait_for_file = false,
                         const std::filesystem::path* required_file = nullptr) {
+#if defined(_WIN32)
+        // Initialize the stack walker before measuring handles or arming new.
+        std::array<void*, 1> warm{};
+        ::CaptureStackBackTrace(0, 1, warm.data(), nullptr);
+#endif
         Fault() = {.enabled = true,
                    .remaining = ordinal,
                    .fired = false,
@@ -142,7 +174,7 @@ void FreeAligned(void* storage) noexcept {
 
 // Isolated executable: all allocation/deallocation forms use the same heap.
 void* operator new(std::size_t size) {
-    FailAllocation();
+    FailAllocation(size);
     if (void* storage = std::malloc(size == 0 ? 1 : size)) {
         return storage;
     }
@@ -164,7 +196,7 @@ void operator delete[](void* storage, std::size_t) noexcept {
     ::operator delete(storage);
 }
 void* operator new(std::size_t size, std::align_val_t alignment) {
-    FailAllocation();
+    FailAllocation(size);
     void* storage = nullptr;
 #if defined(_WIN32)
     storage = ::_aligned_malloc(size == 0 ? 1 : size, static_cast<std::size_t>(alignment));
@@ -265,7 +297,8 @@ void ExpectAllocationFailureClosesFiles(const Operation& operation) {
         }
         saw_open_failure = saw_open_failure || fault.file_open_at_failure;
 #if defined(_WIN32)
-        ASSERT_EQ(HandleCount(), fault.baseline) << "allocation " << ordinal;
+        ASSERT_EQ(HandleCount(), fault.baseline)
+            << "allocation " << ordinal << AllocationTrace(fault);
 #else
         // The first free descriptor must remain closed, including when the
         // allocation seam observed it open immediately before throwing.
@@ -474,6 +507,33 @@ TEST(NativeFileOwnership, ReplayPairLockClosesOnAllocationFailure) {
         const Luminumbra::Persistence::ReplayPairReadGuard guard(path);
         return guard.is_open();
     });
+}
+
+TEST(NativeFileOwnership, ReplayPairLockClosesAfterEverySuccessfulAcquisition) {
+    const Luminumbra::TestSupport::ScopedTempFile temporary("pair_lock_lifetime", ".replay");
+    const auto& path = temporary.Path();
+    {
+        const Luminumbra::Persistence::ReplayPairReadGuard warm(path);
+        ASSERT_TRUE(warm.is_open());
+    }
+#if defined(_WIN32)
+    const auto baseline = HandleCount();
+#else
+    const auto baseline = NextDescriptor();
+#endif
+    // Sixteen independent lifetimes distinguish per-instance resources from
+    // process-lifetime initialization without allocating an unbounded history.
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        {
+            const Luminumbra::Persistence::ReplayPairReadGuard guard(path);
+            ASSERT_TRUE(guard.is_open());
+        }
+#if defined(_WIN32)
+        ASSERT_EQ(HandleCount(), baseline) << "attempt " << attempt;
+#else
+        ASSERT_EQ(NextDescriptor(), baseline) << "attempt " << attempt;
+#endif
+    }
 }
 
 TEST(NativeFileOwnership, ReplayPairLockRefusesMissingOrNonDirectoryParent) {
