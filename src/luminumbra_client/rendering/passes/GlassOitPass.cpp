@@ -2,6 +2,7 @@
 #include "../DiagnosticDrawTable.h"
 #include "../FarWorldReplay.h"
 #include "../GBufferTargets.h"
+#include "GlassRevealTarget.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
 
@@ -12,7 +13,6 @@
 
 #include <array>
 #include <optional>
-#include <utility>
 
 namespace Luminumbra::Rendering {
 
@@ -124,40 +124,28 @@ bool GlassOitPass::create_targets(const RenderContext& ctx) {
     // starts (the frame graph's transient target plan); it is cleared before every use.
     m_reveal_borrowed = m_borrowed_reveal_tex != 0;
     if (m_reveal_borrowed) {
-        const char* mismatch = nullptr;
-        if (glIsTexture(m_borrowed_reveal_tex) != GL_TRUE) {
-            mismatch = "not a texture";
-        } else {
-            // Direct queries preserve texture bindings and the matching allocation path.
-            const std::array<std::pair<GLenum, GLint>, 3> level_requirements{{
-                {GL_TEXTURE_WIDTH, static_cast<GLint>(ctx.internal_w())},
-                {GL_TEXTURE_HEIGHT, static_cast<GLint>(ctx.internal_h())},
-                {GL_TEXTURE_INTERNAL_FORMAT, GL_R16F},
-            }};
-            constexpr std::array<const char*, 3> level_names{"width", "height", "internal format"};
-            for (std::size_t i = 0; i < level_requirements.size(); ++i) {
-                GLint actual = 0;
+        GlassRevealDonor donor;
+        donor.is_texture = glIsTexture(m_borrowed_reveal_tex) == GL_TRUE;
+        if (donor.is_texture) {
+            // Direct queries preserve texture bindings. Query failures leave zero
+            // metadata, which is refused by the same policy as known mismatches.
+            glGetTextureParameteriv(m_borrowed_reveal_tex, GL_TEXTURE_TARGET, &donor.target);
+            if (donor.target == GL_TEXTURE_2D) {
                 glGetTextureLevelParameteriv(
-                    m_borrowed_reveal_tex, 0, level_requirements[i].first, &actual);
-                if (actual != level_requirements[i].second) {
-                    mismatch = level_names[i];
-                    break;
-                }
-            }
-            if (mismatch == nullptr) {
-                constexpr std::array<GLenum, 2> filter_parameters{GL_TEXTURE_MIN_FILTER,
-                                                                  GL_TEXTURE_MAG_FILTER};
-                for (const GLenum parameter : filter_parameters) {
-                    GLint actual = 0;
-                    glGetTextureParameteriv(m_borrowed_reveal_tex, parameter, &actual);
-                    if (actual != GL_NEAREST) {
-                        mismatch = parameter == GL_TEXTURE_MIN_FILTER ? "min filter" : "mag filter";
-                        break;
-                    }
-                }
+                    m_borrowed_reveal_tex, 0, GL_TEXTURE_WIDTH, &donor.width);
+                glGetTextureLevelParameteriv(
+                    m_borrowed_reveal_tex, 0, GL_TEXTURE_HEIGHT, &donor.height);
+                glGetTextureLevelParameteriv(
+                    m_borrowed_reveal_tex, 0, GL_TEXTURE_INTERNAL_FORMAT, &donor.internal_format);
+                glGetTextureParameteriv(
+                    m_borrowed_reveal_tex, GL_TEXTURE_MIN_FILTER, &donor.min_filter);
+                glGetTextureParameteriv(
+                    m_borrowed_reveal_tex, GL_TEXTURE_MAG_FILTER, &donor.mag_filter);
             }
         }
-        if (mismatch != nullptr) {
+        if (const char* mismatch = GlassRevealDonorMismatch(donor,
+                                                            static_cast<GLint>(ctx.internal_w()),
+                                                            static_cast<GLint>(ctx.internal_h()))) {
             LUMINUMBRA_CORE_ERROR("glass_oit: borrowed reveal texture {} refused: {} mismatch",
                                   m_borrowed_reveal_tex,
                                   mismatch);
@@ -173,7 +161,17 @@ bool GlassOitPass::create_targets(const RenderContext& ctx) {
     glFramebufferRenderbuffer(
         GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, ctx.lit_scene_depth.id);
     PassGl::label_gl_object(GL_FRAMEBUFFER, m_fbo, "oit.fbo");
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (RetryGlassRevealAttachment(m_reveal_borrowed, complete)) {
+        LUMINUMBRA_CORE_ERROR(
+            "glass_oit: borrowed reveal attachment incomplete; using private texture");
+        m_reveal_borrowed = false;
+        m_reveal_tex = make_target(GL_R16F, "oit.reveal");
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, m_reveal_tex, 0);
+        complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    if (!complete) {
         LUMINUMBRA_CORE_ERROR("glass_oit: MRT FBO incomplete; OIT disabled");
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glDeleteFramebuffers(1, &m_fbo);

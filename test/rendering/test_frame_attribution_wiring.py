@@ -7544,6 +7544,50 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertLess(gbuffer.index(call), gbuffer.index("StaticDrawPass::CallerState authored_caller"))
 
 
+class GlassRevealTargetWiring(unittest.TestCase):
+    def test_donor_target_is_queried_and_validated_before_attachment(self):
+        source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
+        create = compact(block(source, "bool GlassOitPass::create_targets("))
+        self.assertIn("glGetTextureParameteriv(m_borrowed_reveal_tex, GL_TEXTURE_TARGET, &donor.target)",
+                      create)
+        self.assertIn("GlassRevealDonorMismatch(donor,", create)
+        self.assertLess(create.index("GlassRevealDonorMismatch(donor,"),
+                        create.index("glFramebufferTexture2D("))
+        refusal = block(source, "if (const char* mismatch = GlassRevealDonorMismatch(")
+        self.assertIn("m_reveal_borrowed = false;", refusal)
+        self.assertIn('m_reveal_tex = m_reveal_borrowed ? m_borrowed_reveal_tex : '
+                      'make_target(GL_R16F, "oit.reveal");', create)
+        queries = block(source, "if (donor.target == GL_TEXTURE_2D)")
+        for parameter in ("GL_TEXTURE_WIDTH", "GL_TEXTURE_HEIGHT", "GL_TEXTURE_INTERNAL_FORMAT",
+                          "GL_TEXTURE_MIN_FILTER", "GL_TEXTURE_MAG_FILTER"):
+            self.assertIn(parameter, queries)
+
+    def test_incomplete_borrowed_attachment_retries_private_once(self):
+        source = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
+        create = block(source, "bool GlassOitPass::create_targets(")
+        self.assertIn("RetryGlassRevealAttachment(m_reveal_borrowed, complete)", create)
+        retry = compact(block(create, "if (RetryGlassRevealAttachment("))
+        self.assertIn("m_reveal_borrowed = false;", retry)
+        self.assertIn('m_reveal_tex = make_target(GL_R16F, "oit.reveal");', retry)
+        self.assertIn("glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, "
+                      "GL_TEXTURE_2D, m_reveal_tex, 0);", retry)
+        self.assertIn("complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;",
+                      retry)
+        self.assertLess(retry.index("m_reveal_borrowed = false;"),
+                        retry.index('m_reveal_tex = make_target('))
+        self.assertLess(retry.index("glFramebufferTexture2D("),
+                        retry.index("complete = glCheckFramebufferStatus("))
+        self.assertNotIn("glDeleteTextures", retry)
+        self.assertLess(create.index("if (RetryGlassRevealAttachment("), create.index("if (!complete)"))
+        self.assertEqual(create.count("RetryGlassRevealAttachment("), 1)
+        failure = block(create, "if (!complete)")
+        for statement in ("glBindFramebuffer(GL_FRAMEBUFFER, 0);",
+                          "glDeleteFramebuffers(1, &m_fbo);", "m_fbo = 0;", "return false;"):
+            self.assertIn(statement, failure)
+        destroy = block(source, "void GlassOitPass::destroy_targets(")
+        self.assertIn("if (m_reveal_tex && !m_reveal_borrowed)", destroy)
+
+
 class GlassUniformLocationWiring(unittest.TestCase):
     def test_pane_loops_resolve_the_drawing_program_before_uploads(self):
         pane_loop = "for (const GlassPaneItem& pane : *input.glass_items)"
