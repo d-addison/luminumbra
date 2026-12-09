@@ -244,9 +244,10 @@ class ActiveRegionEvidenceContract(EvidenceFixture):
                     for name, raw in originals.items():
                         (self.root / name).write_bytes(raw)
 
-    def test_missing_trace_dump_receipt_logs_and_inventory(self):
-        for name in ("w1/session.lrec.regions.json", "w2/session.lrec", "w4/replay.json", "w1/moving.json",
-                     "tour/dump.json", "verified-ledger.json", "tour/saved.json", "tour/reopened.json", "w4/moving.log"):
+    # Each artifact costs two full validations; the groups stay separate CTest
+    # entries so no single entry approaches its timeout on slower hosts.
+    def assert_missing_artifacts_refused(self, *names):
+        for name in names:
             with self.subTest(name=name):
                 raw = (self.root / name).read_bytes()
                 (self.root / name).unlink()
@@ -257,6 +258,15 @@ class ActiveRegionEvidenceContract(EvidenceFixture):
                 with self.assertRaises(ValueError):
                     self.validate()
                 self.manifest["files"][name] = removed
+
+    def test_missing_trace_dump_receipt_logs_and_inventory(self):
+        self.assert_missing_artifacts_refused("w1/session.lrec.regions.json", "w2/session.lrec", "w4/replay.json")
+
+    def test_missing_moving_dump_and_ledger_refused(self):
+        self.assert_missing_artifacts_refused("w1/moving.json", "tour/dump.json", "verified-ledger.json")
+
+    def test_missing_save_receipts_and_moving_log_refused(self):
+        self.assert_missing_artifacts_refused("tour/saved.json", "tour/reopened.json", "w4/moving.log")
 
     def test_trace_refuses_partial_reordered_duplicate_and_corrupt_samples(self):
         valid = trace()
@@ -400,8 +410,14 @@ class ActiveRegionEvidenceContract(EvidenceFixture):
             self.assertFalse(check.authority_digest("water", "a" * 16 + "|waterSimCursor:v1:" + cursor))
 
     def test_tour_stage_identity_receipts_and_dump_are_required(self):
+        self.assert_tour_failures_refused("schema", "stage", "identity", "worker", "failed")
+
+    def test_tour_payload_exporter_dump_and_ledger_are_required(self):
+        self.assert_tour_failures_refused("payload", "exporter", "dump", "ledger")
+
+    def assert_tour_failures_refused(self, *failures):
         original = (self.root / "tour.json").read_bytes()
-        for failure in ("schema", "stage", "identity", "worker", "failed", "payload", "exporter", "dump", "ledger"):
+        for failure in failures:
             with self.subTest(failure=failure):
                 self.manifest = copy.deepcopy(self.original)
                 tour = check.parse(original)
@@ -421,8 +437,10 @@ class ActiveRegionEvidenceContract(EvidenceFixture):
                     tour["exporter"]["command"] = ["other", "ledger"]
                 elif failure == "dump":
                     tour["ledger_dump"] = "tour/saved.json"
-                else:
+                elif failure == "ledger":
                     tour["ledger"] = "w1/session.lrec"
+                else:
+                    self.fail(f"unknown tour failure: {failure}")
                 self.update("tour.json", tour)
                 with self.assertRaises(ValueError):
                     self.validate()
@@ -444,22 +462,27 @@ class ActiveRegionEvidenceContract(EvidenceFixture):
                 check.save_receipt(value)
         check.save_receipt(valid)
 
-    def test_replay_and_moving_refuse_partial_success_claims(self):
-        for name, fields in (("w2/replay.json", ("passed", "diverged", "tick_count", "end_hash_match",
-                                                  "input_records", "checkpoints_verified", "end_world_hash")),
-                             ("w2/moving.json", ("passed", "runs", "availability_trace", "world_hash_replay",
-                                                  "sub_hashes_match", "effective_simulation"))):
-            raw = (self.root / name).read_bytes()
-            for field in fields:
-                with self.subTest(name=name, field=field):
-                    self.manifest = copy.deepcopy(self.original)
-                    value = check.parse(raw)
-                    del value[field]
-                    self.update(name, value)
-                    with self.assertRaises(ValueError):
-                        self.validate()
-            (self.root / name).write_bytes(raw)
+    def assert_partial_success_claims_refused(self, name, fields):
+        raw = (self.root / name).read_bytes()
+        for field in fields:
+            with self.subTest(name=name, field=field):
+                self.manifest = copy.deepcopy(self.original)
+                value = check.parse(raw)
+                del value[field]
+                self.update(name, value)
+                with self.assertRaises(ValueError):
+                    self.validate()
+        (self.root / name).write_bytes(raw)
 
+    def test_replay_and_moving_refuse_partial_success_claims(self):
+        self.assert_partial_success_claims_refused(
+            "w2/replay.json", ("passed", "diverged", "tick_count", "end_hash_match",
+                               "input_records", "checkpoints_verified", "end_world_hash"))
+
+    def test_moving_refuses_partial_success_claims(self):
+        self.assert_partial_success_claims_refused(
+            "w2/moving.json", ("passed", "runs", "availability_trace", "world_hash_replay",
+                               "sub_hashes_match", "effective_simulation"))
 
 if __name__ == "__main__":
     unittest.main()
