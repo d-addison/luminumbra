@@ -578,7 +578,7 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         collision = opening.index("active->boundary == Boundary::PublicationLinkedOccupant",
                                   binding)
         self.assertLess(collision, opening.index("BeforePublish(path, active->target)", binding))
-        self.assertLess(collision, opening.index("return ::CreateFileW("))
+        self.assertLess(collision, opening.index("::CreateFileW(path, access, share,"))
         hook = body(native, "bool BeforePublish(")
         self.assertIn("std::filesystem::create_hard_link(source, destination)", hook)
         self.assertIn("EXPECT_TRUE(Luminumbra::TestSupport::SameFileIdentity(source, destination))", hook)

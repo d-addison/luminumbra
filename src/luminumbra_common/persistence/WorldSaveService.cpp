@@ -7924,7 +7924,10 @@ bool WorldSaveService::retain_owned_directory(const std::filesystem::path& sourc
                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                              nullptr);
     };
-    const Filesystem::NativeFileOwner parent(open_directory(source.parent_path(), 0));
+    // Data access activates denied delete sharing; write sharing above permits
+    // the retained journal's child-directory rename beneath this parent.
+    const Filesystem::NativeFileOwner parent(
+        open_directory(source.parent_path(), FILE_LIST_DIRECTORY));
     if (parent.get() == INVALID_HANDLE_VALUE) {
         AddError(errors,
                  "cannot open retained journal parent: " + WindowsErrorMessage(::GetLastError()));
@@ -7951,6 +7954,7 @@ bool WorldSaveService::retain_owned_directory(const std::filesystem::path& sourc
     }
     if (!matches(directory.get(), expected))
         return false;
+    report_snapshot_step("retained-journal-parent-bound", source);
     // Win32 FileRenameInfo requires a fully qualified destination with a null
     // RootDirectory. Use the pinned parent's handle path, never the process CWD
     // (which may be on another drive). The parent denies deletion until rename.
