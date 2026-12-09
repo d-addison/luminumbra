@@ -405,7 +405,15 @@ jobs:
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
         run: |
-          & "$env:CI_PYTHON_EXECUTABLE" -I -B tools/ci/ctest_headroom.py --profile msvc --inventory build/release/ctest.inventory.json --log build/release/ctest-output.log
+          & "$env:CI_PYTHON_EXECUTABLE" -I -B tools/ci/ctest_headroom.py --profile msvc --inventory build/release/ctest.inventory.json --log build/release/ctest-output.log --timings-json build/release/ctest-timings.json
+      - name: Upload CTest timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-msvc-ctest-timings-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: build/release/ctest-timings.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Report compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.ccache-stage.outcome == 'success') }}
         continue-on-error: true
@@ -720,7 +728,15 @@ jobs:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
         run: |
           CI_PYTHON_BASH="$(cygpath -u "$CI_PYTHON_EXECUTABLE")"
-          "$CI_PYTHON_BASH" -I -B tools/ci/ctest_headroom.py --profile ucrt64 --inventory build/release/ctest.inventory.json --log build/release/ctest-output.log
+          "$CI_PYTHON_BASH" -I -B tools/ci/ctest_headroom.py --profile ucrt64 --inventory build/release/ctest.inventory.json --log build/release/ctest-output.log --timings-json build/release/ctest-timings.json
+      - name: Upload CTest timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-ucrt64-ctest-timings-${{ needs.changes.outputs.head_sha }}-${{ github.run_id }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: build/release/ctest-timings.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Bind manual qualification evidence
         if: always() && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture)
         shell: msys2 {0}

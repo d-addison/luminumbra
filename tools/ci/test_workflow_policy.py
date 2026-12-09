@@ -2011,8 +2011,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "7cbade899fadf06a518464bed9ebde94ff931a0b8578fd112b22f23c6d3ca480",
-            "windows-ucrt64": "f73b9b2b3467df64f57f589c09b337c1843a5a9a67aba62e706aed85e5212d54",
+            "windows-msvc": "b4cead12b59b6a1dc8ce669bb2e09cb16e0307f38d5c777e8c99bdc42a4014a0",
+            "windows-ucrt64": "d08b9be9a18eac8af99558471e881d9f786293b3da249fd88607f02be2eebbbc",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -7012,9 +7012,25 @@ def headroom_policy_violations(workflow):
             errors.append(profile + ": check must immediately follow CTest in the lane shell")
         run = value(check, "run", 8)
         for argument in ("-I -B tools/ci/ctest_headroom.py", "--profile " + profile,
-                         "--inventory build/release/ctest.inventory.json", "--log build/release/ctest-output.log"):
+                         "--inventory build/release/ctest.inventory.json", "--log build/release/ctest-output.log",
+                         "--timings-json build/release/ctest-timings.json"):
             if argument not in run:
                 errors.append(profile + ": missing " + argument)
+        uploads = [step for step in lane if step.startswith("      - name: Upload CTest timings\n")]
+        if len(uploads) != 1:
+            errors.append(profile + ": one timings upload required")
+        else:
+            upload = uploads[0]
+            if lane.index(upload) <= lane.index(check) or value(upload, "if", 8) != "always()":
+                errors.append(profile + ": timings upload must always run after the check")
+            expected_name = ("windows-" + profile + "-ctest-timings-${{ needs.changes.outputs.head_sha }}-"
+                             "${{ github.run_id }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}")
+            if (value(upload, "uses", 8) != "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2"
+                    or value(upload, "name", 10) != expected_name
+                    or value(upload, "path", 10) != "build/release/ctest-timings.json"
+                    or value(upload, "if-no-files-found", 10) != "warn"
+                    or value(upload, "retention-days", 10) != "14"):
+                errors.append(profile + ": timings artifact must retain the per-lane, per-shard report")
         producer_run = value(lane[source_index], "run", 8)
         expected = ("tools/ci/ctest_shards.py run --profile " + profile +
                     " --directory build/release | " + capture + " build/release/ctest-output.log")
@@ -7026,6 +7042,27 @@ def headroom_policy_violations(workflow):
 
 
 class WorkflowCTestHeadroomPolicyTests(unittest.TestCase):
+    def test_timings_artifacts_remain_available_after_each_lane_refuses(self):
+        workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        self.assertEqual(headroom_policy_violations(workflow), [])
+        for profile in ("msvc", "ucrt64"):
+            lane = steps(jobs(workflow)["windows-" + profile])
+            check = next(step for step in lane if "tools/ci/ctest_headroom.py" in step)
+            upload = next(step for step in lane if step.startswith("      - name: Upload CTest timings\n"))
+            mutations = [(check, check.replace("--timings-json build/release/ctest-timings.json", "")),
+                         (upload, ""), (upload, upload.replace("always()", "success()")),
+                         (upload, upload.replace("${{ matrix.shard }}", "1")),
+                         (upload, upload.replace("${{ github.run_attempt }}", "1")),
+                         (upload, upload.replace("windows-" + profile, "windows-other")),
+                         (upload, upload.replace("build/release/ctest-timings.json", "other.json")),
+                         (upload, upload.replace("if-no-files-found: warn", "if-no-files-found: error")),
+                         (upload, upload.replace("retention-days: 14", "retention-days: 1"))]
+            for before, after in mutations:
+                with self.subTest(profile=profile, mutation=after):
+                    mutated = workflow.replace(before, after, 1)
+                    self.assertNotEqual(mutated, workflow)
+                    self.assertTrue(headroom_policy_violations(mutated))
+
     def test_ucrt_capture_retains_results_and_failure_status(self):
         workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
         producer = next(step for step in steps(jobs(workflow)["windows-ucrt64"])
