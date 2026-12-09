@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <string_view>
@@ -20,9 +22,17 @@ std::string_view GetEngineVersionString() noexcept;
 // Call before runtime initialization; the authority revision is a compiled constant.
 inline bool
 PrintEngineVersionIfRequested(int argc, char* argv[], std::uint32_t authority_rules_revision) {
+    // Generated from both parsers. Assignment forms already contain their value.
+    constexpr std::array<std::string_view, @LUMINUMBRA_CLI_VALUE_OPTION_COUNT@> value_options = {
+@LUMINUMBRA_CLI_VALUE_OPTIONS@    };
     // Work is bounded by the process argument count; no runtime resources are opened.
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument(argv[index]);
+        if (std::find(value_options.begin(), value_options.end(), argument) != value_options.end()) {
+            if (index + 1 < argc)
+                ++index;
+            continue;
+        }
         if (argument == "--version-json") {
             // Strict SemVer and hexadecimal SHA strings require no JSON escaping.
             std::printf("{\"version\":\"%s\",\"numeric\":\"%s\",\"prerelease\":\"%s\","

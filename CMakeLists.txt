@@ -386,17 +386,19 @@ expected = {"version": constants["VersionString"], "numeric": constants["Version
             "prerelease": constants["VersionPrerelease"], "git_sha": constants["GitSha"],
             "authority_rules_revision": revision}
 case = unittest.TestCase()
-for flags in (("--version-json",), ("--root", "--version-json"), ("--version-json", "--version")):
-    result = subprocess.run([executable, *flags], capture_output=True, text=True, timeout=5)
+for flags in (("--version-json",), ("--no-audio", "--version-json"),
+              ("--version-json", "--version"), ("--seed", "--version", "--version-json")):
+    result = subprocess.run([executable, *flags], capture_output=True, text=True, encoding="utf-8", timeout=5)
     case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     case.assertEqual(len(result.stdout.splitlines()), 1)
     case.assertEqual(result.stderr, "")
     case.assertEqual(json.loads(result.stdout), expected)
     case.assertIs(type(json.loads(result.stdout)["authority_rules_revision"]), int)
-result = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=5)
-case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-case.assertEqual(result.stdout, f'{expected["version"]} git_sha={expected["git_sha"]} authority_rules_revision={revision}\n')
-case.assertEqual(result.stderr, "")
+for flags in (("--version",), ("--headless", "--version")):
+    result = subprocess.run([executable, *flags], capture_output=True, text=True, encoding="utf-8", timeout=5)
+    case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    case.assertEqual(result.stdout, f'{expected["version"]} git_sha={expected["git_sha"]} authority_rules_revision={revision}\n')
+    case.assertEqual(result.stderr, "")
 ]=] "$<TARGET_FILE:luminumbra_server_app>" "${LUMINUMBRA_ENGINE_VERSION_HEADER}"
       "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/SystemConfig.h")
   set_tests_properties(ServerVersionJson PROPERTIES TIMEOUT 30)
