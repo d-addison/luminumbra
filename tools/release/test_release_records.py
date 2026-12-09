@@ -22,6 +22,9 @@ from test_validate_release_gates import verdict
 from test_native_smoke import FAKE, WINDOWS_PLATFORM, smoke_record, sweep_verdict
 import native_smoke
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 VERSION = "9.8.7-rc.1"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 URL = "https://github.com/owner/repository/actions/runs/123"
@@ -309,7 +312,7 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
     def test_real_isolated_capture_cli_does_not_launch_client(self):
         result = subprocess.run([sys.executable, "-I", "-B", str(Path(records.__file__)),
                                  "capture", "--client", "absent-client", "--out", str(self.out), "--dry-print"],
-                                capture_output=True, text=True, check=False, timeout=10)
+                                capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("--hidden-window"), 2)
         self.assertFalse(self.out.exists())
