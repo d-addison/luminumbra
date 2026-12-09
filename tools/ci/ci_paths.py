@@ -90,6 +90,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_workflow_trusted_checkout.py",
     "tools/ci/test_changed_tus.py",
     "tools/ci/test_offline_deps.py",
+    "tools/ci/test_glad_reproducible.py",
     "tools/ci/test_jolt_startup.py",
     "tools/ci/test_local_check_contracts.py",
     "tools/ci/test_check_ctest_junit.py",
@@ -399,7 +400,8 @@ def needs_python(path: str) -> bool:
                                                          ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cmake"}
                            or PurePosixPath(path).name == "CMakeLists.txt"))
     return (source_ratchet or path.endswith(".py") or path.startswith(CI_PREFIXES) or path in RMLUI_CALLER_INPUTS
-            or path in {"res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
+            or path in {"vendor/CMakeLists.txt",
+                        "res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
                         "res/shaders/water.frag",
                         "src/luminumbra_common/world/MarchingCubes.cpp",
                         "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"}

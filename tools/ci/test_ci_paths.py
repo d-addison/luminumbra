@@ -47,6 +47,18 @@ def run_block(workflow: str, step: str) -> str:
 
 
 class PathGateTests(unittest.TestCase):
+    def test_glad_reproducible_contract_is_registered_and_routed(self):
+        suite = "tools/ci/test_glad_reproducible.py"
+        self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        for path in (suite, "vendor/CMakeLists.txt"):
+            self.assertTrue(gate.needs_python(path), path)
+            self.assertTrue(gate.needs_cpp(path), path)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME GladReproducibleContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
+                      '    ${CMAKE_SOURCE_DIR}/' + suite + ')', cmake)
+        self.assertIn('set_tests_properties(GladReproducibleContract PROPERTIES TIMEOUT 30)', cmake)
+
     def test_python_text_encoding_ratchet_is_registered_and_routed(self):
         suite = "tools/ci/test_check_python_text_encoding.py"
         self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)

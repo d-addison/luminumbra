@@ -84,6 +84,8 @@ set(GLAD_API        "gl=4.6" CACHE STRING "" FORCE)
 set(GLAD_GENERATOR  "c"      CACHE STRING "" FORCE)
 set(GLAD_EXTENSIONS ""       CACHE STRING "" FORCE)
 set(GLAD_INSTALL    OFF      CACHE BOOL   "" FORCE)
+# Use the pinned release's packaged specification without registry downloads.
+set(GLAD_REPRODUCIBLE ON CACHE BOOL "" FORCE)
 
 FetchContent_Declare(EnTT          GIT_REPOSITORY https://github.com/skypjack/entt.git      GIT_TAG v3.15.0       GIT_SHALLOW TRUE)
 FetchContent_Declare(glm           GIT_REPOSITORY https://github.com/g-truc/glm.git         GIT_TAG 1.0.1         GIT_SHALLOW TRUE)
