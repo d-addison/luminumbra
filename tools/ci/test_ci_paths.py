@@ -1353,6 +1353,45 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 self.assertNotEqual(code, 0, out)
                 self.assertIn("SyntaxError" if name == "invalid.py" else "No such file", out)
 
+    def test_break_launcher_turns_ctrl_break_into_sigint_on_windows(self):
+        # CPython on Windows wakes time.sleep and other blocking waits only for SIGINT;
+        # a SIGBREAK handler alone runs only after the wait returns, long after the
+        # lane's grace period. Run the Windows bootstrap with recorded Win32 and signal
+        # calls: it must register a console handler that raises SIGINT for Ctrl+Break.
+        registered, raised = [], []
+
+        class Kernel32:
+            def SetConsoleCtrlHandler(self, handler, add):
+                registered.append((handler, add))
+                return 1
+
+        def windll(name):
+            self.assertEqual(name, "kernel32")
+            return Kernel32()
+
+        fake_ctypes = SimpleNamespace(c_int=object(), c_ulong=object(), WinDLL=windll,
+                                      WINFUNCTYPE=lambda *types: (lambda function: function))
+        fake_signal = SimpleNamespace(
+            SIGINT=signal.SIGINT, SIGBREAK=21, CTRL_C_EVENT=0, CTRL_BREAK_EVENT=1,
+            default_int_handler=signal.default_int_handler,
+            signal=lambda number, handler: None, raise_signal=raised.append)
+        with patch.object(gate.signal, "SIGBREAK", 21, create=True):
+            argv = gate._python_test_argv(("test_script.py", "--flag"))
+        self.assertEqual(argv[:3], [sys.executable, "-B", "-c"])
+        with patch.dict(sys.modules, ctypes=fake_ctypes, signal=fake_signal), \
+                patch.object(os, "name", "nt"), patch.object(sys, "path", list(sys.path)), \
+                patch.object(sys, "argv", ["-c", "test_script.py", "--flag"]), \
+                patch("runpy.run_path") as run_path:
+            exec(compile(argv[3], "<bootstrap>", "exec"), {"__name__": "__main__"})
+        run_path.assert_called_once_with("test_script.py", run_name="__main__")
+        self.assertEqual(len(registered), 1, "no console control handler was registered")
+        handler, add = registered[0]
+        self.assertTrue(add)
+        self.assertFalse(handler(fake_signal.CTRL_C_EVENT))
+        self.assertEqual(raised, [])
+        self.assertTrue(handler(fake_signal.CTRL_BREAK_EVENT))
+        self.assertEqual(raised, [signal.SIGINT])
+
     @unittest.skipUnless(hasattr(sys.flags, "safe_path"),
                          "sys.flags.safe_path and PYTHONSAFEPATH need Python 3.11+")
     def test_break_launcher_preserves_safe_path(self):

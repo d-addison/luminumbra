@@ -24,6 +24,50 @@ TOKENS = re.compile(
 )
 
 
+# Access rights that carry no read, write or delete data access. Windows does not
+# register the share mode of a handle opened only with these, so such a handle
+# never denies another opener anything.
+ATTRIBUTE_ONLY_ACCESS = frozenset(("0", "FILE_READ_ATTRIBUTES", "FILE_WRITE_ATTRIBUTES",
+                                   "FILE_READ_EA", "READ_CONTROL", "SYNCHRONIZE"))
+# Known product sites whose attribute-only handles are meant to pin paths (#2133).
+ATTRIBUTE_ONLY_PIN_EXCEPTIONS = {
+    "src/luminumbra_common/mods/NativePluginLoader.cpp": 1,
+    "src/luminumbra_common/persistence/CreatedWorldArtifacts.h": 3,
+}
+
+
+def call_arguments(text, start):
+    """Return the top-level arguments of the call whose '(' ends just before start."""
+    depth, current, arguments = 0, [], []
+    for char in text[start:]:
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                arguments.append("".join(current).strip())
+                return arguments
+            depth -= 1
+        elif char == "," and depth == 0:
+            arguments.append("".join(current).strip())
+            current = []
+            continue
+        current.append(char)
+    return arguments
+
+
+def attribute_only_share_denials(text):
+    """Yield the line of each CreateFileW whose share mode denies but cannot bind."""
+    for match in re.finditer(r"\bCreateFileW\s*\(", text):
+        arguments = call_arguments(text, match.end())
+        if len(arguments) < 3:
+            continue
+        # Access computed from a variable is unknown here and is not judged.
+        access = set(re.findall(r"\b\w+\b", arguments[1]))
+        denies = not ("FILE_SHARE_WRITE" in arguments[2] and "FILE_SHARE_DELETE" in arguments[2])
+        if denies and access <= ATTRIBUTE_ONLY_ACCESS:
+            yield text.count("\n", 0, match.start()) + 1
+
+
 def banned_identifiers(text):
     """Yield (line, word) for each banned identifier outside comments and literals."""
     for match in TOKENS.finditer(text):
@@ -84,6 +128,35 @@ class Win32MacroIdentifiers(unittest.TestCase):
         sample = "const auto far = f();\nint x = s.near;\nstruct interface {};\n"
         self.assertEqual(list(banned_identifiers(sample)),
                          [(1, "far"), (2, "near"), (3, "interface")])
+
+    def test_share_scanner_flags_only_attribute_only_denials(self):
+        sample = (
+            "CreateFileW(p, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);\n"
+            "CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);\n"
+            "CreateFileW(p, FILE_READ_ATTRIBUTES,\n"
+            "            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, 0, 0, nullptr);\n"
+            "CreateFileW(f(p, q), SYNCHRONIZE | READ_CONTROL, 0, nullptr, OPEN_EXISTING, 0, nullptr);\n"
+            "CreateFileW(p, access | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, 0, 0, nullptr);\n"
+        )
+        self.assertEqual(list(attribute_only_share_denials(sample)), [1, 5])
+
+    def test_share_mode_denials_request_data_access(self):
+        # Windows ignores the share mode of an attribute-only handle, so a fixture
+        # or pin that opens one to deny deletion, writes or renames denies nothing.
+        offenders, counts = [], {}
+        for directory in ("src", "test"):
+            for path in sorted((ROOT / directory).rglob("*")):
+                if path.suffix not in SOURCE_SUFFIXES or not path.is_file():
+                    continue
+                name = path.relative_to(ROOT).as_posix()
+                for line in attribute_only_share_denials(path.read_text(encoding="utf-8", errors="replace")):
+                    counts[name] = counts.get(name, 0) + 1
+                    if counts[name] > ATTRIBUTE_ONLY_PIN_EXCEPTIONS.get(name, 0):
+                        offenders.append(f"{name}:{line}")
+        self.assertEqual(offenders, [], "request read, write or delete data access so the "
+                         "share mode binds")
+        self.assertEqual({name: counts.get(name, 0) for name in ATTRIBUTE_ONLY_PIN_EXCEPTIONS},
+                         ATTRIBUTE_ONLY_PIN_EXCEPTIONS, "a known exception was fixed; remove it")
 
     def test_src_uses_no_win32_macro_identifiers(self):
         offenders = []

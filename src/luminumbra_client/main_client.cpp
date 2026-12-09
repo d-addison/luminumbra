@@ -1621,13 +1621,14 @@ int main(int argc, char* argv[]) {
         // timed run completed) so a gate script pointed at the wrong binary fails
         // loudly and unambiguously. Scenario runs belong to luminumbra_client_qa_app.
         constexpr int kExitScenarioUnavailable = 6;
+        // Both lines go through the logger. Its redirected console sink writes on its
+        // own thread, so a direct stderr write here could land inside a queued line.
         LUMINUMBRA_CORE_ERROR("--scenario '{}' requested but this binary was built without the QA "
                               "scenario harness. Use luminumbra_client_qa_app for scenario runs.",
                               scenario_config.scenario);
-        std::fprintf(stderr,
-                     "error: --scenario is not available in luminumbra_client_app; "
-                     "use luminumbra_client_qa_app (exit %d)\n",
-                     kExitScenarioUnavailable);
+        LUMINUMBRA_CORE_ERROR("error: --scenario is not available in luminumbra_client_app; "
+                              "use luminumbra_client_qa_app (exit {})",
+                              kExitScenarioUnavailable);
         return kExitScenarioUnavailable;
     }
     RuntimeStateRecorder runtime_state_recorder(scenario_config, g_camera);

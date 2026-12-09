@@ -618,7 +618,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("CreatedWorldArtifacts::remove_bound_entry(m_destination,m_descriptor,false)", publish)
         self.assertIn("Detail::WindowsPublishWithoutReplacement(std::exchange(m_handle,INVALID_HANDLE_VALUE),"
                       "m_temp,m_destination,GENERIC_WRITE|DELETE|FILE_READ_ATTRIBUTES)", publish)
-        self.assertIn("::FlushFileBuffers(m_handle)", publish)
+        self.assertIn("Detail::FlushSavedFile(m_handle)", publish)
         journal = compact_cpp((ROOT / "src/luminumbra_common/persistence/CreatedWorldArtifacts.h")
                               .read_text(encoding="utf-8"))
         self.assertIn("::CreateHardLinkW(Filesystem::NativeFilePath(bound_destination).c_str(),Filesystem::NativeFilePath(original_name).c_str(),nullptr)",
@@ -847,7 +847,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                          "FILE_FLAG_OPEN_REPARSE_POINT", "::GetFileInformationByHandle(m_handle,&info)",
                          "Detail::WindowsDisposeLink(retiring)", "ReadFileIdentity(path,named)",
                          "std::uint64_tmaximum=512", "current[5]>maximum", "current[5]>bytes.max_size()",
-                         "::FlushFileBuffers(m_handle)", "::fsync(m_descriptor)"):
+                         "Detail::FlushSavedFile(m_handle)", "::fsync(m_descriptor)"):
             self.assertIn(required, native)
         self.assertLess(native.index("current[5]>maximum"), native.index("bytes.assign("))
         identity = service[service.index("boolReadFileIdentity("):service.index("boolSameFileIdentity(")]
@@ -1091,10 +1091,16 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("returnappend(bytes)&&flush();", writer)
         flushing = staging[staging.index("boolflush()const{"):
                            staging.index("boolreplace(")]
-        for flush in ("::FlushFileBuffers(m_handle)", "::fsync(m_descriptor)"):
+        for flush in ("Detail::FlushSavedFile(m_handle)", "::fsync(m_descriptor)"):
             self.assertIn(flush, flushing)
         windows, posix = flushing.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
-        self.assertIn("return::FlushFileBuffers(m_handle)!=0;", windows)
+        self.assertIn("returnDetail::FlushSavedFile(m_handle);", windows)
+        # The counting helper must still issue the real flush.
+        artifacts = compact_cpp((ROOT / "src/luminumbra_common/persistence/CreatedWorldArtifacts.h")
+                                .read_text(encoding="utf-8"))
+        helper = artifacts[artifacts.index("inlineboolFlushSavedFile(HANDLEfile){"):]
+        helper = helper[:helper.index("}") + 1]
+        self.assertIn("return::FlushFileBuffers(file)!=0;", helper)
         self.assertIn("while(flushed!=0&&errno==EINTR);returnflushed==0;", posix)
         self.assertIn("if(!payload_remains&&m_claim_created&&!m_claim.remove())", transaction)
 

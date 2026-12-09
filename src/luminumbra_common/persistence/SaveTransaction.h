@@ -11,6 +11,8 @@
 // All functions here are owner-thread only. They never run unless a save directory is indexed or a
 // flag-on GameSession save opens a transaction. Ordinary unindexed flag-off saves are untouched.
 
+#include "DurabilityDiagnostics.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +38,27 @@ class TransactionOwnership;
 struct BoundPublicationStage;
 
 namespace detail {
+// Reuse only completed flushes of strict save-root ancestors while writer
+// ownership is held. Entries within the save root can change at every phase.
+class AncestorFlushBatch {
+public:
+    explicit AncestorFlushBatch(const std::filesystem::path& root);
+    ~AncestorFlushBatch();
+    AncestorFlushBatch(const AncestorFlushBatch&) = delete;
+    AncestorFlushBatch& operator=(const AncestorFlushBatch&) = delete;
+    static AncestorFlushBatch* current();
+    bool contains(const std::filesystem::path& directory) const;
+    void remember(const std::filesystem::path& directory, std::uint64_t observation_revision);
+
+private:
+    static AncestorFlushBatch*& active();
+    std::filesystem::path m_root;
+    AncestorFlushBatch* m_previous;
+    std::uint64_t m_observation_revision = 0;
+    // At most the save root's component count; never stores member paths.
+    std::set<std::filesystem::path> m_flushed;
+};
+
 // Internal phase barrier. Call flush before dependent work; destruction only cancels
 // deferral, so a failed phase retains its journal for ordinary recovery.
 class DirectoryFlushBatch {
@@ -355,12 +378,6 @@ using SnapshotStepHook = void (*)(const char* step, const std::filesystem::path&
 void set_snapshot_step_hook_for_testing(SnapshotStepHook hook);
 void report_snapshot_step(const char* step, const std::filesystem::path& path);
 
-// Observational, thread-local durability diagnostics. Never part of saved state.
-struct DurabilityCounts {
-    std::size_t journal_appends = 0;
-    std::size_t directory_flushes = 0;
-    std::size_t file_flushes = 0;
-};
 void reset_durability_counts_for_testing();
 DurabilityCounts read_durability_counts_for_testing();
 
