@@ -13,10 +13,13 @@ from pathlib import Path
 
 from generate_sbom import (archive_inventory, canonical_text, creation_time, document_namespace,
                            make_document, valid_path, validate_created)
+from validate_release_gates import open_regular_file, parse_json
 
 
 SCHEMA = Path(__file__).with_name("spdx") / "spdx-2.3.schema.json"
 SCHEMA_SHA256 = "239208b7ac287b3cf5d9a9af23f9d69863971102a5e1587a27a398b43490b89b"
+# Binary sidecars are inventories, not payloads: cap each read/JSON parse at 16 MiB.
+BINARY_SBOM_LIMIT = 16 * 1024 * 1024
 
 
 def require(condition: bool, message: str) -> None:
@@ -124,6 +127,16 @@ def no_duplicate_keys(pairs: list[tuple]) -> dict:
 def validate_reproduction(document: dict, archive: Path, epoch: str,
                           package_name: str, package_version: str) -> None:
     """Require the exact regeneration, using the caller's package identity, never the document's."""
+    validate_identity(document, package_name, package_version)
+    created, comment = creation_time(None, epoch)
+    regenerated = make_document(archive_inventory(archive), package_name, package_version, created, comment)
+    require(document == regenerated,
+            "inventory is not the reproducible regeneration for the source epoch "
+            "(archive/SBOM or metadata mismatch)")
+
+
+def validate_identity(document: dict, package_name: str, package_version: str) -> None:
+    """Match the inventory to a platform/source identity supplied independently by the caller."""
     require(len(document["packages"]) == 1, "expected one inventoried package")
     package = document["packages"][0]
     require(package["name"] == package_name,
@@ -133,39 +146,78 @@ def validate_reproduction(document: dict, archive: Path, epoch: str,
     expected_name = f"{package_name}-{package_version}"
     require(document["name"] == expected_name,
             f"document name mismatch: inventory has {document['name']!r}, expected {expected_name!r}")
-    created, comment = creation_time(None, epoch)
-    regenerated = make_document(archive_inventory(archive), package_name, package_version, created, comment)
-    require(document == regenerated,
-            "inventory is not the reproducible regeneration for the source epoch "
-            "(archive/SBOM or metadata mismatch)")
 
 
-def main() -> int:
+def validate_binary_checksum(document: dict, digest: str) -> None:
+    """Check an archive checksum when supplied; staged inventories normally omit it.
+
+    The mandatory archive binding is the attestation subject's SHA256, checked by
+    verify_release.py. packageVerificationCode instead hashes the inventory's SHA1s.
+    """
+    require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "invalid package SHA256")
+    package = document["packages"][0]
+    if "checksums" in package:
+        hashes = [item["checksumValue"] for item in package["checksums"] if item["algorithm"] == "SHA256"]
+        require(hashes == [digest], "package SHA256 does not match downloaded package")
+
+
+def read_binary_sbom(path: Path) -> tuple[bytes, dict]:
+    """Read and parse one bounded, regular sidecar through its verified descriptor."""
+    with open_regular_file(path) as (stream, info):
+        require(info.st_size <= BINARY_SBOM_LIMIT, "binary SBOM exceeds size limit")
+        raw = stream.read(info.st_size + 1)
+        require(len(raw) == info.st_size, "binary SBOM size changed during read")
+    document = parse_json(raw, BINARY_SBOM_LIMIT)
+    require(isinstance(document, dict), "binary SBOM must be a JSON object")
+    return raw, document
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sbom", type=Path)
-    parser.add_argument("--archive", type=Path, required=True, help="exact source tar/tar.gz to attest")
-    parser.add_argument("--source-date-epoch", required=True,
+    parser.add_argument("--archive", type=Path, help="exact source tar/tar.gz to attest")
+    parser.add_argument("--source-date-epoch",
                         help="tagged commit's committer timestamp (nonnegative integer)")
+    parser.add_argument("--binary", action="store_true", help="validate an attested staged binary inventory")
+    parser.add_argument("--package-sha256", help="SHA256 of the downloaded binary package")
     parser.add_argument("--package-name", required=True,
                         help="expected package name, supplied independently of the inventory "
                              "(luminumbra-source for the source release)")
     parser.add_argument("--package-version", required=True,
                         help="expected package version, derived from the release tag without its leading v")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.binary:
+        if args.archive is not None or args.source_date_epoch is not None:
+            parser.error("--binary cannot be combined with --archive or --source-date-epoch")
+        if args.package_sha256 is None:
+            parser.error("--binary requires --package-sha256")
+    else:
+        if args.archive is None or args.source_date_epoch is None:
+            parser.error("source validation requires --archive and --source-date-epoch")
+        if args.package_sha256 is not None:
+            parser.error("--package-sha256 requires --binary")
     try:
-        raw = args.sbom.read_bytes()
-        document = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys)
+        if args.binary:
+            raw, document = read_binary_sbom(args.sbom)
+        else:
+            raw = args.sbom.read_bytes()
+            document = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys)
         require(raw == canonical_text(document).encode("utf-8"), "SBOM bytes are not canonical JSON")
         validate_schema(document)
         validate_semantics(document)
-        # Exact regeneration also checks all archive members and both file digests in one read.
-        validate_reproduction(document, args.archive, args.source_date_epoch,
-                              args.package_name, args.package_version)
+        if args.binary:
+            validate_identity(document, args.package_name, args.package_version)
+            validate_binary_checksum(document, args.package_sha256)
+        else:
+            # Exact regeneration also checks all archive members and both file digests in one read.
+            validate_reproduction(document, args.archive, args.source_date_epoch,
+                                  args.package_name, args.package_version)
     except (OSError, ValueError, OverflowError, KeyError, TypeError, tarfile.TarError) as exc:
         print(f"SBOM validation: FAIL - {exc}", file=sys.stderr)
         return 1
+    mode = "binary package identity/checksum" if args.binary else "source epoch reproduction check"
     print(f"SBOM validation: PASS - SPDX 2.3 schema, inventory semantics, "
-          f"{len(document['files'])} archive files, source epoch reproduction check")
+          f"{len(document['files'])} archive files, {mode}")
     return 0
 
 
