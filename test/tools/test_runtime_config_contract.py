@@ -49,6 +49,42 @@ class CppExtractionTests(unittest.TestCase):
 
 
 class RuntimeConfigSourceContract(unittest.TestCase):
+    def test_state_artifact_writers_check_flush_and_close(self):
+        recorder = compact_cpp((ROOT / "src/luminumbra_client/app/RuntimeStateRecorder.cpp")
+                               .read_text(encoding="utf-8"))
+        for writer in ("write_last_known", "write_memory_watermark", "write_shutdown",
+                       "write_shutdown_progress"):
+            with self.subTest(writer=writer):
+                body = cpp_block(recorder, "boolRuntimeStateRecorder::" + writer + "(")
+                self.assertIn("returnFinishArtifactStream(output,path,", body)
+
+    def test_state_artifact_callers_report_failures_and_refuse_clean_shutdown(self):
+        recorder = compact_cpp((ROOT / "src/luminumbra_client/app/RuntimeStateRecorder.cpp")
+                               .read_text(encoding="utf-8"))
+        for caller in ("capture", "mark_unhandled_exception"):
+            with self.subTest(caller=caller):
+                body = cpp_block(recorder, "RuntimeStateRecorder::" + caller + "(")
+                refusal = cpp_block(body, "if(!write_last_known())")
+                self.assertIn("LUMINUMBRA_CORE_ERROR(", refusal)
+        watermark = cpp_block(self.client, "if(!runtime_state_recorder.write_memory_watermark(")
+        self.assertIn("LUMINUMBRA_CORE_ERROR(", watermark)
+        self.assertEqual(self.client.count("if(!runtime_state_recorder.write_shutdown_progress("), 2)
+        for call in ("write_shutdown", "write_shutdown_progress"):
+            start = 0
+            anchor = "if(!runtime_state_recorder." + call + "("
+            while anchor in self.client[start:]:
+                position = self.client.index(anchor, start)
+                refusal = cpp_block(self.client[position:], anchor)
+                self.assertIn("LUMINUMBRA_CORE_ERROR(", refusal)
+                self.assertIn("if(exit_code==0)", refusal)
+                self.assertIn("exit_code=1;", refusal)
+                start = position + len(anchor)
+        self.assertIn("if(!runtime_state_recorder.write_shutdown(", self.client)
+        # Normal play may run from a read-only package root: only the watchdog's evidence
+        # record turns a failed final shutdown write into a nonzero exit.
+        final = cpp_block(self.client, "if(!runtime_state_recorder.write_shutdown(")
+        self.assertIn("if(incremental_shutdown_record){if(exit_code==0)", final)
+
     def test_clock_authority_uses_registered_legacy_adapter(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
                               .read_text(encoding="utf-8"))
