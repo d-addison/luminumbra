@@ -2903,11 +2903,24 @@ void CommitImportedClockMetadata(const fs::path& save, const std::string& bytes)
 // Pin the regional schedule independently of the production constants.
 constexpr std::uint64_t kRegionalStormSpawnEpochTicks = 81000;
 
+template<typename Session>
+concept HasPublicStormClockMutator = requires(Session& session) {
+    session.PrimeRegionalStormEpochForScenario(RegionKey{}, std::uint64_t{});
+};
+
+// Fixture-only mutation, outside the production interface. Preserve all other
+// persisted state while placing the owner's weather clock just before an epoch.
+bool TryPrimeRegionalStormEpoch(GameSession& session, RegionKey owner, std::uint64_t epoch) {
+    constexpr auto period = FieldPageState::kStormSpawnEpochTicks;
+    if (epoch == 0 || epoch > (WorldClock::kTickLimit - 1) / period) {
+        return false;
+    }
+    return const_cast<FieldPageState&>(session.GetFieldPages())
+        .set_weather_age(owner, epoch * period - 1);
+}
+
 void PrimeRegionalStormEpoch(GameSession& session, RegionKey owner, std::uint64_t epoch) {
-    // Test-only fixture mutation, matching the field replacement fixtures below.
-    // Set the owner clock without changing the session clock, ambient anchor or scent state.
-    ASSERT_TRUE(const_cast<FieldPageState&>(session.GetFieldPages())
-                    .set_weather_age(owner, epoch * kRegionalStormSpawnEpochTicks - 1));
+    ASSERT_TRUE(TryPrimeRegionalStormEpoch(session, owner, epoch));
 }
 
 void ExpectGameHourStormBirth(const GameSession& session) {
@@ -12817,6 +12830,48 @@ TEST(GameSessionHeadlessWorldTest, RegionalStormStrikeOpportunitiesAreLifetimeIn
         }
         EXPECT_EQ(opportunities, 11u) << lifetime;
     }
+}
+
+TEST(GameSessionHeadlessWorldTest, TestOnlyStormClockPrimingReachesOwnersSpawnEpoch) {
+    static_assert(!HasPublicStormClockMutator<GameSession>);
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    const RegionKey owner{0, 0};
+    FieldPageState fields;
+    ASSERT_TRUE(fields.activate_region(owner, 1337, 0));
+    const auto ledger = ScheduledFieldLedger(1114, {{owner, RegionState::Active}});
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    const auto before = session.GetFieldPages();
+    const auto anchor = session.GetAmbientFieldAnchor();
+    const auto tick = session.GetSimulationTickCount();
+    constexpr auto max_epoch =
+        (Luminumbra::world::WorldClock::kTickLimit - 1) / kRegionalStormSpawnEpochTicks;
+    for (const auto epoch :
+         {std::uint64_t{0}, max_epoch + 1, std::numeric_limits<std::uint64_t>::max()}) {
+        EXPECT_FALSE(TryPrimeRegionalStormEpoch(session, owner, epoch));
+        EXPECT_EQ(session.GetFieldPages().serialize(), before.serialize());
+    }
+    EXPECT_FALSE(TryPrimeRegionalStormEpoch(session, {32768, 0}, 17));
+    EXPECT_EQ(session.GetFieldPages().serialize(), before.serialize());
+    ASSERT_TRUE(TryPrimeRegionalStormEpoch(session, owner, max_epoch));
+    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner),
+              max_epoch * kRegionalStormSpawnEpochTicks - 1);
+    ASSERT_TRUE(TryPrimeRegionalStormEpoch(session, owner, 17));
+    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner),
+              17 * kRegionalStormSpawnEpochTicks - 1);
+    EXPECT_EQ(session.GetSimulationTickCount(), tick);
+    EXPECT_EQ(session.GetAmbientFieldAnchor(), anchor);
+    EXPECT_EQ(session.GetFieldPages().storms(), before.storms());
+    EXPECT_EQ(session.GetFieldPages().strikes(), before.strikes());
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner),
+              17 * kRegionalStormSpawnEpochTicks);
+    ASSERT_EQ(session.GetFieldPages().storms().size(), 1u);
+    EXPECT_EQ(session.GetFieldPages().storms().front().spawn_tick, tick + 1);
+    EXPECT_EQ(session.GetFieldPages().storms().front().active_age, 0u);
+    EXPECT_EQ(session.GetFieldPages().storms().front().seed_salt, 4098372690u);
 }
 
 TEST(GameSessionHeadlessWorldTest, RegionalStormStrikeCadenceAndKeyScaleWithLifetime) {

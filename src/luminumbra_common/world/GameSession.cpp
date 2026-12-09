@@ -4562,14 +4562,6 @@ void GameSession::ProjectRegionalWeather(std::uint64_t tick,
     }
 }
 
-bool GameSession::PrimeRegionalStormEpochForScenario(RegionKey owner, std::uint64_t epoch) {
-    constexpr auto period = FieldPageState::kStormSpawnEpochTicks;
-    if (epoch == 0 || epoch > (WorldClock::kTickLimit - 1) / period) {
-        return false;
-    }
-    return m_fieldPages.set_weather_age(owner, epoch * period - 1);
-}
-
 void GameSession::StepRegionalWeather(FieldPageState* fields, std::uint64_t tick) {
     if (!m_regionalWeatherParticipating || !fields) {
         if (m_regionalFieldsBound && m_weatherSystem)
