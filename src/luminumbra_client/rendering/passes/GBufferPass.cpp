@@ -8,6 +8,7 @@
 #include "StaticDrawPass.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/PerfLeverEnvironment.h"
 #include <luminumbra/rendering/StaticScene.h>
 #include <stdexcept>
 
@@ -43,6 +44,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <system_error>
 #include <tuple>
@@ -1561,6 +1563,16 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
                                     const GBufferPassInput& input,
                                     const glm::vec3& cameraPos,
                                     const glm::vec4 (&frustum_planes)[6]) {
+    if (!PerformanceLevers().Enabled(PerfLever::StaticPropSpatial)) {
+        // Bound: one index per cached prop, rebuilt only when the population size changes.
+        if (m_staticPropAllCandidates.size() != m_staticPropCache.size()) {
+            m_staticPropAllCandidates.resize(m_staticPropCache.size());
+            std::iota(
+                m_staticPropAllCandidates.begin(), m_staticPropAllCandidates.end(), std::size_t{0});
+        }
+        m_staticPropWork = {.cells = 0, .instances = m_staticPropAllCandidates.size()};
+        return m_staticPropAllCandidates;
+    }
     // Resolve each distinct path/LOD once before bounding the population. The
     // bounds include every fallback, plus both atlas submission and refusal, so
     // camera, terrain coverage and preset changes need no population rescan.
@@ -1589,8 +1601,10 @@ GBufferPass::static_prop_candidates(const RenderContext& ctx,
         const auto& p = frustum_planes[plane];
         planes[plane] = {p.x, p.y, p.z, p.w};
     }
-    return m_staticPropIndex.Query(
+    const auto& candidates = m_staticPropIndex.Query(
         {cameraPos.x, cameraPos.y, cameraPos.z}, planes, input.tree_impostor_enabled);
+    m_staticPropWork = m_staticPropIndex.work();
+    return candidates;
 }
 
 void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,

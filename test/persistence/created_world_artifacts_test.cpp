@@ -2262,6 +2262,30 @@ TEST_F(CreatedWorldCleanup, BorrowedRootRefusesSubstitutedFileAndAllowsRetry) {
     EXPECT_TRUE(std::filesystem::is_directory(save));
 }
 
+#if !defined(_WIN32)
+TEST_F(CreatedWorldCleanup, BorrowedRootBindsOnlyTheExpectedDirectoryIdentity) {
+    const auto save = Root() / "existing-save";
+    const auto other = Root() / "other-save";
+    ASSERT_TRUE(std::filesystem::create_directory(save));
+    ASSERT_TRUE(std::filesystem::create_directory(other));
+    const auto identity = [](const std::filesystem::path& path) {
+        struct stat info {};
+        EXPECT_EQ(::stat(path.c_str(), &info), 0);
+        return std::array<std::uint64_t, 3>{
+            static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino), 0};
+    };
+    CreatedWorldArtifacts artifacts;
+    EXPECT_THROW(artifacts.bind_existing_root(other, identity(save)), std::runtime_error);
+    // A refused bind leaves the journal empty and creates nothing in the other directory.
+    EXPECT_TRUE(artifacts.rollback().empty());
+    EXPECT_TRUE(std::filesystem::is_empty(other));
+    artifacts.bind_existing_root(save, identity(save));
+    artifacts.write_file(save / "preset.json", "created bytes");
+    EXPECT_TRUE(artifacts.rollback().empty());
+    EXPECT_FALSE(std::filesystem::exists(save / "preset.json"));
+}
+#endif
+
 TEST_F(CreatedWorldCleanup, BorrowedRootRefusesMissingAndNonDirectoryInputs) {
     CreatedWorldArtifacts artifacts;
     const auto path = Root() / "missing";

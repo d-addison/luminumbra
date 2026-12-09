@@ -497,6 +497,47 @@ TEST(NearTerrainRefinement, FoliageQueriesRetainEveryRefinedGroundTriangle) {
     }
 }
 
+TEST(NearTerrainRefinement, FoliageEligibilityFollowsSourceTriangleAcrossMaterialBoundaries) {
+    // Ground (soil) and non-ground (air) vertices alternate so that many source
+    // triangles straddle a material boundary and their split midpoints take the
+    // flat ID of an arbitrary edge endpoint. Every child of a source triangle
+    // must still classify as that source's flat provoking vertex.
+    for (const bool flat : {true, false}) {
+        for (u32 salt = 0; salt < 3; ++salt) {
+            auto patch = MakePatch(4, flat);
+            for (std::size_t index = 0; index < patch.mesh.vertices.size(); ++index) {
+                patch.mesh.vertices[index].material_id = (index + salt) % 3 == 0 ? 0u : 2u;
+            }
+            NearTerrainRenderMesh output;
+            ASSERT_EQ(RefineNearTerrain(patch.Input(), output),
+                      NearTerrainRefinementResult::Refined);
+            const FoliageGroundMesh ground(Vec3(0), output.vertices, output.indices);
+            const auto first_centre = output.vertices.size() - patch.mesh.indices.size() / 3;
+            bool saw_ground = false;
+            bool saw_non_ground = false;
+            for (std::size_t start = 0; start < output.indices.size(); start += 3) {
+                const auto provoking = output.indices[start + 2];
+                ASSERT_GE(provoking, first_centre);
+                const auto source_triangle = provoking - first_centre;
+                const auto source_material =
+                    patch.mesh.vertices[patch.mesh.indices[source_triangle * 3 + 2]].material_id;
+                const bool source_ground = source_material >= 1u && source_material <= 5u;
+                saw_ground = saw_ground || source_ground;
+                saw_non_ground = saw_non_ground || !source_ground;
+                const Vec3 point = (output.vertices[output.indices[start]].position +
+                                    output.vertices[output.indices[start + 1]].position +
+                                    output.vertices[output.indices[start + 2]].position) /
+                                   3.0f;
+                EXPECT_EQ(ground.sample(point.x, point.z).valid, source_ground)
+                    << "flat=" << flat << " salt=" << salt << " child=" << start / 3
+                    << " source=" << source_triangle;
+            }
+            EXPECT_TRUE(saw_ground);
+            EXPECT_TRUE(saw_non_ground);
+        }
+    }
+}
+
 namespace {
 struct EligibilityPatch {
     std::array<std::shared_ptr<Chunk>, 27> chunks;

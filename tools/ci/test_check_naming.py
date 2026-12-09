@@ -409,7 +409,10 @@ class ShaderScanCostTests(unittest.TestCase):
     """Shader text is PR-controlled, so the shader scans must stay linear."""
 
     # Each quadratic scan below takes 10 s or more on these sizes; the linear
-    # scans take milliseconds, so the bound sits well clear of both.
+    # scans take milliseconds, so the bound sits well clear of both. The bound is
+    # on this process's CPU time, not wall-clock time: on a loaded host the linear
+    # scan waited 3.15 s for a CPU and failed (#1902), while the quadratic scan
+    # still burns 10 s of CPU.
     BOUND_SECONDS = 3.0
 
     def timed(self, scan, source):

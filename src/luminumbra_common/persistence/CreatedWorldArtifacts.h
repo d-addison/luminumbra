@@ -488,6 +488,26 @@ public:
         m_borrowed_root = true;
     }
 
+    // As above, but refuse unless the directory opened here is the object the caller
+    // already holds, so a directory swapped in at the same pathname is never bound.
+    // The layout is {device, inode, 0} on POSIX and {volume, index high, index low} on
+    // Windows, as in SavedInputFile::identity. The journal is left empty on mismatch.
+    void bind_existing_root(const std::filesystem::path& path,
+                            const std::array<std::uint64_t, 3>& expected_identity) {
+        bind_existing_root(path);
+        const auto& bound = *m_artifacts[0].identity;
+#if defined(_WIN32)
+        const std::array<std::uint64_t, 3> actual{bound.volume, bound.file_high, bound.file_low};
+#else
+        const std::array<std::uint64_t, 3> actual{
+            static_cast<std::uint64_t>(bound.device), static_cast<std::uint64_t>(bound.inode), 0};
+#endif
+        if (actual != expected_identity) {
+            release();
+            throw std::runtime_error("Save directory is not the retained directory.");
+        }
+    }
+
     void create_directory(const std::filesystem::path& path) {
         create_owned_directory(vacant_artifact(path, true));
     }

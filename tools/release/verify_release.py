@@ -41,6 +41,8 @@ SPDX_PREDICATE = "https://spdx.dev/Document/v2.3"
 SUMS_NAME = "SHA256SUMS"
 # Package name the source release workflow passes to generate_sbom.py --name.
 SOURCE_SBOM_PACKAGE = "luminumbra-source"
+# Package identities passed by the binary release jobs to generate_sbom.py --name.
+BINARY_SBOM_PACKAGES = {"linux": "luminumbra-linux", "windows": "luminumbra-windows"}
 REPORT_NAME = "verify-report.json"
 SHA_LINE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -442,6 +444,12 @@ def asset_names(version: str) -> Tuple[str, str]:
     return (f"luminumbra-{version}-source.tar.gz", f"luminumbra-{version}-source.spdx.json")
 
 
+def cmd_validate_binary_sbom(python: str, spdx: Path, package: Path,
+                             package_name: str, version: str) -> List[str]:
+    return [python, str(SCRIPT_DIR / "validate_sbom.py"), str(spdx), "--package", str(package),
+            "--package-name", package_name, "--package-version", version]
+
+
 def binary_assets(version: str, source_only: bool = False) -> Dict[str, Dict[str, str]]:
     """Per-platform package, SBOM and checksum names, as the release workflow uploads them."""
     if source_only:
@@ -480,9 +488,11 @@ def plan_commands(args: argparse.Namespace) -> List[List[str]]:
     plan.append(cmd_attest(args.repo, spdx, SLSA_PREDICATE, True, commit))
     plan.append(cmd_attest(args.repo, out / SUMS_NAME, SLSA_PREDICATE, True, commit))
     plan.append(cmd_attest(args.repo, archive, SPDX_PREDICATE, False, commit))
-    for entry in binary_assets(version, args.source_only).values():
+    for platform, entry in binary_assets(version, args.source_only).items():
         package = out / entry["package"]
         plan.append(cmd_validate_package(package))
+        plan.append(cmd_validate_binary_sbom(python, out / entry["spdx"], package,
+                                              BINARY_SBOM_PACKAGES[platform], version))
         plan.append(cmd_attest(args.repo, package, SLSA_PREDICATE, True, commit))
         plan.append(cmd_attest(args.repo, package, SPDX_PREDICATE, False, commit))
     plan += [cmd_gate_record(commit, version), cmd_git_blob("-s", "<gate-record-blob>"),
@@ -757,6 +767,16 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
                       (sout.strip() or serr.strip())[:300] or f"rc={rc}")
         else:
             add_check(checks, validation_check, False, f"{package_name} not downloaded")
+        sbom_validation_check = f"binary-{platform}-sbom-validation"
+        if present[package_name] and present[spdx_name]:
+            rc, sout, serr = runner.run(cmd_validate_binary_sbom(
+                python, paths[spdx_name], paths[package_name], BINARY_SBOM_PACKAGES[platform], version))
+            message = (sout.strip() or serr.strip())[:300] or f"rc={rc}"
+            add_check(checks, sbom_validation_check, rc == 0,
+                      f"{message} [needs the pinned schema deps from requirements-sbom.txt "
+                      f"installed in {python}; stdlib alone is not enough]")
+        else:
+            add_check(checks, sbom_validation_check, False, "package or SPDX not downloaded")
         attest_check = f"binary-{platform}-attestation"
         sbom_check = f"binary-{platform}-sbom-attestation"
         sbom_predicate_check = f"binary-{platform}-sbom-predicate-matches-spdx"

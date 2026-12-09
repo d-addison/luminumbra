@@ -7,6 +7,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/InstinctSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/InstinctLocomotionSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/StimulusChannels.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
 
     # Game items
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
@@ -133,11 +134,12 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/FarFrozenObservation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ActiveRegionLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GroundObjectStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/SimulationTerrain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterShare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterfallSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/RegionScheduleTrace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldClock.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/game/WorldClockAuthorityAdapter.h
+    ${CMAKE_CURRENT_LIST_DIR}/game/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     #  semantic-knob -> generation_params response table + persisted layer.
     ${CMAKE_CURRENT_LIST_DIR}/world/KnobLayer.cpp
@@ -149,6 +151,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StationDiscovery.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WorldAnomalySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldStreamingState.cpp
 )
 

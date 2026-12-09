@@ -197,6 +197,85 @@ TEST(Irrigation, DormantReductionSaturatesDenseSourcesWithoutSignedOverflow) {
     EXPECT_EQ(stats.drained, stats.deposited - grid.AtCell(0, 0));
 }
 
+TEST(Irrigation, DenseSaturatedSourcesStaySaturatedInBothSourceOrders) {
+    using luminumbra::foliage::IrrigationSourceOrder;
+    // 33000 * 65535 = 2,162,655,000 exceeds INT32_MAX; a signed 32-bit sum wraps
+    // negative and would clamp the cell to the dry baseline.
+    constexpr int sources = 33000;
+    constexpr auto output = (std::numeric_limits<std::uint16_t>::max)();
+    for (const auto order :
+         {IrrigationSourceOrder::Legacy, IrrigationSourceOrder::PermutationInvariant}) {
+        for (const std::int32_t initial : {kMoistureBaseline, kMoistureMax}) {
+            SCOPED_TRACE(static_cast<int>(order));
+            SCOPED_TRACE(initial);
+            entt::registry registry;
+            for (int index = 0; index < sources; ++index)
+                spawnSource(registry, 0.0f, 0.0f, output);
+            IrrigationGrid grid(1, 1, initial);
+            const auto stats = RunIrrigationOnTick(registry, grid, kOX, kOZ, kCell, {}, order);
+            EXPECT_EQ(stats.sources, sources);
+            EXPECT_EQ(stats.deposited, std::int64_t{sources} * output);
+            EXPECT_GT(stats.deposited, std::int64_t{(std::numeric_limits<std::int32_t>::max)()});
+            EXPECT_EQ(grid.AtCell(0, 0), kMoistureMax - kMoistureDrainPerTick);
+            EXPECT_EQ(stats.drained, stats.deposited + initial - grid.AtCell(0, 0));
+        }
+    }
+}
+
+TEST(Irrigation, ApplyDepositSaturatesInsteadOfWrappingOnWetCells) {
+    // Existing moisture plus an unsaturated deposit must not overflow int32
+    // before the clamp (kMoistureMax + INT32_MAX wraps negative in 32 bits).
+    for (const std::int32_t deposit : {(std::numeric_limits<std::int32_t>::max)(),
+                                       (std::numeric_limits<std::int32_t>::max)() - 1}) {
+        SCOPED_TRACE(deposit);
+        IrrigationGrid grid(1, 1, kMoistureMax);
+        luminumbra::foliage::ApplyDepositDiffuseDrain(grid, std::vector<std::int32_t>{deposit});
+        EXPECT_EQ(grid.AtCell(0, 0), kMoistureMax - kMoistureDrainPerTick);
+    }
+}
+
+// Pinned against the pre-change header: rosters whose per-cell deposit never
+// overflows must produce bit-identical grids in both source orders.
+TEST(Irrigation, NonOverflowingRosterGridIsUnchangedInBothSourceOrders) {
+    using luminumbra::foliage::IrrigationSourceOrder;
+    for (const auto order :
+         {IrrigationSourceOrder::Legacy, IrrigationSourceOrder::PermutationInvariant}) {
+        SCOPED_TRACE(static_cast<int>(order));
+        entt::registry registry;
+        spawnSource(registry, 0.5f, 0.5f, 700);
+        spawnSource(registry, 0.5f, 0.5f, 65535);
+        spawnSource(registry, 1.5f, 0.5f, 1000);
+        spawnSource(registry, 2.5f, 2.5f, 42);
+        spawnSource(registry, 9.0f, 9.0f, 5000); // outside the grid
+        for (int index = 0; index < 70; ++index)
+            spawnSource(registry, 3.5f, 1.5f, 65535); // 4,587,450: over the cap, under INT32_MAX
+        IrrigationGrid grid(4, 4, 300);
+        std::int64_t deposited = 0;
+        for (int tick = 0; tick < 3; ++tick)
+            deposited += RunIrrigationOnTick(registry, grid, kOX, kOZ, kCell, {}, order).deposited;
+        EXPECT_EQ(deposited, 13964181);
+        constexpr std::array<std::int32_t, 16> expected{122111,
+                                                        57196,
+                                                        285056,
+                                                        1172249,
+                                                        40267,
+                                                        131628,
+                                                        914766,
+                                                        2804774,
+                                                        3395,
+                                                        24160,
+                                                        258126,
+                                                        1031475,
+                                                        411,
+                                                        288,
+                                                        23734,
+                                                        148712};
+        for (int z = 0; z < 4; ++z)
+            for (int x = 0; x < 4; ++x)
+                EXPECT_EQ(grid.AtCell(x, z), expected[static_cast<std::size_t>(z * 4 + x)]);
+    }
+}
+
 // ---- diffusion: moisture spreads to neighbours ----
 
 TEST(Irrigation, MoistureDiffusesToNeighbours) {

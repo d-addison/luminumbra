@@ -403,8 +403,10 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> 
         changed -= templates
         sources = {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES and p.is_file()}
         headers = changed - {p for p in changed if p.suffix.lower() in CT.SOURCE_SUFFIXES}
+        # The vendored GL3 backend and configuration-only sources never have a default-build
+        # entry; changed_tus forces full selection for them instead (12-08: #2131 failed here).
         orphans = sorted(p.relative_to(root).as_posix() for p in sources - listed
-                         if in_scope(p.relative_to(root).as_posix()))
+                         if in_scope(p.relative_to(root).as_posix()) and CT.first_party(p.relative_to(root)))
         if orphans:
             raise RatchetError("missing compile database entry (possibly disabled configuration): "
                                + ", ".join(orphans))

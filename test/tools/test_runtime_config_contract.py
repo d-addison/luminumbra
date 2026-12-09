@@ -56,12 +56,12 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                               .read_text(encoding="utf-8"))
         self.assertNotIn("world::WorldClock::from_metadata(", service)
         self.assertNotIn("clock.write_metadata(metadata)", service)
-        self.assertIn("Game::WorldClockAuthorityAdapter::ReadMetadata(metadata,clock,error)", service)
-        self.assertIn("Game::WorldClockAuthorityAdapter::WriteMetadata(clock,metadata)", service)
+        self.assertIn("Persistence::WorldClockAuthority::ReadMetadata(metadata,clock,error)", service)
+        self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(clock,metadata)", service)
         fold = cpp_block(session, "GameSession::FoldClockIntoEcologyHash(")
-        self.assertIn("Game::WorldClockAuthorityAdapter::CanonicalBytes(m_worldClock)", fold)
-        self.assertIn("Game::WorldClockAuthorityAdapter::WriteMetadata(m_worldClock,metadata_json)", session)
-        adapter = compact_cpp((ROOT / "src/luminumbra_common/game/WorldClockAuthorityAdapter.h")
+        self.assertIn("Persistence::WorldClockAuthority::CanonicalBytes(m_worldClock)", fold)
+        self.assertIn("Persistence::WorldClockAuthority::WriteMetadata(m_worldClock,metadata_json)", session)
+        adapter = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldClockAuthority.h")
                               .read_text(encoding="utf-8"))
         self.assertIn("contributors.RegisterMetadata(adapter,kModuleId)", adapter)
         self.assertIn("modules.register_module(", adapter)
@@ -69,10 +69,28 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("contributors.WriteMetadata(modules,kRequiredModules,metadata)", adapter)
         self.assertIn("contributors.LegacyCanonicalState(modules,kRequiredModules,kContributorId)", adapter)
 
+    def test_clock_contributor_registration_stays_in_game_source(self):
+        for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp"):
+            with self.subTest(source=relative):
+                source = (ROOT / "src/luminumbra_common" / relative).read_text(encoding="utf-8")
+                self.assertNotIn("WorldClockAuthorityAdapter", source)
+        source = (ROOT / "src/luminumbra_common/game/WorldClockAuthorityAdapter.cpp").read_text(
+            encoding="utf-8")
+        for header in re.findall(r'^\s*#\s*include\s*["<]([^">]+)', source, re.MULTILINE):
+            with self.subTest(header=header):
+                self.assertNotRegex(header, r"(?:^|/)game/")
+        self.assertIn("MakeWorldClockContributor(world::WorldClock&clock)", compact_cpp(source))
+        authority = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldClockAuthority.h")
+                                .read_text(encoding="utf-8"))
+        self.assertIn("autoadapter=MakeWorldClockContributor(clock);", authority)
+        self.assertIn("autoadapter=MakeWorldClockContributor(snapshot);", authority)
+        self.assertIn("Register(*adapter,modules,contributors)", authority)
+
     def test_strict_numeric_input_sites_share_the_checked_parser(self):
         sites = {
             "core/RuntimeScenarioConfig.cpp": (
                 "Core::ParseNumber(value,parsed)",
+                "Core::ParseNumber(remaining.substr(0,comma),parsed[index])",
                 "Core::ParseNumber(dimensions.substr(0,x_pos),width)",
                 "Core::ParseNumber(dimensions.substr(x_pos+1),height)",
                 "Core::ParseNumber(s,v)",
@@ -87,12 +105,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             "rendering/passes/LightingPass.cpp": ("Core::ParseNumber(*value,wrap_floor)",),
             "debug/WorldGenViewer.cpp": ("Core::ParseNumber(m_seed_buf,m_seed)",),
             "main_client.cpp": (
+                'ParseCommandLineFloat3Option(argc,argv,"--cam-pos")',
                 "Luminumbra::Core::ParseNumber(volumetric_option,quality)",
-                "Luminumbra::Core::ParseNumber(cy,g_app.capture.fixed_cam_yaw)",
-                "Luminumbra::Core::ParseNumber(cpi,g_app.capture.fixed_cam_pitch)",
+                'ParseCommandLineFloatOption(argc,argv,"--cam-yaw")',
+                'ParseCommandLineFloatOption(argc,argv,"--cam-pitch")',
                 "Luminumbra::Core::ParseNumber(*settle_env,v)",
-                "Luminumbra::Core::ParseNumber(ds,g_app.capture.timelapse_daystep)",
-                "Luminumbra::Core::ParseNumber(t0,g_app.capture.timelapse_tod)",
+                'ParseCommandLineFloatOption(argc,argv,"--timelapse-daystep")',
+                'ParseCommandLineFloatOption(argc,argv,"--timelapse-tod")',
                 "Luminumbra::Core::ParseNumber(*value,scale)",
                 "Luminumbra::Core::ParseNumber(*cq,cloud_quality)",
                 "Luminumbra::Core::ParseNumber(*sq,ssao_quality)",
@@ -143,22 +162,50 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         cls.admission = compact_cpp((ROOT / "src/luminumbra_server/modes/ModeHelpers.cpp").read_text(encoding="utf-8"))
 
     def test_capture_float_parse_failures_refuse_before_continuing(self):
-        # main() has no isolated invocation seam: pin the refusal at each parser.
+        # Pin each strict helper's assignment and adjacent exception boundary.
         for variable, target, flag in (
+                ("cp", "fixed_cam_pos", "--cam-pos"),
                 ("cy", "fixed_cam_yaw", "--cam-yaw"),
                 ("cpi", "fixed_cam_pitch", "--cam-pitch"),
                 ("ds", "timelapse_daystep", "--timelapse-daystep"),
                 ("t0", "timelapse_tod", "--timelapse-tod")):
             with self.subTest(flag=flag):
-                body = cpp_block(self.client, f"if(!{variable}.empty())")
-                # Strict parsing rejects trailing junk and non-finite values.
-                parse = f"if(!Luminumbra::Core::ParseNumber({variable},g_app.capture.{target}))"
+                helper = "ParseCommandLineFloat3Option" if variable == "cp" else "ParseCommandLineFloatOption"
+                parse = f'try{{if(constauto{variable}={helper}(argc,argv,"{flag}"))'
+                body = cpp_block(self.client, parse)
+                assignment = ("g_app.capture.fixed_cam_pos=glm::vec3((*cp)[0],(*cp)[1],(*cp)[2]);"
+                              "g_app.capture.fixed_cam=true;" if variable == "cp" else
+                              f"g_app.capture.{target}=*{variable};")
+                self.assertEqual(cpp_block(body, "if("), "{" + assignment + "}")
+                boundary = self.client[self.client.index(parse) + len("try") + len(body):]
+                self.assertTrue(boundary.startswith("catch(conststd::invalid_argument&error){"))
+                failure = cpp_block(boundary, "catch(")
+                expected = compact_cpp(f'''
+                    LUMINUMBRA_CORE_ERROR("Invalid {flag} value; refusing capture: {{}}", error.what());
+                ''')
+                if flag.startswith("--timelapse-"):
+                    expected += ('if(capture_verdict){returnrefuse_verdict_run("invalid' +
+                                 flag + 'value");}')
+                self.assertEqual(failure, "{" + expected + "return2;}")
+                self.assertNotIn("sscanf(", body + failure)
+                self.assertNotIn("std::stof(", body + failure)
+
+        helpers = compact_cpp((ROOT / "src/luminumbra_client/core/RuntimeScenarioConfig.cpp")
+                              .read_text(encoding="utf-8"))
+        for helper, parse in (
+                ("ParseCommandLineFloatOption", "Core::ParseNumber(value,parsed)"),
+                ("ParseCommandLineFloat3Option",
+                 "Core::ParseNumber(remaining.substr(0,comma),parsed[index])")):
+            with self.subTest(helper=helper):
+                body = cpp_block(helpers, helper + "(")
+                absent = "if(!HasCommandLineOption(argc,argv,flag))returnstd::nullopt;"
+                operand = "GetCommandLineOption(argc,argv,flag,{})"
+                self.assertIn(absent, body)
+                self.assertLess(body.index(absent), body.index(operand))
                 self.assertIn(parse, body)
+                self.assertRegex(body, r'throwstd::invalid_argument\("[^"\n]+"\+flag\);')
+                self.assertNotIn("sscanf(", body)
                 self.assertNotIn("std::stof(", body)
-                failure = cpp_block(body, parse)
-                self.assertIn("return2;", failure)
-                self.assertIn("LUMINUMBRA_CORE_ERROR(", failure)
-                self.assertIn(flag, failure)
 
     def test_weather_pin_is_recorded_only_after_capture_run_acceptance(self):
         source = self.client  # compact_cpp removes comments while preserving literal anchors.
@@ -545,14 +592,80 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                         replay.index("identity_session.ApplySystemConfig(systems_config);"))
         self.assertNotIn("SystemConfig::LoadFromFile(", replay)
 
-    def test_scenario_host_uses_runtime_defaults_unless_explicitly_overridden(self):
-        host = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp")
-                           .read_text(encoding="utf-8"))
-        self.assertIn("m_impl->host_session->ApplySystemConfig("
-                      "config.systems_config_override?*config.systems_config_override:"
-                      "luminumbra::core::SystemConfig::LoadFromRuntimeRoot(config.root_path));", host)
-        self.assertNotIn('"data/common/systems.json"', host)
-        self.assertNotIn("SystemConfig::LoadFromFile(", host)
+    FORWARDING = ("m_impl->host_session->ApplySystemConfig("
+                  "client_session->AppliedSystemConfig());")
+
+    def assert_host_receives_client_configuration(self, driver):
+        begin = cpp_block(driver, "boolNetworkedSessionDriver::Begin(")
+        self.assertEqual(begin.count(self.FORWARDING), 1)
+        # The host world is created from the forwarded configuration, never before it, and the
+        # runtime defaults are not a substitute for the client's effective settings.
+        self.assertLess(begin.index(self.FORWARDING),
+                        begin.index("m_impl->host_session->CreateWorld("))
+        self.assertNotIn("LoadFromRuntimeRoot", begin)
+        self.assertNotIn("systems_config_override", begin)
+        self.assertNotIn('"data/common/systems.json"', begin)
+        self.assertNotIn("SystemConfig::LoadFromFile(", begin)
+
+    def test_scenario_host_receives_the_clients_effective_configuration(self):
+        driver = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp")
+                             .read_text(encoding="utf-8"))
+        driver = driver.replace("bool NetworkedSessionDriver::Begin(",
+                                "boolNetworkedSessionDriver::Begin(")
+        self.assert_host_receives_client_configuration(driver)
+        mutations = (
+            driver.replace(self.FORWARDING, ""),
+            driver.replace(self.FORWARDING,
+                           "m_impl->host_session->ApplySystemConfig("
+                           "luminumbra::core::SystemConfig::LoadFromRuntimeRoot("
+                           "config.root_path));"),
+            driver.replace(self.FORWARDING, "m_impl->host_session->ApplySystemConfig("
+                                            "luminumbra::core::SystemConfig::Defaults());"),
+            # Forwarding after the host world exists is too late to select its recipe.
+            driver.replace(self.FORWARDING, "").replace(
+                "m_impl->host_session->LoadWorldState()",
+                self.FORWARDING + "m_impl->host_session->LoadWorldState()", 1),
+        )
+        for mutated in mutations:
+            with self.assertRaises(AssertionError):
+                self.assert_host_receives_client_configuration(mutated)
+        harness = compact_cpp((ROOT / "src/luminumbra_client/core/RuntimeScenarioHarness.h")
+                              .read_text(encoding="utf-8"))
+        drive = compact_cpp((ROOT / "src/luminumbra_client/core/ScenarioRunnerDrive.cpp")
+                            .read_text(encoding="utf-8"))
+        self.assertNotIn("systems_config_override",
+                         cpp_block(harness, "classNetworkedSessionDriver{"))
+        self.assertNotIn("net_cfg.systems_config_override", drive)
+
+    def test_forwarding_regression_drives_production_setup_with_params_overrides(self):
+        source = (ROOT / "test/performance/runtime_world_visual_validation_test.cpp").read_text(
+            encoding="utf-8")
+        anchor = ("TEST(NetworkedSessionDriverTest, "
+                  "ForwardsEffectiveConfigurationToHostThroughProductionSetup)")
+        body = cpp_block(source, anchor)
+        fixture = body[body.index('R"({'):body.index(')");')]
+        self.assertRegex(fixture, r'"active_regions"\s*:\s*\{\s*"enabled"\s*:\s*true')
+        sim = __import__("json").loads(fixture[len('R"('):])["sim"]
+        tuned = 0
+        for name, block in sim.items():
+            # SystemConfig reads tuning only inside params; a sibling of enabled is ignored.
+            self.assertEqual(set(block) - {"enabled", "params"}, set(), name)
+            tuned += bool(block.get("params"))
+        self.assertGreaterEqual(tuned, 2)
+        # The production setup path, with no replacement hooks and no direct config seam.
+        self.assertIn("driver.Begin(&client, config)", body)
+        self.assertIn("driver.StepAgreedTick()", body)
+        self.assertIn("config.hash_cadence_ticks = 1;", body)
+        self.assertIn("client.ApplySystemConfig(effective);", body)
+        self.assertNotIn("systems_config_override", body)
+        for hook in ("capture_hashes", "LockstepHooks", "apply_and_step", "hooks_template"):
+            self.assertNotIn(hook, body)
+        self.assertIn("ASSERT_NE(client.SystemConfigIdentity(), baseline.SystemConfigIdentity());",
+                      body)
+        self.assertIn('EXPECT_TRUE(artifact.at("in_sync_every_cadence").get<bool>());', body)
+        self.assertIn('artifact.at("host").at("world_hash"), artifact.at("client").at("world_hash")',
+                      body)
+        self.assertNotIn("config.systems_config_override", source)
 
     def test_ui_watchers_use_runtime_root(self):
         for extension in ("rml", "rcss"):
@@ -1199,7 +1312,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         metadata = service[start:service.index("boolWorldSaveService::save_metadata_and_active_regions(", start)]
         reclaim = metadata.index("ReclaimAbandonedStaging(destination);")
         for validation in ("validate_save(save_dir,errors)",
-                           "Game::WorldClockAuthorityAdapter::ReadMetadata(metadata,clock,clock_error)",
+                           "Persistence::WorldClockAuthority::ReadMetadata(metadata,clock,clock_error)",
                            "ReadAmbientAnchor(metadata,ambient_anchor,clock_error)",
                            "read_clock_metadata(save_dir,previous_clock,requires_active_regions,errors)",
                            "if(requires_active_regions&&!has_clock)"):
@@ -1805,11 +1918,16 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         self.assertNotIn("observe_lifecycle", worker)
         # Collision publication refreshes the candidate index on the host thread,
         # after the workers finish; workers must still only enqueue state changes.
-        self.assertEqual(ready.count("m_activation_index.observe_lifecycle(*chunk);"), 1)
+        self.assertEqual(ready.count("m_activation_index.observe_collision(*chunk);"), 1)
         self.assertLess(ready.index("for(auto&job:build_jobs){job();}"),
-                        ready.index("m_activation_index.observe_lifecycle(*chunk);"))
+                        ready.index("m_activation_index.observe_collision(*chunk);"))
         collision = ready[ready.index("std::size_tcollision_count=0;"):]
-        self.assertIn("m_activation_index.observe_lifecycle(*chunk);", collision)
+        self.assertIn("m_activation_index.observe_collision(*chunk);", collision)
+        self.assertNotIn("observe_lifecycle", collision)
+        observe = cpp_block(self.index, "voidobserve_collision(")
+        self.assertIn("resident->second.chunk!=&chunk", observe)
+        self.assertNotIn("adjust_lifecycle", observe)
+        self.assertNotIn("lifecycle_chunk_visits", observe)
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("common/ActivationResidencyIndex_test.cpp", cmake)
 

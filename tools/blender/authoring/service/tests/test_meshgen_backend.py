@@ -23,6 +23,8 @@ from luminumbra_author.meshgen_jobs import inspect_raw_glb
 from luminumbra_author.meshgen_registry import defaults
 from mock_backend import MockServer, synthetic_glb
 from meshgen_http_fixture import owned_server, client_factory, MemoryMockServer, RuleAssertions, WireSocket
+sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 TOKEN = "test-only-token-" + "x"*32
 
@@ -121,7 +123,7 @@ class BackendTests(RuleAssertions, unittest.TestCase):
             with self.assertRule("backend.unavailable"):
                 wrong.capabilities()
             connection = (server.connection_factory() if isinstance(server, MemoryMockServer)
-                          else http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=1))
+                          else http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=HANG_GUARD_SECONDS))
             try:
                 connection.request("GET", "/v1/capabilities", headers={"Host": "localhost", "Authorization": "Bearer " + TOKEN})
                 self.assertEqual(connection.getresponse().status, 400)

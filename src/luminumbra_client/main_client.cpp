@@ -64,6 +64,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "debug/widgets/DeveloperWidgetUi.h"
 #include "debug/widgets/PassiveDeveloperWidgets.h"
 #include "debug/widgets/RenderControlWidgets.h"
+#include "input/GamepadGate.h"
+#include "input/GlfwGamepadBackend.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" // species id -> display name for the codex/discovery HUD
 #include "luminumbra_common/ai/EcologyTuningConfig.h" //  resolve sim.ecology brain tuning
 #include "luminumbra_common/ai/SimTuningConfig.h" // full-control: resolve per-system creature tuning
@@ -129,6 +131,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
 #include "rendering/LiveStrikeVisibility.h"
+#include "rendering/PerfLeverEnvironment.h"
 #include "rendering/PixelIo.h" // Rendering::WritePixelBufferPpm (capture artifact writer)
 #include "rendering/ProgramBinaryCache.h"
 #include "rendering/RenderPipeline.h"
@@ -1553,10 +1556,18 @@ int main(int argc, char* argv[]) {
         return 2;
     }
     Log::Init();
+    if (!Luminumbra::Rendering::PerformanceLevers().Error().empty()) {
+        LUMINUMBRA_CORE_ERROR("{}", Luminumbra::Rendering::PerformanceLevers().Error());
+        return 2;
+    }
     Luminumbra::Client::Debug::DeveloperConsole developerConsole;
     Luminumbra::Client::Debug::DeveloperLogAttachment developerLogAttachment(
         developerConsole.Log());
     UiInputRouter uiInputRouter;
+    // Gamepad seam: GLFW is the baseline backend; it is only polled in the live in-game
+    // branch below, through the same ownership gate as keyboard gameplay input.
+    Luminumbra::Client::Input::GlfwGamepadBackend gamepadBackend;
+    Luminumbra::Client::Input::GamepadInput gamepadInput(gamepadBackend);
     RuntimePathOptions path_options;
     std::filesystem::path root_dir;
     try {
@@ -1928,27 +1939,30 @@ int main(int argc, char* argv[]) {
     g_app.capture.render_benchmark_screenshot =
         GetCommandLineOption(argc, argv, "--render-benchmark-screenshot", "");
     {
-        const std::string cp = GetCommandLineOption(argc, argv, "--cam-pos", "");
-        if (!cp.empty()) {
-            float x = 0, y = 0, z = 0;
-            if (std::sscanf(cp.c_str(), "%f,%f,%f", &x, &y, &z) == 3) {
-                g_app.capture.fixed_cam_pos = glm::vec3(x, y, z);
+        try {
+            if (const auto cp = ParseCommandLineFloat3Option(argc, argv, "--cam-pos")) {
+                g_app.capture.fixed_cam_pos = glm::vec3((*cp)[0], (*cp)[1], (*cp)[2]);
                 g_app.capture.fixed_cam = true;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --cam-pos value; refusing capture: {}", error.what());
+            return 2;
         }
-        const std::string cy = GetCommandLineOption(argc, argv, "--cam-yaw", "");
-        if (!cy.empty()) {
-            if (!Luminumbra::Core::ParseNumber(cy, g_app.capture.fixed_cam_yaw)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --cam-yaw value; refusing capture");
-                return 2;
+        try {
+            if (const auto cy = ParseCommandLineFloatOption(argc, argv, "--cam-yaw")) {
+                g_app.capture.fixed_cam_yaw = *cy;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --cam-yaw value; refusing capture: {}", error.what());
+            return 2;
         }
-        const std::string cpi = GetCommandLineOption(argc, argv, "--cam-pitch", "");
-        if (!cpi.empty()) {
-            if (!Luminumbra::Core::ParseNumber(cpi, g_app.capture.fixed_cam_pitch)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --cam-pitch value; refusing capture");
-                return 2;
+        try {
+            if (const auto cpi = ParseCommandLineFloatOption(argc, argv, "--cam-pitch")) {
+                g_app.capture.fixed_cam_pitch = *cpi;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --cam-pitch value; refusing capture: {}", error.what());
+            return 2;
         }
     }
     // --scene-config <json>: compose a full scene to match a reference, then capture.
@@ -2222,25 +2236,29 @@ int main(int argc, char* argv[]) {
                    : 2;
     };
     {
-        const std::string ds = GetCommandLineOption(argc, argv, "--timelapse-daystep", "");
-        if (!ds.empty()) {
-            if (!Luminumbra::Core::ParseNumber(ds, g_app.capture.timelapse_daystep)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-daystep value; refusing capture");
-                if (capture_verdict) {
-                    return refuse_verdict_run("invalid --timelapse-daystep value");
-                }
-                return 2;
+        try {
+            if (const auto ds = ParseCommandLineFloatOption(argc, argv, "--timelapse-daystep")) {
+                g_app.capture.timelapse_daystep = *ds;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --timelapse-daystep value; refusing capture: {}",
+                                  error.what());
+            if (capture_verdict) {
+                return refuse_verdict_run("invalid --timelapse-daystep value");
+            }
+            return 2;
         }
-        const std::string t0 = GetCommandLineOption(argc, argv, "--timelapse-tod", "");
-        if (!t0.empty()) {
-            if (!Luminumbra::Core::ParseNumber(t0, g_app.capture.timelapse_tod)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture");
-                if (capture_verdict) {
-                    return refuse_verdict_run("invalid --timelapse-tod value");
-                }
-                return 2;
+        try {
+            if (const auto t0 = ParseCommandLineFloatOption(argc, argv, "--timelapse-tod")) {
+                g_app.capture.timelapse_tod = *t0;
             }
+        } catch (const std::invalid_argument& error) {
+            LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture: {}",
+                                  error.what());
+            if (capture_verdict) {
+                return refuse_verdict_run("invalid --timelapse-tod value");
+            }
+            return 2;
         }
         const std::string td = GetCommandLineOption(argc, argv, "--timelapse-dir", "");
         g_app.capture.timelapse_dir = !td.empty()
@@ -2757,8 +2775,11 @@ int main(int argc, char* argv[]) {
         Luminumbra::Core::ParseNumber(*value, scale);
         environment_render_scale = scale;
     }
+    // Scenario captures read their sky mask from the internal depth, which only aligns with the
+    // output pixels at native scale. The pin wins over saved settings, profile and environment.
+    const bool pin_native_render_scale = scenario_config.requires_pinned_capture();
     const auto graphics_session_overrides = Luminumbra::Client::GraphicsSessionOverrides(
-        perf_profile, environment_render_scale, volumetric_override);
+        perf_profile, environment_render_scale, volumetric_override, pin_native_render_scale);
     Luminumbra::Client::GraphicsSettingsState graphics_state(
         g_systemConfig.user().graphics,
         graphics_session_overrides,
@@ -2891,6 +2912,11 @@ int main(int argc, char* argv[]) {
                    : -1;
     }
     renderPipeline.set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"));
+    // Startup re-reads LUMIN_RENDER_SCALE after the pinned override above, so restore native scale
+    // before any capture frame renders.
+    if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f) {
+        renderPipeline.set_render_scale(1.0f);
+    }
     // Render-optimization (cloud-raymarch-optimization): apply the reduced-res
     // sky-dome quality once the GL targets exist. No-op at 0 (full).
     renderPipeline.set_cloud_quality(cloud_quality); // default 1 (half); env can set 0
@@ -4969,20 +4995,23 @@ int main(int argc, char* argv[]) {
             return write_report();
         }
         std::filesystem::path diagnostic_failure_image;
+        std::vector<std::filesystem::path> diagnostic_failure_sidecars;
         if (g_app.capture.frame_scan_active &&
             report == std::filesystem::path(g_app.capture.frame_scan_path)) {
             diagnostic_failure_image = report;
             diagnostic_failure_image.replace_extension(".ppm");
+            diagnostic_failure_sidecars = Luminumbra::Rendering::FrameScanCaptureSidecars(report);
         } else if (!g_app.capture.render_benchmark_screenshot.empty() &&
-                   report ==
-                       std::filesystem::path(g_app.capture.render_benchmark_screenshot + ".json")) {
+                   report == Luminumbra::Rendering::BenchmarkScreenshotFailureReport(
+                                 g_app.capture.render_benchmark_screenshot)) {
             diagnostic_failure_image =
                 std::filesystem::path(g_app.capture.render_benchmark_screenshot);
+            diagnostic_failure_sidecars = {report};
         } else {
             return write_report();
         }
         const Luminumbra::Rendering::RenderPipeline::CaptureDestinationReservation reservation(
-            renderPipeline, diagnostic_failure_image);
+            renderPipeline, diagnostic_failure_image, diagnostic_failure_sidecars);
         return reservation.acquired() && write_report();
     };
     const auto capture_failure = [&](const std::filesystem::path& report,
@@ -5352,8 +5381,11 @@ int main(int argc, char* argv[]) {
             scenario_failed = true;
             scenario_failure_reason = "memory_watermark_exceeded";
             exit_code = 3;
-            runtime_state_recorder.write_memory_watermark(
-                "main_loop", watermark_memory, watermark_measured_bytes);
+            if (!runtime_state_recorder.write_memory_watermark(
+                    "main_loop", watermark_memory, watermark_measured_bytes)) {
+                LUMINUMBRA_CORE_ERROR("Memory watermark record was not written completely; the "
+                                      "exceeded-watermark evidence for this run is unreliable");
+            }
             runtime_state_recorder.capture("memory_watermark_exceeded",
                                            &jobSystem,
                                            gameSession.get(),
@@ -5813,6 +5845,21 @@ int main(int argc, char* argv[]) {
                            g_playerController && !benchmark_v4 && advance_frame_simulation) {
                     g_playerController->SetLiveInputGate(
                         [&](int key) { return uiInputRouter.GameplayKeyAllowed(key); });
+                    const auto gamepadFrame =
+                        gamepadInput.Poll(Luminumbra::Client::Input::MakeGamepadGate(
+                            uiInputRouter, g_app.hud.codexOpen));
+                    if (gamepadFrame.dismiss_screen && g_app.hud.codexOpen) {
+                        // The Codex owns input, so gameplay presses are suppressed; the pad
+                        // closes it through the same UI-owner path as the keyboard.
+                        CloseCodexScreen(g_app, g_uiManager.get());
+                        RefreshInputOwnership(window);
+                    }
+                    if (gamepadFrame.connected_event)
+                        LUMINUMBRA_CORE_INFO("Gamepad connected ({} backend)",
+                                             gamepadInput.BackendName());
+                    if (gamepadFrame.disconnected_event)
+                        LUMINUMBRA_CORE_INFO("Gamepad disconnected");
+                    g_playerController->ApplyGamepadFrame(gamepadFrame, deltaTime);
                     g_playerController->Update(deltaTime); // live input uses current ownership
                 }
                 if (g_app.capture.timelapse_frames > 0 && g_camera && gameSession) {
@@ -6893,7 +6940,9 @@ int main(int argc, char* argv[]) {
                     // This is the sole interactive opt-in. Use the benchmark
                     // request, independent of schema and warmup/measurement state.
                     const auto sky_publication = SkyLut::select_publication(
-                        {.interactive = currentState == GameState::IN_GAME,
+                        {.interactive = currentState == GameState::IN_GAME &&
+                                        Luminumbra::Rendering::PerformanceLevers().Enabled(
+                                            Luminumbra::Rendering::PerfLever::SkyLutAsyncReadback),
                          .replay = Luminumbra::Rendering::DebugViewPass::controls().frozen ||
                                    Luminumbra::Rendering::DebugViewPass::replay_mode(
                                        Luminumbra::Rendering::DebugViewPass::geometry_view()),
@@ -7110,9 +7159,14 @@ int main(int argc, char* argv[]) {
                             auto diagnostic_image =
                                 std::filesystem::path(g_app.capture.frame_scan_path);
                             diagnostic_image.replace_extension(".ppm");
+                            // The scan report and health verdict are written by this
+                            // capture too, so they are admitted and reserved with the image.
+                            const auto frame_scan_sidecars =
+                                Luminumbra::Rendering::FrameScanCaptureSidecars(
+                                    std::filesystem::path(g_app.capture.frame_scan_path));
                             const Luminumbra::Rendering::RenderPipeline::
                                 CaptureDestinationReservation destination_reservation(
-                                    renderPipeline, diagnostic_image);
+                                    renderPipeline, diagnostic_image, frame_scan_sidecars);
                             const bool destination_available = destination_reservation.acquired();
                             bool capture_finished =
                                 destination_available &&
@@ -7281,9 +7335,9 @@ int main(int argc, char* argv[]) {
                                                         health.defects.bright_speck_per_megapixel);
                                                 }
                                                 {
-                                                    std::filesystem::path hp(
-                                                        g_app.capture.frame_scan_path);
-                                                    hp.replace_extension(".health.json");
+                                                    const auto hp =
+                                                        Luminumbra::Rendering::FrameScanHealthPath(
+                                                            g_app.capture.frame_scan_path);
                                                     std::ofstream hf(
                                                         hp, std::ios::binary | std::ios::trunc);
                                                     const std::string j =
@@ -7505,8 +7559,11 @@ int main(int argc, char* argv[]) {
             bool screenshot_complete = false;
             const auto screenshot =
                 std::filesystem::path(g_app.capture.render_benchmark_screenshot);
+            // The failure report written beside the screenshot is part of this capture.
+            const std::vector<std::filesystem::path> screenshot_sidecars{
+                Luminumbra::Rendering::BenchmarkScreenshotFailureReport(screenshot)};
             const Luminumbra::Rendering::RenderPipeline::CaptureDestinationReservation
-                destination_reservation(renderPipeline, screenshot);
+                destination_reservation(renderPipeline, screenshot, screenshot_sidecars);
             const bool destination_available = destination_reservation.acquired();
             std::size_t pixel_bytes = 0;
             if (destination_available &&
@@ -7558,7 +7615,8 @@ int main(int argc, char* argv[]) {
                 LUMINUMBRA_CORE_ERROR("Benchmark capture destination occupied or inaccessible: {}",
                                       screenshot.string());
             } else if (!screenshot_complete)
-                capture_failure(g_app.capture.render_benchmark_screenshot + ".json",
+                capture_failure(Luminumbra::Rendering::BenchmarkScreenshotFailureReport(
+                                    g_app.capture.render_benchmark_screenshot),
                                 "benchmark_screenshot_incomplete",
                                 true);
         }
@@ -8417,6 +8475,12 @@ int main(int argc, char* argv[]) {
                         {"window_mode", WindowModeName(g_windowState.mode)},
                         {"window_visible",
                          !hidden_window && glfwGetWindowAttrib(window, GLFW_VISIBLE) == GLFW_TRUE}};
+                    j["settings"]["graphics_preset"] =
+                        luminumbra::core::GraphicsPresetName(resolved_graphics.base_preset);
+                    j["settings"]["graphics_preset_status"] = "named";
+                    j["settings"]["effective_render"]["graphics"] =
+                        Measurement::graphics_configuration(graphics_state.Settings(),
+                                                            resolved_graphics);
                     Measurement::add_distributions(j, *measured_samples);
                     const auto gl_string = [](GLenum name) -> nlohmann::json {
                         const auto* value = glGetString(name);
@@ -8507,9 +8571,6 @@ int main(int argc, char* argv[]) {
                         {"effective", last_observation["far_effective"]},
                         {"cave_requested", last_observation["cave_requested"]},
                         {"cave_effective", last_observation["cave_effective"]}};
-                    j["settings"]["graphics_preset"] =
-                        luminumbra::core::GraphicsPresetName(resolved_graphics.base_preset);
-                    j["settings"]["graphics_preset_status"] = "named";
                     j["settings"]["effective_render"].update(
                         {{"render_scale", renderPipeline.render_scale()},
                          {"vsync", false},
@@ -8522,9 +8583,6 @@ int main(int argc, char* argv[]) {
                          {"width", renderPipeline.screen_width()},
                          {"height", renderPipeline.screen_height()},
                          {"systems", Measurement::render_systems(g_systemConfig)}});
-                    j["settings"]["effective_render"]["graphics"] =
-                        Measurement::graphics_configuration(graphics_state.Settings(),
-                                                            resolved_graphics);
                     j["settings"]["render_overrides"] = active_overrides;
                     j["render_identity"] = Measurement::render_identity(j["settings"]);
                     const auto warm_stats = Measurement::summarize(workload_warmup_wall);
@@ -8663,13 +8721,18 @@ int main(int argc, char* argv[]) {
         // (complete=false) so a teardown hang localizes to the last stage reached; the
         // final write_shutdown marks it complete. Off by default: the record is then
         // written once at the end exactly as before.
-        if (incremental_shutdown_record)
-            runtime_state_recorder.write_shutdown_progress(shutdown_milestones);
+        if (incremental_shutdown_record &&
+            !runtime_state_recorder.write_shutdown_progress(shutdown_milestones)) {
+            LUMINUMBRA_CORE_ERROR("Shutdown progress record after '{}' was not written completely",
+                                  milestone);
+        }
     };
     if (incremental_shutdown_record) {
         // Publish a fresh, empty, incomplete record before any teardown stage so a hang
         // in the first stage cannot leave a previous run's completed record in place.
-        runtime_state_recorder.write_shutdown_progress(shutdown_milestones);
+        if (!runtime_state_recorder.write_shutdown_progress(shutdown_milestones)) {
+            LUMINUMBRA_CORE_ERROR("Initial shutdown progress record was not written completely");
+        }
     }
 
     auto trace_shutdown = [&](const std::string& milestone) {
@@ -8750,7 +8813,14 @@ int main(int argc, char* argv[]) {
         jobSystem.shutdown();
         mark_shutdown("job_system_shutdown");
         const auto shutdown_job_stats = jobSystem.get_runtime_stats();
-        runtime_state_recorder.write_shutdown(shutdown_milestones, shutdown_job_stats);
+        if (!runtime_state_recorder.write_shutdown(shutdown_milestones, shutdown_job_stats)) {
+            LUMINUMBRA_CORE_ERROR("Final shutdown record was not written completely; this run's "
+                                  "shutdown is not recorded as complete");
+            // Do not let a run whose final shutdown record is missing or truncated pass as a
+            // clean shutdown: reuse the generic failure code when nothing worse is set.
+            if (exit_code == 0)
+                exit_code = 1;
+        }
         if (hang_watchdog) {
             CancelPendingHangReport();
             hang_watchdog->stop();

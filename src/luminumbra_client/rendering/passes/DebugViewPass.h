@@ -245,6 +245,21 @@ public:
             control.refresh = true;
         }
     }
+    // UI half of the single inspector close path: drops the frozen preview, the borrowed image
+    // and zoom handles and any pending request at once. begin_frame completes it on the GL
+    // side by releasing the retained AOV storage, so a closed inspector retains nothing.
+    static void close_inspector(Controls& control) {
+        if (control.frozen) {
+            control.probe_json.clear();
+            control.result.clear();
+        }
+        control.inspector_open = false;
+        control.armed = false;
+        control.frozen = false;
+        control.inspect_requested = false;
+        control.zoom_texture = 0;
+        control.image_texture = 0;
+    }
     // Resize callers invalidate immediately, before deferred target recreation.
     static void invalidate_selection(Controls& control);
     void invalidate();
@@ -259,8 +274,14 @@ public:
     static constexpr bool replay_mode(int view) {
         return view == Wireframe || view == Overdraw;
     }
+    // An explicitly selected Overdraw view outranks the renderer's wireframe toggle: the toggle
+    // would otherwise replace the count replay with a wireframe mask and leave the overlay
+    // without its count source. Every other view keeps the toggle's wireframe replay.
+    static bool overdraw_selected() {
+        return controls().enabled && controls().view == Overdraw;
+    }
     static int geometry_view() {
-        return controls().wireframe ? Wireframe : controls().view;
+        return overdraw_selected() ? Overdraw : controls().wireframe ? Wireframe : controls().view;
     }
     static bool geometry_requested() {
         return controls().wireframe ||
@@ -319,7 +340,7 @@ public:
     void set_mode(int mode);
     int mode() const {
         const auto& control = controls();
-        if (control.wireframe) {
+        if (control.wireframe && !overdraw_selected()) {
             return Wireframe;
         }
         if (m_mode >= DrawId && (!control.enabled || m_mode > Overdraw)) {

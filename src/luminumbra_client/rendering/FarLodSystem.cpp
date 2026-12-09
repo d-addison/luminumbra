@@ -51,11 +51,7 @@ std::size_t far_lod_tile_bytes(const Luminumbra::World::FarLodTile& tile) {
 
 // Point-to-rect horizontal distances of a region footprint from a position.
 float region_nearest_distance(int rx, int rz, const glm::vec3& position) {
-    const float min_x = static_cast<float>(rx) * kRegionSize;
-    const float min_z = static_cast<float>(rz) * kRegionSize;
-    const float dx = std::max({min_x - position.x, 0.0f, position.x - (min_x + kRegionSize)});
-    const float dz = std::max({min_z - position.z, 0.0f, position.z - (min_z + kRegionSize)});
-    return std::sqrt(dx * dx + dz * dz);
+    return Luminumbra::World::FarLodRegionNearestDistance(rx, rz, position.x, position.z);
 }
 
 bool aabb_outside_frustum(const glm::vec3& aabb_min,
@@ -549,7 +545,7 @@ bool derive_assembly_water(World::FarLodTile& tile,
                                 b = World::DequantizeFarLodSdf(next->second);
                     if (a <= 0.0f && b > 0.0f) {
                         top = static_cast<float>(it->first) +
-                              (-a / (b - a)) * (next->first - it->first);
+                              (-a / (b - a)) * static_cast<float>(next->first - it->first);
                         crossing = true;
                     }
                 }
@@ -1645,7 +1641,7 @@ FarLodSystem::RegionAdmission
 FarLodSystem::region_admission(int rx, int rz, const glm::vec3& anchor) const {
     const float nearest = region_nearest_distance(rx, rz, anchor);
     return {.nearest_m = nearest,
-            .tier = nearest < kF1OuterRangeMeters ? World::FarLodTier::F1 : World::FarLodTier::F2,
+            .tier = World::FarLodTierForNearestDistance(nearest),
             .wanted = nearest <= m_wanted_radius_m};
 }
 

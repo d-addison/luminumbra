@@ -111,11 +111,16 @@ void graphics_capture_configuration() {
     for (const auto preset : {luminumbra::core::GraphicsPreset::Low,
                               luminumbra::core::GraphicsPreset::Medium,
                               luminumbra::core::GraphicsPreset::High}) {
-        settings.base_preset = preset;
+        // Selecting a preset (as the settings UI does) moves the settings to the current revision;
+        // default-constructed settings keep the legacy revision 2 until then.
+        require(luminumbra::core::SelectGraphicsPreset(settings, preset));
         require(luminumbra::core::ResolveGraphics(settings, {}, resolved, error));
         const auto captured = graphics_configuration(settings, resolved);
         require(captured.at("base_preset").get<std::string>() ==
                 luminumbra::core::GraphicsPresetName(preset));
+        require(captured.at("preset_revision") == luminumbra::core::kGraphicsPresetRevision);
+        require(captured.at("saved_overrides").empty());
+        require(captured.at("session_overrides").empty());
         require(render_identity(captured) != original);
     }
     settings.overrides = {

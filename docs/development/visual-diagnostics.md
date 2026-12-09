@@ -457,7 +457,11 @@ invalid-coordinate and frozen-replay paths perform no inspector readback.
 **Freeze frame** retains one deferred albedo image, normal/material and depth
 textures together with that frame's IDs, camera and draw table. Frozen inspection
 uses only these retained attachments and metadata, even as the live camera and
-scene change. The panel previews the retained albedo image. Unfrozen inspection
+scene change, including while a contribution overlay is displayed. The panel previews
+the retained albedo image. Closing the inspector clears the frozen state and the
+preview, and the pass releases the retained attachments on the next frame. A failed
+zoom-target allocation keeps the sample buffer, so the next frozen inspection can
+recover. Unfrozen inspection
 captures a new frame only on request; **Refresh snapshot / inspect selected pixel**
 releases freeze and requests a new capture. Output resizing or render-scale changes
 clear the selected pixel, pending request and frozen frame, with a visible status.
@@ -577,7 +581,9 @@ means zero participating fragments, blue-to-yellow bands mean 1..15, and cyan me
 >=16 (saturation, never an exact count). Authored/impostor coverage refuses the view;
 forward and sky remain explicitly unavailable. The live inspector reads one selected
 top-left render texel on request through its fixed 48-byte record; it does not freeze
-counts or infer coverage from final colour. The last requested count stays visible
+counts or infer coverage from final colour. An explicitly selected `overdraw` view takes
+precedence over the global wireframe toggle, so the toggle never swaps the count replay
+for a wireframe mask; a pending request is dropped when the inspector closes. The last requested count stays visible
 until the next inspection or invalidation. Registered source and hidden-GL fixtures
 cover 0..17 overlapping quads, saturation, unavailable producers, state restoration
 and unchanged production colour/depth; native execution remains pending.
@@ -1335,6 +1341,38 @@ palettes/encoder buffers count against this budget. Per-frame work is bounded by
 pixels and participating items, never a fresh whole-world scan; run analysis is
 O(frames × pixels × fixed metric count). Preflight bounds include readiness and
 all simulation/presentation substeps, not just saved frames.
+
+### Pixel defect detectors for captured frames
+
+`tools/frame_defects.py` holds deterministic, numpy-only detectors that run on a
+single RGB frame plus scene labels (weather, sun elevation). They are wired into
+`tools/visual_critique.py` (sweep cells and a `scene` subcommand for one
+`--scene-config` capture) and `tools/timelapse_critique.py` (per-frame flags and
+the frame JSON). Every flag blocks under `--strict`.
+
+| Flag | Defect | Runs when | Threshold state |
+| --- | --- | --- | --- |
+| `EDGE_BLACK_WEDGE` | near-black region touching the frame edge | always | native constants copied from the frame-health check |
+| `BRIGHT_SPECKS` | isolated bright dots | dry weather only | native constants; red on two committed real capture crops |
+| `SNOW_RAIN_STREAKS` | elongated thin streaks under snow | weather snow, no rain | provisional |
+| `DUSK_FOG_WEDGE` | large hard-edged triangular dark region in lit ground or fog | sun elevation -6 to 12 degrees | provisional |
+| `CANOPY_SHADOW_ORANGE` | shadows markedly warmer than the lit ground | sun elevation at least 20 degrees, not storm | provisional |
+
+Provisional thresholds sit with headroom between synthetic defect fixtures and
+synthetic clean and hard-negative fixtures (soft vignette, round blob, thin
+trunks, cool or neutral shade, snowflakes). They have no native recapture yet.
+The first native recapture of each defect is the calibration step: retune
+`THRESHOLDS` only together with a fixture in `tools/test_frame_defects.py`. Known
+limits: dark soil under a canopy can mimic orange shade, and the fog wedge
+detector assumes a lit ground band in the lower frame. Sun elevation comes from
+the sweep label or the capture's solar time (0 is noon, 0.25 is dusk, 0.5 is
+midnight); a frame with no known sun elevation skips the sun-gated detectors.
+
+`frame_defects.py compare A.json B.json` reports the edge-wedge bounding-box
+overlap per frame between two time-lapse analyses, so a wedge that keeps the same
+shape in a depth or normal debug view can be told apart from a shading-only one.
+`visual_critique.py scene <image> --config scene.json --strict` checks one
+scene capture with the weather and solar time from its config.
 
 ### E2: temporal metrics and qualification
 

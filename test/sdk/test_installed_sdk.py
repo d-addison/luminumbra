@@ -76,7 +76,7 @@ def probe(root, prefix, name, package_request, assertions=""):
     return subprocess.run(
         ["cmake", "-S", str(source), "-B", str(root / (name + " build")),
          f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}"], cwd=root, capture_output=True, text=True,
-        timeout=15)
+        timeout=300)
 
 
 class InstalledSdkPackage(unittest.TestCase):
@@ -197,7 +197,7 @@ class EngineVersionContract(unittest.TestCase):
                         build = portable_dir(root, f"build {index} {Path(entry).name or 'root'}")
                         result = subprocess.run(
                             ["cmake", "-S", str(source / entry), "-B", str(build)],
-                            cwd=root, capture_output=True, text=True, timeout=15)
+                            cwd=root, capture_output=True, text=True, timeout=300)
                         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertIn("VERSION must contain", result.stderr)
                         self.assertFalse((build / "generated").exists())
@@ -217,7 +217,7 @@ class EngineVersionContract(unittest.TestCase):
                 with self.subTest(entry=entry):
                     result = subprocess.run(
                         ["cmake", "-S", str(source / entry), "-B", str(root / f"build {index}")],
-                        cwd=root, capture_output=True, text=True, timeout=15)
+                        cwd=root, capture_output=True, text=True, timeout=300)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("VERSION", result.stderr)
                     self.assertIn("file failed to open for reading", result.stderr)
@@ -297,7 +297,7 @@ class EngineVersionContract(unittest.TestCase):
                                  + r'"\) \{[^}]*std::printf\([\s\S]*?return true;\s+\}')
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("add_test(NAME ServerVersionJson", cmake)
-        self.assertIn('("--root", "--version-json")', cmake)
+        self.assertIn('("--smoke", "--version-json"), ("--root", "data", "--version-json")', cmake)
 
 
 def consume():

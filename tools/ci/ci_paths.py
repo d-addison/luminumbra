@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # an explicit coverage decision; directory membership never grants an exemption.
 PYTHON_TESTS = (
     "tools/test_visual_critique.py",
+    "tools/test_frame_defects.py",
     "tools/test_timelapse_critique.py",
     "tools/test_visual_critique_gate.py",
     "tools/gates/test_temporal_montages.py",
@@ -36,6 +37,7 @@ PYTHON_TESTS = (
     "tools/ci/test_compile_shaders.py",
     "tools/ci/test_ui_layout_contract.py",
     "tools/ci/test_rmlui_source.py",
+    "tools/ci/test_rmlui_source_cancellation.py",
     "tools/ci/test_local_rmlui_recipe.py",
     "tools/gates/test_station_discovery.py",
     "tools/gates/test_common_library_isa.py",
@@ -46,6 +48,7 @@ PYTHON_TESTS = (
     "test/tools/test_frame_pacing_contract.py",
     "test/tools/test_win32_macro_identifiers.py",
     "tools/ci/test_git_argv_braces.py",
+    "test/tools/test_strict_warning_regex_guard.py",
     "test/tools/check_audio_shutdown_contract.py",
     "test/tools/test_frame_audio_state_contract.py",
     "tools/ci/test_audio_propagation_metrics.py",
@@ -71,10 +74,12 @@ PYTHON_TESTS = (
     "tools/ci/test_self_hosted_admission.py",
     "tools/ci/test_subprocess_env_inherit.py",
     "tools/ci/test_wallclock_waits.py",
+    "tools/ci/test_load_sensitive_tests.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
     "tools/ci/test_workflow_ccache_provisioning.py",
     "tools/ci/test_msvc_environment_reads.py",
+    "tools/ci/test_engine_version_scan.py",
     "test/tools/test_region_fixture_capture_contract.py",
 
     "tools/ci/test_terrain_shader_contract.py",
@@ -92,6 +97,7 @@ PYTHON_TESTS = (
     "tools/ci/test_offline_deps.py",
     "tools/ci/test_jolt_startup.py",
     "tools/ci/test_local_check_contracts.py",
+    "tools/ci/test_cmake_minimum_floor.py",
     "tools/ci/test_check_ctest_junit.py",
     "tools/ci/test_containment_link_closure.py",
     "tools/ci/test_shared_test_sources.py",
@@ -109,6 +115,8 @@ PYTHON_TESTS = (
     "tools/ci/test_check_tidy_suppressions.py",
     "tools/ci/test_check_pinned_source_links.py",
     "tools/ci/test_check_range_for_temporaries.py",
+    "tools/ci/test_check_python_floor.py",
+    "tools/ci/test_wmain_municode.py",
     "tools/ci/test_text_input_codepoints.py",
     "tools/perf/test_capture_active_regions.py",
     "tools/perf/test_capture_regional_cadence.py",
@@ -117,6 +125,8 @@ PYTHON_TESTS = (
     "tools/perf/test_capture_sim_budget.py",
     "tools/perf/test_active_region_scale.py",
     "tools/perf/test_field_page_evidence.py",
+    "tools/perf/test_check_active_region_tour.py",
+    "tools/perf/test_capture_active_region_tour.py",
     "tools/perf/test_storm_reload_evidence.py",
     "tools/perf/test_capture_deferred_stack.py",
     "tools/perf/test_check_gl_debug_log.py",
@@ -138,6 +148,7 @@ PYTHON_TESTS = (
     "tools/perf/test_render_budget.py",
     "tools/perf/test_render_contract.py",
     "tools/perf/test_far_budget.py",
+    "tools/perf/test_far_budget_world_specs.py",
     "tools/perf/test_run_far_budget.py",
     "tools/perf/test_render_runner_evidence.py",
     "tools/perf/test_render_crash_capture.py",
@@ -162,7 +173,14 @@ PYTHON_TESTS = (
     "tools/audio/test_bank_validate.py",
     "tools/persistence/test_save_receipt.py",
     "tools/persistence/test_recovery_durability_evidence.py",
+    "tools/persistence/test_powerloss_model.py",
+    "tools/persistence/test_recovery_cell_validator.py",
+    "tools/persistence/test_recovery_qualification_runner.py",
     "tools/rendering/acceptance/test_scene_matrix.py",
+    "tools/ci/test_vendor_hermetic.py",
+    "test/static_preview/test_runtime_closure.py",
+    "test/tools/test_region_authority_wiring.py",
+    "tools/blender/authoring/probes/test_probes.py",
 )
 PYTHON_MODULES = {
     "tools/gates/build-visual-sweep-montages.py",
@@ -187,12 +205,14 @@ PYTHON_MODULES = {
     "tools/ci/strict_ratchet.py",
     "tools/ci/check_pinned_source_links.py",
     "tools/ci/check_range_for_temporaries.py",
+    "tools/ci/check_python_floor.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
     "tools/ci/check_ctest_junit.py", "tools/ci/ctest_headroom.py", "tools/ci/slowest_tests.py",
     "tools/ci/ccache_report.py",
     "tools/ci/validate_performance_measurement.py",
     "tools/ci/validate_public_tree.py", "tools/ci/validate_visual_catalog.py",
     "tools/perf/capture_active_regions.py", "tools/perf/check_active_regions.py",
+    "tools/perf/capture_active_region_tour.py", "tools/perf/check_active_region_tour.py",
     "tools/perf/capture_regional_cadence.py",
     "tools/perf/check_residency.py", "tools/perf/check_sim_budgets.py",
     "tools/perf/check_gpu_pass_timing.py",
@@ -224,6 +244,9 @@ PYTHON_MODULES = {
     "tools/assets/acquire.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
     "tools/persistence/recovery_durability_evidence.py",
+    "tools/persistence/powerloss_model.py",
+    "tools/persistence/recovery_cell_validator.py",
+    "tools/persistence/recovery_qualification_runner.py",
     "tools/rendering/acceptance/scene_matrix.py",
 }
 # blender-authoring.yml covers these explicit files on Linux and Windows.
@@ -255,6 +278,8 @@ AUTHORING_PYTHON_FILES = {
 }
 PYTHON_SELF_CHECKS = {
     "tools/visual_critique.py": ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py"),
+    "tools/frame_defects.py": ("tools/test_frame_defects.py",),
+    "tools/test_frame_defects.py": ("tools/test_frame_defects.py",),
     "tools/test_visual_critique.py": ("tools/test_visual_critique.py",),
     "tools/test_visual_critique_gate.py": ("tools/test_visual_critique_gate.py",),
     "tools/timelapse_critique.py": ("tools/test_timelapse_critique.py",),
@@ -309,6 +334,7 @@ CI_ENTRYPOINTS = (
         "tools/check_runtime_data_manifest.py", "tools/check_sdf_contract_doc.py",
         "tools/config_codegen.py", "tools/perf/capture_sim_budget.py",
         "tools/perf/capture_active_regions.py", "tools/perf/check_active_regions.py",
+        "tools/perf/capture_active_region_tour.py", "tools/perf/check_active_region_tour.py",
         "tools/perf/capture_regional_cadence.py",
         "tools/perf/capture_deferred_stack.py",
         "tools/perf/check_sim_budgets.py", "tools/perf/fixture_hash.py",
@@ -510,6 +536,21 @@ def python_test_commands(root: Path) -> list[tuple[str, ...]]:
 PYTHON_TESTS_SERIAL_ONLY: tuple[tuple[str, ...], ...] = ()
 
 DURATION_SUMMARY_LIMIT = 10
+
+
+# Child-process deadlines in the Python tests are tuned for an idle host. This lane
+# runs files concurrently on shared hosts, where load alone can starve a child past
+# them (#1902), so it multiplies those deadlines. A test that honours the variable
+# (tools/ci/test_check_acceptance_matrix.py) caps the product at a hard limit; an
+# explicit value from the caller wins.
+PYTHON_TEST_TIMEOUT_SCALE_VARIABLE = "LUMINUMBRA_TEST_TIMEOUT_SCALE"
+PYTHON_TEST_TIMEOUT_SCALE = "10"
+
+
+def python_test_environment() -> dict[str, str]:
+    environment = dict(os.environ)
+    environment.setdefault(PYTHON_TEST_TIMEOUT_SCALE_VARIABLE, PYTHON_TEST_TIMEOUT_SCALE)
+    return environment
 
 
 # Exit status of a lane stopped by Ctrl+C (128 + SIGINT), as shells report it.
@@ -718,7 +759,8 @@ def _start_python_test(root: Path, command: tuple[str, ...]) -> subprocess.Popen
     try:
         try:
             process = subprocess.Popen(_python_test_argv(command), cwd=root, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       env=python_test_environment(), **kwargs)
             process._ci_job = None
             if job is not None:
                 try:
@@ -1037,7 +1079,8 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
         for command in commands:
             print("Running:", " ".join(command), flush=True)
             begin = time.monotonic()
-            code = subprocess.run(_python_test_argv(command), cwd=root).returncode
+            code = subprocess.run(_python_test_argv(command), cwd=root,
+                                  env=python_test_environment()).returncode
             durations.append((command, time.monotonic() - begin))
             if code != 0:
                 failed.append(command)

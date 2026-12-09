@@ -289,7 +289,7 @@ bool ScenarioRunnerImpl::driveWeatherVisual() {
             const auto margin = Luminumbra::Rendering::LiveBoltViewMargin(
                 lstate.bolt_width_ndc,
                 lstate.bolt_glow_ndc,
-                static_cast<float>(std::max(1, width)) / std::max(1, height));
+                static_cast<float>(std::max(1, width)) / static_cast<float>(std::max(1, height)));
             auto composed = Luminumbra::Rendering::ComposeLiveStrikes(
                 std::span(&projected, 1), Luminumbra::Rendering::kMaxBoltSegmentPoints, margin);
             lstate.bolt_points_ndc = std::move(composed.points);
@@ -657,7 +657,8 @@ bool ScenarioRunnerImpl::drivePrecipitation() {
                 const auto margin = Luminumbra::Rendering::LiveBoltViewMargin(
                     lstate.bolt_width_ndc,
                     lstate.bolt_glow_ndc,
-                    static_cast<float>(std::max(1, width)) / std::max(1, height));
+                    static_cast<float>(std::max(1, width)) /
+                        static_cast<float>(std::max(1, height)));
                 auto composed = Luminumbra::Rendering::ComposeLiveStrikes(
                     std::span(&projected, 1), Luminumbra::Rendering::kMaxBoltSegmentPoints, margin);
                 lstate.bolt_points_ndc = std::move(composed.points);
@@ -1088,7 +1089,6 @@ bool ScenarioRunnerImpl::driveNetworkedSession() {
             net_cfg.budget_ticks = 90;
             net_cfg.hash_cadence_ticks = 30;
             net_cfg.root_path = root_path_str;
-            net_cfg.systems_config_override = scenario_config.systems_config_override;
             net_cfg.preset_json_override = scenario_config.preset_json_override;
             net_cfg.surface_radius = scenario_config.horizon_radius;
             net_cfg.collision_radius = scenario_config.collision_radius;

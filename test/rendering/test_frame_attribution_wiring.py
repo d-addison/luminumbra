@@ -6,7 +6,11 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -708,9 +712,9 @@ class NamedPassWiring(unittest.TestCase):
         self.assertIn('if (glObjectLabel)', label)
 
     def test_ui_group_covers_hud_menus_and_debug_overlay(self):
-        ui = block(read(CLIENT / 'ui/Rml_UIManager.cpp'), 'void Rml_UIManager::Render()')
+        ui = block(read(CLIENT / 'ui/Rml_UIManager.cpp'), 'void RmlUiManager::Render()')
         self.assertIn('PassGl::ScopedDebugGroup group("rml_ui")', ui,
-                      'rml_ui: scope Rml_UIManager::Render so menus and HUD are named')
+                      'rml_ui: scope RmlUiManager::Render so menus and HUD are named')
         self.assertLess(ui.index('ScopedDebugGroup'), ui.index('BeginFrame('))
         main = read(CLIENT / 'main_client.cpp')
         group = main.index('GlDebugGroup ui_group("UI")')
@@ -1578,7 +1582,7 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
         retry = block(push, "if (!fb.IsValid())")
         success = block(retry, "if (Gfx::CreateFramebuffer(")
         self.assertIn("shared_depth_stencil = fb.depth_stencil_buffer;", success)
-        self.assertIn("Gfx::FramebufferData& fb = fb_layers[layers_size];", push)
+        self.assertIn("Gfx::FramebufferData& fb = fb_layers[static_cast<std::size_t>(layers_size)];", push)
         self.assertIn("Gfx::FramebufferAttachment::DepthStencil, shared_depth_stencil)",
                       compact(retry))
         self.assertLess(push.index("if (!fb.IsValid())"), push.index("layers_size += 1;"))
@@ -1591,8 +1595,10 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
 
     def test_fallback_bindings_are_cached_per_push_without_scanning_layers(self):
         push = compact(self.stack("PushLayer"))
-        self.assertIn("layer_framebuffers[layers_size] = fb.IsValid() ? fb.framebuffer : "
-                      "(layers_size > 0 ? layer_framebuffers[layers_size - 1] : 0);", push)
+        self.assertIn("layer_framebuffers[static_cast<std::size_t>(layers_size)] = "
+                      "fb.IsValid() ? fb.framebuffer : "
+                      "(layers_size > 0 ? "
+                      "layer_framebuffers[static_cast<std::size_t>(layers_size - 1)] : 0);", push)
         binding = self.stack("GetLayerFramebuffer")
         self.assertIn("return layer_framebuffers[layer];", binding)
         for body in (push, binding):
@@ -1607,7 +1613,8 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
     def test_failed_top_layer_suppresses_content_before_any_gl_changes(self):
         self.assertIn("bool HasUnusableTopLayer() const;", self.header)
         self.assertEqual(compact(self.stack("HasUnusableTopLayer")),
-                         "return layers_size > 0 && !fb_layers[layers_size - 1].IsValid();")
+                         "return layers_size > 0 && "
+                         "!fb_layers[static_cast<std::size_t>(layers_size - 1)].IsValid();")
         geometry = self.renderer("RenderGeometry")
         geometry_guard = ("if (texture != TexturePostprocess && "
                           "render_layers.HasUnusableTopLayer())")
@@ -2201,7 +2208,7 @@ class FrameAttributionWiring(unittest.TestCase):
         ui = read(CLIENT / "ui/Rml_UIManager.cpp")
         for method, phase in (("Update()", "UiUpdate"), ("Render()", "UiRender"),
                               ("LoadDocument(", "DocumentLoad")):
-            self.assertIn(f"Phase::{phase}", block(ui, f"void Rml_UIManager::{method}"))
+            self.assertIn(f"Phase::{phase}", block(ui, f"void RmlUiManager::{method}"))
         for path, marker in (("ui/RmlInterfaces.cpp", "RmlRenderer::LoadTexture("),
                              ("ui/gl3/RmlUi_Renderer_GL3.cpp", "RenderInterface_GL3::LoadTexture("),
                              ("ui/RmlInterfaces.cpp", "RmlRenderer::GenerateTexture("),
@@ -4119,6 +4126,23 @@ class TaauReplayLifetimeWiring(unittest.TestCase):
         self.assertNotIn("taau_replay_output", block(taau, "void TaauPass::init("))
 
 
+def flash_upload_pairs(lighting):
+    """Return (generated uniform, setter, value) for each flash slot in LightingPass."""
+    loop = compact(block(lighting, "for (std::size_t i = 0; i < flash_count; ++i)"))
+    generated = re.search(r"::Names\{(.*?)\};", loop)
+    assert generated, "flash names are no longer generated as one Names initializer"
+    names = []
+    for element in generated[1].split(","):
+        parsed = re.fullmatch(r'\s*"(\w+)" \+ suffix\s*', element)
+        assert parsed, f"unexpected generated flash name: {element!r}"
+        names.append(parsed[1])
+    uploads = re.findall(r"->set(Vec2|Float|Int)\(names\[(\d+)\], ([^;]+)\);", loop)
+    assert sorted(int(slot) for _setter, slot, _value in uploads) == list(range(len(names))), \
+        "every generated flash name needs exactly one upload"
+    by_slot = {int(slot): (setter, value) for setter, slot, value in uploads}
+    return [(name, *by_slot[slot]) for slot, name in enumerate(names)]
+
+
 class StormLightningWiring(unittest.TestCase):
     def test_every_scenario_projects_world_geometry_without_screen_remapping(self):
         sweep = read(CLIENT / "core/scenarios/WorldVisualSweep.cpp")
@@ -4375,11 +4399,35 @@ class StormLightningWiring(unittest.TestCase):
         self.assertIn("for (std::size_t i = 0; i < flash_count; ++i)", lighting)
         self.assertIn("const auto& flash = lit.flashes.entries[i];", lighting)
         # Indexed names are built once per shader generation, then uploaded by slot.
-        for slot, (uniform, value) in enumerate((("u_flashNdc", "flash.strike_ndc"),
-                                                 ("u_flashPulse", "flash.pulse"),
-                                                 ("u_flashOnscreen", "flash.onscreen ? 1 : 0"))):
-            self.assertIn('"' + uniform + '" + suffix', lighting)
-            self.assertIn("(names[" + str(slot) + "], " + value + ")", lighting)
+        # Pair each generated name with the setter and value that uploads it, so a
+        # swapped name order cannot pass while every separate fragment still matches.
+        self.assertEqual(
+            flash_upload_pairs(lighting),
+            [("u_flashNdc", "Vec2", "flash.strike_ndc"),
+             ("u_flashPulse", "Float", "flash.pulse"),
+             ("u_flashOnscreen", "Int", "flash.onscreen ? 1 : 0")])
+        for uniform, setter, _value in flash_upload_pairs(lighting):
+            declared = re.search(r"uniform (\w+)\s+" + uniform + r"\[MAX_STRIKE_FLASHES\];", shader)
+            self.assertIsNotNone(declared, uniform)
+            self.assertEqual({"vec2": "Vec2", "float": "Float", "int": "Int"}[declared[1]],
+                             setter, uniform)
+
+    def test_flash_upload_pairing_rejects_swapped_generated_names(self):
+        lighting = read(CLIENT / "rendering/passes/LightingPass.cpp")
+        expected = flash_upload_pairs(lighting)
+        swapped = ('"u_flashNdc" + suffix, "u_flashPulse" + suffix, "u_flashOnscreen" + suffix')
+        self.assertIn(swapped, lighting)
+        mutated = lighting.replace(
+            swapped,
+            '"u_flashPulse" + suffix, "u_flashNdc" + suffix, "u_flashOnscreen" + suffix')
+        self.assertNotEqual(flash_upload_pairs(mutated), expected)
+        # A fourth uploaded slot without a generated name is refused outright.
+        extra = lighting.replace(
+            "m_lightning_overlay_shader->setInt(names[2], flash.onscreen ? 1 : 0);",
+            "m_lightning_overlay_shader->setInt(names[2], flash.onscreen ? 1 : 0);\n"
+            "        m_lightning_overlay_shader->setFloat(names[3], flash.pulse);")
+        with self.assertRaises(AssertionError):
+            flash_upload_pairs(extra)
         for path in ("core/ScenarioRunnerDrive.cpp", "core/scenarios/WorldVisualSweep.cpp"):
             source = read(CLIENT / path)
             self.assertEqual(source.count("lstate.flashes = composed.flashes;"),
@@ -5728,7 +5776,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         variant = block(self.targets, "Shader* GBufferDiagnosticCapture::variant(")
         for marker in ("if (!shader || !shader->IsValid())",
                        "})) {",
-                       "if (state_->variants.size() == 6)",
+                       "if (state_->variants.size() >= kMaxVariants)",
                        "if (!diagnostic->IsValid() || (!zero_ids && identity < 0))"):
             failure = block(variant, marker)
             self.assertLess(failure.index("abort();"), failure.index("return shader;"))
@@ -6005,6 +6053,11 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn('"overdraw"', header)
         self.assertIn("return view == Wireframe || view == Overdraw;", header)
         self.assertIn("control.view == Overdraw ? None", header)
+        # A selected Overdraw view outranks the global wireframe toggle in both resolvers.
+        self.assertIn("return controls().enabled && controls().view == Overdraw;", header)
+        self.assertIn("return overdraw_selected() ? Overdraw : controls().wireframe ? Wireframe"
+                      " : controls().view;", header)
+        self.assertIn("if (control.wireframe && !overdraw_selected())", header)
 
     def test_overdraw_ramp_reserves_saturation_and_does_not_read_final_colour(self):
         count = block(self.overlay, "if (u_mode == 37)")
@@ -7034,7 +7087,7 @@ class DiagnosticContributorWiring(unittest.TestCase):
             self.assertEqual(cpp_expression(name, **{"name.size()": size}), size > 64)
         cache = variant.index("for (const auto& entry")
         self.assertLess(variant.index(count), cache)
-        self.assertLess(cache, variant.index("if (state_->variants.size() == 6)"))
+        self.assertLess(cache, variant.index("if (state_->variants.size() >= kMaxVariants)"))
         self.assertLess(variant.index(count), variant.index("std::make_unique<Shader>"))
         self.assertIn("entry.feedback_varyings == feedback_varyings", variant)
         self.assertIn("shader->FragmentPath().c_str(), feedback_varyings, defines", variant)
@@ -7042,7 +7095,7 @@ class DiagnosticContributorWiring(unittest.TestCase):
     def test_variant_and_detachment_failures_record_the_active_pass(self):
         variant = block(self.source, "Shader* GBufferDiagnosticCapture::variant(")
         for marker in ("if (!shader || !shader->IsValid())",
-                       "if (state_->variants.size() == 6)",
+                       "if (state_->variants.size() >= kMaxVariants)",
                        "if (!diagnostic->IsValid() || (!zero_ids && identity < 0))"):
             self.assertIn("state_->forward ? DiagnosticPass::Forward : DiagnosticPass::GBuffer",
                           block(variant, marker))
@@ -7364,11 +7417,14 @@ class PassCallerStateContract(unittest.TestCase):
         for name, entry in (("Water", "WaterDrawStats WaterPass::execute("),
                             ("GlassOit", "void GlassOitPass::execute_accum(")):
             execute = block(read(CLIENT / f"rendering/passes/{name}Pass.cpp"), entry)
+            if name == "Water":
+                # The first capture branch refuses an unavailable shader and restores its own
+                # state before returning; it is pinned separately below.
+                execute = execute.replace(
+                    block(execute, "if (auto* capture = GBufferDiagnosticCapture::Current())"), "", 1)
             disabled = execute.index("glDisable(GL_CULL_FACE)")
             restored = execute.index("glEnable(GL_CULL_FACE)", disabled)
             active = execute[disabled:restored]
-            if name == "Water":
-                active = active.replace(block(active, "if (auto* capture = GBufferDiagnosticCapture::Current())"), "", 1)
             self.assertNotRegex(active, r"\breturn\b")
         for stage in stages[stages.index("lighting"):stages.index("particles")]:
             execute = block(pipeline, f"void RenderPipeline::execute_stage_{stage}(")
@@ -7692,7 +7748,8 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertIn("pipeline.internal_width()", reader)
         self.assertIn("pipeline.internal_height()", reader)
         self.assertIn("water.valid()", reader)
-        for method in ("capturePlayerView", "captureFarLodHorizon", "captureCreatureSlice"):
+        for method in ("capturePlayerView", "captureFarLodHorizon", "captureCreatureSlice",
+                       "captureSkinnedMeshVisual"):
             body = block(capture, "void ScenarioRunnerImpl::" + method + "(")
             self.assertLess(body.index("ReadScenarioSkyMask("), body.index("glReadPixels("))
             self.assertIn('refuseScenarioCapture("scenario_geometry_readback_unavailable")', body)
@@ -7711,6 +7768,49 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertLess(off_refusal, off_analysis)
         self.assertIn("return;", paired[off_refusal:off_analysis])
 
+    def test_far_on_bundle_is_published_before_the_paired_replay_rewrites_the_gbuffer(self):
+        capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
+        paired = block(capture, "void ScenarioRunnerImpl::captureFarLodHorizon(")
+        self.assertEqual(paired.count("writeScenarioPixels("), 1)
+        replay = paired.index("render_far_world_off_pair(")
+        # The distant-ON RGB read, then its diagnostic publication, then the replay.
+        self.assertLess(paired.index("glReadPixels("), paired.index("writeScenarioPixels("))
+        self.assertLess(paired.index("writeScenarioPixels("), replay)
+        self.assertIn("far_on_published", paired[:replay])
+        self.assertIn("if (far_on_published)", paired[replay:])
+        self.assertNotIn("writeScenarioPixels(", paired[replay:])
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        pair = block(pipeline, "bool RenderPipeline::render_far_world_off_pair(")
+        retire = block(pair, "const ReplayRollback retire_diagnostics(")
+        self.assertIn("end_diagnostic_capture();", retire)
+        self.assertIn("if (gbuffer_rewritten)", retire)
+        self.assertLess(pair.index("const ReplayRollback retire_diagnostics("),
+                        pair.index("RunFarWorldReplay("))
+        run = compact(pair[pair.index("RunFarWorldReplay("):])
+        self.assertIn("gbuffer_rewritten = true; dispatch_stages(camera);", run)
+
+    def test_scenario_captures_pin_native_render_scale_over_every_other_source(self):
+        main = read(CLIENT / "main_client.cpp")
+        self.assertIn("const bool pin_native_render_scale = scenario_config.requires_pinned_capture();",
+                      main)
+        self.assertIn("perf_profile, environment_render_scale, volumetric_override, "
+                      "pin_native_render_scale);", main)
+        header = read(CLIENT / "app/GraphicsSessionOverrides.h")
+        function = compact(block(header, "GraphicsSessionOverrides("))
+        self.assertIn("bool pin_native_scale = false", compact(header))
+        self.assertLess(function.index("environment_scale"),
+                        function.index('if (pin_native_scale) overrides["render_scale"] = 1.0;'))
+        # Startup re-reads LUMIN_RENDER_SCALE, so the pin is restored before any capture frame.
+        startup = main.index("renderPipeline.startup(")
+        restore = main.index("renderPipeline.set_render_scale(1.0f);")
+        self.assertLess(startup, restore)
+        self.assertLess(restore, main.index("glfwSwapBuffers(window)"))
+        self.assertIn("if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f)",
+                      main[restore - 200:restore])
+        config = read(CLIENT / "core/RuntimeScenarioConfig.h")
+        self.assertEqual(compact(block(config, "bool requires_pinned_capture() const")),
+                         "return active();")
+
     def test_producers_identify_geometry_and_water_replay_uses_active_program(self):
         for filename in ("PlayerViewSmoke", "FarLodHorizonSmoke", "CreatureSliceSmoke"):
             source = read(CLIENT / ("core/scenarios/" + filename + ".cpp"))
@@ -7722,6 +7822,44 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertIn("glUniformMatrix4fv(model_location", replay)
         self.assertNotIn('m_water_shader->setMat4("u_model"', replay)
 
+    def test_refusals_never_throw_and_every_producer_reports_missing_coverage(self):
+        water = read(CLIENT / "rendering/passes/WaterPass.cpp")
+        execute = block(water, "WaterDrawStats WaterPass::execute(")
+        self.assertNotIn("std::runtime_error", execute)
+        self.assertNotIn("throw ", execute)
+        refusal_branch = block(execute, "if (!draw_shader || !draw_shader->IsValid())")
+        self.assertLess(refusal_branch.index("glDepthMask(GL_TRUE);"), refusal_branch.index("return stats;"))
+        self.assertLess(refusal_branch.index("glDisable(GL_BLEND);"), refusal_branch.index("return stats;"))
+        self.assertLess(refusal_branch.index("glEnable(GL_CULL_FACE);"), refusal_branch.index("return stats;"))
+        for reason in ("water_shader_unavailable", "water_submission_transform_unavailable",
+                       "water_submission_chunk_unavailable"):
+            self.assertIn(reason, execute)
+        refused = execute[execute.index("if (!refusal.empty())"):]
+        self.assertLess(refused.index("capture->unsupported("),
+                        refused.index("capture->clear_current_identity()"))
+        self.assertLess(refused.index("capture->clear_current_identity()"),
+                        refused.index("capture->write_current("))
+        waterfall = read(CLIENT / "rendering/passes/WaterfallPass.cpp")
+        self.assertIn('"waterfall_shader_unavailable"', waterfall)
+        self.assertIn("AnyLiveSheet(m_live_factors)", waterfall)
+        glass = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
+        self.assertIn("class PaneCoverageRefusal", glass)
+        self.assertIn('"glass_accumulation_unavailable"', glass)
+        accum = block(glass, "execute_accum(")
+        self.assertLess(accum.index("PaneCoverageRefusal pane_coverage;"),
+                        accum.index("pane_coverage.disarm();"))
+
+    def test_variant_budget_covers_every_producer_variant_call_site(self):
+        header = read(CLIENT / "rendering/GBufferTargets.h")
+        self.assertIn("static constexpr std::size_t kMaxVariants = 16;", header)
+        sites = 0
+        for path in sorted((CLIENT / "rendering/passes").glob("*.cpp")):
+            sites += read(path).count("capture->variant(")
+        # Each call site is one distinct producer variant at most, so the combined producer set
+        # always fits under the bounded budget.
+        self.assertEqual(sites, 12)
+        self.assertLessEqual(sites, 16)
+
     def test_remaining_capture_consumers_require_matching_masks(self):
         capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
         for method in ("captureWaterVisual", "captureMaterialVisual", "writeScenarioBackbuffer"):
@@ -7731,7 +7869,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         pins = block(capture, "void ScenarioRunnerImpl::onPreRenderCapturePins(")
         water_capture = pins[:pins.index("set_water_visibility_capture_enabled(true)")]
         for scenario in ("lod_ground", "lod_seam_arrival", "water_visual", "material_visual",
-                         "window_mode_stress"):
+                         "window_mode_stress", "skinned_mesh_visual"):
             self.assertIn("scenario_config." + scenario + "_smoke()", water_capture)
 
     def test_remaining_classifiers_validate_and_use_depth_eligibility(self):
@@ -7782,6 +7920,161 @@ class PortableRecorderAndCacheTests(unittest.TestCase):
                 with self.subTest(test=name):
                     body = block(source, f"TEST({suite}, {name})")
                     self.assertNotIn("GTEST_SKIP", mask_cpp(body))
+
+
+class IsolationBackdropCoverageTests(unittest.TestCase):
+    """Exercise the shipping CLI with bounded, synthetic same-frame artifacts."""
+
+    def fixture(self, directory, colour=(25, 70, 150), covered=8):
+        path = Path(directory) / "frame.ppm"
+        # 10 x 10: sky ROI has 30 pixels, geometry ROI has 40 (not 30).
+        path.write_bytes(b"P6\n10 10\n255\n" + bytes((0, 255, 0)) * 60 + bytes(colour) * 40)
+        evidence = {
+            "schema": "luminumbra.capture_coverage.v1", "file": path.name,
+            "width": 10, "height": 10, "classifier": "reversed_z_depth_water",
+            "geometry_roi": {"x0": 0, "y0_from_top": 6, "x1": 10, "y1_from_top": 10,
+                             "pixels": 40, "covered_pixels": covered},
+            "future_field": {"accepted": True},
+        }
+        self.write_evidence(path, evidence)
+        return path, evidence
+
+    def write_evidence(self, path, evidence):
+        Path(str(path) + ".coverage.json").write_text(json.dumps(evidence), encoding="utf-8")
+
+    def run_gate(self, path, expect_geometry=True):
+        output = path.parent / "decision.json"
+        process = subprocess.run(
+            [sys.executable, "-I", "-B", str(ROOT / "tools/gates/check-isolation-backdrop.py"),
+             "greenscreen", str(output), str(expect_geometry).lower(), str(path)],
+            capture_output=True, text=True, check=False, timeout=5)
+        result = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(process.returncode, 0 if result["passed"] else 1, process.stderr)
+        return result
+
+    def test_coverage_controls_geometry_independently_of_colour(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for colour in ((25, 70, 150), (0, 255, 0), (0, 0, 0), (10, 13, 10)):
+                with self.subTest(colour=colour):
+                    path, _ = self.fixture(directory, colour)
+                    result = self.run_gate(path)
+                    self.assertTrue(result["passed"], result)
+                    self.assertEqual(result["frames"][0]["geometry_frac"], 0.2)
+            path, _ = self.fixture(directory, covered=0)
+            result = self.run_gate(path)
+            self.assertFalse(result["passed"])
+            self.assertIn("isolated geometry layer absent", result["failures"][0])
+            # A sky-only isolation still checks backdrop colour and requires evidence.
+            self.assertTrue(self.run_gate(path, expect_geometry=False)["passed"])
+
+    def test_colour_only_fixture_refuses_for_both_geometry_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.fixture(directory)
+            Path(str(path) + ".coverage.json").unlink()
+            for expect_geometry in (True, False):
+                result = self.run_gate(path, expect_geometry)
+                self.assertFalse(result["passed"])
+                self.assertIn("geometry evidence refused", result["failures"][0])
+
+    def test_coverage_does_not_replace_injected_backdrop_assertion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.fixture(directory)
+            path.write_bytes(b"P6\n10 10\n255\n" + bytes((25, 70, 150)) * 100)
+            result = self.run_gate(path)
+            self.assertFalse(result["passed"])
+            self.assertIn("backdrop override not applied", result["failures"][0])
+
+    def test_exact_geometry_and_fill_thresholds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.fixture(directory, covered=2)
+            pixels = bytearray(path.read_bytes())
+            pixels[-300:-297] = bytes((25, 70, 150))
+            path.write_bytes(pixels)  # 29/30 backdrop pixels still exceeds 95%.
+            self.assertTrue(self.run_gate(path)["passed"])
+            pixels[-297:-294] = bytes((25, 70, 150))
+            path.write_bytes(pixels)  # 28/30 is below 95%.
+            self.assertFalse(self.run_gate(path)["passed"])
+            path, _ = self.fixture(directory, covered=1)
+            self.assertFalse(self.run_gate(path)["passed"])
+
+    def test_incompatible_partial_and_invalid_evidence_refuses(self):
+        mutations = (("schema", "unknown"), ("classifier", "colour"), ("file", "other.ppm"),
+                     ("width", 11), ("height", 9), ("width", True), ("geometry_roi", None),
+                     ("x0", 1), ("x1", 9), ("y0_from_top", 7), ("y1_from_top", 9),
+                     ("pixels", 30), ("covered_pixels", -1), ("covered_pixels", 41),
+                     ("covered_pixels", True), ("covered_pixels", 1e38),
+                     ("covered_pixels", None))
+        with tempfile.TemporaryDirectory() as directory:
+            for field, value in mutations:
+                with self.subTest(field=field, value=value):
+                    path, evidence = self.fixture(directory)
+                    target = evidence if field in evidence else evidence["geometry_roi"]
+                    target[field] = value
+                    self.write_evidence(path, evidence)
+                    self.assertFalse(self.run_gate(path)["passed"])
+            for raw in (b"{", b"[]", b" " * 4097, b"[" * 1500 + b"]" * 1500):
+                path, _ = self.fixture(directory)
+                Path(str(path) + ".coverage.json").write_bytes(raw)
+                self.assertFalse(self.run_gate(path)["passed"])
+            path, _ = self.fixture(directory)
+            sidecar = Path(str(path) + ".coverage.json")
+            sidecar.unlink()
+            sidecar.mkdir()
+            self.assertFalse(self.run_gate(path)["passed"])
+
+    def test_crlf_and_nonregular_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.fixture(directory)
+            path.write_bytes(path.read_bytes().replace(b"P6\n10 10\n255\n",
+                                                      b"P6\r\n10 10\r\n255\r\n"))
+            self.assertTrue(self.run_gate(path)["passed"])
+            path.unlink()
+            self.assertFalse(self.run_gate(path)["passed"])
+            path, _ = self.fixture(directory)
+            if hasattr(os, "mkfifo"):
+                sidecar = Path(str(path) + ".coverage.json")
+                sidecar.unlink()
+                os.mkfifo(sidecar)
+                self.assertFalse(self.run_gate(path)["passed"])
+                sidecar.unlink()
+                path.unlink()
+                os.mkfifo(path)
+                self.assertFalse(self.run_gate(path)["passed"])
+
+    def test_partial_invalid_and_mismatched_ppm_refuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for payload in (b"", b"P3\n10 10\n255\n", b"P6\n10\n255\n",
+                            b"P6\n0 10\n255\n", b"P6\n4097 10\n255\n",
+                            b"P6\n10 1\n255\n", b"P6\n10 10\n256\n",
+                            b"P6\n10 10\n255\n" + bytes(299),
+                            b"P6\n10 10\n255\n" + bytes(301)):
+                with self.subTest(payload_size=len(payload)):
+                    path, _ = self.fixture(directory)
+                    path.write_bytes(payload)
+                    self.assertFalse(self.run_gate(path)["passed"])
+
+    def test_producer_uses_retained_mask_and_exact_bottom_up_roi(self):
+        capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
+        writer = block(capture, "bool WriteIsolationCoverage(")
+        self.assertIn("mask.valid_for(mask.width, mask.height)", writer)
+        self.assertIn("2 * mask.height / 3", writer)
+        self.assertIn("mask.height - y0_from_top", writer)
+        self.assertIn("covered_pixels += mask.pixels[index] == 0", writer)
+        self.assertIn('"reversed_z_depth_water"', writer)
+        self.assertIn("output.flush()", writer)
+        self.assertIn("output.close()", writer)
+        paired = block(capture, "void ScenarioRunnerImpl::captureFarLodHorizon(")
+        self.assertIn("WriteIsolationCoverage(scenario_config.artifact_dir / relative_path,", paired)
+        self.assertIn("sky_mask)", paired)
+        skinned = block(capture, "void ScenarioRunnerImpl::captureSkinnedMeshVisual(")
+        self.assertIn("skinned_mesh_mask_a = std::move(sky_mask)", skinned)
+        self.assertIn("!skinned_mesh_mask_a.valid_for(screenshot_width, screenshot_height)", skinned)
+        self.assertLess(skinned.index("AnalyzeSkinnedMeshCaptures("),
+                        skinned.index("writeScenarioPixels("))
+        source = read(CLIENT / "core/scenarios/SkinnedMeshVisualSmoke.cpp")
+        self.assertNotIn("IsSkinnedSkyPixel", source)
+        self.assertIn("ValidateScenarioPixelBuffers(pixels_a, mask_a, width, height)", source)
+        self.assertIn("ValidateScenarioPixelBuffers(pixels_b, mask_b, width, height)", source)
 
 
 if __name__ == "__main__":

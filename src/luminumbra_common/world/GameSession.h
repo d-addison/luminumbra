@@ -390,6 +390,10 @@ public:
         std::size_t uninited = 0;
         int iterations = 0;
         bool water_settle_skipped = false; // Loaded water was preserved throughout boot.
+        // Runtime telemetry only, never hashed or saved. Counts legacy interior cells in
+        // executed init/post-init passes; excludes surface preparation and residency warmup.
+        // Regional boots report zero here and retain their separate regional work telemetry.
+        std::uint64_t legacy_water_cells_stepped = 0;
         bool contract_ok() const {
             return uninited == 0;
         }
@@ -525,6 +529,11 @@ public:
     // catch). Defaults to the compiled constants -> byte-identical until a caller overrides it from
     // SystemConfig sim.ecology (ai::ResolveEcologyTuning). Set once after construction.
     void ApplySystemConfig(const luminumbra::core::SystemConfig& config);
+    // The configuration most recently given to ApplySystemConfig (Defaults before any call).
+    // Peers that must agree on the effective simulation configuration forward this value.
+    [[nodiscard]] const luminumbra::core::SystemConfig& AppliedSystemConfig() const {
+        return m_appliedSystemConfig;
+    }
     // Computed on demand from effective simulation gates, tuning and resolved calendar.
     [[nodiscard]] std::string SystemConfigIdentity() const;
     // Explicit historical inspection only; never a fallback for live admission.

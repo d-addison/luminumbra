@@ -89,10 +89,21 @@ public:
                                Kind kind = Kind::File,
                                const CaptureContentPaths* policy = nullptr,
                                MissingContent missing = MissingContent::Refuse);
+    // Open one regular-file leaf relative to an already verified directory handle.
+    // POSIX anchors the open at that handle (openat, no link following), so a
+    // directory replaced at the same pathname is never consulted. Windows keeps the
+    // handle's no-delete sharing, which blocks renaming the directory while it is open.
+    // The leaf must be a single normal component; the directory is not policy checked.
+    VerifiedFileInput(const VerifiedFileInput& directory, const std::filesystem::path& leaf);
     VerifiedFileInput(const VerifiedFileInput&) = delete;
     VerifiedFileInput& operator=(const VerifiedFileInput&) = delete;
     ~VerifiedFileInput();
     const std::filesystem::path& resolved_path() const;
+    // Native object identity of the owning handle, taken at open: {device, inode, 0}
+    // on POSIX, {volume serial, index high, index low} on Windows. The retained handle
+    // keeps the object alive, so the identity cannot be reused while this input exists.
+    using ObjectIdentity = std::array<std::uint64_t, 3>;
+    ObjectIdentity identity() const;
     std::uint64_t size() const;
     std::size_t read(std::array<char, 65536>& buffer);
     bool seek(std::uint64_t offset);

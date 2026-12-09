@@ -21,8 +21,8 @@
 #include "core/FilesystemPath.h"
 #include "core/Log.h"
 #include "core/NativeFileOwner.h"
-#include "game/WorldClockAuthorityAdapter.h"
 #include "luminumbra/core/Types.h"
+#include "persistence/WorldClockAuthority.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/Chunk.h"
 #include "world/FarLodStore.h"
@@ -2947,8 +2947,11 @@ void EncodeChunkRecords(std::vector<ChunkEncodeWork>& work) {
             auto& counts = SaveWork();
             for (const auto& item : items) {
                 counts.owners_serialized += item.serialized ? 1u : 0u;
-                counts.clean_siblings_serialized +=
-                    item.serialized && !item.chunk->is_voxel_data_dirty() ? 1u : 0u;
+                // Save acknowledgement clears the dirty flags only after publication, so they
+                // still describe each owner here. A water-only edit is not a clean sibling.
+                const bool clean = item.serialized && !item.chunk->is_voxel_data_dirty() &&
+                                   !item.chunk->is_water_state_dirty();
+                counts.clean_siblings_serialized += clean ? 1u : 0u;
                 counts.bytes_compressed += item.bytes_compressed;
             }
         }
@@ -4335,13 +4338,16 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
     }
     if (const auto seed_error = world::ValidateWorldSeedMetadata(metadata); !seed_error.empty())
         return seed_error;
+    if (const auto revision_error = world::ValidateTerrainMesherRevisionMetadata(metadata);
+        !revision_error.empty())
+        return revision_error;
     if (metadata.contains("simulationTick") || metadata.contains("calendar") ||
         metadata.contains("renderCalendar")) {
         world::WorldClock clock;
         std::string error;
         std::optional<Vec3> anchor;
         std::optional<world::WorldCalendar> render_calendar;
-        if (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, error) ||
+        if (!Persistence::WorldClockAuthority::ReadMetadata(metadata, clock, error) ||
             !ReadAmbientAnchor(metadata, anchor, error) ||
             !world::WorldClock::read_render_calendar(metadata, render_calendar, error))
             return error;
@@ -4370,7 +4376,9 @@ std::string CheckMetadataVersionInput(const nlohmann::json& metadata) {
          metadata.at("container_version") != WorldSaveService::kContainerVersion &&
          metadata.at("container_version") != WorldSaveService::kIndexedMetadataVersion))
         return CheckMetadataValue(metadata);
-    return world::ValidateWorldSeedMetadata(metadata);
+    if (auto seed_error = world::ValidateWorldSeedMetadata(metadata); !seed_error.empty())
+        return seed_error;
+    return world::ValidateTerrainMesherRevisionMetadata(metadata);
 }
 
 std::string CheckMetadataFile(const std::filesystem::path& save_dir,
@@ -5004,14 +5012,14 @@ bool WorldSaveService::admit_metadata_bytes(const std::string& bytes,
         std::string error;
         std::optional<Vec3> anchor;
         std::optional<world::WorldCalendar> calendar;
-        if (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, error) ||
+        if (!Persistence::WorldClockAuthority::ReadMetadata(metadata, clock, error) ||
             !ReadAmbientAnchor(metadata, anchor, error) ||
             !world::WorldClock::read_render_calendar(metadata, calendar, error)) {
             AddError(errors, error);
             return false;
         }
         if (has_clock)
-            Game::WorldClockAuthorityAdapter::WriteMetadata(clock, metadata);
+            Persistence::WorldClockAuthority::WriteMetadata(clock, metadata);
         if (calendar)
             metadata["renderCalendar"] = world::WorldClock(0, *calendar).calendar_metadata();
         std::string normalized;
@@ -5180,7 +5188,7 @@ bool WorldSaveService::save_metadata(const std::string& bytes,
     std::optional<Vec3> ambient_anchor;
     const bool has_render_calendar = metadata.contains("renderCalendar");
     if ((has_clock || has_render_calendar) &&
-        (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, clock_error) ||
+        (!Persistence::WorldClockAuthority::ReadMetadata(metadata, clock, clock_error) ||
          !ReadAmbientAnchor(metadata, ambient_anchor, clock_error))) {
         AddError(errors, clock_error);
         return false;
@@ -5206,7 +5214,7 @@ bool WorldSaveService::save_metadata(const std::string& bytes,
     }
     // Explicit writes normalize supported calendar encodings; reads never rewrite.
     if (has_clock)
-        Game::WorldClockAuthorityAdapter::WriteMetadata(clock, metadata);
+        Persistence::WorldClockAuthority::WriteMetadata(clock, metadata);
     if (has_render_calendar) {
         std::optional<world::WorldCalendar> calendar;
         if (!world::WorldClock::read_render_calendar(metadata, calendar, clock_error)) {
@@ -5291,7 +5299,7 @@ bool WorldSaveService::save_metadata_active_regions_and_ground_objects(
     {
         world::WorldClock clock;
         std::string clock_error;
-        if (!Game::WorldClockAuthorityAdapter::ReadMetadata(
+        if (!Persistence::WorldClockAuthority::ReadMetadata(
                 nlohmann::json::parse(bytes, nullptr, false), clock, clock_error)) {
             AddError(errors, clock_error);
             return false;
@@ -5329,7 +5337,7 @@ bool WorldSaveService::save_metadata_and_active_regions(const std::string& bytes
     world::WorldClock clock;
     std::optional<Vec3> ambient_anchor;
     std::string error;
-    if (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, error) ||
+    if (!Persistence::WorldClockAuthority::ReadMetadata(metadata, clock, error) ||
         !ReadAmbientAnchor(metadata, ambient_anchor, error)) {
         AddError(errors, error);
         return false;
@@ -5496,7 +5504,7 @@ bool WorldSaveService::read_clock_metadata(const std::filesystem::path& save_dir
         }
         std::string error;
         std::optional<Vec3> anchor;
-        if (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, error) ||
+        if (!Persistence::WorldClockAuthority::ReadMetadata(metadata, clock, error) ||
             !ReadAmbientAnchor(metadata, anchor, error)) {
             AddError(errors, error);
             return false;
@@ -7862,6 +7870,74 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
     return true;
 }
 
+bool WorldSaveService::truncate_journal_tail(const std::filesystem::path& path,
+                                             const ArtifactIdentity& expected,
+                                             std::uint64_t expected_size,
+                                             std::uint64_t keep,
+                                             std::vector<std::string>* errors) {
+    const SaveOwnership ownership;
+    if (keep == 0 || keep >= expected_size || expected_size > kMaxSnapshotIndexBytes) {
+        AddError(errors, "invalid snapshot journal truncation");
+        return false;
+    }
+    const auto publish = LockPublication(path);
+#if defined(_WIN32)
+    const HANDLE file = ::CreateFileW(path.c_str(),
+                                      GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ,
+                                      nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+                                      nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        AddError(errors, "cannot open owned snapshot journal");
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    LARGE_INTEGER length{};
+    bool ok =
+        ::GetFileInformationByHandle(file, &info) &&
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
+        ::GetFileSizeEx(file, &length) && length.QuadPart >= 0;
+    const ArtifactIdentity actual{
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
+    ok = ok && (actual[1] != 0 || actual[2] != 0) && actual == expected &&
+         static_cast<std::uint64_t>(length.QuadPart) == expected_size;
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(keep);
+    ok = ok && ::SetFilePointerEx(file, position, nullptr, FILE_BEGIN) != 0 &&
+         ::SetEndOfFile(file) != 0 && ::FlushFileBuffers(file) != 0;
+    const bool closed = ::CloseHandle(file) != 0;
+#else
+    const int file = ::open(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (file < 0) {
+        AddError(errors, "cannot open owned snapshot journal");
+        return false;
+    }
+    struct stat info {};
+    bool ok =
+        ::fstat(file, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= 0 && info.st_ino != 0;
+    const ArtifactIdentity actual{
+        static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino), 0};
+    ok = ok && actual == expected && static_cast<std::uint64_t>(info.st_size) == expected_size;
+    ok = ok && ::ftruncate(file, static_cast<off_t>(keep)) == 0;
+    if (ok) {
+        int result = -1;
+        do {
+            result = ::fsync(file);
+        } while (result != 0 && errno == EINTR);
+        ok = result == 0;
+    }
+    const bool closed = ::close(file) == 0;
+#endif
+    if (!ok || !closed) {
+        AddError(errors, "cannot discard torn snapshot journal batch");
+        return false;
+    }
+    report_snapshot_step("crash-record-tail-truncated", path);
+    return true;
+}
+
 bool WorldSaveService::artifact_identity(const std::filesystem::path& path,
                                          ArtifactIdentity& result,
                                          bool& missing,
@@ -8281,7 +8357,7 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 world::ActiveRegionLedger ledger;
                 world::WorldClock clock;
                 if (load_active_regions(ledger, save_dir, &diagnostics) &&
-                    Game::WorldClockAuthorityAdapter::ReadMetadata(document, clock, error) &&
+                    Persistence::WorldClockAuthority::ReadMetadata(document, clock, error) &&
                     ledger.header_tick() > clock.tick()) {
                     error = world::ActiveRegionLedger::kCorruptMessage;
                     return false;

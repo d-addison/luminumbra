@@ -5369,6 +5369,148 @@ TEST(GameSessionHeadlessWorldTest, DormantEvictionProfileDoesNotAffectDisabledRe
 
 constexpr RegionKey kIdleRetentionStormOwner{0, -1};
 
+void ExpectClampedProceduralStormRecords(const FieldPageState& fields,
+                                         const std::vector<Luminumbra::Systems::StormCell>& ambient,
+                                         std::uint64_t tick) {
+    const auto& staged = fields.storms();
+    ASSERT_EQ(staged.size(), ambient.size());
+    for (const auto& storm : ambient) {
+        const auto found = std::find_if(staged.begin(), staged.end(), [&](const auto& record) {
+            return record.spawn_tick == storm.spawn_tick && record.seed_salt == storm.seed_salt;
+        });
+        ASSERT_NE(found, staged.end());
+        const float x = std::clamp(storm.center_world.x, -16777216.0f, 16777215.0f);
+        const float z = std::clamp(storm.center_world.y, -16777216.0f, 16777215.0f);
+        EXPECT_EQ(found->center_x, std::bit_cast<std::uint32_t>(x));
+        EXPECT_EQ(found->center_z, std::bit_cast<std::uint32_t>(z));
+        EXPECT_EQ(found->owner, ActiveRegionLedger::region_at({x, 0, z}));
+        EXPECT_EQ(found->velocity_x, std::bit_cast<std::uint32_t>(storm.velocity.x));
+        EXPECT_EQ(found->velocity_z, std::bit_cast<std::uint32_t>(storm.velocity.y));
+        EXPECT_EQ(found->intensity, std::bit_cast<std::uint32_t>(storm.intensity));
+        EXPECT_EQ(found->lifetime_ticks, storm.lifetime_ticks);
+        EXPECT_EQ(found->active_age, tick - storm.spawn_tick);
+    }
+}
+
+TEST(GameSessionHeadlessWorldTest, ProceduralStormOutsideDomainIsClampedAtFirstActivation) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession source;
+    source.SetRootPath(root.root_string());
+    source.SetJobSystem(&jobs);
+    source.SetActiveRegionsEnabled(true);
+    ASSERT_TRUE(source.CreateWorld("Storm boundary", "1337", "default"));
+    ASSERT_TRUE(source.SaveWorldState());
+    const auto save = source.GetWorldSaveDir();
+    auto metadata = nlohmann::json::parse(ReadClockTestFile(save / "world_info.json"));
+    const WorldClock restored_clock(108000);
+    restored_clock.write_metadata(metadata);
+    ActiveRegionLedger ledger;
+    ledger.set_local_anchor(source.GetMetadata().spawnPoint);
+    ledger.schedule(restored_clock, std::span<const Luminumbra::Vec3>{});
+
+    // Found by enumerating integer anchor offsets with seed 1337 at epoch 2400.
+    // Each pinned storm spawns on the restored tick, before any wind displacement.
+    const std::array anchors{Luminumbra::Vec3{16777127.0f, 0, 4096},
+                             Luminumbra::Vec3{4096, 0, 16776839.0f},
+                             Luminumbra::Vec3{-16777176.0f, 0, 4096},
+                             Luminumbra::Vec3{4096, 0, -16777200.0f}};
+    const std::array<std::uint32_t, 4> salts{3211195420u, 2258552168u, 3650225953u, 3196624624u};
+    for (std::size_t fixture = 0; fixture < anchors.size(); ++fixture) {
+        SCOPED_TRACE(fixture);
+        const auto anchor = anchors[fixture];
+        metadata["ambientFieldAnchor"] = {{"x", anchor.x}, {"y", anchor.y}, {"z", anchor.z}};
+        ASSERT_TRUE(
+            P::WorldSaveService::save_metadata_and_active_regions(metadata.dump(), ledger, save));
+        GameSession session, peer;
+        for (auto* current : {&session, &peer}) {
+            current->SetRootPath(root.root_string());
+            current->SetJobSystem(&jobs);
+            current->SetActiveRegionsEnabled(true);
+            ASSERT_TRUE(current->CreateTransientWorld("Storm reader", "1337", "default"));
+            ASSERT_TRUE(current->LoadWorldStateFrom(save)) << current->GetWorldOpenError();
+            current->GetWorldSystem()->debug_set_waterfall_crest_columns({});
+        }
+        const auto ambient = session.GetWeatherSystem()->StormCells();
+        ASSERT_FALSE(ambient.empty());
+        const auto& newborn = ambient.back();
+        ASSERT_EQ(newborn.spawn_tick, restored_clock.tick());
+        ASSERT_EQ(newborn.seed_salt, salts[fixture]);
+        ASSERT_TRUE(std::isfinite(newborn.center_world.x));
+        ASSERT_TRUE(std::isfinite(newborn.center_world.y));
+        const float outside = fixture % 2 == 0 ? newborn.center_world.x : newborn.center_world.y;
+        ASSERT_TRUE(outside < -16777216.0f || outside >= 16777216.0f);
+
+        const auto dt = session.GetSimulationClock().fixed_dt();
+        for (auto* current : {&session, &peer}) {
+            ASSERT_EQ(current->TickSimulation(dt), 1u);
+            ASSERT_FALSE(current->GetRegionSchedulerFault())
+                << "first activation must admit finite out-of-domain procedural storms";
+            EXPECT_EQ(current->GetSimulationTickCount(), restored_clock.tick() + 1);
+        }
+        ASSERT_NO_FATAL_FAILURE(ExpectClampedProceduralStormRecords(
+            session.GetFieldPages(), ambient, restored_clock.tick()));
+        const auto& staged = session.GetFieldPages().storms();
+        const auto found = std::find_if(staged.begin(), staged.end(), [&](const auto& record) {
+            return record.seed_salt == salts[fixture] && record.spawn_tick == restored_clock.tick();
+        });
+        ASSERT_NE(found, staged.end());
+        const auto boundary = fixture % 2 == 0 ? found->owner.x : found->owner.z;
+        EXPECT_EQ(boundary, fixture < 2 ? 32767 : -32768);
+        for (std::uint64_t step = 1; step <= 4; ++step) {
+            EXPECT_EQ(session.GetFieldPages().storms(), peer.GetFieldPages().storms());
+            EXPECT_EQ(SessionWorldHash(session), SessionWorldHash(peer));
+            EXPECT_EQ(session.GetActiveRegionLedger().encode(),
+                      peer.GetActiveRegionLedger().encode());
+            if (step < 4) {
+                for (auto* current : {&session, &peer}) {
+                    ASSERT_EQ(current->TickSimulation(dt), 1u);
+                    ASSERT_FALSE(current->GetRegionSchedulerFault());
+                    EXPECT_EQ(current->GetSimulationTickCount(), restored_clock.tick() + step + 1);
+                }
+            }
+        }
+    }
+}
+
+TEST(GameSessionHeadlessWorldTest, ProceduralStormHandoverPreservesInDomainCentreBits) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    for (const auto center : {Luminumbra::Vec2{16777215.0f, -0.0f},
+                              Luminumbra::Vec2{-0.0f, 16777215.0f},
+                              Luminumbra::Vec2{-16777216.0f, -0.0f},
+                              Luminumbra::Vec2{-0.0f, -16777216.0f}}) {
+        GameSession session;
+        session.SetRootPath(root.root_string());
+        session.SetJobSystem(&jobs);
+        session.SetActiveRegionsEnabled(true);
+        ASSERT_TRUE(session.CreateTransientWorld("Storm bits", "1337", "default"));
+        const Luminumbra::Systems::AmbientContinuation state{.tick = 0,
+                                                             .anchor =
+                                                                 session.GetMetadata().spawnPoint,
+                                                             .constructor_state = false,
+                                                             .storms = {{.center_world = center,
+                                                                         .velocity = {0, 0},
+                                                                         .intensity = 0,
+                                                                         .spawn_tick = 0,
+                                                                         .lifetime_ticks = 240,
+                                                                         .seed_salt = 23}},
+                                                             .strikes = {},
+                                                             .wind = {}};
+        ASSERT_NO_THROW(
+            session.GetWeatherSystem()->RestoreContinuation(state, *session.GetWindFieldSystem()));
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        const auto& storms = session.GetFieldPages().storms();
+        ASSERT_EQ(storms.size(), 1u);
+        EXPECT_EQ(storms.front().center_x, std::bit_cast<std::uint32_t>(center.x));
+        EXPECT_EQ(storms.front().center_z, std::bit_cast<std::uint32_t>(center.y));
+        EXPECT_EQ(storms.front().owner, ActiveRegionLedger::region_at({center.x, 0, center.y}));
+    }
+}
+
 void AddIdleRetentionStormExpectation(const GameSession& session,
                                       ActiveRegionLedger& expected,
                                       FieldPageState& expected_fields) {
@@ -5474,6 +5616,7 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionMatchesWorkAndAllResidentOwnersh
                                                         expected_schedule.due,
                                                         ActiveRegionLedger::kIdleEvictionTicks));
     const auto dt = session.GetSimulationClock().fixed_dt();
+    const auto ambient_storm = session.GetWeatherSystem()->StormCells().front();
     ASSERT_EQ(session.TickSimulation(dt), 1u);
     ASSERT_FALSE(session.GetRegionSchedulerFault());
     EXPECT_EQ(session.GetRegionSchedule(), expected_schedule);
@@ -5481,6 +5624,10 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionMatchesWorkAndAllResidentOwnersh
     EXPECT_EQ(session.GetActiveRegionLedger().encode(), expected.encode());
     ASSERT_EQ(session.GetActiveRegionLedger().records().size(), owned_keys.size() + 1);
     ASSERT_EQ(session.GetFieldPages().storms().size(), 1u);
+    EXPECT_EQ(session.GetFieldPages().storms().front().center_x,
+              std::bit_cast<std::uint32_t>(ambient_storm.center_world.x));
+    EXPECT_EQ(session.GetFieldPages().storms().front().center_z,
+              std::bit_cast<std::uint32_t>(ambient_storm.center_world.y));
     EXPECT_EQ(session.GetFieldPages().storms().front().active_age, 89u);
     for (const auto key : owned_keys) {
         EXPECT_TRUE(session.GetActiveRegionLedger().records().contains(key));
@@ -17414,6 +17561,134 @@ TEST(GameSessionHeadlessWorldTest, FoliageCompletionStampRefusesUnknownFrozenAnd
     EXPECT_EQ(ledger.records().at(kFieldOwner).last_ticked, 17u);
     ASSERT_TRUE(ledger.set_foliage_tick(kFieldOwner, 0));
     EXPECT_EQ(ledger.encode(), before);
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliageSoilRegeneratesAfterLastFeederIsDestroyed) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    session.SetActiveRegionsEnabled(false);
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Fallow soil", "1337", "default"));
+    session.SetSimBudgetTelemetryEnabled(true);
+    const auto expect_work = [&](std::uint64_t expected) {
+        const auto& samples =
+            session.GetSimBudgetTelemetry().SamplesByStage()[static_cast<std::size_t>(
+                luminumbra::simulation::SimBudgetStage::Soil)];
+        ASSERT_FALSE(samples.empty());
+        EXPECT_EQ(samples.back().work, expected);
+    };
+    TickOnce(session);
+    ASSERT_EQ(session.GetFoliageSoilGrid(), nullptr);
+    ASSERT_NO_FATAL_FAILURE(expect_work(0));
+    auto& registry = session.GetRegistry();
+    const auto plant = ClockTestPlant(registry, session.GetMetadata().spawnPoint);
+    registry.emplace<C::SoilFeederComponent>(plant).uptake = 100;
+    for (unsigned tick = 0; tick < 3; ++tick) {
+        TickOnce(session);
+    }
+    const auto* soil = session.GetFoliageSoilGrid();
+    ASSERT_NE(soil, nullptr);
+    const int cell_x = soil->width() / 2, cell_z = soil->height() / 2;
+    auto expected = soil->AtCell(cell_x, cell_z);
+    ASSERT_LT(expected, Foliage::kSoilBaseline);
+    registry.destroy(plant);
+    ASSERT_TRUE(registry.view<C::SoilFeederComponent>().empty());
+    const auto work =
+        static_cast<std::uint64_t>(soil->width()) * static_cast<std::uint64_t>(soil->height());
+    // Three seed draws at uptake 100 recover within eight ticks, including saturation.
+    for (unsigned tick = 0; tick < 8; ++tick) {
+        const auto previous = expected;
+        expected = std::min(Foliage::kSoilBaseline, expected + Foliage::kSoilRegenPerTick);
+        TickOnce(session);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        EXPECT_EQ(soil->AtCell(cell_x, cell_z), expected);
+        if (previous < Foliage::kSoilBaseline) {
+            EXPECT_GT(soil->AtCell(cell_x, cell_z), previous);
+        }
+        EXPECT_LE(soil->AtCell(cell_x, cell_z), Foliage::kSoilBaseline);
+        ASSERT_NO_FATAL_FAILURE(expect_work(work));
+    }
+    EXPECT_EQ(expected, Foliage::kSoilBaseline);
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliageSoilWithoutParticipantsPublishesOnDueTicks) {
+    for (const auto state : {RegionState::Active, RegionState::Reduced}) {
+        SCOPED_TRACE(static_cast<unsigned>(state));
+        const HeadlessRoot root;
+        JobSystem jobs;
+        jobs.startup(1);
+        GameSession session;
+        const auto ledger = ScheduledFieldLedger(31, {{kFieldOwner, state}});
+        FieldPageState fields;
+        constexpr auto initial = Foliage::kSoilBaseline - 9 * Foliage::kSoilRegenPerTick;
+        ASSERT_TRUE(fields.set_soil({8, 8}, initial));
+        ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+        ASSERT_TRUE(session.GetRegistry().view<C::TransformComponent>().empty());
+        auto expected = initial;
+        std::uint64_t previous_due = 31;
+        std::uint64_t publications = 0;
+        for (unsigned tick = 0; tick < 12; ++tick) {
+            TickOnce(session);
+            ASSERT_FALSE(session.GetRegionSchedulerFault());
+            const auto now = session.GetWorldClock().tick();
+            if (!session.GetRegionSchedule().due.empty()) {
+                for (auto elapsed = previous_due; elapsed < now; ++elapsed) {
+                    expected =
+                        std::min(Foliage::kSoilBaseline, expected + Foliage::kSoilRegenPerTick);
+                }
+                previous_due = now;
+                ++publications;
+                ASSERT_TRUE(fields.set_soil({8, 8}, expected));
+                EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked,
+                          now);
+            }
+            EXPECT_EQ(session.GetFieldPages().soil().pages(), fields.soil().pages());
+            EXPECT_EQ(session.GetFieldPages().soil().sample({8, 8}, -1), expected);
+            EXPECT_EQ(session.GetFoliageRegistryPublications(), publications);
+        }
+        EXPECT_EQ(expected, Foliage::kSoilBaseline);
+    }
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliageSoilWithoutParticipantsRollsBackOnPublicationFault) {
+    for (const bool standard_exception : {false, true}) {
+        SCOPED_TRACE(standard_exception);
+        const HeadlessRoot root;
+        JobSystem jobs;
+        jobs.startup(1);
+        GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+        const auto ledger = ScheduledFieldLedger(31, {{kFieldOwner, RegionState::Active}});
+        FieldPageState fields;
+        ASSERT_TRUE(fields.set_soil({8, 8}, 0));
+        ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+        ASSERT_TRUE(session.GetRegistry().view<C::TransformComponent>().empty());
+        const auto before = session.GetFieldPages().serialize();
+        const auto stamp = session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked;
+        AdoptUnpromotedWaterChunk(session);
+        unsigned observations = 0;
+        session.GetWorldSystem()->SetWaterAuthorityObserver([&](const auto&) {
+            ++observations;
+            EXPECT_EQ(session.GetFieldPages().serialize(), before);
+            EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked, stamp);
+            if (standard_exception) {
+                throw std::runtime_error("injected fallow soil publication fault");
+            }
+            throw 7;
+        });
+        TickOnce(session);
+        session.GetWorldSystem()->SetWaterAuthorityObserver({});
+        EXPECT_EQ(observations, 1u);
+        ASSERT_TRUE(session.GetRegionSchedulerFault());
+        EXPECT_EQ(session.GetFieldPages().serialize(), before);
+        EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked, stamp);
+        EXPECT_EQ(session.GetFoliageRegistryPublications(), 0u);
+        EXPECT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 0u);
+        EXPECT_EQ(session.GetFieldPages().serialize(), before);
+        EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).last_ticked, stamp);
+    }
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageThawToReducedResumesWithoutAnyDueOwner) {

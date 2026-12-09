@@ -2982,6 +2982,88 @@ TEST(UiSmokeTest, UserPresetDeleteRenameAndOverwriteConfirmAreFunctional) {
     ui.Shutdown();
 }
 
+namespace {
+
+void ExpectLiteralRmlText(Rml::Element* element, const std::string& expected) {
+    ASSERT_NE(element, nullptr);
+    for (const auto* tag : {"b", "i"}) {
+        Rml::ElementList markup;
+        element->GetElementsByTagName(markup, tag);
+        EXPECT_TRUE(markup.empty()) << tag;
+    }
+    auto* text = dynamic_cast<Rml::ElementText*>(element->GetChild(0));
+    ASSERT_NE(text, nullptr);
+    EXPECT_EQ(text->GetText(), expected);
+}
+
+} // namespace
+
+TEST(UiSmokeTest, UserPresetNamesRemainLiteralInChipsAndConfirmationLabels) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ui.Init(context.window(), nullptr);
+    ASSERT_NE(ui.GetContext(), nullptr);
+
+    const std::vector<std::pair<std::string, std::string>> store = {
+        {"<b>Mountain</b>", "user_mountain"}, {"A & B <i>x</i>", "user_ampersand"}};
+    ui.SetWorldPresetList([&] { return store; });
+    int saves = 0;
+    ui.SetWorldPresetSaver([&](const std::string&,
+                               const std::string&,
+                               const std::vector<Luminumbra::Client::WorldGenParam>&,
+                               bool) {
+        ++saves;
+        return std::string("user_mountain");
+    });
+    ui.SetWorldPresetExists([&](const std::string& name) {
+        return std::any_of(
+            store.begin(), store.end(), [&](const auto& preset) { return preset.first == name; });
+    });
+
+    auto* document = LoadDocumentAndFind(ui, "world_creation.rml", "world_creation");
+    ASSERT_NE(document, nullptr);
+    auto* row = document->GetElementById("user_presets_row");
+    ASSERT_NE(row, nullptr);
+    ASSERT_EQ(row->GetNumChildren(), static_cast<int>(store.size()));
+    for (const auto* tag : {"b", "i"}) {
+        Rml::ElementList markup;
+        row->GetElementsByTagName(markup, tag);
+        EXPECT_TRUE(markup.empty()) << tag;
+    }
+
+    int index = 0;
+    for (const auto& [name, type] : store) {
+        SCOPED_TRACE(name);
+        auto* chip = row->GetChild(index++);
+        ASSERT_NE(chip, nullptr);
+        EXPECT_TRUE(chip->IsClassSet("user-preset-chip"));
+        EXPECT_EQ(chip->GetAttribute<Rml::String>("data-preset", ""), type);
+        ExpectLiteralRmlText(chip, name);
+        auto* delete_control = chip->GetElementById("del_" + type);
+        ASSERT_NE(delete_control, nullptr);
+        EXPECT_EQ(delete_control->GetParentNode(), chip);
+        EXPECT_TRUE(delete_control->IsClassSet("preset-delete"));
+        ClickAndUpdate(ui, delete_control);
+        auto* modal = document->GetElementById("preset_delete_modal");
+        ASSERT_NE(modal, nullptr);
+        EXPECT_FALSE(modal->IsClassSet("hidden"));
+        ExpectLiteralRmlText(document->GetElementById("preset_delete_name"), name);
+        ClickAndUpdate(ui, document->GetElementById("cancel_delete_preset_btn"));
+        EXPECT_TRUE(modal->IsClassSet("hidden"));
+
+        SetControlValue(document, "save_preset_name", name);
+        ClickAndUpdate(ui, document->GetElementById("save_preset_btn"));
+        auto* overwrite = document->GetElementById("preset_overwrite_modal");
+        ASSERT_NE(overwrite, nullptr);
+        EXPECT_FALSE(overwrite->IsClassSet("hidden"));
+        ExpectLiteralRmlText(document->GetElementById("preset_overwrite_name"), name);
+        EXPECT_EQ(saves, 0);
+        ClickAndUpdate(ui, document->GetElementById("cancel_overwrite_btn"));
+    }
+    ui.Shutdown();
+}
+
 // token-based Subscribe/Unsubscribe on Property<T> (no GL needed).
 TEST(UiSmokeTest, PropertyTokenUnsubscribeStopsCallbacks) {
     using Luminumbra::Client::UI::Property;

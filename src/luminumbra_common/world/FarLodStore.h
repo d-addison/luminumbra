@@ -27,6 +27,8 @@
 #include "Chunk.h"
 #include "FarDensityQuantization.h"
 
+#include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +54,30 @@ enum class FarLodTier : u8 {
 
 // Region edge length in meters (32 chunks x 16 m).
 constexpr i32 kFarLodRegionSizeMeters = 512;
+
+// Legacy two-tier admission, shared by the renderer and the CPU anomaly sweep so the
+// sweep probes the ownership the renderer actually applies. A region is F1 when the
+// horizontal distance from the camera to its nearest footprint point is under the F1
+// range, otherwise F2 (the 512 m region is the unit; there is no per-sample tier).
+constexpr float kFarLodF1OuterRangeMeters = 768.0f;
+// Fragment-level live/far handoff: far fragments closer than this to the camera are
+// discarded in favour of live terrain (the guaranteed-renderable ring minus one chunk
+// of overlap). It, not the F1 range, is where live meshes hand over to F1 geometry.
+constexpr float kFarLodLiveInnerClipMeters = 176.0f;
+
+// Point-to-rectangle horizontal distance from a position to the region footprint.
+inline float FarLodRegionNearestDistance(int rx, int rz, float position_x, float position_z) {
+    const float size = static_cast<float>(kFarLodRegionSizeMeters);
+    const float min_x = static_cast<float>(rx) * size;
+    const float min_z = static_cast<float>(rz) * size;
+    const float dx = std::max({min_x - position_x, 0.0f, position_x - (min_x + size)});
+    const float dz = std::max({min_z - position_z, 0.0f, position_z - (min_z + size)});
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+constexpr FarLodTier FarLodTierForNearestDistance(float nearest_distance_m) {
+    return nearest_distance_m < kFarLodF1OuterRangeMeters ? FarLodTier::F1 : FarLodTier::F2;
+}
 
 constexpr i32 FarLodSampleStepMeters(FarLodTier tier) {
     return tier == FarLodTier::F1 ? 4 : 8;

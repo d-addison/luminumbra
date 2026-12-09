@@ -63,6 +63,7 @@
 #include "passes/WaterfallPass.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/Camera.h"
+#include "rendering/PerfLeverEnvironment.h"
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
 #include <GLFW/glfw3.h>
@@ -516,8 +517,10 @@ bool RenderPipeline::startup(u32 screen_width,
             m_render_scale = std::clamp(scale, 0.5f, 1.0f);
     }
     // Internal (scaled) render extent = round(output * scale); at 1.0, lround(N*1.0f)==N.
-    m_internal_width = static_cast<u32>(std::lround(m_screen_width * m_render_scale));
-    m_internal_height = static_cast<u32>(std::lround(m_screen_height * m_render_scale));
+    m_internal_width =
+        static_cast<u32>(std::lround(static_cast<float>(m_screen_width) * m_render_scale));
+    m_internal_height =
+        static_cast<u32>(std::lround(static_cast<float>(m_screen_height) * m_render_scale));
     // log the resolved scale so the active render resolution is observable (which of
     // resolved graphics / LUMIN_RENDER_SCALE won, and the internal extent the scene renders at).
     LUMINUMBRA_CORE_INFO(" render_scale {} -> internal {}x{} (output {}x{})",
@@ -638,8 +641,8 @@ void RenderPipeline::end_diagnostic_capture() {
 }
 
 bool RenderPipeline::diagnostic_capture_destination_available(
-    const std::filesystem::path& capture) const {
-    return DiagnosticCaptureDestinationAvailable(capture, m_capture_diagnostics);
+    const std::filesystem::path& capture, std::span<const std::filesystem::path> sidecars) const {
+    return DiagnosticCaptureDestinationAvailable(capture, m_capture_diagnostics, false, sidecars);
 }
 
 struct RenderPipeline::CaptureDestinationReservation::State {
@@ -650,7 +653,9 @@ struct RenderPipeline::CaptureDestinationReservation::State {
 };
 
 RenderPipeline::CaptureDestinationReservation::CaptureDestinationReservation(
-    const RenderPipeline& pipeline, const std::filesystem::path& capture)
+    const RenderPipeline& pipeline,
+    const std::filesystem::path& capture,
+    std::span<const std::filesystem::path> sidecars)
     : disabled_(!pipeline.capture_diagnostics_enabled()) {
     if (disabled_ || capture.empty() || capture.filename().empty()) {
         return;
@@ -673,7 +678,8 @@ RenderPipeline::CaptureDestinationReservation::CaptureDestinationReservation(
         // CREATE_NEW on Windows and exclusive fopen on POSIX; no payload write
         // can precede this reservation. Rollback removes only its bound identity.
         pending->journal.write_file(marker, "");
-        if (DiagnosticCaptureDestinationAvailable(capture, pipeline.m_capture_diagnostics, true)) {
+        if (DiagnosticCaptureDestinationAvailable(
+                capture, pipeline.m_capture_diagnostics, true, sidecars)) {
             state_ = std::move(pending);
         }
     } catch (const std::exception&) {
@@ -747,6 +753,16 @@ private:
     }
     Persistence::CreatedWorldArtifacts journal_;
 };
+
+// Removes the manifest this capture published under its destination reservation.
+// An absent manifest needs no cleanup; a failed removal has nothing further to
+// report beyond the refusal the caller already returns.
+void RetractPublishedCaptureManifest(const std::filesystem::path& capture) noexcept {
+    try {
+        std::error_code error;
+        (void)std::filesystem::remove(CaptureManifestPath(capture), error);
+    } catch (...) {}
+}
 } // namespace
 
 CaptureManifestInput RenderPipeline::diagnostic_capture_manifest() const {
@@ -796,8 +812,19 @@ bool RenderPipeline::capture_diagnostics(const std::filesystem::path& capture) {
     if (capture.empty() || capture.filename().empty()) {
         return false;
     }
+    // The caller published this capture's manifest before reaching here, and the
+    // rollback can only take ownership of an already published file. If taking
+    // it fails (descriptor exhaustion, an unreadable manifest), the destructor
+    // below never exists to retract it, so retract directly instead of leaving a
+    // complete manifest that has no diagnostics behind it.
+    std::optional<DiagnosticManifestRollback> manifest_rollback;
     try {
-        DiagnosticManifestRollback manifest_rollback(capture);
+        manifest_rollback.emplace(capture);
+    } catch (const std::exception&) {
+        RetractPublishedCaptureManifest(capture);
+        return false;
+    }
+    try {
         if (!diagnostic_capture_ready()) {
             return false;
         }
@@ -812,7 +839,7 @@ bool RenderPipeline::capture_diagnostics(const std::filesystem::path& capture) {
         const bool captured =
             m_diagnostic_capture->finish(capture, m_capture_diagnostics, frame, gbuffer());
         if (captured) {
-            manifest_rollback.preserve();
+            manifest_rollback->preserve();
             cleanup.retain();
         }
         return captured;
@@ -3399,6 +3426,15 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
     bool replay_ready = false;
     const ReplayRollback release_replay(
         [this]() noexcept { m_taau_pass->release_replay(m_render_registry); });
+    // The redispatch rewrites the live G-buffer planes, and rollback restores GL state but not
+    // pixels. A retained distant-ON diagnostic frame would then pair its IDs with distant-OFF
+    // planes, so retire it on every exit once the redispatch has started. Publish before replaying.
+    bool gbuffer_rewritten = false;
+    const ReplayRollback retire_diagnostics([this, &gbuffer_rewritten]() noexcept {
+        if (gbuffer_rewritten) {
+            end_diagnostic_capture();
+        }
+    });
     RunFarWorldReplay(
         *gl,
         [this, &authored_view] {
@@ -3459,10 +3495,12 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
             m_gpu_timers_suppressed = !FarReplayEffects{true}.Timers();
             m_frame_far_selection = FarWorldSubmissionOverride(m_frame_far_selection, false);
         },
-        [this, &camera, &replay_ready] {
+        [this, &camera, &replay_ready, &gbuffer_rewritten] {
             replay_ready = !m_taau_enabled || m_taau_pass->prepare_replay(m_render_registry);
-            if (replay_ready)
+            if (replay_ready) {
+                gbuffer_rewritten = true;
                 dispatch_stages(camera);
+            }
         });
     return replay_ready;
 }
@@ -4277,8 +4315,9 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     const Rendering::RenderGraphPlan frame_plan = plan_frame_passes();
     m_frame_pruned_passes = frame_plan.pruned;
     // A name the graph does not know is a declaration bug: keep the copy rather than skip it.
-    const bool snapshot_pruned =
-        frame_plan.unknown_inputs.empty() && frame_plan.prunes("opaque_snapshot");
+    const bool snapshot_pruned = PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune) &&
+                                 frame_plan.unknown_inputs.empty() &&
+                                 frame_plan.prunes("opaque_snapshot");
     if (!snapshot_pruned) {
         begin_gpu_pass_timer(GpuTimerPass::OpaqueSnapshot);
         m_lighting_pass->copy_lighting_color_to_opaque_texture(m_frame_lighting_ctx);
@@ -4808,8 +4847,10 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     m_screen_width = new_width;
     m_screen_height = new_height;
     // recompute the internal (scaled) extent from the new output size.
-    m_internal_width = static_cast<u32>(std::lround(m_screen_width * m_render_scale));
-    m_internal_height = static_cast<u32>(std::lround(m_screen_height * m_render_scale));
+    m_internal_width =
+        static_cast<u32>(std::lround(static_cast<float>(m_screen_width) * m_render_scale));
+    m_internal_height =
+        static_cast<u32>(std::lround(static_cast<float>(m_screen_height) * m_render_scale));
     // Reallocate the screen-sized targets, preserving formats (each init_*
     // rebuilds with the same internal formats it used at startup). The shadow
     // map is a fixed-resolution cascade array and the water caustics texture is
@@ -5656,9 +5697,10 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
                 continue;
             }
         }
-        const glm::vec3 center(chunk.coords.x * CHUNK_SIZE_X + CHUNK_SIZE_X * 0.5f,
-                               chunk.coords.y * CHUNK_SIZE_Y + CHUNK_SIZE_Y * 0.5f,
-                               chunk.coords.z * CHUNK_SIZE_Z + CHUNK_SIZE_Z * 0.5f);
+        const glm::vec3 center(
+            static_cast<float>(chunk.coords.x * CHUNK_SIZE_X) + CHUNK_SIZE_X * 0.5f,
+            static_cast<float>(chunk.coords.y * CHUNK_SIZE_Y) + CHUNK_SIZE_Y * 0.5f,
+            static_cast<float>(chunk.coords.z * CHUNK_SIZE_Z) + CHUNK_SIZE_Z * 0.5f);
         const auto delta = center - camera.Position;
         const float distance = glm::dot(delta, delta);
         const auto found = records.find(chunk.id);

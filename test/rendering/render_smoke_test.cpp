@@ -15511,6 +15511,106 @@ TEST(RenderSmokeTest, ScenarioCaptureRefusesUnavailableCoverageAndProbeBeforeOpe
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RenderSmokeTest, PairedReplayRetiresRetainedDiagnosticsAfterPublicationSurvivesIt) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("paired-replay-", ".ppm");
+    const auto directory = temporary.Path().parent_path();
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(32, 32, SourceRoot()));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    pipeline.set_taau_enabled(false);
+    pipeline.set_capture_diagnostics({.enabled = true, .probe = std::nullopt});
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    entt::registry registry;
+    const std::string mesh_path = "test/paired_replay_triangle.lmesh";
+    pipeline.register_procgen_mesh(mesh_path,
+                                   MeshLoader::CreateFromArrays({{{-1, -1, -5}, {0, 0, 1}, {0, 0}},
+                                                                 {{1, -1, -5}, {0, 0, 1}, {1, 0}},
+                                                                 {{0, 1, -5}, {0, 0, 1}, {.5f, 1}}},
+                                                                {0, 1, 2}));
+    ASSERT_TRUE(pipeline.has_procgen_mesh(mesh_path));
+    const auto prop = registry.create();
+    registry.emplace<Luminumbra::Components::TransformComponent>(prop);
+    registry.emplace<Luminumbra::Components::StaticMeshComponent>(prop).meshPath = mesh_path;
+    Camera camera;
+    const auto render_completed_frame = [&] {
+        for (int frame = 0; frame < 4 * kTreeLodCount + 1; ++frame) {
+            pipeline.render_frame(
+                registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+            if (pipeline.render_uploads_settled()) {
+                break;
+            }
+        }
+        ASSERT_TRUE(pipeline.render_uploads_settled());
+        ASSERT_TRUE(pipeline.diagnostic_capture_ready()) << pipeline.diagnostic_capture_refusal();
+    };
+    std::vector<unsigned char> pixels(32U * 32U * 3U);
+    const auto publish = [&](const fs::path& path) {
+        glReadBuffer(GL_BACK);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, 32, 32, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        return pipeline.with_diagnostic_capture(
+            path,
+            [&] {
+                auto input = pipeline.diagnostic_capture_manifest();
+                input.simulation_tick = 123;
+                input.world_seed = "1337";
+                return input;
+            },
+            [&] { return WritePixelBufferPpm(path, 32, 32, pixels); });
+    };
+
+    // Publishing the completed frame first is the supported order: the bundle holds the
+    // distant-ON planes, and the replay afterwards leaves every published byte alone.
+    render_completed_frame();
+    const auto published = directory / "published.ppm";
+    ASSERT_TRUE(publish(published));
+    const auto planes = [&](const fs::path& path) {
+        std::map<std::string, std::string> bytes;
+        for (const auto* suffix : {".albedo.pfm",
+                                   ".normal.pfm",
+                                   ".depth.pfm",
+                                   ".material.pfm",
+                                   ".ids.bin",
+                                   ".draws.json",
+                                   ".diagnostics.json"}) {
+            bytes[suffix] = ReadTextFile(path.string() + suffix);
+            EXPECT_FALSE(bytes[suffix].empty()) << suffix;
+        }
+        return bytes;
+    };
+    const auto before_replay = planes(published);
+    ASSERT_TRUE(pipeline.render_far_world_off_pair(camera));
+    EXPECT_EQ(planes(published), before_replay);
+
+    // The replay rewrote the live G-buffer, so the retained distant-ON frame must be retired.
+    // Publishing now would pair distant-ON IDs with distant-OFF planes: refuse without any output.
+    EXPECT_FALSE(pipeline.diagnostic_capture_ready());
+    EXPECT_EQ(pipeline.diagnostic_capture_refusal(), "completed_frame_unavailable");
+    render_completed_frame();
+    ASSERT_TRUE(pipeline.render_far_world_off_pair(camera));
+    const auto stale = directory / "stale.ppm";
+    EXPECT_FALSE(pipeline.with_diagnostic_capture(
+        stale,
+        []() -> CaptureManifestInput {
+            ADD_FAILURE() << "retired frame observed metadata";
+            return {};
+        },
+        [] {
+            ADD_FAILURE() << "retired frame opened capture output";
+            return true;
+        }));
+    EXPECT_FALSE(fs::exists(stale));
+    EXPECT_FALSE(fs::exists(stale.string() + ".depth.pfm"));
+    EXPECT_FALSE(fs::exists(CaptureManifestPath(stale)));
+    EXPECT_EQ(GBufferDiagnosticCapture::Current(), nullptr);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, DisabledScenarioAdapterPreservesLegacyImageBytesAndWriterFailure) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -16058,6 +16158,91 @@ TEST(RenderSmokeTest, DiagnosticDestinationReservationExcludesOverlappingWriters
     fs::remove(displaced);
     first.set_capture_diagnostics({});
     EXPECT_TRUE(RenderPipeline::CaptureDestinationReservation(first, {}).acquired());
+}
+
+TEST(RenderSmokeTest, DiagnosticReservationRefusesCaptureSidecarsBeforeAnyWriter) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("diagnostic-sidecar-", ".ppm");
+    const auto capture = temporary.Path();
+    auto report = capture;
+    report.replace_extension(".json");
+    auto marker = CaptureManifestPath(capture);
+    marker += ".lck";
+    const auto sidecars = FrameScanCaptureSidecars(report);
+    RenderPipeline pipeline;
+    pipeline.set_capture_diagnostics({.enabled = true, .probe = std::nullopt});
+    EXPECT_TRUE(pipeline.diagnostic_capture_destination_available(capture, sidecars));
+    for (const auto& sidecar : sidecars) {
+        const std::string bytes = "existing evidence " + sidecar.filename().string();
+        {
+            std::ofstream file(sidecar, std::ios::binary);
+            file << bytes;
+        }
+        EXPECT_FALSE(pipeline.diagnostic_capture_destination_available(capture, sidecars))
+            << sidecar;
+        {
+            const RenderPipeline::CaptureDestinationReservation reservation(
+                pipeline, capture, sidecars);
+            EXPECT_FALSE(reservation.acquired()) << sidecar;
+        }
+        // The refusal leaves the sidecar byte-identical and retires its marker.
+        EXPECT_EQ(ReadTextFile(sidecar), bytes);
+        EXPECT_FALSE(fs::exists(marker));
+        // The unmodified reservation contract is unaffected by unrelated sidecars.
+        EXPECT_TRUE(RenderPipeline::CaptureDestinationReservation(pipeline, capture).acquired());
+        fs::remove(sidecar);
+        EXPECT_TRUE(
+            RenderPipeline::CaptureDestinationReservation(pipeline, capture, sidecars).acquired());
+    }
+    EXPECT_FALSE(fs::exists(capture));
+    EXPECT_FALSE(fs::exists(CaptureManifestPath(capture)));
+}
+
+TEST(RenderSmokeTest, DiagnosticRollbackAcquisitionFailureRetractsPublishedManifest) {
+#if defined(_WIN32)
+    GTEST_SKIP() << "requires a symbolic link that the rollback refuses to follow";
+#else
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("diagnostic-rollback-", ".ppm");
+    const auto capture = temporary.Path();
+    const auto manifest = CaptureManifestPath(capture);
+    auto preserved = manifest;
+    preserved += ".kept";
+    RenderPipeline pipeline;
+    pipeline.set_capture_diagnostics({.enabled = true, .probe = std::nullopt});
+    CaptureManifestInput input;
+    input.width = 2;
+    input.height = 2;
+    input.build_id.value = "capture-test";
+    input.asset_hash.unavailable = "test";
+    input.shader_hash.unavailable = "test";
+    input.world_hash.unavailable = "test";
+    const RenderPipeline::CaptureDestinationReservation reservation(pipeline, capture);
+    ASSERT_TRUE(reservation.acquired());
+    ASSERT_TRUE(WithCaptureManifest(capture, input, [&] {
+        std::ofstream image(capture);
+        image << "completed image";
+        return image.good();
+    }));
+    ASSERT_EQ(nlohmann::json::parse(ReadTextFile(manifest)).at("status"), "complete");
+    // The rollback cannot take ownership of a manifest it may not open without
+    // following links, standing in for any failure while acquiring its resources.
+    const auto complete_bytes = ReadTextFile(manifest);
+    fs::rename(manifest, preserved);
+    std::error_code link_error;
+    fs::create_symlink(preserved, manifest, link_error);
+    if (link_error) {
+        fs::rename(preserved, manifest);
+        GTEST_SKIP() << "symbolic links are unavailable";
+    }
+    EXPECT_FALSE(pipeline.capture_diagnostics(capture));
+    // No complete manifest may remain published without diagnostics behind it.
+    EXPECT_EQ(fs::symlink_status(manifest).type(), fs::file_type::not_found);
+    EXPECT_EQ(ReadTextFile(preserved), complete_bytes);
+    EXPECT_EQ(ReadTextFile(capture), "completed image");
+#endif
 }
 
 TEST(RenderSmokeTest, DiagnosticRefusalPrecedesManifestAndRetractsLateCompletion) {
@@ -17225,6 +17410,85 @@ TEST(ScenarioGeometryMask, RemainingClassifiersRefusePartialColourEvidence) {
         EXPECT_THROW(AnalyzeWaterReflection(bad_rgb, mask, width, height, {}),
                      std::invalid_argument);
         EXPECT_THROW(AnalyzeWaterLuminance(bad_rgb, mask, width, height, 0), std::invalid_argument);
+    }
+}
+
+TEST(ScenarioGeometryMask, SkinnedTemporalDiffUsesBothFrameMasks) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    constexpr int width = 20;
+    constexpr int height = 20;
+    std::vector<unsigned char> pixels_a(width * height * 3, 0);
+    std::vector<unsigned char> pixels_b(width * height * 3, 0);
+    const auto clear = BuildSkyPixelMask(std::vector<float>(width * height, 0.0f), width, height);
+    const auto solid = BuildSkyPixelMask(std::vector<float>(width * height, 0.5f), width, height);
+    const auto water = BuildSkyPixelMask(std::vector<float>(width * height, 0.0f),
+                                         width,
+                                         height,
+                                         std::vector<unsigned char>(width * height, 255));
+    for (const auto colour : {std::array<unsigned char, 3>{25, 70, 150},
+                              std::array<unsigned char, 3>{200, 150, 80},
+                              std::array<unsigned char, 3>{0, 0, 0}}) {
+        for (std::size_t index = 0; index < pixels_a.size(); ++index) {
+            pixels_a[index] = colour[index % 3];
+            pixels_b[index] = static_cast<unsigned char>(pixels_a[index] + 20);
+        }
+        const auto sky =
+            AnalyzeSkinnedMeshCaptures(pixels_a, pixels_b, clear, clear, width, height);
+        EXPECT_EQ(sky.roi_pixels, 140);
+        EXPECT_EQ(sky.changed_pixels, 0);
+        for (const auto* covered : {&solid, &water}) {
+            for (const auto* mask_a : {&clear, covered}) {
+                for (const auto* mask_b : {&clear, covered}) {
+                    const auto diff = AnalyzeSkinnedMeshCaptures(
+                        pixels_a, pixels_b, *mask_a, *mask_b, width, height);
+                    EXPECT_EQ(diff.changed_pixels, mask_a == &clear && mask_b == &clear ? 0 : 140);
+                }
+            }
+        }
+    }
+    // Asymmetric, single-pixel coverage also verifies the bottom-up mask index.
+    auto one = clear;
+    one.pixels[2 * width + width / 2] = 0;
+    EXPECT_EQ(
+        AnalyzeSkinnedMeshCaptures(pixels_a, pixels_b, one, clear, width, height).changed_pixels,
+        1);
+    EXPECT_EQ(
+        AnalyzeSkinnedMeshCaptures(pixels_a, pixels_b, clear, one, width, height).changed_pixels,
+        1);
+}
+
+TEST(ScenarioGeometryMask, SkinnedTemporalDiffRefusesEitherInvalidFrame) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    constexpr int width = 20;
+    constexpr int height = 20;
+    const std::vector<unsigned char> pixels(width * height * 3, 100);
+    const auto valid = BuildSkyPixelMask(std::vector<float>(width * height, 0.5f), width, height);
+    auto resized = valid;
+    --resized.width;
+    auto partial = valid;
+    partial.pixels.pop_back();
+    const SkyPixelMask missing;
+    for (const auto* invalid : std::array<const SkyPixelMask*, 3>{&missing, &resized, &partial}) {
+        EXPECT_THROW(AnalyzeSkinnedMeshCaptures(pixels, pixels, *invalid, valid, width, height),
+                     std::invalid_argument);
+        EXPECT_THROW(AnalyzeSkinnedMeshCaptures(pixels, pixels, valid, *invalid, width, height),
+                     std::invalid_argument);
+    }
+    auto partial_pixels = pixels;
+    partial_pixels.pop_back();
+    auto extra_pixels = pixels;
+    extra_pixels.push_back(0);
+    for (const auto* invalid_pixels : {&partial_pixels, &extra_pixels}) {
+        EXPECT_THROW(
+            AnalyzeSkinnedMeshCaptures(*invalid_pixels, pixels, valid, valid, width, height),
+            std::invalid_argument);
+        EXPECT_THROW(
+            AnalyzeSkinnedMeshCaptures(pixels, *invalid_pixels, valid, valid, width, height),
+            std::invalid_argument);
+    }
+    for (const int extent : {0, -1, 4097, std::numeric_limits<int>::max()}) {
+        EXPECT_THROW(AnalyzeSkinnedMeshCaptures(pixels, pixels, valid, valid, extent, height),
+                     std::invalid_argument);
     }
 }
 

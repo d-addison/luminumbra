@@ -16,6 +16,9 @@ import sys
 import numpy as np
 from PIL import Image
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import frame_defects  # noqa: E402  (single-frame detectors, issue #1873)
+
 T = {
     # Issue #1517: native setting/rising passages give -5/+2 ratios 0.16--0.39.
     "twilight_ratio_min": 0.40,
@@ -40,6 +43,12 @@ NATIVE_CHECKS = ("twilight_cliff", "clear_moon_night_underexposed", "weather_chu
                  "water_above_horizon", "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
 HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
 HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS)
+# Offline pixel detectors (tools/frame_defects.py, issue #1873): the wedge and speck
+# detectors mirror the native checks so frames without a verdict.json are still judged;
+# the streak, fog-wedge and canopy-shadow detectors have no native twin.
+HARD_FLAGS.update(frame_defects.FLAGS)
+# render_settings.weather_type values (WeatherType in RenderFrameTypes.h)
+WEATHER_NAMES = {0: "none", 1: "rain", 2: "snow", 3: "fog", 4: "storm"}
 # --strict also rejects a native check that is not a pass (unmeasured, unjudged, missing
 # or unknown status) and any top-level verdict other than "pass".
 HARD_FLAGS.update("NATIVE_UNMEASURED_" + identifier.upper() for identifier in NATIVE_CHECKS)
@@ -253,6 +262,23 @@ def analyze_frame(a, manifest):
                   and out["storm_intensity"] == 0 and out["rain_intensity"] == 0)
     out["flags"] = (["CLEAR_MOON_NIGHT_UNDEREXPOSED"]
                     if clear_moon and out["mean_luma"] < T["night_luma_min"] else [])
+    # Offline twins of the native frame checks plus the streak/shadow detectors. Snow draws
+    # rain-style streaks only when rain_intensity is 0, so "snow" is passed only then.
+    precipitation = out["rain_intensity"] > 0 or out["storm_intensity"] > 0
+    weather = WEATHER_NAMES.get(int(out["weather_type"]), "none")
+    if weather == "snow" and precipitation:
+        weather = "storm" if out["storm_intensity"] > 0 else "rain"
+    found = frame_defects.analyze_frame_defects(
+        a, weather=weather,
+        dry=out["weather_intensity"] <= 0 and not precipitation,  # native IsDry
+        sun_elevation=out["sun_elevation"])
+    out["flags"].extend(found["flags"])
+    wedge = found["metrics"]["edge_black_wedge"]
+    out["edge_black_bbox"] = wedge["bbox"]
+    specks = found["metrics"].get("bright_specks")
+    out["bright_speck_per_megapixel"] = specks["per_megapixel"] if specks else None
+    streaks = found["metrics"].get("snow_streaks")
+    out["snow_streaks_per_megapixel"] = streaks["per_megapixel"] if streaks else None
     return out
 
 

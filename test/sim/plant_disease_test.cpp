@@ -97,6 +97,64 @@ TEST(PlantDisease, SpreadsToNearbyLowResistanceNeighbour) {
     EXPECT_TRUE(became_infected) << "a close zero-resistance plant must catch the blight";
 }
 
+TEST(PlantDisease, ColocatedDistinctSourceContributesPressure) {
+    namespace F = luminumbra::foliage;
+    namespace W = Luminumbra::world;
+    for (const bool regional : {false, true}) {
+        for (const bool stable_identity : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << regional << " " << stable_identity);
+            entt::registry registry;
+            const auto source = spawnPlant(registry, 8, 8, DState::Infected, 800);
+            const auto recipient = spawnPlant(registry, 8, 8);
+            registry.emplace<Comp::SimulationIdentityComponent>(source, std::uint64_t{1});
+            registry.emplace<Comp::SimulationIdentityComponent>(recipient, std::uint64_t{2});
+            const std::array due{W::RegionKey{0, 0}};
+            const std::map<W::RegionKey, std::uint32_t> windows{{due[0], 3}};
+            const W::RegionConsumerGate gate(registry, due, W::RegionElapsedTicks(windows));
+            if (regional) {
+                if (stable_identity) {
+                    F::RunPlantDiseaseRegional<true>(registry, 3, gate);
+                } else {
+                    F::RunPlantDiseaseRegional(registry, 3, gate);
+                }
+            } else if (stable_identity) {
+                F::RunPlantDiseaseOnTick<true>(registry, 1);
+            } else {
+                F::RunPlantDiseaseOnTick(registry, 1);
+            }
+            EXPECT_EQ(registry.get<Comp::PlantHealthComponent>(recipient).infection,
+                      F::kDiseaseBasePressure * (regional ? 3u : 1u));
+            EXPECT_TRUE(
+                isState(registry, recipient, regional ? DState::Infected : DState::Healthy));
+        }
+    }
+}
+
+TEST(PlantDisease, IsolatedInfectedPlantOnlyDecays) {
+    namespace F = luminumbra::foliage;
+    for (const bool regional : {false, true}) {
+        for (const bool stable_identity : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << regional << " " << stable_identity);
+            entt::registry registry;
+            const auto source = spawnPlant(registry, 8, 8, DState::Infected, 800);
+            registry.emplace<Comp::SimulationIdentityComponent>(source, std::uint64_t{1});
+            if (regional) {
+                if (stable_identity) {
+                    F::RunPlantDiseaseRegional<true>(registry, 1, {});
+                } else {
+                    F::RunPlantDiseaseRegional(registry, 1, {});
+                }
+            } else if (stable_identity) {
+                F::RunPlantDiseaseOnTick<true>(registry, 1);
+            } else {
+                F::RunPlantDiseaseOnTick(registry, 1);
+            }
+            EXPECT_EQ(registry.get<Comp::PlantHealthComponent>(source).infection,
+                      800u - F::kInfectionDecayPerTick);
+        }
+    }
+}
+
 // A HIGH-resistance (tended) neighbour resists: its admitted pressure is near zero,
 // so it never crosses the infection threshold.
 TEST(PlantDisease, HighResistanceNeighbourResists) {

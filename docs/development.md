@@ -6,7 +6,11 @@ The required tools are CMake 3.20 or newer, Ninja, Git, Python 3.10 or newer,
 and a C++20 compiler. Python is required during configuration even with
 `BUILD_TESTING=OFF` to verify and materialize the Jolt startup overlay. This
 minimum follows the existing local-check Python policy; the overlay helper uses
-`Path.is_relative_to`, available since Python 3.9. The first configure downloads
+`Path.is_relative_to`, available since Python 3.9. CI runs a newer interpreter,
+so `tools/ci/check_python_floor.py` reads this floor and refuses unguarded newer
+standard-library APIs and syntax in `tools/` and `test/` (guard with
+`sys.version_info`, `hasattr`, `try`/`except ImportError` or `unittest.skipUnless`).
+The first configure downloads
 pinned dependencies. Subsequent configuration can reuse
 the populated dependency sources without probing upstream repositories.
 
@@ -53,8 +57,12 @@ The inner configure installs the outer compiler metadata before enabling C++
 and reuses its binary-inspection tools, avoiding repeated compiler and tool discovery.
 The fixture checks generated input files, configuration-specific stamps, and
 staged DLL hashes, then deletes a scanned transitive DLL and rebuilds only the
-application to require repair without relinking. Both Windows CI lanes run these
-labels in their full test suite and provide the compiler and Ninja.
+application to require repair without relinking. The driver prints each step's
+wall seconds (`networking-runtime-step:`) and the per-phase totals
+(`networking-runtime-phases:`); a passing run keeps them in the test's JUnit
+output, so UCRT64 runs show how the time splits between configure and build.
+Both Windows CI lanes run these labels in their full test suite and provide the
+compiler and Ninja.
 UCRT64 speed qualification remains pending: the timeout stays at 90 seconds until
 configure, build and the complete test fit a 30-second deadline over 20 consecutive runs.
 
@@ -522,6 +530,12 @@ numpy, Pillow and jsonschema and runs `ci_paths.py python-tests` when
 `needs_cpp=false` or `needs_python` is true or missing. This retains standalone
 coverage for documentation-only, mixed Python/native and full push/manual runs.
 The GCC shards retain their 60-minute timeouts and run no standalone Python plan.
+`ci_paths.py python-tests` exports `LUMINUMBRA_TEST_TIMEOUT_SCALE=10` (an explicit
+value wins), which multiplies the child-process deadline of
+`tools/ci/test_check_acceptance_matrix.py` from 12 s to 120 s, capped at 600 s, so
+host load alone cannot fail it. `tools/ci/test_load_sensitive_tests.py` stalls that
+test's child past the nominal deadline to prove it, and the RmlUi containment check
+polls for the exit with a bound instead of reading the process state once.
 
 When `needs_cpp=false`, the GCC producer skips native dependencies, compiler
 caches, configure/build/CTest, native qualification, packaging and native artifacts.

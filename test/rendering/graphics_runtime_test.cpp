@@ -573,6 +573,34 @@ TEST_F(GraphicsRuntime, SessionOverridesWinAcrossLivePresetChangesWithoutMutatin
     EXPECT_EQ(pipeline.volumetric_quality(), 0);
 }
 
+TEST_F(GraphicsRuntime, ScenarioCapturePinKeepsNativeScaleAgainstEverySubUnitScaleSource) {
+    auto config = SystemConfig::Defaults();
+    config.user().graphics.overrides["render_scale"] = .67;
+    // Without the pin each source would select a sub-1.0 internal extent, which the scenario
+    // sky mask refuses because its depth no longer lines up with the output pixels.
+    for (const bool pinned : {false, true}) {
+        const auto session =
+            Luminumbra::Client::GraphicsSessionOverrides("performance", .5f, std::nullopt, pinned);
+        ResolvedGraphics resolved;
+        std::string error_text;
+        ASSERT_TRUE(ResolveGraphics(config.user().graphics, session, resolved, error_text));
+        RenderPipeline pipeline;
+        ASSERT_TRUE(pipeline.apply_graphics(resolved));
+        EXPECT_FLOAT_EQ(pipeline.render_scale(), pinned ? 1.0f : .5f);
+    }
+    config.user().graphics.overrides["render_scale"] = .5;
+    ResolvedGraphics saved_only;
+    std::string error_text;
+    ASSERT_TRUE(ResolveGraphics(
+        config.user().graphics,
+        Luminumbra::Client::GraphicsSessionOverrides("", std::nullopt, std::nullopt, true),
+        saved_only,
+        error_text));
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.apply_graphics(saved_only));
+    EXPECT_FLOAT_EQ(pipeline.render_scale(), 1.0f);
+}
+
 TEST_F(GraphicsRuntime, RuntimeApplicationCannotChangeSimulationOrSessionIdentity) {
     const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
                       "data/common/systems.json";

@@ -205,7 +205,7 @@ jobs:
           $actual = (Get-FileHash -Algorithm SHA256 -Path $pending).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "jq sha256 mismatch: expected $expected, got $actual" }
           Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
-          & (Join-Path $jqRoot 'jq.exe') --version
+          & "$jqRoot\jq.exe" --version
           $jqRoot >> $env:GITHUB_PATH
       # Routine shard 2 carries the standalone contracts; captures use the companion job.
       - name: Run standalone Python contracts (including CTest-registered suites)
@@ -409,8 +409,14 @@ jobs:
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.ccache-stage.outcome == 'success') }}
         continue-on-error: true
         shell: pwsh
+        run: ccache -s -v
+      # Its own single-command step, so the workflow-trust checker can prove the
+      # executable is setup-python's interpreter.
+      - name: Summarize compiler cache statistics
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) && steps.ccache-stage.outcome == 'success') }}
+        continue-on-error: true
+        shell: pwsh
         run: |
-          ccache -s -v
           & "${{ steps.python.outputs.python-path }}" -I -B tools/ci/ccache_report.py report --label "Windows / MSVC shard ${{ matrix.shard }}"
       - name: Clean compiler cache on disk
         if: ${{ matrix.shard == 1 && always() && !(github.event_name == 'workflow_dispatch' && inputs.qualification_capture) }}
@@ -567,7 +573,7 @@ jobs:
           $actual = (Get-FileHash -Algorithm SHA256 -Path $pending).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "jq sha256 mismatch: expected $expected, got $actual" }
           Move-Item -Force -Path $pending -Destination (Join-Path $jqRoot 'jq.exe')
-          & (Join-Path $jqRoot 'jq.exe') --version
+          & "$jqRoot\jq.exe" --version
           $jqRoot >> $env:GITHUB_PATH
       - name: Run standalone Python contracts (including CTest-registered suites)
         id: python-contracts

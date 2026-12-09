@@ -10,6 +10,8 @@ produced separately by vision passes and merged by `combine` below.
 Usage:
   python tools/visual_critique.py analyze <sweep_dir> [--strict]   # objective only
   python tools/visual_critique.py combine <sweep_dir> <ai.json>    # merge AI critique
+  python tools/visual_critique.py scene <image> [--config scene.json] [--weather W]
+         [--time-of-day T] [--json OUT] [--strict]       # one --scene-config capture
 
   --strict : exit non-zero if ANY objective defect flag is raised. This is the
              mode the WorldVisualSweep validator gate runs. Per the
@@ -26,6 +28,9 @@ they are an INDEPENDENT check on the engine counters and on the rendered look.
 import sys, os, json, math
 import numpy as np
 from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import frame_defects  # noqa: E402  (single-frame detectors, issue #1873)
 
 # --- objective thresholds -----------------------------------------------------
 # Every threshold is pinned by a fixture in tools/test_visual_critique.py. Do
@@ -104,6 +109,9 @@ HARD_FLAGS = {
     "SKY_VERTICAL_SEAM",
     "DUSK_DOME_NO_BLUE",
 }
+# Issue #1873 single-frame detectors (tools/frame_defects.py). The last three thresholds
+# are provisional until a native recapture confirms them (see that module's docstring).
+HARD_FLAGS.update(frame_defects.FLAGS)
 
 # Visual-FIDELITY-FLOOR flags (owner principle: minimum realistic fidelity at the
 # Battlefield 4/ / Frostbite level — don't ship flat/low-fi visuals). Distinct
@@ -466,6 +474,16 @@ def analyze_array(a, m):
         anis = float(gy / (gx + 1e-6))
         metrics["rain_vh_anisotropy"] = anis
 
+    # --- single-frame defect detectors (issue #1873): edge wedge, floating dots, dusk fog
+    # wedge, orange canopy shadows. The sweep has no snow cells; snow streaks run via `scene`.
+    sweep_tod = frame_defects.SWEEP_TIME_OF_DAY.get(tod)
+    sun_elevation = (frame_defects.sun_elevation_from_time_of_day(sweep_tod)
+                     if sweep_tod is not None and tod != "night" else None)
+    found = frame_defects.analyze_frame_defects(
+        a, weather=("storm" if storm else m.get("weather")), sun_elevation=sun_elevation)
+    metrics["frame_defects"] = found["metrics"]
+    flags.extend(found["flags"])
+
     return {"file": (os.path.basename(m["file"]) if m.get("file") else None),
             "label": {k: m.get(k) for k in
             ("season","tod","angle","weather","feature")}, "metrics": metrics,
@@ -535,6 +553,57 @@ def combine(sweep_dir, ai_json):
                          "objective_flags": c["flags"], "ai_notes": ai_notes})
     return {"objective": obj, "ai": ai, "high_confidence": high}
 
+def analyze_scene(image_path, config=None, weather=None, time_of_day=None):
+    """Single-frame critique of one --scene-config capture (scene.ppm/png).
+
+    `config` is the scene.json the capture was made from ({"time_of_day": t,
+    "weather": {"type": "snow", "intensity": 0.8}}); explicit weather/time_of_day
+    override it. Runs the issue #1873 single-frame detectors with the scene's
+    weather (snow streaks need weather "snow"; floating dots need dry weather) and
+    the sun elevation implied by the time of day. Returns {file, weather,
+    time_of_day, sun_elevation, flags, metrics}."""
+    if config:
+        with open(config, encoding="utf-8") as source:
+            conf = json.load(source)
+        if weather is None:
+            raw = conf.get("weather")
+            weather = raw.get("type") if isinstance(raw, dict) else raw
+        if time_of_day is None:
+            time_of_day = conf.get("time_of_day")
+    if weather in ("none", "clear", ""):
+        weather = None
+    sun_elevation = (frame_defects.sun_elevation_from_time_of_day(float(time_of_day))
+                     if time_of_day is not None else None)
+    found = frame_defects.analyze_frame_defects(load(image_path), weather=weather,
+                                                sun_elevation=sun_elevation)
+    return {"file": os.path.basename(image_path), "weather": weather,
+            "time_of_day": time_of_day, "sun_elevation": sun_elevation,
+            "flags": found["flags"], "metrics": found["metrics"]}
+
+def _scene_main(args, strict):
+    import argparse
+    parser = argparse.ArgumentParser(prog="visual_critique.py scene")
+    parser.add_argument("image")
+    parser.add_argument("--config")
+    parser.add_argument("--weather")
+    parser.add_argument("--time-of-day", type=float)
+    parser.add_argument("--json")
+    opts = parser.parse_args(args)
+    try:
+        rep = analyze_scene(opts.image, opts.config, opts.weather, opts.time_of_day)
+    except (OSError, ValueError) as error:
+        print(f"scene critique error: {error}", file=sys.stderr)
+        sys.exit(2)
+    if opts.json:
+        with open(opts.json, "w", encoding="utf-8") as out:
+            json.dump(rep, out, indent=1)
+    print(f"scene {rep['file']} weather={rep['weather']} sun_elevation={rep['sun_elevation']}: "
+          + (", ".join(rep["flags"]) or "no defect flags"))
+    if strict and set(rep["flags"]) & (HARD_FLAGS | FIDELITY_FLAGS):
+        print("GATE FAIL (--strict): " + ", ".join(rep["flags"]), file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+
 def _strict_exit(rep):
     """Exit 1 for missing captures, empty sweeps or blocking objective flags.
     Blocking = DEFECT flags (broken renders) + FIDELITY flags (sub-threshold visuals)."""
@@ -563,7 +632,9 @@ if __name__ == "__main__":
     strict = "--strict" in args
     args = [a for a in args if a != "--strict"]
     cmd = args[0] if args else "analyze"
-    if cmd == "combine":
+    if cmd == "scene":
+        _scene_main(args[1:], strict)
+    elif cmd == "combine":
         sd = args[1]
         ai_json = args[2] if len(args) > 2 else None
         rep = combine(sd, ai_json)

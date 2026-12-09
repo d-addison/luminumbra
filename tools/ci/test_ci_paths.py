@@ -79,6 +79,53 @@ class PathGateTests(unittest.TestCase):
             self.assertNotIn(paths, commands)
             self.assertIn(("tools/timelapse.py", "--selftest"), commands)
 
+    def test_frame_defect_detectors_are_registered(self):
+        suite = "tools/test_frame_defects.py"
+        self.assertEqual(gate.PYTHON_SELF_CHECKS["tools/frame_defects.py"], (suite,))
+        self.assertEqual(gate.PYTHON_SELF_CHECKS[suite], (suite,))
+        self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        for source in ("tools/frame_defects.py", suite):
+            self.assertTrue(gate.needs_python(source))
+        test_cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME FrameDefectDetectors', test_cmake)
+        self.assertIn('${CMAKE_SOURCE_DIR}/' + suite, test_cmake)
+
+    def test_every_tracked_python_test_file_has_a_runner(self):
+        # A test_*.py that no runner names never runs, so it passes silently forever.
+        # Each file must be a python-tests command, a CMake or workflow reference, or
+        # sit directly in a directory a workflow runs with unittest discover -s.
+        listed = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True)
+        if listed.returncode != 0:
+            self.skipTest("git ls-files is unavailable outside a checkout")
+        tracked = [path for path in listed.stdout.decode("utf-8").split("\0") if path]
+        tests = [path for path in tracked
+                 if path.endswith(".py") and Path(path).name.startswith("test_")]
+        self.assertGreater(len(tests), 100)
+        commands = {command[0] for command in gate.python_test_commands(ROOT)}
+        references = []
+        discovered = set()
+        for path in tracked:
+            name = Path(path).name
+            if not (name == "CMakeLists.txt" or name.endswith(".cmake")
+                    or path.startswith(".github/workflows/")):
+                continue
+            text = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+            base = Path(path).parent.as_posix()
+            references.append((base if base != "." else "", text))
+            if path.startswith(".github/workflows/"):
+                discovered.update(re.findall(r"unittest discover -s ([\w./-]+)", text))
+        unrun = []
+        for test in tests:
+            if test in commands or Path(test).parent.as_posix() in discovered:
+                continue
+            if any(test in text or (base and test.startswith(base + "/")
+                                    and test[len(base) + 1:] in text)
+                   for base, text in references):
+                continue
+            unrun.append(test)
+        self.assertEqual(unrun, [], "register these in PYTHON_TESTS, CMake or a workflow")
+
     def test_deferred_evidence_is_registered_in_every_python_entrypoint(self):
         path = "tools/perf/test_capture_deferred_stack.py"
         self.assertEqual(gate.python_test_commands(ROOT).count((path,)), 1)
@@ -474,9 +521,36 @@ class PathGateTests(unittest.TestCase):
             expected = gate._python_test_argv(commands[0])
             if os.name == "posix":
                 self.assertEqual(expected, [sys.executable, "-B", "tools/ci/test_check_docs.py"])
-            run.assert_called_once_with(expected, cwd=ROOT)
+            run.assert_called_once_with(expected, cwd=ROOT, env=gate.python_test_environment())
             run.return_value.returncode = 1
             self.assertEqual(gate.main(), 1)
+
+    def test_python_runner_scales_child_deadlines_for_loaded_hosts(self):
+        name = gate.PYTHON_TEST_TIMEOUT_SCALE_VARIABLE
+        with patch.dict(os.environ, clear=False):
+            os.environ.pop(name, None)
+            self.assertEqual(gate.python_test_environment()[name], gate.PYTHON_TEST_TIMEOUT_SCALE)
+            os.environ[name] = "3"
+            self.assertEqual(gate.python_test_environment()[name], "3")
+        with self.subTest(jobs=1), patch.object(gate.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertEqual(gate.run_python_tests(ROOT, [("tools/ci/test_check_docs.py",)], 1), 0)
+            self.assertEqual(run.call_args.kwargs["env"], gate.python_test_environment())
+        # The concurrent lane starts children with Popen. Run a real no-op script and check its environment.
+        real_popen = gate.subprocess.Popen
+        environments = []
+
+        def spy(*args, **kwargs):
+            environments.append(kwargs.get("env"))
+            return real_popen(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "noop_test.py"
+            script.write_text("pass\n", encoding="utf-8")
+            with self.subTest(jobs=4), patch.object(gate.subprocess, "Popen", side_effect=spy), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.run_python_tests(ROOT, [(str(script),)], 4), 0)
+        self.assertEqual(environments, [gate.python_test_environment()])
 
     def test_runtime_and_qualification_contracts_are_in_standalone_plan(self):
         commands = gate.python_test_commands(ROOT)
