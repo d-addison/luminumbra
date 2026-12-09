@@ -17,6 +17,9 @@ from luminumbra_author.meshgen_worker import run_simulated, command, finisher_en
 from luminumbra_author.process import run_owned, ProcessTree
 from luminumbra_author import meshgen_worker
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 # Each fixture has one writer at a time. Readers wait for child exit or READY,
 # so no destination is held open during replacement, including on Windows.
@@ -87,12 +90,12 @@ class WorkerSupervision(unittest.TestCase):
 
     def test_crash_missing_readiness_bounded_stdout_stderr_and_stdin(self):
         def script(code): return [sys.executable, '-I', '-S', '-B', '-c', code]
-        self.refusal('worker.readiness', lambda: run_owned(script('import sys; sys.stdin.buffer.readline(); sys.exit(7)'), b'{}\n', timeout=5))
+        self.refusal('worker.readiness', lambda: run_owned(script('import sys; sys.stdin.buffer.readline(); sys.exit(7)'), b'{}\n', timeout=HANG_GUARD_SECONDS))
         self.refusal('worker.failed', lambda: self.simulate(mode='crash'))
-        self.refusal('worker.limit', lambda: run_owned(script('import sys; sys.stdin.buffer.readline(); print("READY",flush=True); sys.stdout.buffer.write(b"x"*1048577)'), b'{}\n', timeout=5))
-        result = run_owned(script('import sys; sys.stdin.buffer.readline(); print("READY",flush=True); sys.stderr.buffer.write(b"x"*70000)'), b'{}\n', timeout=5)
+        self.refusal('worker.limit', lambda: run_owned(script('import sys; sys.stdin.buffer.readline(); print("READY",flush=True); sys.stdout.buffer.write(b"x"*1048577)'), b'{}\n', timeout=HANG_GUARD_SECONDS))
+        result = run_owned(script('import sys; sys.stdin.buffer.readline(); print("READY",flush=True); sys.stderr.buffer.write(b"x"*70000)'), b'{}\n', timeout=HANG_GUARD_SECONDS)
         self.assertEqual(len(result['log']), 65536); self.assertTrue(result['log_truncated'])
-        self.refusal('worker.limit', lambda: run_owned(script('pass'), b'x'*65537, timeout=5))
+        self.refusal('worker.limit', lambda: run_owned(script('pass'), b'x'*65537, timeout=HANG_GUARD_SECONDS))
 
     def test_blocked_stdin_writer_is_bounded_and_reaped(self):
         import luminumbra_author.process as owner
@@ -134,7 +137,7 @@ class WorkerSupervision(unittest.TestCase):
             with self.subTest(marker=marker), patch.object(owner.subprocess, 'Popen', side_effect=spawn):
                 source = ('import sys; sys.stdin.buffer.readline(); '
                           f'sys.stdout.buffer.write({marker+payload!r}); sys.stdout.buffer.flush()')
-                call = lambda: run_owned([sys.executable, '-I', '-S', '-B', '-c', source], b'{}\n', timeout=5)
+                call = lambda: run_owned([sys.executable, '-I', '-S', '-B', '-c', source], b'{}\n', timeout=HANG_GUARD_SECONDS)
                 if marker in (b'READY\n', b'READY\r\n'):
                     self.assertEqual(call()['stdout'], payload)
                 else:
@@ -172,13 +175,13 @@ class WorkerSupervision(unittest.TestCase):
             ready = queue.Queue(maxsize=1)
             thread = threading.Thread(target=lambda: ready.put(process.stdout.readline(64)), daemon=True); thread.start()
             process.stdin.write(canonical(request)+b'\n'); process.stdin.flush()
-            self.assertEqual(ready.get(timeout=5), b'READY\n')
+            self.assertEqual(ready.get(timeout=HANG_GUARD_SECONDS), b'READY\n')
             path = self.config.with_suffix('.worker.pids')
             import json
             # READY follows replace and closure of every publication handle.
             owned = [process.pid, *json.loads(path.read_text(encoding="utf-8"))]
             process.stdin.close()
-            process.wait(timeout=5)
+            process.wait(timeout=HANG_GUARD_SECONDS)
             for pid in owned:
                 if os.name == 'posix':
                     self.assertFalse((Path('/proc')/str(pid)).exists(), 'Owned process remains, including zombie state')
@@ -190,14 +193,14 @@ class WorkerSupervision(unittest.TestCase):
             # Register all releases before any operation that can fail. Reap
             # within the existing process-wait budget, then join before closing
             # buffered pipes (close can otherwise wait on the reader's lock).
-            until = time.monotonic()+5
+            until = time.monotonic()+HANG_GUARD_SECONDS
             with ExitStack() as cleanup:
                 if os.name == 'nt': cleanup.callback(process._handle.Close)
                 for stream in (process.stdin, process.stdout, process.stderr):
                     cleanup.callback(stream.close)
                 if thread:
                     def join():
-                        thread.join(timeout=1)
+                        thread.join(timeout=HANG_GUARD_SECONDS)
                         self.assertFalse(thread.is_alive())
                     cleanup.callback(join)
                 if tree:
@@ -263,7 +266,7 @@ class WorkerSupervision(unittest.TestCase):
                   'from luminumbra_author.meshgen_worker import run_simulated; '
                   'print(run_simulated(sys.argv[2],sys.argv[3],sys.argv[4])["simulated"])')
         result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', source, str(app), str(self.config),
-                                 self.resolved.stored_sha256, self.resolved.config_digest], capture_output=True, text=True, timeout=10)
+                                 self.resolved.stored_sha256, self.resolved.config_digest], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertEqual(result.stdout.strip(), 'True')
         workflow = (service.parents[3]/'.github/workflows/blender-authoring.yml').read_text(encoding="utf-8")
@@ -278,7 +281,7 @@ class WorkerSupervision(unittest.TestCase):
             process = popen(*args, **kwargs); spawned.append(process); return process
         with patch.object(owner.subprocess, 'Popen', side_effect=capture), patch.object(owner, 'ProcessTree', side_effect=OSError('unavailable')):
             self.refusal('worker.unavailable', lambda: run_owned([sys.executable, '-I', '-S', '-B', '-c',
-                'import sys; sys.stdin.buffer.readline()'], b'{}\n', timeout=5))
+                'import sys; sys.stdin.buffer.readline()'], b'{}\n', timeout=HANG_GUARD_SECONDS))
         self.assertEqual(len(spawned), 1)
         self.assertIsNotNone(spawned[0].returncode)
         for stream in (spawned[0].stdin, spawned[0].stdout, spawned[0].stderr): self.assertTrue(stream.closed)
@@ -336,7 +339,7 @@ class WorkerSupervision(unittest.TestCase):
                         def __getattr__(self, name): return getattr(self.stream, name)
                         def delay(self):
                             entered.set()
-                            if not gate.wait(5): raise OSError('test gate did not open')
+                            if not gate.wait(HANG_GUARD_SECONDS): raise OSError('test gate did not open')
                             if outcome == 'failure': raise OSError('late I/O failure')
                         def read(self, size):
                             # Drain the kernel pipe so the child can exit, then
@@ -397,25 +400,25 @@ class WorkerSupervision(unittest.TestCase):
             ready = queue.Queue(maxsize=1)
             reader = threading.Thread(target=lambda: ready.put(unrelated.stdout.readline()), daemon=True)
             reader.start()
-            self.assertEqual(ready.get(timeout=5), b'READY\n')
+            self.assertEqual(ready.get(timeout=HANG_GUARD_SECONDS), b'READY\n')
             self.simulate()
             self.assertEqual(state(), before); self.assertIsNone(unrelated.poll())
             result = run_owned([sys.executable, '-I', '-S', '-B', '-c',
-                "import sys; sys.stdin.buffer.readline(); print('READY',flush=True); print('real')"], b'{}\n', timeout=5)
+                "import sys; sys.stdin.buffer.readline(); print('READY',flush=True); print('real')"], b'{}\n', timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result['stdout'], b'real\n')
             self.assertEqual(state(), before); self.assertIsNone(unrelated.poll())
             unrelated.stdin.close()
-            self.assertEqual(unrelated.wait(timeout=5), 0)
+            self.assertEqual(unrelated.wait(timeout=HANG_GUARD_SECONDS), 0)
             self.assertEqual(unrelated.stdout.read(), b'DONE\n')
         finally:
             with ExitStack() as cleanup:
                 for stream in (unrelated.stdin, unrelated.stdout, unrelated.stderr): cleanup.callback(stream.close)
                 if reader is not None and reader.ident is not None:
                     def join():
-                        reader.join(timeout=1)
+                        reader.join(timeout=HANG_GUARD_SECONDS)
                         self.assertFalse(reader.is_alive())
                     cleanup.callback(join)
-                cleanup.callback(unrelated.wait, timeout=5)
+                cleanup.callback(unrelated.wait, timeout=HANG_GUARD_SECONDS)
                 if unrelated.poll() is None: unrelated.kill()
 
     def test_windows_job_accounting_uses_injected_absolute_deadline_and_disallows_breakaway(self):
@@ -615,15 +618,15 @@ class WorkerSupervision(unittest.TestCase):
             os.write(write_fd, b'S')
             ready = queue.Queue(maxsize=1)
             reader = threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True); reader.start()
-            self.assertEqual(ready.get(timeout=3), b'READY\n')
+            self.assertEqual(ready.get(timeout=HANG_GUARD_SECONDS), b'READY\n')
             owned = [process.pid, *json.loads(path.read_text(encoding="utf-8"))]
             self.assertEqual(len(owned), 4)
             tree.stop()  # Exactly EOF on the owner's dedicated control pipe.
-            process.wait(timeout=3)
+            process.wait(timeout=HANG_GUARD_SECONDS)
             for pid in owned:
                 self.assertFalse((Path('/proc')/str(pid)).exists(), f'PID {pid}, including zombies, survived owner EOF')
                 with self.assertRaises(ProcessLookupError): os.kill(pid, 0)
-            reader.join(timeout=1)
+            reader.join(timeout=HANG_GUARD_SECONDS)
             self.assertFalse(reader.is_alive())
         finally:
             with ExitStack() as cleanup:
@@ -633,7 +636,7 @@ class WorkerSupervision(unittest.TestCase):
                     cleanup.callback(process.stdout.close)
                     if reader is not None:
                         def join():
-                            reader.join(timeout=1)
+                            reader.join(timeout=HANG_GUARD_SECONDS)
                             self.assertFalse(reader.is_alive())
                         cleanup.callback(join)
                 if tree is not None:
@@ -641,6 +644,6 @@ class WorkerSupervision(unittest.TestCase):
                 else:
                     cleanup.callback(os.close, write_fd)
                 if process is not None:
-                    cleanup.callback(process.wait, timeout=3)
+                    cleanup.callback(process.wait, timeout=HANG_GUARD_SECONDS)
                 if tree is not None: tree.stop()
                 elif process is not None and process.poll() is None: process.kill()

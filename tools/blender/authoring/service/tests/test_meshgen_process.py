@@ -15,6 +15,9 @@ from luminumbra_author import process as owner
 from luminumbra_author.meshgen_jobs import process_start
 from luminumbra_author.contracts import Refusal
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 def stat_bytes(pid, parent, start, comm=b'worker', state=b'S'):
     # Fields 3..22: state, ppid, seventeen intervening numbers, starttime.
@@ -160,7 +163,7 @@ class WorkerCompletion(unittest.TestCase):
                             data = super().read(size)
                             if not data and self.inherited:
                                 self.waiting.set()
-                                if not released.wait(2): raise OSError('Descendant still holds pipe')
+                                if not released.wait(HANG_GUARD_SECONDS): raise OSError('Descendant still holds pipe')
                             return data
 
                     process = Mock(returncode=0)
@@ -168,7 +171,7 @@ class WorkerCompletion(unittest.TestCase):
                     process.stdout = Pipe(b'READY\r\nresponse\x00\xff', held in ('stdout', 'both'))
                     process.stderr = Pipe(b'diagnostic\r\n', held in ('stderr', 'both'))
                     def poll():
-                        for event in waiting: self.assertTrue(event.wait(1), 'Reader did not reach inherited pipe')
+                        for event in waiting: self.assertTrue(event.wait(HANG_GUARD_SECONDS), 'Reader did not reach inherited pipe')
                         return 0
                     process.poll.side_effect = poll
                     tree = Mock()
@@ -346,7 +349,7 @@ class LinuxSupervisorStartup(unittest.TestCase):
                     os.write(write_fd, b'S'); os.close(write_fd)
                     try:
                         with self.assertRaises(OSError) as caught:
-                            owner._linux_supervisor(command, read_fd, time.monotonic()+5)
+                            owner._linux_supervisor(command, read_fd, time.monotonic()+HANG_GUARD_SECONDS)
                         self.assertIs(caught.exception, failure)
                         self.assertEqual(len(workers), 1)
                         self.assertIn(workers[0].returncode, (-signal.SIGKILL, 1))
@@ -355,7 +358,7 @@ class LinuxSupervisorStartup(unittest.TestCase):
                     finally:
                         for worker in workers:
                             if worker.poll() is None: worker.kill()
-                            worker.wait(timeout=5)
+                            worker.wait(timeout=HANG_GUARD_SECONDS)
 
 
 class LinuxProcessOwnership(unittest.TestCase):
