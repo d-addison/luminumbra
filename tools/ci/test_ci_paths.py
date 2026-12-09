@@ -634,9 +634,8 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                          "Run standalone Python contracts (including CTest-registered suites)"):
                 condition = body.split(f"      - name: {step}\n", 1)[1].splitlines()[0].strip()
                 expression = condition.removeprefix("if: ${{ ").removesuffix(" }}")
-                # Windows retains the standalone suite on shard-0 qualification.
+                # Routine MSVC runs contracts on shard 2; qualification uses its companion.
                 shard_bound = job == "windows-msvc" and step.startswith("Run standalone")
-                excluded_shard = 1
                 for shard in (0, 1, 2):
                     for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
                         expected = cpp == "false" or python != "false"
@@ -645,13 +644,18 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                         ).replace("matrix.shard", repr(shard)).replace("||", "or").replace("&&", "and")
                         with self.subTest(job=job, step=step, shard=shard, cpp=cpp, python=python):
                             self.assertEqual(eval(actual, {"__builtins__": {}}),
-                                             expected and (shard != excluded_shard or not shard_bound))
+                                             expected and (shard == 2 or not shard_bound))
             self.assertIn("tools/ci/ci_paths.py python-tests", body)
             if job == "python-contracts":
                 continue
             self.assertIn("route: ${{ steps.route.outputs.route }}", body)
             self.assertIn('echo "$message" >> "$GITHUB_STEP_SUMMARY"', body)
             self.assertIn("native build skipped by Classify changed paths", body)
+        companion = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc-python-contracts:\n", 1)[1])[0]
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.qualification_capture", companion)
+        self.assertIn("python -B tools/ci/ci_paths.py python-tests", companion)
+        self.assertNotIn("continue-on-error", companion)
+        self.assertNotRegex(companion, r"\bcmake\b|\bctest\b|matrix\.shard")
 
     def test_windows_python_contract_failure_keeps_native_results_and_fails_the_job(self):
         workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")

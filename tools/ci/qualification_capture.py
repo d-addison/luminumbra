@@ -327,6 +327,18 @@ def verify_producer(document):
             break
     else:
         raise ValueError("producer job pagination did not terminate")
+    if document["lane"] == "windows-msvc":
+        # The native producer can finish before its independent contracts job.
+        # Accept evidence only after both finish in this exact run and attempt.
+        companions = [job for job in jobs if job.get("name") ==
+                      "build / Windows / MSVC Python contracts qualification"]
+        require(len(companions) == 1, "MSVC Python contracts companion missing or ambiguous")
+        companion = companions[0]
+        require(type(companion.get("run_id")) is int and companion["run_id"] == document["run_id"]
+                and type(companion.get("run_attempt")) is int and companion["run_attempt"] == document["run_attempt"],
+                "MSVC Python contracts companion run/attempt differs")
+        require(companion.get("status") == "completed" and companion.get("conclusion") == "success",
+                "MSVC Python contracts companion not successful")
     matches = [job for job in jobs if job["name"] == document["job_name"]]
     # Native qualification remains a single full producer with the original
     # binary-bound manifest. New runs also have a required-name aggregate.

@@ -1222,7 +1222,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         daily = (ROOT / ".github/workflows/windows-daily.yml").read_text(encoding="utf-8")
         reusable = self.workflows["windows-build.yml"]
         ci = jobs(self.workflows["ci.yml"])
-        moved = {"windows-msvc", "windows-ucrt64", "windows-msvc-result", "windows-ucrt64-result"}
+        moved = {"windows-msvc", "windows-msvc-python-contracts", "windows-ucrt64", "windows-msvc-result", "windows-ucrt64-result"}
         self.assertTrue(moved.isdisjoint(ci))
         for job in ci.values():
             self.assertTrue(moved.isdisjoint(re.findall(r"[\w-]+", value(job, "needs", 4) or "")))
@@ -1294,6 +1294,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                         ("github.event.pull_request.head.repo.full_name", head_repo),
                                         ("github.event.pull_request.draft", False),
                                         ("github.repository", "owner/repo"), ("github.event_name", event),
+                                        ("inputs.qualification_capture", True),
                                         ("github.ref", "refs/heads/devel"),
                                         ("needs.changes.outputs.head_sha", head_sha)):
                                     expression = expression.replace(key, repr(replacement))
@@ -1304,6 +1305,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                 expected = event != "pull_request" or (head_repo == "owner/repo" and "windows-proof" in labels)
                                 if job_id in ("windows-msvc", "windows-ucrt64"):
                                     expected = expected and classification == "success" and bool(head_sha)
+                                if job_id == "windows-msvc-python-contracts":
+                                    expected = expected and event == "workflow_dispatch" and classification == "success" and bool(head_sha)
                                 if job_id == "report" and event == "pull_request":
                                     expected = False
                                 with self.subTest(job=job_id, event=event, head=head_repo, labels=labels, classification=classification, head_sha=head_sha):
@@ -1420,6 +1423,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             self.assertIsNone(value(preflight, "if", 8))
             if job_id.endswith("-result"):
                 self.assertEqual(value(job, "shell", 8), "bash")
+            elif job_id == "windows-msvc-python-contracts":
+                self.assertIn("--lane host-msvc", preflight)
+                self.assertNotIn("CCACHE_", job)
+                self.assertNotIn("Stage software OpenGL", job)
             else:
                 self.assertIn("$env:LOCALAPPDATA", job)
                 self.assertEqual(value(job, "CCACHE_MAXSIZE", 6),
@@ -2011,7 +2018,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
-            "windows-msvc": "7cbade899fadf06a518464bed9ebde94ff931a0b8578fd112b22f23c6d3ca480",
+            "windows-msvc": "d3deb6113845014781f1df0849f9be50bded92fbbb30102ffc2a52374d72f459",
+            "windows-msvc-python-contracts": "1a66a66f9daa6cf0ffb1fc73848928bfdf69712f353a8bab13433ed8bef5b428",
             "windows-ucrt64": "f73b9b2b3467df64f57f589c09b337c1843a5a9a67aba62e706aed85e5212d54",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
@@ -3821,7 +3829,7 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
                         with self.assertRaises(ValueError):
                             shards.gate(*args)
 
-    def test_windows_standalone_contract_step_runs_once_on_shard_two_and_full_capture(self):
+    def test_windows_standalone_contract_step_runs_once_on_shard_two(self):
         ci = native_jobs(self.workflows)
         step = next(step for step in steps(ci["windows-msvc"])
                     if "name: Run standalone Python contracts" in step)
@@ -3839,9 +3847,63 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
                 condition = value(step, "if", 8).replace("matrix.shard", repr(shard)).replace(
                     "needs.changes.outputs.needs_cpp", repr(cpp)).replace("needs.changes.outputs.needs_python", repr(python))
                 with self.subTest(shard=shard, cpp=cpp, python=python):
-                    self.assertEqual(evaluate_condition(condition, {}), python != "false" and shard != 1)
+                    self.assertEqual(evaluate_condition(condition, {}), python != "false" and shard == 2)
         linux_step = next(step for step in steps(ci["python-contracts"]) if "name: Run standalone Python contracts" in step)
         self.assertEqual(value(linux_step, "run", 8), "python3 -B tools/ci/ci_paths.py python-tests")
+
+    def test_msvc_qualification_splits_native_and_python_under_unchanged_deadlines(self):
+        windows = jobs(self.workflows["windows-build.yml"])
+        native = windows["windows-msvc"]
+        companion = windows["windows-msvc-python-contracts"]
+        self.assertEqual(value(companion, "name", 4), "Windows / MSVC Python contracts qualification")
+        self.assertEqual(value(companion, "needs", 4), "changes")
+        self.assertEqual(value(companion, "runs-on", 4), value(native, "runs-on", 4))
+        for job in (native, companion):
+            self.assertEqual(value(job, "timeout-minutes", 4), "90")
+            self.assertIsNone(value(job, "continue-on-error", 4))
+        for event, capture, result, head, cancelled in product(
+                ("workflow_dispatch", "pull_request", "schedule", "push"), (False, True),
+                ("success", "failure", "cancelled", "skipped", "", "unknown"), ("abc", ""), (False, True)):
+            with self.subTest(event=event, capture=capture, result=result, head=head, cancelled=cancelled):
+                context = {"github.event_name": event, "inputs.qualification_capture": capture,
+                           "needs.changes.result": result, "needs.changes.outputs.head_sha": head}
+                condition = windows_condition(value(companion, "if", 4))
+                for key, replacement in context.items():
+                    condition = condition.replace(key, repr(replacement))
+                self.assertEqual(evaluate_condition(condition, {}, cancelled=cancelled),
+                                 event == "workflow_dispatch" and capture and result == "success" and bool(head) and not cancelled)
+        native_steps = {step.splitlines()[0].split("name: ", 1)[1]: step for step in steps(native)}
+        python_steps = {step.splitlines()[0].split("name: ", 1)[1]: step for step in steps(companion)}
+        contracts = "Run standalone Python contracts (including CTest-registered suites)"
+        self.assertEqual(value(python_steps[contracts], "run", 8), value(native_steps[contracts], "run", 8))
+        self.assertIsNone(value(python_steps[contracts], "if", 8))
+        self.assertIsNone(value(python_steps[contracts], "continue-on-error", 8))
+        self.assertEqual(set(python_steps), {
+            "Check out repository", "Refresh frozen preset bytes", "Select Python runtime",
+            "Select test temporary directory", "Verify runner prerequisites",
+            "Install standalone Python test dependencies", "Stage jq", contracts,
+        })
+        for name in set(python_steps) - {contracts, "Install standalone Python test dependencies"}:
+            for key, indent in (("run", 8), ("shell", 8), ("uses", 8), ("with", 8),
+                                ("python-version", 10), ("architecture", 10), ("ref", 10)):
+                self.assertEqual(value(python_steps[name], key, indent), value(native_steps[name], key, indent))
+        self.assertLess(companion.index("Stage jq"), companion.index(contracts))
+        self.assertIn('numpy Pillow jsonschema', python_steps["Install standalone Python test dependencies"])
+        self.assertNotRegex(companion, r"cmake |ctest |qualification_capture\.py|actions/(?:upload|download)-artifact")
+        self.assertEqual(value(python_steps["Check out repository"], "ref", 10), "${{ needs.changes.outputs.head_sha }}")
+        full = value(native, "shard", 8)
+        self.assertIn("inputs.qualification_capture && fromJSON('[0]')", full)
+        self.assertIn("|| fromJSON('[1,2]')", full)
+        condition = value(native_steps[contracts], "if", 8)
+        condition = condition.replace("matrix.shard", "0").replace("needs.changes.outputs.needs_cpp", "'true'").replace(
+            "needs.changes.outputs.needs_python", "'true'")
+        self.assertFalse(evaluate_condition(condition, {}))
+        build = native_steps["Configure, build, and test"]
+        self.assertIn("ctest_shards.py plan --profile msvc --shard ${{ matrix.shard }}", build)
+        self.assertIn("ctest_shards.py run --profile msvc --directory build/release", build)
+        self.assertIn("ctest_headroom.py --profile msvc", native_steps["Check CTest timeout headroom"])
+        self.assertIn("qualification_capture.py write --lane windows-msvc", native)
+        self.assertEqual(self.workflows["windows-build.yml"].count("qualification_capture.py write --lane windows-msvc"), 1)
 
 class WorkflowBaseEditPolicyTests(unittest.TestCase):
     @classmethod
@@ -7857,7 +7919,8 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
             }),
             "11": ("WorkflowUcrtClassifierPolicyTests", {
                 "test_ucrt_route_seeds_devel_and_preserves_other_event_and_path_guards",
-                "test_windows_standalone_contract_step_runs_once_on_shard_two_and_full_capture",
+                "test_windows_standalone_contract_step_runs_once_on_shard_two",
+                "test_msvc_qualification_splits_native_and_python_under_unchanged_deadlines",
             }),
             "12": ("WorkflowUcrtClassifierPolicyTests", {
                 "test_windows_intentional_skip_gate_uses_real_workflow_inputs_and_refuses_uncertainty",

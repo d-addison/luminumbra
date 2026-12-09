@@ -387,32 +387,90 @@ class CaptureContract(unittest.TestCase):
         with patch.object(capture, "api", side_effect=[run, page, page]), self.assertRaisesRegex(ValueError, "duplicate producer"):
             capture.verify_producer(doc)
 
+    def msvc_proof(self):
+        doc = {**self.document(), **capture.identity("windows-msvc", HEAD, environment("windows-msvc"), HEAD)}
+        run = {"head_sha": HEAD, "event": "workflow_dispatch", "run_attempt": 2, "path": doc["workflow_path"]}
+        aggregate = {"id": 1, "name": doc["job_name"], "status": "completed", "conclusion": "success",
+                     "completed_at": "2026-10-11T00:00:00Z"}
+        native = {**aggregate, "id": 2, "name": doc["job_name"] + " full qualification"}
+        companion = {**aggregate, "id": 3, "name": "build / Windows / MSVC Python contracts qualification",
+                     "run_id": 10, "run_attempt": 2}
+        return doc, run, [aggregate, native], companion
+
+    def test_msvc_companion_success_is_required_from_same_run_and_attempt(self):
+        doc, run, native, companion = self.msvc_proof()
+        rows = [*native, companion]
+        with patch.object(capture, "api", side_effect=[run, {"total_count": len(rows), "jobs": rows}]) as api:
+            self.assertEqual(capture.verify_producer(doc)["job_id"], 2)
+        self.assertEqual([call.args[0] for call in api.call_args_list], [
+            f"repos/{capture.REPO}/actions/runs/10/attempts/2",
+            f"repos/{capture.REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=1",
+        ])
+
+    def test_msvc_companion_missing_ambiguous_unsuccessful_and_foreign_identity_refuse(self):
+        doc, run, native, companion = self.msvc_proof()
+        variants = [[], [companion, {**companion, "id": 4}]]
+        for field, values in (
+                ("name", ("Windows / MSVC Python contracts qualification", "build / Windows / MSVC shard 2/2", "")),
+                ("status", ("queued", "in_progress", "unknown", "", None)),
+                ("conclusion", ("failure", "cancelled", "skipped", "timed_out", "neutral", "unknown", "", None)),
+                ("run_id", (11, "10", True, None)),
+                ("run_attempt", (1, "2", True, None))):
+            variants.extend([{**companion, field: value}] for value in values)
+            variants.append([{key: value for key, value in companion.items() if key != field}])
+        for companions in variants:
+            rows = [*native, *companions]
+            with self.subTest(companions=companions), patch.object(
+                    capture, "api", side_effect=[run, {"total_count": len(rows), "jobs": rows}]), \
+                    self.assertRaises(ValueError):
+                capture.verify_producer(doc)
+
+    def test_msvc_companion_on_later_page_is_checked_and_api_failure_refuses(self):
+        doc, run, native, companion = self.msvc_proof()
+        first = [*native, *({"id": index, "name": "unrelated"} for index in range(4, 102))]
+        for conclusion in ("success", "failure"):
+            last = {**companion, "conclusion": conclusion}
+            with self.subTest(conclusion=conclusion), patch.object(capture, "api", side_effect=[
+                    run, {"total_count": 101, "jobs": first}, {"total_count": 101, "jobs": [last]}]):
+                if conclusion == "success":
+                    self.assertEqual(capture.verify_producer(doc)["job_id"], 2)
+                else:
+                    with self.assertRaises(ValueError):
+                        capture.verify_producer(doc)
+        for response in ({"total_count": 101, "jobs": []}, OSError("jobs unavailable"),
+                         capture.subprocess.TimeoutExpired("gh api", 120)):
+            with self.subTest(response=response), patch.object(capture, "api", side_effect=[
+                    run, {"total_count": 101, "jobs": first}, response]), \
+                    self.assertRaises((ValueError, OSError, capture.subprocess.TimeoutExpired)):
+                capture.verify_producer(doc)
+
     def test_full_qualification_proof_requires_both_native_producer_and_aggregate(self):
         for lane in ("linux-gcc", "windows-msvc", "windows-ucrt64"):
-            doc = {**self.document(), "lane": lane, "job_name": capture.LANES[lane][1]}
+            doc = {**self.document(), **capture.identity(lane, HEAD, environment(lane), HEAD)}
             run = {"head_sha": HEAD, "event": "workflow_dispatch", "run_attempt": 2, "path": doc["workflow_path"]}
             aggregate = {"id": 1, "name": doc["job_name"], "status": "completed", "conclusion": "success", "completed_at": "2026-10-11T00:00:00Z"}
             full = {**aggregate, "id": 2, "name": doc["job_name"] + " full qualification"}
-            with patch.object(capture, "api", side_effect=[run, {"total_count": 2, "jobs": [aggregate, full]}]):
+            companions = [self.msvc_proof()[3]] if lane == "windows-msvc" else []
+            with patch.object(capture, "api", side_effect=[run, {"total_count": 2 + len(companions), "jobs": [aggregate, full, *companions]}]):
                 self.assertEqual(capture.verify_producer(doc)["job_id"], 2)
             for state in ("failure", "skipped", "cancelled", ""):
                 for index in (0, 1):
-                    rows = [aggregate, full]
+                    rows = [aggregate, full, *companions]
                     rows[index] = {**rows[index], "conclusion": state}
                     with self.subTest(lane=lane, state=state, index=index), patch.object(
-                            capture, "api", side_effect=[run, {"total_count": 2, "jobs": rows}]), self.assertRaises(ValueError):
+                            capture, "api", side_effect=[run, {"total_count": len(rows), "jobs": rows}]), self.assertRaises(ValueError):
                         capture.verify_producer(doc)
-            with patch.object(capture, "api", side_effect=[run, {"total_count": 1, "jobs": [full]}]), self.assertRaises(ValueError):
+            with patch.object(capture, "api", side_effect=[run, {"total_count": 1 + len(companions), "jobs": [full, *companions]}]), self.assertRaises(ValueError):
                 capture.verify_producer(doc)
-            with patch.object(capture, "api", side_effect=[run, {"total_count": 1, "jobs": [aggregate]}]), self.assertRaises(ValueError):
+            with patch.object(capture, "api", side_effect=[run, {"total_count": 1 + len(companions), "jobs": [aggregate, *companions]}]), self.assertRaises(ValueError):
                 capture.verify_producer(doc)
             names = ("Configure, build, and test",) if lane == "windows-msvc" else ("Configure", "Build", "Test")
             legacy = {**aggregate, "steps": [{"name": name, "status": "completed", "conclusion": "success"} for name in names]}
-            with patch.object(capture, "api", side_effect=[run, {"total_count": 1, "jobs": [legacy]}]):
+            with patch.object(capture, "api", side_effect=[run, {"total_count": 1 + len(companions), "jobs": [legacy, *companions]}]):
                 self.assertEqual(capture.verify_producer(doc)["job_id"], 1)
             for index in range(len(names)):
                 incomplete = {**legacy, "steps": legacy["steps"][:index] + legacy["steps"][index + 1:]}
-                with patch.object(capture, "api", side_effect=[run, {"total_count": 1, "jobs": [incomplete]}]), self.assertRaises(ValueError):
+                with patch.object(capture, "api", side_effect=[run, {"total_count": 1 + len(companions), "jobs": [incomplete, *companions]}]), self.assertRaises(ValueError):
                     capture.verify_producer(doc)
 
     def archive(self, document):
