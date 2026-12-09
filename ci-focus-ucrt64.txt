@@ -1,0 +1,4 @@
+^NativePluginLoader
+^CreatedWorld
+^WorldSaveService\.
+^SaveTransaction\.

@@ -1,3 +1,4 @@
+# DIAG-FOCUSED-RUN (diag branch only; never merge)
 name: Windows build
 
 on:
@@ -80,14 +81,14 @@ jobs:
   windows-msvc:
     name: ${{ matrix.shard == 0 && 'Windows / MSVC full qualification' || format('Windows / MSVC shard {0}/2', matrix.shard) }}
     needs: changes
-    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && (needs.changes.outputs.needs_cpp != 'false' || needs.changes.outputs.needs_python != 'false') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
+    if: ${{ false }}
     runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: 90
+    timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
         # Qualification captures keep one full, binary-bound producer.
-        shard: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}
+        shard: ${{ fromJSON('[2]') }}
     env:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
@@ -388,8 +389,10 @@ jobs:
           $env:GALLIUM_DRIVER = 'llvmpipe'
           ctest --preset release -LE manual --show-only=json-v1 | Set-Content -Encoding utf8 build/release/ctest.inventory.json
           ctest --preset release --show-only=json-v1 | Set-Content -Encoding utf8 build/release/ctest.all.json
-          python tools/ci/ctest_shards.py plan --profile msvc --shard ${{ matrix.shard }} --directory build/release --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --needs-heavy "$env:CI_NEEDS_HEAVY"
-          python tools/ci/ctest_shards.py run --profile msvc --directory build/release | Tee-Object -FilePath build/release/ctest-output.log
+          $focus = @(Get-Content ci-focus-msvc.txt | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') } | ForEach-Object { $_.Trim() }) -join '|'
+          if (-not $focus) { throw 'ci-focus-msvc.txt selects no tests' }
+          Write-Output "FOCUS regex: $focus"
+          ctest --preset release --test-dir build/release -LE manual --no-tests=error -R "$focus" --parallel 4 --timeout 180 --output-on-failure --output-junit ctest.junit.xml | Tee-Object -FilePath build/release/ctest-output.log
           if ($LASTEXITCODE -ne 0) { throw 'CTest execution failed' }
           # With llvmpipe deployed this lane holds the same standard as the
           # Linux software-GL lane: no GL-related skip is acceptable, and any
@@ -516,7 +519,7 @@ jobs:
       fail-fast: false
       matrix:
         # Qualification captures keep one full, binary-bound producer.
-        shard: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}
+        shard: ${{ fromJSON('[2]') }}
     env:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
@@ -702,9 +705,11 @@ jobs:
           # raised to paper over.
           ctest --preset release -LE manual --show-only=json-v1 > build/release/ctest.inventory.json
           ctest --preset release --show-only=json-v1 > build/release/ctest.all.json
-          python tools/ci/ctest_shards.py plan --profile ucrt64 --shard ${{ matrix.shard }} --directory build/release --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --needs-heavy "$CI_NEEDS_HEAVY"
+          focus=$(grep -v -E '^[[:space:]]*(#|$)' ci-focus-ucrt64.txt | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | paste -sd '|' -)
+          [ -n "$focus" ] || { echo 'ci-focus-ucrt64.txt selects no tests'; exit 1; }
+          echo "FOCUS regex: $focus"
           set -o pipefail
-          python tools/ci/ctest_shards.py run --profile ucrt64 --directory build/release | tee build/release/ctest-output.log
+          ctest --preset release --test-dir build/release -LE manual --no-tests=error -R "$focus" --parallel 4 --timeout 360 --output-on-failure --output-junit ctest.junit.xml | tee build/release/ctest-output.log
           # With llvmpipe deployed this lane holds the same standard as the
           # other software-GL lanes: no GL-related skip is acceptable, and
           # any remaining skip is a hard failure.
