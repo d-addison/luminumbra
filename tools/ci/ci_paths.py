@@ -542,7 +542,9 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
     delivers SIGBREAK, whose default action would terminate Python without cleanup.
     POSIX keeps its original argv and default SIGINT handler. The child retains -B,
     its script's import directory, and the caller's remaining arguments; run_path
-    supplies __main__ and lets SystemExit propagate unchanged.
+    supplies __main__ and lets SystemExit propagate unchanged. run_path gets the absolute
+    script path, so __file__ is absolute as in a direct `python script.py` launch and
+    stays valid after the test or a child it starts runs from another directory.
 
     On Windows CPython wakes blocking waits (time.sleep, lock and process waits) only
     for SIGINT, so a SIGBREAK handler alone would not run until such a wait returned.
@@ -565,9 +567,10 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
         "    _ci_break_handler = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)(_ci_break_to_sigint)\n"
         "    ctypes.WinDLL('kernel32').SetConsoleCtrlHandler(_ci_break_handler, 1)\n"
         "del sys.argv[0]\n"
+        "_ci_script = os.path.abspath(sys.argv[0])\n"
         "if not getattr(sys.flags, 'safe_path', False):\n"
-        "    sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))\n"
-        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        "    sys.path[0] = os.path.dirname(_ci_script)\n"
+        "runpy.run_path(_ci_script, run_name='__main__')\n"
     )
     return [sys.executable, "-B", "-c", bootstrap, *command]
 

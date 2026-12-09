@@ -1342,8 +1342,10 @@ class PythonTestsRunnerTests(unittest.TestCase):
                         code = gate.run_python_tests(self.root, [command], jobs, (command,) if tail else ())
                     self.assertEqual(code, int(expected != 0))
                     self.assertEqual([child.returncode for child in children], [expected])
+                    # run_path names the absolute script in argv[0], as `python <absolute path>` does.
+                    script = os.path.abspath(os.path.join(self.root, command[0]))
                     self.assertEqual(json.loads((self.root / "execution.json").read_text(encoding="utf-8")), [
-                        list(command), "__main__", True, str(self.root), 1, 0, "sibling imported",
+                        [script, *command[1:]], "__main__", True, str(self.root), 1, 0, "sibling imported",
                     ])
                     self.assertFalse((self.root / "nested/__pycache__").exists())
 
@@ -1387,7 +1389,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 patch.object(sys, "argv", ["-c", "test_script.py", "--flag"]), \
                 patch("runpy.run_path") as run_path:
             exec(compile(argv[3], "<bootstrap>", "exec"), {"__name__": "__main__"})
-        run_path.assert_called_once_with("test_script.py", run_name="__main__")
+        run_path.assert_called_once_with(os.path.abspath("test_script.py"), run_name="__main__")
         self.assertEqual(len(registered), 1, "no console control handler was registered")
         handler, add = registered[0]
         self.assertTrue(add)
@@ -1395,6 +1397,31 @@ class PythonTestsRunnerTests(unittest.TestCase):
         self.assertEqual(raised, [])
         self.assertTrue(handler(fake_signal.CTRL_BREAK_EVENT))
         self.assertEqual(raised, [signal.SIGINT])
+
+    def test_break_launcher_gives_scripts_an_absolute_file_path(self):
+        # A direct `python test_x.py` launch makes __main__.__file__ absolute; run_path keeps
+        # whatever path it is given. With the lane's relative command and cwd=root, a test
+        # that ran a sibling script from another directory (release_cut.py from a temporary
+        # checkout) failed every such case on Windows only: "can't open file".
+        command = self.script("test_file_path.py", (
+            "import json, os, pathlib, sys\n"
+            "here = __file__\n"
+            "os.chdir(pathlib.Path(here).parent.parent)\n"
+            "pathlib.Path(here).with_name('file-path.json').write_text(json.dumps(here), encoding='utf-8')\n"
+        ))
+        baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
+                                  capture_output=True, text=True, check=False)
+        self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
+        expected = json.loads((self.root / "file-path.json").read_text(encoding="utf-8"))
+        self.assertTrue(os.path.isabs(expected), expected)
+        for jobs in (1, 2):
+            (self.root / "file-path.json").unlink(missing_ok=True)
+            with self.subTest(jobs=jobs), self.break_launcher(), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gate.run_python_tests(self.root, [command], jobs), 0)
+                here = json.loads((self.root / "file-path.json").read_text(encoding="utf-8"))
+                self.assertTrue(os.path.isabs(here), here)
+                self.assertEqual(Path(here).resolve(), Path(expected).resolve())
 
     @unittest.skipUnless(hasattr(sys.flags, "safe_path"),
                          "sys.flags.safe_path and PYTHONSAFEPATH need Python 3.11+")
@@ -1405,7 +1432,9 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "    sys.argv, sys.path, sys.flags.safe_path, sys.flags.isolated]), encoding='utf-8')\n"
         ))
         with patch.dict(os.environ, PYTHONSAFEPATH="1"):
-            baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
+            # The launcher runs the script by its absolute path (see the __file__ test below).
+            script = os.path.abspath(os.path.join(self.root, command[0]))
+            baseline = subprocess.run([sys.executable, "-B", script, *command[1:]], cwd=self.root,
                                       capture_output=True, text=True, check=False)
             self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
             expected = json.loads((self.root / "safe-path.json").read_text(encoding="utf-8"))

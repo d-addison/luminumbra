@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = Path(__file__).with_name("release_cut.py")
+SCRIPT = Path(__file__).resolve().with_name("release_cut.py")
 SPEC = importlib.util.spec_from_file_location("release_cut", SCRIPT)
 cut = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cut)
