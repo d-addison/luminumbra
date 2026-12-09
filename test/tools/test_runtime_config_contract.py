@@ -1912,11 +1912,16 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         self.assertNotIn("observe_lifecycle", worker)
         # Collision publication refreshes the candidate index on the host thread,
         # after the workers finish; workers must still only enqueue state changes.
-        self.assertEqual(ready.count("m_activation_index.observe_lifecycle(*chunk);"), 1)
+        self.assertEqual(ready.count("m_activation_index.observe_collision(*chunk);"), 1)
         self.assertLess(ready.index("for(auto&job:build_jobs){job();}"),
-                        ready.index("m_activation_index.observe_lifecycle(*chunk);"))
+                        ready.index("m_activation_index.observe_collision(*chunk);"))
         collision = ready[ready.index("std::size_tcollision_count=0;"):]
-        self.assertIn("m_activation_index.observe_lifecycle(*chunk);", collision)
+        self.assertIn("m_activation_index.observe_collision(*chunk);", collision)
+        self.assertNotIn("observe_lifecycle", collision)
+        observe = cpp_block(self.index, "voidobserve_collision(")
+        self.assertIn("resident->second.chunk!=&chunk", observe)
+        self.assertNotIn("adjust_lifecycle", observe)
+        self.assertNotIn("lifecycle_chunk_visits", observe)
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("common/ActivationResidencyIndex_test.cpp", cmake)
 

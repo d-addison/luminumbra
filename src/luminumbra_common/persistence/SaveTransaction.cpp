@@ -3332,9 +3332,18 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
         // Validate the applicable ownership and snapshot checks before discarding evidence.
         // Truncation preserves the control identity and must precede every recovery append.
         const auto discard_torn_batch = [&] {
-            return document.torn_batch_offset == 0 ||
-                   WorldSaveService::truncate_journal_tail(
-                       txn_path, control, bytes.size(), document.torn_batch_offset, errors);
+            if (document.torn_batch_offset == 0)
+                return true;
+            // Detach any neutral initial-header aliases before modifying their inode.
+            // Verify the complete admitted bytes first, including the unpublished suffix.
+            if (!DetachInitialControl(save_dir, document, bytes, control, errors) ||
+                !WorldSaveService::truncate_journal_tail(
+                    txn_path, control, bytes.size(), document.torn_batch_offset, errors))
+                return false;
+            // Keep subsequent identity/byte checks bound to our own successful truncation,
+            // rather than re-admitting whatever bytes might now be found at the path.
+            bytes.resize(document.torn_batch_offset);
+            return true;
         };
         // Journals without a torn tail keep their existing checks, including legacy ones.
         const bool torn = document.torn_batch_offset != 0;

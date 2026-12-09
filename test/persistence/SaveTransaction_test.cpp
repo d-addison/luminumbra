@@ -3361,6 +3361,17 @@ std::string TornBatch(const BatchFixture& fixture, std::size_t first) {
 std::string IntactBatch(const BatchFixture& fixture) {
     return ZeroedBatch(fixture, 0, 0);
 }
+
+struct TruncatedControlFault {
+    std::string_view mode{};
+    bool fired = false;
+    TreeMap evidence{};
+};
+
+TruncatedControlFault& ControlFaultAfterTruncation() {
+    static TruncatedControlFault state;
+    return state;
+}
 } // namespace
 
 TEST(SaveTransaction, TornBatchWithZeroedMiddleAndIntactDelimiterRollsBackToTheLastValidRecord) {
@@ -3381,6 +3392,57 @@ TEST(SaveTransaction, TornBatchWithZeroedMiddleAndIntactDelimiterRollsBackToTheL
             << (errors.empty() ? "" : errors.front());
         EXPECT_EQ(CommittedTree(save.path()), baseline);
         EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+    }
+}
+
+TEST(SaveTransaction, TornInitialControlRecoveryAcceptsOnlyItsOwnTruncation) {
+    for (const std::string_view mode :
+         {"none", "bytes", "replacement", "missing", "empty", "partial"}) {
+        SCOPED_TRACE(mode);
+        const TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        const auto control = journal_directory(save.path()) / "txn.json";
+        Put(control, Get(control) + std::string("\0\n", 2));
+        auto& fault = ControlFaultAfterTruncation();
+        fault = {.mode = mode, .fired = false, .evidence = {}};
+        std::vector<std::string> errors;
+        RecoveryOutcome result{};
+        {
+            const HookGuard hook(+[](const char* step, const fs::path& path) {
+                auto& active = ControlFaultAfterTruncation();
+                if (active.fired || std::string_view(step) != "crash-record-tail-truncated")
+                    return;
+                active.fired = true;
+                auto bytes = Get(path);
+                if (active.mode == "bytes") {
+                    bytes.front() = '['; // Same identity and size, different admitted bytes.
+                    Put(path, bytes);
+                } else if (active.mode == "replacement" || active.mode == "missing") {
+                    fs::rename(path, path.parent_path().parent_path() / "displaced.tmp.control");
+                    if (active.mode == "replacement")
+                        Put(path, bytes); // Same bytes, different identity.
+                } else if (active.mode == "empty" || active.mode == "partial") {
+                    bytes.resize(active.mode == "empty" ? 0 : bytes.size() / 2);
+                    Put(path, bytes);
+                }
+                active.evidence = Tree(path.parent_path().parent_path());
+            });
+            result = recover_pending_journal(save.path(), &errors);
+        }
+        ASSERT_TRUE(fault.fired);
+        if (mode == "none") {
+            EXPECT_EQ(result, RecoveryOutcome::RolledBack)
+                << (errors.empty() ? "" : errors.front());
+            EXPECT_TRUE(errors.empty());
+            EXPECT_EQ(Tree(save.path()), baseline);
+        } else {
+            EXPECT_EQ(result, RecoveryOutcome::Failed);
+            EXPECT_FALSE(errors.empty());
+            EXPECT_EQ(Tree(save.path()), fault.evidence);
+        }
     }
 }
 
@@ -3732,41 +3794,45 @@ TEST(SaveTransaction, AllNulJournalSuffixIsAnUnpublishedTail) {
 }
 
 TEST(SaveTransaction, RecoveryDetachesInitialControlWithoutChangingNeutralAliases) {
-    for (const unsigned aliases : {1u, 2u}) {
-        SCOPED_TRACE(aliases);
-        const TempSave save;
-        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
-        const auto baseline = Tree(save.path());
-        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
-        ASSERT_TRUE(transaction.begin(nullptr));
-        const auto control = journal_directory(save.path()) / "txn.json";
-        if (aliases == 2)
-            Put(control, Get(control) + "{\"record\":"); // An unpublished, partial record tail.
-        const auto original = Get(control);
-        // Model interruption after linking the initial header, before its
-        // unrecorded root staging name is retired. Extra neutral links must
-        // remain untouched too; none belongs to the journal inventory.
-        for (unsigned alias = 0; alias < aliases; ++alias)
-            fs::create_hard_link(control, save.path() / ("neutral.tmp." + std::to_string(alias)));
-        std::vector<std::string> errors;
-        ASSERT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::RolledBack)
-            << (errors.empty() ? "" : errors.front());
-        for (unsigned alias = 0; alias < aliases; ++alias) {
-            const auto neutral = save.path() / ("neutral.tmp." + std::to_string(alias));
-            EXPECT_EQ(Get(neutral), original);
-            EXPECT_EQ(fs::hard_link_count(neutral), aliases - alias);
-            ASSERT_TRUE(fs::remove(neutral));
-            // Removing one name changes the count of the remaining aliases.
-            if (alias + 1 < aliases) {
-                EXPECT_EQ(
-                    fs::hard_link_count(save.path() / ("neutral.tmp." + std::to_string(alias + 1))),
-                    aliases - alias - 1);
+    for (const std::string_view tail :
+         {std::string_view{}, std::string_view("{\"record\":"), std::string_view("\0\n", 2)}) {
+        SCOPED_TRACE(std::to_string(tail.size()));
+        for (const unsigned aliases : {1u, 2u}) {
+            SCOPED_TRACE(aliases);
+            const TempSave save;
+            ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+            const auto baseline = Tree(save.path());
+            SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+            ASSERT_TRUE(transaction.begin(nullptr));
+            const auto control = journal_directory(save.path()) / "txn.json";
+            Put(control, Get(control) + std::string(tail));
+            const auto original = Get(control);
+            // Model interruption after linking the initial header, before its
+            // unrecorded root staging name is retired. Extra neutral links must
+            // remain untouched too; none belongs to the journal inventory.
+            for (unsigned alias = 0; alias < aliases; ++alias)
+                fs::create_hard_link(control,
+                                     save.path() / ("neutral.tmp." + std::to_string(alias)));
+            std::vector<std::string> errors;
+            ASSERT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::RolledBack)
+                << (errors.empty() ? "" : errors.front());
+            for (unsigned alias = 0; alias < aliases; ++alias) {
+                const auto neutral = save.path() / ("neutral.tmp." + std::to_string(alias));
+                EXPECT_EQ(Get(neutral), original);
+                EXPECT_EQ(fs::hard_link_count(neutral), aliases - alias);
+                ASSERT_TRUE(fs::remove(neutral));
+                // Removing one name changes the count of the remaining aliases.
+                if (alias + 1 < aliases) {
+                    EXPECT_EQ(fs::hard_link_count(save.path() /
+                                                  ("neutral.tmp." + std::to_string(alias + 1))),
+                              aliases - alias - 1);
+                }
             }
+            EXPECT_EQ(Tree(save.path()), baseline);
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+            transaction.abort(nullptr);
+            ASSERT_TRUE(CommitOnce(save.path(), 3, {{"world_info.json", "next"}}));
         }
-        EXPECT_EQ(Tree(save.path()), baseline);
-        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
-        transaction.abort(nullptr);
-        ASSERT_TRUE(CommitOnce(save.path(), 3, {{"world_info.json", "next"}}));
     }
 }
 

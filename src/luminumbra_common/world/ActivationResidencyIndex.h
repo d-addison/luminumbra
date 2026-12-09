@@ -206,10 +206,20 @@ public:
             previous->second = LifecycleState{&chunk, mask};
         }
         adjust_lifecycle(mask, true);
+        observe_collision(chunk);
+    }
+
+    // Collider publication changes eligibility without changing the lifecycle census.
+    // Do not drain pending state notifications: the next census must still observe them.
+    void observe_collision(const Chunk& chunk) {
+        const auto resident = m_lifecycle_states.find(chunk.get_id());
+        if (resident == m_lifecycle_states.end() || resident->second.chunk != &chunk)
+            return;
         // Match the LOD0 availability predicate used by the collision publisher.
         // Maintain only changed residents, so body allocation can follow ID order
         // without scanning or copying the resident world every tick.
-        if ((mask & 2u) != 0 && chunk.current_lod.load(std::memory_order_acquire) == 0 &&
+        if (chunk.get_state() == ChunkState::Ready && !chunk.mesh_vertices.empty() &&
+            !chunk.mesh_indices.empty() && chunk.current_lod.load(std::memory_order_acquire) == 0 &&
             !chunk.has_collision.load(std::memory_order_acquire))
             m_collision_candidates.insert(chunk.get_id());
         else
