@@ -10,6 +10,13 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+STARTUP_PARSERS = (
+    "src/luminumbra_server/main_server.cpp",
+    "src/luminumbra_client/main_client.cpp",
+    "src/luminumbra_client/core/RuntimeScenarioConfig.cpp",
+    "src/luminumbra_client/app/RenderMeasurement.h",
+    "src/luminumbra_client/rendering/DiagnosticCapture.cpp",
+)
 PUBLIC_HEADERS = {
     "include/luminumbra/abi/luminumbra_abi.h": "include/luminumbra/abi/luminumbra_abi.h",
     "include/luminumbra/modules/ModuleRegistry.h": "src/luminumbra_common/core/ModuleRegistry.h",
@@ -23,7 +30,8 @@ PACKAGE_FILES = {
 
 
 def run(*args, cwd, timeout=15):
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True,
+                            encoding="utf-8", timeout=timeout)
     if result.returncode:
         # Report the tool's own diagnosis; CalledProcessError alone hides stderr.
         raise AssertionError(f"{args!r} exited {result.returncode}:\n"
@@ -43,7 +51,8 @@ def copy_fixture_source(root):
     source = root / "producer source"
     for relative in ("CMakeLists.txt", "VERSION", "cmake/engine_version.cmake",
                      "src/luminumbra_common/core/EngineVersion.h.in", "tools/sdk/CMakeLists.txt",
-                     "tools/sdk/LuminumbraConfig.cmake.in", *PUBLIC_HEADERS.values()):
+                     "tools/sdk/LuminumbraConfig.cmake.in", *PUBLIC_HEADERS.values(),
+                     *STARTUP_PARSERS):
         target = source / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / relative, target)
@@ -76,7 +85,7 @@ def probe(root, prefix, name, package_request, assertions=""):
     return subprocess.run(
         ["cmake", "-S", str(source), "-B", str(root / (name + " build")),
          f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}"], cwd=root, capture_output=True, text=True,
-        timeout=15)
+        encoding="utf-8", timeout=15)
 
 
 class InstalledSdkPackage(unittest.TestCase):
@@ -165,6 +174,201 @@ endif()
 
 
 class EngineVersionContract(unittest.TestCase):
+    def test_runtime_discovery_uses_native_executable_before_argv_fallback(self):
+        helper = (ROOT / "src/luminumbra_common/core/FilesystemPath.cpp").read_text(encoding="utf-8")
+        self.assertIn('readlink("/proc/self/exe"', helper)
+        self.assertIn("GetModuleFileNameW(", helper)
+        for relative in ("src/luminumbra_client/app/RuntimeRoot.cpp",
+                         "src/luminumbra_server/main_server.cpp"):
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("Filesystem::ExecutablePath(argv0)", text)
+        # Compile the actual acquisition body against constexpr OS responses.
+        # Path construction is represented by an owning character buffer because
+        # std::filesystem::path itself is not constexpr. No native program runs.
+        function = re.search(r'std::filesystem::path ExecutablePath\([^\n]+\) \{[\s\S]*?\n\}', helper)[0]
+        function = function.replace('std::filesystem::path', 'Path')
+        function = function.replace('Path ExecutablePath', 'constexpr Path ExecutablePath')
+        platform = re.search(r'#if[^\n]+\n([\s\S]*?)#elif[^\n]+\n([\s\S]*?)#endif', function)
+        self.assertIsNotNone(platform)
+        declarations = r'''
+#include <array>
+#include <cstddef>
+#include <string>
+#include <string_view>
+struct Path {
+    // Fixtures contain at most 64 characters, including the terminator.
+    std::array<wchar_t, 64> characters{};
+    constexpr Path() = default;
+    constexpr explicit Path(const char* text) {
+        for (std::size_t i = 0; text[i] != '\0'; ++i)
+            characters.at(i) = static_cast<unsigned char>(text[i]);
+    }
+    template<class Character>
+    constexpr explicit Path(const std::basic_string<Character>& text) {
+        for (std::size_t i = 0; i < text.size(); ++i)
+            characters.at(i) = static_cast<wchar_t>(text[i]);
+    }
+};
+'''
+        checks = []
+        for branch, native_path in ((0, 'C:/package/bin/app.exe'), (1, '/package/bin/app'), (2, '')):
+            selected = (function[:platform.start()] + (platform[branch + 1] if branch < 2 else '')
+                        + function[platform.end():])
+            lengths = (len(native_path), 0, -1, 32768) if branch < 2 else (-1,)
+            for case, length in enumerate(lengths):
+                if branch == 0:
+                    response = f'''
+using DWORD = unsigned int;
+constexpr DWORD GetModuleFileNameW(const void*, wchar_t* buffer, DWORD) {{
+    constexpr std::wstring_view path = L"{native_path}";
+    for (std::size_t i = 0; i < path.size(); ++i) buffer[i] = path[i];
+    return {max(0, length)};
+}}
+'''
+                elif branch == 1:
+                    response = f'''
+constexpr int readlink(const char* name, char* buffer, std::size_t) {{
+    if (std::string_view(name) != "/proc/self/exe") return -1;
+    constexpr std::string_view path = "{native_path}";
+    for (std::size_t i = 0; i < path.size(); ++i) buffer[i] = path[i];
+    return {length};
+}}
+'''
+                else:
+                    response = ''
+                expected = native_path if length == len(native_path) else 'fallback/bin/app'
+                empty_expected = native_path if length == len(native_path) else ''
+                checks.append(f'namespace check{branch}_{case} {{\n{response}\n{selected}\n'
+                              f'static_assert(ExecutablePath("fallback/bin/app").characters == Path("{expected}").characters);\n'
+                              f'static_assert(ExecutablePath(nullptr).characters == Path("{empty_expected}").characters);\n'
+                              f'static_assert(ExecutablePath("").characters == Path("{empty_expected}").characters);\n}}\n')
+        with tempfile.TemporaryDirectory(prefix="executable-path-") as temporary:
+            root = Path(temporary)
+            probe = root / "native-path.cpp"
+            probe.write_text(declarations + '\n'.join(checks), encoding="utf-8")
+            command = (("cl", "/nologo", "/std:c++20", "/Zs", str(probe)) if sys.platform == "win32"
+                       else ("c++", "-std=c++20", "-fsyntax-only", str(probe)))
+            run(*command, cwd=root)
+
+    def test_value_options_cover_parsers_and_follow_new_options(self):
+        # Independent inventory: each server branch that calls next_value, every
+        # client helper consumer, and the custom parsers' own value tables.
+        server = (ROOT / STARTUP_PARSERS[0]).read_text(encoding="utf-8")
+        branches = re.split(r'std::strcmp\(arg, "(--[^"]+)"\) == 0', server)
+        expected = {name for name, body in zip(branches[1::2], branches[2::2])
+                    if "next_value(i)" in body}
+        forwarded = 0
+        for path in (ROOT / "src/luminumbra_client").rglob("*"):
+            if path.suffix not in (".h", ".cpp"):
+                continue
+            text = path.read_text(encoding="utf-8")
+            expected.update(re.findall(
+                r'GetCommandLine(?:Int|UInt64)?Option\(\s*argc,\s*argv,\s*"(--[^"]+)"', text))
+            for variable in re.findall(
+                    r'GetCommandLine(?:Int|UInt64)?Option\(\s*argc,\s*argv,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,', text):
+                if variable == "flag":
+                    self.assertEqual(path, ROOT / STARTUP_PARSERS[2])
+                    forwarded += 1
+                    continue
+                table = re.search(r'for \(const auto\* ' + re.escape(variable) +
+                                  r' : \{([^}]+)\}', text)
+                self.assertIsNotNone(table, f"unknown value-option source: {path.name}: {variable}")
+                expected.update(re.findall(r'"(--[^"]+)"', table[1]))
+        # The integer helpers forward their argument; every other consumer must
+        # expose its literal or table so an unknown source cannot silently drift.
+        self.assertEqual(forwarded, 2)
+        custom = (ROOT / STARTUP_PARSERS[2]).read_text(encoding="utf-8")
+        for expression in (r'for \(const (?:char\*|auto) flag : \{([^}]+)\}',
+                           r'constexpr std::array<std::string_view, \d+> flags = \{([^}]+)\}'):
+            for table in re.findall(expression, custom):
+                expected.update(re.findall(r'"(--[^"]+)"', table))
+        for relative in STARTUP_PARSERS[1:]:
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            expected.update(re.findall(r'constexpr std::string_view flag = "(--[^"]+)"', text))
+            expected.update(re.findall(
+                r'if \(argument == "(--[^"]+)"\) \{\s*if \(\+\+index', text))
+        with tempfile.TemporaryDirectory(prefix="version-option-inventory-") as temporary:
+            root = Path(temporary)
+            source = copy_fixture_source(root)
+            build = root / "build"
+            self.configure_version(source, build, without_git=True)
+            header_path = build / "generated/luminumbra_common/core/EngineVersion.h"
+            generated = set(re.findall(r'std::string_view\("(--[^"]+)"\)',
+                                       header_path.read_text(encoding="utf-8")))
+            self.assertEqual(expected, generated)
+            # Adding real parser consumers must regenerate the set without a second edit.
+            server_path = source / STARTUP_PARSERS[0]
+            server_path.write_text(server_path.read_text(encoding="utf-8").replace(
+                'if (std::strcmp(arg, "--wind-bench") == 0) {',
+                'if (std::strcmp(arg, "--new-server-value") == 0) {\n'
+                '            options.seed = next_value(i);\n'
+                '        } else if (std::strcmp(arg, "--wind-bench") == 0) {'), encoding="utf-8")
+            client_path = source / STARTUP_PARSERS[1]
+            client_path.write_text(client_path.read_text(encoding="utf-8").replace(
+                'int main(int argc, char* argv[]) {',
+                'int main(int argc, char* argv[]) {\n'
+                '    GetCommandLineOption(argc, argv, "--New-client_value", "");'), encoding="utf-8")
+            custom_path = source / STARTUP_PARSERS[2]
+            custom_path.write_text(custom_path.read_text(encoding="utf-8").replace(
+                'for (const auto* parity : {',
+                'for (const auto* parity : {"--new-table-value", '), encoding="utf-8")
+            # Reconfigure the same build: the existing generated header must change.
+            self.configure_version(source, build, without_git=True)
+            regenerated = set(re.findall(r'std::string_view\("(--[^"]+)"\)',
+                                         header_path.read_text(encoding="utf-8")))
+            self.assertIn("--new-server-value", regenerated)
+            self.assertIn("--New-client_value", regenerated)
+            self.assertEqual(regenerated, generated | {
+                "--new-server-value", "--New-client_value", "--new-table-value"})
+
+    def test_version_scan_respects_parser_values(self):
+        with tempfile.TemporaryDirectory(prefix="version-arguments-") as temporary:
+            root = Path(temporary)
+            source = copy_fixture_source(root)
+            build = root / "build"
+            self.configure_version(source, build, without_git=True)
+            header = (build / "generated/luminumbra_common/core/EngineVersion.h").read_text(encoding="utf-8")
+            # Evaluate the production loop during compilation. Printing is the only
+            # removed side effect; no executable or runtime resource is needed.
+            header = header.replace("inline bool", "constexpr bool")
+            header = re.sub(r"std::printf\([\s\S]*?;", "static_cast<void>(authority_rules_revision);", header)
+            cases = ((["--seed", "--version"], False), (["--version"], True),
+                     (["--headless", "--version"], True),
+                     (["--seed", "--version-json"], False),
+                     (["--seed"], False), ([], False),
+                     (["--seed", "--version", "--version-json"], True),
+                     (["--seed=anything", "--version"], True),
+                     (["--version", "--seed"], True),
+                     (["--seed", "--seed", "--version"], True),
+                     (["--runtime-root", "--version"], False),
+                     (["--capture-probe", "--version-json"], False),
+                     (["--temporal-roi", "--version"], False),
+                     (["--seed", "", "--version"], True),
+                     (["--unknown", "--version"], True),
+                     (["--seed=--version"], False),
+                     (["--version-json", "--seed", "--version"], True))
+            generated = re.findall(r'std::string_view\("(--[^"]+)"\)', header)
+            cases += tuple(([option, version], False) for option in generated
+                           for version in ("--version", "--version-json"))
+            cases += tuple(([option], False) for option in generated)
+            checks = []
+            for index, (arguments, expected) in enumerate(cases):
+                declarations = 'char program[] = "app";\n'
+                declarations += "\n".join(f'char arg{item}[] = "{value}";'
+                                           for item, value in enumerate(arguments))
+                pointers = ", ".join(["program", *(f"arg{item}" for item in range(len(arguments)))])
+                checks.append(f'constexpr bool check{index}() {{ {declarations}\n'
+                              f'char* argv[] = {{{pointers}}};\n'
+                              f'return luminumbra::core::PrintEngineVersionIfRequested({len(arguments) + 1}, argv, 0); }}\n'
+                              f'static_assert(check{index}() == {str(expected).lower()}, "case {index}");\n')
+            probe = root / "scan.cpp"
+            probe.write_text(header + "\n" + "\n".join(checks), encoding="utf-8")
+            if sys.platform == "win32":
+                command = ("cl", "/nologo", "/std:c++20", "/Zs", str(probe))
+            else:
+                command = ("c++", "-std=c++20", "-fsyntax-only", str(probe))
+            run(*command, cwd=root)
+
     def configure_version(self, source, build, *, without_git=False):
         (source / "CMakeLists.txt").write_text(
             'cmake_minimum_required(VERSION 3.20)\n'
@@ -197,7 +401,7 @@ class EngineVersionContract(unittest.TestCase):
                         build = portable_dir(root, f"build {index} {Path(entry).name or 'root'}")
                         result = subprocess.run(
                             ["cmake", "-S", str(source / entry), "-B", str(build)],
-                            cwd=root, capture_output=True, text=True, timeout=15)
+                            cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=15)
                         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertIn("VERSION must contain", result.stderr)
                         self.assertFalse((build / "generated").exists())
@@ -217,7 +421,7 @@ class EngineVersionContract(unittest.TestCase):
                 with self.subTest(entry=entry):
                     result = subprocess.run(
                         ["cmake", "-S", str(source / entry), "-B", str(root / f"build {index}")],
-                        cwd=root, capture_output=True, text=True, timeout=15)
+                        cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=15)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("VERSION", result.stderr)
                     self.assertIn("file failed to open for reading", result.stderr)
@@ -297,7 +501,7 @@ class EngineVersionContract(unittest.TestCase):
                                  + r'"\) \{[^}]*std::printf\([\s\S]*?return true;\s+\}')
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("add_test(NAME ServerVersionJson", cmake)
-        self.assertIn('("--root", "--version-json")', cmake)
+        self.assertIn('("--no-audio", "--version-json")', cmake)
 
 
 def consume():

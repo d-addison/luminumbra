@@ -2,6 +2,7 @@
 #include "CaptureContentPaths.h"
 #include "FilesystemPathDiagnostics.h"
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -20,7 +21,6 @@
 
 #if defined(_WIN32) && !defined(__CYGWIN__)
 #include <algorithm>
-#include <array>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -37,6 +37,24 @@
 #endif
 
 namespace Luminumbra::Filesystem {
+
+std::filesystem::path ExecutablePath(const char* argv0) {
+    // Fixed 32 Ki native code units: covers Windows extended paths and Linux
+    // executable links. Refuse truncated results rather than using a partial path.
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    std::array<wchar_t, 32768> buffer{};
+    const DWORD length =
+        GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length != 0 && length < buffer.size())
+        return std::filesystem::path(std::wstring(buffer.data(), length));
+#elif defined(__linux__)
+    std::array<char, 32768> buffer{};
+    const auto length = readlink("/proc/self/exe", buffer.data(), buffer.size());
+    if (length > 0 && static_cast<std::size_t>(length) < buffer.size())
+        return std::filesystem::path(std::string(buffer.data(), static_cast<std::size_t>(length)));
+#endif
+    return argv0 && argv0[0] != '\0' ? std::filesystem::path(argv0) : std::filesystem::path();
+}
 
 ReplacementSafeInputFile::~ReplacementSafeInputFile() {
     close();
