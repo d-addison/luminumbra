@@ -14,6 +14,9 @@ import unittest
 from unittest import mock
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 FIXTURE = runpy.run_path(str(Path(__file__).with_name('test_diagnostic_capture.py')))
 checker = FIXTURE['checker']
 Bundle = FIXTURE['Bundle']
@@ -163,7 +166,7 @@ class Regions(unittest.TestCase):
         output = self.root / 'worst.svg'
         command = [sys.executable, '-I', '-B', str(MONTAGE), '--diagnostics',
                    str(self.bundle.path(checker.SUFFIX)), '--output', str(output)]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
         document = ET.fromstring(output.read_text(encoding='utf-8'))
         text = ''.join(document.itertext())
@@ -173,7 +176,7 @@ class Regions(unittest.TestCase):
         self.assertIn('raw albedo crop', text)
         self.assertGreater(len(document.findall('{http://www.w3.org/2000/svg}rect')), 10)
         original = output.read_bytes()
-        self.assertEqual(subprocess.run(command, capture_output=True, timeout=20).returncode, 2)
+        self.assertEqual(subprocess.run(command, capture_output=True, timeout=HANG_GUARD_SECONDS).returncode, 2)
         self.assertEqual(output.read_bytes(), original)
 
     def test_montage_refusals_do_not_create_output(self):

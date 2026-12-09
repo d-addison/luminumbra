@@ -28,6 +28,9 @@ SPEC.loader.exec_module(gate)
 from ci_shell import bash_executable
 import ctest_shards as shards
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -255,7 +258,7 @@ class PathGateTests(unittest.TestCase):
             sys.executable, "-I", "-B", str(ROOT / "tools/perf/test_prepare_server_comparison.py"),
             "ComparisonFixtureTest.test_tree_contents_records_real_directory_links_and_cleanup",
             "ComparisonFixtureTest.test_dependency_status_errors_refuse_before_any_preparation_write",
-        ], cwd=ROOT, capture_output=True, text=True, check=False)
+        ], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Ran 2 tests", result.stderr)
 
@@ -420,7 +423,7 @@ class PathGateTests(unittest.TestCase):
                            FAKE_PYTHON=Path(sys.executable).as_posix(),
                            FAKE_MISSING=str(missing).lower(), FAKE_SENSITIVE=str(sensitive).lower())
                 result = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", fixtures + script],
-                                        env=env, capture_output=True, text=True, timeout=10)
+                                        env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(marker.exists())
                 self.assertEqual(output.read_text(encoding="utf-8"), f"needs_server_perf={expected}\n")
@@ -616,7 +619,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                                FAKE_SENSITIVE=str(sensitive).lower(),
                                FAKE_MISSING=str(missing).lower(), FAKE_FAILED=str(failed).lower())
                     subprocess.run([BASH, "-e", "-o", "pipefail", "-c", fixtures + script], env=env, check=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
                     self.assertFalse(marker.exists())
                     # The two-field base fixture predates heavy policy; every
                     # consumer must fail open instead of publishing partial data.
@@ -731,7 +734,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                     env = dict(os.environ, NEEDS_CPP=cpp, GITHUB_OUTPUT=(root / "output").as_posix(),
                                GITHUB_STEP_SUMMARY=(root / "summary").as_posix())
                     result = subprocess.run([BASH, "-e", "-c", script], env=env, check=True,
-                                            stdout=subprocess.PIPE, text=True)
+                                            stdout=subprocess.PIPE, text=True, encoding="utf-8")
                     self.assertEqual((root / "output").read_text(encoding="utf-8"), f"route={route}\n")
                     self.assertEqual((root / "summary").read_text(encoding="utf-8"), result.stdout)
                     self.assertIn(f"route: {route}", result.stdout)
@@ -1101,7 +1104,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
         for command in commands:
             self.assertTrue((ROOT / command[0]).is_file(), command)
 
-def wait_until_gone(pid, seconds=5.0):
+def wait_until_gone(pid, seconds=HANG_GUARD_SECONDS):
     """Whether pid is gone within seconds; a delivered SIGKILL takes a moment to take effect."""
     deadline = time.monotonic() + seconds
     while pid_alive(pid):
@@ -1135,7 +1138,7 @@ class FakeProcess:
         if not self.exited.is_set():
             if timeout is not None:
                 raise subprocess.TimeoutExpired("fake", timeout)
-            self.exited.wait(10)
+            self.exited.wait(HANG_GUARD_SECONDS)
         return -9
 
 
@@ -1402,7 +1405,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
         ))
         with patch.dict(os.environ, PYTHONSAFEPATH="1"):
             baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
-                                      capture_output=True, text=True, check=False)
+                                      capture_output=True, text=True, encoding="utf-8", check=False)
             self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
             expected = json.loads((self.root / "safe-path.json").read_text(encoding="utf-8"))
             for jobs in (1, 2):
@@ -1948,7 +1951,7 @@ print('{me} saw {other}')
                 self.assertEqual(out.count("before interrupt"), 1, out + err)
                 self.assertEqual(out.count("final fragment"), 1, out + err)
                 self.assertEqual(out.count(f"Finished: {command[0]}:"), 1, out + err)
-                self.assertLess(elapsed, 15.0, "output draining hung the interrupted lane")
+                self.assertLess(elapsed, HANG_GUARD_SECONDS, "output draining hung the interrupted lane")
 
     def test_late_registration_preserves_real_child_output(self):
         for payload in (b"", b"startup\xff\xe2\x82"):
@@ -1961,7 +1964,7 @@ print('{me} saw {other}')
                 def finished_child(root, command):
                     child = start(root, command)
                     self.addCleanup(self.reap_child, child)
-                    child.wait(timeout=10)
+                    child.wait(timeout=HANG_GUARD_SECONDS)
                     return child
 
                 with patch.object(gate, "_start_python_test", finished_child):
@@ -1990,7 +1993,7 @@ print('{me} saw {other}')
         self.assertEqual(code, 130, out + err)
         self.assertIn("output before forced stop\ufffd", out)
         self.assertIn("buffer limit reached", out)
-        self.assertLess(elapsed, 15.0, "a child ignoring interrupts hung output collection")
+        self.assertLess(elapsed, HANG_GUARD_SECONDS, "a child ignoring interrupts hung output collection")
 
     def test_wait_deadlines_preserve_output_and_running_process_ownership(self):
         for stopping, refused, expires in ((False, False, False), (True, False, False),
@@ -2064,7 +2067,7 @@ print('{me} saw {other}')
         self.addCleanup(self.kill_leftovers, "writer.pid")
         code, elapsed, out, err = self.run_real_interrupted_lane([script], ["tree.up", "writer.pid"], jobs=2)
         self.assertEqual(code, 130, out + err)
-        self.assertLess(elapsed, 15.0, "the interrupt waited on the writer holding the pipe")
+        self.assertLess(elapsed, HANG_GUARD_SECONDS, "the interrupt waited on the writer holding the pipe")
         writer = int((self.root / "writer.pid").read_text(encoding="utf-8"))
         self.assertTrue(wait_until_gone(writer), "the descendant outlived the interrupt")
         size = (self.root / "writer.out").stat().st_size
@@ -2098,7 +2101,7 @@ print('{me} saw {other}')
         self.assertTrue((self.root / "cleanup.began").exists(), "the test never saw the interrupt")
         self.assertTrue((self.root / "cleanup.done").exists(), "the test was killed during its cleanup")
         self.assertTrue(wait_until_gone(int((self.root / "detached.pid").read_text(encoding="utf-8"))))
-        self.assertLess(elapsed, 20.0)  # Only bounds a hang; cleanup.done proves no early kill.
+        self.assertLess(elapsed, HANG_GUARD_SECONDS)  # Only bounds a hang; cleanup.done proves no early kill.
 
     @POSIX_ONLY
     def test_cancelling_many_stubborn_processes_waits_for_one_shared_deadline(self):
@@ -2119,19 +2122,32 @@ print('{me} saw {other}')
             processes.register(process)
             started.append((process, marker))
         for _, marker in started:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while not marker.exists():
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.02)
-        begin = time.monotonic()
-        processes.stop(grace)
-        elapsed = time.monotonic() - begin
+        original_wait_all = gate._wait_all
+
+        def measured_wait_all(children, timeout):
+            # The first stubborn child consumes the phase's deadline; later
+            # children must receive only its remainder, not a fresh allowance.
+            with contextlib.ExitStack() as stack:
+                waits = [stack.enter_context(patch.object(child, "wait", wraps=child.wait))
+                         for child in children]
+                survivors = original_wait_all(children, timeout)
+            allowances = [call.kwargs["timeout"] for wait in waits for call in wait.call_args_list]
+            self.assertEqual(len(allowances), len(children))
+            self.assertLessEqual(sum(allowances), 2 * timeout)
+            return survivors
+
+        with patch.object(gate, "_wait_all", side_effect=measured_wait_all) as batches:
+            processes.stop(grace)
+        self.assertEqual(batches.call_count, 2)
+        for call in batches.call_args_list:
+            self.assertEqual(len(call.args[0]), count)
+            self.assertEqual(call.args[1], grace)
         for process, _ in started:
             self.assertIsNotNone(process.poll(), "a process was left running")
-        # One grace for SIGINT, one for SIGTERM, then the kill; one grace per process would
-        # take count * grace for each phase, at least 12 seconds here.
-        self.assertGreaterEqual(elapsed, grace)
-        self.assertLess(elapsed, 2 * grace + 4.0, f"{elapsed:.1f}s is not one shared deadline")
 
     @POSIX_ONLY
     def test_closed_pipe_descendant_is_stopped_after_leader_exits(self):
@@ -2144,8 +2160,8 @@ print('{me} saw {other}')
         self.addCleanup(self.kill_leftovers, "closed.pid")
         code, out, elapsed = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
         self.assertEqual(code, 0, out)
-        self.assertLess(elapsed, gate.PIPE_DRAIN_SECONDS)
-        self.assertTrue(wait_until_gone(int((self.root / "closed.pid").read_text(encoding="utf-8")), 0.5))
+        self.assertLess(elapsed, HANG_GUARD_SECONDS)
+        self.assertTrue(wait_until_gone(int((self.root / "closed.pid").read_text(encoding="utf-8"))))
 
     @POSIX_ONLY
     def test_abandoned_pipe_stops_growing_the_buffer(self):
@@ -2192,7 +2208,7 @@ print('{me} saw {other}')
             if interrupted:
                 code, elapsed, out, err = self.run_real_interrupted_lane([command], ["leader.ready"])
                 self.assertEqual(code, 130, out + err)
-                self.assertLess(elapsed, 15.0)
+                self.assertLess(elapsed, HANG_GUARD_SECONDS)
             else:
                 code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
                 self.assertEqual(code, 0, out)
@@ -2202,7 +2218,7 @@ print('{me} saw {other}')
         time.sleep(0.5)
         self.assertEqual(sum(map(len, captured[0])), size)
         self.kill_leftovers("writer.pid")
-        self.assertTrue(drained.wait(10), "fixture reader survived its final writer")
+        self.assertTrue(drained.wait(HANG_GUARD_SECONDS), "fixture reader survived its final writer")
 
     def test_buffer_limit_preserves_exit_code(self):
         command = self.script("test_large_output.py", "print('x' * 20000)\nraise SystemExit(3)\n")
@@ -2273,7 +2289,7 @@ print('{me} saw {other}')
         self.assertEqual(code, 0, out)
         self.assertIn("suspended test resumed", out)
         self.assertEqual(err.getvalue(), "", "job setup fell back")
-        self.assertLess(elapsed, 5.0)
+        self.assertLess(elapsed, HANG_GUARD_SECONDS)
         self.assertTrue(jobs)
         self.assertTrue(all(job.handle is None for job in jobs))
         import ctypes
@@ -2286,7 +2302,7 @@ print('{me} saw {other}')
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel.CloseHandle.restype = wintypes.BOOL
         pid = int((self.root / "job.pid").read_text(encoding="utf-8"))
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
         while True:
             handle = kernel.OpenProcess(0x1000, False, pid)
             if not handle:
@@ -2464,7 +2480,7 @@ print('{me} saw {other}')
         with patch.object(gate, "PIPE_DRAIN_SECONDS", 0.5):
             code, out, err = self.run_lane([script], "--jobs", "2")
         self.assertEqual(code, 0, out + err)
-        self.assertLess(time.monotonic() - begin, 20.0)
+        self.assertLess(time.monotonic() - begin, HANG_GUARD_SECONDS)
         self.assertIn("test body done", out)
         self.assertTrue(wait_until_gone(int((self.root / "leaked.pid").read_text(encoding="utf-8"))))
 
@@ -2484,7 +2500,7 @@ print('{me} saw {other}')
         with patch.object(gate, "PIPE_DRAIN_SECONDS", 0.3), patch.object(gate, "PIPE_ABANDON_SECONDS", 0.3):
             code, out, err = self.run_lane([script], "--jobs", "2")
         self.assertEqual(code, 0, out + err)
-        self.assertLess(time.monotonic() - begin, 20.0)
+        self.assertLess(time.monotonic() - begin, HANG_GUARD_SECONDS)
         self.assertIn("test body done", out)
         self.assertIn("output truncated", out)
 

@@ -52,12 +52,12 @@ class VisualLint(unittest.TestCase):
         command = [sys.executable, "-I", "-B", str(Path(TOOL.__file__)), str(self.shots)]
         for color, expected in (((80, 100, 120), 0), ((255, 0, 255), 1)):
             self.image(color=color)
-            result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False, encoding="utf-8")
             self.assertEqual(result.returncode, expected)
             self.assertEqual(json.loads(result.stdout)["errors"], [])
             self.assertIn("Visual lint:", result.stderr)
         (self.shots / "frame.png").write_bytes(b"partial")
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False, encoding="utf-8")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(len(json.loads(result.stdout)["errors"]), 1)
         error_report = dict(frames=[], comparisons=[], finding_count=0,
@@ -372,7 +372,7 @@ class VisualLint(unittest.TestCase):
             (self.shots / "frame.png").unlink()
             os.mkfifo(self.shots / "frame.png")
             result = subprocess.run([sys.executable, "-I", "-B", str(Path(TOOL.__file__)), str(self.shots)],
-                                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False)
+                                    capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS, check=False)
             self.assertEqual(result.returncode, 2)
             alias = self.root / "redirected"
             alias.symlink_to(self.shots, target_is_directory=True)
