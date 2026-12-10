@@ -8,7 +8,9 @@
 #include "RenderPipeline.h"
 #include "UploadBudget.h"
 #include "WaterfallDetect.h"
+#include "core/CaptureSizePolicy.h"
 #include "core/Log.h"
+#include "core/RuntimeScenarioConfig.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 
@@ -371,6 +373,23 @@ bool RunSceneSurvey(GLFWwindow* window,
                 {"finite_hydrology", session.FiniteHydrologyEnabled()},
                 {"session_ticked", false}};
             LUMINUMBRA_CORE_INFO("SceneSurveyWaterfall {}", waterfall.dump());
+        }
+
+        // Recheck each target after rendering: never scan or read an uncalibrated verdict frame.
+        if (capture_verdict) {
+            using namespace Luminumbra::Client::ScenarioHarness;
+            glfwGetFramebufferSize(window, &fbw, &fbh);
+            const auto size = JudgeCaptureSize({kCapturePinnedWidth, kCapturePinnedHeight},
+                                               {fbw, fbh},
+                                               {static_cast<int>(pipeline.internal_width()),
+                                                static_cast<int>(pipeline.internal_height())},
+                                               {static_cast<int>(pipeline.screen_width()),
+                                                static_cast<int>(pipeline.screen_height())});
+            if (!size.accepted) {
+                LUMINUMBRA_CORE_ERROR("Capture refused: {}", size.detail);
+                capture_verdict->mark_unmeasured(size.detail);
+                return false;
+            }
         }
 
         // The image and scan share a capture stem and one joint completion verdict.
