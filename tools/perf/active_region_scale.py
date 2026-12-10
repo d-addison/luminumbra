@@ -55,6 +55,8 @@ def validate_sample(sample, records, chunks):
             or not integer(sample.get("chunks_requested"), 1, MAX_CHUNKS)
             or sample["records_requested"] != records or sample["chunks_requested"] != chunks):
         raise ValueError("sample workload identity mismatch")
+    if type(sample.get("durable", True)) is not bool:
+        raise ValueError("invalid sample durability mode")
     for group, phases, counts in (("scheduler", SCHEDULER, LEDGER_COUNTS),
                                   ("saves", SAVES, SAVE_COUNTS)):
         observations = sample.get(group)
@@ -103,6 +105,7 @@ def build_report(runs, sizes, chunks, repeats):
     if not isinstance(runs, list) or len(runs) != len(sizes) * repeats:
         raise ValueError("missing measurement samples")
     identity = None
+    durable = None
     by_size = {size: {} for size in sizes}
     for run in runs:
         if not isinstance(run, dict):
@@ -116,6 +119,10 @@ def build_report(runs, sizes, chunks, repeats):
                 or not integer(repeat, 0, repeats - 1) or repeat in by_size[size]):
             raise ValueError("duplicate or unknown measurement sample")
         validate_sample(run.get("sample"), size, chunks)
+        sample_durable = run["sample"].get("durable", True)
+        if durable is not None and sample_durable != durable:
+            raise ValueError("mixed sample durability modes")
+        durable = sample_durable
         by_size[size][repeat] = run["sample"]
     summaries = []
     for size in sorted(sizes):
@@ -139,6 +146,7 @@ def build_report(runs, sizes, chunks, repeats):
                                   **({"digests": [row["digest"] for row in rows]}
                                      if group == "scheduler" else {})})
     return {"schema": "luminumbra.active_region_scale_report.v1", "identity": identity,
+            "durable": durable,
             "sizes": sorted(sizes), "chunks": chunks, "repeats": repeats,
             "summaries": summaries}
 
@@ -171,9 +179,11 @@ def measurement_identity(root, binary):
             "fixture_hash": resolved_fixture_hash(root), "recipe": RECIPE}
 
 
-def capture(binary, root, evidence, sizes, chunks, repeats, progress=None):
+def capture(binary, root, evidence, sizes, chunks, repeats, progress=None, *, durable=True):
     # Validate the entire bounded matrix and content identity before creating evidence.
     validate_matrix(sizes, chunks, repeats)
+    if type(durable) is not bool:
+        raise ValueError("invalid capture durability mode")
     if evidence.resolve().is_relative_to(root.resolve()):
         raise ValueError("evidence must be outside the source tree")
     # progress(step, seconds) reports where a slow capture spends its time.
@@ -189,6 +199,10 @@ def capture(binary, root, evidence, sizes, chunks, repeats, progress=None):
             command = [str(binary), "--root", str(root), "--work-dir",
                        str(evidence / f"fixture-{size}-{repeat}"),
                        "--records", str(size), "--chunks", str(chunks)]
+            # Only the producer contract opts out. CLI perf captures retain all
+            # durable writes and the full default matrix.
+            if not durable:
+                command.extend(["--durable", "false"])
             started = time.monotonic()
             completed = subprocess.run(command, cwd=root, check=True, capture_output=True,
                                        text=True, encoding="utf-8")
@@ -198,6 +212,8 @@ def capture(binary, root, evidence, sizes, chunks, repeats, progress=None):
                 raise ValueError("oversized measurement output")
             sample = json.loads(completed.stdout, object_pairs_hook=unique_object)
             validate_sample(sample, size, chunks)
+            if sample.get("durable", True) != durable:
+                raise ValueError("producer durability mode mismatch")
             saves = " ".join(f"{phase}={sample['saves'][phase]['elapsed_ms']:.0f}ms" for phase in SAVES)
             report_step(f"launch records={size} repeat={repeat} {saves}", elapsed)
             run = {"identity": identity, "records": size, "repeat": repeat,

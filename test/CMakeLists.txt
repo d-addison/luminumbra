@@ -3111,10 +3111,18 @@ add_test(NAME ActiveRegionRecordEvidenceContract_region_and_lz4_framing_refusals
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_records.py"
         ActiveRegionRecordEvidenceContract.test_region_and_lz4_framing_refusals_and_overlap)
 set_tests_properties(ActiveRegionRecordEvidenceContract_region_and_lz4_framing_refusals_and_overlap PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
-add_test(NAME ActiveRegionRecordEvidenceContract_saved_member_range_receipt_and_artifact_failures_at_every_boundary
+add_test(NAME ActiveRegionRecordEvidenceContract_saved_member_range_receipt_and_artifact_failures_at_saved
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_records.py"
-        ActiveRegionRecordEvidenceContract.test_saved_member_range_receipt_and_artifact_failures_at_every_boundary)
-set_tests_properties(ActiveRegionRecordEvidenceContract_saved_member_range_receipt_and_artifact_failures_at_every_boundary PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+        ActiveRegionRecordEvidenceContract.test_saved_member_range_receipt_and_artifact_failures_at_saved)
+set_tests_properties(ActiveRegionRecordEvidenceContract_saved_member_range_receipt_and_artifact_failures_at_saved PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME ActiveRegionRecordEvidenceContract_saved_member_range_receipt_and_artifact_failures_at_revisited
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_records.py"
+        ActiveRegionRecordEvidenceContract.test_saved_member_range_receipt_and_artifact_failures_at_revisited)
+set_tests_properties(ActiveRegionRecordEvidenceContract_saved_member_range_receipt_and_artifact_failures_at_revisited PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+add_test(NAME ActiveRegionRecordEvidenceContract_saved_member_range_receipt_and_artifact_failures_at_reopened
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_records.py"
+        ActiveRegionRecordEvidenceContract.test_saved_member_range_receipt_and_artifact_failures_at_reopened)
+set_tests_properties(ActiveRegionRecordEvidenceContract_saved_member_range_receipt_and_artifact_failures_at_reopened PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 add_test(NAME ActiveRegionRecordEvidenceContract_edited_payload_size_must_be_known_positive_and_bounded
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_records.py"
         ActiveRegionRecordEvidenceContract.test_edited_payload_size_must_be_known_positive_and_bounded)

@@ -88,39 +88,54 @@ class ActiveRegionRecordEvidenceContract(EvidenceFixture):
                               (b"\xf0\xff\x01" + b"x" * 271, b"x" * 271)):
             self.assertEqual(check.decode_lz4(raw, len(expected)), expected)
 
-    def test_saved_member_range_receipt_and_artifact_failures_at_every_boundary(self):
+    # One CTest per saved boundary: each case pays several artifact reads and
+    # writes, and on Windows all 42 in one process used 55-81% of the timeout.
+    SAVED_MEMBER_BOUNDARIES = ("saved", "revisited", "reopened")
+
+    def test_saved_member_range_receipt_and_artifact_failures_at_saved(self):
+        self.assert_saved_member_failures_refused("saved")
+
+    def test_saved_member_range_receipt_and_artifact_failures_at_revisited(self):
+        self.assert_saved_member_failures_refused("revisited")
+
+    def test_saved_member_range_receipt_and_artifact_failures_at_reopened(self):
+        self.assert_saved_member_failures_refused("reopened")
+
+    def assert_saved_member_failures_refused(self, boundary):
+        # The split must keep covering every stage that retains a saved member.
+        self.assertEqual(self.SAVED_MEMBER_BOUNDARIES, check.TOUR_STAGES[2:])
         original_tour = self.artifact("tour.json")
-        for index in range(2, len(check.TOUR_STAGES)):
-            for failure in ("missing", "inventory", "tampered", "receipt", "size", "digest", "empty", "offset",
-                            "negative", "boolean", "end", "truncated", "huge", "unknown"):
-                with self.subTest(stage=check.TOUR_STAGES[index], failure=failure):
-                    tour = copy.deepcopy(original_tour)
-                    stage = tour["stages"][index]
-                    name = stage["saved_member"]
-                    # Each case touches only this member and tour.json; restoring
-                    # just those keeps the suite inside its 5 s CTest budget.
-                    self.restore(name, "tour.json")
-                    if failure == "missing":
-                        (self.root / name).unlink()
-                    elif failure == "inventory":
-                        del self.manifest["files"][name]
-                    elif failure == "tampered":
-                        (self.root / name).write_bytes(b"lost")
-                    elif failure == "receipt":
-                        stage["saved_member_sha256"] = "f" * 64
-                    elif failure == "size":
-                        self.update(name, b"edit plus water")
-                    elif failure in ("digest", "empty"):
-                        self.update(name, b"lost" if failure == "digest" else b"")
-                    elif failure == "unknown":
-                        stage["saved_member"] = "unregistered.bin"
-                    else:
-                        stage["payload_offset"] = {"offset": None, "negative": -1,
-                                                   "boolean": True, "end": 4, "truncated": 1,
-                                                   "huge": 1e38}[failure]
-                    self.update("tour.json", tour)
-                    with self.assertRaises((OSError, ValueError)):
-                        self.validate_retained_tour()
+        index = check.TOUR_STAGES.index(boundary)
+        for failure in ("missing", "inventory", "tampered", "receipt", "size", "digest", "empty", "offset",
+                        "negative", "boolean", "end", "truncated", "huge", "unknown"):
+            with self.subTest(stage=boundary, failure=failure):
+                tour = copy.deepcopy(original_tour)
+                stage = tour["stages"][index]
+                name = stage["saved_member"]
+                # Each case touches only this member and tour.json; restoring
+                # just those keeps each boundary inside its CTest budget.
+                self.restore(name, "tour.json")
+                if failure == "missing":
+                    (self.root / name).unlink()
+                elif failure == "inventory":
+                    del self.manifest["files"][name]
+                elif failure == "tampered":
+                    (self.root / name).write_bytes(b"lost")
+                elif failure == "receipt":
+                    stage["saved_member_sha256"] = "f" * 64
+                elif failure == "size":
+                    self.update(name, b"edit plus water")
+                elif failure in ("digest", "empty"):
+                    self.update(name, b"lost" if failure == "digest" else b"")
+                elif failure == "unknown":
+                    stage["saved_member"] = "unregistered.bin"
+                else:
+                    stage["payload_offset"] = {"offset": None, "negative": -1,
+                                               "boolean": True, "end": 4, "truncated": 1,
+                                               "huge": 1e38}[failure]
+                self.update("tour.json", tour)
+                with self.assertRaises((OSError, ValueError)):
+                    self.validate_retained_tour()
 
     def test_edited_payload_size_must_be_known_positive_and_bounded(self):
         original = self.artifact("tour.json")
