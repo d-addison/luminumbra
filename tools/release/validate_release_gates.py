@@ -53,6 +53,19 @@ RELEASE_VERSION = re.compile(rf"({CORE_VERSION})(?:-(rc\.[1-9][0-9]*|dev))?")
 VERDICT_SCHEMA = "luminumbra.verdict.v1"
 # Native detector limits are calibrated on this framebuffer; never rescale the limits.
 NATIVE_VERDICT_CAPTURE_SIZE = (3840, 1600)
+# The engine judges an integer-factor downsample of the framebuffer (FrameHealth.cpp Downsample(),
+# FrameHealthThresholds in FrameHealth.h), so verdict frames report the analysis size, not the
+# capture size: a calibrated 3840x1600 capture always reports analysis 1920x800.
+FRAME_HEALTH_ANALYSIS_REFERENCE_HEIGHT = 800
+FRAME_HEALTH_DOWNSAMPLE_ROUNDING_HEIGHT = 400
+
+
+def native_analysis_size(width: int, height: int) -> tuple[int, int]:
+    factor = max(1, (height + FRAME_HEALTH_DOWNSAMPLE_ROUNDING_HEIGHT) // FRAME_HEALTH_ANALYSIS_REFERENCE_HEIGHT)
+    return width // factor, height // factor
+
+
+NATIVE_VERDICT_ANALYSIS_SIZE = native_analysis_size(*NATIVE_VERDICT_CAPTURE_SIZE)
 DEFECT_CHECK_IDS = ("edge_black_wedge", "bright_specks")
 VERDICT_REQUIRED_CHECK_IDS = {
     "timelapse": frozenset({"twilight_cliff", "clear_moon_night_underexposed",
@@ -1007,13 +1020,15 @@ def validate_check_values(check: dict, records: list, anomalous: int, name: str)
 
 def validate_verdict_capture_size(records: object, name: str) -> None:
     width, height = NATIVE_VERDICT_CAPTURE_SIZE
+    analysis_width, analysis_height = NATIVE_VERDICT_ANALYSIS_SIZE
     require(type(records) is list and bool(records), f"native verdict {name} has no frame_records")
     for index, frame in enumerate(records):
         require(type(frame) is dict, f"native verdict {name} frame_records[{index}] must be an object")
         actual = (frame.get("analysis_width"), frame.get("analysis_height"))
-        require(all(type(value) is int for value in actual) and actual == NATIVE_VERDICT_CAPTURE_SIZE,
+        require(all(type(value) is int for value in actual) and actual == NATIVE_VERDICT_ANALYSIS_SIZE,
                 f"native verdict {name} frame_records[{index}] capture size requires "
-                f"{width}x{height}; got {actual[0]}x{actual[1]}")
+                f"{width}x{height} (analysis {analysis_width}x{analysis_height}); "
+                f"got analysis {actual[0]}x{actual[1]}")
 
 
 def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, ...]) -> None:

@@ -359,7 +359,7 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
         with mock.patch.object(records.subprocess, "run", side_effect=client):
             result = self.invoke("capture", "--client", "client", "--out", self.root / "verdicts")
         self.assertEqual(result[0], 1, result)
-        self.assertIn("capture size requires 3840x1600; got 1028x749", result[2])
+        self.assertIn("capture size requires 3840x1600 (analysis 1920x800); got analysis 1028x749", result[2])
 
     def test_capture_exit_missing_timeout_and_check_failure(self):
         for kind in ("exit", "missing", "timeout", "check"):
