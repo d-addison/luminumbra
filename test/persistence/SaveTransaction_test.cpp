@@ -2,6 +2,7 @@
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/persistence/RecoveryDurability.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
+#include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -120,6 +121,23 @@ TEST(SaveTransaction, IndexedEnergyValidationRejectsCanonicalFingerprintOfMalfor
 namespace {
 
 using TreeMap = std::map<std::string, std::string>;
+
+class ScopedCurrentPath {
+public:
+    explicit ScopedCurrentPath(const fs::path& directory)
+        : m_previous(fs::current_path()) {
+        fs::current_path(directory);
+    }
+    ~ScopedCurrentPath() {
+        std::error_code error;
+        fs::current_path(m_previous, error);
+    }
+    ScopedCurrentPath(const ScopedCurrentPath&) = delete;
+    ScopedCurrentPath& operator=(const ScopedCurrentPath&) = delete;
+
+private:
+    fs::path m_previous;
+};
 
 class TempSave {
 public:
@@ -1454,9 +1472,12 @@ TEST(SaveTransaction, AbortRestoresPreviousBytesAndRemovesCreatedMembers) {
 
 TEST(SaveTransaction, AbsoluteTransactionProtectsEquivalentRelativeWriterPaths) {
     TempSave save;
+    // A relative path cannot cross Windows drives (checkout and TEMP may differ).
+    const ScopedCurrentPath working_directory(save.path().parent_path());
     ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
     const auto before = Tree(save.path());
     const auto relative = fs::relative(save.path(), fs::current_path());
+    ASSERT_FALSE(relative.empty());
     ASSERT_TRUE(relative.is_relative());
     SaveTransaction transaction(fs::absolute(save.path()), 2, {}, &RawDigest);
     ASSERT_TRUE(transaction.begin(nullptr));
@@ -1561,6 +1582,147 @@ TEST(SaveTransaction, CollidingJournalStripeAllowsMemberUpdateAndRemoval) {
     }
 }
 
+TEST(SaveTransaction, RepeatedPublicationsFlushOnlyChangingDirectories) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+    reset_durability_counts_for_testing();
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "aether_state.efs", "second"));
+    // Only the source/retirement staging directory and the save directory changed.
+    // Windows persists these namespace transitions through file operations instead.
+    EXPECT_LE(read_durability_counts_for_testing().directory_flushes, 2u);
+    transaction.abort(nullptr);
+    EXPECT_FALSE(journal_pending(save.path()));
+    EXPECT_FALSE(fs::exists(save.path() / "world_info.json"));
+    EXPECT_FALSE(fs::exists(save.path() / "aether_state.efs"));
+}
+
+TEST(SaveTransaction, RepeatedPublicationInterruptionRestoresBothMembers) {
+    const std::array<SnapshotStepHook, 2> interruptions{
+        +[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "before-replace" && path.filename() == "aether_state.efs")
+                throw std::runtime_error("publication interrupted before replacement");
+        },
+        +[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "after-replace" && path.filename() == "aether_state.efs")
+                throw std::runtime_error("publication interrupted after replacement");
+        }};
+    for (std::size_t phase = 0; phase < interruptions.size(); ++phase) {
+        SCOPED_TRACE(phase);
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+        {
+            const HookGuard hook(interruptions[phase]);
+            EXPECT_THROW(
+                WorldSaveService::write_member_bytes(save.path(), "aether_state.efs", "second"),
+                std::runtime_error);
+        }
+        transaction.abort(nullptr);
+        EXPECT_FALSE(journal_pending(save.path()));
+        EXPECT_EQ(Tree(save.path()), baseline);
+    }
+}
+
+TEST(SaveTransaction, PublicationCallbacksInvalidateAncestorDurability) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+    reset_durability_counts_for_testing();
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+    const auto first = read_durability_counts_for_testing();
+    reset_durability_counts_for_testing();
+    {
+        const HookGuard hook(+[](const char*, const fs::path&) {});
+        ASSERT_TRUE(
+            WorldSaveService::write_member_bytes(save.path(), "aether_state.efs", "second"));
+    }
+    // Callback execution invalidates filesystem observations even when this
+    // particular callback leaves names alone. Windows has no directory flushes.
+    EXPECT_GE(read_durability_counts_for_testing().directory_flushes, first.directory_flushes);
+    transaction.abort(nullptr);
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(SaveTransaction, DeferredAncestorFlushesDoNotSupplyCompletedProofs) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+    invalidate_snapshot_observations();
+    {
+        detail::DirectoryFlushBatch directories;
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+        // Destruction cancels deferral; it does not establish a durability barrier.
+    }
+    reset_durability_counts_for_testing();
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "aether_state.efs", "second"));
+#if !defined(_WIN32)
+    // The second publication must still establish every strict ancestor, in
+    // addition to flushing the save directory whose member entries changed.
+    EXPECT_GT(read_durability_counts_for_testing().directory_flushes, 2u);
+#else
+    EXPECT_EQ(read_durability_counts_for_testing().directory_flushes, 0u);
+#endif
+    transaction.abort(nullptr);
+    EXPECT_FALSE(journal_pending(save.path()));
+    EXPECT_FALSE(fs::exists(save.path() / "world_info.json"));
+    EXPECT_FALSE(fs::exists(save.path() / "aether_state.efs"));
+}
+
+TEST(SaveTransaction, JournalCountersIncludeBothSingleRecordBarriersAndBatchBarrier) {
+    TempSave save;
+    ASSERT_TRUE(fs::create_directory(save.path() / "journal"));
+    const auto control = save.path() / "journal/txn.json";
+    WorldSaveService::ArtifactIdentity identity{};
+    ASSERT_TRUE(WorldSaveService::append_journal_record(control, "{}\n", identity, nullptr));
+    for (const bool batch : {false, true}) {
+        reset_durability_counts_for_testing();
+        ASSERT_TRUE(WorldSaveService::append_journal_record(
+            control, batch ? "{}\n{}\n" : "{}\n", identity, nullptr));
+        const auto counts = read_durability_counts_for_testing();
+        EXPECT_EQ(counts.journal_appends, 1u);
+        EXPECT_EQ(counts.file_flushes, batch ? 1u : 2u);
+        EXPECT_EQ(counts.journal_file_flushes, counts.file_flushes);
+        EXPECT_EQ(counts.directory_flushes, 0u);
+        EXPECT_EQ(counts.write_through_moves, 0u);
+    }
+}
+
+TEST(SaveTransaction, ConsecutiveImplicitPreparedPublicationsReleaseDurabilityOwnership) {
+    for (const bool indexed : {false, true}) {
+        SCOPED_TRACE(indexed);
+        TempSave save;
+        if (indexed) {
+            ASSERT_TRUE(PublishRegionGroup(save.path(), 1, true));
+        }
+        WorldStreamingState state;
+        const auto chunk = state.get_or_create_chunk({0, 0, 0});
+        chunk->set_state(ChunkState::Ready);
+        constexpr std::size_t lattice =
+            static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
+        for (unsigned publication = 0; publication < 2; ++publication) {
+            chunk->sdf_data.assign(lattice, static_cast<float>(publication));
+            chunk->mark_voxel_data_dirty();
+            WorldSaveService::PreparedWorldWrite prepared;
+            ASSERT_TRUE(prepared.prepare(state, save.path(), true, nullptr));
+            ASSERT_TRUE(prepared.publish(nullptr));
+            EXPECT_FALSE(journal_pending(save.path()));
+            SnapshotIndex index;
+            ASSERT_TRUE(read_snapshot_index(save.path(), index, nullptr));
+            EXPECT_EQ(snapshot_index_exists(save.path()), indexed);
+            EXPECT_EQ(index.generation, indexed ? publication + 2u : 0u);
+        }
+    }
+}
+
 TEST(SaveTransaction, PreparedRegionGroupDurabilityCountsScaleWithDataOnly) {
     TempSave baseline;
     ASSERT_TRUE(PublishRegionGroup(baseline.path(), 12, true));
@@ -1576,13 +1738,16 @@ TEST(SaveTransaction, PreparedRegionGroupDurabilityCountsScaleWithDataOnly) {
                   << " journal_appends=" << counts[index].journal_appends
                   << " directory_flushes=" << counts[index].directory_flushes
                   << " file_flushes=" << counts[index].file_flushes << '\n';
+        ASSERT_LE(counts[index].journal_file_flushes, counts[index].file_flushes);
+        const auto payload_flushes =
+            counts[index].file_flushes - counts[index].journal_file_flushes;
 #if !defined(_WIN32)
         // Undo and incoming data once per region; index/control/envelope are fixed.
-        EXPECT_LE(counts[index].file_flushes, 2u * static_cast<std::size_t>(sizes[index]) + 8u);
+        EXPECT_LE(payload_flushes, 2u * static_cast<std::size_t>(sizes[index]) + 8u);
 #else
         // Windows flushes published undo/incoming handles and completes each
         // undo file again; directories cannot provide a POSIX namespace barrier.
-        EXPECT_LE(counts[index].file_flushes, 5u * static_cast<std::size_t>(sizes[index]) + 16u);
+        EXPECT_LE(payload_flushes, 5u * static_cast<std::size_t>(sizes[index]) + 16u);
 #endif
     }
     EXPECT_EQ(counts[0].directory_flushes, counts[1].directory_flushes);
@@ -2956,7 +3121,9 @@ TEST(SaveTransaction, CreationRollbackCompletesFilesBeforeJournalAndRetriesEvery
 
 TEST(SaveTransaction, CreationRollbackCompletesRecordedTemporaryOutsideRegistry) {
     TempSave parent;
-    const auto root = parent.path() / "created";
+    // The registry canonicalizes its names. Journal inventory must admit the
+    // same files through an equivalent caller spelling, also without symlinks.
+    const auto root = parent.path() / "." / "created";
     CreatedWorldArtifacts artifacts;
     artifacts.create_root(root);
     artifacts.write_file(root / "world_info.json", "uncommitted");
@@ -2968,7 +3135,9 @@ TEST(SaveTransaction, CreationRollbackCompletesRecordedTemporaryOutsideRegistry)
     // neutral root, outside the creation registry but inside the v6 inventory.
     const auto temporary = root / entry.at("undo_temporary").get<std::string>();
     fs::rename(journal_directory(root) / entry.at("undo").get<std::string>(), temporary);
-    transaction.abort(nullptr);
+    std::vector<std::string> errors;
+    transaction.abort(&errors);
+    EXPECT_TRUE(errors.empty()) << ::testing::PrintToString(errors);
     EXPECT_FALSE(journal_pending(root));
     EXPECT_TRUE(artifacts.rollback().empty());
     EXPECT_FALSE(fs::exists(root));
@@ -3234,6 +3403,130 @@ TEST(SaveTransaction, TornJournalTailsRestoreCompletedOwnershipAndAllowTheNextSa
         }
         ASSERT_TRUE(CommitOnce(save.path(), 3, {{"world_info.json", "next"}}));
         EXPECT_EQ(Get(save.path() / "world_info.json"), "next");
+    }
+}
+
+TEST(SaveTransaction, RecoveryDetachesInitialControlWithoutChangingNeutralAliases) {
+    for (const unsigned aliases : {1u, 2u}) {
+        SCOPED_TRACE(aliases);
+        const TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        const auto control = journal_directory(save.path()) / "txn.json";
+        if (aliases == 2)
+            Put(control, Get(control) + "{\"record\":"); // An unpublished, partial record tail.
+        const auto original = Get(control);
+        // Model interruption after linking the initial header, before its
+        // unrecorded root staging name is retired. Extra neutral links must
+        // remain untouched too; none belongs to the journal inventory.
+        for (unsigned alias = 0; alias < aliases; ++alias)
+            fs::create_hard_link(control, save.path() / ("neutral.tmp." + std::to_string(alias)));
+        std::vector<std::string> errors;
+        ASSERT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::RolledBack)
+            << (errors.empty() ? "" : errors.front());
+        for (unsigned alias = 0; alias < aliases; ++alias) {
+            const auto neutral = save.path() / ("neutral.tmp." + std::to_string(alias));
+            EXPECT_EQ(Get(neutral), original);
+            EXPECT_EQ(fs::hard_link_count(neutral), aliases - alias);
+            ASSERT_TRUE(fs::remove(neutral));
+            // Removing one name changes the count of the remaining aliases.
+            if (alias + 1 < aliases) {
+                EXPECT_EQ(
+                    fs::hard_link_count(save.path() / ("neutral.tmp." + std::to_string(alias + 1))),
+                    aliases - alias - 1);
+            }
+        }
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+        transaction.abort(nullptr);
+        ASSERT_TRUE(CommitOnce(save.path(), 3, {{"world_info.json", "next"}}));
+    }
+}
+
+TEST(SaveTransaction, InitialControlDetachmentRefusesAChangedOrMissingJournalName) {
+    for (const bool replaced : {false, true}) {
+        SCOPED_TRACE(replaced);
+        const TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        static fs::path control, displaced;
+        static bool replace = false;
+        static bool fired = false;
+        control = journal_directory(save.path()) / "txn.json";
+        displaced = save.path() / "displaced-control";
+        replace = replaced;
+        fired = false;
+        const auto original = Get(control);
+        const auto neutral = save.path() / "neutral.tmp.header";
+        fs::create_hard_link(control, neutral);
+        std::vector<std::string> errors;
+        {
+            HookGuard hook(+[](const char* step, const fs::path&) {
+                if (fired || std::string_view(step) != "crash-staging-written")
+                    return;
+                fired = true;
+                fs::rename(control, displaced);
+                if (replace)
+                    Put(control, "foreign control");
+            });
+            EXPECT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::Failed);
+        }
+        ASSERT_TRUE(fired);
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(Get(neutral), original);
+        EXPECT_EQ(Get(displaced), original);
+        if (replaced) {
+            EXPECT_EQ(Get(control), "foreign control");
+        } else {
+            EXPECT_FALSE(fs::exists(control));
+        }
+        EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+        transaction.abort(nullptr);
+    }
+}
+
+TEST(SaveTransaction, InitialControlDetachmentCanRetryEveryPortableDiskBoundary) {
+    for (const std::string_view boundary :
+         {"crash-staging-written", "crash-artifact-removed", "before-replace", "after-replace"}) {
+        SCOPED_TRACE(boundary);
+        const TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        const auto control = journal_directory(save.path()) / "txn.json";
+        const auto original = Get(control);
+        const auto neutral = save.path() / "neutral.tmp.header";
+        fs::create_hard_link(control, neutral);
+        static std::string_view selected;
+        static bool fired = false;
+        selected = boundary;
+        fired = false;
+        std::vector<std::string> errors;
+        {
+            HookGuard hook(+[](const char* step, const fs::path&) {
+                if (!fired && std::string_view(step) == selected) {
+                    fired = true;
+                    throw std::runtime_error("interrupted initial control detachment");
+                }
+            });
+            EXPECT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::Failed);
+        }
+        ASSERT_TRUE(fired);
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(Get(neutral), original);
+        const auto retained = UnregisteredStaging(save.path());
+        errors.clear();
+        const auto expected = boundary == "crash-artifact-removed" || boundary == "before-replace"
+                                  ? RecoveryOutcome::DiscardedStale
+                                  : RecoveryOutcome::RolledBack;
+        ASSERT_EQ(recover_pending_journal(save.path(), &errors), expected)
+            << (errors.empty() ? "" : errors.front());
+        EXPECT_EQ(RecoveredCommittedTree(save.path(), retained), baseline);
+        transaction.abort(nullptr);
     }
 }
 
@@ -4847,7 +5140,9 @@ void CheckReceiptVersionRoundTrip(ReceiptEncoding encoding) {
     ASSERT_TRUE(fs::exists(undo));
     const auto undo_bytes = Get(undo);
 #endif
-    EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    std::vector<std::string> errors;
+    EXPECT_NE(recover_pending_journal(save.path(), &errors), RecoveryOutcome::Failed)
+        << ::testing::PrintToString(errors);
     EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
 #if defined(_WIN32)
     if (historical || missing_identity) {
@@ -5191,8 +5486,10 @@ TEST(SaveTransaction, RetainedDirectoryMoveRefusesInvalidOwnershipWithoutMutatio
         WorldSaveService::retain_owned_directory(source, destination, directory, root, nullptr));
     EXPECT_TRUE(fs::is_empty(destination));
     ASSERT_TRUE(fs::remove(destination));
+    std::vector<std::string> errors;
     ASSERT_TRUE(
-        WorldSaveService::retain_owned_directory(source, destination, directory, root, nullptr));
+        WorldSaveService::retain_owned_directory(source, destination, directory, root, &errors))
+        << ::testing::PrintToString(errors);
     EXPECT_FALSE(fs::exists(source));
     EXPECT_EQ(Get(destination / "payload"), "preserve");
     WorldSaveService::ArtifactIdentity moved{};
@@ -5751,6 +6048,7 @@ TEST(SaveTransaction, RecoveryRestoresRetiringControlAndRefusesInvalidRetiringEv
     for (const auto* input : {"valid", "empty", "partial", "unknown", "directory"}) {
         SCOPED_TRACE(input);
         TempSave save, retained;
+        const ScopedCurrentPath working_directory(save.path().parent_path());
         ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
         const auto baseline = Tree(save.path());
         SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
@@ -5761,9 +6059,9 @@ TEST(SaveTransaction, RecoveryRestoresRetiringControlAndRefusesInvalidRetiringEv
         const auto saved_control = retained.path() / "control";
         if (std::string_view(input) == "valid") {
             fs::rename(control, slot);
-            EXPECT_EQ(
-                recover_pending_journal(fs::relative(save.path(), fs::current_path()), nullptr),
-                RecoveryOutcome::RolledBack);
+            const auto relative = fs::relative(save.path(), fs::current_path());
+            ASSERT_FALSE(relative.empty());
+            EXPECT_EQ(recover_pending_journal(relative, nullptr), RecoveryOutcome::RolledBack);
             EXPECT_EQ(Tree(save.path()), baseline);
             EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
         } else {
@@ -6447,7 +6745,15 @@ TEST(SaveTransaction, SnapshotInputsDistinguishMissingInvalidAndOversized) {
     std::vector<std::string> errors;
     ASSERT_TRUE(read_snapshot_index(save.path(), index, &errors));
     EXPECT_FALSE(snapshot_index_exists(save.path()));
+    {
+        std::uint64_t links = 0;
+        EXPECT_FALSE(SavedInputFile(path).link_count(links));
+    }
     fs::create_directory(path);
+    {
+        std::uint64_t links = 0;
+        EXPECT_FALSE(SavedInputFile(path).link_count(links));
+    }
     EXPECT_TRUE(snapshot_index_exists(save.path()));
     EXPECT_FALSE(read_snapshot_index(save.path(), index, &errors));
     std::uint64_t bytes = 0;

@@ -429,7 +429,8 @@ TEST(AudioPropagationCache, OlderAsyncGenerationCannotRepopulateCurrentCache) {
 TEST(AudioPropagationStartup, FailureAfterSecondWorkerJoinsEveryStartedWorker) {
     PropagationTestState state;
     state.fail_after_workers = 2;
-    state.failure = std::make_exception_ptr(std::runtime_error("startup failure after worker two"));
+    constexpr std::string_view expected_message = "startup failure after worker two";
+    state.failure = std::make_exception_ptr(std::runtime_error(expected_message.data()));
     ScopedTestState hooks(state);
     std::exception_ptr caught;
     try {
@@ -437,7 +438,16 @@ TEST(AudioPropagationStartup, FailureAfterSecondWorkerJoinsEveryStartedWorker) {
     } catch (...) {
         caught = std::current_exception();
     }
-    EXPECT_EQ(caught, state.failure);
+    // rethrow_exception/current_exception may copy the exception on MSVC.
+    // Startup must preserve its type and message, not exception_ptr identity.
+    ASSERT_NE(caught, nullptr);
+    try {
+        std::rethrow_exception(caught);
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string_view(error.what()), expected_message);
+    } catch (...) {
+        FAIL() << "startup changed the exception type";
+    }
     EXPECT_EQ(state.started.load(), 2U);
     EXPECT_EQ(state.exited.load(), 2U);
     EXPECT_EQ(state.joined.load(), 2U);
@@ -446,7 +456,8 @@ TEST(AudioPropagationStartup, FailureAfterSecondWorkerJoinsEveryStartedWorker) {
 TEST(AudioPropagationStartup, LoggingBoundaryFailureJoinsEveryStartedWorker) {
     PropagationTestState state;
     state.fail_before_logging = true;
-    state.failure = std::make_exception_ptr(std::runtime_error("startup logging failure"));
+    constexpr std::string_view expected_message = "startup logging failure";
+    state.failure = std::make_exception_ptr(std::runtime_error(expected_message.data()));
     ScopedTestState hooks(state);
     std::exception_ptr caught;
     try {
@@ -454,7 +465,16 @@ TEST(AudioPropagationStartup, LoggingBoundaryFailureJoinsEveryStartedWorker) {
     } catch (...) {
         caught = std::current_exception();
     }
-    EXPECT_EQ(caught, state.failure);
+    // rethrow_exception/current_exception may copy the exception on MSVC.
+    // Startup must preserve its type and message, not exception_ptr identity.
+    ASSERT_NE(caught, nullptr);
+    try {
+        std::rethrow_exception(caught);
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string_view(error.what()), expected_message);
+    } catch (...) {
+        FAIL() << "startup changed the exception type";
+    }
     EXPECT_EQ(state.started.load(), state.worker_count);
     EXPECT_EQ(state.exited.load(), state.worker_count);
     EXPECT_EQ(state.joined.load(), state.worker_count);

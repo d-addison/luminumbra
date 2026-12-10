@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from itertools import product
+from concurrent.futures import Future
 import contextlib
 import io
 import json
@@ -46,6 +47,21 @@ def run_block(workflow: str, step: str) -> str:
 
 
 class PathGateTests(unittest.TestCase):
+    def test_python_text_encoding_ratchet_is_registered_and_routed(self):
+        suite = "tools/ci/test_check_python_text_encoding.py"
+        self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        for path in (suite, "tools/ci/check_python_text_encoding.py",
+                     "tools/ci/python_text_encoding_baseline.json"):
+            self.assertTrue(gate.needs_python(path))
+            self.assertTrue(gate.needs_cpp(path))
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME PythonTextEncodingContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
+                      '    ${CMAKE_SOURCE_DIR}/' + suite + ')', cmake)
+        self.assertIn('set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 120)', cmake)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn('python3 -B tools/ci/ci_paths.py python-tests', workflow)
+
     def test_visual_critique_suites_are_registered_as_separate_commands(self):
         paths = ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py")
         self.assertEqual(gate.PYTHON_SELF_CHECKS["tools/visual_critique.py"], paths)
@@ -78,6 +94,119 @@ class PathGateTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn('python3 -B tools/ci/ci_paths.py python-tests', workflow)
 
+    def test_evidence_ctest_entries_cover_each_method_once_with_bounded_work(self):
+        # A whole module in a 30 s entry regressed on loaded Windows hosts.
+        # Pin selectors rather than elapsed time, which depends on runner load.
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_check_active_regions as evidence
+        import test_check_active_region_records as records
+        import test_capture_deferred_stack as deferred
+        import test_capture_sim_budget as budget
+        import test_render_runner as render
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        groups = (
+            ("ActiveRegionEvidenceContract", "test_check_active_regions.py",
+             (evidence.ActiveRegionEvidenceContract, evidence.EvidenceFixtureContract), 30, "simulation;tools"),
+            ("ActiveRegionRecordEvidenceContract", "test_check_active_region_records.py",
+             (records.ActiveRegionRecordEvidenceContract,), 30, "simulation;tools"),
+            ("DeferredStackEvidenceContract", "test_capture_deferred_stack.py",
+             (deferred.DeferredStackEvidenceTests,), 30, "perf;tools"),
+            ("SimBudgetCaptureContract", "test_capture_sim_budget.py",
+             (budget.SimBudgetCaptureTests,), 60, "simulation;tools"),
+            ("SimBudgetNeutralityContract", "test_capture_sim_budget.py",
+             (budget.SimBudgetNeutralityTests,), 5, "simulation;tools"),
+        )
+        for prefix, filename, classes, timeout, labels in groups:
+            expected = [cls.__name__ + "." + method for cls in classes
+                        for method in unittest.defaultTestLoader.getTestCaseNames(cls)]
+            if prefix == "DeferredStackEvidenceContract":
+                expected += ["RenderRunnerLogTests." + method for method in
+                             unittest.defaultTestLoader.getTestCaseNames(render.RenderRunnerLogTests)]
+            actual = re.findall(r'add_test\(NAME (' + prefix + r'\w*)\s+'
+                                r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
+                                r'"\$\{CMAKE_SOURCE_DIR\}/tools/perf/(test_\w+\.py)"\s+'
+                                r'(\w+\.test_\w+)\)', cmake)
+            with self.subTest(suite=prefix):
+                self.assertCountEqual([selector for _, _, selector in actual], expected)
+                self.assertEqual(len(re.findall(r'add_test\(NAME ' + prefix + r'\w*\s', cmake)), len(expected))
+                for name, file, _ in actual:
+                    # Imported log cases need the wrapper's unittest CLI too.
+                    self.assertEqual(file, filename)
+                    self.assertEqual(re.findall(r'set_tests_properties\(' + name +
+                                     r' PROPERTIES ([^)]*)\)', cmake),
+                                     [f'LABELS "{labels}" TIMEOUT {timeout}'])
+
+    def test_deferred_smoke_entries_bound_the_same_methods(self):
+        cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        entries = re.findall(r'NAME (DeferredStackEvidenceSmoke\w*)\s+'
+                             r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B\s+'
+                             r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/perf/test_capture_deferred_stack.py"\s+'
+                             r'DeferredStackEvidenceTests\.(test_\w+)\)', cmake)
+        self.assertCountEqual(entries, [
+            ("DeferredStackEvidenceSmoke", "test_fixed_deadlines_and_failure_receipts"),
+            ("DeferredStackEvidenceSmoke_identity", "test_rejects_mixed_binary_or_source_identity"),
+            ("DeferredStackEvidenceSmoke_report", "test_synthetic_profile_report_is_deterministic")])
+        self.assertEqual(len(re.findall(r'NAME DeferredStackEvidenceSmoke\w*\s', cmake)), 3)
+        for name, _ in entries:
+            self.assertRegex(cmake, r'set_tests_properties\(' + name +
+                             r'\s+PROPERTIES LABELS "perf;tools" TIMEOUT 30\)')
+
+    def test_capture_failure_matrix_builds_read_only_inputs_once(self):
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_capture_active_regions as captures
+        selectors = ("test_failed_and_incomplete_captures_never_publish_manifest",)
+        suite = unittest.TestSuite(captures.ActiveRegionCaptureContract(name) for name in selectors)
+        with patch.object(captures, "fixture", wraps=captures.fixture) as setup, \
+                patch.object(captures, "run_capture", wraps=captures.run_capture) as run:
+            result = unittest.TestResult()
+            suite.run(result)
+        self.assertEqual(result.errors + result.failures, [])
+        self.assertEqual(setup.call_count, 1)
+        self.assertEqual(run.call_count, 4)
+
+    def test_artifact_validation_reuses_read_only_shipping_gates(self):
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_capture_sim_budget as budget
+        # This matrix previously reopened the same shipping document hundreds
+        # of times. Leave the two loader tests live in their own registrations.
+        selector = "test_invalid_world_hash_types_and_formats_are_refused"
+        suite = unittest.defaultTestLoader.loadTestsFromName("SimBudgetCaptureTests." + selector, budget)
+        with patch.object(budget.capture, "read_text", wraps=budget.capture.read_text) as reads:
+            result = unittest.TestResult()
+            suite.run(result)
+        self.assertEqual(result.errors + result.failures, [])
+        self.assertEqual(reads.call_count, 1)
+
+    def test_neutrality_partitions_cover_the_original_case_matrix(self):
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_capture_sim_budget as budget
+        case = budget.SimBudgetNeutralityTests()
+        with patch.object(case, "assert_neutrality_mismatch") as mismatch:
+            case.test_neutrality_rejects_hash_or_gate_mismatch()
+            case.test_neutrality_rejects_invalid_smoke_identity()
+            case.test_neutrality_rejects_invalid_run_matrix()
+        indices = [index for call in mismatch.call_args_list for index in range(*call.args)]
+        self.assertEqual(indices, list(range(20)))
+        with patch.object(case, "assert_failed_neutrality") as failures:
+            case.test_failed_neutrality_does_not_publish_success_manifest()
+            case.test_invalid_neutrality_does_not_publish_success_manifest()
+        self.assertCountEqual([failure for call in failures.call_args_list for failure in call.args[0]],
+                              ["launch", "missing", "partial", "non-object", "unreadable", "incomplete-trace",
+                               "invalid-trace", "invalid-gate-type", "fixture-change", "inside-checkout"])
+
+    def test_tick_admission_fixture_never_rewrites_the_artifact_matrix(self):
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_report_sim_budget as reports
+        case = reports.SimBudgetReportTests("test_report_bounds_ticks_before_validating_any_artifact")
+        with patch.object(reports.SimBudgetReportTests, "write", wraps=reports.SimBudgetReportTests.write) as writes:
+            result = unittest.TestResult()
+            unittest.TestSuite([case]).run(result)
+        self.assertEqual(result.errors + result.failures, [])
+        self.assertEqual(writes.call_count, 14)
+        for call in writes.call_args_list:
+            data = call.args[1]
+            self.assertEqual(data.get("ticks", data.get("ticks_requested")), 3)
+
     def test_sim_budget_report_is_registered_in_all_shared_lanes(self):
         path = "tools/perf/test_report_sim_budget.py"
         self.assertEqual(gate.python_test_commands(ROOT).count((path,)), 1)
@@ -87,11 +216,31 @@ class PathGateTests(unittest.TestCase):
             self.assertTrue(gate.needs_cpp(entry))
             self.assertTrue(gate.needs_server_perf(entry))
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('add_test(NAME SimBudgetReportContract\n'
-                      '    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/' + path + '")',
-                      cmake)
-        self.assertIn('set_tests_properties(SimBudgetReportContract PROPERTIES '
-                      'LABELS "simulation;tools" TIMEOUT 5)', cmake)
+        sys.path.insert(0, str(ROOT / "tools/perf"))
+        import test_report_sim_budget as report_tests
+        self.assertEqual({name for name, obj in vars(report_tests).items()
+                          if isinstance(obj, type) and issubclass(obj, unittest.TestCase)},
+                         {"SimBudgetReportTests"})
+        methods = unittest.TestLoader().getTestCaseNames(report_tests.SimBudgetReportTests)
+        expected = [("SimBudgetReportContract" +
+                     ("" if method == "test_report_covers_three_presets_and_every_stage" else "_" + method[5:]), method)
+                    for method in methods]
+        def check(text):
+            actual = re.findall(r'add_test\(NAME (SimBudgetReportContract\w*)\s+'
+                r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
+                r'"\$\{CMAKE_SOURCE_DIR\}/tools/perf/test_report_sim_budget.py"\s+'
+                r'SimBudgetReportTests\.(test_\w+)\)', text)
+            self.assertCountEqual(actual, expected)
+            self.assertEqual(text.count('/tools/perf/test_report_sim_budget.py"'), len(expected))
+            for name, _ in expected:
+                self.assertEqual(re.findall(r'set_tests_properties\(' + name + r' PROPERTIES ([^)]*)\)', text),
+                                 ['LABELS "simulation;tools" TIMEOUT 5'])
+        check(cmake)
+        _, method = expected[0]
+        for changed in (cmake.replace("SimBudgetReportTests." + method, "SimBudgetReportTests.absent", 1),
+                        cmake + cmake, cmake.replace('TIMEOUT 5)', 'TIMEOUT 6)')):
+            with self.subTest(registration=method), self.assertRaises(AssertionError):
+                check(changed)
 
     def test_fixture_refusal_suite_is_in_standalone_plan(self):
         path = "tools/perf/test_prepare_server_comparison.py"
@@ -218,7 +367,7 @@ class PathGateTests(unittest.TestCase):
                 "--head-repository", "owner/repo", "--output", str(output),
             ]):
                 self.assertEqual(gate.main(), 0)
-            self.assertEqual(output.read_text(), "needs_server_perf=false\n")
+            self.assertEqual(output.read_text(encoding="utf-8"), "needs_server_perf=false\n")
 
     def test_server_performance_moves_and_deletions_keep_measurements_enabled(self):
         for paths in (["docs/new.md", "src/luminumbra_common/world/deleted.cpp"],
@@ -231,7 +380,7 @@ class PathGateTests(unittest.TestCase):
                     ROOT, "pull_request", "base", "head", "owner/repo", "owner/repo", "devel"))
 
     def test_server_performance_workflow_bootstrap_uses_base_and_validates_outputs(self):
-        workflow = (ROOT / ".github/workflows/performance.yml").read_text()
+        workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         script = run_block(workflow, "Classify server performance paths")
         for content, failed, missing, sensitive, expected in (
                 ("needs_server_perf=false\n", False, False, False, "false"),
@@ -250,12 +399,12 @@ class PathGateTests(unittest.TestCase):
                     "import os, sys\nfrom pathlib import Path\n"
                     "assert sys.argv[1:] == ['classify-performance', '--root', os.environ['GITHUB_WORKSPACE']]\n"
                     + ("raise SystemExit(1)\n" if failed else
-                       "Path(os.environ['GITHUB_OUTPUT']).write_text(" + repr(content) + ")\n"))
+                       "Path(os.environ['GITHUB_OUTPUT']).write_text(" + repr(content) + ", encoding='utf-8')\n"), encoding="utf-8")
                 head = root / "tools/ci/ci_paths.py"
                 head.parent.mkdir(parents=True)
                 marker = root / "head-executed"
-                head.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
-                (root / "classified-perf-paths.txt").write_text("needs_server_perf=false\n")
+                head.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n", encoding="utf-8")
+                (root / "classified-perf-paths.txt").write_text("needs_server_perf=false\n", encoding="utf-8")
                 output = root / "output"
                 fixtures = (
                     'git() { case "$1" in\n'
@@ -274,10 +423,10 @@ class PathGateTests(unittest.TestCase):
                                         env=env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(marker.exists())
-                self.assertEqual(output.read_text(), f"needs_server_perf={expected}\n")
+                self.assertEqual(output.read_text(encoding="utf-8"), f"needs_server_perf={expected}\n")
 
     def test_paired_performance_job_routes_prs_and_preserves_pushes_and_caps(self):
-        workflow = (ROOT / ".github/workflows/performance.yml").read_text()
+        workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         job = workflow.split("  server-smoke-comparison:\n", 1)[1].split("\n  qualification-capture:", 1)[0]
         expression = " ".join(job.split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0].split())
         self.assertIn("name: Server smoke observation / base versus head\n", job)
@@ -446,11 +595,12 @@ class PathGateTests(unittest.TestCase):
                     )
                     base = root / "base.py"
                     base.write_text(
-                        "import os, sys\n"
-                        "assert sys.argv[1:] == ['classify', '--root', os.environ['GITHUB_WORKSPACE']]\n"
-                        "if os.environ['FAKE_FAILED'] == 'true': raise SystemExit(1)\n"
-                        "with open(os.environ['GITHUB_OUTPUT'], 'a') as f:\n"
-                        "    f.write('needs_cpp=false\\nneeds_python=true\\n')\n", encoding="utf-8"
+                        """import os, sys
+assert sys.argv[1:] == ['classify', '--root', os.environ['GITHUB_WORKSPACE']]
+if os.environ['FAKE_FAILED'] == 'true': raise SystemExit(1)
+with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
+    f.write('needs_cpp=false\\nneeds_python=true\\n')
+""", encoding="utf-8"
                     )
                     # A PR tries to exempt itself; executing it would leave a marker.
                     head = root / "tools/ci/ci_paths.py"
@@ -484,9 +634,8 @@ class PathGateTests(unittest.TestCase):
                          "Run standalone Python contracts (including CTest-registered suites)"):
                 condition = body.split(f"      - name: {step}\n", 1)[1].splitlines()[0].strip()
                 expression = condition.removeprefix("if: ${{ ").removesuffix(" }}")
-                # Windows retains the standalone suite on shard-0 qualification.
+                # Routine MSVC runs contracts on shard 2; qualification uses its companion.
                 shard_bound = job == "windows-msvc" and step.startswith("Run standalone")
-                excluded_shard = 1
                 for shard in (0, 1, 2):
                     for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
                         expected = cpp == "false" or python != "false"
@@ -495,13 +644,41 @@ class PathGateTests(unittest.TestCase):
                         ).replace("matrix.shard", repr(shard)).replace("||", "or").replace("&&", "and")
                         with self.subTest(job=job, step=step, shard=shard, cpp=cpp, python=python):
                             self.assertEqual(eval(actual, {"__builtins__": {}}),
-                                             expected and (shard != excluded_shard or not shard_bound))
+                                             expected and (shard == 2 or not shard_bound))
             self.assertIn("tools/ci/ci_paths.py python-tests", body)
             if job == "python-contracts":
                 continue
             self.assertIn("route: ${{ steps.route.outputs.route }}", body)
             self.assertIn('echo "$message" >> "$GITHUB_STEP_SUMMARY"', body)
             self.assertIn("native build skipped by Classify changed paths", body)
+        companion = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc-python-contracts:\n", 1)[1])[0]
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.qualification_capture", companion)
+        self.assertIn("python -B tools/ci/ci_paths.py python-tests", companion)
+        self.assertNotIn("continue-on-error", companion)
+        self.assertNotRegex(companion, r"\bcmake\b|\bctest\b|matrix\.shard")
+
+    def test_windows_python_contract_failure_keeps_native_results_and_fails_the_job(self):
+        workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        body = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc:\n", 1)[1])[0]
+        steps = re.split(r"\n(?=      - name: )", body)
+        names = [step.split("\n", 1)[0].removeprefix("      - name: ") for step in steps[1:]]
+        python_name = "Run standalone Python contracts (including CTest-registered suites)"
+        fail_name = "Fail when standalone Python contracts failed"
+        python_step = steps[1 + names.index(python_name)]
+        fail_step = steps[1 + names.index(fail_name)]
+        # The contract step reports its outcome without ending the job, so CTest still runs.
+        self.assertIn("\n        id: python-contracts\n", python_step)
+        self.assertIn("\n        continue-on-error: true\n", python_step)
+        self.assertLess(names.index(python_name), names.index("Configure, build, and test"))
+        # The job still fails, after every native and evidence step.
+        self.assertEqual(names[-1], fail_name)
+        self.assertIn("if: ${{ always() && steps.python-contracts.outcome == 'failure' }}", fail_step)
+        self.assertIn("exit 1", fail_step)
+        self.assertNotIn("continue-on-error", fail_step)
+        for name, step in zip(names, steps[1:]):
+            if name != fail_name:
+                with self.subTest(step=name):
+                    self.assertNotIn("steps.python-contracts", step)
 
     def test_linux_python_contracts_have_an_independent_required_lane(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -524,7 +701,8 @@ class PathGateTests(unittest.TestCase):
         self.assertIn("python3-numpy python3-pil python3-jsonschema", lane)
         self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests\n", lane)
         self.assertNotIn("standalone Python", jobs["linux"])
-        self.assertIn("    timeout-minutes: 60\n", jobs["linux"])
+        self.assertIn("    timeout-minutes: ${{ github.event_name == 'pull_request' && "
+                      "github.base_ref == 'main' && 120 || 60 }}\n", jobs["linux"])
         aggregate = jobs["linux-result"]
         self.assertIn("    needs: [changes, linux, python-contracts]\n", aggregate)
         refusal = aggregate.split("      - name: Reject invalid dependencies\n", 1)[1].split(
@@ -783,7 +961,7 @@ class PathGateTests(unittest.TestCase):
                 "--repository", "owner/repo", "--head-repository", "owner/repo", "--output", str(output),
             ]):
                 self.assertEqual(gate.main(), 0)
-            self.assertIn("needs_heavy=false\n", output.read_text())
+            self.assertIn("needs_heavy=false\n", output.read_text(encoding="utf-8"))
 
     def test_unavailable_or_empty_diff_fails_open(self):
         for error in (OSError("missing git"), subprocess.CalledProcessError(1, "git")):
@@ -1002,6 +1180,88 @@ class PythonTestsRunnerTests(unittest.TestCase):
         (self.root / name).write_text(body, encoding="utf-8")
         return (name,)
 
+    def test_windows_lane_owns_a_console_only_when_missing(self):
+        import ctypes
+        for attached in (False, True):
+            for jobs in (1, 2):
+                for failure in (None, RuntimeError, KeyboardInterrupt):
+                    with self.subTest(attached=attached, jobs=jobs, failure=failure):
+                        api = Mock()
+                        api.GetConsoleCP.return_value = 65001 if attached else 0
+                        api.AllocConsole.return_value = 1
+                        api.GetStdHandle.side_effect = (None, 102, 103)
+                        with patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                                patch.object(gate.os, "name", "nt"), \
+                                patch.object(gate, "_run_python_tests", create=True,
+                                             side_effect=failure, return_value=19) as run:
+                            if failure:
+                                with self.assertRaises(failure):
+                                    gate.run_python_tests(self.root, [], jobs)
+                            else:
+                                self.assertEqual(gate.run_python_tests(self.root, [], jobs), 19)
+                            run.assert_called_once_with(self.root, [], jobs, gate.PYTHON_TESTS_SERIAL_ONLY)
+                        self.assertEqual(api.AllocConsole.call_count, int(not attached))
+                        self.assertEqual(api.FreeConsole.call_count, int(not attached))
+                        expected = [] if attached else [(0xFFFFFFF6, None), (0xFFFFFFF5, 102), (0xFFFFFFF4, 103)]
+                        self.assertEqual([call.args for call in api.SetStdHandle.call_args_list], expected)
+                        self.assertEqual(api.GetStdHandle.call_count, len(expected))
+
+    def test_missing_console_allocation_failure_refuses_before_launch(self):
+        import ctypes
+        api = Mock()
+        api.GetConsoleCP.return_value = 0
+        api.AllocConsole.return_value = 0
+        with patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                patch.object(gate.os, "name", "nt"), \
+                patch.object(gate, "_run_python_tests", create=True) as run:
+            with self.assertRaisesRegex(OSError, "console"):
+                gate.run_python_tests(self.root, [], 2)
+        run.assert_not_called()
+        api.FreeConsole.assert_not_called()
+
+    def test_owned_console_release_failure_is_reported_after_lane_finishes(self):
+        import ctypes
+        api = Mock()
+        api.GetConsoleCP.return_value = 0
+        api.AllocConsole.return_value = 1
+        api.FreeConsole.return_value = 0
+        def release():
+            run.assert_called_once()
+            return 0
+        with patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                patch.object(gate.os, "name", "nt"), \
+                patch.object(gate, "_run_python_tests", return_value=0) as run:
+            api.FreeConsole.side_effect = release
+            with self.assertRaisesRegex(OSError, "release owned console"):
+                gate.run_python_tests(self.root, [], 2)
+        api.FreeConsole.assert_called_once_with()
+
+    def test_console_standard_handle_failures_refuse_before_launch(self):
+        import ctypes
+        from ctypes import wintypes
+        for inspect in (False, True):
+            for index in range(3):
+                with self.subTest(inspect=inspect, index=index):
+                    api = Mock()
+                    api.GetConsoleCP.return_value = 0
+                    handles = [101, 102, 103]
+                    restored = [1, 1, 1]
+                    if inspect:
+                        handles[index] = wintypes.HANDLE(-1).value
+                    else:
+                        restored[index] = 0
+                    api.GetStdHandle.side_effect = handles
+                    api.SetStdHandle.side_effect = restored
+                    with patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                            patch.object(gate.os, "name", "nt"), \
+                            patch.object(gate, "_run_python_tests") as run:
+                        with self.assertRaisesRegex(OSError, "standard handles"):
+                            gate.run_python_tests(self.root, [], 2)
+                    run.assert_not_called()
+                    self.assertEqual(api.AllocConsole.call_count, int(not inspect))
+                    self.assertEqual(api.SetStdHandle.call_count, 0 if inspect else 3)
+                    self.assertEqual(api.FreeConsole.call_count, int(not inspect))
+
     @contextlib.contextmanager
     def break_launcher(self):
         """Exercise the Windows launcher in real children on either platform.
@@ -1082,8 +1342,10 @@ class PythonTestsRunnerTests(unittest.TestCase):
                         code = gate.run_python_tests(self.root, [command], jobs, (command,) if tail else ())
                     self.assertEqual(code, int(expected != 0))
                     self.assertEqual([child.returncode for child in children], [expected])
+                    # run_path names the absolute script in argv[0], as `python <absolute path>` does.
+                    script = os.path.abspath(os.path.join(self.root, command[0]))
                     self.assertEqual(json.loads((self.root / "execution.json").read_text(encoding="utf-8")), [
-                        list(command), "__main__", True, str(self.root), 1, 0, "sibling imported",
+                        [script, *command[1:]], "__main__", True, str(self.root), 1, 0, "sibling imported",
                     ])
                     self.assertFalse((self.root / "nested/__pycache__").exists())
 
@@ -1097,6 +1359,70 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 self.assertNotEqual(code, 0, out)
                 self.assertIn("SyntaxError" if name == "invalid.py" else "No such file", out)
 
+    def test_break_launcher_turns_ctrl_break_into_sigint_on_windows(self):
+        # CPython on Windows wakes time.sleep and other blocking waits only for SIGINT;
+        # a SIGBREAK handler alone runs only after the wait returns, long after the
+        # lane's grace period. Run the Windows bootstrap with recorded Win32 and signal
+        # calls: it must register a console handler that raises SIGINT for Ctrl+Break.
+        registered, raised = [], []
+
+        class Kernel32:
+            def SetConsoleCtrlHandler(self, handler, add):
+                registered.append((handler, add))
+                return 1
+
+        def windll(name):
+            self.assertEqual(name, "kernel32")
+            return Kernel32()
+
+        fake_ctypes = SimpleNamespace(c_int=object(), c_ulong=object(), WinDLL=windll,
+                                      WINFUNCTYPE=lambda *types: (lambda function: function))
+        fake_signal = SimpleNamespace(
+            SIGINT=signal.SIGINT, SIGBREAK=21, CTRL_C_EVENT=0, CTRL_BREAK_EVENT=1,
+            default_int_handler=signal.default_int_handler,
+            signal=lambda number, handler: None, raise_signal=raised.append)
+        with patch.object(gate.signal, "SIGBREAK", 21, create=True):
+            argv = gate._python_test_argv(("test_script.py", "--flag"))
+        self.assertEqual(argv[:3], [sys.executable, "-B", "-c"])
+        with patch.dict(sys.modules, ctypes=fake_ctypes, signal=fake_signal), \
+                patch.object(os, "name", "nt"), patch.object(sys, "path", list(sys.path)), \
+                patch.object(sys, "argv", ["-c", "test_script.py", "--flag"]), \
+                patch("runpy.run_path") as run_path:
+            exec(compile(argv[3], "<bootstrap>", "exec"), {"__name__": "__main__"})
+        run_path.assert_called_once_with(os.path.abspath("test_script.py"), run_name="__main__")
+        self.assertEqual(len(registered), 1, "no console control handler was registered")
+        handler, add = registered[0]
+        self.assertTrue(add)
+        self.assertFalse(handler(fake_signal.CTRL_C_EVENT))
+        self.assertEqual(raised, [])
+        self.assertTrue(handler(fake_signal.CTRL_BREAK_EVENT))
+        self.assertEqual(raised, [signal.SIGINT])
+
+    def test_break_launcher_gives_scripts_an_absolute_file_path(self):
+        # A direct `python test_x.py` launch makes __main__.__file__ absolute; run_path keeps
+        # whatever path it is given. With the lane's relative command and cwd=root, a test
+        # that ran a sibling script from another directory (release_cut.py from a temporary
+        # checkout) failed every such case on Windows only: "can't open file".
+        command = self.script("test_file_path.py", (
+            "import json, os, pathlib, sys\n"
+            "here = __file__\n"
+            "os.chdir(pathlib.Path(here).parent.parent)\n"
+            "pathlib.Path(here).with_name('file-path.json').write_text(json.dumps(here), encoding='utf-8')\n"
+        ))
+        baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
+                                  capture_output=True, text=True, check=False)
+        self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
+        expected = json.loads((self.root / "file-path.json").read_text(encoding="utf-8"))
+        self.assertTrue(os.path.isabs(expected), expected)
+        for jobs in (1, 2):
+            (self.root / "file-path.json").unlink(missing_ok=True)
+            with self.subTest(jobs=jobs), self.break_launcher(), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gate.run_python_tests(self.root, [command], jobs), 0)
+                here = json.loads((self.root / "file-path.json").read_text(encoding="utf-8"))
+                self.assertTrue(os.path.isabs(here), here)
+                self.assertEqual(Path(here).resolve(), Path(expected).resolve())
+
     @unittest.skipUnless(hasattr(sys.flags, "safe_path"),
                          "sys.flags.safe_path and PYTHONSAFEPATH need Python 3.11+")
     def test_break_launcher_preserves_safe_path(self):
@@ -1106,7 +1432,9 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "    sys.argv, sys.path, sys.flags.safe_path, sys.flags.isolated]), encoding='utf-8')\n"
         ))
         with patch.dict(os.environ, PYTHONSAFEPATH="1"):
-            baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
+            # The launcher runs the script by its absolute path (see the __file__ test below).
+            script = os.path.abspath(os.path.join(self.root, command[0]))
+            baseline = subprocess.run([sys.executable, "-B", script, *command[1:]], cwd=self.root,
                                       capture_output=True, text=True, check=False)
             self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
             expected = json.loads((self.root / "safe-path.json").read_text(encoding="utf-8"))
@@ -1120,15 +1448,16 @@ class PythonTestsRunnerTests(unittest.TestCase):
         # Each script creates its own marker, then waits for the other's. Both can
         # only finish when the two run at the same time.
         template = (
-            "import pathlib, sys, time\n"
-            "root = pathlib.Path(__file__).parent\n"
-            "(root / '{me}.up').write_text('x')\n"
-            "deadline = time.monotonic() + 30\n"
-            "while not (root / '{other}.up').exists():\n"
-            "    if time.monotonic() > deadline:\n"
-            "        print('{me} never saw {other}'); sys.exit(1)\n"
-            "    time.sleep(0.02)\n"
-            "print('{me} saw {other}')\n"
+            """import pathlib, sys, time
+root = pathlib.Path(__file__).parent
+(root / '{me}.up').write_text('x', encoding="utf-8")
+deadline = time.monotonic() + 30
+while not (root / '{other}.up').exists():
+    if time.monotonic() > deadline:
+        print('{me} never saw {other}'); sys.exit(1)
+    time.sleep(0.02)
+print('{me} saw {other}')
+"""
         )
         return [self.script("test_a.py", template.format(me="a", other="b")),
                 self.script("test_b.py", template.format(me="b", other="a"))]
@@ -1229,7 +1558,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
 
     def test_jobs_one_keeps_serial_order(self):
         log = self.root / "order.log"
-        body = "import pathlib\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        body = 'import pathlib\npathlib.Path(r\'{log}\').open(\'a\', encoding="utf-8").write(\'{name}\\n\')\n'
         names = ["test_c.py", "test_a.py", "test_b.py"]
         commands = [self.script(name, body.format(log=log, name=name)) for name in names]
         for extra in ((), ("--jobs", "1")):
@@ -1237,13 +1566,13 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 log.unlink(missing_ok=True)
                 code, out, err = self.run_lane(commands, *extra)
                 self.assertEqual(code, 0, out + err)
-                self.assertEqual(log.read_text().split(), names)
+                self.assertEqual(log.read_text(encoding="utf-8").split(), names)
                 running = [line for line in out.splitlines() if line.startswith("Running:")]
                 self.assertEqual(running, [f"Running: {name}" for name in names])
 
     def test_serial_only_commands_run_after_parallel_batch(self):
         log = self.root / "order.log"
-        body = "import pathlib, time\ntime.sleep({delay})\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        body = 'import pathlib, time\ntime.sleep({delay})\npathlib.Path(r\'{log}\').open(\'a\', encoding="utf-8").write(\'{name}\\n\')\n'
         commands = [self.script("test_first.py", body.format(log=log, name="first", delay=0.3)),
                     self.script("test_solo.py", body.format(log=log, name="solo", delay=0.0)),
                     self.script("test_last.py", body.format(log=log, name="last", delay=0.0))]
@@ -1252,7 +1581,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = gate.run_python_tests(self.root, commands, 3, serial_only=gate.PYTHON_TESTS_SERIAL_ONLY)
         self.assertEqual(code, 0, out.getvalue() + err.getvalue())
-        self.assertEqual(log.read_text().split()[-1], "solo")
+        self.assertEqual(log.read_text(encoding="utf-8").split()[-1], "solo")
 
     def run_interrupted_lane(self, names, serial_only=(), stubborn=(), jobs=2):
         """Run a fake lane whose first batch is interrupted once the first `jobs` tests are active."""
@@ -1329,6 +1658,73 @@ class PythonTestsRunnerTests(unittest.TestCase):
         self.assertEqual(code, 130)
         self.assertIn("Finished: a: ok", out.getvalue())
         self.assertNotIn("Slowest python test files", out.getvalue())
+
+    def test_interrupt_reports_unreported_results_once_and_omits_cancelled_tests(self):
+        completed = [Future(), Future(), Future(), Future()]
+        completed[0].set_result((0, "already reported\n", 0.1))
+        completed[1].set_exception(OSError("reader failed"))
+        completed[2].set_result((130, "cleanup output\n", 0.2))
+        completed[3].cancel()
+
+        def interrupt_after_first(futures):
+            yield completed[0]
+            raise KeyboardInterrupt
+
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                patch.object(gate, "as_completed", interrupt_after_first), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            executor.return_value.submit.side_effect = completed
+            code = gate.run_python_tests(self.root, [("done",), ("broken",), ("active",), ("queued",)], 2)
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue().count("already reported"), 1)
+        self.assertEqual(out.getvalue().count("cleanup output"), 1)
+        self.assertIn("OSError: reader failed", out.getvalue())
+        self.assertNotIn("queued", out.getvalue())
+
+    def test_second_interrupt_during_stop_still_reports_pending_output(self):
+        future = Future()
+        future.set_result((130, "cleanup output\n", 0.1))
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                patch.object(gate, "as_completed", side_effect=KeyboardInterrupt), \
+                patch.object(gate.ActiveProcesses, "stop", side_effect=[KeyboardInterrupt, None]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            executor.return_value.submit.return_value = future
+            gate.run_python_tests(self.root, [("active",)], 2)
+        self.assertIn("cleanup output", out.getvalue())
+
+    def test_interrupt_during_submission_retains_already_submitted_output(self):
+        future = Future()
+        future.set_result((0, "submitted output\n", 0.1))
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            executor.return_value.submit.side_effect = [future, KeyboardInterrupt]
+            code = gate.run_python_tests(self.root, [("submitted",), ("unsubmitted",)], 2)
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue().count("submitted output"), 1)
+        self.assertNotIn("unsubmitted", out.getvalue())
+
+    def test_interrupt_while_retrieving_result_retains_its_output(self):
+        future = Mock()
+        future.cancelled.return_value = False
+        future.result.side_effect = [KeyboardInterrupt, (0, "completed output\n", 0.1)]
+        out = io.StringIO()
+        with patch.object(gate, "ThreadPoolExecutor") as executor, \
+                patch.object(gate, "as_completed", return_value=[future]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            executor.return_value.submit.return_value = future
+            code = gate.run_python_tests(self.root, [("completed",)], 2)
+        self.assertEqual(code, 130)
+        self.assertEqual(out.getvalue().count("completed output"), 1)
+
+    def test_empty_parallel_lane_has_no_output_blocks(self):
+        code, out, err = self.run_lane([], "--jobs", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("Running:", out)
+        self.assertIn("0 files", out)
 
     def test_process_registered_after_interrupt_is_terminated_and_refused(self):
         processes = gate.ActiveProcesses()
@@ -1536,13 +1932,140 @@ class PythonTestsRunnerTests(unittest.TestCase):
             yield  # pragma: no cover - makes this a generator like as_completed
         return interrupting_as_completed
 
-    def run_real_interrupted_lane(self, commands, markers, jobs=2):
+    def run_real_interrupted_lane(self, commands, markers, jobs=2, serial_only=()):
         out, err = io.StringIO(), io.StringIO()
         begin = time.monotonic()
-        with patch.object(gate, "as_completed", self.interrupt_once_started(markers)), \
+        interrupt = self.interrupt_once_started(markers)
+        interrupted = False
+        original_wait = subprocess.Popen.wait
+
+        def completions(futures):
+            nonlocal interrupted
+            if futures and not interrupted:
+                interrupted = True
+                yield from interrupt(futures)
+
+        def wait(process, *args, **kwargs):
+            # Also interrupt the old main-thread tail path, so the detector fails
+            # on that implementation rather than waiting for the child to time out.
+            if serial_only and threading.current_thread() is threading.main_thread() and not interrupted:
+                next(completions([process]))
+            return original_wait(process, *args, **kwargs)
+
+        with patch.object(gate, "as_completed", completions), \
+                patch.object(subprocess.Popen, "wait", wait), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = gate.run_python_tests(self.root, commands, jobs)
+            code = gate.run_python_tests(self.root, commands, jobs, serial_only)
         return code, time.monotonic() - begin, out.getvalue(), err.getvalue()
+
+    def test_interrupted_lane_reports_real_child_cleanup_output(self):
+        # Both buffered entry points must report the bytes written during graceful
+        # shutdown, including an unflushed final fragment and merged stderr.
+        for tail in (False, True):
+            with self.subTest(tail=tail):
+                marker = f"cleanup-{tail}.ready"
+                command = self.script(f"test_cleanup_{tail}.py", (
+                    "import pathlib, sys, time\n"
+                    "try:\n"
+                    "    print('before interrupt', flush=True)\n"
+                    f"    pathlib.Path({marker!r}).write_text('ready', encoding='utf-8')\n"
+                    "    time.sleep(30)\n"
+                    "finally:\n"
+                    "    print('finally ran', file=sys.stderr, flush=True)\n"
+                    "    sys.stdout.write('final fragment')\n"
+                ))
+                code, elapsed, out, err = self.run_real_interrupted_lane(
+                    [command], [marker], serial_only=(command,) if tail else ())
+                self.assertEqual(code, 130, out + err)
+                self.assertEqual(out.count("finally ran"), 1, out + err)
+                self.assertEqual(out.count("before interrupt"), 1, out + err)
+                self.assertEqual(out.count("final fragment"), 1, out + err)
+                self.assertEqual(out.count(f"Finished: {command[0]}:"), 1, out + err)
+                self.assertLess(elapsed, 15.0, "output draining hung the interrupted lane")
+
+    def test_late_registration_preserves_real_child_output(self):
+        for payload in (b"", b"startup\xff\xe2\x82"):
+            with self.subTest(payload=payload):
+                command = self.script("test_late_output.py", f"import os\nos.write(1, {payload!r})\n")
+                processes = gate.ActiveProcesses()
+                processes.stop()
+                start = gate._start_python_test
+
+                def finished_child(root, command):
+                    child = start(root, command)
+                    self.addCleanup(self.reap_child, child)
+                    child.wait(timeout=10)
+                    return child
+
+                with patch.object(gate, "_start_python_test", finished_child):
+                    code, output, _ = gate._run_python_test_buffered(self.root, command, processes)
+                self.assertEqual(code, 0)
+                self.assertEqual(output, payload.decode("utf-8", errors="replace"))
+
+    def test_interrupted_stubborn_child_reports_output_within_deadline(self):
+        command = self.script("test_stubborn_output.py", (
+            "import os, pathlib, signal, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "if hasattr(signal, 'SIGBREAK'): signal.signal(signal.SIGBREAK, signal.SIG_IGN)\n"
+            "os.write(1, b'output before forced stop\\xff' + b'x' * 100)\n"
+            "pathlib.Path('stubborn.ready').write_text('ready', encoding='utf-8')\n"
+            "time.sleep(30)\n"
+        ))
+        stop = gate.ActiveProcesses.stop
+
+        def immediate_stop(processes):
+            stop(processes, grace=0.0)
+
+        with patch.object(gate.ActiveProcesses, "stop", immediate_stop), \
+                patch.object(gate, "MAX_BUFFERED_OUTPUT_BYTES", 64):
+            code, elapsed, out, err = self.run_real_interrupted_lane([command], ["stubborn.ready"])
+        self.assertEqual(code, 130, out + err)
+        self.assertIn("output before forced stop\ufffd", out)
+        self.assertIn("buffer limit reached", out)
+        self.assertLess(elapsed, 15.0, "a child ignoring interrupts hung output collection")
+
+    def test_wait_deadlines_preserve_output_and_running_process_ownership(self):
+        for stopping, refused, expires in ((False, False, False), (True, False, False),
+                                           (True, False, True), (True, True, True)):
+            with self.subTest(stopping=stopping, refused=refused, expires=expires):
+                code = None if expires else 0
+                child = Mock(returncode=code, stdout=io.BytesIO(b"retained output"), _ci_start_error="")
+                child.poll.return_value = code
+                timeout = subprocess.TimeoutExpired("test.py", gate.REAP_SECONDS)
+                child.wait.side_effect = [timeout, timeout if expires else 0]
+                processes = Mock(spec=gate.ActiveProcesses, stopping=stopping)
+                if refused:
+                    processes.register.side_effect = gate.LaneInterrupted
+                with patch.object(gate, "_start_python_test", return_value=child), \
+                        patch.object(gate, "_stop_tree"):
+                    result, output, _ = gate._run_python_test_buffered(self.root, ("test.py",), processes)
+                self.assertEqual(result, 130 if expires else 0)
+                self.assertEqual(output, "retained output")
+                if refused:
+                    child.wait.assert_not_called()
+                else:
+                    waits = [call.kwargs["timeout"] for call in child.wait.call_args_list]
+                    self.assertEqual(waits, [0.1, gate.INTERRUPT_GRACE_SECONDS +
+                                            gate.TERMINATE_GRACE_SECONDS + gate.REAP_SECONDS
+                                            if stopping else 0.1])
+                if expires:
+                    processes.release.assert_not_called()
+                else:
+                    processes.release.assert_called_once_with(child)
+
+    def test_windows_taskkill_fallback_has_a_deadline(self):
+        for force in (False, True):
+            for error in (None, OSError("denied"), ValueError("closed"),
+                          subprocess.TimeoutExpired("taskkill", gate.REAP_SECONDS)):
+                with self.subTest(force=force, error=error), \
+                        patch.object(gate.os, "name", "nt"), \
+                        patch.object(gate.subprocess, "run", side_effect=error) as run:
+                    child = Mock(pid=123, _ci_job=None)
+                    gate._stop_tree(child, force)
+                self.assertEqual(run.call_args.kwargs["timeout"], gate.REAP_SECONDS)
+                self.assertEqual(run.call_args.args[0], ["taskkill", "/PID", "123", "/T"] +
+                                 (["/F"] if force else []))
 
     def kill_leftovers(self, *names):
         """Clean up after a broken run, so a red test does not leave writers behind."""
@@ -1664,8 +2187,11 @@ class PythonTestsRunnerTests(unittest.TestCase):
     @POSIX_ONLY
     def test_abandoned_pipe_reports_both_truncation_reasons(self):
         self.assert_abandoned_buffer(64)
+        self.assert_abandoned_buffer(64, interrupted=True)
 
-    def assert_abandoned_buffer(self, limit):
+    def assert_abandoned_buffer(self, limit, interrupted=False):
+        (self.root / "writer.ready").unlink(missing_ok=True)
+        (self.root / "leader.ready").unlink(missing_ok=True)
         command = self.script("test_writing_escapee.py", (
             "import pathlib, subprocess, sys, time\n"
             "body = ('import os,pathlib,time\\nos.write(1, b\"x\" * 128)\\n'\n"
@@ -1677,25 +2203,39 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "deadline = time.monotonic() + 5\n"
             "while not pathlib.Path('writer.ready').exists():\n"
             "    if time.monotonic() >= deadline: raise RuntimeError('writer never ready')\n"
-            "    time.sleep(.01)\n"))
+            "    time.sleep(.01)\n"
+            "pathlib.Path('leader.ready').write_text('ready', encoding='utf-8')\n" +
+            ("time.sleep(30)\n" if interrupted else "")))
         self.addCleanup(self.kill_leftovers, "writer.pid")
         captured = []
+        drained = threading.Event()
         original = gate._drain
 
         def spy(*args, **kwargs):
             captured.append(args[1])
-            return original(*args, **kwargs)
+            try:
+                return original(*args, **kwargs)
+            finally:
+                drained.set()
 
         with patch.object(gate, "_drain", spy), patch.object(gate, "PIPE_DRAIN_SECONDS", 0.1), \
+                patch.object(gate, "INTERRUPT_DRAIN_SECONDS", 0.1), \
                 patch.object(gate, "PIPE_ABANDON_SECONDS", 0.1), \
                 patch.object(gate, "MAX_BUFFERED_OUTPUT_BYTES", limit, create=True):
-            code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
-        self.assertEqual(code, 0, out)
+            if interrupted:
+                code, elapsed, out, err = self.run_real_interrupted_lane([command], ["leader.ready"])
+                self.assertEqual(code, 130, out + err)
+                self.assertLess(elapsed, 15.0)
+            else:
+                code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
+                self.assertEqual(code, 0, out)
         self.assertIn("kept the pipe open", out)
         self.assertEqual("buffer limit reached" in out, limit == 64)
         size = sum(map(len, captured[0]))
         time.sleep(0.5)
         self.assertEqual(sum(map(len, captured[0])), size)
+        self.kill_leftovers("writer.pid")
+        self.assertTrue(drained.wait(10), "fixture reader survived its final writer")
 
     def test_buffer_limit_preserves_exit_code(self):
         command = self.script("test_large_output.py", "print('x' * 20000)\nraise SystemExit(3)\n")

@@ -1,5 +1,6 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/rendering/ProgramBinaryCache.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -234,7 +235,10 @@ TEST(ProgramBinaryCache, DirectoryPrecedenceEmptyValuesAndSwitch) {
 
 TEST_F(ProgramBinaryCacheFiles, AtomicWriteCreatesOverwritesAndLeavesNoTemporaryFiles) {
     const auto key = Cache::Sha256("key");
-    const auto nested = directory / "nested" / "shaders";
+    // Win32 publication also accepts UTF-8 input with generic separators.
+    const auto nested =
+        Luminumbra::Filesystem::PathFromUtf8(Luminumbra::Filesystem::GenericUtf8PathString(
+            directory / "nested" / fs::path(u8"shad\u00e9rs")));
     const auto path = Cache::EntryPath(nested, key);
     EXPECT_EQ(path.filename(), Cache::KeyToHex(key) + ".lpb");
     for (const std::uint32_t format : {7u, 9u}) {
@@ -310,6 +314,39 @@ TEST_F(ProgramBinaryCacheFiles, RefusesSpecialFilesAndTreatsDanglingLinksAsExist
 }
 #endif
 
+TEST_F(ProgramBinaryCacheFiles, ReplacementsPreserveEveryHeldReaderImage) {
+    const auto key = Cache::Sha256("held reader");
+    const auto path = Cache::EntryPath(directory, key);
+    const auto original = Cache::EncodeEntry(key, 7, kPayload);
+    ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, original));
+    Luminumbra::Filesystem::ReplacementSafeInputFile first;
+    ASSERT_TRUE(first.open(path));
+    // Replace twice with both generations still open. A reader always consumes
+    // its own complete image, while new opens see the most recent publication.
+    const std::vector<std::uint8_t> payload(2048, 42);
+    const auto replacement = Cache::EncodeEntry(key, 9, payload);
+    ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, replacement));
+    Luminumbra::Filesystem::ReplacementSafeInputFile second;
+    ASSERT_TRUE(second.open(path));
+    ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, original));
+    std::error_code error;
+    EXPECT_EQ(first.size(error), original.size());
+    ASSERT_FALSE(error);
+    std::vector<std::uint8_t> bytes(original.size());
+    ASSERT_TRUE(first.read(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+    EXPECT_EQ(bytes, original);
+    EXPECT_EQ(second.size(error), replacement.size());
+    ASSERT_FALSE(error);
+    bytes.resize(replacement.size());
+    ASSERT_TRUE(second.read(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+    EXPECT_EQ(bytes, replacement);
+    ASSERT_EQ(Cache::ReadEntryFile(path, bytes), Cache::ReadStatus::Ok);
+    EXPECT_EQ(bytes, original);
+    for (const auto& item : fs::directory_iterator(directory)) {
+        EXPECT_EQ(item.path().extension(), ".lpb");
+    }
+}
+
 TEST_F(ProgramBinaryCacheFiles, ConcurrentWritersPublishOnlyCompleteImages) {
     const auto key = Cache::Sha256("key");
     const auto path = Cache::EntryPath(directory, key);
@@ -362,6 +399,9 @@ TEST_F(ProgramBinaryCacheFiles, BudgetEvictsOldestAndCleansOnlyStaleTemporaryFil
         const auto bytes = Cache::EncodeEntry(key, 7, kPayload);
         ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, bytes));
         entries[index] = Cache::EntryPath(directory, key);
+        std::vector<std::uint8_t> published;
+        ASSERT_EQ(Cache::ReadEntryFile(entries[index], published), Cache::ReadStatus::Ok);
+        ASSERT_EQ(published, bytes);
         fs::last_write_time(entries[index],
                             now - std::chrono::minutes(30 - static_cast<int>(index)));
         entry_size = bytes.size();
@@ -411,6 +451,10 @@ TEST_F(ProgramBinaryCacheFiles, BudgetEnforcerKeepsEveryStoreWithinBudgetOldestF
         ASSERT_EQ(bytes.size(), entry_size);
         ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, bytes));
         entries[static_cast<std::size_t>(index)] = Cache::EntryPath(directory, key);
+        std::vector<std::uint8_t> published;
+        ASSERT_EQ(Cache::ReadEntryFile(entries[static_cast<std::size_t>(index)], published),
+                  Cache::ReadStatus::Ok);
+        ASSERT_EQ(published, bytes);
         // A strictly increasing age makes "oldest" independent of timestamp resolution.
         fs::last_write_time(entries[static_cast<std::size_t>(index)],
                             now - std::chrono::hours(1) + std::chrono::seconds(index));

@@ -1,4 +1,5 @@
 #include "SaveTransaction.h"
+#include "PublicationFilesystem.h"
 #include "core/CaptureContentPaths.h"
 #include "core/FilesystemPath.h"
 
@@ -41,9 +42,14 @@ namespace fs = std::filesystem;
 namespace Luminumbra::Persistence {
 
 class TransactionOwnership {
+public:
+    explicit TransactionOwnership(const fs::path& save_dir)
+        : m_ancestors(save_dir) {}
+
 private:
     WorldSaveService::SaveOwnership m_writer;
     detail::SnapshotWriteOwnership m_snapshot;
+    detail::AncestorFlushBatch m_ancestors;
 };
 
 namespace {
@@ -264,7 +270,7 @@ bool ValidateTemporaryInventory(const fs::path& save_dir) {
     const std::array<fs::path, 1> directories = {save_dir / "chunks" / "region"};
     for (const fs::path& directory : directories) {
         std::error_code ec;
-        fs::directory_iterator it(directory, ec);
+        auto it = PublicationFilesystem::DirectoryEntries(directory, ec);
         if (ec) {
             if (ec == std::errc::no_such_file_or_directory)
                 continue;
@@ -272,7 +278,7 @@ bool ValidateTemporaryInventory(const fs::path& save_dir) {
         }
         std::size_t count = 0;
         // The snapshot member ceiling also caps recovery inventory work.
-        for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+        for (const PublicationFilesystem::DirectoryIterator end; it != end; it.increment(ec)) {
             if (ec || count++ == kMaxSnapshotMembers)
                 return false;
             if (Filesystem::GenericUtf8PathString(it->path().filename()).find(".tmp.") !=
@@ -289,7 +295,7 @@ bool ValidateTemporaryInventory(const fs::path& save_dir) {
 // that a crashed first transaction never created.
 fs::path NearestExistingDirectory(fs::path directory) {
     std::error_code ec;
-    while (!directory.empty() && !fs::exists(directory, ec)) {
+    while (!directory.empty() && !PublicationFilesystem::exists(directory, ec)) {
         const fs::path parent = directory.parent_path();
         if (parent == directory) {
             break;
@@ -1444,7 +1450,7 @@ bool PrepareReceipt(const fs::path& save_dir,
 // Rebind, flush and obtain the observation through one writable control-file handle.
 detail::NamespaceFlushObservation FlushReceiptCarrier(const fs::path& path,
                                                       const ArtifactIdentity& expected) {
-    const HANDLE file = ::CreateFileW(path.c_str(),
+    const HANDLE file = ::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
                                       GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                                       FILE_SHARE_READ,
                                       nullptr,
@@ -1460,7 +1466,7 @@ detail::NamespaceFlushObservation FlushReceiptCarrier(const fs::path& path,
     detail::NamespaceFlushObservation observation{};
     if (identified && actual == expected && (actual[1] != 0 || actual[2] != 0) &&
         (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
-        ::FlushFileBuffers(file)) {
+        Detail::FlushSavedFile(file)) {
         observation.succeeded = true;
         // Match appended observations through this same verified writable handle.
         observation.stable_volume = detail::VolumeIdentityFromHandle(file);
@@ -1841,6 +1847,50 @@ bool ReadUndo(const fs::path& save_dir,
     return input->identity(identity) && identity == entry.undo_identity &&
            input->read(bytes, kMaxUndoBytes) && bytes.size() == entry.prev_bytes &&
            fnv1a64_bytes(bytes.data(), bytes.size()) == entry.prev_fnv64;
+}
+
+bool DetachInitialControl(const fs::path& save_dir,
+                          JournalDocument& document,
+                          const std::string& bytes,
+                          ArtifactIdentity& control,
+                          std::vector<std::string>* errors) {
+    if (!document.current_schema || document.cleanup || !document.entries.empty() ||
+        !document.receipts.empty())
+        return true;
+    const auto path = journal_directory(save_dir) / "txn.json";
+    std::uint64_t links = 0;
+    {
+        const SavedInputFile input(path);
+        ArtifactIdentity actual{};
+        std::string checked;
+        if (!input.identity(actual) || actual != control || !input.link_count(links) ||
+            !input.read(checked, kMaxSnapshotIndexBytes) || checked != bytes) {
+            AddError(errors, "initial snapshot control changed before recovery");
+            return false;
+        }
+    }
+    if (links == 1)
+        return true;
+    // The first header has no ownership record for its root staging name. A
+    // crash between link and source retirement leaves that name neutral: never
+    // append cleanup records through its inode or claim its removal. Stage one
+    // independent copy (bounded by the admitted 16 MiB control stream), retire
+    // only the verified journal link, then exclusively install the copy.
+    fs::path temporary;
+    ArtifactIdentity incoming{};
+    if (!WorldSaveService::prepare_restoration(
+            save_dir / "txn.json", bytes, temporary, incoming, errors))
+        return false;
+    const auto slot = CleanupStage(save_dir, document.undo_directory_identity, path);
+    if (!WorldSaveService::remove_owned_entry(path, control, errors, false, &slot)) {
+        WorldSaveService::remove_owned_entry(temporary, incoming, nullptr);
+        return false;
+    }
+    if (!WorldSaveService::publish_restoration(temporary, path, {}, incoming, errors))
+        return false;
+    control = incoming;
+    document.version = {};
+    return true;
 }
 
 bool VerifyRetiredIndexUndo(const fs::path& save_dir,
@@ -2248,9 +2298,10 @@ bool JournalInventory(const fs::path& save_dir,
             return false;
         if (missing && retiring)
             continue;
-        for (const auto& child : fs::directory_iterator(directory)) {
+        for (const auto& child : PublicationFilesystem::DirectoryEntries(directory)) {
+            const auto child_path = PublicationFilesystem::EntryPath(directory, child);
             if (inspected++ == kMaxSnapshotMembers ||
-                (child.path() != journal / "undo" && !files.contains(child.path()))) {
+                (child_path != journal / "undo" && !files.contains(child_path))) {
                 AddError(errors, "unknown snapshot journal artifact");
                 return false;
             }
@@ -2649,15 +2700,16 @@ bool RetainedJournalInventory(const fs::path& save_dir,
         if (missing)
             continue;
         // The existing member ceiling bounds both directory scans together.
-        for (const auto& child : fs::directory_iterator(directory)) {
+        for (const auto& child : PublicationFilesystem::DirectoryEntries(directory)) {
+            const auto child_path = PublicationFilesystem::EntryPath(directory, child);
             if (inspected++ == kMaxSnapshotMembers)
                 return false;
-            if (child.path() == retained / "undo")
+            if (child_path == retained / "undo")
                 continue;
-            const auto original = journal / child.path().lexically_relative(retained);
+            const auto original = journal / child_path.lexically_relative(retained);
             const auto found = files.find(original);
             if (found == files.end() ||
-                !WorldSaveService::artifact_identity(child.path(), actual, missing) || missing ||
+                !WorldSaveService::artifact_identity(child_path, actual, missing) || missing ||
                 actual != found->second)
                 return false;
         }
@@ -2670,18 +2722,19 @@ bool RecoverReceiptCarriers(const fs::path& save_dir,
                             bool& admission_blocked) {
     std::vector<fs::path> carriers;
     std::error_code iterator_error;
-    fs::directory_iterator iterator(save_dir, iterator_error);
+    auto iterator = PublicationFilesystem::DirectoryEntries(save_dir, iterator_error);
     if (iterator_error == std::errc::no_such_file_or_directory)
         return true;
     if (iterator_error)
         return false;
     std::size_t inspected = 0;
-    for (const fs::directory_iterator end; iterator != end; iterator.increment(iterator_error)) {
+    for (const PublicationFilesystem::DirectoryIterator end; iterator != end;
+         iterator.increment(iterator_error)) {
         if (iterator_error || inspected++ == kMaxSnapshotMembers)
             return false;
         const auto name = Filesystem::GenericUtf8PathString(iterator->path().filename());
         if (IsReceiptCarrierName(name))
-            carriers.push_back(iterator->path());
+            carriers.push_back(PublicationFilesystem::EntryPath(save_dir, *iterator));
     }
     if (iterator_error)
         return false;
@@ -3092,17 +3145,18 @@ bool hash_file(const fs::path& path,
 
 bool journal_pending(const fs::path& save_dir) {
     std::error_code ec;
-    const auto status = fs::symlink_status(journal_directory(save_dir), ec);
-    if (ec != std::errc::no_such_file_or_directory && (ec || fs::exists(status)))
+    const auto status = PublicationFilesystem::symlink_status(journal_directory(save_dir), ec);
+    if (ec != std::errc::no_such_file_or_directory && (ec || PublicationFilesystem::exists(status)))
         return true;
     ec.clear();
-    fs::directory_iterator iterator(save_dir, ec);
+    auto iterator = PublicationFilesystem::DirectoryEntries(save_dir, ec);
     if (ec == std::errc::no_such_file_or_directory)
         return false;
     if (ec)
         return true;
     std::size_t inspected = 0;
-    for (const fs::directory_iterator end; iterator != end; iterator.increment(ec)) {
+    for (const PublicationFilesystem::DirectoryIterator end; iterator != end;
+         iterator.increment(ec)) {
         if (ec || inspected++ == kMaxSnapshotMembers ||
             IsReceiptCarrierName(Filesystem::GenericUtf8PathString(iterator->path().filename())))
             return true;
@@ -3130,12 +3184,12 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
             return RecoveryOutcome::RetainedIncomplete;
         const fs::path journal = journal_directory(save_dir);
         std::error_code ec;
-        const auto journal_status = fs::symlink_status(journal, ec);
+        const auto journal_status = PublicationFilesystem::symlink_status(journal, ec);
         if (ec == std::errc::no_such_file_or_directory)
             ec.clear();
-        const bool journal_exists = fs::exists(journal_status);
-        if (journal_exists &&
-            (!fs::is_directory(journal_status) || fs::is_symlink(journal_status))) {
+        const bool journal_exists = PublicationFilesystem::exists(journal_status);
+        if (journal_exists && (!PublicationFilesystem::is_directory(journal_status) ||
+                               PublicationFilesystem::is_symlink(journal_status))) {
             AddError(errors, "invalid snapshot journal directory");
             return fail();
         }
@@ -3213,8 +3267,9 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
             const auto undo = journal / "undo";
             if (!WorldSaveService::artifact_identity(undo, undo_identity, absent, true))
                 return fail();
-            for (const auto& child : fs::directory_iterator(journal)) {
-                if (child.path() != undo || absent || !fs::is_empty(undo)) {
+            for (const auto& child : PublicationFilesystem::DirectoryEntries(journal)) {
+                const auto child_path = PublicationFilesystem::EntryPath(journal, child);
+                if (child_path != undo || absent || !PublicationFilesystem::is_empty(undo)) {
                     AddError(errors, "unknown snapshot journal artifact without control record");
                     return fail();
                 }
@@ -3275,6 +3330,8 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
         }
         std::map<fs::path, ArtifactIdentity> inventory;
         if (!JournalInventory(save_dir, document, control, inventory, errors))
+            return fail();
+        if (!DetachInitialControl(save_dir, document, bytes, control, errors))
             return fail();
         if (!RollbackEntries(save_dir, document, control, errors)) {
             return fail();
@@ -3383,7 +3440,10 @@ bool SaveTransaction::begin(std::vector<std::string>* errors) {
         return false;
     }
     try {
-        auto ownership = std::make_unique<TransactionOwnership>();
+        // Registry inventories and journal-relative names must use one spelling,
+        // including relative roots and Windows short-name ancestors.
+        m_save_dir = Filesystem::WeaklyCanonicalPath(m_save_dir);
+        auto ownership = std::make_unique<TransactionOwnership>(m_save_dir);
         const auto recovery = recover_pending_journal(m_save_dir, errors);
         if (recovery == RecoveryOutcome::Failed ||
             recovery == RecoveryOutcome::RetainedIncomplete) {
@@ -3408,14 +3468,14 @@ bool SaveTransaction::begin(std::vector<std::string>* errors) {
         m_ownership = std::move(ownership);
         m_state = State::Open;
         std::error_code ec;
-        fs::create_directories(m_save_dir, ec);
+        PublicationFilesystem::create_directories(m_save_dir, ec);
         if (!ec) {
-            fs::create_directory(journal_directory(m_save_dir), ec);
+            PublicationFilesystem::create_directory(journal_directory(m_save_dir), ec);
             if (!ec)
                 report_snapshot_step("crash-journal-created", journal_directory(m_save_dir));
         }
         if (!ec) {
-            fs::create_directory(journal_directory(m_save_dir) / "undo", ec);
+            PublicationFilesystem::create_directory(journal_directory(m_save_dir) / "undo", ec);
             if (!ec)
                 report_snapshot_step("crash-undo-created", journal_directory(m_save_dir) / "undo");
         }
@@ -4348,8 +4408,8 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
                 "chunks/region/active-regions.arl",
             };
             std::error_code ec;
-            fs::directory_iterator it(m_save_dir / "chunks" / "region", ec);
-            const fs::directory_iterator end;
+            auto it = PublicationFilesystem::DirectoryEntries(m_save_dir / "chunks" / "region", ec);
+            const PublicationFilesystem::DirectoryIterator end;
             if (ec == std::errc::no_such_file_or_directory)
                 ec.clear();
             std::size_t inspected = 0;
@@ -4453,11 +4513,11 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         std::error_code directory_error;
         if (m_artifacts) {
             for (const auto& directory : {m_save_dir / "chunks", index_path.parent_path()}) {
-                if (!fs::exists(directory))
+                if (!PublicationFilesystem::exists(directory))
                     m_artifacts->create_directory(directory);
             }
         } else {
-            fs::create_directories(index_path.parent_path(), directory_error);
+            PublicationFilesystem::create_directories(index_path.parent_path(), directory_error);
         }
         if (directory_error) {
             AddError(errors, "cannot create snapshot index directory");
@@ -4466,10 +4526,12 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         }
         // First saves create chunks/region (and possibly the save directory itself): persist each
         // new directory entry through its parent before the index can become the commit point.
+        const auto* ancestor_batch = detail::AncestorFlushBatch::current();
         for (const fs::path& directory :
              {index_path.parent_path().parent_path(), m_save_dir, m_save_dir.parent_path()}) {
             std::error_code exists_error;
-            if (!directory.empty() && fs::exists(directory, exists_error) &&
+            if (!directory.empty() && PublicationFilesystem::exists(directory, exists_error) &&
+                (!ancestor_batch || !ancestor_batch->contains(directory)) &&
                 !WorldSaveService::durable_flush_directory(directory, errors)) {
                 abort(errors);
                 return false;
@@ -4480,7 +4542,8 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         {
             fs::path ancestor = m_save_dir.parent_path();
             for (int level = 0; level < 3 && !ancestor.empty(); ++level) {
-                WorldSaveService::durable_flush_directory(ancestor.parent_path(), nullptr);
+                if (!ancestor_batch || !ancestor_batch->contains(ancestor.parent_path()))
+                    WorldSaveService::durable_flush_directory(ancestor.parent_path(), nullptr);
                 const fs::path parent = ancestor.parent_path();
                 if (parent == ancestor)
                     break;
@@ -4528,7 +4591,7 @@ void SaveTransaction::abort(std::vector<std::string>* errors) {
     if (m_state == State::CleanupPending) {
         // A failed cleanup already appended phases; replay that stream instead
         // of reconstructing a pre-cleanup document from the live entries.
-        const TransactionOwnership ownership;
+        const TransactionOwnership ownership(m_save_dir);
         JournalDocument document;
         document.txn_id = m_txn_id;
         document.control_identity = m_control_identity;
@@ -4580,7 +4643,7 @@ void SaveTransaction::abort(std::vector<std::string>* errors) {
             }
         }
         if (!m_ownership)
-            m_ownership = std::make_unique<TransactionOwnership>();
+            m_ownership = std::make_unique<TransactionOwnership>(m_save_dir);
         JournalDocument document;
         {
             const SavedInputFile input(journal_directory(m_save_dir) / "txn.json");

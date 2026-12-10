@@ -189,6 +189,19 @@ class ReadFailureError(Exception):
 IGNORED_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ELOOP}
 
 
+def is_symlink_loop(path: Path) -> bool:
+    """Confirm a resolution loop separately from a failed file read on Windows."""
+    try:
+        path.resolve(strict=True)
+    except RuntimeError:
+        return True  # Python versions before 3.13 report resolution loops this way.
+    except OSError as error:
+        # Windows ERROR_CANT_RESOLVE_FILENAME maps to EINVAL, also used for
+        # genuine read failures. Only strict resolution can identify that case.
+        return error.errno == errno.ELOOP or getattr(error, "winerror", None) == 1921
+    return False
+
+
 def read_text(root: Path, relative: str) -> str | None:
     """Return the file's text, or None for content that is ignored on purpose.
 
@@ -210,6 +223,8 @@ def read_text(root: Path, relative: str) -> str | None:
     except RuntimeError:
         return None  # symlink loops on Python versions that raise instead of resolving
     except OSError as error:
+        if error.errno == errno.EINVAL and is_symlink_loop(root / relative):
+            return None
         # Windows refuses to open a directory with PermissionError; that is still not a file.
         if error.errno in IGNORED_ERRNOS or (path is not None and path.is_dir()):
             return None

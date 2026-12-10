@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def compact_cpp(source):
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
                         re.DOTALL)
     source = tokens.sub(lambda match: "" if match[0].startswith(("//", "/*"))
@@ -29,6 +30,22 @@ def cpp_block(source, anchor):
             if depth == 0:
                 return source[start:start + token.end()]
     raise AssertionError("unclosed C++ block: " + anchor)
+
+
+class CppExtractionTests(unittest.TestCase):
+    def test_block_boundaries_are_independent_of_source_newlines(self):
+        source = ('bool ready() {\n'
+                  '  // An unmatched brace } in a comment must not end the block.\n'
+                  '  auto work = []() { use("} and { are text"); };\n'
+                  '  work();\n'
+                  '}\n'
+                  'void following() { observe_lifecycle(); }\n')
+        for newline in ("\n", "\r\n", "\r"):
+            with self.subTest(newline=newline):
+                compact = compact_cpp(source.replace("\n", newline))
+                ready = cpp_block(compact, "boolready()")
+                self.assertEqual(ready, '{autowork=[](){use("}and{aretext");};work();}')
+                self.assertNotIn("observe_lifecycle", ready)
 
 
 class RuntimeConfigSourceContract(unittest.TestCase):
@@ -579,16 +596,16 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("{constSaveGuardguard;", rename)
         self.assertLess(rename.index("contents!=expected_bytes"),
                         rename.index("ReclaimAbandonedStaging(destination)"))
-        self.assertLess(rename.index("std::filesystem::equivalent(source,destination,error)"),
+        self.assertLess(rename.index("PublicationFilesystem::equivalent(source,destination,error)"),
                         rename.index("WriteFileDurably(destination,bytes,destination,errors,&published_identity)"))
         self.assertIn('AddError(errors,"renamedestinationisoccupiedorcannotbeinspected");'
                       'returnfalse;', rename)
         self.assertLess(rename.index("publication.Publish(errors)"),
-                        rename.rindex("std::filesystem::remove(source,error)"))
-        self.assertLess(rename.rindex("std::filesystem::remove(source,error)"),
+                        rename.rindex("PublicationFilesystem::remove(source,error)"))
+        self.assertLess(rename.rindex("PublicationFilesystem::remove(source,error)"),
                         rename.index("publication.Commit()"))
         self.assertIn("returnFlushRemovalDirectory(source,errors);", rename)
-        self.assertIn("std::filesystem::create_hard_link(destination,candidate,error)", rename)
+        self.assertIn("PublicationFilesystem::create_hard_link(destination,candidate,error)", rename)
         self.assertIn("MatchesFileIdentity(destination,published_identity)", rename)
         self.assertIn("ReplaceRegionFileAtomically(backup,destination,errors)", rename)
 
@@ -601,10 +618,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("CreatedWorldArtifacts::remove_bound_entry(m_destination,m_descriptor,false)", publish)
         self.assertIn("Detail::WindowsPublishWithoutReplacement(std::exchange(m_handle,INVALID_HANDLE_VALUE),"
                       "m_temp,m_destination,GENERIC_WRITE|DELETE|FILE_READ_ATTRIBUTES)", publish)
-        self.assertIn("::FlushFileBuffers(m_handle)", publish)
+        self.assertIn("Detail::FlushSavedFile(m_handle)", publish)
         journal = compact_cpp((ROOT / "src/luminumbra_common/persistence/CreatedWorldArtifacts.h")
                               .read_text(encoding="utf-8"))
-        self.assertIn("::CreateHardLinkW(bound_destination.c_str(),original_name.c_str(),nullptr)",
+        self.assertIn("::CreateHardLinkW(Filesystem::NativeFilePath(bound_destination).c_str(),Filesystem::NativeFilePath(original_name).c_str(),nullptr)",
                       journal)
         self.assertIn("link->ReplaceIfExists=FALSE", journal)
         self.assertIn("WindowsVacantPublicationNameError(bound_destination)", journal)
@@ -729,9 +746,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(saver.index("BoundedJsonDump("), saver.index("Writer::write_file_durably("))
         self.assertIn("nlohmann::json::parse(saved.preset_json)", self.client)
         self.assertNotIn("std::ifstreaminput(saved.preset_path", self.client)
-        menu = compact_cpp((ROOT / "src/luminumbra_client/app/MenuScreens.cpp").read_text())
+        menu = compact_cpp((ROOT / "src/luminumbra_client/app/MenuScreens.cpp").read_text(encoding="utf-8"))
         self.assertLess(menu.index("ReadSavedJson("), menu.index("BuildKnobResolvedPreset(base,"))
-        preset = compact_cpp((ROOT / "src/luminumbra_client/world/WorldgenOverride.cpp").read_text())
+        preset = compact_cpp((ROOT / "src/luminumbra_client/world/WorldgenOverride.cpp").read_text(encoding="utf-8"))
         rename = preset[preset.index("boolRenameUserPreset("):preset.index("CustomPresetResultBuildCustomPreset(")]
         self.assertLess(rename.index("display_name.size()>"), rename.index('preset["name"]=display_name'))
         self.assertLess(rename.index("JsonDepthAllowed(original)"), rename.index("json::parse(original)"))
@@ -740,12 +757,12 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(admission.index("JsonDepthAllowed(bytes)"), admission.index("json::parse(bytes"))
         self.assertIn("ReadSavedJson(", admission)
         self.assertEqual(self.admission.count("!ReadPresetInput(options,"), 2)
-        trace = compact_cpp((ROOT / "src/luminumbra_common/replay/RegionScheduleTrace.cpp").read_text())
+        trace = compact_cpp((ROOT / "src/luminumbra_common/replay/RegionScheduleTrace.cpp").read_text(encoding="utf-8"))
         self.assertIn("ReadSavedJson(path,kMaxTraceBytes,value,missing,false)", trace)
         self.assertLess(trace.index("BoundedJsonDump("), trace.index("ReplacementOutputFileoutput(path)"))
 
     def test_replay_pair_publication_and_reader_share_recovery_guard(self):
-        mode = compact_cpp((ROOT / "src/luminumbra_server/modes/Replay.cpp").read_text())
+        mode = compact_cpp((ROOT / "src/luminumbra_server/modes/Replay.cpp").read_text(encoding="utf-8"))
         record = cpp_block(mode, "intRunRecord(")
         self.assertIn("writer.Finalize(executed,trace)", record)
         self.assertNotIn("WriteRegionScheduleTrace(", record)
@@ -753,11 +770,11 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         playback = cpp_block(mode, "intRunReplay(")
         self.assertLess(playback.index("ReplayPairReadGuard>"), playback.index("ReadReplay("))
         self.assertLess(playback.index("ReadRegionScheduleTrace("), playback.index("pair_guard.reset()"))
-        stream = compact_cpp((ROOT / "src/luminumbra_common/replay/ReplayStream.cpp").read_text())
+        stream = compact_cpp((ROOT / "src/luminumbra_common/replay/ReplayStream.cpp").read_text(encoding="utf-8"))
         self.assertIn("paired?output.commit_with_companion(trace_bytes):output.commit()", stream)
 
     def test_replay_output_staging_has_a_fixed_stem_and_journals_before_pair_changes(self):
-        service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text())
+        service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(encoding="utf-8"))
         constructor = cpp_block(service, "ReplacementOutputFile::ReplacementOutputFile(")
         self.assertIn('NextLedgerTempPath(output_path.parent_path()/".output")', constructor)
         self.assertNotIn("NextLedgerTempPath(output_path)", constructor)
@@ -805,9 +822,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
         cleanup = cleanup[:cleanup.index("#ifdefined(_WIN32)")]
         self.assertIn('if(StagingNameEquals(destination.filename(),"active-regions.arl"))', cleanup)
-        self.assertIn('elseif(ReclaimOwnedLedgerStaging(entry.path()))', cleanup)
+        self.assertIn('elseif(ReclaimOwnedLedgerStaging(entry_path))', cleanup)
         self.assertLess(cleanup.index('StagingNameEquals(destination.filename(),"active-regions.arl")'),
-                        cleanup.index('StagingFileabandoned(entry.path(),StagingFile::Mode::Inspect)'))
+                        cleanup.index('StagingFileabandoned(entry_path,StagingFile::Mode::Inspect)'))
         self.assertIn("abandoned.identity(identity)&&abandoned.remove_bound()", cleanup)
         owned = service[service.index("boolReclaimOwnedLedgerStaging("):service.index("std::filesystem::pathNextLedgerTempPath(")]
         self.assertLess(owned.index("ValidStagingOwnership(staging,payload,record)"),
@@ -830,7 +847,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                          "FILE_FLAG_OPEN_REPARSE_POINT", "::GetFileInformationByHandle(m_handle,&info)",
                          "Detail::WindowsDisposeLink(retiring)", "ReadFileIdentity(path,named)",
                          "std::uint64_tmaximum=512", "current[5]>maximum", "current[5]>bytes.max_size()",
-                         "::FlushFileBuffers(m_handle)", "::fsync(m_descriptor)"):
+                         "Detail::FlushSavedFile(m_handle)", "::fsync(m_descriptor)"):
             self.assertIn(required, native)
         self.assertLess(native.index("current[5]>maximum"), native.index("bytes.assign("))
         identity = service[service.index("boolReadFileIdentity("):service.index("boolSameFileIdentity(")]
@@ -840,7 +857,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
                               .read_text(encoding="utf-8"))
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
-        self.assertIn('if(StagingNameEquals(entry.path().extension(),".owner"))', cleanup)
+        self.assertIn('if(StagingNameEquals(entry_path.extension(),".owner"))', cleanup)
         self.assertIn('staging.replace_extension();if(ReclaimOrphanedLedgerStaging(staging))', cleanup)
         validator = service[service.index("boolValidOrphanedStagingOwnership("):
                             service.index("boolStagingPathMissing(")]
@@ -908,7 +925,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         missing = service[service.index("boolStagingPathMissing("):
                           service.index("boolReclaimOrphanedLedgerStaging(")]
         windows, posix = missing.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
-        self.assertIn('constHANDLEleaf=::CreateFileW(staging.c_str(),FILE_READ_ATTRIBUTES,'
+        self.assertIn('constHANDLEleaf=::CreateFileW(Filesystem::NativeFilePath(staging).c_str(),FILE_READ_ATTRIBUTES,'
                       'FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,'
                       'FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);', windows)
         ordered = ('if(leaf!=INVALID_HANDLE_VALUE){', 'if(!::CloseHandle(leaf))',
@@ -975,7 +992,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                               .read_text(encoding="utf-8"))
         finish = service[service.index("boolfinish_write("):service.index("boolread_record(")]
         ordered = ("identity(before)", "::CloseHandle(m_handle)",
-                   "m_handle=INVALID_HANDLE_VALUE", "::CreateFileW(m_path.c_str(),",
+                   "m_handle=INVALID_HANDLE_VALUE", "::CreateFileW(Filesystem::NativeFilePath(m_path).c_str(),",
                    "access==RetainedAccess::Read?GENERIC_READ:FILE_READ_ATTRIBUTES",
                    "FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE", "identity(after)")
         positions = [finish.index(value) for value in ordered]
@@ -997,9 +1014,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         publication = service.split("boolReplaceRegionFileAtomically(", 2)[1]
         self.assertIn("constDWORDflags=MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH;", publication)
         ordered = ("if(artifacts){artifacts->publish_file(temp,destination);returntrue;}",
-                   "::MoveFileExW(temp.c_str(),destination.c_str(),flags)", "constDWORDattributes_error=::GetLastError()",
+                   "::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),flags)", "constDWORDattributes_error=::GetLastError()",
                    "if(retained_payload)retained_payload->retain_publication_identity();",
-                   "autofile=::CreateFileW(temp.c_str(),",
+                   "autofile=::CreateFileW(Filesystem::NativeFilePath(temp).c_str(),",
                    "Detail::WindowsPublishWithoutReplacement(")
         positions = []
         offset = 0
@@ -1007,7 +1024,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             position = publication.index(value, offset)
             positions.append(position)
             offset = position + len(value)
-        replacement = publication.index("::MoveFileExW(temp.c_str(),destination.c_str(),flags)")
+        replacement = publication.index("::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),flags)")
         self.assertIn("if(retained_payload)retained_payload->retain_publication_identity();",
                       publication[:replacement])
         self.assertEqual(positions, sorted(positions))
@@ -1056,7 +1073,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         promotion = service[service.index("boolpromote_seed("):
                             service.index("booltruncate_payload(")]
         windows, posix = promotion.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
-        self.assertIn("::MoveFileExW(m_path.c_str(),destination.c_str(),MOVEFILE_WRITE_THROUGH)", windows)
+        self.assertIn("::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),Filesystem::NativeFilePath(destination).c_str(),MOVEFILE_WRITE_THROUGH)", windows)
         self.assertNotIn("MOVEFILE_REPLACE_EXISTING", windows)
         self.assertIn("occupied=error==ERROR_FILE_EXISTS||error==ERROR_ALREADY_EXISTS;", windows)
         self.assertEqual(posix.count("occupied=errno==EEXIST;"), 3)
@@ -1074,10 +1091,16 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("returnappend(bytes)&&flush();", writer)
         flushing = staging[staging.index("boolflush()const{"):
                            staging.index("boolreplace(")]
-        for flush in ("::FlushFileBuffers(m_handle)", "::fsync(m_descriptor)"):
+        for flush in ("Detail::FlushSavedFile(m_handle)", "::fsync(m_descriptor)"):
             self.assertIn(flush, flushing)
         windows, posix = flushing.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
-        self.assertIn("return::FlushFileBuffers(m_handle)!=0;", windows)
+        self.assertIn("returnDetail::FlushSavedFile(m_handle);", windows)
+        # The counting helper must still issue the real flush.
+        artifacts = compact_cpp((ROOT / "src/luminumbra_common/persistence/CreatedWorldArtifacts.h")
+                                .read_text(encoding="utf-8"))
+        helper = artifacts[artifacts.index("inlineboolFlushSavedFile(HANDLEfile){"):]
+        helper = helper[:helper.index("}") + 1]
+        self.assertIn("return::FlushFileBuffers(file)!=0;", helper)
         self.assertIn("while(flushed!=0&&errno==EINTR);returnflushed==0;", posix)
         self.assertIn("if(!payload_remains&&m_claim_created&&!m_claim.remove())", transaction)
 
@@ -1097,7 +1120,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("ReclaimOrphanedLedgerStaging(staging)", reclaim)
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
-        self.assertIn('if(StagingNameEquals(entry.path().extension(),".claim"))', cleanup)
+        self.assertIn('if(StagingNameEquals(entry_path.extension(),".claim"))', cleanup)
         self.assertIn("staging.replace_extension();if(ReclaimClaimedLedgerStaging(staging))", cleanup)
         native = service[service.index("classStagingFile{"):
                          service.index("std::filesystem::pathOwnershipPath(")]
@@ -1163,11 +1186,11 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("returnfold(left)==fold(right);#elsereturnleft==right;", matching)
         self.assertIn("name.native().size()==expected.native().size()&&StagingNameHasPrefix(name,expected)", matching)
         cleanup = service[service.index("std::size_tReclaimAbandonedStaging("):]
-        for call in ('StagingNameHasPrefix(entry.path().filename(),prefix)',
+        for call in ('StagingNameHasPrefix(entry_path.filename(),prefix)',
                      'StagingNameEquals(destination.filename(),"active-regions.arl")',
-                     'StagingNameEquals(entry.path().extension(),".owner")'):
+                     'StagingNameEquals(entry_path.extension(),".owner")'):
             self.assertLess(cleanup.index(call),
-                            cleanup.index("StagingFileabandoned(entry.path(),StagingFile::Mode::Inspect)"))
+                            cleanup.index("StagingFileabandoned(entry_path,StagingFile::Mode::Inspect)"))
 
     def test_metadata_cleanup_fixture_exercises_validated_clock_bytes(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
@@ -1375,7 +1398,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         for operation in ("ClockConfigurationCompatible(save_dir)",
                           "validate_save(save_dir)",
                           "SavedPresetCompatible(save_dir)", "prepared_chunks.prepare(",
-                          "prepared_chunks.publish(", "prepared_plants.publish(", "write_file_durably(energy_path,energy_bytes)",
+                          "PrepareSessionEnergy(", "prepared_chunks.publish(",
+                          "prepared_plants.publish(",
+                          "write_file_durably(energy_path,prepared_energy.bytes)",
                           "SaveWorldMetadataTo(", "ReconcileWorldStateMetadataTo(",
                           "saved_ledger.mark_saved(",
                           "transaction->defer_until_commit(acknowledge)"):
@@ -1432,7 +1457,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         energy = session[start:end]
         self.assertIn('WorldSaveService::remove_file_and_staging(energy_path)',
                       energy)
-        self.assertIn('WorldSaveService::write_file_durably(energy_path,energy_bytes)',
+        self.assertIn('WorldSaveService::write_file_durably(energy_path,prepared_energy.bytes)',
                       energy)
         self.assertNotIn("fs::remove(", energy)
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
@@ -1442,7 +1467,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                         ledger.index("if(!has_ledger)"))
         remove = service[service.index("boolWorldSaveService::remove_file_and_staging("):]
         self.assertLess(remove.index("ReclaimAbandonedStaging(destination);"),
-                        remove.index("std::filesystem::remove(destination,error);"))
+                        remove.index("PublicationFilesystem::remove(destination,error);"))
 
     def test_roundtrip_export_requests_a_complete_snapshot(self):
         scenario = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/PersistenceRoundtrip.cpp")
@@ -1467,9 +1492,9 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         start = service.index("if(m_empty){")
         end = service.index("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", start)
         empty_roster = service[start:end]
-        self.assertIn("std::filesystem::remove(path,ec);}if(ec){", empty_roster)
+        self.assertIn("PublicationFilesystem::remove(path,ec);}if(ec){", empty_roster)
         self.assertLess(empty_roster.index("LockPublication(path)"),
-                        empty_roster.index("std::filesystem::remove(path,ec)"))
+                        empty_roster.index("PublicationFilesystem::remove(path,ec)"))
         self.assertIn("if(!AllowPublication(path,true,errors)){", empty_roster)
         self.assertIn("returnfalse;", empty_roster)
         self.assertIn("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", service[end:])
@@ -1776,7 +1801,15 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         ready = cpp_block(self.world, "boolSHIELD_WorldSystem::EnsureSurfaceReadyNear(")
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Meshing)", ready)
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Ready)", ready)
-        self.assertNotIn("observe_lifecycle", ready)
+        worker = cpp_block(ready, "build_jobs.emplace_back([this,build_chunk,seed_inputs]()")
+        self.assertNotIn("observe_lifecycle", worker)
+        # Collision publication refreshes the candidate index on the host thread,
+        # after the workers finish; workers must still only enqueue state changes.
+        self.assertEqual(ready.count("m_activation_index.observe_lifecycle(*chunk);"), 1)
+        self.assertLess(ready.index("for(auto&job:build_jobs){job();}"),
+                        ready.index("m_activation_index.observe_lifecycle(*chunk);"))
+        collision = ready[ready.index("std::size_tcollision_count=0;"):]
+        self.assertIn("m_activation_index.observe_lifecycle(*chunk);", collision)
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("common/ActivationResidencyIndex_test.cpp", cmake)
 

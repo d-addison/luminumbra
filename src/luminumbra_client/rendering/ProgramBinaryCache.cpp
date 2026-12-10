@@ -8,8 +8,10 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <random>
 #include <system_error>
 #include <utility>
@@ -174,6 +176,15 @@ public:
     explicit TemporaryEntry(const std::filesystem::path& path)
         : m_path(path) {}
     ~TemporaryEntry() {
+#if defined(_WIN32)
+        if (m_owned && m_handle != INVALID_HANDLE_VALUE) {
+            // Remove only our retained file, even if its old name was replaced.
+            FILE_DISPOSITION_INFO disposition{.DeleteFile = TRUE};
+            SetFileInformationByHandle(
+                m_handle, FileDispositionInfo, &disposition, sizeof(disposition));
+        }
+        Close();
+#else
         Close();
         if (m_owned) {
             try {
@@ -183,40 +194,104 @@ public:
                 // Failure cleanup is optional, including allocation failures.
             }
         }
+#endif
     }
     TemporaryEntry(const TemporaryEntry&) = delete;
     TemporaryEntry& operator=(const TemporaryEntry&) = delete;
 
     bool Create() {
 #if defined(_WIN32)
-        if (_wfopen_s(&m_stream, m_path.c_str(), L"wbx") != 0) {
-            return false;
-        }
+        m_handle = CreateFileW(m_path.c_str(),
+                               GENERIC_WRITE | DELETE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr,
+                               CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL,
+                               nullptr);
+        m_owned = m_handle != INVALID_HANDLE_VALUE;
 #else
         m_stream = std::fopen(m_path.c_str(), "wbx");
-#endif
         m_owned = m_stream != nullptr;
+#endif
         return m_owned;
     }
 
     bool Write(std::span<const std::uint8_t> bytes) {
+#if defined(_WIN32)
+        // WriteEntryAtomically caps the complete image at 32 MiB plus its header.
+        static_assert(kEntryHeaderBytes + kMaxEntryPayloadBytes <= MAXDWORD);
+        DWORD written = 0;
+        return WriteFile(
+                   m_handle, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+               written == bytes.size() && FlushFileBuffers(m_handle);
+#else
         return std::fwrite(bytes.data(), 1, bytes.size(), m_stream) == bytes.size() &&
                std::fflush(m_stream) == 0 && std::ferror(m_stream) == 0;
+#endif
+    }
+
+    bool FinishWrite() {
+#if defined(_WIN32)
+        // Write flushed the image. Retain the exact file through publication.
+        return true;
+#else
+        return Close();
+#endif
     }
 
     bool Close() {
+#if defined(_WIN32)
+        return m_handle == INVALID_HANDLE_VALUE ||
+               CloseHandle(std::exchange(m_handle, INVALID_HANDLE_VALUE)) != 0;
+#else
         if (!m_stream) {
             return true;
         }
         return std::fclose(std::exchange(m_stream, nullptr)) == 0;
+#endif
     }
 
     bool Publish(const std::filesystem::path& destination) {
 #if defined(_WIN32)
-        // std::filesystem::rename does not replace existing files on Windows.
-        const bool published = MoveFileExW(m_path.c_str(),
-                                           destination.c_str(),
-                                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        auto absolute = Filesystem::AbsolutePath(destination);
+        absolute.make_preferred();
+        const auto& name = absolute.native();
+        // Windows paths are bounded by 32,767 UTF-16 code units. Check before
+        // multiplication/allocation; the rename buffer is at most 64 KiB + header.
+        if (name.empty() || name.size() >= 32767) {
+            return false;
+        }
+        // FileRenameInfoEx has the FILE_RENAME_INFO layout with a DWORD flags
+        // field in place of ReplaceIfExists. Spell it out for older SDK headers.
+        struct RenameInformation {
+            DWORD flags;
+            HANDLE root_directory;
+            DWORD file_name_length;
+            wchar_t file_name[1];
+        };
+        static_assert(offsetof(RenameInformation, file_name) ==
+                      offsetof(FILE_RENAME_INFO, FileName));
+        const auto name_bytes = name.size() * sizeof(wchar_t);
+        // FileNameLength excludes the NUL, but the Win32 path conversion also
+        // requires that terminator to be present within the supplied buffer.
+        const auto buffer_bytes =
+            std::max(sizeof(RenameInformation),
+                     offsetof(RenameInformation, file_name) + name_bytes + sizeof(wchar_t));
+        auto storage = std::make_unique<std::byte[]>(buffer_bytes);
+        auto* information = std::construct_at(reinterpret_cast<RenameInformation*>(storage.get()));
+        // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS.
+        // One kernel rename replaces the name while open readers retain the old
+        // image. MoveFileExW's separate target open races other replacing writers.
+        information->flags = 0x1 | 0x2;
+        information->file_name_length = static_cast<DWORD>(name_bytes);
+        std::memcpy(information->file_name, name.data(), name_bytes);
+        information->file_name[name.size()] = L'\0';
+        // FILE_INFO_BY_HANDLE_CLASS FileRenameInfoEx (22).
+        const bool published =
+            SetFileInformationByHandle(m_handle,
+                                       static_cast<FILE_INFO_BY_HANDLE_CLASS>(22),
+                                       information,
+                                       static_cast<DWORD>(buffer_bytes)) != 0;
 #else
         std::error_code error;
         std::filesystem::rename(m_path, destination, error);
@@ -231,7 +306,11 @@ public:
 private:
     const std::filesystem::path m_path;
     bool m_owned = false;
+#if defined(_WIN32)
+    HANDLE m_handle = INVALID_HANDLE_VALUE;
+#else
     std::FILE* m_stream = nullptr;
+#endif
 };
 
 std::string TemporarySuffix() {
@@ -530,7 +609,7 @@ bool WriteEntryAtomically(const std::filesystem::path& dir,
             if (!temporary.Create()) {
                 continue;
             }
-            if (!temporary.Write(bytes) || !temporary.Close()) {
+            if (!temporary.Write(bytes) || !temporary.FinishWrite()) {
                 return false;
             }
             return temporary.Publish(destination);

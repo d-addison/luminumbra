@@ -1,4 +1,5 @@
 #include "SyntheticSaveFixture.h"
+#include "PublicationFilesystem.h"
 
 #include "SavedJsonAdmission.h"
 #include "SavedWorldCatalog.h"
@@ -66,7 +67,7 @@ public:
             return;
         try {
             std::error_code ignored;
-            static_cast<void>(fs::remove_all(path_, ignored));
+            static_cast<void>(PublicationFilesystem::remove_all(path_, ignored));
         } catch (...) {
             // Even the error_code overload can throw on allocation failure. Never throw during
             // stack unwinding; cleanup is best-effort if the filesystem cannot remove the tree.
@@ -171,7 +172,7 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
         // An occupied leaf takes precedence over unreadable preset input. This
         // inspection never authorizes overwriting: create_directory below is exclusive.
         std::error_code ec;
-        const auto leaf = fs::symlink_status(report.save_dir, ec);
+        const auto leaf = PublicationFilesystem::symlink_status(report.save_dir, ec);
         if (leaf.type() != fs::file_type::not_found) {
             if (ec)
                 return Fail(std::move(report), "cannot inspect save directory: " + ec.message());
@@ -193,12 +194,13 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
             return Fail(std::move(report), "cannot parse preset JSON");
         const auto preset_identity = StableChecksum(preset_json.dump());
 
-        static_cast<void>(fs::create_directories(report.save_dir.parent_path(), ec));
+        static_cast<void>(
+            PublicationFilesystem::create_directories(report.save_dir.parent_path(), ec));
         if (ec)
             return Fail(std::move(report),
                         "cannot create save parent directories: " + ec.message());
         CreatedSaveDirectory cleanup(report.save_dir);
-        const bool created = fs::create_directory(report.save_dir, ec);
+        const bool created = PublicationFilesystem::create_directory(report.save_dir, ec);
         if (ec)
             return Fail(std::move(report), "cannot create save directory: " + ec.message());
         if (!created)
@@ -240,10 +242,10 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
         report.chunks_written = spec.chunk_count;
 
         const auto region_dir = WorldSaveService::region_directory(report.save_dir);
-        fs::directory_iterator it(region_dir, ec);
+        auto it = PublicationFilesystem::DirectoryEntries(region_dir, ec);
         if (ec)
             return Fail(std::move(report), "cannot list region directory: " + ec.message());
-        for (; it != fs::directory_iterator{}; it.increment(ec)) {
+        for (; it != PublicationFilesystem::DirectoryIterator{}; it.increment(ec)) {
             if (ec)
                 break;
             const auto name = it->path().filename().string();

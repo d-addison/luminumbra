@@ -45,6 +45,8 @@ PYTHON_TESTS = (
     "test/tools/test_graphics_ui_contract.py",
     "test/tools/test_frame_pacing_contract.py",
     "test/tools/test_win32_macro_identifiers.py",
+    "tools/ci/test_git_argv_braces.py",
+    "tools/ci/test_bare_bash_argv.py",
     "test/tools/check_audio_shutdown_contract.py",
     "test/tools/test_frame_audio_state_contract.py",
     "tools/ci/test_audio_propagation_metrics.py",
@@ -58,10 +60,12 @@ PYTHON_TESTS = (
     "tools/ci/test_ci_paths.py",
     "tools/ci/test_ratchet.py",
     "tools/ci/test_check_naming.py",
+    "tools/ci/test_check_python_text_encoding.py",
     "tools/ci/test_strict_ratchet.py",
     "tools/ci/test_check_shader_refs.py",
     "tools/ci/test_asan_shards.py",
     "tools/ci/test_ctest_shards.py",
+    "tools/ci/test_ctest_headroom.py",
     "tools/ci/test_workflow_policy.py",
     "tools/ci/test_devel_issue_sync.py",
     "tools/ci/test_checklist_xref.py",
@@ -180,11 +184,12 @@ PYTHON_MODULES = {
     "tools/ci/devel_issue_sync.py",
     "tools/ci/checklist_xref.py",
     "tools/ci/ratchet.py", "tools/ci/check_naming.py", "tools/ci/check_shader_refs.py",
+    "tools/ci/check_python_text_encoding.py",
     "tools/ci/strict_ratchet.py",
     "tools/ci/check_pinned_source_links.py",
     "tools/ci/check_range_for_temporaries.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
-    "tools/ci/check_ctest_junit.py", "tools/ci/slowest_tests.py",
+    "tools/ci/check_ctest_junit.py", "tools/ci/ctest_headroom.py", "tools/ci/slowest_tests.py",
     "tools/ci/ccache_report.py",
     "tools/ci/validate_performance_measurement.py",
     "tools/ci/validate_public_tree.py", "tools/ci/validate_visual_catalog.py",
@@ -538,7 +543,14 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
     delivers SIGBREAK, whose default action would terminate Python without cleanup.
     POSIX keeps its original argv and default SIGINT handler. The child retains -B,
     its script's import directory, and the caller's remaining arguments; run_path
-    supplies __main__ and lets SystemExit propagate unchanged.
+    supplies __main__ and lets SystemExit propagate unchanged. run_path gets the absolute
+    script path, so __file__ is absolute as in a direct `python script.py` launch and
+    stays valid after the test or a child it starts runs from another directory.
+
+    On Windows CPython wakes blocking waits (time.sleep, lock and process waits) only
+    for SIGINT, so a SIGBREAK handler alone would not run until such a wait returned.
+    A console control handler therefore turns Ctrl+Break into SIGINT itself; the
+    SIGBREAK handler remains the fallback if that handler cannot be registered.
     """
     if not hasattr(signal, "SIGBREAK"):
         return [sys.executable, "-B", *command]
@@ -546,10 +558,20 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
         "import os, runpy, signal, sys\n"
         "if hasattr(signal, 'SIGBREAK'):\n"
         "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
+        "if os.name == 'nt':\n"
+        "    import ctypes\n"
+        "    def _ci_break_to_sigint(event):\n"
+        "        if event != signal.CTRL_BREAK_EVENT:\n"
+        "            return False\n"
+        "        signal.raise_signal(signal.SIGINT)\n"
+        "        return True\n"
+        "    _ci_break_handler = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)(_ci_break_to_sigint)\n"
+        "    ctypes.WinDLL('kernel32').SetConsoleCtrlHandler(_ci_break_handler, 1)\n"
         "del sys.argv[0]\n"
+        "_ci_script = os.path.abspath(sys.argv[0])\n"
         "if not getattr(sys.flags, 'safe_path', False):\n"
-        "    sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))\n"
-        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        "    sys.path[0] = os.path.dirname(_ci_script)\n"
+        "runpy.run_path(_ci_script, run_name='__main__')\n"
     )
     return [sys.executable, "-B", "-c", bootstrap, *command]
 
@@ -763,8 +785,9 @@ def _stop_tree(process: subprocess.Popen, force: bool) -> None:
         else:
             command = ["taskkill", "/PID", str(process.pid), "/T"]
             subprocess.run(command + (["/F"] if force else []), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    except (OSError, ValueError):
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                           timeout=REAP_SECONDS)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
 
 
@@ -874,14 +897,29 @@ def _drain(stream, chunks: list[bytes], abandoned: threading.Event, lock,
             pass
 
 
+def _wait_python_test(process: subprocess.Popen, processes: ActiveProcesses) -> None:
+    """Wait normally, but bound a cancelled worker even if tree termination fails."""
+    while True:
+        try:
+            process.wait(timeout=0.1)
+            return
+        except subprocess.TimeoutExpired:
+            if processes.stopping:
+                break
+    # Allow the existing shutdown phases to finish before bounding the drain.
+    try:
+        process.wait(timeout=INTERRUPT_GRACE_SECONDS + TERMINATE_GRACE_SECONDS + REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_python_test_buffered(root: Path, command: tuple[str, ...],
                               processes: ActiveProcesses) -> tuple[int, str, float]:
     """Run one test with its output buffered; its process group is stopped when it ends the lane.
 
-    The output is read on a helper thread, so a descendant that keeps the pipe open after
-    the test exited cannot hang the lane: once the test is gone the lane waits a bounded
-    time for the output, kills what is left of the test's process group, and, if a
-    descendant outside that group still holds the pipe, reports the output read so far.
+    The output is read on a helper thread. After exit or the cancellation deadline,
+    wait a bounded time for output, kill what is left of the test's process group,
+    and report the output read so far if a surviving writer still holds the pipe.
     """
     started = time.monotonic()
     chunks: list[bytes] = []
@@ -892,15 +930,21 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
     note = ""
     process = _start_python_test(root, command)
     try:
-        processes.register(process)
+        refused = False
+        try:
+            processes.register(process)
+        except LaneInterrupted:
+            # Registration has already stopped this late child. It may have written
+            # output before stop() won the race; drain and report those bytes too.
+            refused = True
         reader = threading.Thread(target=_drain, args=(process.stdout, chunks, abandoned, output_lock,
                                                       MAX_BUFFERED_OUTPUT_BYTES, limited), daemon=True)
         reader.start()
-        process.wait()
+        if not refused:
+            _wait_python_test(process, processes)
         reader.join(INTERRUPT_DRAIN_SECONDS if processes.stopping else PIPE_DRAIN_SECONDS)
-        # The group id is the leader pid, and this kill follows its reap immediately:
-        # remaining members still own that id; an empty group is harmless to signal.
-        # Do this even at EOF: descendants may have redirected their output elsewhere.
+        # Kill the group even at EOF: descendants may have redirected their output,
+        # or the leader may have survived the cancellation deadline.
         _stop_tree(process, force=True)
         tree_stopped = True
         if reader.is_alive():
@@ -908,7 +952,7 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
         if reader.is_alive():
             with output_lock:
                 abandoned.set()
-            note = "\n[output truncated: a descendant outside the test's process group kept the pipe open]\n"
+            note = "\n[output truncated: a process kept the pipe open past the drain deadline]\n"
     finally:
         if reader is not None and reader.is_alive():
             with output_lock:
@@ -926,7 +970,8 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
         if limited.is_set():
             output += "\n[output truncated: buffer limit reached]\n"
     output += note + getattr(process, "_ci_start_error", "")
-    return process.returncode, output, time.monotonic() - started
+    code = process.returncode if process.returncode is not None else INTERRUPTED_EXIT_CODE
+    return code, output, time.monotonic() - started
 
 
 def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall: float) -> None:
@@ -939,6 +984,48 @@ def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall
 
 def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
                      serial_only: tuple[tuple[str, ...], ...] = PYTHON_TESTS_SERIAL_ONLY) -> int:
+    """Keep a console attached until every test has been drained and reaped.
+
+    CREATE_NEW_PROCESS_GROUP alone does not provide a console on hosted runners.
+    CTRL_BREAK_EVENT requires the sender and children to share one. Allocate it
+    before launching workers, and release only consoles owned by this call.
+    """
+    if os.name != "nt":
+        return _run_python_tests(root, commands, jobs, serial_only)
+    import ctypes
+    from ctypes import wintypes
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.GetConsoleCP.argtypes = ()
+    api.GetConsoleCP.restype = wintypes.UINT
+    api.AllocConsole.argtypes = ()
+    api.AllocConsole.restype = wintypes.BOOL
+    api.FreeConsole.argtypes = ()
+    api.FreeConsole.restype = wintypes.BOOL
+    api.GetStdHandle.argtypes = (wintypes.DWORD,)
+    api.GetStdHandle.restype = wintypes.HANDLE
+    api.SetStdHandle.argtypes = (wintypes.DWORD, wintypes.HANDLE)
+    api.SetStdHandle.restype = wintypes.BOOL
+    owned = not api.GetConsoleCP()
+    # AllocConsole can replace the three standard handles. Retain CI's pipes,
+    # including a deliberately absent handle, before attaching the console.
+    handles = [(kind, api.GetStdHandle(kind)) for kind in (0xFFFFFFF6, 0xFFFFFFF5, 0xFFFFFFF4)] if owned else []
+    if any(handle == wintypes.HANDLE(-1).value for _, handle in handles):
+        raise OSError("python-tests: cannot inspect standard handles before console allocation")
+    if owned and not api.AllocConsole():
+        raise OSError("python-tests: cannot allocate console for graceful interrupts")
+    try:
+        # Attempt all three restorations even if one fails, then refuse launch.
+        restored = [bool(api.SetStdHandle(kind, handle)) for kind, handle in handles]
+        if not all(restored):
+            raise OSError("python-tests: cannot restore standard handles after console allocation")
+        return _run_python_tests(root, commands, jobs, serial_only)
+    finally:
+        if owned and not api.FreeConsole():
+            raise OSError("python-tests: cannot release owned console")
+
+
+def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
+                      serial_only: tuple[tuple[str, ...], ...]) -> int:
     """Run test commands, serially by default or concurrently with jobs > 1.
 
     Serial mode streams each file's output live and stops at the first failure.
@@ -978,19 +1065,43 @@ def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
 
         processes = ActiveProcesses()
         pool = ThreadPoolExecutor(max_workers=jobs)
+        pending = {}
+
+        def report_future(future) -> None:
+            report(pending[future], *future.result())
+            del pending[future]
+
         try:
-            futures = {pool.submit(_run_python_test_buffered, root, command, processes): command
-                       for command in batch}
-            for future in as_completed(futures):
-                report(futures[future], *future.result())
-            pool.shutdown()
+            for command in batch:
+                pending[pool.submit(_run_python_test_buffered, root, command, processes)] = command
+            for future in as_completed(tuple(pending)):
+                report_future(future)
             for command in tail:
-                report(command, *_run_python_test_buffered(root, command, processes))
+                # Keep the reader and wait in a worker here too: an interrupt on the
+                # main thread must not abandon the pipe before child cleanup runs.
+                future = pool.submit(_run_python_test_buffered, root, command, processes)
+                pending[future] = command
+                for finished in as_completed((future,)):
+                    report_future(finished)
         except KeyboardInterrupt:
             # Queued tests must not start, and active ones must not outlive the lane.
             pool.shutdown(wait=False, cancel_futures=True)
-            processes.stop()
-            pool.shutdown(wait=True)
+            try:
+                processes.stop()
+            finally:
+                pool.shutdown(wait=True)
+                # Workers have completed their bounded drain. Publish every unreported
+                # result, even after a second interrupt during graceful shutdown.
+                for future in tuple(pending):
+                    if not future.cancelled():
+                        command = pending[future]
+                        try:
+                            result = future.result()
+                        except (Exception, KeyboardInterrupt) as error:
+                            # A failed worker must not hide the other children's output.
+                            result = (1, f"python-tests: {type(error).__name__}: {error}\n", 0.0)
+                        report(command, *result)
+                        del pending[future]
             print("python-tests interrupted; queued test files were cancelled.", file=sys.stderr)
             return INTERRUPTED_EXIT_CODE
         finally:

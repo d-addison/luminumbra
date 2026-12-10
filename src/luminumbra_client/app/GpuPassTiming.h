@@ -147,6 +147,7 @@ public:
         slot.repeated = {};
         slot.pending = false;
         active_ = &slot;
+        backend_.stamp(slot.queries[1 + 2 * kPassCount]);
     }
     void begin_pass(std::size_t pass) {
         if (!active_ || !gpu_pass_timing_covered(pass))
@@ -183,6 +184,14 @@ public:
             auto& slot = slots_[read_sequence_ % slots_.size()];
             if (!backend_.available(slot.queries[0]))
                 break;
+            const auto frame_begin_query = slot.queries[1 + 2 * kPassCount];
+            const auto frame_end_query = slot.queries[0];
+            bool frame_advances = false;
+            if (backend_.available(frame_begin_query) && backend_.available(frame_end_query)) {
+                const auto frame_begin = backend_.result(frame_begin_query);
+                const auto frame_end = backend_.result(frame_end_query);
+                frame_advances = pair_ms(frame_begin, frame_end).has_value();
+            }
             for (std::size_t pass = 0; pass < kPassCount; ++pass) {
                 if (!slot.frame.issued[pass] || !slot.begun[pass] || !slot.ended[pass] ||
                     slot.repeated[pass])
@@ -193,7 +202,8 @@ public:
                     continue;
                 const auto begin = backend_.result(begin_query);
                 const auto end = backend_.result(end_query);
-                slot.frame.ms[pass] = pair_ms(begin, end);
+                slot.frame.ms[pass] = gpu_timestamp_backend_pass_ms<Backend>(
+                    begin, end, counter_bits_, frame_advances);
             }
             publish(slot.frame);
             slot.pending = false;
@@ -247,7 +257,8 @@ private:
         ++result_count_;
     }
     struct Slot {
-        std::array<std::uint32_t, 1 + 2 * kPassCount> queries{};
+        // End sentinel, pass endpoints, then the independent frame-begin query.
+        std::array<std::uint32_t, 2 + 2 * kPassCount> queries{};
         GpuPassTimingFrame frame;
         std::array<bool, kPassCount> begun{}, ended{}, repeated{};
         bool pending = false;

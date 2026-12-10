@@ -8,6 +8,7 @@
 #include "../core/ModuleRegistry.h"
 #include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
+#include "../persistence/PublicationFilesystem.h"
 #include "../persistence/WorkerBoundary.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "ActiveRegionLedger.h"
@@ -3479,10 +3480,10 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     const auto worldPath = prepared.options.save_root / "worlds/saves" / metadata.worldId;
     if (!transient) {
         try {
-            fs::create_directories(worldPath.parent_path());
+            Persistence::PublicationFilesystem::create_directories(worldPath.parent_path());
             if (artifacts)
                 artifacts->create_root(worldPath);
-            else if (!fs::create_directory(worldPath))
+            else if (!Persistence::PublicationFilesystem::create_directory(worldPath))
                 throw std::runtime_error("Refusing to reuse an existing world save directory.");
         } catch (const std::exception& e) {
             m_worldOpenError = "Could not create world save directory: " + std::string(e.what());
@@ -5908,7 +5909,7 @@ bool GameSession::ReconcileWorldStateMetadataTo(const fs::path& save_dir,
         return true;
     // This session operation may create a new metadata-only destination.
     std::error_code directory_error;
-    fs::create_directories(save_dir, directory_error);
+    Persistence::PublicationFilesystem::create_directories(save_dir, directory_error);
     return !directory_error && Persistence::WorldSaveService::save_metadata(bytes, save_dir);
 }
 
@@ -5999,7 +6000,7 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
     if (!Persistence::WorldSaveService::validate_save(save_dir))
         return false;
     std::error_code directory_error;
-    fs::create_directories(save_dir, directory_error);
+    Persistence::PublicationFilesystem::create_directories(save_dir, directory_error);
     if (directory_error)
         return false;
     if (!PersistSavedPreset(save_dir, m_savedPresetJson, artifacts))
@@ -6194,6 +6195,108 @@ void ResetSaveWork(WorldStateSaveReport* report) {
     if (report) {
         report->work = {};
     }
+}
+
+bool AdmitSavePayloadRemoval(const fs::path& path) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    // Probe deletion sharing explicitly, independently of recovery's read access.
+    // Close before publication: a deleted-but-open file can reserve its name.
+    const HANDLE handle = CreateFileW(path.c_str(),
+                                      DELETE | FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                                      nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD failure = GetLastError();
+        return failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool admitted =
+        GetFileType(handle) == FILE_TYPE_DISK && GetFileInformationByHandle(handle, &info) &&
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+    const bool closed = CloseHandle(handle) != 0;
+    return admitted && closed;
+#else
+    const Persistence::SavedInputFile input(path);
+    Persistence::SavedInputFile::Version version{};
+    return input.missing() || input.version(version);
+#endif
+}
+
+struct SavePayloadRemovals {
+    bool plant_entities;
+    bool plant_identities;
+    bool field_pages;
+    bool energy;
+    bool ground_objects;
+};
+
+bool GroundSavePayloadIsEmpty(const GroundObjectStore& objects,
+                              bool region_fault,
+                              std::uint64_t next_notification) {
+    return objects.empty() && (region_fault || next_notification == 0);
+}
+
+bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
+    // Five optional payloads; no world or directory traversal is added here.
+    const std::array<std::pair<bool, fs::path>, 5> members{{
+        {removals.plant_entities, Persistence::WorldSaveService::plant_entities_path(directory)},
+        {removals.plant_identities,
+         Persistence::WorldSaveService::plant_identities_path(directory)},
+        {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
+        {removals.energy, directory / "aether_state.efs"},
+        {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
+    }};
+    for (const auto& [removing, path] : members) {
+        if (removing && !AdmitSavePayloadRemoval(path)) {
+            LUMINUMBRA_CORE_ERROR("World state save refused: cannot prepare payload removal: {}",
+                                  Filesystem::GenericUtf8PathString(path));
+            return false;
+        }
+    }
+    return true;
+}
+
+struct PreparedSessionEnergy {
+    std::optional<luminumbra::fields::EnergyFieldState> state;
+    std::string bytes;
+    bool remove = false;
+};
+
+bool PrepareSessionEnergy(const luminumbra::fields::EnergyFieldState* energy,
+                          bool active_regions,
+                          const ActiveRegionLedger& ledger,
+                          std::uint64_t tick,
+                          PreparedSessionEnergy& prepared) {
+    if (!energy)
+        return true;
+    try {
+        auto snapshot = *energy;
+        // Serialize once into the energy writer's named record-byte bound.
+        if (active_regions) {
+            if (!snapshot.ValidateRegionalOwners(ledger.records(), ledger.energy_ages()))
+                throw std::length_error("Regional energy owners or ages do not match ledger");
+            prepared.bytes = snapshot.SerializeRegionalRecord();
+            // Empty payloads omit EFS1, but a nondefault channel count must survive reopen.
+            if (prepared.bytes.empty() && snapshot.channels() != 2)
+                prepared.bytes = "EFS2 " + std::to_string(snapshot.channels()) + " 0\n";
+            prepared.remove = prepared.bytes.empty();
+        } else {
+            if (snapshot.page_count() == 0) {
+                const auto next_fire = snapshot.next_fire_tick();
+                prepared.remove =
+                    next_fire > tick && next_fire - tick == luminumbra::fields::kEnergyCadenceTicks;
+            }
+            prepared.bytes = snapshot.SerializeRecord(tick);
+        }
+        prepared.state = std::move(snapshot);
+    } catch (const std::length_error& error) {
+        LUMINUMBRA_CORE_ERROR("{}", error.what());
+        return false;
+    }
+    return true;
 }
 
 // Publishes the save work performed between construction and destruction on this thread.
@@ -6471,40 +6574,30 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                 LUMINUMBRA_CORE_ERROR("World state admission refused: {}", error);
             return false;
         }
-        std::optional<luminumbra::fields::EnergyFieldState> prepared_energy;
-        // Serialize once into the energy writer's named record-byte bound.
-        std::string energy_bytes;
-        bool remove_energy = false;
-        if (m_energyFieldState) {
-            try {
-                auto energy_snapshot = *m_energyFieldState;
-                const auto tick = GetSimulationTickCount();
-                if (m_activeRegionsEnabled) {
-                    if (!energy_snapshot.ValidateRegionalOwners(m_activeRegionLedger.records(),
-                                                                m_activeRegionLedger.energy_ages()))
-                        throw std::length_error(
-                            "Regional energy owners or ages do not match ledger");
-                    energy_bytes = energy_snapshot.SerializeRegionalRecord();
-                    // Empty payloads omit EFS1, but a nondefault channel count must survive reopen.
-                    if (energy_bytes.empty() && energy_snapshot.channels() != 2)
-                        energy_bytes =
-                            "EFS2 " + std::to_string(energy_snapshot.channels()) + " 0\n";
-                    remove_energy = energy_bytes.empty();
-                } else {
-                    if (energy_snapshot.page_count() == 0) {
-                        const auto next_fire = energy_snapshot.next_fire_tick();
-                        remove_energy = next_fire > tick &&
-                                        next_fire - tick == luminumbra::fields::kEnergyCadenceTicks;
-                    }
-                    energy_bytes = energy_snapshot.SerializeRecord(tick);
-                }
-                prepared_energy = std::move(energy_snapshot);
-            } catch (const std::length_error& error) {
-                LUMINUMBRA_CORE_ERROR("{}", error.what());
-                return false;
-            }
-        }
+        PreparedSessionEnergy prepared_energy;
+        if (!PrepareSessionEnergy(m_energyFieldState.get(),
+                                  m_activeRegionsEnabled,
+                                  m_activeRegionLedger,
+                                  GetSimulationTickCount(),
+                                  prepared_energy))
+            return false;
         std::unique_ptr<OuterSaveTransaction> outer;
+        // Refuse unavailable removals before creating a journal or publishing siblings.
+        // A Windows CRT reader without FILE_SHARE_DELETE must leave the save untouched.
+        // This is admission only. The transaction still rechecks identity at removal.
+        const SavePayloadRemovals removals{
+            .plant_entities = plant_snapshot.entities.empty(),
+            .plant_identities = !persistent_plants || plant_snapshot.entities.empty(),
+            .field_pages = write_fields && m_fieldPages.empty(),
+            .energy = prepared_energy.state.has_value() && prepared_energy.remove,
+            .ground_objects = m_activeRegionsEnabled && write_metadata && !m_transientWorld &&
+                              GroundSavePayloadIsEmpty(m_groundObjects,
+                                                       m_regionFault.has_value(),
+                                                       m_simulationEventBus.next_sequence()),
+        };
+        if (!AdmitSavePayloadRemovals(save_dir, removals)) {
+            return false;
+        }
         if ((m_activeRegionsEnabled || m_continuationOptions.owner_continuation ||
              Persistence::snapshot_index_exists(save_dir)) &&
             !Persistence::SaveTransaction::active_for(save_dir)) {
@@ -6525,7 +6618,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
 
         if (retarget && write_chunks && !prepared_chunks.prepare(state, save_dir, false, &errors))
             return false;
-        if (prepared_energy.has_value()) {
+        if (prepared_energy.state.has_value()) {
             if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
                 transaction && !transaction->protect({"aether_state.efs"}, &errors))
                 return false;
@@ -6546,26 +6639,29 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             ok = prepared_plants.publish(save_dir, &errors);
         if (ok && write_fields)
             ok = prepared_fields.publish(save_dir, &errors);
-        if (ok && prepared_energy.has_value()) {
+        if (ok && prepared_energy.state.has_value()) {
             const auto energy_path = save_dir / "aether_state.efs";
             if (m_activeRegionsEnabled || Persistence::SaveTransaction::active_for(save_dir)) {
-                ok = remove_energy ? Persistence::WorldSaveService::remove_member(
-                                         save_dir, "aether_state.efs", &errors)
-                                   : Persistence::WorldSaveService::write_member_bytes(
-                                         save_dir, "aether_state.efs", energy_bytes, &errors);
-            } else if (remove_energy) {
+                ok = prepared_energy.remove
+                         ? Persistence::WorldSaveService::remove_member(
+                               save_dir, "aether_state.efs", &errors)
+                         : Persistence::WorldSaveService::write_member_bytes(
+                               save_dir, "aether_state.efs", prepared_energy.bytes, &errors);
+            } else if (prepared_energy.remove) {
                 ok = Persistence::WorldSaveService::remove_file_and_staging(energy_path);
             } else {
-                ok = Persistence::WorldSaveService::write_file_durably(energy_path, energy_bytes);
+                ok = Persistence::WorldSaveService::write_file_durably(energy_path,
+                                                                       prepared_energy.bytes);
             }
-            if (ok && !m_activeRegionsEnabled && !remove_energy &&
+            if (ok && !m_activeRegionsEnabled && !prepared_energy.remove &&
                 (m_transientWorld || canonical_save)) {
                 if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir))
-                    transaction->defer_until_commit([this, energy = *prepared_energy]() mutable {
-                        *m_energyFieldState = std::move(energy);
-                    });
+                    transaction->defer_until_commit(
+                        [this, energy = *prepared_energy.state]() mutable {
+                            *m_energyFieldState = std::move(energy);
+                        });
                 else
-                    *m_energyFieldState = std::move(*prepared_energy);
+                    *m_energyFieldState = std::move(*prepared_energy.state);
             }
         }
         // A newly embedded preset is outside the snapshot member format. Retain

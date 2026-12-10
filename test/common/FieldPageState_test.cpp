@@ -73,20 +73,46 @@ struct ReferenceCellSlot {
 
 ReferenceCellSlot ReferenceSlotOf(std::int32_t cell_x, std::int32_t cell_z) {
     constexpr auto span = FieldPageState::kPageCells;
-    auto page_x = cell_x / span;
-    auto page_z = cell_z / span;
-    if (cell_x % span < 0) {
-        --page_x;
+    static_assert(span == 16);
+    // Compute bounded local coordinates independently of signed division. In an
+    // optimized reference path, a wrong quotient must never become a heap index.
+    const auto local_x = static_cast<std::uint32_t>(cell_x) & 15u;
+    const auto local_z = static_cast<std::uint32_t>(cell_z) & 15u;
+    const auto page_x = (std::int64_t{cell_x} - local_x) / span;
+    const auto page_z = (std::int64_t{cell_z} - local_z) / span;
+    return {{static_cast<std::int32_t>(page_x), static_cast<std::int32_t>(page_z)},
+            static_cast<std::size_t>(local_z * 16u + local_x)};
+}
+
+TEST(FieldPageStateTest, ReferenceSlotsKeepNegativePageBoundariesInBounds) {
+    // Exercise every local coordinate, especially exact negative multiples of 16.
+    // These slots drive both the independent oracles and the sparse day-long fixture.
+    for (const int page_z : {-6, -1, 0, 5}) {
+        for (const int page_x : {-6, -1, 0, 5}) {
+            for (int local_z = 0; local_z < 16; ++local_z) {
+                for (int local_x = 0; local_x < 16; ++local_x) {
+                    const auto x = page_x * 16 + local_x;
+                    const auto z = page_z * 16 + local_z;
+                    SCOPED_TRACE(::testing::Message() << x << ',' << z);
+                    const auto slot = ReferenceSlotOf(x, z);
+                    EXPECT_EQ(slot.key, (FieldPageKey{page_x, page_z}));
+                    EXPECT_EQ(slot.index, static_cast<std::size_t>(local_z * 16 + local_x));
+                    ASSERT_LT(slot.index, FieldPage::kCells);
+                }
+            }
+        }
     }
-    if (cell_z % span < 0) {
-        --page_z;
+    for (const auto x :
+         {std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max()}) {
+        const auto slot = ReferenceSlotOf(x, x);
+        ASSERT_LT(slot.index, FieldPage::kCells);
+        EXPECT_EQ(std::int64_t{slot.key.x} * 16 + static_cast<std::int64_t>(slot.index % 16), x);
+        EXPECT_EQ(std::int64_t{slot.key.z} * 16 + static_cast<std::int64_t>(slot.index / 16), x);
     }
-    return {{page_x, page_z},
-            static_cast<std::size_t>((cell_z - page_z * span) * span + cell_x - page_x * span)};
 }
 
 bool ReferenceCellBit(const FieldPage& page, std::size_t index) {
-    return ((page.mask[index / 64] >> (index % 64)) & 1U) != 0;
+    return ((page.mask.at(index / 64) >> (index % 64)) & 1U) != 0;
 }
 
 const FieldPage* ReferenceInitializedPage(const std::map<FieldPageKey, FieldPage>& pages,
@@ -139,9 +165,9 @@ struct ReferenceActivation {
                 continue;
             }
             auto& page = pages.at(slot.key);
-            page.mask[slot.index / 64] |= std::uint64_t{1} << (slot.index % 64);
+            page.mask.at(slot.index / 64) |= std::uint64_t{1} << (slot.index % 64);
             for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
-                page.cells[static_cast<std::size_t>(channel)][slot.index] =
+                page.cells.at(static_cast<std::size_t>(channel)).at(slot.index) =
                     FieldPageState::seed_value(
                         world_seed, channel, x, z, tick / FieldPageState::kCadenceTicks);
             }
@@ -247,16 +273,17 @@ ReferenceScheduledStep(const FieldPageState& candidate,
                     const auto difference =
                         ReferenceChannelValue(
                             channel,
-                            old_neighbour
-                                ->cells[static_cast<std::size_t>(channel)][neighbour.index]) -
+                            old_neighbour->cells.at(static_cast<std::size_t>(channel))
+                                .at(neighbour.index)) -
                         ReferenceChannelValue(channel,
                                               old_page.cells[static_cast<std::size_t>(channel)][i]);
                     const auto flux = difference / 32;
                     here.cells[static_cast<std::size_t>(channel)][i] = static_cast<std::uint16_t>(
                         here.cells[static_cast<std::size_t>(channel)][i] + flux);
-                    there.cells[static_cast<std::size_t>(channel)][neighbour.index] =
+                    there.cells.at(static_cast<std::size_t>(channel)).at(neighbour.index) =
                         static_cast<std::uint16_t>(
-                            there.cells[static_cast<std::size_t>(channel)][neighbour.index] - flux);
+                            there.cells.at(static_cast<std::size_t>(channel)).at(neighbour.index) -
+                            flux);
                 }
                 ++work[owner];
                 ++work[other];
@@ -940,15 +967,17 @@ TEST(FieldPageStateTest, EvolvedWeatherAndWindRemainContinuousForOneDay) {
         // One real initialized cell keeps the cadence regression bounded to eight points.
         auto& pages = const_cast<std::map<FieldPageKey, FieldPage>&>(store.pages());
         auto& page = pages[slot.key];
-        page.mask[slot.index / 64] |= std::uint64_t{1} << (slot.index % 64);
+        ASSERT_LT(slot.index, FieldPage::kCells);
+        page.mask.at(slot.index / 64) |= std::uint64_t{1} << (slot.index % 64);
         for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
-            page.cells[static_cast<std::size_t>(channel)][slot.index] =
+            page.cells.at(static_cast<std::size_t>(channel)).at(slot.index) =
                 FieldPageState::seed_value(point.seed, channel, point.x, point.z, 0);
         }
         const auto read = [&page, &slot] {
-            return std::array<std::int64_t, 3>{ReferenceChannelValue(0, page.cells[0][slot.index]),
-                                               ReferenceChannelValue(1, page.cells[1][slot.index]),
-                                               page.cells[3][slot.index]};
+            return std::array<std::int64_t, 3>{
+                ReferenceChannelValue(0, page.cells[0].at(slot.index)),
+                ReferenceChannelValue(1, page.cells[1].at(slot.index)),
+                page.cells[3].at(slot.index)};
         };
         auto previous = read();
         auto wind_previous = previous;

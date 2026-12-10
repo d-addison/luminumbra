@@ -216,6 +216,7 @@ class RegistrationTests(unittest.TestCase):
             tests = {test["name"]: test for test in json.loads(result.stdout)["tests"]}
             expected = {"RmlUiSourceScriptContract", "RmlUiSourceCommandContract",
                         "LocalRmlUiRecipeContract", "LocalRmlUiRecoveryFailureContract"}
+            expected.update("RmlUiSourceCommandContractPart" + str(part) for part in range(1, 12))
             expected.update("RmlUiSourceFixture_" + fixture for fixture in (
                 'every_changed_file_preserves_operations_defaults_and_enum_declarations',
                 'files_mixed_missing_extra_and_partial_refuse_untouched',
@@ -226,13 +227,19 @@ class RegistrationTests(unittest.TestCase):
             expected.update("RmlUiSourceInterruption_" + boundary for boundary in
                             ("check", "apply", "postverify", "rename", "receipt", "admission"))
             expected.update("LocalRmlUiRecipe_" + recipe for recipe in (
+                "documented_local_recipe_provisions_both_owned_sources",
+                "worker_refuses_partial_gcc_receipts", "worker_refuses_mismatched_gcc_receipts",
+                "worker_refuses_partial_tidy_receipts", "worker_refuses_mismatched_tidy_receipts",
                 "worker_configures_both_owned_disconnected_sources",
                 "worker_refuses_invalid_gcc_receipts", "worker_refuses_invalid_tidy_receipts"))
             expected.update("RmlUiSourceRecovery_" + recovery for recovery in (
                 "borrowed_archive_without_git_returns_its_original_metadata",
+                "borrowed_archive_without_git_returns_its_original_metadata_unprepared",
+                "borrowed_archive_without_git_returns_its_original_metadata_partial",
                 "borrowed_recovery_refuses_unknown_partial_and_changed_metadata",
                 "setup_final_verification_failure_returns_the_complete_input",
-                "teardown_refusal_preserves_ancestor_and_can_retry_both_locations"))
+                "teardown_refusal_preserves_ancestor_and_can_retry_both_locations",
+                "teardown_refusal_preserves_ancestor_and_can_retry_both_locations_unpublished"))
             expected.update("LocalRmlUiRecovery_" + boundary for boundary in
                             ("beforepatch", "afterpatch", "beforerename", "afterrename", "receipt", "configure"))
             self.assertEqual(set(tests), expected)
@@ -246,11 +253,20 @@ class RegistrationTests(unittest.TestCase):
                 selected = []
                 for test in tests.values():
                     if Path(test["command"][3]).name == script:
-                        for selector in test["command"][4:]:
-                            matches = sorted(case for case in cases
-                                             if case == selector or case.startswith(selector + "."))
-                            self.assertTrue(matches, selector)
-                            selected.extend(matches)
+                        selectors = test["command"][4:]
+                        if selectors[:1] == ["--command-partition"]:
+                            # unittest sorts classes and methods; the command
+                            # partition excludes the two full-input consumers.
+                            command_cases = sorted(case for case in cases if case.split(".")[0]
+                                                   not in ("SourceFiles", "BorrowedFixtureRecovery"))
+                            self.assertEqual(len(selectors), 2)
+                            selected.extend(command_cases[int(selectors[1])::12])
+                        else:
+                            for selector in selectors:
+                                matches = sorted(case for case in cases
+                                                 if case == selector or case.startswith(selector + "."))
+                                self.assertTrue(matches, selector)
+                                selected.extend(matches)
                 self.assertCountEqual(selected, cases)
             for test in tests.values():
                 properties = {item["name"]: item["value"] for item in test["properties"]}
@@ -615,7 +631,7 @@ class RegistrationTests(unittest.TestCase):
                                  "${{ steps.python.outputs.python-path }}")
                 configure = policy.value(configure_step, "run", 8)
                 self.assertEqual(configure.count('"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"'), 1)
-        self.assertEqual(direct, ["windows-msvc", "windows-ucrt64"])
+        self.assertEqual(direct, ["windows-msvc", "windows-ucrt64", "windows-ucrt64"])
 
     def test_ucrt_bash_contract_rejects_missing_unquoted_or_mismatched_python(self):
         workflow = workflow_sources()

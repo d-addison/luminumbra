@@ -762,8 +762,14 @@ class BorrowedFixtureRecovery(unittest.TestCase):
                 self.assertEqual(BorrowedSource.snapshot(original), seal)
 
     def test_teardown_refusal_preserves_ancestor_and_can_retry_both_locations(self):
+        self.exercise_teardown_refusal((True,))
+
+    def test_teardown_refusal_preserves_ancestor_and_can_retry_both_locations_unpublished(self):
+        self.exercise_teardown_refusal((False,))
+
+    def exercise_teardown_refusal(self, states):
         original = self.workspace.stage
-        for published in (False, True):
+        for published in states:
             with self.subTest(published=published):
                 class Fixture:
                     pass
@@ -866,6 +872,15 @@ class BorrowedFixtureRecovery(unittest.TestCase):
                     path.chmod(mode)
 
     def test_borrowed_archive_without_git_returns_its_original_metadata(self):
+        self.exercise_borrowed_archive(("prepared",))
+
+    def test_borrowed_archive_without_git_returns_its_original_metadata_unprepared(self):
+        self.exercise_borrowed_archive(("unprepared",))
+
+    def test_borrowed_archive_without_git_returns_its_original_metadata_partial(self):
+        self.exercise_borrowed_archive(("partial",))
+
+    def exercise_borrowed_archive(self, states):
         original = self.workspace.stage
         root = Path(tempfile.mkdtemp(prefix="borrowed Git recovery ")).resolve(strict=True)
         root_identity = file_identity(root)
@@ -873,7 +888,7 @@ class BorrowedFixtureRecovery(unittest.TestCase):
             saved_git = root / "original-git"
             os.rename(original / ".git", saved_git)
             try:
-                for state in ("unprepared", "prepared", "partial"):
+                for state in states:
                     with self.subTest(state=state):
                         borrowed = BorrowedSource(original, self.spec)
                         current = root / "current"
@@ -1054,6 +1069,32 @@ class DeliveryRefusals(unittest.TestCase):
             M.git(source, "read-tree", commit)
             with mock.patch.object(M, "REVISION", commit), mock.patch.object(M, "FILE_COUNT", 2):
                 yield source, spec, nested
+
+    def test_verification_combines_revision_and_index_queries(self):
+        with self.small_git_source() as (source, spec, nested):
+            with mock.patch.object(M, "git", wraps=M.git) as git:
+                M.verify_git(source, spec)
+            self.assertEqual(git.call_count, 3)
+            self.assertEqual([call.args[1:] for call in git.call_args_list], [
+                ("rev-parse", "HEAD", "HEAD:"), ("ls-files", "--stage", "-v", "-z"),
+                ("ls-tree", "-rz", M.REVISION)])
+            original = (source / ".git/index").read_bytes()
+            for flag in ("--assume-unchanged", "--skip-worktree", "--chmod=+x"):
+                try:
+                    M.git(source, "update-index", flag, "--", "root.txt")
+                    with self.assertRaises(M.Refusal):
+                        M.verify_git(source, spec)
+                finally:
+                    (source / ".git/index").write_bytes(original)
+
+    def test_combined_revision_query_refuses_partial_or_extra_results(self):
+        with self.small_git_source() as (source, spec, nested):
+            for result in (b"", M.REVISION.encode() + b"\n", b"partial\n" + spec.data["tree"].encode(),
+                           M.REVISION.encode() + b"\nwrong-tree\n",
+                           (M.REVISION + "\n" + spec.data["tree"] + "\nextra\n").encode()):
+                with self.subTest(result=result), mock.patch.object(M, "git", return_value=result):
+                    with self.assertRaises(M.Refusal):
+                        M.verify_git(source, spec)
 
     def test_small_git_source_keeps_canonical_head_under_crlf_text_writes(self):
         native_open = Path.open
@@ -1944,7 +1985,7 @@ class DeliveryRefusals(unittest.TestCase):
             module = root / "cmake/rmlui_source.cmake"
             for current, initialization_exit in ((True, 0), (True, 7), (False, 0)):
                 if current:
-                    module.write_text("delivery module")
+                    module.write_text("delivery module", encoding="utf-8")
                 elif module.exists():
                     module.unlink()
                 harness = ("rc=0; dir=logs; bdir=build/cell-0\n"
@@ -2044,7 +2085,7 @@ class PairedWorkflowInitialization(unittest.TestCase):
             args = sys.argv[1:]
             source = Path(args[args.index("-S") + 1])
             build = Path(args[args.index("-B") + 1])
-            with Path("configure-calls.jsonl").open("a") as stream:
+            with Path("configure-calls.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(args) + "\\n")
             helper = source / "tools/ci/rmlui_source.py"
             if helper.is_file():
@@ -2451,7 +2492,7 @@ class HostedConfigurationContracts(unittest.TestCase):
                          "-c", "core.safecrlf=false", "-c", "core.hooksPath=" + os.devnull,
                          "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=never",
                          "-c", "maintenance.auto=false", "-c", "gc.auto=0",
-                         "-C", str(source), "fetch", "--depth=1", "https://source.invalid", "revision"]
+                         "-c", "core.longpaths=true", "-C", str(source), "fetch", "--depth=1", "https://source.invalid", "revision"]
         output = b"captured-output"
         for proxy_environment in ({}, proxies):
             for payload in (None, b"request-bytes"):
@@ -4939,24 +4980,117 @@ class FixtureCleanupCustody(unittest.TestCase):
             self.test_readonly_object_retry_requires_exact_custody_attributes_and_unlink()
 
 
+
+COMMAND_PARTITIONS = 12
+
+
+def command_cases(suite):
+    for case in suite:
+        if isinstance(case, unittest.TestSuite):
+            yield from command_cases(case)
+        elif type(case) not in (SourceFiles, BorrowedFixtureRecovery):
+            yield case
+
+
+def command_partition(suite, partition):
+    if partition not in range(COMMAND_PARTITIONS):
+        raise ValueError("unknown RmlUi command partition")
+    return unittest.TestSuite(case for index, case in enumerate(command_cases(suite))
+                              if index % COMMAND_PARTITIONS == partition)
+
+
+class FixtureWorkContracts(unittest.TestCase):
+    def test_single_class_runner_has_no_outer_acquisition(self):
+        for failure in (None, KeyboardInterrupt(), RuntimeError("runner failed")):
+            suite = unittest.TestSuite([SourceFiles("test_full_pin_publication_and_readonly_repeat")])
+            acquisitions = []
+            def acquire(cls):
+                acquisitions.append(cls)
+            with self.subTest(failure=failure), \
+                    mock.patch.object(SourceFiles, "setUpClass", classmethod(acquire)), \
+                    mock.patch.object(SourceFiles, "tearDownClass") as release, \
+                    mock.patch.object(unittest.TextTestRunner, "run", return_value="result", side_effect=failure) as run:
+                if failure is None:
+                    self.assertEqual(SourceFixtureRunner().run(suite), "result")
+                else:
+                    with self.assertRaises(type(failure)):
+                        SourceFixtureRunner().run(suite)
+            self.assertEqual(acquisitions, [SourceFiles])
+            run.assert_called_once_with(suite)
+            release.assert_called_once_with()
+
+    def test_recovery_states_are_partitioned_exactly_once(self):
+        for prefix, helper, expected in (
+                ("test_borrowed_archive_without_git_returns_its_original_metadata", "exercise_borrowed_archive",
+                 [("prepared",), ("unprepared",), ("partial",)]),
+                ("test_teardown_refusal_preserves_ancestor_and_can_retry_both_locations", "exercise_teardown_refusal",
+                 [(False,), (True,)])):
+            with self.subTest(helper=helper), mock.patch.object(BorrowedFixtureRecovery, helper) as exercise:
+                names = [name for name in unittest.defaultTestLoader.getTestCaseNames(BorrowedFixtureRecovery)
+                         if name.startswith(prefix)]
+                for name in names:
+                    case = BorrowedFixtureRecovery(name)
+                    getattr(case, name)()
+                self.assertCountEqual([call.args[0] for call in exercise.call_args_list], expected)
+
+    def test_command_partitions_are_exhaustive_disjoint_and_registered(self):
+        module = sys.modules[__name__]
+        loader = unittest.TestLoader()
+        complete = [case.id() for case in command_cases(loader.loadTestsFromModule(module))]
+        selected = []
+        for partition in range(COMMAND_PARTITIONS):
+            cases = list(command_partition(loader.loadTestsFromModule(module), partition))
+            self.assertTrue(cases)
+            selected.extend(case.id() for case in cases)
+        self.assertEqual(len(selected), len(set(selected)))
+        self.assertCountEqual(selected, complete)
+        with self.assertRaises(ValueError):
+            command_partition(loader.loadTestsFromModule(module), COMMAND_PARTITIONS)
+        registration = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertEqual(registration.count("--command-partition "), COMMAND_PARTITIONS)
+        for partition in range(COMMAND_PARTITIONS):
+            self.assertIn(f"--command-partition {partition})", registration)
+        evidence = json.loads((ROOT / "tools/ci/acceptance/rows/dependency.rmlui-source.json").read_text(encoding="utf-8"))
+        self.assertEqual({item["ref"] for item in evidence["evidence"]
+                          if item["ref"].startswith("RmlUiSourceCommandContract")},
+                         {"RmlUiSourceCommandContract"} |
+                         {f"RmlUiSourceCommandContractPart{part}" for part in range(1, COMMAND_PARTITIONS)})
+
 class FixtureUnavailable(Exception):
     """The complete verified input could not be acquired; coverage is unavailable."""
 
 
 class SourceFixtureRunner(unittest.TextTestRunner):
     @classmethod
-    def needs_fixture(cls, suite):
+    def fixture_classes(cls, suite):
+        result = set()
         for test in suite:
             if isinstance(test, unittest.TestSuite):
-                if cls.needs_fixture(test):
-                    return True
+                result.update(cls.fixture_classes(test))
             elif getattr(type(test).setUpClass, "__func__", None) is SourceFiles.setUpClass.__func__:
-                return True
-        return False
+                result.add(type(test))
+        return result
 
     def run(self, suite):
-        if not self.needs_fixture(suite):
+        classes = self.fixture_classes(suite)
+        if not classes:
             return super().run(suite)
+        if len(classes) == 1:
+            # Acquire the consumer itself before unittest so unavailable input
+            # keeps its named error/exit status. The runner retains teardown
+            # custody even if unittest is interrupted before class cleanup.
+            fixture = next(iter(classes))
+            try:
+                fixture.setUpClass()
+            except (OSError, M.Refusal) as error:
+                raise FixtureUnavailable(str(error)) from error
+            release = fixture.tearDownClass
+            try:
+                with mock.patch.object(fixture, "setUpClass", classmethod(lambda cls: None)), \
+                        mock.patch.object(fixture, "tearDownClass", classmethod(lambda cls: None)):
+                    return super().run(suite)
+            finally:
+                release()
 
         class Fixture:
             pass
@@ -4979,6 +5113,13 @@ class SourceFixtureRunner(unittest.TextTestRunner):
 def run_tests():
     try:
         # The running script (sys.modules["__main__"]) owns the suite, also when imported by a sibling recipe test.
+        if "--command-partition" in sys.argv:
+            index = sys.argv.index("--command-partition")
+            partition = int(sys.argv[index + 1])
+            del sys.argv[index:index + 2]
+            suite = command_partition(unittest.defaultTestLoader.loadTestsFromModule(sys.modules["__main__"]), partition)
+            result = SourceFixtureRunner().run(suite)
+            raise SystemExit(not result.wasSuccessful())
         unittest.main(module="__main__", testRunner=SourceFixtureRunner)
     except FixtureUnavailable as error:
         print(f"UNAVAILABLE: RmlUiFixture: {error}", file=sys.stderr)

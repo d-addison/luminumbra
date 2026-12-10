@@ -49,6 +49,61 @@ def tracked_sources():
             yield path
 
 
+class ReplayPairLockOwnershipContract(unittest.TestCase):
+    def assert_native_lock_ownership(self, source):
+        mutex = source.split("struct PairDirectoryMutex {", 1)[1].split(
+            "struct PairDirectoryLocks {", 1)[0]
+        self.assertIn("#if defined(_WIN32)", mutex)
+        windows, posix = mutex.split("#else", 1)
+        self.assertRegex(windows, r"Filesystem::NativeFileOwner\s+mutex\{"
+                         r"::CreateMutexW\(nullptr, FALSE, nullptr\)\};")
+        self.assertNotIn("std::recursive_timed_mutex", windows)
+        self.assertIn("std::recursive_timed_mutex mutex;", posix)
+        lock = source.split("class PairDirectoryLock {", 1)[1].split(
+            "bool FlushPairDirectory(", 1)[0]
+        self.assertIn("locks.directories.insert_or_assign(identity, m_mutex);", lock)
+        self.assertIn("::WaitForSingleObject(m_mutex->mutex.get(), 1000)", lock)
+        self.assertRegex(lock, r"if \(acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED\)"
+                         r"\s*return;")
+        self.assertIn("m_lock.try_lock_for(std::chrono::seconds(1))", lock)
+        self.assertRegex(lock, r"if \(m_mutex->active\)\s*\{\s*unlock\(\);\s*return;")
+        self.assertRegex(lock, r"if \(m_admitted\)\s*\{\s*m_mutex->active = false;\s*unlock\(\);")
+        self.assertIn("::ReleaseMutex(m_mutex->mutex.get());", lock)
+        self.assertIn("m_lock.unlock();", lock)
+        self.assertLess(lock.index("m_mutex.reset();"),
+                        lock.index("locks.directories.erase(found);"))
+
+    def test_windows_per_directory_lock_owns_its_kernel_resource_before_registry_growth(self):
+        # A process-wide warm-up cannot cover new synchronization objects on
+        # each call. Pin explicit native ownership even on POSIX contract jobs.
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        self.assert_native_lock_ownership(source)
+
+    def test_contract_rejects_unowned_locks_and_incomplete_release_paths(self):
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        for original, replacement in (
+                ("Filesystem::NativeFileOwner mutex{::CreateMutexW(nullptr, FALSE, nullptr)};",
+                 "HANDLE mutex{::CreateMutexW(nullptr, FALSE, nullptr)};"),
+                ("acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED", "false"),
+                ("m_mutex->active = false;", "m_mutex->active = true;"),
+                ("::ReleaseMutex(m_mutex->mutex.get());", ""),
+                ("m_lock.unlock();", "")):
+            with self.subTest(original=original), self.assertRaises(AssertionError):
+                self.assert_native_lock_ownership(source.replace(original, replacement, 1))
+
+    def test_success_and_fault_injection_regressions_remain_registered(self):
+        source = read_source("test/common/native_file_ownership_test.cpp")
+        for name in ("ReplayPairLockClosesOnAllocationFailure",
+                     "ReplayPairLockClosesAfterEverySuccessfulAcquisition",
+                     "ReplayPairLockRefusesMissingOrNonDirectoryParent"):
+            self.assertIn(f"TEST(NativeFileOwnership, {name})", source)
+        self.assertIn("ASSERT_EQ(HandleCount(), baseline)", source)
+        self.assertIn("ASSERT_EQ(NextDescriptor(), baseline)", source)
+        cmake = read_source("test/CMakeLists.txt")
+        self.assertIn("add_executable(native_file_ownership_test common/native_file_ownership_test.cpp)",
+                      cmake)
+
+
 class NamedFnvBasisContract(unittest.TestCase):
     def test_basis_scan_ignores_generated_and_untracked_files(self):
         basis = b"146959810" b"3934665603"
@@ -563,9 +618,9 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertRegex(creation, r'BoundedJsonDump\(\s*resolved,\s*'
                          r'Persistence::SavedInputLimits::kPresetBytes - 1,\s*saved_preset_json,\s*-1,\s*false\)')
         self.assertLess(creation.index("BoundedJsonDump("),
-                        creation.index("fs::create_directories(worldPath.parent_path())"))
+                        creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
         self.assertLess(creation.index("requiredPresetContentHash"),
-                        creation.index("fs::create_directories(worldPath.parent_path())"))
+                        creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())"))
         self.assertLess(creation.index("LoadTerrainPresetFromJson(resolved"),
                         creation.index("ResetWorldSystems();"))
         self.assertIn("m_savedPresetJson = std::move(saved_preset_json);", creation)
@@ -786,7 +841,7 @@ class ReplaySourceContract(unittest.TestCase):
             "RuntimeScenarioConfig\nParseRuntimeScenarioConfig", 1)[0]
         self.assertIn("ParseSurfaceRadiusOptions(", paths)
         self.assertLess(paths.index("ParseSurfaceRadiusOptions("),
-                        paths.index("std::filesystem::create_directories"))
+                        paths.index("Persistence::PublicationFilesystem::create_directories"))
         main = read_source("src/luminumbra_client/main_client.cpp")
         self.assertIn("RuntimeScenarioConfig scenario_config;", main)
         main = main.split(
@@ -1716,7 +1771,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn('next_phase == previous_phase + 1', stream)
         flush = self.function(source, "FlushReceiptCarrier", "")
         self.assertIn('actual == expected', flush)
-        self.assertLess(flush.index('::FlushFileBuffers(file)'),
+        self.assertLess(flush.index('Detail::FlushSavedFile(file)'),
                         flush.index('::GetVolumeInformationByHandleW(file,'))
         self.assertIn('serial == actual.front()', flush)
         self.assertIn('detail::VolumeIdentityFromHandle(file)', flush)
@@ -1741,7 +1796,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn('if (kNeedsFileReceipts)', finish)
         recovery = self.function(source, "recover_pending_journal", "")
         self.assertLess(recovery.index('RecoverReceiptCarriers(save_dir, errors, admission_blocked)'),
-                        recovery.index('fs::symlink_status(journal, ec)'))
+                        recovery.index('PublicationFilesystem::symlink_status(journal, ec)'))
         rollback = self.function(source, "RollbackEntries", "")
         self.assertIn('const auto identity = missing ? entry->rollback_retired_identity : current;', rollback)
         self.assertIn('CompleteRemoval(save_dir,', rollback)
@@ -1903,12 +1958,12 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                         publication.index('source.publish_bound('))
         staging = self.function(source, "ReclaimAbandonedStaging", "")
         self.assertIn('if (world_owned)', staging)
-        self.assertIn('SaveTransaction::complete_owned_removal(entry.path(), nullptr, false)', staging)
+        self.assertIn('SaveTransaction::complete_owned_removal(entry_path, nullptr, false)', staging)
         self.assertLess(staging.index('ReclaimClaimedLedgerStaging('),
                         staging.index('if (world_owned)'))
         shared = self.function(source, "remove_file_and_staging", "WorldSaveService::")
         self.assertLess(shared.index('SaveTransaction::publication_identity('),
-                        shared.index('std::filesystem::remove(destination, error)'))
+                        shared.index('PublicationFilesystem::remove(destination, error)'))
         self.assertIn('return durable_remove(destination, errors);', shared)
         reclaim = self.function(source, "reclaim_file_staging", "WorldSaveService::")
         self.assertIn('SaveTransaction::publication_identity(destination, expected, incoming)', reclaim)
@@ -1920,7 +1975,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       'const bool recorded_restoration = source_stage || retired_stage;',
                       'const auto completed = recorded_restoration',
                       'SaveTransaction::complete_owned_removal(destination, errors)',
-                      'SaveTransaction::complete_owned_removal(entry.path(), nullptr, false)',
+                      'SaveTransaction::complete_owned_removal(entry_path, nullptr, false)',
                       'return durable_remove(destination, errors);'):
             with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
                 self.assert_world_cleanup_consumers(source.replace(token, 'removed', 1))
@@ -1963,8 +2018,8 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         registered = self.function(registry, "complete_files", "")
         self.assertLess(registered.index('if (!complete(files))'),
                         registered.index('artifact.identity.reset();'))
-        self.assertIn('!tracked(child.path()) && child.path() != control_directory &&', registered)
-        self.assertIn('!admitted(child.path())', registered)
+        self.assertIn('!tracked(child_path) && child_path != control_directory &&', registered)
+        self.assertIn('!admitted(child_path)', registered)
         self.assertIn('creation_inventory.contains(path)', abort)
         self.assertNotIn('directory = true', complete)
 
@@ -2581,8 +2636,12 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         session = read_source("src/luminumbra_common/world/GameSession.cpp")
         save = self.function(session, "SaveWorldStateToImpl")
         for admission in ("PrepareWorldMetadataTo(", "prepared_plants.prepare(",
-                          "prepared_chunks.prepare(", "energy_snapshot.SerializeRecord(" ):
+                          "prepared_chunks.prepare(", "PrepareSessionEnergy(" ):
             self.assertLess(save.index(admission), save.index("prepared_chunks.publish("))
+        energy_preparation = self.function(session, "PrepareSessionEnergy", "")
+        for serialization in ("SerializeRegionalRecord(", "SerializeRecord("):
+            self.assertLess(energy_preparation.index(serialization),
+                            energy_preparation.index("prepared.state ="))
         self.assertRegex(save, r"write_chunks\s*&&\s*!prepared_chunks\.prepare\(")
         self.assertIn("!full_snapshot && has_snapshot", save)
         self.assertNotIn("admit_world_write(", save)
@@ -2694,7 +2753,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         source = read_source("src/luminumbra_common/persistence/SyntheticSaveFixture.cpp")
         writer = self.function(source, "WriteSyntheticSave", "SyntheticSaveReport ")
         self.assertLess(writer.index("save already exists"), writer.index("SavedInputFile input("))
-        self.assertLess(writer.index("SavedInputFile input("), writer.index("fs::create_directories("))
+        self.assertLess(writer.index("SavedInputFile input("), writer.index("PublicationFilesystem::create_directories("))
         self.assertRegex(writer, r'write_file_durably\(\s*report.save_dir / "preset.json", '
                          r'preset_bytes, &save_errors\)')
         self.assertIn('save_errors.empty() ? "cannot persist preset" : save_errors.front()', writer)
@@ -2723,8 +2782,11 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                                 "SaveWorldStateToImpl")
         self.assertIn("prepared_plants.publish(save_dir, &errors)", session)
         self.assertNotIn("save_plant_entities(", session)
-        self.assertEqual(session.count("SerializeRecord("), 1)
-        self.assertIn("write_file_durably(energy_path, energy_bytes)", session)
+        self.assertEqual(session.count("PrepareSessionEnergy("), 1)
+        energy_preparation = self.function(
+            read_source("src/luminumbra_common/world/GameSession.cpp"), "PrepareSessionEnergy", "")
+        self.assertEqual(energy_preparation.count("SerializeRecord("), 1)
+        self.assertRegex(session, r"write_file_durably\(\s*energy_path,\s*prepared_energy\.bytes\)")
         self.assertLess(session.index("prepared_plants.prepare("),
                         session.index("prepared_chunks.publish("))
 
@@ -2842,7 +2904,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         source = read_source("src/luminumbra_common/world/GameSession.cpp")
         creation = (self.function(source, "PrepareWorldCreation") +
                     self.function(source, "AdoptCreatedWorld"))
-        directory = creation.index("fs::create_directories(worldPath.parent_path())")
+        directory = creation.index("Persistence::PublicationFilesystem::create_directories(worldPath.parent_path())")
         for validation in ("nlohmann::json::parse(*customPresetJson)",
                            "ResolveEffectivePreset(resolved, presetUse)",
                            "RuntimeRoot(options.root_path)",

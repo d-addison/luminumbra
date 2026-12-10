@@ -191,6 +191,10 @@ public:
 
     // Spatial Audio Clustering Integration
     void SetPhysicsSystem(::Luminumbra::Systems::PhysicsSystem* physics_system);
+    // World-replacement boundary: unbind so Update() cannot touch a freed PhysicsSystem.
+    void DetachPhysicsSystem() override {
+        SetPhysicsSystem(nullptr);
+    }
     // Number of times the spatial-cluster physics binding actually changed (the
     // per-frame re-issue is not a change). Diagnostic; used by the regression test.
     std::uint64_t physics_binding_changes() const {

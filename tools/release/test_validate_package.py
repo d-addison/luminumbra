@@ -177,21 +177,26 @@ class PackageTests(unittest.TestCase):
         manifest = b'{"schema":"luminumbra.game.asset-packs.v1","packs":' \
                    b'{"test-runtime":{"install_dir":"game-assets/test","files":[{"path":"test"}]}}}'
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "manifest.zip"
-            name = "config/game-asset-packs.json"
-            self.make_archive(path, {name: manifest + b" " * (1024 * 1024 - len(manifest))})
-            with zipfile.ZipFile(path) as archive:
-                self.assertEqual(validator.manifest_paths(archive, name)[0].as_posix(),
-                                 "game-assets/test/test")
-                member = archive.getinfo(name)
-                member.file_size += 1
-                with patch.object(archive, "open", side_effect=AssertionError("must not read")):
-                    with self.assertRaisesRegex(ValueError, "at most 1 MiB"):
-                        validator.manifest_paths(archive, name)
-                member.file_size -= 1
-                with patch.object(archive, "open", return_value=io.BytesIO(manifest)):
-                    with self.assertRaisesRegex(ValueError, "size mismatch"):
-                        validator.manifest_paths(archive, name)
+            for suffix in (".zip", ".tar.gz"):
+                with self.subTest(suffix=suffix):
+                    path = Path(temp) / ("manifest" + suffix)
+                    name = "config/game-asset-packs.json"
+                    self.make_archive(path, {name: manifest + b" " * (1024 * 1024 - len(manifest))})
+                    with validator.open_archive(path) as archive:
+                        zipped = isinstance(archive, zipfile.ZipFile)
+                        member = archive.infolist()[0] if zipped else archive.getmembers()[0]
+                        self.assertEqual(validator.manifest_paths(archive, member)[0].as_posix(),
+                                         "game-assets/test/test")
+                        field, reader = ("file_size", "open") if zipped else ("size", "extractfile")
+                        size = getattr(member, field)
+                        setattr(member, field, size + 1)
+                        with patch.object(archive, reader, side_effect=AssertionError("must not read")):
+                            with self.assertRaisesRegex(ValueError, "at most 1 MiB"):
+                                validator.manifest_paths(archive, member)
+                        setattr(member, field, size)
+                        with patch.object(archive, reader, return_value=io.BytesIO(manifest)):
+                            with self.assertRaisesRegex(ValueError, "size mismatch"):
+                                validator.manifest_paths(archive, member)
 
     def test_asset_members_must_share_the_discovered_runtime_root(self):
         for suffix in (".tar.gz", ".zip"):
@@ -222,10 +227,16 @@ class PackageTests(unittest.TestCase):
                 path = Path(temp) / ("package" + suffix)
                 valid = ["pkg/bin/luminumbra_client_app.exe", "pkg/bin/luminumbra_server_app.exe"] + [
                     "pkg/" + name for name in self.SENTINELS] + list(self.asset_members())
-                for transform in (lambda name: name, lambda name: "./" + name,
-                                  lambda name: name.replace("/", "\\"), lambda name: name.upper()):
-                    self.make_archive(path, {transform(name): self.member_payload(name) for name in valid})
-                    self.assertEqual(self.run_main(path)[0], 0)
+                for separator in ("/", "\\"):
+                    for label, transform in (("identity", lambda name: name),
+                                             ("dot", lambda name: "./" + name),
+                                             ("backslash", lambda name: name.replace("/", "\\")),
+                                             ("upper", lambda name: name.upper())):
+                        with self.subTest(suffix=suffix, separator=separator, transform=label), \
+                                patch.object(zipfile.os, "sep", separator):
+                            self.make_archive(path, {transform(name): self.member_payload(name) for name in valid})
+                            code, output = self.run_main(path)
+                            self.assertEqual(code, 0, output)
                 self.make_archive(path, valid + ["pkg/DATA/audio/music.bank.json"])
                 self.assertEqual(self.run_main(path)[0], 1)
                 for invalid in ("../pkg/bin/luminumbra_client_app.exe",
@@ -540,7 +551,11 @@ class PackageTests(unittest.TestCase):
         if path.suffix == ".zip":
             with zipfile.ZipFile(path, "w") as archive:
                 for name, payload in payloads:
-                    archive.writestr(name, payload)
+                    # ZipInfo's constructor replaces os.sep on Windows. Preserve
+                    # the exact metadata spelling, including hostile backslashes.
+                    member = zipfile.ZipInfo()
+                    member.filename = name
+                    archive.writestr(member, payload)
         else:
             with tarfile.open(path, "w:gz") as archive:
                 for name, payload in payloads:
@@ -553,6 +568,19 @@ class PackageTests(unittest.TestCase):
         with patch.object(sys, "argv", [validator.__file__, *map(str, paths)]), contextlib.redirect_stdout(output):
             result = validator.main()
         return result, output.getvalue()
+
+    def test_fixture_preserves_archive_member_spelling(self):
+        members = ["pkg/sound.WAV", "pkg\\sound.WAV"]
+        with tempfile.TemporaryDirectory() as temp:
+            for separator in ("/", "\\"):
+                for suffix in (".tar.gz", ".zip"):
+                    with self.subTest(separator=separator, suffix=suffix):
+                        path = Path(temp) / ("package" + suffix)
+                        with patch.object(zipfile.os, "sep", separator):
+                            self.make_archive(path, members)
+                            # Reading under a backslash separator replays Windows,
+                            # where ZipInfo rewrites .filename on every host read.
+                            self.assertEqual(validator.names(path), members)
 
     def test_main_and_cli_real_archives_and_multiple_inputs(self):
         with tempfile.TemporaryDirectory() as temp:

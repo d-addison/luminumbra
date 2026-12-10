@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import io
 import json
+import ntpath
 import os
 import shutil
 import stat
@@ -163,7 +164,7 @@ class FakeRunner(verifier.Runner):
     def run_bytes(self, argv: Sequence[str], cwd: Optional[Path] = None) -> Tuple[int, bytes, str]:
         argv = list(argv)
         self.calls.append(argv)
-        if Path(argv[0]).name in ("gzip", "gzip.exe") and argv[1:3] == ["-n", "-c"] and len(argv) == 4:
+        if ntpath.basename(argv[0]).casefold() in ("gzip", "gzip.exe") and argv[1:3] == ["-n", "-c"] and len(argv) == 4:
             if self.s.get("gzip_rc", 0) != 0:
                 return self.s["gzip_rc"], b"", "gzip failed"
             return 0, gzip_n(Path(argv[3]).read_bytes()), ""
@@ -1530,7 +1531,7 @@ class ResolveReleaseTargetTests(unittest.TestCase):
         self.runner.pages.insert(0, {"jobs": [{"name": "decide", "conclusion": "success"}]})
         self.runner.run_data = {"conclusion": "success", "created_at": "2026-01-02T03:04:04Z"}
         self.invoke("--release-cut-run", "123")
-        self.assertIn(f"commit={COMMIT}", self.output.read_text())
+        self.assertIn(f"commit={COMMIT}", self.output.read_text(encoding="utf-8"))
 
     def test_noop_never_queries_releases_or_source_runs(self):
         for pages in ([{"jobs": []}], [{"jobs": [{"name": "publish", "conclusion": "skipped"}]}],
@@ -1566,10 +1567,12 @@ class ResolveReleaseTargetTests(unittest.TestCase):
                 self.invoke("--release-cut-run", "123", ok=False)
 
     def test_manual_explicit_commit_needs_no_lookup_and_appends(self):
-        self.output.write_text("existing=value\n", encoding="utf-8")
-        self.invoke("--tag", TAG, "--expected-commit", COMMIT)
-        self.assertEqual(self.runner.calls, [])
-        self.assertEqual(self.output.read_bytes(), f"existing=value\ntag={TAG}\ncommit={COMMIT}\n".encode())
+        for seed in (b"existing=value\n", b"existing=value\r\n"):
+            with self.subTest(seed=seed):
+                self.output.write_bytes(seed)
+                self.invoke("--tag", TAG, "--expected-commit", COMMIT)
+                self.assertEqual(self.runner.calls, [])
+                self.assertEqual(self.output.read_bytes(), seed + f"tag={TAG}\ncommit={COMMIT}\n".encode())
 
     def test_manual_resolves_dispatch_and_push_runs(self):
         for event in ("workflow_dispatch", "push"):
@@ -1577,7 +1580,7 @@ class ResolveReleaseTargetTests(unittest.TestCase):
                 self.runner.runs = {"workflow_dispatch": [], "push": []}
                 self.runner.runs[event] = [{"headSha": COMMIT}]
                 self.invoke("--tag", TAG)
-                self.assertIn(f"commit={COMMIT}", self.output.read_text())
+                self.assertIn(f"commit={COMMIT}", self.output.read_text(encoding="utf-8"))
                 self.output.unlink()
 
     def test_missing_source_run_fails_in_both_modes_with_operator_remedy(self):
@@ -1588,7 +1591,7 @@ class ResolveReleaseTargetTests(unittest.TestCase):
 
     def test_prerelease_tag_is_accepted(self):
         self.invoke("--tag", "v0.3.2-rc.1", "--expected-commit", COMMIT)
-        self.assertIn("tag=v0.3.2-rc.1", self.output.read_text())
+        self.assertIn("tag=v0.3.2-rc.1", self.output.read_text(encoding="utf-8"))
 
     def test_lookup_errors_deadlines_partial_and_non_json_fail_without_outputs(self):
         for failure in ((1, "", "unreadable"), (124, "", "command timed out"),
@@ -1727,13 +1730,17 @@ class WindowsPortabilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
                                         "--out", directory, "--source-only"])
-            runner = FakeRunner(build_scenario())
-            with mock.patch.object(verifier, "find_gzip", return_value="C:/Git/usr/bin/gzip.exe") as find:
-                checks, _ = verifier.run_checks(args, runner)
-                find.assert_called_once_with()
-                self.assertIn("C:/Git/usr/bin/gzip.exe", [cmd[0] for cmd in runner.calls])
-                self.assertEqual(next(check.status for check in checks if check.name == "archive-regenerated"), "PASS")
-                self.assertIn(["gzip", "-n", "-c", str(Path("<tmp>/source.tar"))], verifier.plan_commands(args))
+            for executable in ("gzip", "C:/Git/usr/bin/gzip.exe", r"D:\msys64\usr\bin\gzip.EXE"):
+                with self.subTest(executable=executable):
+                    runner = FakeRunner(build_scenario())
+                    with mock.patch.object(verifier, "find_gzip", return_value=executable) as find:
+                        checks, _ = verifier.run_checks(args, runner)
+                        find.assert_called_once_with()
+                        self.assertIn(executable, [cmd[0] for cmd in runner.calls])
+                        self.assertEqual(next(check.status for check in checks
+                                              if check.name == "archive-regenerated"), "PASS")
+                        self.assertIn(["gzip", "-n", "-c", str(Path("<tmp>/source.tar"))],
+                                      verifier.plan_commands(args))
 
     def test_gzip_discovery_path_and_both_git_windows_layouts(self):
         for platform in ("nt", "posix"):

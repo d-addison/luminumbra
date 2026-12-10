@@ -112,7 +112,7 @@ def main():
     toolchain = install / "toolchain.json"
     toolchain.write_text(json.dumps({"schema": "luminumbra.authoring.toolchain.v1",
                                     "id": "ci.linux.prefab", "processor": processor.name,
-                                    "files": {processor.name: sha(processor)}}, indent=2) + "\n")
+                                    "files": {processor.name: sha(processor)}}, indent=2) + "\n", encoding="utf-8")
     service = install / "luminumbra-author"
     subprocess.run([sys.executable, str(source / "tools/blender/authoring/service/package.py"),
                     str(service)], check=True)
@@ -128,7 +128,7 @@ def main():
                "consumer_sha256": sha(consumer), "processor_sha256": sha(processor),
                "service_sha256": sha(service), "engine_rendered": False}
     receipt_path = output / "receipt.json"
-    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     subprocess.run([sys.executable, str(source / "test/authoring/installed_prefab_runtime.py"),
                     "--service", str(service), "--toolchain", str(toolchain),
                     "--consumer", str(consumer), "--output", str(output / "acceptance")], check=True)
@@ -136,7 +136,7 @@ def main():
     acceptance = json.loads(acceptance_path.read_text(encoding="utf-8"))
     receipt.update(passed=True, installed_checks=validate_acceptance(acceptance),
                    acceptance_receipt_sha256=sha(acceptance_path))
-    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"passed": True, "cpp_cases": len(cases),
                       "installed_checks": receipt["installed_checks"], "receipt": str(receipt_path)}))
 

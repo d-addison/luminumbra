@@ -2361,10 +2361,14 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
         self.assertEqual(cmake, [self.root / "CMakeLists.txt", self.root / "test/CMakeLists.txt"])
         self.assertEqual(cpp, [self.root / "test/x_test.cpp"])
         self.assertTrue(noise.isdisjoint(checked))
-        with mock.patch.object(Path, "rglob", autospec=True, side_effect=Path.rglob) as scan:
+        with mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as statuses:
             self.assertEqual(MODULE._discovery_files(self.root), (cmake, cpp))
-        self.assertEqual([call.args[0] for call in scan.call_args_list],
-                         [self.root / "test", self.root / "tools"])
+        # Only the top CMake file and two selected tree roots need pathname
+        # status queries. Reuse the directory entries for every descendant.
+        self.assertLessEqual(statuses.call_count, 3)
+        with mock.patch.object(MODULE.os, "scandir", side_effect=PermissionError("unreadable source tree")):
+            with self.assertRaises(PermissionError):
+                MODULE._discovery_files(self.root)
         self.assertEqual(MODULE._discovery_files(self.tmp / "missing"), ([], []))
 
     def test_matrix_inputs_deduplicate_exact_references_without_losing_roles_or_aliases(self) -> None:
@@ -4641,7 +4645,7 @@ script.write_text('changed input', encoding='utf-8')
                        "| State | Bytes |\n|---|---:|\n| Header | 56 |\n\n"
                        "Current behaviour: the clock restarts. It is descriptive.\n", encoding="utf-8")
         self.assertErrorContains(baseline_matrix(), "inventory unaccounted statement")
-        statements = MODULE.contract_statements(doc.read_text(), MODULE.CONTRACT_DOCUMENTS[0])
+        statements = MODULE.contract_statements(doc.read_text(encoding="utf-8"), MODULE.CONTRACT_DOCUMENTS[0])
         self.assertEqual(len(statements), 5)
         for number, (source, text, descriptive) in enumerate(statements[1:]):
             entry = {"id": f"new.{number}", "source": source, "text": text, "quote": text}
@@ -6901,7 +6905,7 @@ class ProductionAcceptanceMatrixTests(_PhaseCase):
             self.assertEqual(matrix, before)
 
     @immutable_repository_reads()
-    def test_deleting_any_required_production_mapping_fails_validation(self) -> None:
+    def test_deleting_any_required_production_mapping_fails_validation(self, batch: int = 0) -> None:
         root = MODULE.DEFAULT_ROOT
         matrix = repository_matrix(root)
         required_ids = MODULE.load_required_ids(root / MODULE.REQUIREMENT_SOURCE)
@@ -6909,7 +6913,11 @@ class ProductionAcceptanceMatrixTests(_PhaseCase):
         self.assertIn("perf.floor-p99", required_ids)
         self.assertEqual(MODULE.validate(matrix, index, root, False), [])
         inventory = MODULE.load_matrix(root / "tools/ci/acceptance_requirements.json")
-        for row_id in sorted(required_ids):
+        visited = 0
+        for position, row_id in enumerate(sorted(required_ids)):
+            if position % 8 != batch:
+                continue
+            visited += 1
             with self.subTest(row_id=row_id):
                 # Validation reads rows without mutating the shared fixture.
                 incomplete = dict(matrix, rows=[row for row in matrix["rows"] if row["id"] != row_id])
@@ -6920,6 +6928,7 @@ class ProductionAcceptanceMatrixTests(_PhaseCase):
                     expected.append("iss.126: inventory incomplete: status must be planned")
                 expected.append(f"{row_id}: required mapping missing")
                 self.assertEqual(MODULE.validate(incomplete, index, root, False), sorted(expected))
+        self.assertLessEqual(visited, (len(required_ids) + 7) // 8)
 
     def test_production_planned_notes_render_as_descriptive_text(self) -> None:
         matrix = repository_matrix()
@@ -7915,6 +7924,17 @@ g["_replace_outputs"]([(journal.parent / "output", "candidate\r\n")], journal=jo
 # Disjoint selections bound each native entry's filesystem fault sweeps.
 # Direct execution still discovers the complete module, including recovery and
 # all four public-tree partitions.
+# Each deletion still validates the complete production matrix. Spread the
+# 34 independent mutations over registered cases so one CTest entry does not
+# repeat the full validation 34 times on slow storage.
+for _mapping_batch in range(1, 8):
+    def _mapping_case(self, batch=_mapping_batch):
+        self.test_deleting_any_required_production_mapping_fails_validation(batch)
+    _mapping_case._contract_origin = "test_deleting_any_required_production_mapping_fails_validation"
+    setattr(ProductionAcceptanceMatrixTests,
+            f"test_deleting_required_production_mappings_batch_{_mapping_batch}", _mapping_case)
+
+
 _MATRIX_CLASSES = (AcceptanceMatrixTests, ProductionAcceptanceMatrixTests,
                    AcceptanceMatrixPublishabilityTests, PublicTreeScanTests)
 # Populated after all parameterized cases are registered.

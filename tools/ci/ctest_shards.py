@@ -567,9 +567,22 @@ def merge(directory, output, profile="gcc", evidence=True, full=False, selection
 def collect(directory, prefix, attempt, full=False):
     """Select each producer's latest attempt, preserving successful older shards."""
     expected = (0,) if full else (1, 2)
+    entries = sorted(directory.iterdir())
+    if full and entries and all(path.is_file() for path in entries):
+        # download-artifact extracts a lone pattern match straight into its path, so the
+        # full route's single producer arrives without its artifact directory. merge()
+        # still proves shard 0 from the partition manifest.
+        require((directory / "ctest.partition.json").is_file(), "missing expected shard artifacts")
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            stage = Path(temporary) / "shard-0"
+            stage.mkdir()
+            for path in entries:
+                shutil.copy2(path, stage / path.name)
+            stage.rename(directory / "shard-0")
+        return
     selected = {}
     pattern = re.compile(re.escape(prefix) + r"-shard-([012])-attempt-([1-9][0-9]*)")
-    for path in sorted(directory.iterdir()):
+    for path in entries:
         match = pattern.fullmatch(path.name)
         require(match is not None and path.is_dir(), "unexpected shard artifact")
         shard, generation = map(int, match.groups())

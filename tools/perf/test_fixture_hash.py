@@ -451,7 +451,7 @@ class FixtureReferenceTests(unittest.TestCase):
             if os.name != "nt":
                 symlink_or_skip(self, root / "valid\\biomes.json", root / "common/biomes.json")
             for reference in ("valid/biomes.json", "valid\\biomes.json"):
-                self.assertEqual(resolve_reference(root, reference).read_text(), "{}")
+                self.assertEqual(resolve_reference(root, reference).read_text(encoding="utf-8"), "{}")
             self.assertEqual(resolve_reference(root, "common/missing.json"),
                              root.resolve() / "common/missing.json")
 
@@ -469,6 +469,54 @@ class FixtureHashTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def test_canonical_child_under_selected_root_alias(self):
+        actual, alias = self.root / "actual", self.root / "alias"
+        actual.mkdir()
+        (actual / "table.json").write_bytes(b"{}")
+        directory_link(alias, actual)
+        try:
+            path = (alias / "table.json").resolve()
+            self.assertEqual(fixture_paths.read_bytes(alias, path), b"{}")
+            self.assertIsNotNone(module.fixture_entry_status(alias, path)[1])
+            self.assertEqual(resolve_reference(alias, "missing.json"), actual.resolve() / "missing.json")
+            optional = actual.resolve() / "structures/cabin/placement.json"
+            self.assertEqual(module.fixture_entry_status(alias, optional), (optional, None))
+            with self.assertRaises(FileNotFoundError):
+                module.fixture_entry_status(alias, actual.resolve() / "missing.json")
+            optional.mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                module.fixture_entry_status(alias, optional)
+            outside = self.root / "outside"
+            outside.mkdir()
+            directory_link(actual / "exit", outside)
+            directory_link(outside / "back", actual)
+            try:
+                for path in (actual / "exit/back/table.json", outside / "missing.json"):
+                    with self.subTest(path=path), self.assertRaisesRegex(ValueError, "outside root|escapes root"):
+                        fixture_paths.contain_path(alias, path)
+            finally:
+                remove_directory_link(outside / "back")
+                remove_directory_link(actual / "exit")
+        finally:
+            remove_directory_link(alias)
+
+    def test_windows_child_alias_expands_only_root_prefix(self):
+        actual, alias = self.root / "actual", self.root / "alias"
+        actual.mkdir()
+        actual = actual.resolve()
+        alias = actual.with_name("alias")
+        # Model DOS aliases without Windows drives or symlink privileges.
+        windows_os = types.SimpleNamespace(**(vars(os) | {"name": "nt"}))
+        with mock.patch.object(fixture_paths, "os", windows_os), \
+                mock.patch.object(fixture_paths, "_windows_long_path", return_value=actual) as expand:
+            self.assertEqual(fixture_paths.contain_path(actual, alias / "missing.json"), actual / "missing.json")
+            expand.assert_called_once_with(alias)
+        for prefix in (alias, self.root / "outside"):
+            with self.subTest(prefix=prefix), mock.patch.object(fixture_paths, "os", windows_os), \
+                    mock.patch.object(fixture_paths, "_windows_long_path", return_value=prefix), \
+                    self.assertRaisesRegex(ValueError, "escapes root"):
+                fixture_paths.contain_path(actual, alias / "missing.json")
 
     def test_oversized_hash_inputs_are_admitted_before_any_read(self):
         original = fixture_paths.open_regular
@@ -734,7 +782,7 @@ class FixtureHashTests(unittest.TestCase):
         finally:
             remove_directory_link(placement)
         self.assertTrue((common / "structures/cairn/cairn.json").is_file())
-        placement.write_text('{"spacing":96}')
+        placement.write_text('{"spacing":96}', encoding="utf-8")
         for root in roots:
             for scope in module.SCOPES:
                 self.assertNotEqual(module.fixture_hash(root, scope=scope),
@@ -889,7 +937,7 @@ class FixtureHashTests(unittest.TestCase):
         table = self.root / "table.json"
         write(self.root, table.name, "{}")
         replacement = self.root / "replacement.json"
-        replacement.write_text('{"replacement":1}')
+        replacement.write_text('{"replacement":1}', encoding="utf-8")
         original_open = os.open
 
         def replace(path, flags, *args, **kwargs):
@@ -1380,7 +1428,7 @@ class FixtureTraversalTests(unittest.TestCase):
         for name in ("a", "b", "c"):
             folder = structures / name
             folder.mkdir()
-            (folder / "placement.json").write_text("{}")
+            (folder / "placement.json").write_text("{}", encoding="utf-8")
         original = Path.stat
         def missing(path, *args, **kwargs):
             if path.name == "placement.json":
@@ -1397,7 +1445,7 @@ class FixtureTraversalTests(unittest.TestCase):
         for name in module.SERVER_RENDER_ONLY_FILES:
             path = self.root / name
             path.parent.mkdir(exist_ok=True)
-            path.write_text("{}")
+            path.write_text("{}", encoding="utf-8")
         with mock.patch.object(module, "MAX_FIXTURE_ENTRIES", 6, create=True):
             admitted = module.fixture_hash(self.root, scope="headless-server")
         self.assertEqual(admitted, hashlib.sha256(b"fixture-scope:headless-server\0").hexdigest())
@@ -1427,7 +1475,7 @@ class FixtureTraversalTests(unittest.TestCase):
 
     def test_streaming_listing_refuses_before_inspecting_or_retaining_overflow(self):
         for i in range(12):
-            (self.root / str(i)).write_text("{}")
+            (self.root / str(i)).write_text("{}", encoding="utf-8")
         original = module.fixture_entry_status
         with mock.patch.object(module, "MAX_FIXTURE_ENTRIES", 4, create=True), \
                 mock.patch.object(module, "fixture_entry_status", wraps=original) as inspected, \
@@ -1489,9 +1537,9 @@ class FixtureTraversalTests(unittest.TestCase):
         presets = self.root / "presets"
         presets.mkdir()
         document = lambda name: json.dumps({"generation_params": {"biomes": {"table": name}}})
-        (presets / "one.json").write_text(document("a.json"))
-        (self.root / "a.json").write_text(document("b.json"))
-        (self.root / "b.json").write_text(document("missing.json"))
+        (presets / "one.json").write_text(document("a.json"), encoding="utf-8")
+        (self.root / "a.json").write_text(document("b.json"), encoding="utf-8")
+        (self.root / "b.json").write_text(document("missing.json"), encoding="utf-8")
         dependencies = {"sentinel": self.root / "sentinel"}
         with mock.patch.object(module, "MAX_FIXTURE_ENTRIES", 5, create=True):
             admitted = module.fixture_hash(presets, reference_root=self.root)
@@ -1517,8 +1565,8 @@ class FixtureTraversalTests(unittest.TestCase):
 
         for transitive in (False, True):
             with self.subTest(transitive=transitive):
-                (presets / "one.json").write_text(document("next.json" if transitive else reference))
-                (self.root / "next.json").write_text(document(reference))
+                (presets / "one.json").write_text(document("next.json" if transitive else reference), encoding="utf-8")
+                (self.root / "next.json").write_text(document(reference), encoding="utf-8")
                 dependencies = {"sentinel": self.root / "sentinel"}
                 with mock.patch.object(fixture_paths, "contain_path", contain), \
                         self.assertRaisesRegex(ValueError, "depth budget"):
@@ -1532,7 +1580,7 @@ class FixtureTraversalTests(unittest.TestCase):
         name = "/".join(["a"] * (module.MAX_FIXTURE_DEPTH - 1) + ["missing.json"])
         document = {"generation_params": {"biomes": {"table": "drop/../" + name}}}
         preset = presets / "one.json"
-        preset.write_text(json.dumps(document))
+        preset.write_text(json.dumps(document), encoding="utf-8")
         canonical = json.dumps(document, sort_keys=True, separators=(",", ":"))
         file_digest = hashlib.sha256(canonical.encode()).hexdigest()
         expected = hashlib.sha256(b"one.json\0" + file_digest.encode() + b"\n")
@@ -1544,7 +1592,7 @@ class FixtureTraversalTests(unittest.TestCase):
         self.assertEqual(dependencies, {name: self.root / name})
         # The standalone digest has no traversal budget; preserve that contract.
         document["generation_params"]["biomes"]["table"] = "a/" + name
-        preset.write_text(json.dumps(document))
+        preset.write_text(json.dumps(document), encoding="utf-8")
         direct = {}
         module.canonical_file_digest(preset, reference_root=self.root, dependencies=direct)
         self.assertEqual(direct, {"a/" + name: self.root / ("a/" + name)})
@@ -1555,10 +1603,10 @@ class FixtureTraversalTests(unittest.TestCase):
         presets = self.root / "presets"
         presets.mkdir()
         document = lambda name: json.dumps({"generation_params": {"biomes": {"table": name}}})
-        (presets / "one.json").write_text(document("a/b/leaf.json"))
+        (presets / "one.json").write_text(document("a/b/leaf.json"), encoding="utf-8")
         leaf = self.root / "a/b/leaf.json"
         leaf.parent.mkdir(parents=True)
-        leaf.write_text(document("a/b/leaf.json"))
+        leaf.write_text(document("a/b/leaf.json"), encoding="utf-8")
         with mock.patch.object(module, "MAX_FIXTURE_DEPTH", 3, create=True):
             admitted = module.fixture_hash(presets, reference_root=self.root)
         with mock.patch.object(module, "MAX_FIXTURE_DEPTH", 2, create=True), \

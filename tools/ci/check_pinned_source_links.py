@@ -271,6 +271,14 @@ def read_text(path):
     except OSError as error:
         if error.errno == errno.ELOOP:
             return None
+        if error.errno == errno.EINVAL:
+            # Final links are excluded, even when Windows reports a loop as
+            # EINVAL. Never turn an ordinary or unidentifiable file into absence.
+            try:
+                if stat.S_ISLNK(os.lstat(path).st_mode):
+                    return None
+            except OSError:
+                pass
         raise
     with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -390,10 +398,11 @@ def _check_links(root, links, fetch_missing, store):
             findings.append(Finding(link, "BROKEN-PIN"))
             continue
         if link.commit not in available:
-            present_commit = present(link.commit + "^{commit}")
+            # ^0 peels to a commit without braces that MSYS2 can expand in argv.
+            present_commit = present(link.commit + "^0")
             if not present_commit and fetch_missing:
                 fetched = store.fetch(link.commit)
-                present_commit = fetched and present(link.commit + "^{commit}")
+                present_commit = fetched and present(link.commit + "^0")
                 # The fetch sent this commit's trees; repeating it would ask for the same thing.
                 tree_fetches[link.commit] = present_commit
             available[link.commit] = present_commit

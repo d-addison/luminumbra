@@ -11740,6 +11740,47 @@ TEST(RenderSmokeTest, DefineInjectionRestoresCompilerOriginalLineNumbers) {
 namespace ProgramCacheTest {
 namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
 
+// Replace only the capability query; source compilation, rendering and compute
+// dispatch still use the real driver. Restore GLAD even after a fatal assertion.
+class ScopedBinaryFormatCount {
+public:
+    explicit ScopedBinaryFormatCount(GLint count) {
+        Current() = {.original = glad_glGetIntegerv, .count = count, .queries = 0};
+        glad_glGetIntegerv = Query;
+    }
+    ~ScopedBinaryFormatCount() {
+        EXPECT_GT(Current().queries, 0u);
+        glad_glGetIntegerv = Current().original;
+        Current() = {};
+    }
+    ScopedBinaryFormatCount(const ScopedBinaryFormatCount&) = delete;
+    ScopedBinaryFormatCount& operator=(const ScopedBinaryFormatCount&) = delete;
+
+private:
+    struct State {
+        PFNGLGETINTEGERVPROC original = nullptr;
+        GLint count = 0;
+        std::size_t queries = 0;
+    };
+    static State& Current() {
+        static State state;
+        return state;
+    }
+    static void APIENTRY Query(GLenum name, GLint* value) {
+        auto& state = Current();
+        if (name == GL_NUM_PROGRAM_BINARY_FORMATS) {
+            ++state.queries;
+            *value = state.count;
+        } else if (name == GL_PROGRAM_BINARY_FORMATS) {
+            ADD_FAILURE() << "Unavailable binary formats must not be queried";
+        } else if (state.original == nullptr) {
+            ADD_FAILURE() << "GLAD glGetIntegerv was not loaded before the capability override";
+        } else {
+            state.original(name, value);
+        }
+    }
+};
+
 void AssignEnvironment(const char* name, const std::optional<std::string>& value) {
 #if defined(_WIN32)
     _putenv_s(name, value ? value->c_str() : "");
@@ -11896,22 +11937,14 @@ TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
     namespace Test = ProgramCacheTest;
     namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
     HiddenGlContext context;
-    if (!context.ready()) {
-        GTEST_SKIP() << context.error();
-    }
-    GLint binary_format_count = 0;
-    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
-    if (binary_format_count <= 0) {
-        GTEST_SKIP() << "driver exposes no program binary formats";
-    }
-    std::vector<GLint> formats(static_cast<std::size_t>(binary_format_count));
-    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
-    const std::vector<std::uint32_t> supported_formats(formats.begin(), formats.end());
+    ASSERT_TRUE(context.ready()) << context.error();
 
     Test::ScopedDirectory sources;
     Test::ScopedDirectory cache_directory;
-    const auto vertex = (sources.path / "cache_parity.vert").string();
-    const auto fragment = (sources.path / "cache_parity.frag").string();
+    const auto vertex =
+        Luminumbra::Filesystem::GenericPathString(sources.path / "cache_parity.vert");
+    const auto fragment =
+        Luminumbra::Filesystem::GenericPathString(sources.path / "cache_parity.frag");
     {
         std::ofstream output(vertex, std::ios::binary);
         output << "#version 450 core\n"
@@ -11957,6 +11990,36 @@ TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
         EXPECT_EQ(Test::ProgramInterface(shader.Id()), expected_interface);
         EXPECT_EQ(Test::RenderProgram(shader), expected_pixels);
     };
+
+    const auto expect_source_fallback = [&] {
+        Test::TakeCounters();
+        Luminumbra::Rendering::Shader fallback(vertex.c_str(), fragment.c_str());
+        expect_parity(fallback);
+        ASSERT_TRUE(fallback.Reload()) << fallback.Diagnostic();
+        expect_parity(fallback);
+        EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
+        EXPECT_TRUE(fs::is_empty(cache_directory.path));
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    // Exercise absent and invalid capabilities on every driver, with real pixel and
+    // interface parity. No binary-format list may be queried for these counts.
+    for (const GLint count : {0, -1, 65}) {
+        SCOPED_TRACE(count);
+        const Test::ScopedBinaryFormatCount capability(count);
+        expect_source_fallback();
+    }
+    GLint binary_format_count = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    ASSERT_GE(binary_format_count, 0);
+    ASSERT_LE(binary_format_count, 64);
+    if (binary_format_count == 0) {
+        expect_source_fallback();
+        return;
+    }
+    std::vector<GLint> formats(static_cast<std::size_t>(binary_format_count));
+    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
+    const std::vector<std::uint32_t> supported_formats(formats.begin(), formats.end());
 
     // Cold: a miss compiles from source and stores exactly one entry.
     Test::TakeCounters();
@@ -12102,6 +12165,22 @@ std::vector<std::uint32_t> CreateAndDispatch(std::string_view source) {
     Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, result.program);
     return values;
 }
+
+void ExpectSourceFailures() {
+    const ScopedExpectedShaderErrors expected_errors;
+    const auto compile_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
+        "#version 450 core\nlayout(local_size_x = 1) in;\nvoid main() { undeclared = 1; }\n");
+    EXPECT_EQ(static_cast<std::uint32_t>(compile_failure.program), 0u);
+    EXPECT_EQ(compile_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Compile);
+    EXPECT_FALSE(compile_failure.log.empty());
+    EXPECT_LE(compile_failure.log.size(), Luminumbra::Rendering::kComputeInfoLogBytes);
+    const auto link_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
+        "#version 450 core\nlayout(local_size_x = 1) in;\nvoid missing();\n"
+        "void main() { missing(); }\n");
+    EXPECT_EQ(static_cast<std::uint32_t>(link_failure.program), 0u);
+    EXPECT_EQ(link_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Link);
+    EXPECT_FALSE(link_failure.log.empty());
+}
 } // namespace ComputeProgramCacheTest
 
 TEST(RenderSmokeTest, ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabled) {
@@ -12109,17 +12188,7 @@ TEST(RenderSmokeTest, ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabl
     namespace ComputeTest = ComputeProgramCacheTest;
     namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
     HiddenGlContext context;
-    if (!context.ready()) {
-        GTEST_SKIP() << context.error();
-    }
-    GLint binary_format_count = 0;
-    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
-    if (binary_format_count <= 0) {
-        GTEST_SKIP() << "driver exposes no program binary formats";
-    }
-    std::vector<GLint> formats(static_cast<std::size_t>(binary_format_count));
-    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
-    const std::vector<std::uint32_t> supported_formats(formats.begin(), formats.end());
+    ASSERT_TRUE(context.ready()) << context.error();
     const auto expected = ComputeTest::ExpectedValues();
     Test::ScopedDirectory cache_directory;
 
@@ -12133,6 +12202,34 @@ TEST(RenderSmokeTest, ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabl
     }
 
     Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
+
+    const auto expect_source_fallback = [&] {
+        Test::TakeCounters();
+        EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+        // Repeated creation still compiles from source, with no cache IO or counters.
+        EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+        ComputeTest::ExpectSourceFailures();
+        EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
+        EXPECT_TRUE(fs::is_empty(cache_directory.path));
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    for (const GLint count : {0, -1, 65}) {
+        SCOPED_TRACE(count);
+        const Test::ScopedBinaryFormatCount capability(count);
+        expect_source_fallback();
+    }
+    GLint binary_format_count = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    ASSERT_GE(binary_format_count, 0);
+    ASSERT_LE(binary_format_count, 64);
+    if (binary_format_count == 0) {
+        expect_source_fallback();
+        return;
+    }
+    std::vector<GLint> formats(static_cast<std::size_t>(binary_format_count));
+    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
+    const std::vector<std::uint32_t> supported_formats(formats.begin(), formats.end());
 
     // Cold: a miss compiles from source and stores exactly one entry.
     Test::TakeCounters();
@@ -12202,19 +12299,7 @@ TEST(RenderSmokeTest, ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabl
 
     // Compile and link failures keep the source-compile contract and store nothing.
     {
-        const ComputeTest::ScopedExpectedShaderErrors expected_errors;
-        const auto compile_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
-            "#version 450 core\nlayout(local_size_x = 1) in;\nvoid main() { undeclared = 1; }\n");
-        EXPECT_EQ(static_cast<std::uint32_t>(compile_failure.program), 0u);
-        EXPECT_EQ(compile_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Compile);
-        EXPECT_FALSE(compile_failure.log.empty());
-        EXPECT_LE(compile_failure.log.size(), Luminumbra::Rendering::kComputeInfoLogBytes);
-        const auto link_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
-            "#version 450 core\nlayout(local_size_x = 1) in;\nvoid missing();\n"
-            "void main() { missing(); }\n");
-        EXPECT_EQ(static_cast<std::uint32_t>(link_failure.program), 0u);
-        EXPECT_EQ(link_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Link);
-        EXPECT_FALSE(link_failure.log.empty());
+        ComputeTest::ExpectSourceFailures();
         EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 2}));
         EXPECT_EQ(Test::CacheEntries(cache_directory.path).size(), 1u);
     }
@@ -17238,12 +17323,8 @@ TEST(RenderSmokeTest, ShaderProgramsCarryCentralLabelsIncludingCachePath) {
     namespace Test = ProgramCacheTest;
     using Luminumbra::Rendering::Shader;
     HiddenGlContext context;
-    if (!context.ready()) {
-        GTEST_SKIP() << context.error();
-    }
-    if (const char* reason = GlObjectLabelsUnavailableReason()) {
-        GTEST_SKIP() << reason;
-    }
+    ASSERT_TRUE(context.ready()) << context.error();
+    ASSERT_EQ(GlObjectLabelsUnavailableReason(), nullptr);
     Test::ScopedDirectory sources;
     Test::ScopedDirectory cache_directory;
     const auto vertex =
@@ -17268,13 +17349,32 @@ TEST(RenderSmokeTest, ShaderProgramsCarryCentralLabelsIncludingCachePath) {
         ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
         EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, shader.Id()), "shader.label_probe");
     }
+    Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
+    const auto expect_source_labels = [&] {
+        Test::TakeCounters();
+        Shader shader(vertex.c_str(), fragment.c_str());
+        ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, shader.Id()), "shader.label_probe");
+        ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, shader.Id()), "shader.label_probe");
+        EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
+        EXPECT_TRUE(fs::is_empty(cache_directory.path));
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    for (const GLint count : {0, -1, 65}) {
+        SCOPED_TRACE(count);
+        const Test::ScopedBinaryFormatCount capability(count);
+        expect_source_labels();
+    }
     GLint binary_format_count = 0;
     glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
     ASSERT_EQ(glGetError(), GL_NO_ERROR);
-    if (binary_format_count <= 0) {
-        GTEST_SKIP() << "source label checked; cache labels require program binary formats";
+    ASSERT_GE(binary_format_count, 0);
+    ASSERT_LE(binary_format_count, 64);
+    if (binary_format_count == 0) {
+        expect_source_labels();
+        return;
     }
-    Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
     Test::TakeCounters();
     {
         Shader cold(vertex.c_str(), fragment.c_str());

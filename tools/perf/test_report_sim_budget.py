@@ -25,15 +25,16 @@ class SimBudgetReportTests(unittest.TestCase):
     def setUp(self):
         # Derive every shipping gate from the real document once per case;
         # repeated validation need not reopen that unchanged document.
-        gates = mock.patch.object(capture, "shipping_simulation_gates",
-                                  return_value=capture.shipping_simulation_gates())
+        shipping_gates = capture.shipping_simulation_gates()
+        gates = mock.patch.object(capture, "shipping_simulation_gates", new=lambda: shipping_gates)
         gates.start()
         self.addCleanup(gates.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
-        self.before = self.write_capture("before")
-        self.after = self.write_capture("after")
+        ticks = 3 if self._testMethodName == "test_report_bounds_ticks_before_validating_any_artifact" else 2
+        self.before = self.write_capture("before", ticks)
+        self.after = self.write_capture("after", ticks)
 
     @staticmethod
     def read(path):
@@ -43,13 +44,22 @@ class SimBudgetReportTests(unittest.TestCase):
     def write(path, data):
         path.write_text(json.dumps(data), encoding="utf-8")
 
-    def write_capture(self, name):
+    def write_capture(self, name, ticks):
         directory = self.root / name
         directory.mkdir()
         runs = []
         for preset in capture.PRESETS:
             data = artifact()
             data["preset"] = preset
+            # The two admission fixtures are bounded to two or three samples.
+            self.assertIn(ticks, (2, 3))
+            data["ticks_requested"] = ticks
+            for replay in data["runs"]:
+                replay["ticks_executed"] = ticks
+            for stage in data["sim_budget"]["stages"]:
+                if stage["samples"]:
+                    stage.update(samples=ticks, work_total=sum(range(1, ticks + 1)))
+                    stage["work_trace"] = [{"tick": tick, "work": tick} for tick in range(1, ticks + 1)]
             data["world_hash"] = data["world_hash_replay"] = (
                 "0123456789abcdef" if name == "before" else "fedcba9876543210")
             data["effective_simulation"]["future_gate"] = False
@@ -59,7 +69,7 @@ class SimBudgetReportTests(unittest.TestCase):
             del data["sim_budget"]
             self.write(disabled, data)
             command = capture.command(directory / "server", directory / "runtime", traced,
-                                      preset, "1337", 2, 1, 1)
+                                      preset, "1337", ticks, 1, 1)
             off_command = command.copy()
             off_command.remove("--sim-budget")
             off_command[-1] = str(disabled)
@@ -70,7 +80,7 @@ class SimBudgetReportTests(unittest.TestCase):
             "revision": ("a" if name == "before" else "b") * 40,
             "source_dirty": False, "binary_sha256": ("c" if name == "before" else "d") * 64,
             "fixture_hash": "e" * 64, "preset_hash": "f" * 64,
-            "seed": "1337", "ticks": 2, "surface_radius": 1, "collision_radius": 1,
+            "seed": "1337", "ticks": ticks, "surface_radius": 1, "collision_radius": 1,
             "runs": runs,
         })
         return directory
@@ -98,37 +108,20 @@ class SimBudgetReportTests(unittest.TestCase):
                     self.assertIn('oversized', self.assert_refused())
                 path.write_bytes(original)
 
-    def test_report_bounds_ticks_before_validating_any_artifact(self):
-        path = self.after / 'capture.json'
-        original = self.read(path)
-        # The normal two-tick fixture sits exactly on the injected admission cap.
+    def test_report_accepts_ticks_at_admission_cap(self):
         with mock.patch.object(report, 'MAX_TICKS', 2, create=True):
             self.assertEqual(self.invoke()[0], 0)
-        # A fully valid three-tick pair must be refused by a two-tick cap.
-        # Keep commands, smoke metadata and every sampled trace consistent so
-        # the old implementation accepts the pair rather than refusing elsewhere.
-        for directory in (self.before, self.after):
-            manifest_path = directory / 'capture.json'
-            manifest = self.read(manifest_path)
-            manifest['ticks'] = 3
-            for run in manifest['runs']:
-                for entry in (run, run['telemetry_off']):
-                    command = entry['command']
-                    command[command.index('--ticks') + 1] = '3'
-                    artifact_path = directory / entry['artifact']
-                    data = self.read(artifact_path)
-                    data['ticks_requested'] = 3
-                    for replay in data['runs']:
-                        replay['ticks_executed'] = 3
-                    for stage in data.get('sim_budget', {}).get('stages', []):
-                        if stage['samples']:
-                            stage.update(samples=3, work_total=6)
-                            stage['work_trace'].append({'tick': 3, 'work': 3})
-                    self.write(artifact_path, data)
-            self.write(manifest_path, manifest)
+
+    def test_report_bounds_ticks_before_validating_any_artifact(self):
+        # The fixture is already a fully valid three-tick pair: all commands,
+        # smoke metadata and sampled traces agree before the cap is injected.
         self.assertEqual(self.invoke()[0], 0)
         with mock.patch.object(report, 'MAX_TICKS', 2, create=True):
             self.assertIn('admission cap', self.assert_refused())
+
+    def test_report_refuses_oversized_ticks_before_artifact_reads(self):
+        path = self.after / 'capture.json'
+        original = self.read(path)
         for ticks in (10_001, '10001', 2**64 - 1):
             self.write(path, {**original, 'ticks': ticks})
             with self.subTest(ticks=ticks), mock.patch.object(report, 'read_artifact') as read:
@@ -214,6 +207,7 @@ class SimBudgetReportTests(unittest.TestCase):
                            ("seed", "42"), ("ticks", 3)):
             with self.subTest(key=key):
                 changed = copy.deepcopy(original)
+                changed_paths = [path]
                 changed[key] = value
                 # Keep each endpoint valid; exercise the shared comparator itself.
                 if key in ("surface_radius", "collision_radius", "seed", "ticks"):
@@ -238,10 +232,11 @@ class SimBudgetReportTests(unittest.TestCase):
                                         stage["work_total"] = sum(
                                             sample["work"] for sample in stage["work_trace"])
                             self.write(artifact_path, data)
+                            changed_paths.append(artifact_path)
                 self.write(path, changed)
                 self.assertIn(key, self.assert_refused())
-                for entry, contents in original_bytes.items():
-                    entry.write_bytes(contents)
+                for entry in changed_paths:
+                    entry.write_bytes(original_bytes[entry])
         for missing in ("fixture_hash", "preset_hash"):
             changed = copy.deepcopy(original)
             del changed[missing]
@@ -333,10 +328,18 @@ class SimBudgetReportTests(unittest.TestCase):
             path.write_text(contents, encoding="utf-8")
             self.assert_refused()
         self.write(path, original)
+
+    def test_report_refuses_incomplete_run_matrix(self):
+        path = self.after / "capture.json"
+        original = self.read(path)
         for runs in ([], original["runs"][:2], [original["runs"][0]] * 3,
                      [None] * 3, [{"preset": "unknown"}] * 3):
             self.write(path, {**original, "runs": runs})
             self.assert_refused()
+
+    def test_report_refuses_invalid_process_commands(self):
+        path = self.after / "capture.json"
+        original = self.read(path)
         for endpoint in ("command", "telemetry_off"):
             for invalid in (None, [], ["unknown"], "command"):
                 changed = copy.deepcopy(original)
@@ -346,6 +349,10 @@ class SimBudgetReportTests(unittest.TestCase):
                     changed["runs"][0]["telemetry_off"]["command"] = invalid
                 self.write(path, changed)
                 self.assert_refused()
+
+    def test_report_refuses_missing_workload_flags_and_mixed_roots(self):
+        path = self.after / "capture.json"
+        original = self.read(path)
         for flag in ("--ecology-roster", "--planted-roster", "--no-audio", "--autosave-ticks"):
             changed = copy.deepcopy(original)
             command = changed["runs"][0]["command"]

@@ -4,12 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import runpy
 import copy
 import json
 from pathlib import Path
 import subprocess
+import re
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -43,16 +48,76 @@ def runs():
 
 
 class ActiveRegionScaleReportContract(unittest.TestCase):
+    def test_prepared_indexed_writers_use_the_transaction_ancestor_scope(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
+            encoding="utf-8")
+        writer = source.split("bool WorldSaveService::PreparedWorldWrite::publish(", 1)[1]
+        self.assertRegex(writer, r"std::optional<detail::AncestorFlushBatch> directory_flushes;\s*"
+                         r"if \(!scope.engaged\(\)\)\s*"
+                         r"directory_flushes.emplace\(prepared->save_dir\);")
+
+    def test_windows_buffered_writes_keep_explicit_durability_barriers(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
+            encoding="utf-8")
+        staging = source.split("class StagingFile {", 1)[1].split("class LedgerStaging", 1)[0]
+        temporary = source.split("bool WriteDurableRegionTemp(", 1)[1].split(
+            "bool ReplaceRegionFileAtomically(", 1)[0]
+        journal = source.split("bool WorldSaveService::append_journal_record(", 1)[1].split(
+            "bool WorldSaveService::", 1)[0]
+        for writer in (staging, temporary, journal):
+            self.assertNotIn("FILE_FLAG_WRITE_THROUGH", writer)
+            self.assertIn("Detail::FlushSavedFile(", writer)
+        self.assertIn("return append(bytes) && flush();", staging)
+        self.assertIn('write_bytes(record.data(), record.size() - 1) && flush()', journal)
+        self.assertIn('write_bytes("\\n", 1) && flush()', journal)
+        self.assertEqual(source.count("MOVEFILE_WRITE_THROUGH"), 2)
+
     def test_benchmark_capture_is_registered(self):
         root = Path(__file__).resolve().parents[2]
         cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn('if(TARGET luminumbra_active_regions_bench)', cmake)
         self.assertIn('add_test(NAME ActiveRegionScaleProducerContract', cmake)
         self.assertIn('"${CMAKE_SOURCE_DIR}/tools/perf/test_active_region_scale.py"\n'
-                      '            --binary "$<TARGET_FILE:luminumbra_active_regions_bench>")', cmake)
+                      '            --binary "$<TARGET_FILE:luminumbra_active_regions_bench>" --records 1)', cmake)
         tools = (root / "tools/CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn('if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)\n'
                       '    add_executable(luminumbra_active_regions_bench active_regions_bench.cpp)', tools)
+
+    def test_producer_registrations_partition_the_matrix_and_preserve_repeats(self):
+        cmake = (Path(__file__).resolve().parents[2] / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        entries = re.findall(r'add_test\(NAME (ActiveRegionScaleProducerContract\w*)\s+'
+                             r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
+                             r'"\$\{CMAKE_SOURCE_DIR\}/tools/perf/test_active_region_scale.py"\s+'
+                             r'--binary "\$<TARGET_FILE:luminumbra_active_regions_bench>" --records ([18])\)', cmake)
+        self.assertCountEqual(entries, [("ActiveRegionScaleProducerContract", "1"),
+                                        ("ActiveRegionScaleProducerContract_records_8", "8")])
+        self.assertEqual(len(re.findall(r'add_test\(NAME ActiveRegionScaleProducerContract\w*\s', cmake)), 2)
+        for selected in (None, 1, 8):
+            launches = []
+            def producer(command, **options):
+                records = int(command[command.index("--records") + 1])
+                work = Path(command[command.index("--work-dir") + 1])
+                work.mkdir()
+                launches.append(records)
+                return subprocess.CompletedProcess(command, 0, json.dumps(sample(records, 1)))
+            with mock.patch.object(scale, "measurement_identity", return_value=identity()), \
+                    mock.patch.object(scale.subprocess, "run", side_effect=producer):
+                benchmark_capture(Path("producer"), selected)
+            self.assertEqual(launches, [size for size in ((1, 8) if selected is None else (selected,))
+                                       for _ in range(2)])
+
+    def test_producer_record_selector_refuses_unknown_empty_and_partial_arguments(self):
+        for arguments in (("--records", "0"), ("--records", "2"),
+                          ("--records", ""), ("--records", "unknown"), ("--records",)):
+            with self.subTest(arguments=arguments), \
+                    mock.patch.object(sys, "argv", [__file__, "--binary", "producer", *arguments]), \
+                    mock.patch.object(scale, "capture") as launch, \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
+                runpy.run_path(__file__, run_name="__main__")
+            self.assertEqual(refused.exception.code, 2)
+            launch.assert_not_called()
 
     def report(self, rows):
         return scale.build_report(rows, [8, 32], 4, 2)
@@ -140,6 +205,36 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
                 measure.assert_not_called()
                 self.assertFalse((path / "evidence").exists())
 
+    def test_generated_untracked_outputs_do_not_change_measurement_identity(self):
+        # Simulate a Windows CTest neighbour publishing an untracked report while
+        # the producer runs. Input bytes are bound separately, regardless of Git.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "bench.EXE"
+            binary.write_bytes(b"executable")
+            generated = False
+            tracked = False
+
+            def git(command, **options):
+                if command[1] == "rev-parse":
+                    return "a" * 40
+                return (" M source.cpp\n" if tracked else "") + (
+                    "?? generated-report.json\n" if generated and "--untracked-files=no" not in command else "")
+
+            with mock.patch.object(scale.subprocess, "check_output", side_effect=git), \
+                    mock.patch.object(scale, "resolved_fixture_hash", return_value="c" * 64) as content:
+                before = scale.measurement_identity(root, binary)
+                generated = True
+                self.assertEqual(scale.measurement_identity(root, binary), before)
+                tracked = True
+                self.assertNotEqual(scale.measurement_identity(root, binary), before)
+                tracked = False
+                binary.write_bytes(b"changed executable")
+                self.assertNotEqual(scale.measurement_identity(root, binary), before)
+                binary.write_bytes(b"executable")
+                content.return_value = "d" * 64
+                self.assertNotEqual(scale.measurement_identity(root, binary), before)
+
     def test_capture_commands_and_final_identity_check(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -147,13 +242,19 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
             completed = SimpleNamespace(stdout=json.dumps(sample()) + "\r\n")
             with mock.patch.object(scale, "measurement_identity", return_value=identity()), \
                     mock.patch.object(scale.subprocess, "run", return_value=completed) as launch:
-                report = scale.capture(root / "bench", root / "source", evidence, [8], 4, 2)
+                steps = []
+                report = scale.capture(root / "bench", root / "source", evidence, [8], 4, 2,
+                                       lambda step, seconds: steps.append(step))
             self.assertEqual(launch.call_count, 2)
+            # Every step reports as it ends, so a timed-out capture shows where it stalled.
+            saves = "first=2ms unchanged=2ms sparse_edit=2ms"
+            self.assertEqual(steps, ["identity", f"launch records=8 repeat=0 {saves}",
+                                     f"launch records=8 repeat=1 {saves}", "final identity"])
             self.assertEqual(launch.call_args.args[0],
                              [str(root / "bench"), "--root", str(root / "source"), "--work-dir",
                               str(evidence / "fixture-8-1"), "--records", "8", "--chunks", "4"])
             self.assertTrue(launch.call_args.kwargs["check"])
-            self.assertEqual(json.loads((evidence / "report.json").read_text()), report)
+            self.assertEqual(json.loads((evidence / "report.json").read_text(encoding="utf-8")), report)
             self.assertEqual(len(list(evidence.glob("sample-*.json"))), 2)
             with mock.patch.object(scale, "measurement_identity", return_value=identity()), \
                     mock.patch.object(scale.subprocess, "run") as launch, \
@@ -176,8 +277,11 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
                     "return_value": failure}
                 with mock.patch.object(scale, "measurement_identity", side_effect=[identity(), changed]), \
                         mock.patch.object(scale.subprocess, "run", **result), \
-                        self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                        self.assertRaises((ValueError, subprocess.CalledProcessError)) as caught:
                     scale.capture(root / "bench", root / "source", root / "evidence", [8], 4, 1)
+                if isinstance(failure, SimpleNamespace) and failure.stdout == json.dumps(sample()):
+                    self.assertEqual(str(caught.exception),
+                                     "measurement identity changed during capture: fixture_hash")
                 self.assertFalse((root / "evidence/report.json").exists())
 
     def test_evidence_inside_source_tree_refuses_before_identity_or_launch(self):
@@ -224,27 +328,36 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
                     scale.file_digest(invalid)
 
 
-def benchmark_capture(binary):
+def benchmark_capture(binary, records=None):
     """Cross the real producer boundary and retain every fixed phase through capture."""
     root = Path(__file__).resolve().parents[2]
+    # Mark entry, so a timeout before the first step still shows the harness started.
+    print("capture: start", flush=True)
     with tempfile.TemporaryDirectory() as temporary:
         evidence = Path(temporary) / "evidence"
-        report = scale.capture(binary.resolve(), root, evidence, [1, 8], 1, 2)
+        sizes = [records] if records is not None else [1, 8]
+        # Print each step as it ends, so a CTest timeout still shows where the time went.
+        report = scale.capture(binary.resolve(), root, evidence, sizes, 1, 2,
+                               lambda step, seconds: print(f"{step}: {seconds:.2f}s", flush=True))
         case = unittest.TestCase()
         case.assertEqual(json.loads((evidence / "report.json").read_text(encoding="utf-8")), report)
-        case.assertEqual(len(report["summaries"]), 2 * (len(scale.SCHEDULER) + len(scale.SAVES)))
-        for records in (1, 8):
+        case.assertEqual(len(report["summaries"]), len(sizes) * (len(scale.SCHEDULER) + len(scale.SAVES)))
+        for records in sizes:
             for repeat in range(2):
                 run = json.loads((evidence / f"sample-{records}-{repeat}.json").read_text(encoding="utf-8"))
                 scale.validate_sample(run["sample"], records, 1)
                 case.assertEqual(run["identity"], report["identity"])
                 case.assertTrue((evidence / f"fixture-{records}-{repeat}").is_dir())
+        cleanup = time.monotonic()
+    print(f"cleanup: {time.monotonic() - cleanup:.2f}s", flush=True)
 
 
 if __name__ == "__main__":
     if "--binary" in sys.argv[1:]:
         parser = argparse.ArgumentParser(description=benchmark_capture.__doc__)
         parser.add_argument("--binary", type=Path, required=True)
-        benchmark_capture(parser.parse_args().binary)
+        parser.add_argument("--records", type=int, choices=(1, 8))
+        options = parser.parse_args()
+        benchmark_capture(options.binary, options.records)
     else:
         unittest.main()

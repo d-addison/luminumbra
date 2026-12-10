@@ -15,7 +15,26 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = Path(__file__).with_name("release_cut.py")
+SCRIPT = Path(__file__).resolve().with_name("release_cut.py")
+sys.path.insert(0, str(ROOT / "tools" / "ci"))
+import ci_shell  # noqa: E402
+
+# On Windows a bare bash resolves to the System32 WSL shim before Git Bash on PATH. Under the
+# runner's service account it has no distribution and exits 1 without running the step.
+BASH = ci_shell.bash_executable()
+
+
+def stub_path_header(directory):
+    """Shell lines that put the stub directory first on PATH inside the step script.
+
+    Git for Windows' launcher prepends its own /mingw64/bin and /usr/bin to PATH, so the real git
+    would win over a stub placed on PATH from Python; prepending inside the script keeps it first.
+    """
+    if sys.platform == "win32":
+        return f'export PATH="$(cygpath -u \'{directory.as_posix()}\'):$PATH"\n'
+    return f'export PATH=\'{directory.as_posix()}\':"$PATH"\n'
+
+
 SPEC = importlib.util.spec_from_file_location("release_cut", SCRIPT)
 cut = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cut)
@@ -1419,7 +1438,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_decision_is_read_only_and_trusted(self):
         jobs = job_blocks(self.workflow)
-        self.assertEqual(set(jobs), {"decide", "resume-state", "resume", "cut", "promote", "publish"})
+        self.assertEqual(set(jobs), {"dry-run-credentials", "decide", "resume-state", "resume", "cut", "promote", "publish"})
         decision = jobs["decide"]
         permissions = decision.split("    permissions:\n", 1)[1].split("    outputs:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)),
@@ -1737,6 +1756,12 @@ esac
                 executable = commands / name
                 executable.write_bytes(stub.encode("utf-8"))
                 executable.chmod(0o755)
+            # The steps run python3, which a Windows Python install does not provide: use this interpreter.
+            # The shim drops the variables its own Bash exports, so env -i still reaches the helper scrubbed.
+            python3 = commands / "python3"
+            python3.write_bytes(('#!/usr/bin/env bash\n'
+                                 f'exec env -u PWD -u SHLVL "{Path(sys.executable).as_posix()}" "$@"\n').encode("utf-8"))
+            python3.chmod(0o755)
             calls, output, summary = (root / name for name in ("calls", "output", "summary"))
             for path in (calls, output, summary):
                 path.touch()
@@ -1760,8 +1785,8 @@ esac
             else:
                 shell = job_blocks(self.workflow)[job].split("        run: |\n", 1)[1]
                 script = root / "step.sh"
-                script.write_bytes(textwrap.dedent(shell).encode("utf-8"))
-                result = subprocess.run(["bash", "--noprofile", "--norc", script.as_posix()], cwd=root, env=env,
+                script.write_bytes((stub_path_header(commands) + textwrap.dedent(shell)).encode("utf-8"))
+                result = subprocess.run([BASH, "--noprofile", "--norc", script.as_posix()], cwd=root, env=env,
                                         capture_output=True, text=True, check=False, timeout=15)
             argv = [line.rstrip("\t").split("\t") for line in calls.read_text(encoding="utf-8").splitlines()]
             return result, argv, output.read_text(encoding="utf-8"), summary.read_text(encoding="utf-8")
@@ -1798,11 +1823,12 @@ esac
             step_output.touch()
             step_env["GITHUB_OUTPUT"] = step_output.as_posix()
             script = root / f"{step_id}.sh"
-            script.write_bytes(("PHASE=cut\n" + textwrap.dedent(part.split("        run: |\n", 1)[1])).encode("utf-8"))
-            result = subprocess.run(["bash", "--noprofile", "--norc", script.as_posix()], cwd=root, env=step_env,
+            script.write_bytes((stub_path_header(root / "commands") + "PHASE=cut\n"
+                                + textwrap.dedent(part.split("        run: |\n", 1)[1])).encode("utf-8"))
+            result = subprocess.run([BASH, "--noprofile", "--norc", script.as_posix()], cwd=root, env=step_env,
                                     capture_output=True, text=True, check=False, timeout=15)
             stderr += result.stderr
-            fields = dict(line.split("=", 1) for line in step_output.read_text().splitlines() if "=" in line)
+            fields = dict(line.split("=", 1) for line in step_output.read_text(encoding="utf-8").splitlines() if "=" in line)
             if step_id == "state":
                 state_output = fields
             elif step_id == "build":
@@ -1868,9 +1894,13 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         seen = [line[len("ENV:"):].split(",") for line in result.stderr.splitlines() if line.startswith("ENV:")]
         self.assertEqual(len(seen), 2, result.stderr)
+        allowed = {"PATH", "LC_CTYPE"}
+        if sys.platform == "win32":
+            # The MSYS runtime adds these whenever it starts a native program; none carries a secret.
+            allowed |= {"MSYSTEM", "SYSTEMROOT", "WINDIR"}
         for names in seen:
             self.assertIn("PATH", names)
-            self.assertLessEqual(set(names), {"PATH", "LC_CTYPE"}, names)
+            self.assertLessEqual(set(names), allowed, names)
         for secret in ("secret-pr", "secret-key", "secret-gh"):
             self.assertNotIn(secret, result.stderr)
 
@@ -1999,7 +2029,7 @@ esac
             """) + textwrap.dedent(loop) + "echo ALLOWED\n"
         env = {"PATH": os.environ["PATH"], "GITHUB_STEP_SUMMARY": os.devnull}
         env.update({f"{key.upper()}_CONCLUSION": value for key, value in conclusions.items()})
-        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        return subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True)
 
     def test_publish_requires_source_both_binary_packages_and_upload_to_succeed(self):
         publish = job_blocks(self.workflow)["publish"]

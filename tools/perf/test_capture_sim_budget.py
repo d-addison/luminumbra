@@ -7,6 +7,7 @@ import copy
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -45,6 +46,22 @@ def artifact() -> dict:
 
 
 class SimBudgetCaptureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # This shipping document is read-only in these synthetic artifact cases.
+        cls.shipping_gates = capture.shipping_simulation_gates()
+
+    def setUp(self):
+        # Keep the loader contracts live, including their deliberately changed
+        # document. Other cases test validation against the same shipping gates.
+        if self._testMethodName in (
+                "test_artifact_reports_every_shipping_gate_and_all_on_passes",
+                "test_new_shipping_gate_is_automatically_required"):
+            return
+        gates = mock.patch.object(capture, "shipping_simulation_gates", return_value=self.shipping_gates)
+        gates.start()
+        self.addCleanup(gates.stop)
+
     def test_invalid_selected_preset_refuses_before_launch_or_evidence(self):
         for preset in capture.PRESETS:
             for invalid in (None, b'{', b'{"schema_rev":6,"schema_rev":7}', b'[]',
@@ -55,7 +72,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                     presets = root / "worlds/atlas/presets"
                     presets.mkdir(parents=True)
                     for name in capture.PRESETS:
-                        (presets / f"{name}.json").write_text('{}')
+                        (presets / f"{name}.json").write_text('{}', encoding="utf-8")
                     path = presets / f"{preset}.json"
                     if invalid is None:
                         path.unlink()
@@ -86,7 +103,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
             evidence = root / "evidence"
             for reference in ROOTED_REFERENCES + ESCAPING_REFERENCES:
                 (presets / "default.json").write_text(json.dumps({
-                    "generation_params": {"biomes": {"table": reference}}}))
+                    "generation_params": {"biomes": {"table": reference}}}), encoding="utf-8")
                 with self.subTest(reference=reference), \
                         mock.patch.object(capture, "__file__", str(root / "tools/perf/capture_sim_budget.py")), \
                         mock.patch("sys.argv", ["capture_sim_budget.py", "--binary", str(binary),
@@ -293,11 +310,11 @@ class SimBudgetCaptureTests(unittest.TestCase):
                 pool = common / "structures/cairn"
                 pool.mkdir(parents=True)
                 (common / "systems.json").write_bytes(systems)
-                (pool / "cairn.json").write_text('{"weight":1}')
+                (pool / "cairn.json").write_text('{"weight":1}', encoding="utf-8")
                 presets = root / "worlds/atlas/presets"
                 presets.mkdir(parents=True)
                 for preset in capture.PRESETS:
-                    (presets / f"{preset}.json").write_text("{}")
+                    (presets / f"{preset}.json").write_text("{}", encoding="utf-8")
                 binary = root / "synthetic-server"
                 binary.write_bytes(b"synthetic server; never executed")
                 evidence = root / "evidence"
@@ -310,7 +327,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                     def run(argv, **kwargs):
                         self.assertEqual(kwargs["cwd"], root)
                         current = dict(sample, preset=argv[argv.index("--preset") + 1])
-                        Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current))
+                        Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current), encoding="utf-8")
 
                     # The executable result is synthetic; input traversal and
                     # pre/post-capture identities run on the real filesystem.
@@ -321,7 +338,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                             mock.patch.object(capture.subprocess, "run", side_effect=run), \
                             contextlib.redirect_stdout(io.StringIO()):
                         self.assertEqual(capture.main(), 0)
-                    manifest = json.loads((evidence / "capture.json").read_text())
+                    manifest = json.loads((evidence / "capture.json").read_text(encoding="utf-8"))
                     self.assertEqual(manifest["fixture_hash"], capture.capture_fixture_hash(root))
                     self.assertEqual(manifest["preset_hash"], fixture_hash(presets, reference_root=root / "data"))
                     self.assertEqual([entry["preset"] for entry in manifest["runs"]], list(capture.PRESETS))
@@ -342,14 +359,14 @@ class SimBudgetCaptureTests(unittest.TestCase):
                 base, head = comparison_tests.ComparisonFixtureTest.comparison_checkouts(parent)
                 pool = base / "data/common/structures/cairn"
                 pool.mkdir(parents=True)
-                (pool / "cairn.json").write_text('{"weight":1}')
+                (pool / "cairn.json").write_text('{"weight":1}', encoding="utf-8")
                 placement = pool / "placement.json"
                 if dangling:
                     directory_link(placement, pool / "missing.json")
                 try:
                     receipt = parent / "preparation.json"
                     comparison.prepare(base, head, receipt)
-                    records = json.loads(receipt.read_text())["runs"]
+                    records = json.loads(receipt.read_text(encoding="utf-8"))["runs"]
                     # Only process execution is synthetic. The preparation,
                     # copied files, hashes, manifest and validators are real.
                     sample = artifact()
@@ -365,7 +382,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                             self.assertEqual(kwargs["cwd"], root)
                             self.assertEqual(argv[argv.index("--root") + 1], str(root))
                             current = dict(sample, preset=argv[argv.index("--preset") + 1])
-                            Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current))
+                            Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current), encoding="utf-8")
                             commands.append(argv)
 
                         with mock.patch.object(capture, "__file__", str(root / "tools/perf/capture_sim_budget.py")), \
@@ -375,7 +392,7 @@ class SimBudgetCaptureTests(unittest.TestCase):
                                 mock.patch.object(capture.subprocess, "run", side_effect=run), \
                                 contextlib.redirect_stdout(io.StringIO()):
                             self.assertEqual(capture.main(), 0)
-                        manifest = json.loads((evidence / "capture.json").read_text())
+                        manifest = json.loads((evidence / "capture.json").read_text(encoding="utf-8"))
                         self.assertEqual(manifest["fixture_hash"],
                                          comparison.identity(root))
                         self.assertEqual(manifest["preset_hash"],
@@ -403,8 +420,8 @@ class SimBudgetCaptureTests(unittest.TestCase):
                 presets = root / "worlds/atlas/presets"
                 presets.mkdir(parents=True)
                 for preset in capture.PRESETS:
-                    (presets / f"{preset}.json").write_text("{}")
-                (root / changed).write_text('{}')
+                    (presets / f"{preset}.json").write_text("{}", encoding="utf-8")
+                (root / changed).write_text('{}', encoding="utf-8")
                 binary = root / "server"
                 binary.write_bytes(b"synthetic server")
                 evidence = root / "evidence"
@@ -412,10 +429,10 @@ class SimBudgetCaptureTests(unittest.TestCase):
 
                 def run(argv, **kwargs):
                     current = dict(data, preset=argv[argv.index("--preset") + 1])
-                    Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current))
+                    Path(argv[argv.index("--artifact") + 1]).write_text(json.dumps(current), encoding="utf-8")
                     runs.append(current["preset"])
                     if len(runs) == 2:
-                        (root / changed).write_text('{"changed":1}')
+                        (root / changed).write_text('{"changed":1}', encoding="utf-8")
 
                 with mock.patch.object(capture, "__file__", str(root / "tools/perf/capture_sim_budget.py")), \
                         mock.patch("sys.argv", ["capture_sim_budget.py", "--binary", str(binary),
@@ -449,6 +466,17 @@ class SimBudgetCaptureTests(unittest.TestCase):
 
 
 class SimBudgetNeutralityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.shipping_gates = capture.shipping_simulation_gates()
+
+    def setUp(self):
+        # Like the artifact suite, this matrix never changes the shipping file.
+        gates = mock.patch.object(capture, "shipping_simulation_gates", return_value=self.shipping_gates)
+        gates.start()
+        self.addCleanup(gates.stop)
+        self.launch_envs = []
+
     def capture_run(self, evidence, *, enabled=True, mutate=None, fixture_changed=False):
         binary = evidence.parent / "server"
         binary.write_bytes(b"synthetic server; never executed")
@@ -459,6 +487,7 @@ class SimBudgetNeutralityTests(unittest.TestCase):
             self.assertIs(kwargs["check"], True)
             self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
             commands.append(argv)
+            self.launch_envs.append(kwargs.get("env"))
             kwargs["stdout"].write(b"synthetic diagnostic\n")
             data = artifact()
             data["preset"] = argv[argv.index("--preset") + 1]
@@ -488,6 +517,27 @@ class SimBudgetNeutralityTests(unittest.TestCase):
             except SystemExit as exc:
                 code = exc.code
         return code, commands, error.getvalue()
+
+    def test_server_crash_reports_stay_out_of_checkout_and_evidence(self):
+        # Each server start writes a crash-<pid>.txt header even on a clean run. Under the
+        # default logs/crash, relative to the checkout working directory, qualification
+        # refused the checkout as dirty; inside the capture directory it is an unexpected entry.
+        root = Path(capture.__file__).resolve().parents[2]
+        for enabled, inherited in ((False, None), (True, str(root / "logs" / "crash"))):
+            with self.subTest(enabled=enabled, inherited=inherited), tempfile.TemporaryDirectory() as temp, \
+                    mock.patch.dict(os.environ, {"LUMINUMBRA_CRASH_DIR": inherited} if inherited else {}):
+                evidence = Path(temp).resolve() / "evidence"
+                self.launch_envs = []
+                code, commands, error = self.capture_run(evidence, enabled=enabled)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(len(self.launch_envs), len(commands))
+                for env in self.launch_envs:
+                    self.assertIsNotNone(env, "server launched with the default crash directory")
+                    crash = Path(env["LUMINUMBRA_CRASH_DIR"])
+                    self.assertEqual(crash, evidence.parent / "evidence-crash")
+                    self.assertFalse(crash.is_relative_to(root))
+                    self.assertFalse(crash.is_relative_to(evidence))
+                    self.assertEqual(env.get("PATH"), os.environ.get("PATH"))
 
     def test_neutrality_changes_only_telemetry_and_output_arguments(self):
         import sim_budget_io
@@ -527,6 +577,15 @@ class SimBudgetNeutralityTests(unittest.TestCase):
                         self.assertEqual(path.with_suffix(".log").read_bytes(), b"synthetic diagnostic\n")
 
     def test_neutrality_rejects_hash_or_gate_mismatch(self):
+        self.assert_neutrality_mismatch(0, 7)
+
+    def test_neutrality_rejects_invalid_smoke_identity(self):
+        self.assert_neutrality_mismatch(7, 13)
+
+    def test_neutrality_rejects_invalid_run_matrix(self):
+        self.assert_neutrality_mismatch(13, 20)
+
+    def assert_neutrality_mismatch(self, start, end):
         mutations = (
             {"world_hash": "fedcba9876543210"},
             {"world_hash_replay": "fedcba9876543210"},
@@ -542,7 +601,8 @@ class SimBudgetNeutralityTests(unittest.TestCase):
                 [{"ticks_executed": 1}, {"ticks_executed": 2}],
                 [{"ticks_executed": 2}, {"ticks_executed": True}]))
         )
-        for changes in mutations:
+        self.assertEqual(len(mutations), 20)
+        for changes in mutations[start:end]:
             with self.subTest(changes=changes), tempfile.TemporaryDirectory() as temp:
                 def mutate(data, argv):
                     if "--sim-budget" not in argv:
@@ -570,8 +630,14 @@ class SimBudgetNeutralityTests(unittest.TestCase):
                 self.assertFalse((evidence / "capture.json").exists())
 
     def test_failed_neutrality_does_not_publish_success_manifest(self):
-        for failure in ("launch", "missing", "partial", "non-object", "unreadable", "incomplete-trace",
-                        "invalid-trace", "invalid-gate-type", "fixture-change", "inside-checkout"):
+        self.assert_failed_neutrality(("launch", "missing", "partial", "non-object", "unreadable"))
+
+    def test_invalid_neutrality_does_not_publish_success_manifest(self):
+        self.assert_failed_neutrality(("incomplete-trace", "invalid-trace", "invalid-gate-type",
+                                       "fixture-change", "inside-checkout"))
+
+    def assert_failed_neutrality(self, failures):
+        for failure in failures:
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
                 evidence = Path(temp).resolve() / "evidence"
 

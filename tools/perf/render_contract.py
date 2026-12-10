@@ -486,6 +486,42 @@ def validate_far_budget(data, required=False):
         raise ValueError('cold far budget fill is incomplete or timed out')
 
 
+GPU_TIMER_UNAVAILABLE_REASONS = frozenset((
+    'unsupported_or_unresolved', 'invalid_counter_width', 'timestamp_out_of_width',
+    'zero_pair', 'equal_pair_without_advancing_frame', 'reversed_pair',
+    'accumulated_non_finite', 'repeated_endpoint', 'missing_endpoint',
+))
+
+
+def validate_gpu_timer_diagnostics(row, pass_names):
+    # At most the fixed 21-pass inventory plus the enclosing frame; older captures omit it.
+    unavailable = {}
+    if row['gpu_frame_ms'] is None:
+        unavailable['frame'] = 'unsupported_or_unresolved'
+    timers = row['passes']
+    if (not isinstance(timers, dict) or len(timers) != len(pass_names) or
+            set(timers) != set(pass_names)):
+        raise ValueError('incomplete pass timer coverage')
+    for name in pass_names:
+        timer = timers[name]
+        if not isinstance(timer, dict):
+            raise ValueError('invalid pass timer status')
+        if timer.get('issued') is True and timer.get('ms') is None:
+            unavailable[name] = 'unsupported_or_unresolved'
+    if 'gpu_timer_unavailable' in row:
+        diagnostics = row['gpu_timer_unavailable']
+        if (not isinstance(diagnostics, dict) or len(diagnostics) > len(pass_names) + 1 or
+                set(diagnostics) != set(unavailable) or
+                any(not isinstance(reason, str) or reason not in GPU_TIMER_UNAVAILABLE_REASONS
+                    for reason in diagnostics.values())):
+            raise ValueError('invalid GPU timer diagnostic coverage or rule')
+        unavailable = diagnostics
+    if row['gpu_pass_sum_ms'] is None or unavailable:
+        details = ', '.join(name + '=' + unavailable[name] for name in sorted(unavailable))
+        raise ValueError(f'gpu_pass_sum_ms: unavailable; frame {row["frame"]} GPU timers: '
+                         + (details or 'pass_sum=unresolved'))
+
+
 def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=None, workload=None,
              ladder_baseline=False, far_budget=False):
     if data.get('schema') not in SCHEMAS:
@@ -536,6 +572,7 @@ def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=Non
         frame = warmup + index
         if type(row['frame']) is not int or type(row['gpu_frame']) is not int or row['frame'] != frame or row['gpu_frame'] != frame:
             raise ValueError('GPU result is not tagged with its originating frame')
+        validate_gpu_timer_diagnostics(row, pass_names)
         for metric in METRICS:
             number(row[metric], metric)
         if row['gpu_frame_ms'] + GPU_EPSILON_MS < row['gpu_pass_sum_ms']:

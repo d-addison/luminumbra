@@ -253,10 +253,13 @@ def git(source: Path, *args: str, input_bytes: bytes | None = None,
     # pipe for a moment after the owned process exits, which the retained-output
     # check below refuses. Disabling auto maintenance and auto gc keeps every
     # descendant foreground, so the pipe closes exactly when Git exits.
+    # core.longpaths: a build root's stage pack path can reach Windows MAX_PATH
+    # (260 characters under a hosted runner's temp directory); without it Git
+    # for Windows cannot open the pack and reports the pinned commit missing.
     argv = [str(Path(executable).resolve()), "-c", "core.autocrlf=false", "-c", "core.safecrlf=false",
             "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
             "-c", "protocol.file.allow=never", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
-            "-C", str(source), *args]
+            "-c", "core.longpaths=true", "-C", str(source), *args]
     return run_command(source, argv, environment, input_bytes, cancellation=cancellation)
 
 
@@ -753,19 +756,24 @@ def verify_git(source: Path, spec: Specification) -> None:
                "logallrefupdates": {"true"}, "ignorecase": {"true", "false"}, "symlinks": {"true", "false"}}
     require(all(k in allowed and v.lower() in allowed[k] for k, v in config["core"].items()), "unsafe local Git configuration")
     require(read_file(admin / "HEAD", 128) == (REVISION + "\n").encode(), "HEAD is not the detached pin")
-    require(git(source, "rev-parse", "HEAD").strip().decode() == REVISION, "wrong Git revision")
     # An empty path selects the root tree without brace metacharacters.
-    require(git(source, "rev-parse", "HEAD:").strip().decode() == spec.data["tree"], "wrong Git tree")
+    # Resolve both identities in one process; neither query mutates the index.
+    identities = git(source, "rev-parse", "HEAD", "HEAD:").splitlines()
+    require(len(identities) == 2 and identities[0] == REVISION.encode(), "wrong Git revision")
+    require(identities[1] == spec.data["tree"].encode(), "wrong Git tree")
     expected = {name: (e["mode"], e["blob"]) for name, e in spec.files.items()}
     index = {}
-    for row in git(source, "ls-files", "--stage", "-z").split(b"\0")[:-1]:
+    # -v includes the state tag alongside --stage, retaining both checks with
+    # one bounded output and one owned process on POSIX and Windows.
+    for row in git(source, "ls-files", "--stage", "-v", "-z").split(b"\0")[:-1]:
+        require(row.startswith(b"H "), "hidden index state")
+        row = row[2:]
         metadata, name = row.split(b"\t", 1)
         mode, blob, stage = metadata.decode().split()
         require(stage == "0" and name.decode() not in index, "mixed Git index")
         index[name.decode()] = (mode, blob)
     require(index == expected, "Git index differs from pinned manifest")
-    flags = git(source, "ls-files", "-v", "-z").split(b"\0")[:-1]
-    require(len(flags) == FILE_COUNT and all(r.startswith(b"H ") for r in flags), "hidden index state")
+    require(len(index) == FILE_COUNT, "hidden index state")
     tree = {}
     for row in git(source, "ls-tree", "-rz", REVISION).split(b"\0")[:-1]:
         metadata, name = row.split(b"\t", 1)

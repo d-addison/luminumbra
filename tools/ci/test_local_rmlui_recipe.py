@@ -30,16 +30,31 @@ class LocalSourceRecipe(unittest.TestCase):
     def test_documented_local_recipe_requires_both_owned_disconnected_sources(self):
         self.exercise_recipe(phase="enrollment")
 
+    def test_documented_local_recipe_provisions_both_owned_sources(self):
+        self.exercise_recipe(phase="provision")
+
     def test_worker_configures_both_owned_disconnected_sources(self):
         self.exercise_recipe(phase="configure")
 
     def test_worker_refuses_invalid_gcc_receipts(self):
-        self.exercise_recipe(phase="gcc_receipts")
+        self.exercise_recipe(phase="gcc_receipts", invalid_receipt="missing")
 
     def test_worker_refuses_invalid_tidy_receipts(self):
-        self.exercise_recipe(phase="tidy_receipts")
+        self.exercise_recipe(phase="tidy_receipts", invalid_receipt="missing")
 
-    def exercise_recipe(self, failure=None, phase="configure"):
+    def test_worker_refuses_partial_gcc_receipts(self):
+        self.exercise_recipe(phase="gcc_receipts", invalid_receipt="partial")
+
+    def test_worker_refuses_mismatched_gcc_receipts(self):
+        self.exercise_recipe(phase="gcc_receipts", invalid_receipt="fields")
+
+    def test_worker_refuses_partial_tidy_receipts(self):
+        self.exercise_recipe(phase="tidy_receipts", invalid_receipt="partial")
+
+    def test_worker_refuses_mismatched_tidy_receipts(self):
+        self.exercise_recipe(phase="tidy_receipts", invalid_receipt="fields")
+
+    def exercise_recipe(self, failure=None, phase="configure", invalid_receipt=None):
         docs = (ROOT / "docs/ci/local-checks.md").read_text(encoding="utf-8")
         owner_section, worker_section = docs.split("## Worker recipe\n", 1)
         owner = owner_section.split("```bash\n")[-1].split("\n```", 1)[0]
@@ -206,19 +221,33 @@ cmake() { "$FIXTURE_PYTHON" -I -B boundary.py configure "$@"; }
                 first.root.rmdir()
                 self.assertNotEqual(run(worker_boundary).returncode, 0)
                 return
-            result = run(owner)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            if phase == "provision":
+                result = run(owner)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = [json.loads(line) for line in (directory / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([call[0] for call in calls], ["download", "download"])
+                return
+            # Owner provisioning has its own exhaustive recipe entry. Worker
+            # cases need only two ready inputs: publish through the real boundary
+            # once each, without rerunning the owner's verification subprocesses.
+            for workspace in (first, second):
+                workspace.initialize()
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "boundary.py", "download", "--root", str(workspace.root)],
+                    cwd=directory, env=environment, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             if phase.endswith("_receipts"):
                 workspace = first if phase == "gcc_receipts" else second
                 workspace.verify()
                 receipt = workspace.receipt.read_bytes()
-                for invalid in (None, b"partial", M.encoded({})):
-                    workspace.receipt.unlink()
-                    if invalid is not None:
-                        workspace.receipt.write_bytes(invalid)
-                    result = run(worker_boundary)
-                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                    workspace.receipt.write_bytes(receipt)
+                # Each registered entry owns exactly one receipt mutation.
+                invalid = {"missing": None, "partial": b"partial", "fields": M.encoded({})}[invalid_receipt]
+                workspace.receipt.unlink()
+                if invalid is not None:
+                    workspace.receipt.write_bytes(invalid)
+                result = run(worker_boundary)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                workspace.receipt.write_bytes(receipt)
                 return
             result = run(worker_boundary)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -232,6 +261,19 @@ cmake() { "$FIXTURE_PYTHON" -I -B boundary.py configure "$@"; }
         finally:
             borrowed.restore(first.stage, first.source)
             remove_source_fixture(directory, identity, (first.source, first.stage, second.source, second.stage))
+
+
+class RecipePartitions(unittest.TestCase):
+    def test_worker_receipt_states_are_exhaustive_and_disjoint(self):
+        with mock.patch.object(LocalSourceRecipe, "exercise_recipe") as exercise:
+            for name in unittest.defaultTestLoader.getTestCaseNames(LocalSourceRecipe):
+                if name.startswith("test_worker_refuses_"):
+                    case = LocalSourceRecipe(name)
+                    getattr(case, name)()
+        self.assertCountEqual([(call.kwargs["phase"], call.kwargs["invalid_receipt"])
+                               for call in exercise.call_args_list],
+                              [(phase, state) for phase in ("gcc_receipts", "tidy_receipts")
+                               for state in ("missing", "partial", "fields")])
 
 class LocalRecipeRecovery(unittest.TestCase):
     setUpClass = classmethod(source.SourceFiles.setUpClass.__func__)

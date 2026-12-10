@@ -1564,8 +1564,10 @@ class ProcessRunnerTests(MatrixTestBase):
         self.assertFalse(list(self.tmp.glob('*.tmp')))
 
     def test_success_retains_capture_and_records_timeout(self):
-        command = self.script('import sys\nfrom pathlib import Path\n'
-                              'Path(sys.argv[1]).write_text("{}")\n')
+        command = self.script("""import sys
+from pathlib import Path
+Path(sys.argv[1]).write_text("{}", encoding="utf-8")
+""")
         result, errors = self.run_case(command, timeout_seconds=60)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(errors, [])
@@ -1731,8 +1733,10 @@ class ProcessRunnerTests(MatrixTestBase):
         self.assertEqual(receipt['capture_sha256'], runner.file_sha256(self.retained))
         self.assert_output_locks_released()
         # Normal repeated invocations still replace the current evidence.
-        self.run_case(self.script('from pathlib import Path\nimport sys\n'
-                                  'Path(sys.argv[1]).write_text("{}")\n'))
+        self.run_case(self.script("""from pathlib import Path
+import sys
+Path(sys.argv[1]).write_text("{}", encoding="utf-8")
+"""))
         self.assertEqual(self.retained.read_bytes(), b'{}')
 
     def test_each_shared_output_is_locked_before_spawn_and_aliases_agree(self):
@@ -2488,8 +2492,10 @@ class ProcessRunnerTests(MatrixTestBase):
         self.assertEqual(len(list(self.tmp.glob('*.lock'))), 4)
         self.assertFalse(any(path.exists() for path in outputs))
         result, errors = self.run_case(self.script(
-            'from pathlib import Path\nimport sys\n'
-            'Path(sys.argv[1]).write_text("{}")\n'))
+            """from pathlib import Path
+import sys
+Path(sys.argv[1]).write_text("{}", encoding="utf-8")
+"""))
         self.assertEqual(result.returncode, 0)
         self.assertEqual(errors, [])
         self.assertEqual(self.read_receipt()['outcome'], 'returned')
@@ -2538,8 +2544,10 @@ class ProcessRunnerTests(MatrixTestBase):
 
     def test_capture_allocation_failure_publishes_current_failure_receipt(self):
         self.seed_old_evidence()
-        command = self.script('from pathlib import Path\nimport sys\n'
-                              'Path(sys.argv[1]).write_text("{}")\n')
+        command = self.script("""from pathlib import Path
+import sys
+Path(sys.argv[1]).write_text("{}", encoding="utf-8")
+""")
         allocate = runner.tempfile.NamedTemporaryFile
         error = OSError('fixture capture allocation refused')
 
@@ -2713,8 +2721,11 @@ class ProcessRunnerTests(MatrixTestBase):
         self.assert_output_locks_released()
 
     def test_nonzero_exit_code_recorded(self):
-        command = self.script('import sys\nfrom pathlib import Path\n'
-                              'Path(sys.argv[1]).write_text("{}")\nsys.exit(3)\n')
+        command = self.script("""import sys
+from pathlib import Path
+Path(sys.argv[1]).write_text("{}", encoding="utf-8")
+sys.exit(3)
+""")
         result, _ = self.run_case(command)
         self.assertEqual(result.returncode, 3)
         receipt = self.read_receipt()

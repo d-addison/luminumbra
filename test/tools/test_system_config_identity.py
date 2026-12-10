@@ -22,7 +22,7 @@ def canonical_bytes(document, *, finite_hydrology=True, rain_scale_mm=25,
                     region_reduced_shift=1, authority_rules_revision=None, calendar=None,
                     regional_cadence=True):
     if authority_rules_revision is None:
-        authority_rules_revision = 13
+        authority_rules_revision = 14
     result = bytearray(b"system-config:v3:" if authority_rules_revision == 3 else b"system-config:v4:")
     for key_id, key in enumerate(SCHEMA["keys"]):
         if key["section"] != "sim" and key["enum"] != "RenderCircadian":
@@ -115,7 +115,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                     document.setdefault("sim", {}).setdefault("active_regions", {})[
                         "enabled"] = regions
                     expected.extend(identity(document, authority_rules_revision=revision)
-                                    for revision in (3, 13))
+                                    for revision in (3, 14))
                 self.assertEqual(re.findall(r'"([0-9a-f]{16})"', literals), expected)
 
     def test_cpp_frozen_session_vectors_match_independent_encoding(self):
@@ -129,7 +129,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                             {"region_work_limit": (1 << 64) - 2},
                             {"region_hold_ticks": 31}, {"region_reduced_shift": 2}):
                 expected.extend(identity(document, authority_rules_revision=revision, **options)
-                                for revision in (3, 13))
+                                for revision in (3, 14))
         self.assertEqual(re.findall(r'"([0-9a-f]{16})"', table), expected)
 
     def test_literal_ctest_names_are_unique_in_each_registration_directory(self):
@@ -223,15 +223,20 @@ class SystemConfigIdentityTest(unittest.TestCase):
 
     def test_authority_rules_revision_is_bound(self):
         self.assertEqual(len(canonical_bytes(SHIPPED, authority_rules_revision=3)), 297)
-        self.assertEqual(canonical_bytes(SHIPPED)[297:301], struct.pack("<I", 13))
+        self.assertEqual(canonical_bytes(SHIPPED)[297:301], struct.pack("<I", 14))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=1))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=2))
         header = (ROOT / "src/luminumbra_common/core/SystemConfig.h").read_text(encoding="utf-8")
-        self.assertIn("kAuthorityRulesRevision = 13;", header)
+        self.assertIn("kAuthorityRulesRevision = 14;", header)
         self.assertIn("kWaterScheduleEnvelopeAuthorityRulesRevision = 13;", header)
         self.assertEqual(identity(SHIPPED, authority_rules_revision=12), "8f3c209a22e1ba6c")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertEqual(identity(disabled, authority_rules_revision=12), "52219fa3a23b5b01")
+        for document, previous in ((SHIPPED, "d927d41f80a63381"),
+                                   (disabled, "f3262c50214c5f40")):
+            with self.subTest(previous=previous):
+                self.assertEqual(identity(document, authority_rules_revision=13), previous)
+                self.assertNotEqual(identity(document), previous)
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=5))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=6))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=7))
@@ -263,14 +268,14 @@ class SystemConfigIdentityTest(unittest.TestCase):
                                     canonical_bytes(config, authority_rules_revision=8))
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertNotEqual(identity(disabled), "bafe22eabc5fc385")
-        self.assertEqual(canonical_bytes(disabled)[297:301], struct.pack("<I", 13))
+        self.assertEqual(canonical_bytes(disabled)[297:301], struct.pack("<I", 14))
 
     def test_regional_cadence_authority_identity(self):
         source = (ROOT / "src/luminumbra_common/core/SystemConfig.cpp").read_text(encoding="utf-8")
         self.assertRegex(source, r'if \(revision >= kRegionalActivationAuthorityRulesRevision &&\s*'
                          r'enabled\[static_cast<std::size_t>\(SysKey::SimActiveRegions\)\]\) \{')
         self.assertIn('std::string("regional-cadence:v1:")', source)
-        self.assertEqual(identity(SHIPPED), "d927d41f80a63381")
+        self.assertEqual(identity(SHIPPED), "458db7209241a996")
         for name, config in applied_setting_variants():
             with self.subTest(setting=name):
                 for regions in (False, True):
@@ -287,7 +292,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(SHIPPED, authority_rules_revision=5), "35e233a89e8c87b1")
         self.assertEqual(identity(historical, authority_rules_revision=3), '74f285c5fa387d66')
         self.assertEqual(identity(historical, authority_rules_revision=5), "a73bf062e167d55c")
-        self.assertEqual(identity(historical), "c3697009a198a564")
+        self.assertEqual(identity(historical), "2171ad2c13d77cf3")
         self.assertEqual(canonical_bytes(SHIPPED, authority_rules_revision=3)[17:],
                          canonical_bytes(SHIPPED, authority_rules_revision=5)[17:297])
         source = (ROOT / "src/luminumbra_common/core/SystemConfig.cpp").read_text(encoding="utf-8")
@@ -361,6 +366,17 @@ class SystemConfigIdentityTest(unittest.TestCase):
         changed = copy.deepcopy(disabled)
         changed["sim"]["ecology"]["params"] = {"herd_weight": 0.9}
         self.assertEqual(identity(disabled), identity(changed))
+
+
+    def test_terrain_goldens_share_one_value_across_toolchains(self):
+        # Authority revision 14 made MSVC terrain arithmetic match GCC/Clang. A
+        # per-toolchain golden let the stale MSVC values keep failing on Windows
+        # after that fix, and would let one toolchain drift unnoticed.
+        pattern = re.compile(rb"\bToolchain\w*Hash\b|#if(?:def)?\s+_MSC_VER\b[^#]*?\breturn\s+msvc\b")
+        offenders = [path.relative_to(ROOT).as_posix()
+                     for path in sorted((ROOT / "test").rglob("*"))
+                     if path.suffix in {".cpp", ".h", ".hpp"} and pattern.search(path.read_bytes())]
+        self.assertEqual(offenders, [], "terrain and mesh goldens must be one value for every toolchain")
 
 
 if __name__ == "__main__":

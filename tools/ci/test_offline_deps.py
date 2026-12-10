@@ -206,12 +206,12 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.root = self.base / "clone with spaces"
         (self.root / "vendor").mkdir(parents=True)
         self.vendor = self.root / "vendor/CMakeLists.txt"
-        self.vendor.write_text('FetchContent_Declare(sample GIT_REPOSITORY https://example.org/sample.git GIT_TAG v1 GIT_SHALLOW TRUE)\n')
+        self.vendor.write_text('FetchContent_Declare(sample GIT_REPOSITORY https://example.org/sample.git GIT_TAG v1 GIT_SHALLOW TRUE)\n', encoding="utf-8")
         self.cache = self.base / "shared cache"
         self.source = self.cache / "sample"
         self.source.mkdir(parents=True)
         (self.source / ".git").mkdir()
-        (self.source / "input with spaces.h").write_text("source content\n")
+        (self.source / "input with spaces.h").write_text("source content\n", encoding="utf-8")
         self.commit = "a" * 40
         self.lock = self.root / "lock.json"
         self.write_lock()
@@ -233,7 +233,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.save_lock()
 
     def save_lock(self):
-        self.lock.write_text(json.dumps(self.data))
+        self.lock.write_text(json.dumps(self.data), encoding="utf-8")
 
     def verify(self):
         return deps.verify(self.root, self.cache, self.lock)
@@ -241,7 +241,7 @@ class OfflineDependenciesTests(unittest.TestCase):
     def test_windows_reparse_sources_metadata_and_stage_components_are_refused(self):
         nested = self.source / "nested"
         nested.mkdir()
-        (nested / "same.h").write_text("same bytes\n")
+        (nested / "same.h").write_text("same bytes\n", encoding="utf-8")
         scratch = self.root / "scratch"
         scratch.mkdir()
         self.write_lock()
@@ -270,7 +270,7 @@ class OfflineDependenciesTests(unittest.TestCase):
     def test_windows_reparse_injected_after_verification_is_refused_during_copy(self):
         nested = self.source / "nested"
         nested.mkdir()
-        (nested / "same.h").write_text("same bytes\n")
+        (nested / "same.h").write_text("same bytes\n", encoding="utf-8")
         self.write_lock()
         real_lstat, real_verify = os.lstat, deps.verify
         inject = False
@@ -294,14 +294,14 @@ class OfflineDependenciesTests(unittest.TestCase):
                 self.stage()
         self.assertFalse((self.root / "scratch/copied sources").exists())
         self.assertFalse((self.root / "scratch/initial cache.cmake").exists())
-        self.assertEqual((nested / "same.h").read_text(), "same bytes\n")
+        self.assertEqual((nested / "same.h").read_text(encoding="utf-8"), "same bytes\n")
 
     def test_real_windows_junction_to_identical_content_is_refused(self):
         if os.name != "nt":
             self.skipTest("directory junction creation requires Windows")
         nested = self.source / "nested"
         nested.mkdir()
-        (nested / "same.h").write_text("same bytes\n")
+        (nested / "same.h").write_text("same bytes\n", encoding="utf-8")
         self.write_lock()
         outside = self.base / "outside"
         nested.rename(outside)
@@ -316,7 +316,7 @@ class OfflineDependenciesTests(unittest.TestCase):
             for action in (lambda: deps.source_digest(self.source), self.verify, self.stage):
                 with self.subTest(action=action), self.assertRaisesRegex(deps.DependencyError, "reparse point"):
                     action()
-            self.assertEqual((outside / "same.h").read_text(), "same bytes\n")
+            self.assertEqual((outside / "same.h").read_text(encoding="utf-8"), "same bytes\n")
             self.assertFalse((self.root / "scratch/copied sources").exists())
         finally:
             os.rmdir(nested)
@@ -345,19 +345,19 @@ class OfflineDependenciesTests(unittest.TestCase):
                 self.stage()
         self.assertFalse((self.root / "scratch/copied sources").exists())
         self.assertFalse((self.root / "scratch/initial cache.cmake").exists())
-        self.assertEqual(source.read_text(), "source content\n")
+        self.assertEqual(source.read_text(encoding="utf-8"), "source content\n")
 
     def test_windows_reparse_cleanup_root_is_not_traversed(self):
         destination = self.base / "cleanup root"
         destination.mkdir()
         content = destination / "preserved"
-        content.write_text("preserved\n")
+        content.write_text("preserved\n", encoding="utf-8")
         with patch.object(deps._PATH_SAFETY, "WINDOWS", True), \
                 patch.object(deps._PATH_SAFETY, "is_reparse_point", side_effect=lambda p:
                              Path(p) == destination):
             with self.assertRaisesRegex(deps.DependencyError, "reparse point"):
                 deps.remove_stage(destination)
-        self.assertEqual(content.read_text(), "preserved\n")
+        self.assertEqual(content.read_text(encoding="utf-8"), "preserved\n")
 
     def stage(self, dest=None, init=None):
         deps.stage(self.root, self.cache, self.lock,
@@ -367,7 +367,7 @@ class OfflineDependenciesTests(unittest.TestCase):
     def test_declared_lock_matches_generic_dependencies_and_owned_rmlui(self):
         declared = deps.declarations(ROOT)
         self.assertEqual(set(declared), set("entt glm glfw glad nlohmann_json joltphysics freetype soil2 miniaudio meshoptimizer luau spdlog imgui_src stb googletest lz4_upstream".split()))
-        committed = json.loads((ROOT / "tools/ci/deps-lock.json").read_text())
+        committed = json.loads((ROOT / "tools/ci/deps-lock.json").read_text(encoding="utf-8"))
         self.assertEqual(committed, deps.unresolved_lock(ROOT))
         for name, expected in declared.items():
             for key, value in expected.items():
@@ -381,7 +381,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.assertIn('preflight --root "${CMAKE_BINARY_DIR}" ${_rmlui_disconnected}', cmake)
 
     def test_unresolved_lock_refuses_verify_and_stage_without_writes(self):
-        self.lock.write_text(json.dumps(deps.unresolved_lock(self.root)))
+        self.lock.write_text(json.dumps(deps.unresolved_lock(self.root)), encoding="utf-8")
         for action in (self.verify, self.stage):
             with self.assertRaisesRegex(deps.DependencyError, "unresolved"):
                 action()
@@ -415,12 +415,12 @@ class OfflineDependenciesTests(unittest.TestCase):
     def test_malformed_lock_schema_refused(self):
         for malformed in ([], {"version": 1, "status": "resolved", "dependencies": []},
                           {"version": 1, "status": "resolved", "dependencies": {"sample": "invalid"}}):
-            self.lock.write_text(json.dumps(malformed))
+            self.lock.write_text(json.dumps(malformed), encoding="utf-8")
             with self.assertRaises(deps.DependencyError):
                 self.verify()
 
     def test_fixed_revision_must_equal_resolved_commit(self):
-        self.vendor.write_text(f'FetchContent_Declare(sample GIT_REPOSITORY https://example.org/sample.git GIT_TAG {"b" * 40})')
+        self.vendor.write_text(f'FetchContent_Declare(sample GIT_REPOSITORY https://example.org/sample.git GIT_TAG {"b" * 40})', encoding="utf-8")
         self.write_lock()
         with self.assertRaisesRegex(deps.DependencyError, "pinned revision"):
             self.verify()
@@ -435,15 +435,15 @@ class OfflineDependenciesTests(unittest.TestCase):
     def test_digest_changes_for_content_path_and_extra_file(self):
         original = deps.source_digest(self.source)
         source = self.source / "input with spaces.h"
-        source.write_text("changed\n")
+        source.write_text("changed\n", encoding="utf-8")
         with self.assertRaisesRegex(deps.DependencyError, "digest mismatch"):
             self.verify()
-        source.write_text("source content\n")
+        source.write_text("source content\n", encoding="utf-8")
         self.assertEqual(original, deps.source_digest(self.source))
         source.rename(self.source / "renamed.h")
         self.assertNotEqual(original, deps.source_digest(self.source))
         (self.source / "renamed.h").rename(source)
-        (self.source / "extra").write_text("extra")
+        (self.source / "extra").write_text("extra", encoding="utf-8")
         self.assertNotEqual(original, deps.source_digest(self.source))
 
     @unittest.skipUnless(os.name == "posix", "Windows chmod does not implement POSIX executable bits")
@@ -471,19 +471,19 @@ class OfflineDependenciesTests(unittest.TestCase):
             source.chmod(mode)
 
     def test_git_metadata_is_not_part_of_source_digest(self):
-        (self.source / ".git/metadata").write_text("mutable Git bookkeeping")
+        (self.source / ".git/metadata").write_text("mutable Git bookkeeping", encoding="utf-8")
         self.verify()
 
     def test_stage_copies_without_hardlinks_and_writes_all_overrides(self):
         self.stage()
         dest = self.root / "scratch/copied sources"
         copied = dest / "sample/input with spaces.h"
-        self.assertEqual(copied.read_text(), "source content\n")
+        self.assertEqual(copied.read_text(encoding="utf-8"), "source content\n")
         self.assertNotEqual(copied.stat().st_ino, (self.source / copied.name).stat().st_ino)
-        copied.write_text("independent copy")
-        self.assertEqual((self.source / copied.name).read_text(), "source content\n")
+        copied.write_text("independent copy", encoding="utf-8")
+        self.assertEqual((self.source / copied.name).read_text(encoding="utf-8"), "source content\n")
         self.assertFalse((dest / "sample/.git").exists())
-        text = (self.root / "scratch/initial cache.cmake").read_text()
+        text = (self.root / "scratch/initial cache.cmake").read_text(encoding="utf-8")
         self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", text)
         self.assertIn("FETCHCONTENT_BASE_DIR", text)
         self.assertIn("FETCHCONTENT_FULLY_DISCONNECTED ON", text)
@@ -491,18 +491,18 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.assertIn(str(dest / "sample"), text)
 
     def test_stage_all_real_declaration_overrides(self):
-        (self.root / "vendor/CMakeLists.txt").write_text((ROOT / "vendor/CMakeLists.txt").read_text())
+        (self.root / "vendor/CMakeLists.txt").write_text((ROOT / "vendor/CMakeLists.txt").read_text(encoding="utf-8"), encoding="utf-8")
         copy_jolt_overlay_inputs(self.root)
         lock = deps.unresolved_lock(self.root)
         lock["status"] = "resolved"
         for name in lock["dependencies"]:
             source = self.cache / name
             source.mkdir(exist_ok=True)
-            (source / "source.h").write_text(name)
+            (source / "source.h").write_text(name, encoding="utf-8")
             lock["dependencies"][name]["sha256"] = deps.source_digest(source)
         with patch.object(deps, "verify", return_value=lock):
             self.stage()
-        text = (self.root / "scratch/initial cache.cmake").read_text()
+        text = (self.root / "scratch/initial cache.cmake").read_text(encoding="utf-8")
         self.assertEqual(text.count("set(FETCHCONTENT_SOURCE_DIR_"), 16)
         self.assertNotIn("FETCHCONTENT_SOURCE_DIR_RMLUI", text)
         for name in lock["dependencies"]:
@@ -513,7 +513,7 @@ class OfflineDependenciesTests(unittest.TestCase):
             dest = self.root / f"scratch/{compiler}-sources"
             init = self.root / f"scratch/{compiler}-init.cmake"
             deps.stage(self.root, self.cache, self.lock, dest, init, build_local=True)
-            text = init.read_text()
+            text = init.read_text(encoding="utf-8")
             self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", text)
             self.assertIn(str(dest / "sample"), text)
             self.assertIn("GLAD_REPRODUCIBLE ON", text)
@@ -522,11 +522,11 @@ class OfflineDependenciesTests(unittest.TestCase):
             self.assertNotIn("FETCHCONTENT_SOURCE_DIR_RMLUI", text)
             self.assertFalse((dest / "sample/.git").exists())
         copied = self.root / "scratch/gcc-sources/sample/input with spaces.h"
-        copied.write_text("private configure output")
-        self.assertEqual((self.root / "scratch/clang-sources/sample" / copied.name).read_text(),
+        copied.write_text("private configure output", encoding="utf-8")
+        self.assertEqual((self.root / "scratch/clang-sources/sample" / copied.name).read_text(encoding="utf-8"),
                          "source content\n")
         self.verify()
-        (self.source / copied.name).write_text("tampered cache")
+        (self.source / copied.name).write_text("tampered cache", encoding="utf-8")
         with self.assertRaisesRegex(deps.DependencyError, "source digest mismatch"):
             deps.stage(self.root, self.cache, self.lock, self.root / "scratch/bad-sources",
                        self.root / "scratch/bad-init.cmake", build_local=True)
@@ -556,7 +556,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.stage()
         copied = self.root / "scratch/copied sources/sample/alias"
         self.assertTrue(copied.is_symlink())
-        self.assertEqual(copied.read_text(), "source content\n")
+        self.assertEqual(copied.read_text(encoding="utf-8"), "source content\n")
         copied.unlink()
         (self.source / "alias").unlink()
         (self.source / "alias").symlink_to(self.source / "input with spaces.h")
@@ -584,7 +584,7 @@ class OfflineDependenciesTests(unittest.TestCase):
     def test_symlinked_scratch_root_refused_without_writes(self):
         docs = self.root / "docs"
         docs.mkdir()
-        (docs / "keep.txt").write_text("existing documentation")
+        (docs / "keep.txt").write_text("existing documentation", encoding="utf-8")
         try:
             (self.root / "scratch").symlink_to(docs, target_is_directory=True)
         except (NotImplementedError, OSError) as error:
@@ -607,7 +607,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         scratch = self.root / "scratch"
         target = scratch / "existing target"
         target.mkdir(parents=True)
-        (target / "keep.txt").write_text("existing content")
+        (target / "keep.txt").write_text("existing content", encoding="utf-8")
         nested = scratch / "nested"
         nested.mkdir()
         for link in (nested / "link", self.root / "alias"):
@@ -639,19 +639,19 @@ class OfflineDependenciesTests(unittest.TestCase):
         before_lock = self.lock.read_bytes()
         before_digest = deps.source_digest(self.source)
         self.stage(dest, init)
-        self.assertEqual((dest / "sample/input with spaces.h").read_text(), "source content\n")
-        self.assertIn(str(dest / "sample"), init.read_text())
-        self.assertIn("FETCHCONTENT_FULLY_DISCONNECTED ON", init.read_text())
+        self.assertEqual((dest / "sample/input with spaces.h").read_text(encoding="utf-8"), "source content\n")
+        self.assertIn(str(dest / "sample"), init.read_text(encoding="utf-8"))
+        self.assertIn("FETCHCONTENT_FULLY_DISCONNECTED ON", init.read_text(encoding="utf-8"))
         self.assertEqual(self.lock.read_bytes(), before_lock)
         self.assertEqual(deps.source_digest(self.source), before_digest)
 
     def test_existing_initial_cache_is_preserved_without_creating_stage(self):
         init = self.root / "scratch/initial cache.cmake"
         init.parent.mkdir()
-        init.write_text("existing cache")
+        init.write_text("existing cache", encoding="utf-8")
         with self.assertRaisesRegex(deps.DependencyError, "fresh"):
             self.stage()
-        self.assertEqual(init.read_text(), "existing cache")
+        self.assertEqual(init.read_text(encoding="utf-8"), "existing cache")
         self.assertFalse((self.root / "scratch/copied sources").exists())
 
     def test_partial_initial_cache_write_is_removed_and_retry_succeeds(self):
@@ -679,7 +679,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.assertEqual(self.lock.read_bytes(), original_lock)
         self.assertEqual(deps.source_digest(self.source), original_digest)
         self.stage()
-        self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", init.read_text())
+        self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", init.read_text(encoding="utf-8"))
 
     def test_initial_cache_replace_failure_cleans_up_and_retry_succeeds(self):
         init = self.root / "scratch/initial cache.cmake"
@@ -687,7 +687,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         def fail(source, target):
             self.assertEqual(Path(source).parent, Path(target).parent)
             self.assertFalse(Path(target).exists())
-            self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", Path(source).read_text())
+            self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", Path(source).read_text(encoding="utf-8"))
             raise OSError("injected cache publication failure")
         with patch.object(deps.os, "link", side_effect=fail):
             with self.assertRaisesRegex(OSError, "publication failure"):
@@ -698,13 +698,13 @@ class OfflineDependenciesTests(unittest.TestCase):
         with patch.object(deps.os, "link", wraps=real_replace) as replace:
             self.stage()
         self.assertEqual(replace.call_count, 1)
-        self.assertIn("FETCHCONTENT_FULLY_DISCONNECTED ON", init.read_text())
+        self.assertIn("FETCHCONTENT_FULLY_DISCONNECTED ON", init.read_text(encoding="utf-8"))
 
     def readonly_source(self):
         directory = self.source / "readonly directory"
         directory.mkdir()
         content = directory / "readonly.h"
-        content.write_text("readonly content\n")
+        content.write_text("readonly content\n", encoding="utf-8")
         for path in (directory, content):
             mode = path.stat().st_mode
             self.addCleanup(path.chmod, mode)
@@ -721,7 +721,7 @@ class OfflineDependenciesTests(unittest.TestCase):
 
         def fail(source, target):
             self.assertEqual(Path(target), init)
-            self.assertEqual((dest / "sample/readonly directory/readonly.h").read_text(),
+            self.assertEqual((dest / "sample/readonly directory/readonly.h").read_text(encoding="utf-8"),
                              "readonly content\n")
             self.assertFalse((dest / "sample/readonly directory").stat().st_mode & stat.S_IWUSR)
             raise original
@@ -735,9 +735,9 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.assertEqual(list(init.parent.glob(init.name + ".*.tmp")), [])
         self.assertEqual([path.stat().st_mode for path in (directory, content)], modes)
         self.stage()
-        self.assertEqual((dest / "sample/readonly directory/readonly.h").read_text(),
+        self.assertEqual((dest / "sample/readonly directory/readonly.h").read_text(encoding="utf-8"),
                          "readonly content\n")
-        self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", init.read_text())
+        self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", init.read_text(encoding="utf-8"))
 
     def test_readonly_partial_copy_failure_cleans_up_and_retry_succeeds(self):
         self.readonly_source()
@@ -799,13 +799,13 @@ class OfflineDependenciesTests(unittest.TestCase):
                             raise
                         # A stand-in directory entry plus lstat metadata models
                         # no-follow cleanup even without symlink privileges.
-                        link.write_text("link stand-in")
+                        link.write_text("link stand-in", encoding="utf-8")
                         simulated_links[link] = target
 
                 def fail():
                     nonlocal cleaning
                     copied = dest / "sample/readonly directory"
-                    self.assertEqual((copied / content.name).read_text(), "readonly content\n")
+                    self.assertEqual((copied / content.name).read_text(encoding="utf-8"), "readonly content\n")
                     # Model links pointing outside the partial stage. Cleanup
                     # must neither traverse them nor chmod their cache targets.
                     real_chmod(copied, mode | stat.S_IWUSR)
@@ -855,17 +855,17 @@ class OfflineDependenciesTests(unittest.TestCase):
                 self.assertEqual(list(init.parent.glob(init.name + ".*.tmp")), [])
                 self.assertEqual(retried_links, {"file link", "directory link"})
                 self.assertEqual([path.stat().st_mode for path in (directory, content)], modes)
-                self.assertEqual(content.read_text(), "readonly content\n")
+                self.assertEqual(content.read_text(encoding="utf-8"), "readonly content\n")
                 if deny_links:
                     self.assertEqual({path.name for path in simulated_links}, retried_links)
                 self.stage(dest, init)
                 copied = dest / "sample/readonly directory"
                 self.assertFalse((copied / "file link").exists())
                 self.assertFalse((copied / "directory link").exists())
-                self.assertEqual((copied / content.name).read_text(), "readonly content\n")
+                self.assertEqual((copied / content.name).read_text(encoding="utf-8"), "readonly content\n")
                 self.assertEqual(deps.source_digest(dest / "sample"), deps.source_digest(self.source))
                 self.assertEqual([path.stat().st_mode for path in (directory, content)], modes)
-                self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", init.read_text())
+                self.assertIn("FETCHCONTENT_SOURCE_DIR_SAMPLE", init.read_text(encoding="utf-8"))
 
     def test_stage_cleanup_failures_preserve_original_exception(self):
         original = OSError("injected cache publication failure")
@@ -953,8 +953,8 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.assertEqual(published, [init.read_bytes()])
         self.assertTrue(destinations[winner].is_dir())
         self.assertFalse(destinations[loser].exists())
-        self.assertIn(deps.cmake_string(str(destinations[winner] / "sample")), init.read_text())
-        self.assertNotIn(deps.cmake_string(str(destinations[loser] / "sample")), init.read_text())
+        self.assertIn(deps.cmake_string(str(destinations[winner] / "sample")), init.read_text(encoding="utf-8"))
+        self.assertNotIn(deps.cmake_string(str(destinations[loser] / "sample")), init.read_text(encoding="utf-8"))
         self.assertEqual(deps.source_digest(destinations[winner] / "sample"), initial_digest)
         self.assertEqual(deps.source_digest(self.source), initial_digest)
         self.assertEqual(self.lock.read_bytes(), initial_lock)
@@ -1028,7 +1028,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.assertFalse(init.exists())
         self.assertEqual(list(init.parent.glob(init.name + ".*.tmp")), [])
         self.stage()
-        self.assertIn(deps.cmake_string(str(dest / "sample")), init.read_text())
+        self.assertIn(deps.cmake_string(str(dest / "sample")), init.read_text(encoding="utf-8"))
         self.assertTrue((dest / "sample/input with spaces.h").is_file())
 
     def test_completed_publication_followed_by_exception_retains_configuration_and_stage(self):
@@ -1059,7 +1059,7 @@ class OfflineDependenciesTests(unittest.TestCase):
                         self.stage(dest, init)
                 self.assertIs(caught.exception, original)
                 self.assertEqual(published, [init.read_bytes()])
-                self.assertIn(deps.cmake_string(str(dest / "sample")), init.read_text())
+                self.assertIn(deps.cmake_string(str(dest / "sample")), init.read_text(encoding="utf-8"))
                 self.assertEqual(deps.source_digest(dest / "sample"), deps.source_digest(self.source))
                 self.assertEqual(len(attempts), int(cleanup_failure))
                 if cleanup_failure:
@@ -1094,7 +1094,7 @@ class OfflineDependenciesTests(unittest.TestCase):
                         self.stage(dest, init)
                 self.assertIs(caught.exception, original)
                 self.assertEqual(len(attempts), 2)
-                self.assertIn(deps.cmake_string(str(dest / "sample")), init.read_text())
+                self.assertIn(deps.cmake_string(str(dest / "sample")), init.read_text(encoding="utf-8"))
                 self.assertEqual(deps.source_digest(dest / "sample"), deps.source_digest(self.source))
                 self.assertEqual(attempts[0].exists(), failure == "always")
                 if failure == "always" and sys.version_info >= (3, 11):
@@ -1153,7 +1153,7 @@ class OfflineDependenciesTests(unittest.TestCase):
                 self.assertEqual(expected, [init.read_bytes()])
                 self.assertEqual(deps.source_digest(dest / "sample"), deps.source_digest(self.source))
                 if outcome == "published":
-                    self.assertIn(deps.cmake_string(str(dest / "sample")), init.read_text())
+                    self.assertIn(deps.cmake_string(str(dest / "sample")), init.read_text(encoding="utf-8"))
                 else:
                     self.assertEqual(init.read_bytes(), b"unknown owner\n")
                 if sys.version_info >= (3, 11):
@@ -1233,7 +1233,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         real_copy = deps.shutil.copytree
         def copy(*args, **kwargs):
             result = real_copy(*args, **kwargs)
-            (Path(result) / "extra").write_text("race")
+            (Path(result) / "extra").write_text("race", encoding="utf-8")
             return result
         with patch.object(deps.shutil, "copytree", side_effect=copy):
             with self.assertRaisesRegex(deps.DependencyError, "during copy"):
@@ -1287,7 +1287,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         for name in ("glad/__main__.py", "glad/files/gl.xml", "glad/files/khrplatform.h"):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("bundled")
+            path.write_text("bundled", encoding="utf-8")
         deps.glad_inputs(self.source)
 
     def test_snapshot_fetches_pins_shallow_and_includes_recursive_submodules(self):
@@ -1295,7 +1295,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         def snapshot_git(source, *args, **kwargs):
             if args[:1] == ("checkout",):
                 (source / ".git").mkdir()
-                (source / "source").write_text("complete")
+                (source / "source").write_text("complete", encoding="utf-8")
             if args == ("rev-parse", "--verify", "HEAD^0"):
                 return self.commit
             return ""
@@ -1308,18 +1308,18 @@ class OfflineDependenciesTests(unittest.TestCase):
             self.assertEqual(call.kwargs["cache"], fresh)
             self.assertEqual(call.kwargs.get("network", False),
                              call.args[1] in {"fetch", "submodule"})
-        data = json.loads(self.lock.read_text())
+        data = json.loads(self.lock.read_text(encoding="utf-8"))
         self.assertEqual(data["status"], "resolved")
         self.assertEqual(data["dependencies"]["sample"]["commit"], self.commit)
         with self.assertRaisesRegex(deps.DependencyError, "empty cache"):
             deps.snapshot(self.root, fresh, self.lock)
 
     def test_failed_snapshot_does_not_publish_resolved_lock(self):
-        self.lock.write_text(json.dumps(deps.unresolved_lock(self.root)))
+        self.lock.write_text(json.dumps(deps.unresolved_lock(self.root)), encoding="utf-8")
         self.git_mock.side_effect = subprocess.CalledProcessError(1, "git")
         with self.assertRaises(subprocess.CalledProcessError):
             deps.snapshot(self.root, self.base / "failed", self.lock)
-        self.assertEqual(json.loads(self.lock.read_text())["status"], "unresolved")
+        self.assertEqual(json.loads(self.lock.read_text(encoding="utf-8"))["status"], "unresolved")
 
     def test_cmake_quotes_prevent_interpolation_or_delimiter_escape(self):
         value = 'path with ; ${variable} "]=] text'
@@ -1328,7 +1328,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         self.assertEqual(quoted[4:-4], value)
 
     def test_cli_failure_returns_nonzero(self):
-        self.lock.write_text(json.dumps(deps.unresolved_lock(self.root)))
+        self.lock.write_text(json.dumps(deps.unresolved_lock(self.root)), encoding="utf-8")
         self.assertEqual(deps.main(["stage", "--root", str(self.root), "--cache", str(self.cache), "--lock", str(self.lock)]), 1)
 
     def assert_cli_refused(self, command):
@@ -1344,7 +1344,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         # Model the link at the filesystem boundary on every host. Windows
         # requires no symlink privilege and still reaches the hashing branch.
         alias = self.source / "alias"
-        alias.write_text("placeholder")
+        alias.write_text("placeholder", encoding="utf-8")
         lstat, readlink, resolve = Path.lstat, os.readlink, Path.resolve
 
         def link_stat(path, *args, **kwargs):
@@ -1416,7 +1416,7 @@ class OfflineDependenciesTests(unittest.TestCase):
         # Pin bytes independently of Windows text newline translation.
         (self.source / "input with spaces.h").write_bytes(b"source content\n")
         alias = self.source / "alias"
-        alias.write_text("placeholder")
+        alias.write_text("placeholder", encoding="utf-8")
         lstat, readlink, resolve, exists = Path.lstat, os.readlink, Path.resolve, Path.exists
 
         def link_stat(path, *args, **kwargs):
@@ -1457,7 +1457,7 @@ class OfflineDependenciesTests(unittest.TestCase):
                     action()
             entrypoint = [str(ROOT / "tools/ci/offline_deps.py")]
         else:
-            alias.write_text("placeholder")
+            alias.write_text("placeholder", encoding="utf-8")
             # Install mocks inside the child process, rather than assuming
             # parent mocks cross subprocess boundaries. This exercises the
             # CLI on Windows even when symlink creation is denied.
@@ -1550,7 +1550,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         self.root = self.base / "clone"
         (self.root / "vendor").mkdir(parents=True)
         (self.root / "vendor/CMakeLists.txt").write_text(
-            "FetchContent_Declare(sample GIT_REPOSITORY https://example.org/sample.git GIT_TAG v1)\n")
+            "FetchContent_Declare(sample GIT_REPOSITORY https://example.org/sample.git GIT_TAG v1)\n", encoding="utf-8")
         self.cache = self.base / "cache with spaces"
         self.source = self.cache / "sample"
         # Copy this small, fixed repository, including its real Git objects.
@@ -1561,7 +1561,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         self.save_lock(self.template_identity)
         self.marker = self.base / "executed marker"
         script = self.base / "monitor script.py"
-        script.write_text("import pathlib, sys\npathlib.Path(sys.argv[1]).write_text('executed')\n")
+        script.write_text('import pathlib, sys\npathlib.Path(sys.argv[1]).write_text(\'executed\', encoding="utf-8")\n', encoding="utf-8")
         # Git's configured commands use its shell on Windows too.
         self.command = shlex.join([Path(sys.executable).as_posix(), "-I", "-B",
                                    script.as_posix(), self.marker.as_posix()])
@@ -1580,7 +1580,7 @@ class CachedGitSafetyTests(unittest.TestCase):
             shutil.copytree(cls.template_source, source, dirs_exist_ok=True)
             return
         deps.git(source, "init", "--quiet", cache=cache)
-        (source / "input.h").write_text("content\n")
+        (source / "input.h").write_text("content\n", encoding="utf-8")
         deps.git(source, "add", "input.h", cache=cache)
         cls.commit(source, cache)
 
@@ -1616,7 +1616,7 @@ class CachedGitSafetyTests(unittest.TestCase):
                 FreshFixture.setUpClass()
             finally:
                 FreshFixture.doClassCleanups()
-            (self.source / "input.h").write_text("changed fixture\n")
+            (self.source / "input.h").write_text("changed fixture\n", encoding="utf-8")
             self.git(self.source, "add", "input.h")
             self.commit(self.source, self.cache)
             self.test_real_recursive_gitlinks_check_initialized_heads()
@@ -1668,7 +1668,7 @@ class CachedGitSafetyTests(unittest.TestCase):
                 FreshFixture.setUpClass()
             finally:
                 FreshFixture.doClassCleanups()
-            (self.source / "input.h").write_text("changed fixture\n")
+            (self.source / "input.h").write_text("changed fixture\n", encoding="utf-8")
             self.git(self.source, "add", "input.h")
             self.commit(self.source, self.cache)
             # Retain the real recursive discovery, verification and refusals.
@@ -1695,7 +1695,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         lock = deps.unresolved_lock(self.root)
         lock["status"] = "resolved"
         lock["dependencies"]["sample"].update(identity)
-        self.lock.write_text(json.dumps(lock))
+        self.lock.write_text(json.dumps(lock), encoding="utf-8")
 
     def write_lock(self):
         self.save_lock({
@@ -2028,15 +2028,15 @@ class CachedGitSafetyTests(unittest.TestCase):
                 for relative in ("glad/__main__.py", "glad/files/gl.xml", "glad/files/khrplatform.h"):
                     path = source / relative
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text("fixture\n")
-        (self.root / "vendor/CMakeLists.txt").write_text("\n".join(declarations))
+                    path.write_text("fixture\n", encoding="utf-8")
+        (self.root / "vendor/CMakeLists.txt").write_text("\n".join(declarations), encoding="utf-8")
         copy_jolt_overlay_inputs(self.root)
         lock = deps.unresolved_lock(self.root)
         lock["status"] = "resolved"
         for name, entry in lock["dependencies"].items():
             entry.update(commit=deps.head(self.cache / name, self.cache),
                          sha256=deps.source_digest(self.cache / name), submodules={})
-        self.lock.write_text(json.dumps(lock))
+        self.lock.write_text(json.dumps(lock), encoding="utf-8")
         before = self.cache_state()
         argv = [sys.executable, "-I", "-B", str(ROOT / "tools/ci/offline_deps.py"),
                 "stage", "--root", str(self.root), "--cache", str(self.cache), "--lock", str(self.lock)]
@@ -2049,7 +2049,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         self.assertNotIn("FETCHCONTENT_SOURCE_DIR_RMLUI", text)
         self.assertEqual(self.cache_state(), before)
         lock["dependencies"]["rmlui"] = dict(lock["dependencies"]["entt"])
-        self.lock.write_text(json.dumps(lock))
+        self.lock.write_text(json.dumps(lock), encoding="utf-8")
         result = subprocess.run([*argv, "--dest", "scratch/refused", "--init", "scratch/refused.cmake"],
                                 capture_output=True, text=True, check=False)
         self.assertNotEqual(result.returncode, 0)
@@ -2073,19 +2073,19 @@ class CachedGitSafetyTests(unittest.TestCase):
         original_config = (self.source / ".git/config").read_bytes()
         original_lock = self.lock.read_bytes()
         self.assertEqual(fresh.lock.read_bytes(), original_lock)
-        (self.source / "input.h").write_text("changed source\n")
-        (self.source / ".git/config").write_text('[include]\npath = missing\n')
+        (self.source / "input.h").write_text("changed source\n", encoding="utf-8")
+        (self.source / ".git/config").write_text('[include]\npath = missing\n', encoding="utf-8")
         (self.source / ".git/HEAD").unlink()
-        self.lock.write_text("invalid lock")
+        self.lock.write_text("invalid lock", encoding="utf-8")
         for source in (fresh.source, self.template_source):
             with self.subTest(source=source):
-                self.assertEqual((source / "input.h").read_text(), "content\n")
+                self.assertEqual((source / "input.h").read_text(encoding="utf-8"), "content\n")
                 self.assertEqual((source / ".git/config").read_bytes(), original_config)
                 self.assertTrue((source / ".git/HEAD").is_file())
         self.assertEqual(fresh.lock.read_bytes(), original_lock)
         for action in fresh.actions():
             action()
-        self.assertEqual((fresh.root / "scratch/staged/sample/input.h").read_text(), "content\n")
+        self.assertEqual((fresh.root / "scratch/staged/sample/input.h").read_text(encoding="utf-8"), "content\n")
         self.assertFalse(fresh.marker.exists())
 
     def test_nested_initialization_copies_complete_independent_repositories_without_git(self):
@@ -2107,8 +2107,8 @@ class CachedGitSafetyTests(unittest.TestCase):
             self.assertEqual(state(source), before)
             self.assertEqual(deps.head(source, self.cache), self.template_identity["commit"])
             self.assertEqual(deps.submodules(source, self.cache), {})
-        (nested / "input.h").write_text("changed nested source\n")
-        (nested / ".git/config").write_text('[include]\npath = missing\n')
+        (nested / "input.h").write_text("changed nested source\n", encoding="utf-8")
+        (nested / ".git/config").write_text('[include]\npath = missing\n', encoding="utf-8")
         (nested / ".git/HEAD").unlink()
         for source in (child, self.template_source):
             self.assertEqual(state(source), before)
@@ -2256,7 +2256,7 @@ class CachedGitSafetyTests(unittest.TestCase):
 
     def test_config_includes_are_refused_in_all_metadata_configs_before_git_runs(self):
         outside = self.base / "outside config"
-        outside.write_text("[core]\n\tbare = false\n")
+        outside.write_text("[core]\n\tbare = false\n", encoding="utf-8")
         metadata = self.source / ".git"
         for relative in ("config", "config.worktree", "worktrees/linked/config.worktree",
                          "modules/nested/config"):
@@ -2283,14 +2283,14 @@ class CachedGitSafetyTests(unittest.TestCase):
 
     def test_config_include_text_in_values_and_comments_is_allowed(self):
         config = self.source / ".git/config"
-        with config.open("a") as handle:
+        with config.open("a", encoding="utf-8") as handle:
             handle.write('\n# [include] and [includeIf "gitdir:*"]\n'
                          '[fixture]\n\ttext = "[include]"\n')
         deps.verify(self.root, self.cache, self.lock)
 
     def test_control_whitespace_includes_refuse_every_cached_git_entry_point(self):
         outside = self.base / "outside config"
-        outside.write_text(f'[core]\nfsmonitor = {self.command}\n')
+        outside.write_text(f'[core]\nfsmonitor = {self.command}\n', encoding="utf-8")
         metadata = self.source / ".git"
         for relative in ("config", "config.worktree", "worktrees/linked/config.worktree",
                          "modules/nested/config"):
@@ -2324,7 +2324,7 @@ class CachedGitSafetyTests(unittest.TestCase):
     def test_real_git_external_include_control_and_guarded_refusal(self):
         outside = self.base / "outside config"
         outside.write_text('[fixture]\noutside = external-value\n'
-                           f'[core]\nfsmonitor = {self.command}\n')
+                           f'[core]\nfsmonitor = {self.command}\n', encoding="utf-8")
         config = self.source / ".git/config"
         original = config.read_bytes()
         # Git actually follows the quoted, continued path with CRLF. This
@@ -2431,7 +2431,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         for reference in (metadata / "commondir", metadata / "objects/info/alternates"):
             with self.subTest(reference=reference.name):
                 reference.parent.mkdir(exist_ok=True)
-                reference.write_text(str(outside) + "\n")
+                reference.write_text(str(outside) + "\n", encoding="utf-8")
                 with patch.object(deps.subprocess, "check_output", side_effect=AssertionError("Git ran")):
                     self.assert_refused_without_writes()
                 reference.unlink()
@@ -2440,11 +2440,11 @@ class CachedGitSafetyTests(unittest.TestCase):
         metadata = self.source / ".git"
         alternate = self.cache / "alternate objects"
         alternate.mkdir()
-        (metadata / "objects/info/alternates").write_text(str(alternate) + "\n")
+        (metadata / "objects/info/alternates").write_text(str(alternate) + "\n", encoding="utf-8")
         deps.verify(self.root, self.cache, self.lock)
         common = metadata / "common"
         common.mkdir()
-        (metadata / "commondir").write_text("common\n")
+        (metadata / "commondir").write_text("common\n", encoding="utf-8")
         deps.git_metadata(self.source, self.cache)
 
     def write_alternates(self, objects, *targets):
@@ -2473,7 +2473,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         for action in self.actions():
             action()
         self.assertEqual(self.cache_state(), before)
-        self.assertEqual((self.root / "scratch/staged/sample/input.h").read_text(), "content\n")
+        self.assertEqual((self.root / "scratch/staged/sample/input.h").read_text(encoding="utf-8"), "content\n")
 
     def test_windows_alternate_parser_preserves_path_bytes(self):
         data = (b"# comment\r\n\r\nC:\\cache with spaces\\objects\r\n"
@@ -2605,7 +2605,7 @@ class CachedGitSafetyTests(unittest.TestCase):
                     deps.contained(alias, self.cache)
 
     def test_head_uses_commit_peeling_without_argument_globs(self):
-        expected = json.loads(self.lock.read_text())["dependencies"]["sample"]["commit"]
+        expected = json.loads(self.lock.read_text(encoding="utf-8"))["dependencies"]["sample"]["commit"]
         for ending in (b"\n", b"\r\n"):
             with self.subTest(ending=ending), patch.object(
                     deps.subprocess, "check_output", return_value=expected.encode("ascii") + ending) as run:
@@ -2622,7 +2622,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         # wrapper after introducing the escape it is intended to refuse.
         shutil.copytree(metadata, common)
         self.write_alternates(common / "objects", str(outside))
-        (metadata / "commondir").write_text(os.path.relpath(common, metadata) + "\n")
+        (metadata / "commondir").write_text(os.path.relpath(common, metadata) + "\n", encoding="utf-8")
         with patch.object(deps.subprocess, "check_output", side_effect=AssertionError("Git ran")):
             with self.assertRaisesRegex(deps.DependencyError, "strictly inside"):
                 deps.git_metadata(self.source, self.cache)
@@ -2653,8 +2653,8 @@ class CachedGitSafetyTests(unittest.TestCase):
         (objects / "info/alternates").unlink()
         common = self.cache / "common metadata"
         common.mkdir()
-        (metadata / "commondir").write_text(str(common) + "\n")
-        (common / "commondir").write_text(str(metadata) + "\n")
+        (metadata / "commondir").write_text(str(common) + "\n", encoding="utf-8")
+        (common / "commondir").write_text(str(metadata) + "\n", encoding="utf-8")
         with patch.object(deps.subprocess, "check_output", side_effect=AssertionError("Git ran")):
             with self.assertRaisesRegex(deps.DependencyError, "cyclic"):
                 deps.git_metadata(self.source, self.cache)
@@ -2701,7 +2701,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         metadata = self.source / ".git"
         for text in ("", "\n", "first\nsecond\n", "\0"):
             with self.subTest(common=text):
-                (metadata / "commondir").write_text(text)
+                (metadata / "commondir").write_text(text, encoding="utf-8")
                 with patch.object(deps.subprocess, "check_output", side_effect=AssertionError("Git ran")):
                     with self.assertRaisesRegex(deps.DependencyError, "invalid Git common directory"):
                         deps.git_metadata(self.source, self.cache)
@@ -2721,7 +2721,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         metadata.rename(common)
         metadata.mkdir()
         (metadata / "HEAD").write_bytes((common / "HEAD").read_bytes())
-        (metadata / "commondir").write_text(os.path.relpath(common, metadata) + "\n")
+        (metadata / "commondir").write_text(os.path.relpath(common, metadata) + "\n", encoding="utf-8")
         first = self.cache / "first objects"
         second = self.cache / "second objects"
         (common / "objects").rename(second)
@@ -2731,19 +2731,19 @@ class CachedGitSafetyTests(unittest.TestCase):
         for action in self.actions():
             action()
         self.assertEqual(self.cache_state(), before)
-        self.assertEqual((self.root / "scratch/staged/sample/input.h").read_text(), "content\n")
+        self.assertEqual((self.root / "scratch/staged/sample/input.h").read_text(encoding="utf-8"), "content\n")
 
     def test_gitdir_file_chains_are_contained_and_cycles_are_refused(self):
         metadata = self.source / ".git"
         saved = self.cache / "saved metadata"
         metadata.rename(saved)
         redirect = self.cache / "gitdir redirect"
-        metadata.write_text("gitdir: " + os.path.relpath(redirect, metadata.parent) + "\n")
-        redirect.write_text("gitdir: " + os.path.relpath(saved, redirect.parent) + "\n")
+        metadata.write_text("gitdir: " + os.path.relpath(redirect, metadata.parent) + "\n", encoding="utf-8")
+        redirect.write_text("gitdir: " + os.path.relpath(saved, redirect.parent) + "\n", encoding="utf-8")
         deps.git_metadata(self.source, self.cache)
         for target, reason in ((metadata, "cyclic"), (self.base / "outside", "strictly inside")):
             with self.subTest(reason=reason):
-                redirect.write_text("gitdir: " + str(target) + "\n")
+                redirect.write_text("gitdir: " + str(target) + "\n", encoding="utf-8")
                 before = self.cache_state()
                 with patch.object(deps.subprocess, "check_output", side_effect=AssertionError("Git ran")):
                     with self.assertRaisesRegex(deps.DependencyError, reason):
@@ -2815,7 +2815,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         metadata = self.source / ".git/modules/nested"
         metadata.parent.mkdir()
         (nested / ".git").rename(metadata)
-        (nested / ".git").write_text("gitdir: ../.git/modules/nested\n")
+        (nested / ".git").write_text("gitdir: ../.git/modules/nested\n", encoding="utf-8")
         # Known heads belong to this fixture; rediscovery is tested immediately
         # below, after this construction-only guard has been removed.
         with patch.object(deps, "submodules", side_effect=AssertionError("fixture rediscovered submodules")):
@@ -2833,10 +2833,10 @@ class CachedGitSafetyTests(unittest.TestCase):
         golden["status"] = "resolved"
         golden["dependencies"]["sample"].update(identity)
         expected_lock = self.base / "expected lock.json"
-        expected_lock.write_text(json.dumps(golden))
+        expected_lock.write_text(json.dumps(golden), encoding="utf-8")
         self.assertEqual(self.lock.read_bytes(), expected_lock.read_bytes())
         self.assertNotEqual(identity["commit"], self.template_identity["commit"])
-        self.assertEqual(list(json.loads(self.lock.read_text())["dependencies"]["sample"]["submodules"]),
+        self.assertEqual(list(json.loads(self.lock.read_text(encoding="utf-8"))["dependencies"]["sample"]["submodules"]),
                          [nested.name, nested.name + "/child"])
         deps.verify(self.root, self.cache, self.lock)
         self.git(child, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
@@ -2857,7 +2857,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         self.write_lock()
         metadata = self.base / "outside metadata"
         (nested / ".git").rename(metadata)
-        (nested / ".git").write_text("gitdir: " + str(metadata) + "\n")
+        (nested / ".git").write_text("gitdir: " + str(metadata) + "\n", encoding="utf-8")
         self.assert_refused_without_writes()
 
     @contextmanager
@@ -2897,7 +2897,7 @@ class CachedGitSafetyTests(unittest.TestCase):
                                  and "maintenance" in event.get("argv", []) for event in events))
             self.assertEqual(deps.head(FreshFixture.template_source, FreshFixture.template_cache),
                              FreshFixture.template_identity["commit"])
-            self.assertEqual((FreshFixture.template_source / "input.h").read_text(), "content\n")
+            self.assertEqual((FreshFixture.template_source / "input.h").read_text(encoding="utf-8"), "content\n")
         finally:
             FreshFixture.doClassCleanups()
         self.assertEqual(FreshFixture.tearDown_exceptions, [])
@@ -2942,7 +2942,7 @@ class CachedGitSafetyTests(unittest.TestCase):
         self.assertTrue(any(event.get("event") == "cmd_name" and event.get("name") == "maintenance"
                             for event in events))
         self.assertNotEqual(deps.head(self.source, self.cache), before)
-        self.assertEqual((self.source / "input.h").read_text(), "content\n")
+        self.assertEqual((self.source / "input.h").read_text(encoding="utf-8"), "content\n")
 
 
 class SnapshotScannerPatchTests(unittest.TestCase):

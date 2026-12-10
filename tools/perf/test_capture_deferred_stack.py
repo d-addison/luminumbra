@@ -219,7 +219,8 @@ class DeferredStackEvidenceTests(unittest.TestCase):
         self.assertFalse(receipt['evidence_errors'])
         # A continuously writing descendant cannot extend shutdown indefinitely.
         receipt = {'evidence_errors': []}
-        with mock.patch.object(capture.runner.os, 'read', return_value=b'x' * 64), \
+        with mock.patch.object(capture.runner, '_log_pipe_reader',
+                               return_value=lambda: b'x' * 64), \
                 mock.patch.object(capture.runner, 'MAX_LOG_DRAIN_BYTES', 128), \
                 mock.patch.object(capture.runner, 'MAX_LOG_BYTES', 256):
             with capture.runner.bounded_log(path, receipt):
@@ -237,7 +238,8 @@ class DeferredStackEvidenceTests(unittest.TestCase):
             self.assertTrue(any('full' in error for error in receipt['evidence_errors']))
             self.assertTrue(receipt['log_truncated'])
         receipt = {'evidence_errors': []}
-        with mock.patch.object(capture.runner.os, 'read', side_effect=OSError('pipe read failed')):
+        with mock.patch.object(capture.runner, '_log_pipe_reader',
+                               return_value=mock.Mock(side_effect=OSError('pipe read failed'))):
             with capture.runner.bounded_log(path, receipt):
                 pass
         self.assertTrue(any('pipe read failed' in error for error in receipt['evidence_errors']))
@@ -382,8 +384,16 @@ class DeferredStackEvidenceTests(unittest.TestCase):
         profile['runs'][0]['samples'].reverse()
         path.write_bytes(capture.encode(profile))
         self.assertEqual(first, capture.encode(capture.report(self.evidence, path)))
-        self.assertEqual(first, capture.encode(capture.report(
-            Path(os.path.relpath(self.evidence)), Path(os.path.relpath(path)))))
+        # The checkout and TEMP can be on different drives. Relative inputs
+        # are relative to the caller's working directory, chosen on TEMP here.
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with mock.patch.object(os.path, 'relpath', side_effect=ValueError('path and start are on different drives')):
+                self.assertEqual(first, capture.encode(capture.report(
+                    self.evidence.relative_to(self.root), path.relative_to(self.root))))
+        finally:
+            os.chdir(previous)
         result = json.loads(first)
         self.assertEqual(result['runs'][0]['profile']['inclusive_samples'][capture.TARGETS[0]], 7)
         self.assertEqual(result['runs'][0]['profile']['inclusive_samples'][capture.TARGETS[3]], 0)

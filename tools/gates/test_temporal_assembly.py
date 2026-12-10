@@ -24,6 +24,17 @@ SPEC.loader.exec_module(assembler)
 REAL_RUN = subprocess.run
 
 
+def same_path(left, right):
+    """Compare locations the way the assembler sees them.
+
+    The assembler resolves its inputs, which rewrites aliases such as Windows
+    8.3 short names, junctions and symlinks. A spelling comparison would make
+    the fault-injection seams below silently miss on such fixture roots.
+    """
+    return (os.path.normcase(Path(left).resolve())
+            == os.path.normcase(Path(right).resolve()))
+
+
 class ImageDouble:
     """Record exactly which decoded bytes reach the existing GIF/PNG interfaces."""
     BILINEAR = 2
@@ -71,7 +82,7 @@ class TemporalAssemblyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='temporal_assembly_test_')
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = self.fixture_root(Path(self.temp.name))
         self.frames = self.root / 'frames'
         self.frames.mkdir()
         self.gif, self.mp4 = self.root / 'result.gif', self.root / 'result.mp4'
@@ -110,6 +121,9 @@ class TemporalAssemblyTests(unittest.TestCase):
         self.redirect = contextlib.redirect_stdout(self.output)
         self.redirect.__enter__()
         self.addCleanup(self.redirect.__exit__, None, None, None)
+
+    def fixture_root(self, directory):
+        return directory
 
     @staticmethod
     def payload(name, data):
@@ -245,10 +259,10 @@ class TemporalAssemblyTests(unittest.TestCase):
         for failure in ('denied', 'partial', 'growing'):
             @contextlib.contextmanager
             def changed(root, path):
-                if path == self.manifest and failure == 'denied':
+                if same_path(path, self.manifest) and failure == 'denied':
                     raise PermissionError('manifest access denied')
                 with original_open(root, path) as stream:
-                    if path == self.manifest:
+                    if same_path(path, self.manifest):
                         read = stream.read
                         stream.read = lambda size: (read(size)[:-1] if failure == 'partial'
                                                     else read(size) + b'x')
@@ -267,7 +281,7 @@ class TemporalAssemblyTests(unittest.TestCase):
         def changed(root, path):
             nonlocal changed_descriptor
             with original_open(root, path) as stream:
-                if path == self.manifest:
+                if same_path(path, self.manifest):
                     read = stream.read
 
                     def read_changed(size):
@@ -703,7 +717,7 @@ class TemporalAssemblyTests(unittest.TestCase):
                     original_open = helpers['open_regular']
 
                     def read_regular(root, path):
-                        if path == unrelated and kind == 'unreadable':
+                        if same_path(path, unrelated) and kind == 'unreadable':
                             raise PermissionError('unreadable unrelated entry')
                         return original_open(root, path)
 
@@ -745,6 +759,27 @@ class TemporalAssemblyTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as current:
                 self.build(frames_dir=str(root), manifest=None)
             self.assertEqual(str(current.exception), str(old.exception))
+
+
+class AliasedRootTemporalAssemblyTests(TemporalAssemblyTests):
+    """Run every case through an alias of the fixture root.
+
+    Windows runners hand out TEMP under an 8.3 short name, which the assembler
+    resolves to the long name. A symlink (or a junction where symlinks need
+    privileges) reproduces that spelling difference on every platform.
+    """
+
+    def fixture_root(self, directory):
+        target = directory / 'real'
+        target.mkdir()
+        alias = directory / 'alias'
+        try:
+            os.symlink(target, alias, target_is_directory=True)
+        except OSError:
+            import _winapi
+            _winapi.CreateJunction(str(target), str(alias))
+        self.assertNotEqual(str(alias), str(alias.resolve()))
+        return alias
 
 
 if __name__ == '__main__':
