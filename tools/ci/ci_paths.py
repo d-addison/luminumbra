@@ -46,6 +46,7 @@ PYTHON_TESTS = (
     "test/tools/test_frame_pacing_contract.py",
     "test/tools/test_win32_macro_identifiers.py",
     "tools/ci/test_git_argv_braces.py",
+    "tools/ci/test_bare_bash_argv.py",
     "test/tools/check_audio_shutdown_contract.py",
     "test/tools/test_frame_audio_state_contract.py",
     "tools/ci/test_audio_propagation_metrics.py",
