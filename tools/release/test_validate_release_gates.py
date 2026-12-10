@@ -121,7 +121,7 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
                                     "likely_unlit": False, "likely_blown": False,
                                     "likely_edge_black_wedge": False,
                                     "likely_bright_specks": False},
-             "analysis_width": 800, "analysis_height": 800,
+             "analysis_width": 3840, "analysis_height": 1600,
              "edge_black": {"pixels": 0, "fraction": 0.0, "bbox": [0, 0, 0, 0], "ring_luma": 0.0,
                             "touches": {"left": False, "right": False, "top": False,
                                         "bottom": False}},
@@ -359,6 +359,32 @@ def derive_checks(report: dict) -> None:
 
 
 class RecordTests(unittest.TestCase):
+    def test_native_verdict_requires_calibrated_capture_size(self):
+        report = verdict()
+        for frame in report["frame_records"]:
+            frame.update(analysis_width=3840, analysis_height=1600)
+        self.validate(report)
+        for mode in ("timelapse", "survey"):
+            sized = copy.deepcopy(report)
+            if mode == "survey":
+                sized["mode"] = mode
+                sized["checks"] = [check for check in sized["checks"]
+                                   if check["id"] in gate.VERDICT_REQUIRED_CHECK_IDS[mode]]
+            # All frames must match, including the last frame after earlier valid ones.
+            for indices in (range(sized["frames"]), [sized["frames"] - 1]):
+                wrong = copy.deepcopy(sized)
+                for index in indices:
+                    wrong["frame_records"][index].update(analysis_width=1028, analysis_height=749)
+                with self.subTest(mode=mode, indices=list(indices)):
+                    self.refuse(wrong, "capture size.*3840x1600.*1028x749")
+
+    def test_capture_size_constant_matches_engine(self):
+        source = (ROOT / "src/luminumbra_client/core/RuntimeScenarioConfig.h").read_text(encoding="utf-8")
+        engine_size = tuple(int(re.search(rf"kCapturePinned{axis}\s*=\s*(\d+);", source)[1])
+                            for axis in ("Width", "Height"))
+        self.assertEqual(gate.NATIVE_VERDICT_CAPTURE_SIZE, (3840, 1600))
+        self.assertEqual(gate.NATIVE_VERDICT_CAPTURE_SIZE, engine_size)
+
     def test_revision_bound_evidence_supports_runs_artifacts_and_comments(self):
         for name in EXPECTED_IDS:
             for location in ("https://github.com/owner/repository/actions/runs/123",
@@ -741,7 +767,10 @@ class RecordTests(unittest.TestCase):
             report = verdict()
             report["frame_records"][0].update(analysis_width=width, analysis_height=height)
             report["frame_records"][0]["bright_specks"]["evaluated"] = width > 0 and height > 0
-            self.validate(report)
+            # The engine codec accepts these sizes; release admission additionally requires
+            # the calibrated size (covered by test_native_verdict_requires_calibrated_capture_size).
+            gate.validate_frame_records(report["frame_records"], "timelapse", "capture.json")
+            self.refuse(report, "capture size")
         # An empty analysis image is a valid record, but a frame never scanned leaves both
         # defect checks unmeasured rather than passing on the other frames alone.
         report = verdict()
@@ -750,15 +779,15 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(gate.validate_frame_records(report["frame_records"], "timelapse", "capture.json"), 0)
         self.refuse(report, "without analysis pixels")
         changes = ({"analysis_width": 0}, {"analysis_height": 0}, {"analysis_width": 2**31},
-                   {"analysis_height": 2**31}, {"edge_black": {"pixels": 640001}},
+                   {"analysis_height": 2**31}, {"edge_black": {"pixels": 6144001}},
                    {"edge_black": {"fraction": .01}}, {"edge_black": {"ring_luma": .1}},
                    {"edge_black": {"bbox": [0, 0, 0]}}, {"edge_black": {"bbox": [True, 0, 0, 0]}},
                    {"edge_black": {"bbox": [0, 0, 0, 2**31]}},
                    {"edge_black": {"bbox": [0, 0, 0, 1]}},
                    {"edge_black": {"touches": {"left": True, "right": False, "top": False, "bottom": False}}},
-                   {"bright_specks": {"count": 640001}}, {"bright_specks": {"per_megapixel": .01}},
+                   {"bright_specks": {"count": 6144001}}, {"bright_specks": {"per_megapixel": .01}},
                    {"bright_specks": {"brightest_luma": .6}},
-                   {"bright_specks": {"count": 1, "per_megapixel": 1.5625, "brightest_luma": .59}},
+                   {"bright_specks": {"count": 1, "per_megapixel": 1e6 / 6144000, "brightest_luma": .59}},
                    {"bright_specks": {"precipitation_particles": -1}},
                    {"bright_specks": {"precipitation_particles": True}},
                    {"bright_specks": {"precipitation_particles": 1.0}},
@@ -776,14 +805,14 @@ class RecordTests(unittest.TestCase):
         # ValidDefects accepts an edge component; the defect check must then fail.
         report = verdict()
         frame = report["frame_records"][0]
-        edge = {"pixels": 16, "fraction": 16 / 640000, "bbox": [0, 1, 3, 4], "ring_luma": .1,
+        edge = {"pixels": 128, "fraction": 128 / 6144000, "bbox": [0, 1, 15, 8], "ring_luma": .1,
                 "touches": {"left": True, "right": False, "top": False, "bottom": False}}
         frame["edge_black"] = edge
         frame["frame_health_flags"]["likely_edge_black_wedge"] = True
         self.assertEqual(gate.validate_frame_records(report["frame_records"], "timelapse", "capture.json"), 0)
         self.refuse(report, "edge_black_wedge")
         for key, value in (("bbox", [1, 1, 4, 4]), ("bbox", [0, 1, 1, 2]),
-                           ("bbox", [0, 1, 800, 4]), ("fraction", .03), ("fraction", 1e-6),
+                           ("bbox", [0, 1, 3840, 4]), ("fraction", .03), ("fraction", 1e-6),
                            ("fraction", .001), ("ring_luma", .09),
                            ("touches", dict(edge["touches"], top=True))):
             invalid = copy.deepcopy(report)
@@ -826,9 +855,9 @@ class RecordTests(unittest.TestCase):
         self.validate(verdict())
         report = verdict()
         frame = report["frame_records"][0]
-        frame["bright_specks"].update(count=1, per_megapixel=1.5625, brightest_luma=.6)
+        frame["bright_specks"].update(count=1, per_megapixel=1e6 / 6144000, brightest_luma=.6)
         self.validate(report)
-        frame["bright_specks"].update(count=6, per_megapixel=9.375)
+        frame["bright_specks"].update(count=60, per_megapixel=60e6 / 6144000)
         self.refuse(report, "defect flags")
         frame["frame_health_flags"]["likely_bright_specks"] = True
         self.refuse(report, "bright_specks")
@@ -1654,6 +1683,8 @@ class RecordTests(unittest.TestCase):
         report["frame_records"][1]["frame_health_flags"]["likely_bright_specks"] = False
         report["frame_records"][1]["frame_health_flags"]["likely_edge_black_wedge"] = False
         report["frame_records"][1]["edge_black"] = verdict()["frame_records"][0]["edge_black"]
+        report["frame_records"][1].update(analysis_width=3840, analysis_height=1600)
+        report["frame_records"][1]["bright_specks"]["per_megapixel"] = 1e6 / 6144000
         derive_checks(report)
         self.assertEqual(next(c for c in report["checks"] if c["id"] == "bright_specks")["measured"], 0)
         self.validate(report)

@@ -2297,6 +2297,12 @@ target_link_libraries(audio_disabled_test PRIVATE
     glm
 )
 
+# Capture pinning and size admission are pure policies without a GL dependency.
+add_executable(capture_size_policy_test rendering/capture_size_policy_test.cpp)
+target_include_directories(capture_size_policy_test PRIVATE ../src/luminumbra_client)
+target_link_libraries(capture_size_policy_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(capture_size_policy_test)
+
 #  capture-native update the baseline: resolution-relative gate-threshold scaling unit
 # tests (core/CaptureScale.h is dependency-free, so this needs no GL/common libs).
 add_executable(capture_scale_test
@@ -2745,6 +2751,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_volume_readback_test
     audio_disabled_test
     capture_scale_test
+    capture_size_policy_test
     isolation_config_test
 )
 

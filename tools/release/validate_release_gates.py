@@ -51,6 +51,8 @@ NUMBER = r"(?:0|[1-9][0-9]*)"
 CORE_VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 RELEASE_VERSION = re.compile(rf"({CORE_VERSION})(?:-(rc\.[1-9][0-9]*|dev))?")
 VERDICT_SCHEMA = "luminumbra.verdict.v1"
+# Native detector limits are calibrated on this framebuffer; never rescale the limits.
+NATIVE_VERDICT_CAPTURE_SIZE = (3840, 1600)
 DEFECT_CHECK_IDS = ("edge_black_wedge", "bright_specks")
 VERDICT_REQUIRED_CHECK_IDS = {
     "timelapse": frozenset({"twilight_cliff", "clear_moon_night_underexposed",
@@ -1003,6 +1005,17 @@ def validate_check_values(check: dict, records: list, anomalous: int, name: str)
     require(passed, f"{context} measured values do not pass the engine limit")
 
 
+def validate_verdict_capture_size(records: object, name: str) -> None:
+    width, height = NATIVE_VERDICT_CAPTURE_SIZE
+    require(type(records) is list and bool(records), f"native verdict {name} has no frame_records")
+    for index, frame in enumerate(records):
+        require(type(frame) is dict, f"native verdict {name} frame_records[{index}] must be an object")
+        actual = (frame.get("analysis_width"), frame.get("analysis_height"))
+        require(all(type(value) is int for value in actual) and actual == NATIVE_VERDICT_CAPTURE_SIZE,
+                f"native verdict {name} frame_records[{index}] capture size requires "
+                f"{width}x{height}; got {actual[0]}x{actual[1]}")
+
+
 def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, ...]) -> None:
     """Require one native luminumbra.verdict.v1 report that passed for this release."""
     try:
@@ -1069,6 +1082,7 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
                            f"{', '.join(sorted(stale))}")
     missing = VERDICT_REQUIRED_CHECK_IDS[mode] - ids
     require(not missing, f"native verdict {name} is missing required checks: {', '.join(sorted(missing))}")
+    validate_verdict_capture_size(records, name)
 
 
 SMOKE_SCHEMA = "luminumbra.smoke.v2"

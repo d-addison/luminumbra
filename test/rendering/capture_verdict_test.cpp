@@ -1,6 +1,7 @@
 #include "luminumbra_client/rendering/CaptureVerdict.h"
 
 #include "../support/UniqueTempPath.h"
+#include "core/CaptureSizePolicy.h"
 #include "core/EngineVersion.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "luminumbra_common/core/SystemConfig.h"
@@ -57,6 +58,25 @@ Json FindCheck(const CaptureVerdict& verdict, std::string_view id) {
     }
     ADD_FAILURE() << "Missing check " << id;
     return Json::object();
+}
+
+TEST(CaptureVerdict, WrongCaptureSizeLeavesRunCompleteUnmeasured) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    for (const auto mode : {CaptureVerdictMode::Timelapse, CaptureVerdictMode::Survey}) {
+        CaptureVerdict verdict(mode);
+        const auto size = JudgeCaptureSize(
+            {kCapturePinnedWidth, kCapturePinnedHeight}, {1028, 749}, {1028, 749}, {1028, 749});
+        ASSERT_FALSE(size.accepted);
+        verdict.mark_unmeasured(size.detail);
+        const auto result = verdict.evaluate();
+        EXPECT_EQ(result.status, CaptureVerdictStatus::Unmeasured);
+        EXPECT_EQ(result.exit_code(), 3);
+        const auto report = Json::parse(result.json);
+        EXPECT_EQ(report.at("frames"), 0);
+        const auto check = FindCheck(verdict, "run_complete");
+        EXPECT_EQ(check.at("status"), "unmeasured");
+        EXPECT_EQ(check.at("detail"), size.detail);
+    }
 }
 
 TEST(CaptureVerdict, CaptureDiagnosticsRefuseBothNewControlsBeforeOutputs) {

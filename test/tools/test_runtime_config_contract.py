@@ -178,7 +178,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                 self.assertEqual(source.count(refusal), 1)
                 self.assertGreater(pin_position, source.index(refusal),
                                    'weather pin must follow every run-mode refusal')
-        self.assertGreater(pin_position, code.rindex('refuse_verdict_run('))
+        # Hardware admission (including framebuffer size) can refuse later; those
+        # incomplete runs retain the accepted CLI weather label.
         guard = 'if(capture_verdict&&pin_clear_weather)'
         self.assertEqual(cpp_block(source, guard), '{capture_verdict->set_weather_pin(true);}')
         # The last refusal returns before the guarded setter; accepted time-lapses
@@ -514,7 +515,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("hang_watchdog->stop();", normal)
         self.assertEqual(self.client.count("glfwDestroyWindow(window);"), 1)
         self.assertEqual(self.client.count("glfwTerminate();"), 1)
-        self.assertEqual(self.client.count("teardown_client("), 7)
+        self.assertEqual(self.client.count("teardown_client("), 8)
 
     def test_client_loads_runtime_defaults_before_explicit_override(self):
         load = ("g_systemConfig=luminumbra::core::SystemConfig::LoadFromRuntimeRoot("
