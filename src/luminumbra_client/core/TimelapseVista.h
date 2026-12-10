@@ -42,8 +42,7 @@ struct Framing {
 // began above the framebuffer. Raising the target by 1/8 m gives a small margin
 // while retaining the grove composition and the fixed camera position.
 inline Framing GroveFraming(const glm::vec3& spawn) {
-    return {spawn + glm::vec3(0.0f, 7.0f, 20.0f),
-            spawn + glm::vec3(0.0f, 2.125f, 0.0f)};
+    return {spawn + glm::vec3(0.0f, 7.0f, 20.0f), spawn + glm::vec3(0.0f, 2.125f, 0.0f)};
 }
 
 // A low camera near the horizon looking far toward the sunset side (the sun
