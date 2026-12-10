@@ -1997,11 +1997,15 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         # Pin literal check names and existing limits and gates.
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
-            # Standalone Python contracts run separately from the GCC shards.
-            "linux": "72ad559a5f1791fccb2c608080a784f315e77bdbab6ee2ca7a9524a1c1c2f4a7",
+            # Qualification target partitions and their required-name aggregate.
+            "linux-gcc-build-1": "202328720fec33624cb1df7c270a73c5179c8d00e569df41389d7ad4754d2f3a",
+            "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
+            "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
+            "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
+            "linux": "cd53aa3ccfd3a4117c8b2bcdcbe7eb76e0685d6071901999c1d6d6d6991f58b4",
             "gns-compile-probe": "526ac5338e887912d62da8f29aea39ff6869e9d313a9cf00cdc5b4c64d452d40",
             "diligent-rhi": "2701e961c96d0ed1334fd2c90062af8d636bc3f827cdfa1e95b9dc5a6fa4e13c",
-            "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
+            "linux-result": "bad9fdbe391c7f330f54191aa4e6d6771852d66ffcb0ea1f885ba4f9352aaa7d",
             "lint": "dd5aa1be75b2a7139dc2fc676293422207c80c6b031b5df0d21e60dc615faa32",
             "tidy-shard": "46faf8410f18629a107172a8dcc148e88f7df8b693541835fccfe53c3c34307a",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
@@ -2013,6 +2017,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(set(actual), set(expected) | {"fast-compile", "python-contracts"})
         for name, digest in expected.items():
             self.assertEqual(hashlib.sha256(actual[name].encode()).hexdigest(), digest, name)
+        builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]
+        self.assertEqual(hashlib.sha256(builder.encode()).hexdigest(), "19df316f2ed45e34b25e4351bfae80e5085627a30e993096844887a74d359144")
 
     def test_relocated_windows_job_definitions_are_pinned(self):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
@@ -2140,6 +2146,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                  "[changes, fast-lane, asan-shard]" if job_id == "asan" else
                                  "[changes, fast-lane]" if job_id == "asan-shard" else
                                  "[changes, linux, python-contracts]" if job_id == "linux-result" else
+                                 "[changes, linux-gcc-build-4]" if job_id == "linux" else
                                  f"[changes, {job_id.removesuffix('-result')}]" if job_id.endswith("-result") else "changes")
                 condition = ("!cancelled() || " + aggregate_invalid_expression(
                     "asan-shard" if job_id == "asan" else job_id.removesuffix("-result"))
@@ -2470,6 +2477,109 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     "github.event_name": event, "github.base_ref": base, "matrix.shard": shard})
                 self.assertEqual(actual, 120 if event == "pull_request" and base == "main" else 60)
 
+    def test_linux_gcc_qualification_uses_staged_build_targets_and_two_test_shards(self):
+        ci = jobs(self.workflows["ci.yml"])
+        linux, aggregate = ci["linux"], ci["linux-result"]
+        self.assertEqual(value(linux, "shard", 8), "[1, 2]")
+        self.assertEqual(value(linux, "needs", 4), "[changes, linux-gcc-build-4]")
+        self.assertNotIn("full qualification", value(linux, "name", 4))
+        self.assertEqual(value(aggregate, "name", 4), "Linux / GCC")
+        for phase, previous in ((1, None), (2, 1), (3, 2), (4, 3)):
+            job = ci[f"linux-gcc-build-{phase}"]
+            self.assertEqual(value(job, "uses", 4), "./.github/workflows/linux-gcc-qualification-build.yml")
+            self.assertEqual(value(job, "if", 4), "github.event_name == 'workflow_dispatch' && inputs.qualification_capture")
+            self.assertEqual(value(job, "phase", 6), str(phase))
+            self.assertEqual(value(job, "expected-sha", 6), "${{ inputs.expected_sha }}")
+            self.assertEqual(value(job, "needs", 4), "changes" if phase == 1 else f"linux-gcc-build-{previous}")
+            if phase > 1:
+                self.assertEqual(value(job, "previous-artifact", 6),
+                                 "${{ needs.linux-gcc-build-" + str(previous) + ".outputs.artifact }}")
+        builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]
+        self.assertEqual(value(builder, "timeout-minutes", 4), "60")
+        self.assertEqual(value(builder, "CCACHE_DISABLE", 6), '"1"')
+        self.assertNotIn("ctest ", builder)
+        self.assertNotIn("actions/cache", builder)
+        for fragment in ("1) targets=(--target luminumbra_common)", "2) targets=(--target luminumbra_client)",
+                         "3) targets=(--target common_tests)", "4) targets=()", "--parallel 4",
+                         "tar --format=posix --null", 'git ls-files -z', 'tar -xf',
+                         "--expected-sha", "-DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON"):
+            self.assertIn(fragment, builder)
+        named = {step.splitlines()[0].removeprefix("      - name: "): step for step in steps(linux)}
+        build = value(named["Build"], "run", 8)
+        qualification, routine = build.split('else\n', 1)
+        self.assertNotIn("cmake --build", qualification)
+        self.assertIn('test "$QUALIFICATION_BUILD_RESULT" = success', qualification)
+        self.assertIn("cmake --build --preset release --parallel 4", routine)
+        test = value(named["Test"], "run", 8)
+        self.assertIn("ctest_shards.py plan --profile gcc --shard ${{ matrix.shard }}", test)
+        self.assertNotIn("--shard 0", test)
+        self.assertNotIn("--full", aggregate)
+        self.assertIn('shard --lane linux-gcc', named["Bind manual qualification shard evidence"])
+        self.assertIn("--shards build/gcc-shards", aggregate)
+        self.assertIn("build/release/qualification-shard.json", named["Upload shard JUnit"])
+        self.assertIn("qualification-linux-gcc-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}", aggregate)
+        self.assertIn("# The networking owner is shard 1 on routine and qualification runs.", aggregate)
+        packaging = value(named["Validate dormant and enabled Linux packaging"], "run", 8)
+        qualification, routine = packaging.split('else\n', 1)
+        self.assertIn('cmake --build build/release --target package --parallel 4', qualification)
+        self.assertIn('-DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=OFF', qualification)
+        self.assertNotIn('cmake --build build/package-linux', qualification)
+        self.assertIn('cmake --build build/package-linux --target package --parallel 4', routine)
+
+    def test_linux_gcc_job_headroom_is_final_and_cannot_mask_failure(self):
+        linux = jobs(self.workflows["ci.yml"])["linux"]
+        builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]
+        aggregate = jobs(self.workflows["ci.yml"])["linux-result"]
+        for job in (linux, builder, aggregate):
+            final = steps(job)[-1]
+            self.assertEqual(final.splitlines()[0], "      - name: Check job time headroom")
+            self.assertIn("always()", value(final, "if", 8))
+            self.assertIsNone(value(final, "continue-on-error", 8))
+            self.assertIsNone(value(job, "continue-on-error", 4))
+            self.assertIn('job_headroom.py --start-file "$RUNNER_TEMP/job-start"', final)
+            self.assertNotIn("|| true", final)
+            self.assertIn('date +%s > "$RUNNER_TEMP/job-start"', value(steps(job)[0 if job == builder else 2], "run", 8))
+        self.assertEqual(value(aggregate, "CI_JOB_TIMEOUT", 6), '"5"')
+        self.assertEqual(value(aggregate, "timeout-minutes", 4), "5")
+        self.assertIn('--timeout-minutes 60 --qualification true', steps(builder)[-1])
+        self.assertIn('--timeout-minutes "$CI_JOB_TIMEOUT" --qualification "$CI_QUALIFICATION"', steps(linux)[-1])
+        self.assertEqual(value(linux, "CI_JOB_TIMEOUT", 6), value(linux, "timeout-minutes", 4))
+        self.assertEqual(value(linux, "CI_QUALIFICATION", 6),
+                         "${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}")
+
+    def test_gcc_qualification_checkpoint_preserves_incremental_inputs(self):
+        builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]
+        named = {step.splitlines()[0].removeprefix("      - name: "): step for step in steps(builder)}
+        checkpoint = value(named["Checkpoint completed targets"], "run", 8)
+        # Replace only Actions expressions; exercise the actual archive commands.
+        checkpoint = re.sub(r"\$\{\{[^}]+\}\}", "test", checkpoint)
+        restore = value(named["Restore build tree and source timestamps"], "run", 8)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "build/release/bin").mkdir(parents=True)
+            source = root / "source.cpp"
+            binary = root / "build/release/bin/common_tests"
+            source.write_text("source", encoding="utf-8")
+            binary.write_bytes(b"binary")
+            binary.chmod(0o755)
+            stamp = 1700000000123456789
+            os.utime(source, ns=(stamp, stamp))
+            os.utime(binary, ns=(stamp + 1234, stamp + 1234))
+            stub = 'git() { printf "source.cpp\\0"; }\n'
+            environment = dict(os.environ, RUNNER_TEMP=str(root), GITHUB_OUTPUT=str(root / "outputs"), PHASE="1")
+            result = run_bash_script(stub + checkpoint, cwd=root, env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (root / "gcc-checkpoint").mkdir()
+            (root / "build.tar").rename(root / "gcc-checkpoint/build.tar")
+            source.unlink()
+            binary.unlink()
+            result = run_bash_script(restore, cwd=root, env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(source.stat().st_mtime_ns, stamp)
+            self.assertEqual(binary.stat().st_mtime_ns, stamp + 1234)
+            self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(binary.read_bytes(), b"binary")
+
     def test_native_matrices_aggregates_limits_and_full_qualification_route(self):
         ci = native_jobs(self.workflows)
         matrix = "${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}"
@@ -2480,11 +2590,12 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 ("windows-ucrt64", "ucrt64", "Windows / MSYS2 UCRT64", "${{ fromJSON(inputs.runner) }}", "360", "2320")):
             with self.subTest(job=job_id):
                 producer, aggregate = ci[job_id], ci[job_id + "-result"]
-                self.assertEqual(value(producer, "shard", 8), matrix)
+                self.assertEqual(value(producer, "shard", 8), "[1, 2]" if profile == "gcc" else matrix)
                 self.assertEqual(value(producer, "fail-fast", 6), "false")
                 self.assertEqual(value(producer, "timeout-minutes", 4), limit)
                 self.assertEqual(value(producer, "runs-on", 4), runner)
-                self.assertIn(title + " full qualification", value(producer, "name", 4))
+                if profile != "gcc":
+                    self.assertIn(title + " full qualification", value(producer, "name", 4))
                 self.assertIn(title + " shard {0}/2", value(producer, "name", 4))
                 self.assertEqual(value(aggregate, "name", 4), title)
                 self.assertEqual(windows_condition(value(aggregate, "if", 4)),
@@ -2539,11 +2650,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                               if profile == "msvc" else
                               "if [ '${{ matrix.shard }}' = 0 ]; then\n  " +
                               ("python3 " if profile == "gcc" else "python ") + check + "\nfi")
-                self.assertIn(full_check, value(test, "run", 8))
-                self.assertEqual(value(test, "run", 8).count("check_ctest_junit.py"), 1)
+                if profile == "gcc":
+                    self.assertNotIn("check_ctest_junit.py", value(test, "run", 8))
+                else:
+                    self.assertIn(full_check, value(test, "run", 8))
+                    self.assertEqual(value(test, "run", 8).count("check_ctest_junit.py"), 1)
                 self.assertEqual(value(merge, "run", 8).count("check_ctest_junit.py"), 1)
-                self.assertIn('if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi', merge)
-                self.assertIn('"${full[@]}"', merge)
+                if profile == "gcc":
+                    self.assertNotIn("--full", merge)
+                else:
+                    self.assertIn('if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi', merge)
+                    self.assertIn('"${full[@]}"', merge)
                 self.assertNotIn("merge-multiple: true", aggregate)
                 self.assertNotIn("actions/cache", aggregate)
 
@@ -2830,7 +2947,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             self.assertEqual(value(upload, "if-no-files-found", 10), "error")
             self.assertEqual(value(upload, "path", 10).splitlines(), [
                 "build/release/ctest.junit.xml", "build/release/ctest.inventory.json", "build/release/ctest.partition.json",
-                *(["build/release/ctest-discovery.json", "build/release/netsoak.junit.xml"] if profile == "gcc" else [])])
+                *(["build/release/qualification-shard.json", "build/release/ctest-discovery.json", "build/release/netsoak.junit.xml"] if profile == "gcc" else [])])
             head = "github.sha" if profile == "gcc" else "needs.changes.outputs.head_sha"
             self.assertEqual(value(upload, "name", 10), profile + "-junit-${{ " + head + " }}-${{ github.run_id }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}")
             self.assertIn("pattern: " + profile + "-junit-${{ " + head + " }}-${{ github.run_id }}-shard-*-attempt-*", aggregate)
@@ -2908,7 +3025,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(document_upload, "if-no-files-found", 10), "error")
         self.assertNotIn("--check-doc docs/acceptance-matrix.md", public)
         # Run the actual evidence-selection script for both execution routes.
-        for full, owner in (("false", 1), ("true", 0)):
+        for full, owner in (("false", 1), ("true", 1)):
             for missing in (None, "ctest-discovery.json", "netsoak.junit.xml"):
                 with self.subTest(full=full, missing=missing), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory).resolve(strict=True)
@@ -2929,8 +3046,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                                              (source / filename).read_bytes())
 
     def test_ci_and_asan_bash_scripts_parse_without_executing_native_commands(self):
-        for filename in ("ci.yml", "asan.yml", "windows-build.yml"):
-            for job_id, job in jobs(self.workflows[filename]).items():
+        workflows = {**self.workflows, "linux-gcc-qualification-build.yml":
+                     (ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8")}
+        for filename in ("ci.yml", "asan.yml", "windows-build.yml", "linux-gcc-qualification-build.yml"):
+            for job_id, job in jobs(workflows[filename]).items():
                 windows = filename == "windows-build.yml" and not job_id.endswith("-result")
                 for step in steps(job):
                     script = value(step, "run", 8)

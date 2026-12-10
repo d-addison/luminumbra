@@ -140,10 +140,49 @@ jobs:
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
         run: python3 -B tools/ci/ci_paths.py python-tests
 
-  linux:
-    name: ${{ matrix.shard == 0 && 'Linux / GCC full qualification' || format('Linux / GCC shard {0}/2', matrix.shard) }}
-    # The required-name aggregate and the producer guard both reject drafts.
+  linux-gcc-build-1:
+    name: Linux / GCC qualification build 1/4
     needs: changes
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+    uses: ./.github/workflows/linux-gcc-qualification-build.yml
+    with:
+      phase: 1
+      expected-sha: ${{ inputs.expected_sha }}
+
+  linux-gcc-build-2:
+    name: Linux / GCC qualification build 2/4
+    needs: linux-gcc-build-1
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+    uses: ./.github/workflows/linux-gcc-qualification-build.yml
+    with:
+      phase: 2
+      expected-sha: ${{ inputs.expected_sha }}
+      previous-artifact: ${{ needs.linux-gcc-build-1.outputs.artifact }}
+
+  linux-gcc-build-3:
+    name: Linux / GCC qualification build 3/4
+    needs: linux-gcc-build-2
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+    uses: ./.github/workflows/linux-gcc-qualification-build.yml
+    with:
+      phase: 3
+      expected-sha: ${{ inputs.expected_sha }}
+      previous-artifact: ${{ needs.linux-gcc-build-2.outputs.artifact }}
+
+  linux-gcc-build-4:
+    name: Linux / GCC qualification build 4/4
+    needs: linux-gcc-build-3
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+    uses: ./.github/workflows/linux-gcc-qualification-build.yml
+    with:
+      phase: 4
+      expected-sha: ${{ inputs.expected_sha }}
+      previous-artifact: ${{ needs.linux-gcc-build-3.outputs.artifact }}
+
+  linux:
+    name: ${{ format('Linux / GCC shard {0}/2', matrix.shard) }}
+    # The required-name aggregate and the producer guard both reject drafts.
+    needs: [changes, linux-gcc-build-4]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     # Promotion runs cannot restore devel-scoped caches. The cold build hit the
@@ -152,9 +191,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Qualification captures keep one full, binary-bound producer.
-        shard: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}
+        # Routine and qualification runs use the same exact two-shard union.
+        shard: [1, 2]
     env:
+      CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+      CI_JOB_TIMEOUT: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
@@ -174,6 +215,8 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record job start
+        run: date +%s > "$RUNNER_TEMP/job-start"
       - name: Report validation route
         id: route
         shell: bash
@@ -237,15 +280,30 @@ jobs:
           restore-keys: |
             linux-x64-gcc-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
             linux-x64-gcc-ccache-
+      - name: Download qualification build
+        if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.linux-gcc-build-4.outputs.artifact }}
+          path: ${{ runner.temp }}/gcc-checkpoint
+      - name: Restore qualification build tree and source timestamps
+        if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
+        run: |
+          tar -xf "$RUNNER_TEMP/gcc-checkpoint/build.tar"
+          rm "$RUNNER_TEMP/gcc-checkpoint/build.tar"
       - name: Prepare fresh RmlUi build root
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) }}
         run: python3 -I -B tools/ci/rmlui_source.py init --root build/release
       - name: Configure
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         id: configure
-        run: >-
-          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON
+        run: |
+          if [ "$CI_QUALIFICATION" = true ]; then
+            test -f build/release/CMakeCache.txt
+          else
+            cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON
+          fi
       - name: Reset compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true)) }}
         continue-on-error: true
@@ -253,7 +311,15 @@ jobs:
       - name: Build
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         id: build
-        run: cmake --build --preset release --parallel 4
+        env:
+          QUALIFICATION_BUILD_RESULT: ${{ needs.linux-gcc-build-4.result }}
+        run: |
+          if [ "$CI_QUALIFICATION" = true ]; then
+            test "$QUALIFICATION_BUILD_RESULT" = success
+            test -x build/release/bin/common_tests
+          else
+            cmake --build --preset release --parallel 4
+          fi
       - name: Report compiler cache statistics
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true)) }}
         continue-on-error: true
@@ -280,14 +346,6 @@ jobs:
           ctest --preset release --show-only=json-v1 > build/release/ctest-discovery.json
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
             xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" python3 tools/ci/ctest_shards.py run --profile gcc --directory build/release
-          # Inventory floor: checked on the full suite here and the shard union below.
-          # It exists to catch whole suites silently vanishing (a CMake guard flipping,
-          # discovery failing), not to be an exact inventory. Raise it when tests are
-          # added in bulk; lowering it needs a justification in the PR description.
-          # Require each developer target explicitly; total-count margin cannot hide one.
-          if [ '${{ matrix.shard }}' = 0 ]; then
-            python3 tools/ci/check_ctest_junit.py build/release/ctest.junit.xml --minimum-tests 2340 --require-test ConsoleFixture.CompleteInventoryDefaultsBindingsAndUnavailableRows --require-test UiFixture.DefaultPassiveHudRendersWithoutShellOrFocusAndCanBeDisabled --require-test DeveloperPersistence.DirectConstructionMatchesFactoryDefaultsAndInitializesRecords
-          fi
       - name: Qualify installed prefab runtime
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && steps.tests.outputs.prefab == 'true' }}
         timeout-minutes: 5
@@ -301,21 +359,11 @@ jobs:
         run: |
           ctest --preset release --no-tests=error -R '^NetSoak$' \
             --parallel 1 --output-junit netsoak.junit.xml
-      - name: Bind manual qualification evidence
+      - name: Bind manual qualification shard evidence
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture)) }}
         env:
           QUALIFICATION_PRODUCERS: '{"identity":"${{ steps.identity.outcome }}","configure":"${{ steps.configure.outcome }}","build":"${{ steps.build.outcome }}","tests":"${{ steps.tests.outcome }}"}'
-        run: python tools/ci/qualification_capture.py write --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA" --binary build/release/bin/common_tests --junit build/release/ctest.junit.xml --output build/release/qualification-capture.json
-      - name: Upload manual qualification evidence
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture)) }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qualification-linux-gcc-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            build/release/ctest.junit.xml
-            build/release/qualification-capture.json
-          if-no-files-found: error
-          retention-days: 30
+        run: python tools/ci/qualification_capture.py shard --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA" --shard ${{ matrix.shard }} --binary build/release/bin/common_tests --junit build/release/ctest.junit.xml --output build/release/qualification-shard.json
       - name: Upload test evidence
         if: ${{ needs.changes.outputs.needs_cpp != 'false' && (always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -340,16 +388,24 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Validate dormant and enabled Linux packaging
-        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.ref_name == 'main' || github.base_ref == 'main') }}
+        if: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.ref_name == 'main' || github.base_ref == 'main') && ((github.event_name != 'workflow_dispatch' || inputs.qualification_capture != true) || matrix.shard == 1) }}
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/package-off
           cmake -S . -B build/package-off "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=OFF
           test ! -e build/package-off/CPackConfig.cmake
           python3 -I -B tools/assets/acquire.py
-          python3 -I -B tools/ci/rmlui_source.py init --root build/package-linux
-          cmake -S . -B build/package-linux "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
-          cmake --build build/package-linux --target package --parallel 4
+          if [ "$CI_QUALIFICATION" = true ]; then
+            # Reuse the completed target partitions; another cold package build
+            # would consume the test job's headroom. Match the packaging options.
+            cmake -S . -B build/release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" \
+              -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=OFF
+            cmake --build build/release --target package --parallel 4
+          else
+            python3 -I -B tools/ci/rmlui_source.py init --root build/package-linux
+            cmake -S . -B build/package-linux "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON
+            cmake --build build/package-linux --target package --parallel 4
+          fi
 
       - name: Upload shard JUnit
         if: always() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
@@ -360,10 +416,15 @@ jobs:
             build/release/ctest.junit.xml
             build/release/ctest.inventory.json
             build/release/ctest.partition.json
+            build/release/qualification-shard.json
             build/release/ctest-discovery.json
             build/release/netsoak.junit.xml
           if-no-files-found: error
           retention-days: 30
+
+      - name: Check job time headroom
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+        run: python3 -B tools/ci/job_headroom.py --start-file "$RUNNER_TEMP/job-start" --timeout-minutes "$CI_JOB_TIMEOUT" --qualification "$CI_QUALIFICATION"
 
   gns-compile-probe:
     name: GNS transport / compile probe
@@ -531,6 +592,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
+      CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+      CI_JOB_TIMEOUT: "5"
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
     steps:
@@ -546,6 +609,8 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record job start
+        run: date +%s > "$RUNNER_TEMP/job-start"
       - name: Reject invalid dependencies
         if: ${{ always() && (needs.changes.result != 'success' || (needs.linux.result != 'success' && needs.linux.result != 'skipped') || needs.python-contracts.result != 'success') }}
         run: |
@@ -572,16 +637,15 @@ jobs:
           pattern: gcc-junit-${{ github.sha }}-${{ github.run_id }}-shard-*-attempt-*
           path: build/gcc-shards
       - name: Merge shard JUnit and check inventory
+        id: tests
         if: needs.linux.result == 'success' && needs.changes.outputs.needs_cpp != 'false'
         env:
           CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
         run: |
-          full=()
-          if [ "$CI_QUALIFICATION" = true ]; then full=(--full); fi
           python3 tools/ci/ctest_shards.py collect --directory build/gcc-shards \
-            --prefix gcc-junit-${{ github.sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }} "${full[@]}"
+            --prefix gcc-junit-${{ github.sha }}-${{ github.run_id }} --attempt ${{ github.run_attempt }}
           python3 tools/ci/ctest_shards.py merge --profile gcc --directory build/gcc-shards \
-            --output build/release/ctest.junit.xml "${full[@]}" --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
+            --output build/release/ctest.junit.xml --needs-heavy "$CI_NEEDS_HEAVY" --reason "$CI_HEAVY_REASON"
           # The full discovery floor is enforced before the reviewed selection.
           minimum_tests=2340
           if [ "$CI_NEEDS_HEAVY" = false ]; then
@@ -594,9 +658,8 @@ jobs:
         env:
           CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
         run: |
-          # The networking owner is shard 1, or shard 0 for full qualification.
+          # The networking owner is shard 1 on routine and qualification runs.
           owner=1
-          if [ "$CI_QUALIFICATION" = true ]; then owner=0; fi
           cp "build/gcc-shards/shard-$owner/ctest-discovery.json" build/release/ctest-discovery.json
           cp "build/gcc-shards/shard-$owner/netsoak.junit.xml" build/release/netsoak.junit.xml
           python3 tools/ci/check_acceptance_matrix.py \
@@ -604,6 +667,21 @@ jobs:
             --discovery build/release/ctest-discovery.json --ci-context \
             --execution-receipt build/release/test-artifacts/acceptance-execution.json \
             --preparation-receipt-file "$RUNNER_TEMP/acceptance-preparation-custody.json"
+      - name: Bind manual qualification evidence
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+        env:
+          QUALIFICATION_PRODUCERS: '{"tests":"${{ steps.tests.outcome }}"}'
+        run: python3 -B tools/ci/qualification_capture.py write --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA" --shards build/gcc-shards --junit build/release/ctest.junit.xml --output build/release/qualification-capture.json
+      - name: Upload manual qualification evidence
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualification-linux-gcc-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/release/ctest.junit.xml
+            build/release/qualification-capture.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Upload merged JUnit
         if: always() && needs.linux.result == 'success' && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -617,6 +695,10 @@ jobs:
             build/release/test-artifacts/acceptance-execution.json
           if-no-files-found: error
           retention-days: 30
+
+      - name: Check job time headroom
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+        run: python3 -B tools/ci/job_headroom.py --start-file "$RUNNER_TEMP/job-start" --timeout-minutes "$CI_JOB_TIMEOUT" --qualification "$CI_QUALIFICATION"
 
   lint:
     name: Format changed files

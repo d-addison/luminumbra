@@ -32,6 +32,49 @@ Record the resulting run IDs and attempts explicitly. The CI run produces
 `windows-build.yml`; ASan produces `asan`; Performance
 produces `server-capture`.
 
+Linux GCC qualification uses four ordered build jobs, each retaining its existing
+60-minute deadline: `luminumbra_common` and its dependencies, `luminumbra_client`
+and its remaining dependencies, `common_tests`, then an incremental default build
+for every remaining target. This is build-target sharding: a single cold build
+already measured 53m49s, so merely moving tests to other jobs is insufficient.
+Each job transfers a tar checkpoint of the build tree and tracked sources.
+PAX timestamps (including nanoseconds), modes, generated files and Ninja metadata
+survive the transfer so a fresh checkout does not trigger the completed work again.
+Checkpoints are internal run artifacts with seven-day retention; the final capture
+continues to declare binaries `not-exported` to qualification-chain consumers.
+
+Both `Linux / GCC shard 1/2` and `Linux / GCC shard 2/2` consume that completed tree,
+without a cold build, and use the planner's GCC shard IDs. The required job remains
+`linux-result`, named `Linux / GCC`. It checks the exact CTest union and writes
+`qualification-linux-gcc-SHA-RUN_ID-ATTEMPT` with the unchanged root
+`qualification-capture.json` and `ctest.junit.xml` files. The manifest reuses the
+ASan shard contract: ordered records, identical binary digests, one ambient receipt,
+and successful producer outcomes. Successful shards from earlier attempts of the
+same run may be reused; newer attempts or mixed identities/digests are refused.
+Legacy full-producer captures remain verifiable. Networking evidence belongs to
+shard 1 on both routes. On main, qualification shard 1 reuses the completed build
+for packaging with testing and the optional prefab runtime disabled; it does not
+start a second cold build. Routine shards `[1,2]` keep their original build,
+selection, cache and packaging behavior.
+
+The planning budget per build partition is at most 30 minutes of native work plus
+up to 10 minutes for setup and checkpoint transfer (40/60 minutes, below 70%).
+The 53m49s cold build is split across four dependency closures rather than repeated.
+For either test job, even charging the entire observed 15m18s test duration to one
+shard leaves room for 10 minutes of setup/transfer; shard 1 additionally reserves
+10 minutes for incremental main packaging (35m18s/60). The aggregate has a five-minute
+deadline and a target budget below 3m30s. These are planning allocations, not measured
+per-target timings; the first hosted capture must confirm them, including transfer
+costs. No local C++ build is needed to test the workflow contract.
+
+A final `always()` job-time check uses the single `MAX_JOB_TIME_SHARE = 0.8`
+constant in `tools/ci/job_headroom.py`. At or above that share of the existing job
+timeout, qualification fails and routine GCC shards warn. It measures from before
+setup/build through the final uploads, including tests; missing/invalid timing
+also refuses qualification. The previously successful 58m22s/60m job is therefore
+red, while a 30-minute run is quiet. A successful headroom step cannot turn an
+earlier failed step green. Neither job, CTest nor subprocess deadlines are raised.
+
 For qualification captures, MSVC splits work into two jobs with unchanged
 90-minute job deadlines. `build / Windows / MSVC full qualification` skips the
 standalone Python contracts, builds once, runs the full CTest selection (shard 0)
