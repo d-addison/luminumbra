@@ -390,6 +390,10 @@ public:
         std::size_t uninited = 0;
         int iterations = 0;
         bool water_settle_skipped = false; // Loaded water was preserved throughout boot.
+        // Runtime telemetry only, never hashed or saved. Counts legacy interior cells in
+        // executed init/post-init passes; excludes surface preparation and residency warmup.
+        // Regional boots report zero here and retain their separate regional work telemetry.
+        std::uint64_t legacy_water_cells_stepped = 0;
         bool contract_ok() const {
             return uninited == 0;
         }

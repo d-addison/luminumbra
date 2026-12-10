@@ -419,7 +419,14 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
                              });
         select_boot_columns(projected_anchors, boot_ledger);
     }
+    std::uint64_t legacy_water_cells_stepped = 0;
     const auto settle_water = [&] {
+        if (!regional_boot && m_waterSystem) {
+            // stream_once has just executed the legacy update. Sample before the exact
+            // sleeping continuation can reset its last-update work counter to zero.
+            // At most 290 passes, each bounded by resident chunks with grids <= 32x32.
+            legacy_water_cells_stepped += m_waterSystem->cells_stepped_last_update();
+        }
         if (!regional_boot || !m_waterSystem)
             return;
         const auto schedule = boot_ledger.schedule(
@@ -573,6 +580,7 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         stats.uninited = uninited;
         stats.iterations = settle_iters;
         stats.water_settle_skipped = water_loaded_from_save;
+        stats.legacy_water_cells_stepped = legacy_water_cells_stepped;
     }
     return !regional_boot || water_loaded_from_save ||
            (stats.water_chunks > 0 && stats.uninited == 0);
