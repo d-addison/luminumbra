@@ -33,6 +33,7 @@
 #include "luminumbra_client/rendering/ShaderSource.h"
 #include "luminumbra_client/rendering/SkyAtmosphereLut.h"
 #include "luminumbra_client/rendering/SkyDeckMetrics.h"
+#include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/SkyTwilightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_client/rendering/TreeLod.h"
@@ -4064,6 +4065,9 @@ void SetSkyProbeSun(GLuint program, float degrees) {
                 Luminumbra::Rendering::SkyTwilightGlow(sun_y));
     glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"),
                 Luminumbra::Rendering::SkyTwilightWarmth(sun_y));
+    glUniform1f(glGetUniformLocation(program, "u_nightSkyGain"),
+                Luminumbra::Rendering::NightSkyRadianceGain(
+                    Luminumbra::Rendering::SkyTwilightGlow(sun_y), 0.0f, -1.0f));
 }
 
 TEST(RenderSmokeTest, SkyDomeFairWeatherCloudsReceiveTwilightTint) {
@@ -4405,6 +4409,40 @@ TEST(RenderSmokeTest, SkyDomeDawnGradientIsCoolThenWarmTowardTheSun) {
 // WorstSingleRowStepExcess. The window stops below the aurora feather (which starts at
 // 0.12 and is real structure). Measured on the shipped shader the row steps are 0.12 to
 // 0.24 of an 8-bit level and each is within 15 percent of its neighbours.
+TEST(RenderSmokeTest, AdaptedMoonlitDomeRetainsReadableSkyAndDaylight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        SetSkyHorizonSun(program, 60.0f);
+        glUniform1f(glGetUniformLocation(program, "u_nightSkyGain"), 1.0f);
+        const auto day = SkyHorizonRowMeans(program, probe, 0.0f, 0.02f, 0.0f, 6.2831853f, 16);
+        glUniform1f(glGetUniformLocation(program, "u_nightSkyGain"), 3.0f);
+        const auto adaptedDay =
+            SkyHorizonRowMeans(program, probe, 0.0f, 0.02f, 0.0f, 6.2831853f, 16);
+        EXPECT_EQ(day, adaptedDay);
+        SetSkyHorizonSun(program, -40.0f);
+        glUniform1f(glGetUniformLocation(program, "u_nightSkyGain"), 3.0f);
+        const auto night = SkyHorizonRowMeans(program, probe, 0.0f, 0.02f, 0.0f, 6.2831853f, 16);
+        for (const auto& row : night) {
+            EXPECT_GE(255.0f * SkyProbeLuma(row), 35.0f);
+            EXPECT_LE(255.0f * SkyProbeLuma(row), 60.0f);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeNightHorizonRowsHaveNoSingleRowStep) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();

@@ -116,10 +116,11 @@ inline glm::vec3 MoonKeyRadiance(const glm::vec3& base, float moonUpFactor) {
     return base * kMoonRadianceGain * MoonLightFactor(1.0f, moonUpFactor);
 }
 
-// Minimum ambient fraction supplied by starlight when the lunar key is absent.
-inline constexpr float kStarlightFillFloor = 0.12f;
-// Full-moon ambient irradiance luminance is approximately 0.094 before albedo.
-inline constexpr float kNightAmbientGain = 3.0f;
+// Full-moon ambient irradiance luminance is approximately 0.206 before albedo.
+// Calibrate shaded, low-reflectance soil rather than an unoccluded 30% grey card.
+inline constexpr float kNightAmbientGain = 6.5f;
+// Preserve the original absolute starlight fill (3.0 * 0.12) without a lunar key.
+inline constexpr float kStarlightFillFloor = 0.36f / kNightAmbientGain;
 
 inline glm::vec3 NightAmbientColor(float illumination, float moonUpFactor) {
     const float fill =
@@ -130,7 +131,17 @@ inline glm::vec3 NightAmbientColor(float illumination, float moonUpFactor) {
 // Automatic exposure ceiling without a visible lunar key.
 inline constexpr float kNightExposureCeilingNewMoon = 0.75f;
 // Automatic exposure ceiling for an elevated full moon, below the 4.0 metering maximum.
-inline constexpr float kNightExposureCeilingFullMoon = 1.30f;
+inline constexpr float kNightExposureCeilingFullMoon = 1.75f;
+
+// The sky has its own filmic transfer and does not consume surface exposure.
+// Retain a broad, smooth floor through twilight and elevated moonlight. The
+// shader applies this to the night floor and coloured twilight together,
+// preserving their hue balance, daylight scattering, stars and the lunar disc.
+// A moonless deep night retains its original floor.
+inline float NightSkyRadianceGain(float twilight, float illumination, float moonUpFactor) {
+    return 1.0f + 2.0f * glm::max(glm::clamp(twilight, 0.0f, 1.0f),
+                                MoonLightFactor(illumination, moonUpFactor));
+}
 
 // Bound both analytic and GPU-metered adaptation so neither restores daylight
 // brightness at night. Preserve the daytime curve and apply manual EV afterwards.
