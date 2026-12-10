@@ -1359,23 +1359,26 @@ TEST(ExposureModel, AutomaticNightAdaptationCannotRestoreDaylight) {
     }
 }
 
-TEST(ExposureModel, SkyAdaptationFollowsTwilightAndVisibleMoonWithoutLiftingMoonlessNight) {
+TEST(ExposureModel, SkyAdaptationFollowsTwilightAndLeavesAstronomicalNightUnchanged) {
     namespace R = Luminumbra::Rendering;
-    EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(0.0f, 0.0f, 1.0f), 1.0f);
-    EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(0.0f, 1.0f, -1.0f), 1.0f);
-    EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(0.0f, 1.0f, 0.35f), 3.0f);
-    EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(1.0f, 0.0f, -1.0f), 3.0f);
-    // Dusk hands over smoothly to a rising moon, including partial phases.
-    for (const float phase : {0.0f, 0.5f, 1.0f}) {
-        float previous = 1.0f;
-        for (int sample = 0; sample <= 100; ++sample) {
-            const float up = static_cast<float>(sample) / 100.0f;
-            const float gain = R::NightSkyRadianceGain(0.0f, phase, up);
-            EXPECT_GE(gain, previous);
-            EXPECT_LE(gain - previous, 0.09f);
-            EXPECT_LE(gain, 3.0f);
-            previous = gain;
-        }
+    EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(0.0f), 1.0f);
+    EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(1.0f), 3.0f);
+    // Issue #2199: below -18 degrees the dome keeps its floor whatever the moon does; a
+    // moon-driven gain opened a seam between the horizon sky and distant moonlit land.
+    for (const float degrees : {-18.5f, -19.2f, -40.0f, -59.1f, -90.0f}) {
+        EXPECT_FLOAT_EQ(
+            R::NightSkyRadianceGain(R::SkyTwilightGlow(std::sin(glm::radians(degrees)))), 1.0f)
+            << degrees;
+    }
+    // Twilight adapts smoothly and monotonically as the sun rises toward -6.9 degrees.
+    float previous = 1.0f;
+    for (int sample = 0; sample <= 100; ++sample) {
+        const float sun_y = -0.30901699f + 0.18901699f * static_cast<float>(sample) / 100.0f;
+        const float gain = R::NightSkyRadianceGain(R::SkyTwilightGlow(sun_y));
+        EXPECT_GE(gain, previous);
+        EXPECT_LE(gain - previous, 0.09f);
+        EXPECT_LE(gain, 3.0f);
+        previous = gain;
     }
     // Absolute starlight is unchanged by the increased full-moon ambient gain.
     const auto moonless = R::NightAmbientColor(0.0f, 1.0f);

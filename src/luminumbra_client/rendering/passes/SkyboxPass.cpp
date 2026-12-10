@@ -298,9 +298,7 @@ void SkyboxPass::execute(const RenderContext& ctx,
     // with the terrain lighting that shares the same elevation signal.
     m_skybox_shader->setFloat("u_skyDayFactor", ctx.sky_day_factor);
     m_skybox_shader->setFloat("u_nightSkyGain",
-                             NightSkyRadianceGain(SkyTwilightGlow(toward_sun.y),
-                                                  ctx.moon_illumination,
-                                                  -ctx.moon_direction.y));
+                              NightSkyRadianceGain(SkyTwilightGlow(toward_sun.y)));
     m_skybox_shader->setFloat("u_time", ctx.time_seconds);
     //  bind the Hillaire scattering LUTs. The sky-view LUT supplies the
     // dome COLOR and the transmittance LUT colors the sun disc; both are shared

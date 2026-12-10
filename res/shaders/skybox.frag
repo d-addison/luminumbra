@@ -620,8 +620,9 @@ vec3 legacyGradient(vec3 viewDir) {
 }
 
 // Night base colour. A wide, smooth horizon-to-zenith blend (no step across the horizon row),
-// lifted from near black to a dark blue, plus a faint moon-lit lobe that fades with the moon's
-// elevation. Matches SkyNightFloorBlend in SkyTwilightModel.h.
+// lifted from near black to a dark blue. Matches SkyNightFloorBlend in SkyTwilightModel.h.
+// There is no broad moon lobe: a pow-6 lobe spread tens of degrees from a low full moon and
+// read as a horizon glow through astronomical night (issue #2199).
 float moonElevationFade() {
     return smoothstep(-0.10, 0.25, u_moonDirection.y);
 }
@@ -630,8 +631,7 @@ vec3 nightSkyFloor(vec3 viewDir) {
     const vec3 nightHorizon = vec3(0.010, 0.020, 0.050);
     const vec3 nightZenith = vec3(0.004, 0.009, 0.028);
     vec3 base = mix(nightHorizon, nightZenith, smoothstep(-0.35, 0.6, viewDir.y));
-    float moonLobe = pow(max(dot(viewDir, u_moonDirection), 0.0), 6.0) * moonElevationFade();
-    return (base + vec3(0.004, 0.008, 0.016) * moonLobe) * u_nightSkyGain;
+    return base * u_nightSkyGain;
 }
 
 // Preserve the input luminance, then reduce chroma along its constant-luminance
@@ -807,9 +807,10 @@ void main()
     // --- 3. MOON ---
     float moonDot = dot(viewDir, u_moonDirection);
     float moonMask = smoothstep(0.996, 0.9999, moonDot) * nightFactor;
-    // Tighter halo that fades as the moon sinks, so a low or set moon does not leave
-    // a broad glow on the horizon.
-    float moonGlow = pow(max(0.0, moonDot), 48.0) * nightFactor * 0.16 * moonElevationFade();
+    // Tight aureole (half-strength within about 4 degrees) that fades as the moon sinks,
+    // so a low or set moon does not leave a broad glow on the horizon. pow 48 still added
+    // about 40% of the night floor 20 degrees from a low full moon (issue #2199).
+    float moonGlow = pow(max(0.0, moonDot), 256.0) * nightFactor * 0.16 * moonElevationFade();
     float craterNoise = fbm(viewDir.xy * 25.0, 4);
     vec3 moonSurface = vec3(0.8, 0.8, 0.7) * (0.7 + 0.3 * craterNoise);
     vec3 moonGlowColor = vec3(0.8, 0.9, 1.0) * moonGlow;
