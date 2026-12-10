@@ -140,6 +140,16 @@ std::vector<const std::shared_mutex*>& HeldPublicationMutexes() {
 
 using detail::DurabilityCounters;
 
+#if !defined(_WIN32)
+namespace {
+int SyncSavedFile(int descriptor) {
+    if (detail::SkipDurabilityBarrierForTesting())
+        return 0;
+    return ::fsync(descriptor);
+}
+} // namespace
+#endif
+
 void reset_durability_counts_for_testing() {
     auto& counts = DurabilityCounters();
     counts.journal_appends = 0;
@@ -147,6 +157,7 @@ void reset_durability_counts_for_testing() {
     counts.file_flushes = 0;
     counts.journal_file_flushes = 0;
     counts.write_through_moves = 0;
+    counts.skipped_barriers = 0;
 }
 
 DurabilityCounts read_durability_counts_for_testing() {
@@ -155,7 +166,8 @@ DurabilityCounts read_durability_counts_for_testing() {
             .directory_flushes = counts.directory_flushes.load(),
             .file_flushes = counts.file_flushes.load(),
             .journal_file_flushes = counts.journal_file_flushes.load(),
-            .write_through_moves = counts.write_through_moves.load()};
+            .write_through_moves = counts.write_through_moves.load(),
+            .skipped_barriers = counts.skipped_barriers.load()};
 }
 
 namespace detail {
@@ -1080,7 +1092,7 @@ public:
         ++DurabilityCounters().file_flushes;
         int flushed = 0;
         do {
-            flushed = ::fsync(m_descriptor);
+            flushed = SyncSavedFile(m_descriptor);
         } while (flushed != 0 && errno == EINTR);
         return flushed == 0;
 #endif
@@ -1098,7 +1110,7 @@ public:
         ++DurabilityCounters().write_through_moves;
         if (!::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),
                            Filesystem::NativeFilePath(destination).c_str(),
-                           MOVEFILE_WRITE_THROUGH)) {
+                           Detail::SavedMoveFlags(MOVEFILE_WRITE_THROUGH))) {
             const DWORD error = ::GetLastError();
             occupied = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
             return refuse("cannot exclusively promote staging reservation", errors);
@@ -2139,7 +2151,7 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
         ++DurabilityCounters().write_through_moves;
         if (::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),
                           Filesystem::NativeFilePath(destination).c_str(),
-                          flags))
+                          Detail::SavedMoveFlags(flags)))
             return true;
         const DWORD error = ::GetLastError();
         AddError(errors,
@@ -2286,7 +2298,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
     }
 
     ++DurabilityCounters().file_flushes;
-    while (::fsync(file) != 0) {
+    while (SyncSavedFile(file) != 0) {
         if (errno == EINTR) {
             continue;
         }
@@ -2396,7 +2408,7 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
                 Filesystem::GenericUtf8PathString(parent) + ": " + PosixErrorMessage(error));
         return false;
     }
-    while (::fsync(directory) != 0) {
+    while (SyncSavedFile(directory) != 0) {
         if (errno == EINTR)
             continue;
         const int error = errno;
@@ -2445,7 +2457,7 @@ bool FlushDirectoryEntry(const std::filesystem::path& directory_path,
                      PosixErrorMessage(error));
         return false;
     }
-    while (::fsync(directory) != 0) {
+    while (SyncSavedFile(directory) != 0) {
         if (errno == EINTR) {
             continue;
         }
@@ -7493,7 +7505,7 @@ bool WorldSaveService::durable_flush_directory(const std::filesystem::path& dire
                      PosixErrorMessage(error));
         return false;
     }
-    while (::fsync(fd) != 0) {
+    while (SyncSavedFile(fd) != 0) {
         if (errno == EINTR)
             continue;
         const int error = errno;
@@ -7720,7 +7732,7 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
         ++DurabilityCounters().journal_file_flushes;
         int result = -1;
         do {
-            result = ::fsync(file);
+            result = SyncSavedFile(file);
         } while (result != 0 && errno == EINTR);
         return result == 0;
     };
@@ -8006,7 +8018,7 @@ bool WorldSaveService::retain_owned_directory(const std::filesystem::path& sourc
     ++DurabilityCounters().directory_flushes;
     int flushed = 0;
     do {
-        flushed = ::fsync(parent.get());
+        flushed = SyncSavedFile(parent.get());
     } while (flushed != 0 && errno == EINTR);
     if (flushed != 0) {
         AddError(errors, "cannot flush retained journal parent");

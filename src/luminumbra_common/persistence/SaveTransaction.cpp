@@ -1450,13 +1450,15 @@ bool PrepareReceipt(const fs::path& save_dir,
 // Rebind, flush and obtain the observation through one writable control-file handle.
 detail::NamespaceFlushObservation FlushReceiptCarrier(const fs::path& path,
                                                       const ArtifactIdentity& expected) {
-    const HANDLE file = ::CreateFileW(Filesystem::NativeFilePath(path).c_str(),
-                                      GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
-                                      FILE_SHARE_READ,
-                                      nullptr,
-                                      OPEN_EXISTING,
-                                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
-                                      nullptr);
+    const HANDLE file = ::CreateFileW(
+        Filesystem::NativeFilePath(path).c_str(),
+        GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT |
+            (detail::DurabilityBarriersEnabled().load() ? FILE_FLAG_WRITE_THROUGH : 0),
+        nullptr);
     if (file == INVALID_HANDLE_VALUE)
         return {};
     BY_HANDLE_FILE_INFORMATION info{};
