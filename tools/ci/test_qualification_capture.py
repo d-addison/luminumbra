@@ -411,7 +411,8 @@ class CaptureContract(unittest.TestCase):
         doc, run, native, companion = self.msvc_proof()
         variants = [[], [companion, {**companion, "id": 4}]]
         for field, values in (
-                ("name", ("Windows / MSVC Python contracts qualification", "build / Windows / MSVC shard 2/2", "")),
+                ("name", ("Windows / MSVC Python contracts qualification", "build / Windows / MSVC Python contracts",
+                          "build / Windows / MSVC shard 2/2", "")),
                 ("status", ("queued", "in_progress", "unknown", "", None)),
                 ("conclusion", ("failure", "cancelled", "skipped", "timed_out", "neutral", "unknown", "", None)),
                 ("run_id", (11, "10", True, None)),
