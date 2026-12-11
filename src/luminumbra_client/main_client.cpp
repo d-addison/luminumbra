@@ -5887,8 +5887,10 @@ int main(int argc, char* argv[]) {
                                   sp.x, sp.y + 34.0f, sp.z + 36.0f) // high look over the burn patch
                         : g_app.capture.timelapse_creatures
                             ? glm::vec3(sp.x, sp.y + 30.0f, sp.z + 30.0f)
-                        : showcase ? glm::vec3(sp.x, sp.y + 4.0f, sp.z + 22.0f)
-                                   : glm::vec3(sp.x, sp.y + 7.0f, sp.z + 20.0f);
+                        : showcase
+                            ? glm::vec3(sp.x, sp.y + 4.0f, sp.z + 22.0f)
+                            : Luminumbra::TimelapseVista::GroveFraming(glm::vec3(sp.x, sp.y, sp.z))
+                                  .position;
                     const glm::vec3 target =
                         g_app.capture.timelapse_vista
                             ? Luminumbra::TimelapseVista::VistaFraming(glm::vec3(sp.x, sp.y, sp.z))
@@ -5901,8 +5903,10 @@ int main(int argc, char* argv[]) {
                             ? glm::vec3(sp.x, sp.y - 3.0f, sp.z) // the deepening crater at spawn
                         : g_app.capture.timelapse_fire      ? glm::vec3(sp.x, sp.y, sp.z)
                         : g_app.capture.timelapse_creatures ? glm::vec3(sp.x, sp.y, sp.z - 8.0f)
-                        : showcase ? glm::vec3(sp.x, sp.y + 3.0f, sp.z + 10.0f)
-                                   : glm::vec3(sp.x, sp.y + 2.0f, sp.z);
+                        : showcase
+                            ? glm::vec3(sp.x, sp.y + 3.0f, sp.z + 10.0f)
+                            : Luminumbra::TimelapseVista::GroveFraming(glm::vec3(sp.x, sp.y, sp.z))
+                                  .target;
                     const glm::vec3 d = glm::normalize(target - camPos);
                     g_camera->Position = camPos;
                     g_camera->Yaw = glm::degrees(std::atan2(d.z, d.x));
