@@ -867,7 +867,10 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
     ExpectContains(glow, "vec3 cool = vec3(0.030, 0.040, 0.110);");
     ExpectContains(main, "float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);");
     ExpectContains(main, "duskWarm, lowSunAmount");
-    ExpectContains(main, "pow(max(0.0, moonDot), 48.0)");
+    // Issue #2199: the broad pow-48 aureole lit the horizon band under a low full
+    // moon. Only the tight halo around the disc remains.
+    ExpectContains(main, "pow(max(0.0, moonDot), 256.0)");
+    EXPECT_EQ(main.find("pow(max(0.0, moonDot), 48.0)"), std::string::npos);
     ExpectContains(main, "moonElevationFade()");
     ExpectContains(ExtractBlock(source, "float moonElevationFade()"),
                    "smoothstep(-0.10, 0.25, u_moonDirection.y)");
