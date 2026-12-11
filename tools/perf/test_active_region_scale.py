@@ -74,6 +74,29 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
         self.assertIn('write_bytes("\\n", 1) && flush()', journal)
         self.assertEqual(source.count("MOVEFILE_WRITE_THROUGH"), 2)
 
+    def test_non_durable_save_seam_is_benchmark_only(self):
+        # Shipping persistence must never skip durability barriers: only the
+        # benchmark may establish the fixture scope, and only persistence may
+        # read the process-wide switch.
+        root = Path(__file__).resolve().parents[2]
+        allowed_scope = {"src/luminumbra_common/persistence/DurabilityDiagnostics.h",
+                         "tools/active_regions_bench.cpp"}
+        allowed_switch = {"src/luminumbra_common/persistence/DurabilityDiagnostics.h",
+                          "src/luminumbra_common/persistence/SaveTransaction.cpp"}
+        scope_users, switch_users = set(), set()
+        for top in ("src", "tools", "test"):
+            for path in (root / top).rglob("*"):
+                if path.suffix not in {".h", ".hpp", ".cpp", ".cc", ".inl"} or not path.is_file():
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                relative = path.relative_to(root).as_posix()
+                if "ScopedNonDurableSavesForTesting" in text:
+                    scope_users.add(relative)
+                if "DurabilityBarriersEnabled" in text:
+                    switch_users.add(relative)
+        self.assertEqual(scope_users, allowed_scope)
+        self.assertEqual(switch_users, allowed_switch)
+
     def test_benchmark_capture_is_registered(self):
         root = Path(__file__).resolve().parents[2]
         cmake = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
@@ -101,7 +124,15 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
                 work = Path(command[command.index("--work-dir") + 1])
                 work.mkdir()
                 launches.append(records)
-                return subprocess.CompletedProcess(command, 0, json.dumps(sample(records, 1)))
+                self.assertEqual(command[command.index("--chunks") + 1], "1")
+                self.assertEqual(command[command.index("--durable") + 1], "false")
+                fixture = sample(records, 1)
+                fixture["durable"] = False
+                fixture["durability"] = {
+                    phase: {"file_flushes": 1, "directory_flushes": 0,
+                            "write_through_moves": 0, "skipped_barriers": 1}
+                    for phase in ("create_world", *scale.SAVES)}
+                return subprocess.CompletedProcess(command, 0, json.dumps(fixture))
             with mock.patch.object(scale, "measurement_identity", return_value=identity()), \
                     mock.patch.object(scale.subprocess, "run", side_effect=producer):
                 benchmark_capture(Path("producer"), selected)
@@ -118,6 +149,63 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
                 runpy.run_path(__file__, run_name="__main__")
             self.assertEqual(refused.exception.code, 2)
             launch.assert_not_called()
+
+    def test_producer_workload_is_bounded_and_non_durable(self):
+        # Inspect the real harness call, independently of its workload constants.
+        # A contract must retain both record sizes and reproducibility repeats,
+        # without paying storage flush latency on a shared CI host.
+        for selected, sizes in ((None, [1, 8]), (1, [1]), (8, [8])):
+            with self.subTest(records=selected), \
+                    mock.patch.object(scale, "capture", side_effect=RuntimeError("inspected")) as capture, \
+                    self.assertRaisesRegex(RuntimeError, "inspected"):
+                benchmark_capture(Path("producer"), selected)
+            self.assertEqual(capture.call_args.args[3:6], (sizes, 1, 2))
+            self.assertEqual(capture.call_args.kwargs, {"durable": False})
+
+    def test_perf_cli_retains_full_durable_workload(self):
+        with mock.patch.object(sys, "argv", ["active_region_scale.py", "--binary", "producer",
+                                            "--evidence-dir", "evidence"]), \
+                mock.patch.object(scale, "capture") as capture:
+            self.assertEqual(scale.main(), 0)
+        self.assertEqual(capture.call_args.args[3:], ([8, 32], 4, 3))
+        self.assertEqual(capture.call_args.kwargs, {})
+
+    def test_capture_durability_is_explicit_and_must_match_the_producer(self):
+        for requested in (True, False):
+            for produced in (True, False):
+                with self.subTest(requested=requested, produced=produced), \
+                        tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    fixture = sample()
+                    fixture["durable"] = produced
+                    completed = SimpleNamespace(stdout=json.dumps(fixture))
+                    with mock.patch.object(scale, "measurement_identity", return_value=identity()), \
+                            mock.patch.object(scale.subprocess, "run", return_value=completed) as launch:
+                        if requested == produced:
+                            report = scale.capture(root / "bench", root / "source", root / "evidence",
+                                                   [8], 4, 1, durable=requested)
+                            self.assertIs(report["durable"], requested)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "durability mode mismatch"):
+                                scale.capture(root / "bench", root / "source", root / "evidence",
+                                              [8], 4, 1, durable=requested)
+                            self.assertFalse((root / "evidence/report.json").exists())
+                    command = launch.call_args.args[0]
+                    if requested:
+                        self.assertNotIn("--durable", command)
+                    else:
+                        self.assertEqual(command[-2:], ["--durable", "false"])
+
+    def test_report_refuses_mixed_or_invalid_durability_modes(self):
+        for invalid in (None, 0, 1, "false"):
+            rows = runs()
+            rows[0]["sample"]["durable"] = invalid
+            with self.subTest(durable=invalid), self.assertRaisesRegex(ValueError, "durability mode"):
+                self.report(rows)
+        rows = runs()
+        rows[0]["sample"]["durable"] = False
+        with self.assertRaisesRegex(ValueError, "mixed sample durability modes"):
+            self.report(rows)
 
     def report(self, rows):
         return scale.build_report(rows, [8, 32], 4, 2)
@@ -338,14 +426,25 @@ def benchmark_capture(binary, records=None):
         sizes = [records] if records is not None else [1, 8]
         # Print each step as it ends, so a CTest timeout still shows where the time went.
         report = scale.capture(binary.resolve(), root, evidence, sizes, 1, 2,
-                               lambda step, seconds: print(f"{step}: {seconds:.2f}s", flush=True))
+                               lambda step, seconds: print(f"{step}: {seconds:.2f}s", flush=True),
+                               durable=False)
         case = unittest.TestCase()
+        case.assertIs(report["durable"], False)
         case.assertEqual(json.loads((evidence / "report.json").read_text(encoding="utf-8")), report)
         case.assertEqual(len(report["summaries"]), len(sizes) * (len(scale.SCHEDULER) + len(scale.SAVES)))
         for records in sizes:
             for repeat in range(2):
                 run = json.loads((evidence / f"sample-{records}-{repeat}.json").read_text(encoding="utf-8"))
                 scale.validate_sample(run["sample"], records, 1)
+                case.assertIs(run["sample"]["durable"], False)
+                case.assertEqual(set(run["sample"]["durability"]), {"create_world", *scale.SAVES})
+                for counts in run["sample"]["durability"].values():
+                    # Count requests as before, but prove every storage barrier
+                    # was skipped, including world creation and worker saves.
+                    barriers = sum(counts[key] for key in
+                                   ("file_flushes", "directory_flushes", "write_through_moves"))
+                    case.assertGreater(barriers, 0)
+                    case.assertEqual(counts["skipped_barriers"], barriers)
                 case.assertEqual(run["identity"], report["identity"])
                 case.assertTrue((evidence / f"fixture-{records}-{repeat}").is_dir())
         cleanup = time.monotonic()

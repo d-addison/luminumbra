@@ -178,7 +178,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                 self.assertEqual(source.count(refusal), 1)
                 self.assertGreater(pin_position, source.index(refusal),
                                    'weather pin must follow every run-mode refusal')
-        self.assertGreater(pin_position, code.rindex('refuse_verdict_run('))
+        # Hardware admission (including framebuffer size) can refuse later; those
+        # incomplete runs retain the accepted CLI weather label.
         guard = 'if(capture_verdict&&pin_clear_weather)'
         self.assertEqual(cpp_block(source, guard), '{capture_verdict->set_weather_pin(true);}')
         # The last refusal returns before the guarded setter; accepted time-lapses
@@ -514,7 +515,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("hang_watchdog->stop();", normal)
         self.assertEqual(self.client.count("glfwDestroyWindow(window);"), 1)
         self.assertEqual(self.client.count("glfwTerminate();"), 1)
-        self.assertEqual(self.client.count("teardown_client("), 7)
+        self.assertEqual(self.client.count("teardown_client("), 8)
 
     def test_client_loads_runtime_defaults_before_explicit_override(self):
         load = ("g_systemConfig=luminumbra::core::SystemConfig::LoadFromRuntimeRoot("
@@ -847,7 +848,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                          "FILE_FLAG_OPEN_REPARSE_POINT", "::GetFileInformationByHandle(m_handle,&info)",
                          "Detail::WindowsDisposeLink(retiring)", "ReadFileIdentity(path,named)",
                          "std::uint64_tmaximum=512", "current[5]>maximum", "current[5]>bytes.max_size()",
-                         "Detail::FlushSavedFile(m_handle)", "::fsync(m_descriptor)"):
+                         "Detail::FlushSavedFile(m_handle)", "SyncSavedFile(m_descriptor)"):
             self.assertIn(required, native)
         self.assertLess(native.index("current[5]>maximum"), native.index("bytes.assign("))
         identity = service[service.index("boolReadFileIdentity("):service.index("boolSameFileIdentity(")]
@@ -1014,7 +1015,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         publication = service.split("boolReplaceRegionFileAtomically(", 2)[1]
         self.assertIn("constDWORDflags=MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH;", publication)
         ordered = ("if(artifacts){artifacts->publish_file(temp,destination);returntrue;}",
-                   "::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),flags)", "constDWORDattributes_error=::GetLastError()",
+                   "::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),Detail::SavedMoveFlags(flags))", "constDWORDattributes_error=::GetLastError()",
                    "if(retained_payload)retained_payload->retain_publication_identity();",
                    "autofile=::CreateFileW(Filesystem::NativeFilePath(temp).c_str(),",
                    "Detail::WindowsPublishWithoutReplacement(")
@@ -1024,7 +1025,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             position = publication.index(value, offset)
             positions.append(position)
             offset = position + len(value)
-        replacement = publication.index("::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),flags)")
+        replacement = publication.index("::MoveFileExW(Filesystem::NativeFilePath(temp).c_str(),Filesystem::NativeFilePath(destination).c_str(),Detail::SavedMoveFlags(flags))")
         self.assertIn("if(retained_payload)retained_payload->retain_publication_identity();",
                       publication[:replacement])
         self.assertEqual(positions, sorted(positions))
@@ -1073,7 +1074,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         promotion = service[service.index("boolpromote_seed("):
                             service.index("booltruncate_payload(")]
         windows, posix = promotion.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
-        self.assertIn("::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),Filesystem::NativeFilePath(destination).c_str(),MOVEFILE_WRITE_THROUGH)", windows)
+        self.assertIn("::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),Filesystem::NativeFilePath(destination).c_str(),Detail::SavedMoveFlags(MOVEFILE_WRITE_THROUGH))", windows)
         self.assertNotIn("MOVEFILE_REPLACE_EXISTING", windows)
         self.assertIn("occupied=error==ERROR_FILE_EXISTS||error==ERROR_ALREADY_EXISTS;", windows)
         self.assertEqual(posix.count("occupied=errno==EEXIST;"), 3)
@@ -1091,7 +1092,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("returnappend(bytes)&&flush();", writer)
         flushing = staging[staging.index("boolflush()const{"):
                            staging.index("boolreplace(")]
-        for flush in ("Detail::FlushSavedFile(m_handle)", "::fsync(m_descriptor)"):
+        for flush in ("Detail::FlushSavedFile(m_handle)", "SyncSavedFile(m_descriptor)"):
             self.assertIn(flush, flushing)
         windows, posix = flushing.split("#ifdefined(_WIN32)", 1)[1].split("#else", 1)
         self.assertIn("returnDetail::FlushSavedFile(m_handle);", windows)
@@ -1101,6 +1102,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         helper = artifacts[artifacts.index("inlineboolFlushSavedFile(HANDLEfile){"):]
         helper = helper[:helper.index("}") + 1]
         self.assertIn("return::FlushFileBuffers(file)!=0;", helper)
+        # Barriers are skipped only through the scoped non-durable test seam.
+        self.assertIn("if(detail::SkipDurabilityBarrierForTesting())returntrue;", helper)
+        service_source = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
+                                     .read_text(encoding="utf-8"))
+        sync = service_source[service_source.index("intSyncSavedFile(intdescriptor){"):]
+        sync = sync[:sync.index("}") + 1]
+        self.assertIn("if(detail::SkipDurabilityBarrierForTesting())return0;return::fsync(descriptor);", sync)
         self.assertIn("while(flushed!=0&&errno==EINTR);returnflushed==0;", posix)
         self.assertIn("if(!payload_remains&&m_claim_created&&!m_claim.remove())", transaction)
 

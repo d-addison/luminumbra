@@ -627,58 +627,46 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
     def test_required_jobs_run_python_plan_on_mixed_changes_and_publish_route(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         workflow += (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
-        for job in ("python-contracts", "windows-msvc"):
+        for job in ("python-contracts", "windows-msvc-python-contracts"):
             # Split on a job boundary, not nested YAML mappings.
             body = re.split(r"\n  [\w-]+:\n", workflow.split(f"  {job}:\n", 1)[1])[0]
+            job_condition = body.split("    if: ", 1)[1].splitlines()[0]
             for step in ("Install standalone Python test dependencies",
                          "Run standalone Python contracts (including CTest-registered suites)"):
-                condition = body.split(f"      - name: {step}\n", 1)[1].splitlines()[0].strip()
-                expression = condition.removeprefix("if: ${{ ").removesuffix(" }}")
-                # Routine MSVC runs contracts on shard 2; qualification uses its companion.
-                shard_bound = job == "windows-msvc" and step.startswith("Run standalone")
-                for shard in (0, 1, 2):
-                    for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
-                        expected = cpp == "false" or python != "false"
-                        actual = expression.replace("needs.changes.outputs.needs_cpp", repr(cpp)).replace(
-                            "needs.changes.outputs.needs_python", repr(python)
-                        ).replace("matrix.shard", repr(shard)).replace("||", "or").replace("&&", "and")
-                        with self.subTest(job=job, step=step, shard=shard, cpp=cpp, python=python):
-                            self.assertEqual(eval(actual, {"__builtins__": {}}),
-                                             expected and (shard == 2 or not shard_bound))
+                first_line = body.split(f"      - name: {step}\n", 1)[1].splitlines()[0].strip()
+                # Linux gates the steps; Windows gates the entire companion.
+                condition = first_line if job == "python-contracts" else re.search(
+                    r"\((needs\.changes\.outputs\.needs_cpp .*?)\)", job_condition)[1]
+                expression = condition.removeprefix("if: ").removeprefix("${{ ").removesuffix(" }}")
+                for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
+                    expected = cpp == "false" or python != "false"
+                    actual = expression.replace("needs.changes.outputs.needs_cpp", repr(cpp)).replace(
+                        "needs.changes.outputs.needs_python", repr(python)).replace("||", "or")
+                    with self.subTest(job=job, step=step, cpp=cpp, python=python):
+                        self.assertEqual(eval(actual, {"__builtins__": {}}), expected)
             self.assertIn("tools/ci/ci_paths.py python-tests", body)
-            if job == "python-contracts":
-                continue
-            self.assertIn("route: ${{ steps.route.outputs.route }}", body)
-            self.assertIn('echo "$message" >> "$GITHUB_STEP_SUMMARY"', body)
-            self.assertIn("native build skipped by Classify changed paths", body)
-        companion = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc-python-contracts:\n", 1)[1])[0]
-        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.qualification_capture", companion)
+        native = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc:\n", 1)[1])[0]
+        self.assertIn("route: ${{ steps.route.outputs.route }}", native)
+        self.assertIn('echo "$message" >> "$GITHUB_STEP_SUMMARY"', native)
+        self.assertIn("native build skipped by Classify changed paths", native)
+
+    def test_windows_python_contract_failure_is_independent_and_required(self):
+        workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        bodies = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
+                                 workflow.split("\njobs:\n", 1)[1], re.MULTILINE | re.DOTALL))
+        native = bodies["windows-msvc"]
+        self.assertNotIn("Run standalone Python contracts", native)
+        self.assertNotIn("Fail when standalone Python contracts failed", native)
+        self.assertNotIn("steps.python-contracts", native)
+        self.assertIn("Configure, build, and test", native)
+        companion = bodies["windows-msvc-python-contracts"]
         self.assertIn("python -B tools/ci/ci_paths.py python-tests", companion)
         self.assertNotIn("continue-on-error", companion)
         self.assertNotRegex(companion, r"\bcmake\b|\bctest\b|matrix\.shard")
-
-    def test_windows_python_contract_failure_keeps_native_results_and_fails_the_job(self):
-        workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
-        body = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc:\n", 1)[1])[0]
-        steps = re.split(r"\n(?=      - name: )", body)
-        names = [step.split("\n", 1)[0].removeprefix("      - name: ") for step in steps[1:]]
-        python_name = "Run standalone Python contracts (including CTest-registered suites)"
-        fail_name = "Fail when standalone Python contracts failed"
-        python_step = steps[1 + names.index(python_name)]
-        fail_step = steps[1 + names.index(fail_name)]
-        # The contract step reports its outcome without ending the job, so CTest still runs.
-        self.assertIn("\n        id: python-contracts\n", python_step)
-        self.assertIn("\n        continue-on-error: true\n", python_step)
-        self.assertLess(names.index(python_name), names.index("Configure, build, and test"))
-        # The job still fails, after every native and evidence step.
-        self.assertEqual(names[-1], fail_name)
-        self.assertIn("if: ${{ always() && steps.python-contracts.outcome == 'failure' }}", fail_step)
-        self.assertIn("exit 1", fail_step)
-        self.assertNotIn("continue-on-error", fail_step)
-        for name, step in zip(names, steps[1:]):
-            if name != fail_name:
-                with self.subTest(step=name):
-                    self.assertNotIn("steps.python-contracts", step)
+        aggregate = bodies["windows-msvc-result"]
+        self.assertIn("needs: [changes, windows-msvc, windows-msvc-python-contracts]", aggregate)
+        self.assertIn("SHARD_RESULT: ${{ needs.windows-msvc-python-contracts.result }}", aggregate)
+        self.assertIn("name: Require expected Python contracts", aggregate)
 
     def test_linux_python_contracts_have_an_independent_required_lane(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -892,6 +880,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                         # test_workflow_policy; here it is a passing dependency.
                         expression = expression.replace("needs.fast-lane.result", repr("success"))
                         expression = expression.replace("needs.python-contracts.result", repr("success"))
+                        expression = expression.replace("needs.windows-msvc-python-contracts.result", repr("success"))
                         expression = expression.replace("github.event_name", repr("push"))
                         expression = expression.replace("github.event.pull_request.draft", "False")
                         expression = expression.replace("== false", "== False").replace("&&", "and").replace("||", "or")

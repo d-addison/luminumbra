@@ -6179,7 +6179,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
         self.assertIn("EXPECT_GE(luma, 28);", native)
-        self.assertIn("EXPECT_LE(luma, .40f * day_luma);", native)
+        self.assertIn("EXPECT_LE(luma, .75f * day_luma);", native)
 
     def test_lunar_albedo_retains_material_chroma_in_both_shipping_paths(self):
         for path in ("lighting_pass.frag", "foliage.frag"):

@@ -540,12 +540,15 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         promotion = body(writer, "bool promote_seed(")
         self.assertEqual(writer.count("::MoveFileExW("), 2)
         self.assertIn("::MoveFileExW(Filesystem::NativeFilePath(m_path).c_str(),"
-                      "Filesystem::NativeFilePath(destination).c_str(),MOVEFILE_WRITE_THROUGH)",
+                      "Filesystem::NativeFilePath(destination).c_str(),"
+                      "Detail::SavedMoveFlags(MOVEFILE_WRITE_THROUGH))",
                       re.sub(r"\s+", "", promotion))
         self.assertNotIn("MOVEFILE_REPLACE_EXISTING", promotion)
         replacing = body(writer, "bool ReplaceRegionFileAtomically(").split("#else", 1)[0]
         removing = body(writer, "bool WorldSaveService::durable_remove(")
         self.assertIn("MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH", replacing)
+        # Only the explicit non-durable test seam may drop write-through.
+        self.assertIn("Detail::SavedMoveFlags(flags)", replacing)
         self.assertNotIn("::ReplaceFileW(", replacing)
         self.assertIn("retained_payload->retain_publication_identity()", replacing)
         self.assertIn("StagingFile retained(path, StagingFile::Mode::Inspect)", removing)
