@@ -23,6 +23,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import active_region_scale as scale
 
 
+SOURCE_SUFFIXES = {".h", ".hpp", ".cpp", ".cc", ".inl"}
+
+
+def seam_candidates(root, needles):
+    """Source files under src/, tools/ and test/ that may contain any needle.
+
+    Reading every source file costs seconds on a loaded Windows runner, so let
+    git grep narrow the set (tracked and untracked files alike). Without a git
+    work tree, fall back to walking the three directories.
+    """
+    command = ["git", "-C", str(root), "grep", "--untracked", "-l", "-F"]
+    for needle in needles:
+        command += ["-e", needle]
+    command += ["--", "src", "tools", "test"]
+    try:
+        listed = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError:
+        listed = None
+    if listed is not None and listed.returncode in (0, 1):
+        paths = (root / line for line in listed.stdout.splitlines() if line)
+    else:
+        paths = (path for top in ("src", "tools", "test") for path in (root / top).rglob("*"))
+    return sorted(path for path in paths if path.suffix in SOURCE_SUFFIXES and path.is_file())
+
+
 def identity():
     return {"revision": "a" * 40, "source_dirty": False, "binary_sha256": "b" * 64,
             "fixture_hash": "c" * 64, "recipe": scale.RECIPE}
@@ -84,16 +109,14 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
         allowed_switch = {"src/luminumbra_common/persistence/DurabilityDiagnostics.h",
                           "src/luminumbra_common/persistence/SaveTransaction.cpp"}
         scope_users, switch_users = set(), set()
-        for top in ("src", "tools", "test"):
-            for path in (root / top).rglob("*"):
-                if path.suffix not in {".h", ".hpp", ".cpp", ".cc", ".inl"} or not path.is_file():
-                    continue
-                text = path.read_text(encoding="utf-8", errors="replace")
-                relative = path.relative_to(root).as_posix()
-                if "ScopedNonDurableSavesForTesting" in text:
-                    scope_users.add(relative)
-                if "DurabilityBarriersEnabled" in text:
-                    switch_users.add(relative)
+        for path in seam_candidates(root, ("ScopedNonDurableSavesForTesting",
+                                           "DurabilityBarriersEnabled")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            relative = path.relative_to(root).as_posix()
+            if "ScopedNonDurableSavesForTesting" in text:
+                scope_users.add(relative)
+            if "DurabilityBarriersEnabled" in text:
+                switch_users.add(relative)
         self.assertEqual(scope_users, allowed_scope)
         self.assertEqual(switch_users, allowed_switch)
 
