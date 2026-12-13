@@ -616,9 +616,15 @@ class RecordTests(unittest.TestCase):
         path = ROOT / "docs/release-gates/v0.3.2.json"
         value = gate.parse_json(path.read_bytes(), gate.RECORD_LIMIT)
         self.assertEqual(tuple(item["id"] for item in value["gates"]), gate.GATE_IDS)
-        # The record names the engine version in VERSION.
+        # The record names the engine version in VERSION until the release ships. After that
+        # VERSION moves on to the next -dev and the record stays behind as the qualified record.
         version = gate.parse_release_version((ROOT / "VERSION").read_text(encoding="utf-8").strip(), "file")
-        self.assertEqual(version.core, value["version"])
+        def numeric(core):
+            return tuple(int(part) for part in core.split("."))
+        if version.core != value["version"]:
+            self.assertGreater(numeric(version.core), numeric(value["version"]))
+            self.assertIsNotNone(value["qualified_commit"],
+                                 "VERSION moved past a release whose record is still a template")
         if value["qualified_commit"] is None:
             # A pending template can never publish.
             gate.validate_record_template(value, "0.3.2")
