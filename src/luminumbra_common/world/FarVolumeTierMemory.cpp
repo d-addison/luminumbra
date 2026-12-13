@@ -1,5 +1,6 @@
 #include "FarVolumeTierMemory.h"
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -55,7 +56,10 @@ FarVolumeTierMemory::Stats(std::size_t tier) const noexcept {
         return std::nullopt;
     const auto gpu = gpu_[tier - 1].load(std::memory_order_acquire);
     const auto total = pool->used();
+    // A worker may have admitted total by CAS and be about to record its peak.
+    // The true peak is already at least total and never decreases.
+    const auto peak_total = std::max(pool->peak(), total);
     return FarVolumeTierMemoryStats{
-        pool->limit(), total >= gpu ? total - gpu : 0, gpu, total, pool->peak(), pool->refusals()};
+        pool->limit(), total >= gpu ? total - gpu : 0, gpu, total, peak_total, pool->refusals()};
 }
 } // namespace Luminumbra::World

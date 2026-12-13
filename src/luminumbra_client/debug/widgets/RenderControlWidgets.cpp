@@ -17,10 +17,7 @@ void DrawDebugViewContents(DeveloperConsole& console, int mode) {
         control.result.clear();
         if (!control.enabled) {
             control.view = Pass::None;
-            control.inspector_open = false;
-            control.armed = false;
-            control.frozen = false;
-            control.inspect_requested = false;
+            Pass::close_inspector(control);
             control.probe_json.clear();
         }
     }
@@ -43,9 +40,7 @@ void DrawDebugViewContents(DeveloperConsole& console, int mode) {
         "Path: mesh=hashed, SDF=orange, heightfield=blue, unknown=magenta hatch");
     if (ImGui::Checkbox("Single-pixel inspector", &control.inspector_open) &&
         !control.inspector_open) {
-        control.armed = false;
-        control.inspect_requested = false;
-        control.zoom_texture = 0;
+        Pass::close_inspector(control);
     }
     ImGui::Text("Render attachment: %u x %u (top-left texels)",
                 control.extent.width,

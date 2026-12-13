@@ -10,6 +10,7 @@
 #include "core/TimelapseVista.h"
 #include "player/SaveAnchor.h"
 #include "rendering/PerfLeverSwitches.h"
+#include "rendering/SkyBandMetrics.h"
 #include "rendering/TreeImpostorPolicy.h"
 
 #include <array>
@@ -18,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace Luminumbra::Client::Player;
 using Luminumbra::Rendering::TreeImpostorsRequested;
@@ -250,6 +252,23 @@ TEST(TimelapseVista, FramingLooksTowardTheSunsetSideJustBelowTheHorizon) {
     EXPECT_FLOAT_EQ(moved.position.x - framing.position.x, 5.0f);
     EXPECT_FLOAT_EQ(moved.target.y - framing.target.y, -3.0f);
     EXPECT_FLOAT_EQ(moved.target.z - framing.target.z, 7.0f);
+}
+
+TEST(TimelapseVista, GroveFramingContainsTheCompleteHorizonAuditWindow) {
+    namespace R = Luminumbra::Rendering;
+    const glm::vec3 spawn(8.0f, 15.0f, 8.0f);
+    const auto framing = TV::GroveFraming(spawn);
+    const glm::vec3 direction = glm::normalize(framing.target - framing.position);
+    const double pitch = std::asin(static_cast<double>(direction.y));
+    constexpr double pi = 3.14159265358979323846;
+    for (const int height : {800, 1600}) {
+        const double horizon = R::HorizonRowFromTop(height, pi / 4.0, pitch);
+        const std::vector<unsigned char> pixels(static_cast<std::size_t>(3840 * height * 3), 30);
+        EXPECT_TRUE(R::MeasureHorizonGlow(pixels, 3840, height, horizon).judged) << horizon;
+        EXPECT_TRUE(R::MeasureHorizonRowStep(pixels, 3840, height, horizon).judged) << horizon;
+    }
+    const auto moved = TV::GroveFraming(spawn + glm::vec3(5.0f, -3.0f, 7.0f));
+    EXPECT_EQ(moved.target - moved.position, framing.target - framing.position);
 }
 
 TEST(TimelapseVista, PanAccumulatesPerCapturedFrameAndZeroKeepsTheFramingFixed) {

@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -812,6 +813,368 @@ TEST(StaticSceneImport, RefusesAmbiguousScenesAndEmptySelectedScene) {
                             ""));
     EXPECT_FALSE(process_gltf_checked(input.string(), output.string()));
     EXPECT_FALSE(std::filesystem::exists(output));
+}
+
+namespace {
+
+using Vec3 = std::array<double, 3>;
+using Mat4 = std::array<double, 16>; // Column-major, matching glTF.
+
+Mat4 MultiplyMatrices(const Mat4& parent, const Mat4& local) {
+    Mat4 result{};
+    for (size_t col = 0; col < 4; ++col) {
+        for (size_t row = 0; row < 4; ++row) {
+            for (size_t k = 0; k < 4; ++k)
+                result[col * 4 + row] += parent[k * 4 + row] * local[col * 4 + k];
+        }
+    }
+    return result;
+}
+
+struct PlacedNode {
+    Vec3 translation{0, 0, 0};
+    Vec3 rotationAxis{0, 0, 1};
+    double rotationDegrees = 0;
+    Vec3 scale{1, 1, 1};
+    int parent = -1;
+    bool hasMesh = false;
+    bool useMatrix = false; // Serialize the same transform as a glTF matrix.
+};
+
+Mat4 LocalMatrix(const PlacedNode& node) {
+    const double angle = node.rotationDegrees * 3.14159265358979323846 / 180.0;
+    const double axisLength = std::sqrt(node.rotationAxis[0] * node.rotationAxis[0] +
+                                        node.rotationAxis[1] * node.rotationAxis[1] +
+                                        node.rotationAxis[2] * node.rotationAxis[2]);
+    const double s = std::sin(angle / 2) / axisLength;
+    const double x = node.rotationAxis[0] * s;
+    const double y = node.rotationAxis[1] * s;
+    const double z = node.rotationAxis[2] * s;
+    const double w = std::cos(angle / 2);
+    const double r[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
+                            {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
+                            {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)}};
+    Mat4 matrix{};
+    for (size_t col = 0; col < 3; ++col) {
+        for (size_t row = 0; row < 3; ++row)
+            matrix[col * 4 + row] = r[row][col] * node.scale[col];
+        matrix[12 + col] = node.translation[col];
+    }
+    matrix[15] = 1;
+    return matrix;
+}
+
+std::string Number(double value) {
+    char text[40];
+    std::snprintf(text, sizeof(text), "%.9g", value);
+    return text;
+}
+
+std::string NodeJson(const PlacedNode& node, const std::vector<int>& children) {
+    std::string json = "{";
+    if (node.hasMesh)
+        json += R"("mesh": 0, )";
+    if (!children.empty()) {
+        json += R"("children": [)";
+        for (size_t i = 0; i < children.size(); ++i)
+            json += (i ? "," : "") + std::to_string(children[i]);
+        json += "], ";
+    }
+    if (node.useMatrix) {
+        const Mat4 matrix = LocalMatrix(node);
+        json += R"("matrix": [)";
+        for (size_t i = 0; i < matrix.size(); ++i)
+            json += (i ? "," : "") + Number(matrix[i]);
+        json += "]}";
+        return json;
+    }
+    const double angle = node.rotationDegrees * 3.14159265358979323846 / 180.0;
+    const double axisLength = std::sqrt(node.rotationAxis[0] * node.rotationAxis[0] +
+                                        node.rotationAxis[1] * node.rotationAxis[1] +
+                                        node.rotationAxis[2] * node.rotationAxis[2]);
+    json += R"("translation": [)" + Number(node.translation[0]) + "," +
+            Number(node.translation[1]) + "," + Number(node.translation[2]) + R"(], "rotation": [)";
+    for (const double axis : node.rotationAxis)
+        json += Number(axis * std::sin(angle / 2) / axisLength) + ",";
+    json += Number(std::cos(angle / 2)) + R"(], "scale": [)" + Number(node.scale[0]) + "," +
+            Number(node.scale[1]) + "," + Number(node.scale[2]) + "]}";
+    return json;
+}
+
+std::string HierarchyJson(const std::vector<PlacedNode>& nodes) {
+    std::string json = R"("nodes": [)";
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        std::vector<int> children;
+        for (size_t c = 0; c < nodes.size(); ++c)
+            if (nodes[c].parent == static_cast<int>(i))
+                children.push_back(static_cast<int>(c));
+        json += (i ? "," : "") + NodeJson(nodes[i], children);
+    }
+    return json + "]";
+}
+
+std::string RootList(const std::vector<PlacedNode>& nodes) {
+    std::string roots;
+    for (size_t i = 0; i < nodes.size(); ++i)
+        if (nodes[i].parent < 0)
+            roots += (roots.empty() ? "" : ",") + std::to_string(i);
+    return R"("scenes": [{"nodes": [)" + roots + "]}]";
+}
+
+Vec3 Transform(const Mat4& m, const Vec3& p) {
+    Vec3 result{m[12], m[13], m[14]};
+    for (size_t row = 0; row < 3; ++row)
+        for (size_t col = 0; col < 3; ++col)
+            result[row] += m[col * 4 + row] * p[col];
+    return result;
+}
+
+Vec3 Cross(const Vec3& a, const Vec3& b) {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
+double Determinant3(const Mat4& m) {
+    const Vec3 c0{m[0], m[1], m[2]}, c1{m[4], m[5], m[6]}, c2{m[8], m[9], m[10]};
+    const Vec3 c = Cross(c1, c2);
+    return c0[0] * c[0] + c0[1] * c[1] + c0[2] * c[2];
+}
+
+Vec3 Sub(const Vec3& a, const Vec3& b) {
+    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+// Independent oracle for one placed instance of the two-triangle fixture. The
+// expected normal comes from the transformed counter-clockwise triangle edges,
+// not from the inverse transpose, so it is checked by a different derivation.
+void AppendExpected(const Mat4& world,
+                    const std::vector<ExpectedVertex>& authored,
+                    std::vector<ExpectedVertex>& expected) {
+    const double orientation = Determinant3(world) < 0 ? -1 : 1;
+    for (size_t triangle = 0; triangle < authored.size(); triangle += 3) {
+        Vec3 corner[3];
+        for (size_t lane = 0; lane < 3; ++lane) {
+            const auto& p = authored[triangle + lane].pos;
+            corner[lane] = Transform(world, {p[0], p[1], p[2]});
+        }
+        Vec3 normal = Cross(Sub(corner[1], corner[0]), Sub(corner[2], corner[0]));
+        const double length =
+            std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+        for (size_t lane = 0; lane < 3; ++lane) {
+            ExpectedVertex vertex = authored[triangle + lane];
+            for (size_t axis = 0; axis < 3; ++axis) {
+                vertex.pos[axis] = static_cast<float>(corner[lane][axis]);
+                vertex.norm[axis] = static_cast<float>(orientation * normal[axis] / length);
+            }
+            expected.push_back(vertex);
+        }
+    }
+}
+
+// Absolute tolerance for coordinates below 100 after float composition.
+constexpr float kPlacementTolerance = 2e-4f;
+
+void ExpectPlacedMesh(const ProcessedMesh& mesh, const std::vector<ExpectedVertex>& expected) {
+    ASSERT_EQ(mesh.vertices.size(), expected.size());
+    ASSERT_EQ(mesh.indices.size(), expected.size());
+    std::array<float, 3> minimum = {expected[0].pos[0], expected[0].pos[1], expected[0].pos[2]};
+    auto maximum = minimum;
+    for (const auto& vertex : expected) {
+        for (size_t axis = 0; axis < 3; ++axis) {
+            minimum[axis] = std::min(minimum[axis], vertex.pos[axis]);
+            maximum[axis] = std::max(maximum[axis], vertex.pos[axis]);
+        }
+        EXPECT_TRUE(std::any_of(
+            mesh.vertices.begin(),
+            mesh.vertices.end(),
+            [&](const Vertex& actual) {
+                for (size_t axis = 0; axis < 3; ++axis) {
+                    if (std::fabs(actual.pos[axis] - vertex.pos[axis]) > kPlacementTolerance ||
+                        std::fabs(actual.norm[axis] - vertex.norm[axis]) > kPlacementTolerance)
+                        return false;
+                }
+                return std::fabs(actual.uv[0] - vertex.uv[0]) < kPlacementTolerance &&
+                       std::fabs(actual.uv[1] - vertex.uv[1]) < kPlacementTolerance;
+            }))
+            << "missing vertex " << vertex.pos[0] << "," << vertex.pos[1] << "," << vertex.pos[2];
+    }
+    float radiusSquared = 0;
+    for (size_t axis = 0; axis < 3; ++axis) {
+        const float center = (minimum[axis] + maximum[axis]) / 2;
+        EXPECT_NEAR(mesh.header.boundingSphere[axis], center, kPlacementTolerance);
+        radiusSquared += (maximum[axis] - center) * (maximum[axis] - center);
+    }
+    EXPECT_NEAR(mesh.header.boundingSphere[3], std::sqrt(radiusSquared), kPlacementTolerance);
+    for (size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const auto& a = mesh.vertices[mesh.indices[i]];
+        const auto& b = mesh.vertices[mesh.indices[i + 1]];
+        const auto& c = mesh.vertices[mesh.indices[i + 2]];
+        const Vec3 geometric = Cross(
+            {double(b.pos[0]) - a.pos[0], double(b.pos[1]) - a.pos[1], double(b.pos[2]) - a.pos[2]},
+            {double(c.pos[0]) - a.pos[0],
+             double(c.pos[1]) - a.pos[1],
+             double(c.pos[2]) - a.pos[2]});
+        EXPECT_GT(geometric[0] * a.norm[0] + geometric[1] * a.norm[1] + geometric[2] * a.norm[2], 0)
+            << "triangle " << i / 3 << " winding disagrees with its normal";
+    }
+}
+
+std::string ErrorsOf(const std::filesystem::path& input, const std::filesystem::path& output) {
+    testing::internal::CaptureStderr();
+    const bool converted = process_gltf_checked(input.string(), output.string());
+    const std::string errors = testing::internal::GetCapturedStderr();
+    EXPECT_FALSE(converted) << errors;
+    return errors;
+}
+
+void WriteGlb(const std::filesystem::path& gltf, const std::filesystem::path& glb) {
+    std::string json = FileBytes(gltf);
+    while (json.size() % 4 != 0)
+        json.push_back(' ');
+    const auto put = [](std::string& out, uint32_t value) {
+        out.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    std::string bytes;
+    put(bytes, 0x46546C67); // "glTF"
+    put(bytes, 2);
+    put(bytes, static_cast<uint32_t>(12 + 8 + json.size()));
+    put(bytes, static_cast<uint32_t>(json.size()));
+    put(bytes, 0x4E4F534A); // "JSON"
+    bytes += json;
+    std::ofstream out(glb, std::ios::binary);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+} // namespace
+
+TEST(StaticSceneImport, ComposesDeepHierarchiesWithMirroringAndNonuniformScaleAgainstOracle) {
+    struct Case {
+        const char* name;
+        std::vector<PlacedNode> nodes;
+    };
+    const std::vector<Case> cases = {
+        {"two mirrors cancel and keep winding",
+         {{{1, 2, 3}, {0, 0, 1}, 30, {-1, 1, 1}, -1, false},
+          {{0, 0, 0}, {1, 0, 0}, 50, {1, 2, 3}, 0, false},
+          {{-4, 1, 0}, {0, 1, 0}, -20, {2, -1, 1}, 1, true}}},
+        {"ancestor mirror alone reverses winding",
+         {{{0, 0, 0}, {0, 0, 1}, 0, {1, 1, -1}, -1, false},
+          {{2, 1, 0}, {0, 0, 1}, 90, {1, 3, 1}, 0, true}}},
+        {"rotated child of a nonuniformly scaled ancestor shears",
+         {{{0, 0, 0}, {0, 1, 0}, 90, {1, 5, 1}, -1, false},
+          {{1, 1, 1}, {0, 0, 1}, 45, {1, 1, 1}, 0, true},
+          {{0, 0, 3}, {1, 1, 0}, 0, {-1, -1, -1}, 0, true}}},
+        {"matrix ancestor with a mirrored column and a TRS leaf",
+         {{{3, -2, 1}, {1, 1, 1}, 70, {-2, 1, 4}, -1, false, true},
+          {{0.5, 0, 0}, {0, 0, 1}, 15, {1, -2, 1}, 0, true}}},
+        {"sibling instances under one transform stay independent",
+         {{{10, 0, 0}, {0, 0, 1}, 180, {1, 1, -1}, -1, false},
+          {{0, 0, 0}, {0, 0, 1}, 0, {1, 1, 1}, 0, true},
+          {{0, 5, 0}, {0, 0, 1}, 0, {1, -1, 1}, 0, true},
+          {{0, 0, 2}, {0, 0, 1}, 0, {1, 1, 1}, -1, true}}},
+    };
+    const TempDirectory temp;
+    const auto input = temp.path() / "hierarchy.gltf";
+    const auto output = temp.path() / "hierarchy.lmesh";
+    for (const auto& scenario : cases) {
+        SCOPED_TRACE(scenario.name);
+        const auto authored = WriteTwoPrimitiveGltf(input);
+        ASSERT_TRUE(ReplaceGltf(input, R"("nodes": [{"mesh": 0}])", HierarchyJson(scenario.nodes)));
+        ASSERT_TRUE(ReplaceGltf(input, R"("scenes": [{"nodes": [0]}])", RootList(scenario.nodes)));
+        std::vector<Mat4> worlds(scenario.nodes.size());
+        std::vector<ExpectedVertex> expected;
+        for (size_t i = 0; i < scenario.nodes.size(); ++i) {
+            const auto& node = scenario.nodes[i];
+            worlds[i] = node.parent < 0 ? LocalMatrix(node)
+                                        : MultiplyMatrices(worlds[static_cast<size_t>(node.parent)],
+                                                           LocalMatrix(node));
+            if (node.hasMesh)
+                AppendExpected(worlds[i], authored, expected);
+        }
+        ASSERT_TRUE(process_gltf_checked(input.string(), output.string()));
+        ExpectPlacedMesh(ReadLmesh(output), expected);
+        // Conversion is byte-repeatable and independent of the output name.
+        const auto first = FileBytes(output);
+        const auto second = temp.path() / "hierarchy-again.lmesh";
+        ASSERT_TRUE(process_gltf_checked(input.string(), second.string()));
+        EXPECT_EQ(FileBytes(second), first);
+    }
+}
+
+TEST(StaticSceneImport, GlbContainerPreservesPlacementBytesOfGltf) {
+    const TempDirectory temp;
+    const auto gltf = temp.path() / "placed.gltf";
+    const auto glb = temp.path() / "placed.glb";
+    const auto fromGltf = temp.path() / "from-gltf.lmesh";
+    const auto fromGlb = temp.path() / "from-glb.lmesh";
+    const std::vector<PlacedNode> nodes = {{{3, -1, 2}, {0, 1, 0}, 35, {-2, 3, 1}, -1, true}};
+    const auto authored = WriteTwoPrimitiveGltf(gltf);
+    ASSERT_TRUE(ReplaceGltf(gltf, R"("nodes": [{"mesh": 0}])", HierarchyJson(nodes)));
+    WriteGlb(gltf, glb);
+    ASSERT_TRUE(process_gltf_checked(gltf.string(), fromGltf.string()));
+    ASSERT_TRUE(process_gltf_checked(glb.string(), fromGlb.string()));
+    EXPECT_EQ(FileBytes(fromGlb), FileBytes(fromGltf));
+    std::vector<ExpectedVertex> expected;
+    AppendExpected(LocalMatrix(nodes[0]), authored, expected);
+    ExpectPlacedMesh(ReadLmesh(fromGlb), expected);
+    // The compiled layout is the fixed 28-byte header, 32-byte vertices and
+    // 32-bit indices, with no node, placement or provenance fields.
+    EXPECT_EQ(FileBytes(fromGlb).size(), sizeof(LMeshHeader) + 6 * sizeof(Vertex) + 6 * 4);
+    EXPECT_EQ(FileBytes(fromGlb).substr(0, 4), "LMSH");
+}
+
+TEST(StaticSceneImport, RefusesUnsupportedPrimitiveModesAndSingularPlacementsByRule) {
+    struct Refusal {
+        std::string from;
+        std::string to;
+        const char* rule;
+    };
+    std::vector<Refusal> refusals;
+    for (const int mode : {0, 1, 2, 3, 5, 6})
+        refusals.push_back({R"("indices": 3})",
+                            R"("indices": 3, "mode": )" + std::to_string(mode) + "}",
+                            "mesh.topology"});
+    const std::string nodes = R"("nodes": [{"mesh": 0}])";
+    refusals.push_back(
+        {nodes, R"("nodes": [{"mesh": 0, "scale": [0,1,1]}])", "scene.singular_transform"});
+    refusals.push_back(
+        {nodes, R"("nodes": [{"mesh": 0, "scale": [1,-0.0,1]}])", "scene.singular_transform"});
+    refusals.push_back({nodes,
+                        R"("nodes": [{"children": [1], "scale": [1,1,0]}, {"mesh": 0}])",
+                        "scene.singular_transform"});
+    refusals.push_back({nodes,
+                        R"("nodes": [{"mesh": 0, "matrix": [1,2,3,0, 2,4,6,0, 0,0,1,0, 0,0,0,1]}])",
+                        "scene.singular_transform"});
+    refusals.push_back({nodes,
+                        R"("nodes": [{"children": [1], "scale": [1e30,1e30,1e30]},
+                                     {"mesh": 0, "scale": [1e30,1e30,1e30]}])",
+                        "scene.transform"});
+    refusals.push_back({nodes,
+                        R"("nodes": [{"mesh": 0, "matrix": [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],
+                                      "scale": [2,2,2]}])",
+                        "scene.transform"});
+    refusals.push_back({nodes,
+                        R"("nodes": [{"mesh": 0, "matrix": [1,0,0,0.5,0,1,0,0,0,0,1,0,0,0,0,1]}])",
+                        "scene.transform"});
+    refusals.push_back({nodes,
+                        R"("nodes": [{"children": [1], "rotation": [0,0,0,3]}, {"mesh": 0}])",
+                        "scene.rotation"});
+    refusals.push_back(
+        {R"("scenes": [{"nodes": [0]}])", R"("scenes": [{"nodes": [0,0]}])", "scene.hierarchy"});
+    refusals.push_back(
+        {R"("asset": {"version": "2.0"})",
+         R"("asset": {"version": "2.0"}, "extensionsRequired": ["UNKNOWN_required"])",
+         "extension.unsupported"});
+    const TempDirectory temp;
+    const auto input = temp.path() / "refused.gltf";
+    const auto output = temp.path() / "refused.lmesh";
+    for (const auto& refusal : refusals) {
+        SCOPED_TRACE(refusal.to);
+        WriteTwoPrimitiveGltf(input);
+        ASSERT_TRUE(ReplaceGltf(input, refusal.from, refusal.to));
+        const std::string errors = ErrorsOf(input, output);
+        EXPECT_NE(errors.find(std::string("[") + refusal.rule + "]"), std::string::npos) << errors;
+        EXPECT_FALSE(std::filesystem::exists(output));
+    }
 }
 
 // ---------------------------------------------------------------------------

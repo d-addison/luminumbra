@@ -90,6 +90,7 @@ public:
     std::optional<FarVolumeGpuLease> ReserveGpu(std::size_t tier, std::uint64_t bytes) noexcept;
     // Diagnostics, NOT an admission decision. A concurrently compiling worker
     // can change used/peak between observations; cpu is clamped against skew.
+    // The peak is clamped to the sampled total, already admitted by the pool.
     // Owner sampling after drain gives exact CPU + GPU = total observations.
     std::optional<FarVolumeTierMemoryStats> Stats(std::size_t tier) const noexcept;
 

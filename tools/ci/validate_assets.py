@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import subprocess
@@ -44,29 +45,70 @@ def classify(path: str) -> tuple[str, str] | None:
     return None
 
 
+@contextmanager
+def index_reader(root: Path):
+    command = ["git", "-C", str(root), "cat-file", "--batch"]
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        yield process
+    except BaseException:
+        # Do not wait on a child that may be blocked writing an unread payload.
+        process.kill()
+        raise
+    finally:
+        try:
+            process.stdin.close()
+        finally:
+            try:
+                process.stdout.close()
+            finally:
+                returncode = process.wait()
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, command)
+
+
+def read_index_blob(process, relative: str) -> bytes:
+    if "\n" in relative:
+        raise ValueError(f"asset path contains a newline: {relative!r}")
+    spec = f":{relative}".encode("utf-8", "surrogateescape")
+    process.stdin.write(spec + b"\n")
+    process.stdin.flush()
+    header = process.stdout.readline()
+    if header == spec + b" missing\n":
+        raise ValueError(f"path '{relative}' does not exist in the index")
+    parts = header.rstrip(b"\n").split(b" ")
+    if (not header.endswith(b"\n") or len(parts) != 3
+            or not parts[0] or any(c not in b"0123456789abcdef" for c in parts[0])
+            or parts[1] != b"blob" or not parts[2].isdigit()):
+        raise ValueError(f"unreadable asset blob: {relative!r}: invalid git cat-file header {header!r}")
+    size = int(parts[2])
+    data = process.stdout.read(size)
+    if len(data) != size or process.stdout.read(1) != b"\n":
+        raise ValueError(f"unreadable asset blob: {relative!r}: truncated or invalid git cat-file payload")
+    return data
+
+
 def build_inventory(root: Path) -> dict:
     files = []
-    for relative in tracked(root):
-        classification = classify(relative)
-        if classification is None:
-            raise ValueError(f"unclassified asset: {relative}")
-        license_id, source = classification
-        # Inventory the bytes Git publishes, not a checkout's transformed
-        # working-tree bytes.  In particular, Windows may materialize text
-        # assets with CRLF even though source archives contain the canonical
-        # blob bytes.
-        data = subprocess.check_output(
-            ["git", "-C", str(root), "show", f":{relative}"]
-        )
-        files.append(
-            {
-                "path": relative,
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "bytes": len(data),
-                "license": license_id,
-                "source": source,
-            }
-        )
+    paths = tracked(root)
+    with index_reader(root) as process:
+        for relative in paths:
+            classification = classify(relative)
+            if classification is None:
+                raise ValueError(f"unclassified asset: {relative}")
+            license_id, source = classification
+            # Inventory the bytes Git publishes, not a checkout's transformed
+            # working-tree bytes (in particular, Windows CRLF conversions).
+            data = read_index_blob(process, relative)
+            files.append(
+                {
+                    "path": relative,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "bytes": len(data),
+                    "license": license_id,
+                    "source": source,
+                }
+            )
     return {"schema": "luminumbra.public_asset_inventory.v1", "files": files}
 
 

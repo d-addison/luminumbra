@@ -64,6 +64,38 @@ def fixture_script(text):
 
 
 
+# A signalled process is runnable until the scheduler lets it die, so a single
+# /proc read can see 'R' or 'S' on a loaded host (#1902). Poll with a bound.
+# Gone from /proc means it was reaped, which is also dead.
+PROCESS_DEAD_STATES = (None, "Z", "X")
+# How long the fixture descendant outlives the start of the stopped-state check.
+SLOW_EXIT_DELAY = 0.5
+
+
+def read_process_state(pid):
+    """State letter from /proc/<pid>/stat, or None when the process is gone."""
+    try:
+        text = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return text.rsplit(") ", 1)[1][0]
+
+
+def wait_for_process_death(pid, guard=HANG_GUARD, *, read_state=read_process_state,
+                           sleep=time.sleep, clock=time.monotonic):
+    """Poll until the process is a zombie or gone; return the last observed state.
+
+    Returns as soon as a dead state appears. After `guard` seconds it returns the
+    last live state, so the caller can fail with what it saw.
+    """
+    deadline = clock() + guard
+    while True:
+        state = read_state(pid)
+        if state in PROCESS_DEAD_STATES or clock() >= deadline:
+            return state
+        sleep(0.005)
+
+
 def specification():
     return M.Specification(ROOT / "vendor/rmlui/rmlui-6.1-source.json",
                            ROOT / "cmake/patches/rmlui-6.1-shadow.patch")
@@ -2880,13 +2912,13 @@ class OwnedCommandLifetime(unittest.TestCase):
 
     def assert_child_stopped(self):
         pid = int((self.root / "child.pid").read_text(encoding="ascii"))
-        before = (self.root / "work").stat().st_size
-        time.sleep(0.12)
-        self.assertEqual(before, (self.root / "work").stat().st_size, "descendant continued work")
+        # The descendant has been signalled, but dying takes scheduler time. Wait
+        # for the death (bounded) before asserting that no work continues.
         if os.name == "posix":
-            status = Path("/proc") / str(pid) / "stat"
-            if status.exists():
-                self.assertEqual(status.read_text(encoding="ascii").split(") ", 1)[1][0], "Z")
+            if (Path("/proc") / str(pid) / "stat").exists():
+                state = wait_for_process_death(pid)
+                self.assertIn(state, PROCESS_DEAD_STATES,
+                              f"descendant still in state {state!r} after {HANG_GUARD} s")
         else:
             import ctypes
             from ctypes import wintypes
@@ -2899,11 +2931,56 @@ class OwnedCommandLifetime(unittest.TestCase):
             handle = api.OpenProcess(0x00100000, False, pid)
             if handle:
                 try:
-                    self.assertEqual(api.WaitForSingleObject(handle, 0), 0)
+                    self.assertEqual(api.WaitForSingleObject(handle, HANG_GUARD * 1000), 0)
                 finally:
                     api.CloseHandle(handle)
             else:
                 self.assertEqual(ctypes.get_last_error(), 87)
+        before = (self.root / "work").stat().st_size
+        time.sleep(0.12)
+        self.assertEqual(before, (self.root / "work").stat().st_size, "descendant continued work")
+
+    @unittest.skipUnless(os.name == "posix" and Path("/proc/self/stat").exists(), "needs /proc process states")
+    def test_descendant_that_exits_after_the_check_starts_is_accepted_as_a_zombie(self):
+        # A signalled descendant can still be runnable when the check starts on a
+        # loaded host (#1902). Reproduce that without load: the descendant keeps
+        # running for a fixed delay, then exits and stays unreaped.
+        (self.root / "work").write_bytes(b"x")
+        child = subprocess.Popen([sys.executable, "-I", "-B", "-c",
+                                  "import sys, time; time.sleep(float(sys.argv[1]))", str(SLOW_EXIT_DELAY)])
+        self.addCleanup(child.wait)
+        (self.root / "child.pid").write_text(str(child.pid), encoding="ascii")
+        self.assert_child_stopped()
+        self.assertEqual(read_process_state(child.pid), "Z")
+
+    def test_process_death_poll_returns_a_dead_state_as_soon_as_it_appears(self):
+        states = iter(["R", "R", "S", "Z", "R"])
+        sleeps = []
+        result = wait_for_process_death(1, 5, read_state=lambda pid: next(states),
+                                        sleep=sleeps.append, clock=lambda: 0)
+        self.assertEqual(result, "Z")
+        self.assertEqual(len(sleeps), 3)
+        for dead in PROCESS_DEAD_STATES:
+            self.assertEqual(wait_for_process_death(1, 5, read_state=lambda pid: dead,
+                                                    sleep=sleeps.append, clock=lambda: 0), dead)
+
+    def test_process_death_poll_reports_the_last_live_state_after_its_deadline(self):
+        now = [0.0]
+        def sleep(seconds):
+            now[0] += 1
+        states = iter(["R", "S", "S", "R", "R", "R", "R", "R"])
+        result = wait_for_process_death(1, 3, read_state=lambda pid: next(states), sleep=sleep,
+                                        clock=lambda: now[0])
+        self.assertEqual(result, "R")
+        self.assertEqual(now[0], 3)
+
+    @unittest.skipUnless(os.name == "posix" and Path("/proc/self/stat").exists(), "needs /proc process states")
+    def test_child_stopped_check_fails_with_the_last_state_of_a_live_descendant(self):
+        (self.root / "work").write_bytes(b"x")
+        (self.root / "child.pid").write_text(str(os.getpid()), encoding="ascii")
+        with mock.patch.object(sys.modules[__name__], "wait_for_process_death", return_value="S"), \
+                self.assertRaisesRegex(AssertionError, "descendant still in state 'S'"):
+            self.assert_child_stopped()
 
 
     def pipe_exit_after_empty_read(self, final_output, returncode=0):

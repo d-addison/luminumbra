@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <optional>
 
@@ -35,6 +36,13 @@ static_assert(kSheetFootY + 1 == kSheetUniformNames.size());
 // GL query handed to ResolvePassUniformLocations.
 GLint QueryUniformLocation(std::uint32_t program, const char* name) {
     return glGetUniformLocation(program, name);
+}
+
+// Whether any baked site would submit a sheet this frame: the draw loop skips factors below
+// 0.02, and a capture scans at most the baked site factors with the same rule.
+bool AnyLiveSheet(const std::vector<float>& live_factors) {
+    return std::any_of(
+        live_factors.begin(), live_factors.end(), [](float live) { return !(live < 0.02f); });
 }
 
 float SheetTopAt(const Systems::SHIELD_WorldSystem& world, const WaterfallSite& site) {
@@ -329,6 +337,13 @@ void WaterfallPass::execute(const RenderContext& ctx) {
             glEnable(GL_BLEND);
         else
             glDisable(GL_BLEND);
+    } else if (auto* capture = GBufferDiagnosticCapture::Current();
+               capture && m_geometry_built && !m_pages.empty() && !m_sheet_sites.empty() &&
+               AnyLiveSheet(m_live_factors)) {
+        // Live sheets exist but the program cannot run, so they are omitted from the frame.
+        // Record that as unsupported coverage instead of silently certifying the capture.
+        capture->unsupported(
+            "waterfall_shader_unavailable", 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
     }
 }
 

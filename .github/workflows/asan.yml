@@ -339,6 +339,10 @@ jobs:
             build/debug-asan/ctest.junit.selection.json
           if-no-files-found: error
           retention-days: 30
+      - name: Report ASan timings drift (warn-only)
+        if: needs.asan-shard.result == 'success'
+        continue-on-error: true
+        run: python3 tools/ci/ctest_shards.py drift --junit build/debug-asan/ctest.junit.xml --timings tools/ci/asan_timings.json --needs-heavy "$CI_NEEDS_HEAVY"
       - name: Bind manual qualification evidence
         if: always() && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture)
         env:

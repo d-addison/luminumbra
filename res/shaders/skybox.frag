@@ -13,6 +13,9 @@ uniform float u_sunIntensity;
 // dark, instead of riding the clamped u_sunIntensity that saturates to 1 while
 // the sun is still low. Defaulted so older callers fall back to a lit day dome.
 uniform float u_skyDayFactor = 1.0;
+// Eye adaptation of diffuse night/twilight radiance, independent of the solar
+// LUT exposure and the star/disc emitters. Bound by the CPU lunar/twilight model.
+uniform float u_nightSkyGain = 1.0;
 uniform float u_time;
 uniform float u_atmosDensity = 1.0;
 uniform float u_cloudCoverage = 0.5;
@@ -277,7 +280,8 @@ vec3 twilightGlow(vec3 viewDir) {
     float height = 1.0 - smoothstep(-0.25, 0.65, viewDir.y);
     vec3 cool = vec3(0.030, 0.040, 0.110);
     vec3 warm = vec3(0.42, 0.17, 0.07);
-    return mix(cool, warm, clamp(u_skyTwilightWarmth, 0.0, 1.0)) * (u_skyTwilight * lobe * height);
+    return mix(cool, warm, clamp(u_skyTwilightWarmth, 0.0, 1.0))
+           * (u_skyTwilight * lobe * height * u_nightSkyGain);
 }
 
 // Volumetric cloud density at a world-space sample p. Combines the shared 2D
@@ -616,8 +620,9 @@ vec3 legacyGradient(vec3 viewDir) {
 }
 
 // Night base colour. A wide, smooth horizon-to-zenith blend (no step across the horizon row),
-// lifted from near black to a dark blue, plus a faint moon-lit lobe that fades with the moon's
-// elevation. Matches SkyNightFloorBlend in SkyTwilightModel.h.
+// lifted from near black to a dark blue. Matches SkyNightFloorBlend in SkyTwilightModel.h.
+// There is no broad moon lobe: a pow-6 lobe spread tens of degrees from a low full moon and
+// read as a horizon glow through astronomical night (issue #2199).
 float moonElevationFade() {
     return smoothstep(-0.10, 0.25, u_moonDirection.y);
 }
@@ -626,8 +631,7 @@ vec3 nightSkyFloor(vec3 viewDir) {
     const vec3 nightHorizon = vec3(0.010, 0.020, 0.050);
     const vec3 nightZenith = vec3(0.004, 0.009, 0.028);
     vec3 base = mix(nightHorizon, nightZenith, smoothstep(-0.35, 0.6, viewDir.y));
-    float moonLobe = pow(max(dot(viewDir, u_moonDirection), 0.0), 6.0) * moonElevationFade();
-    return base + vec3(0.004, 0.008, 0.016) * moonLobe;
+    return base * u_nightSkyGain;
 }
 
 // Preserve the input luminance, then reduce chroma along its constant-luminance
@@ -803,9 +807,10 @@ void main()
     // --- 3. MOON ---
     float moonDot = dot(viewDir, u_moonDirection);
     float moonMask = smoothstep(0.996, 0.9999, moonDot) * nightFactor;
-    // Tighter halo that fades as the moon sinks, so a low or set moon does not leave
-    // a broad glow on the horizon.
-    float moonGlow = pow(max(0.0, moonDot), 48.0) * nightFactor * 0.16 * moonElevationFade();
+    // Tight aureole (half-strength within about 4 degrees) that fades as the moon sinks,
+    // so a low or set moon does not leave a broad glow on the horizon. pow 48 still added
+    // about 40% of the night floor 20 degrees from a low full moon (issue #2199).
+    float moonGlow = pow(max(0.0, moonDot), 256.0) * nightFactor * 0.16 * moonElevationFade();
     float craterNoise = fbm(viewDir.xy * 25.0, 4);
     vec3 moonSurface = vec3(0.8, 0.8, 0.7) * (0.7 + 0.3 * craterNoise);
     vec3 moonGlowColor = vec3(0.8, 0.9, 1.0) * moonGlow;

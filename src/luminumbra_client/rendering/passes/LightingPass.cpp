@@ -117,6 +117,9 @@ public:
         // Initialize every texel, even when the submitted draw is scissored or clipped.
         glClearTexImage(texture, 0, GL_RGBA, GL_FLOAT, nullptr);
         attached_ = true;
+        // The capture fills every texel of the fullscreen quad even if the caller left GL_LINE.
+        glGetIntegerv(GL_POLYGON_MODE, polygon_.data());
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
         glFramebufferTexture2D(
             GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, texture, 0);
         constexpr std::array<GLenum, 2> outputs = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
@@ -149,12 +152,14 @@ public:
             glDisablei(GL_BLEND, 1);
         }
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous));
+        glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(polygon_[0]));
         attached_ = false;
     }
 
 private:
     GLuint framebuffer_;
     GLint count_ = 0;
+    std::array<GLint, 2> polygon_{};
     std::array<GLenum, 32> buffers_{};
     std::array<GLboolean, 4> mask_{};
     GLboolean blend_ = GL_FALSE;

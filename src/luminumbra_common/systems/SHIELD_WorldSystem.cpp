@@ -4020,7 +4020,7 @@ void SHIELD_WorldSystem::update(entt::registry& registry,
                     collision_refused |= !replace_chunk_collision(*physics_system, *chunk_ptr);
                 }
             }
-            m_activation_index.observe_lifecycle(*chunk_ptr);
+            m_activation_index.observe_collision(*chunk_ptr);
         }
         // Both refused attempts and successful creations consume the frame budget.
         // Only draining the candidate index without refusals completes this pass.
@@ -5129,7 +5129,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
             } else {
                 collision_refused = true;
             }
-            m_activation_index.observe_lifecycle(*chunk);
+            m_activation_index.observe_collision(*chunk);
         }
     }
 
@@ -5910,7 +5910,7 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
                     const auto owner = find_streamed_chunk({cx, span.center_y, cz});
                     if (owner) {
                         (void)replace_chunk_collision(*physics_system, *owner);
-                        m_activation_index.observe_lifecycle(*owner);
+                        m_activation_index.observe_collision(*owner);
                     }
                 }
             }
