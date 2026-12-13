@@ -269,10 +269,10 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     m_impl->host_session->SetJobSystem(&m_impl->host_job_system);
     m_impl->host_session->SetRootPath(config.root_path);
     m_impl->host_session->SetSaveRootPath(client_session->GetSaveRootPath());
-    m_impl->host_session->ApplySystemConfig(
-        config.systems_config_override
-            ? *config.systems_config_override
-            : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(config.root_path));
+    // Forward the client's effective simulation configuration (gates, active regions and
+    // tuning) before the host world exists, so both peers select the same identity and hash
+    // recipe. Never substitute runtime defaults: the client may run an overridden config.
+    m_impl->host_session->ApplySystemConfig(client_session->AppliedSystemConfig());
     if (!m_impl->host_session->CreateWorld(
             "Networked Host",
             std::to_string(config.seed),

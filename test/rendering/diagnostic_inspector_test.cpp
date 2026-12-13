@@ -1,3 +1,4 @@
+#include "../support/UniqueTempPath.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/DiagnosticTargets.h"
@@ -6,6 +7,7 @@
 #include "rendering/Shader.h"
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/passes/GroundDecalPass.h"
+#include "rendering/passes/ParticlePass.h"
 #include "rendering/passes/PlantProcgenPass.h"
 #include <glad/glad.h>
 
@@ -22,6 +24,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -318,6 +321,7 @@ protected:
             plants_.reset_shader();
             decals_.destroy_buffers();
             decals_.reset_shader();
+            ReleaseParticles();
         }
         DiagnosticInspectorFrameGl::TearDown();
     }
@@ -374,12 +378,91 @@ protected:
                           static_cast<GLsizei>(sizeof(pixels)),
                           pixels.data());
     }
+    // One additive emitter whose first particle is a billboard much larger than the
+    // 2x2 target, so every pixel is covered and the contributor plane is deterministic.
+    // The lit-scene target is a plain RGBA16F colour texture, as in the live pipeline.
+    void PrepareParticles() {
+        glGenTextures(1, &lit_texture_);
+        glBindTexture(GL_TEXTURE_2D, lit_texture_);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16F, 2, 2);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glGenFramebuffers(1, &lit_fbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, lit_fbo_);
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, lit_texture_, 0);
+        const GLenum buffer = GL_COLOR_ATTACHMENT0;
+        glDrawBuffers(1, &buffer);
+        ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
+                  static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        // Reversed-Z clear depth of zero: the soft-particle fade must not remove the fixture.
+        const float clear_depth = 0.0f;
+        glClearTexImage(gbuffer_.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &clear_depth);
+        const Luminumbra::TestSupport::ScopedTempFile emitter("particle-capture-", ".json");
+        {
+            std::ofstream out(emitter.Path());
+            out << R"({"schema":"luminumbra.particle_emitter.v1","name":"capture_fixture","type":0,)"
+                   R"("spawn_rate":400.0,"lifetime":2.0,"origin":[0,0,0],"origin_extent":[0,0,0],)"
+                   R"("base_velocity":[0,0,0],"velocity_jitter":0.0,)"
+                   R"("size_curve":[20,20,20,20,20],"color_r_curve":[1,1,1,1,1],)"
+                   R"("color_g_curve":[1,1,1,1,1],"color_b_curve":[1,1,1,1,1],)"
+                   R"("color_a_curve":[1,1,1,1,1],"atlas_layer":0,"blend":"additive"})";
+        }
+        particles_.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        particles_.init_buffers();
+        particles_ready_ = true;
+        ASSERT_TRUE(particles_.shader()->IsValid());
+        ASSERT_NE(particles_.add_emitter(emitter.Path(), {0, 0, -4}),
+                  ParticlePass::kInvalidEmitter);
+        particles_.rebuild_emitter_descriptors(1337, 120);
+        particles_.update(.25f);
+        ASSERT_GT(particles_.frame_instance_count(), 0u);
+        ctx_.lit_scene = FboHandle{lit_fbo_};
+        ctx_.point_lights = &no_lights_;
+        ctx_.sky_ambient_color = {.3f, .3f, .3f};
+    }
+    std::size_t DrawParticles() {
+        const Camera camera({0, 0, 0}, {0, 1, 0}, -90, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, lit_fbo_);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_CULL_FACE);
+        return particles_.execute(
+            ctx_, camera, ParticlePass::CallerState{.cull_enabled = GL_FALSE});
+    }
+    bool LitSceneWritten() const {
+        std::array<float, 16> pixels{};
+        glGetTextureImage(lit_texture_,
+                          0,
+                          GL_RGBA,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(pixels)),
+                          pixels.data());
+        return std::any_of(pixels.begin(), pixels.end(), [](float value) { return value > 0.0f; });
+    }
     PlantProcgenPass plants_;
     GroundDecalPass decals_;
+    ParticlePass particles_;
 
 private:
+    void ReleaseParticles() {
+        if (particles_ready_) {
+            particles_.destroy_buffers();
+            particles_.reset_shader();
+            particles_ready_ = false;
+        }
+        glDeleteFramebuffers(1, &lit_fbo_);
+        glDeleteTextures(1, &lit_texture_);
+        lit_fbo_ = 0;
+        lit_texture_ = 0;
+    }
     Camera camera_;
     bool producers_ready_ = false;
+    bool particles_ready_ = false;
+    GLuint lit_texture_ = 0;
+    GLuint lit_fbo_ = 0;
+    std::vector<PointLight> no_lights_;
 };
 } // namespace
 
@@ -426,6 +509,66 @@ TEST_F(DiagnosticInspectorContributorsGl, SnapshotRecordsPlantsAndDecalsOnSepara
             EXPECT_NEAR(color[channel], expected[channel], 1) << mode;
         }
     }
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST_F(DiagnosticInspectorContributorsGl, ParticleBatchWritesTheSnapshotContributorPlane) {
+    // The snapshot scope owns a forward target, so the particle draw's attachment must be
+    // accepted and its identity must reach every covered pixel of the separate plane.
+    ASSERT_NO_FATAL_FAILURE(BeginCapture());
+    ASSERT_NO_FATAL_FAILURE(PrepareParticles());
+    ASSERT_GT(DrawParticles(), 0u);
+    EXPECT_TRUE(LitSceneWritten());
+    auto* capture = GBufferDiagnosticCapture::Current();
+    ASSERT_NE(capture, nullptr);
+    EXPECT_FALSE(capture->attachment_failed());
+    std::array<DiagnosticId, 4> surfaces{}, contributors{};
+    ASSERT_NO_FATAL_FAILURE(ReadIdentities(false, surfaces));
+    ASSERT_NO_FATAL_FAILURE(ReadIdentities(true, contributors));
+    // Draw 1 is the seeded deferred surface; the particle batch is the next original
+    // submission, Live ownership (1) on the Forward pass (2 << 8).
+    const DiagnosticId particle{2, 2, 0, 513};
+    for (const auto& contributor : contributors) {
+        EXPECT_EQ(contributor, particle);
+    }
+    const DiagnosticId base{1, 1, 3, 257};
+    for (const auto& surface : surfaces) {
+        EXPECT_EQ(surface, base);
+    }
+    // Exact attribution replaces the contributor-only fallback, so nothing blocks coverage.
+    EXPECT_FALSE(capture->refused());
+    EXPECT_TRUE(capture->complete());
+    Pass::end_frame(frame_, ctx_);
+    ExpectReleasedProgram();
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST_F(DiagnosticInspectorContributorsGl, ParticleBatchWithoutForwardStorageNeverClaimsPixels) {
+    // Without a forward target the attachment is refused. The draw may keep its exact
+    // metadata only when it is labelled contributor-only and the capture cannot publish.
+    ASSERT_NO_FATAL_FAILURE(PrepareParticles());
+    DiagnosticTargets targets;
+    DiagnosticDrawTable table;
+    {
+        GBufferDiagnosticCapture capture(targets, table);
+        ASSERT_TRUE(capture.attach(gbuffer_, {2, 2}));
+        capture.detach();
+        ASSERT_TRUE(capture.snapshot_ready());
+        ASSERT_GT(DrawParticles(), 0u);
+        // Frame output is unchanged by the refusal.
+        EXPECT_TRUE(LitSceneWritten());
+        EXPECT_TRUE(capture.attachment_failed());
+        EXPECT_FALSE(capture.snapshot_ready());
+        EXPECT_FALSE(capture.complete());
+    }
+    const auto document = nlohmann::json::parse(table.json());
+    const auto& draws = document.at("draws");
+    ASSERT_FALSE(draws.empty());
+    for (const auto& draw : draws) {
+        EXPECT_NE(draw.at("shader_variant"), "magical_particles");
+    }
+    EXPECT_EQ(draws.back().at("shader_variant"), "magical_particles:contributor_only");
+    EXPECT_EQ(draws.back().at("pass"), DiagnosticPass::Forward);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
@@ -595,20 +738,36 @@ TEST_F(DiagnosticInspectorFrameGl, UnsafeVariantAndWriterFallbacksRefusePartialS
         } else if (refusal == 5) {
             EXPECT_EQ(capture->variant(&original, false, {"missing_output"}, true), &original);
         } else if (refusal == 6) {
-            // The existing identity variant plus these five exhaust the six-program budget.
-            for (const auto& feedback : {std::vector<std::string>{},
-                                         std::vector<std::string>{"vQuadUV"},
-                                         std::vector<std::string>{"vViewDir"}}) {
-                for (const bool ladder : {false, true}) {
-                    if (feedback.empty() && ladder) {
-                        continue;
+            // The existing identity variant plus the zero-id variants below exhaust the bounded
+            // budget. Every key is distinct, so none is served from the cache.
+            std::vector<std::vector<std::string>> feedbacks{{}};
+            const std::vector<std::string> names{"vQuadUV", "vViewDir", "vWorldPos", "vViewPos"};
+            for (const auto& first : names) {
+                feedbacks.push_back({first});
+            }
+            for (const auto& first : names) {
+                for (const auto& second : names) {
+                    if (first != second) {
+                        feedbacks.push_back({first, second});
                     }
-                    ASSERT_NE(capture->variant(&original, ladder, feedback, true), &original);
                 }
             }
-            // A cache hit remains valid at capacity, but a seventh program refuses.
+            std::size_t cached = 1;
+            for (const auto& feedback : feedbacks) {
+                for (const bool ladder : {false, true}) {
+                    if (cached == GBufferDiagnosticCapture::kMaxVariants) {
+                        break;
+                    }
+                    ASSERT_NE(capture->variant(&original, ladder, feedback, true), &original);
+                    ++cached;
+                }
+            }
+            ASSERT_EQ(cached, GBufferDiagnosticCapture::kMaxVariants);
+            // A cache hit remains valid at capacity, but one more distinct program refuses.
             EXPECT_NE(capture->variant(&original, false, {}, true), &original);
-            EXPECT_EQ(capture->variant(&original, true, {}, true), &original);
+            EXPECT_EQ(
+                capture->variant(&original, false, {"vWorldPos", "vViewPos", "vViewDir"}, true),
+                &original);
         } else if (refusal == 7) {
             auto* zero = capture->variant(&original, false, {}, true);
             ASSERT_NE(zero, &original);
@@ -770,7 +929,7 @@ TEST(DiagnosticInspector, ModesAndZeroUnsupportedHatchAreWiredToTheShaderAndLege
     const auto widget = Source("src/luminumbra_client/debug/widgets/RenderControlWidgets.cpp");
     EXPECT_NE(widget.find("Magenta hatch: zero / unresolved / unsupported"), std::string::npos);
     const auto registry = Source("src/luminumbra_client/app/RegisterDeveloperWidgets.cpp");
-    EXPECT_NE(registry.find("inspector_open = false"), std::string::npos);
+    EXPECT_NE(registry.find("DebugViewPass::close_inspector("), std::string::npos);
 }
 
 TEST(DiagnosticInspector, DisabledAndIdleFramesAreNoOpsWithoutAGraphicsContext) {
@@ -1296,20 +1455,25 @@ TEST(DiagnosticInspector, MaterialConversionRefusesNonfiniteFractionalAndOutOfRa
     EXPECT_TRUE(Pass::decode_material(255, output));
     EXPECT_EQ(output, 255U);
     const auto source = Source("src/luminumbra_client/rendering/passes/DebugViewPass.cpp");
-    EXPECT_NE(source.find("m_snapshot->sample_buffer == 0 || m_snapshot->sample_fbo == 0 ||"),
+    EXPECT_NE(source.find("m_snapshot->sample_fbo == 0 || m_snapshot->sample_texture == 0"),
               std::string::npos);
-    EXPECT_LT(source.find("m_snapshot->sample_buffer == 0 || m_snapshot->sample_fbo == 0 ||"),
+    EXPECT_LT(source.find("m_snapshot->sample_fbo == 0 || m_snapshot->sample_texture == 0"),
               source.find("glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_snapshot->sample_fbo)"));
     EXPECT_NE(source.find("glBufferData(GL_TEXTURE_BUFFER, 0, nullptr, GL_STATIC_DRAW)"),
               std::string::npos);
     EXPECT_LT(source.find("if (metadata_bytes != 0)"), source.find("metadata.data(),"));
-    for (const auto* refusal : {"if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)",
-                                "if (sample_bytes != sizeof(InspectorPixel))"}) {
+    // A failed zoom target drops only the zoom target; a bad sample buffer drops the buffer.
+    const std::array<std::pair<const char*, const char*>, 2> refusals = {
+        std::make_pair("if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)",
+                       "m_snapshot->reset_zoom();"),
+        std::make_pair("if (sample_bytes != sizeof(InspectorPixel))",
+                       "m_snapshot->reset_sample();")};
+    for (const auto& [refusal, reset] : refusals) {
         const auto start = source.find(refusal);
         ASSERT_NE(start, std::string::npos);
         const auto end = source.find("return;", start);
         ASSERT_NE(end, std::string::npos);
-        EXPECT_LT(source.find("m_snapshot->reset_sample();", start), end);
+        EXPECT_LT(source.find(reset, start), end);
     }
 }
 
@@ -1701,9 +1865,15 @@ TEST_F(DiagnosticViewportGl, ClosedIdleInvalidAndReplayRequestsNeverReadBack) {
     control.inspector_open = false;
     EXPECT_FALSE(pass_.begin_frame(ctx_));
     EXPECT_FALSE(control.inspect_requested);
+    // Closing releases the frozen frame; reopening needs a new frozen capture.
+    EXPECT_FALSE(control.frozen);
+    EXPECT_EQ(control.image_texture, 0U);
     EXPECT_EQ(readbacks.count, 1U);
     control.inspector_open = true;
-    EXPECT_FALSE(pass_.begin_frame(ctx_));
+    control.frozen = true;
+    capture(false);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(control.frozen);
     EXPECT_EQ(readbacks.count, 1U);
     for (const int invalid : {-1, 9, std::numeric_limits<int>::max()}) {
         control.x = invalid;
@@ -1719,6 +1889,49 @@ TEST_F(DiagnosticViewportGl, ClosedIdleInvalidAndReplayRequestsNeverReadBack) {
     EXPECT_FALSE(pass_.begin_frame(ctx_));
     EXPECT_EQ(readbacks.count, 1U);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST(DiagnosticInspector, ClosedInspectorDropsAPendingReplayRequestOnEveryClosePath) {
+    // Replay views return from begin_frame before the live-capture admission, so the closed
+    // inspector cleanup must clear a pending request itself or execute would consume it.
+    for (const int view : {Pass::Overdraw, Pass::Wireframe}) {
+        for (const bool through_widget : {true, false}) {
+            SCOPED_TRACE(view);
+            SCOPED_TRACE(through_widget);
+            Pass pass;
+            auto& control = Pass::controls();
+            control = {};
+            control.enabled = true;
+            control.view = view;
+            control.inspector_open = true;
+            control.x = 4;
+            control.y = 4;
+            Pass::request_inspection(control);
+            ASSERT_TRUE(control.inspect_requested);
+            if (through_widget) {
+                Pass::close_inspector(control);
+                EXPECT_FALSE(control.inspect_requested);
+            } else {
+                // Any caller that only clears the flag gets the same result from the pass.
+                control.inspector_open = false;
+            }
+            EXPECT_FALSE(pass.begin_frame(RenderContext{}));
+            EXPECT_FALSE(control.inspect_requested);
+            control.inspector_open = true;
+            EXPECT_FALSE(pass.begin_frame(RenderContext{}));
+            EXPECT_FALSE(control.inspect_requested) << "reopening resurrected a closed request";
+            control = {};
+        }
+    }
+    const auto begin =
+        SourceSection("src/luminumbra_client/rendering/passes/DebugViewPass.cpp",
+                      "std::shared_ptr<DebugViewPass::Frame> DebugViewPass::begin_frame(",
+                      "void DebugViewPass::end_frame(");
+    const auto closed = begin.find("if (!control.inspector_open) {");
+    ASSERT_NE(closed, std::string::npos);
+    EXPECT_LT(closed, begin.find("if (geometry_requested())"));
+    EXPECT_LT(begin.find("control.inspect_requested = false;", closed),
+              begin.find("if (geometry_requested())"));
 }
 
 TEST_F(DiagnosticViewportGl, OutputResizeAndRenderScaleInvalidatePendingSelectionAndFrozenFrame) {
@@ -2081,4 +2294,165 @@ TEST_F(DiagnosticViewportGl, RefusedFreezeReleasesTheRequestAndAllowsANewLiveIns
     ASSERT_FALSE(HasFatalFailure());
     EXPECT_FALSE(control.probe_json.empty());
     EXPECT_EQ(readbacks.count, 1U);
+}
+
+namespace {
+// Every texture name that currently exists in the context; deletion shows up as a missing name.
+std::vector<GLuint> LiveTextures() {
+    std::vector<GLuint> names;
+    for (GLuint name = 1; name < 4096; ++name) {
+        if (glIsTexture(name) == GL_TRUE) {
+            names.push_back(name);
+        }
+    }
+    return names;
+}
+} // namespace
+
+TEST_F(DiagnosticViewportGl, FrozenInspectionKeepsFrozenSourcesWhenAnOverlayIsSelected) {
+    auto& control = Pass::controls();
+    control.frozen = true;
+    capture(false);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(control.frozen);
+    ASSERT_NE(control.image_texture, 0U);
+    // The overlay is a live lighting term; the frozen probe must still read the frozen frame.
+    control.view = Pass::DirectSun;
+    ASSERT_EQ(pass_.mode(), Pass::DirectSun);
+    paint_live(192, 31, 0.75f);
+    control.x = 2;
+    control.y = 3;
+    Pass::request_inspection(control);
+    EXPECT_FALSE(pass_.begin_frame(ctx_));
+    ASSERT_FALSE(control.probe_json.empty()) << control.result;
+    const auto probe = nlohmann::json::parse(control.probe_json);
+    EXPECT_EQ(probe.at("x"), 2);
+    EXPECT_EQ(probe.at("y"), 3);
+    EXPECT_NEAR(probe.at("albedo_linear")[0].get<float>(), 64.0f / 255, 1e-6f);
+    EXPECT_EQ(probe.at("material"), 17);
+    EXPECT_EQ(probe.at("depth_hardware"), 0.25);
+    const auto result = nlohmann::json::parse(control.result);
+    ASSERT_TRUE(result.at("record").is_object()) << control.result;
+    EXPECT_EQ(result.at("record").at("mesh").at("path"), "res/models/rock.obj");
+    EXPECT_EQ(result.at("frame"), 123);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST_F(DiagnosticViewportGl, FailedZoomTargetKeepsTheSampleBufferSoFrozenInspectionRecovers) {
+    auto& control = Pass::controls();
+    control.frozen = true;
+    capture(false);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(control.frozen);
+    InspectorReadbacks readbacks;
+    {
+        // The first inspection allocates the 9 x 9 zoom target; refuse that one allocation.
+        RefuseInspectorImageStorage storage;
+        Pass::request_inspection(control);
+        EXPECT_FALSE(pass_.begin_frame(ctx_));
+        ASSERT_TRUE(storage.refused);
+    }
+    while (glGetError() != GL_NO_ERROR) {}
+    EXPECT_EQ(control.result, "Inspector target unavailable");
+    EXPECT_TRUE(control.probe_json.empty());
+    EXPECT_EQ(control.zoom_texture, 0U);
+    EXPECT_EQ(readbacks.count, 0U);
+    // The snapshot is still frozen and ready, so the next request must succeed on its own.
+    EXPECT_TRUE(control.frozen);
+    Pass::request_inspection(control);
+    EXPECT_FALSE(pass_.begin_frame(ctx_));
+    EXPECT_FALSE(control.probe_json.empty()) << control.result;
+    EXPECT_NE(control.zoom_texture, 0U);
+    EXPECT_EQ(readbacks.count, 1U);
+    const auto result = nlohmann::json::parse(control.result);
+    EXPECT_EQ(result.at("record").at("mesh").at("path"), "res/models/rock.obj");
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+namespace {
+class DiagnosticViewportCloseGl : public DiagnosticViewportGl {
+protected:
+    void close_while_frozen(bool through_widget) {
+        auto& control = Pass::controls();
+        control.frozen = true;
+        capture(true);
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(control.frozen);
+        const auto image = control.image_texture;
+        ASSERT_NE(image, 0U);
+        ASSERT_EQ(glIsTexture(image), GL_TRUE);
+        const auto before = LiveTextures();
+        if (through_widget) {
+            Pass::close_inspector(control);
+            // The UI half is immediate: nothing frozen or borrowed stays on screen.
+            EXPECT_FALSE(control.frozen);
+            EXPECT_EQ(control.image_texture, 0U);
+            EXPECT_EQ(control.zoom_texture, 0U);
+            EXPECT_TRUE(control.probe_json.empty());
+        } else {
+            // Any other caller that only clears the flag gets the same result from the pass.
+            control.inspector_open = false;
+        }
+        EXPECT_FALSE(pass_.begin_frame(ctx_));
+        EXPECT_FALSE(control.frozen);
+        EXPECT_EQ(control.image_texture, 0U);
+        EXPECT_EQ(control.zoom_texture, 0U);
+        EXPECT_EQ(glIsTexture(image), GL_FALSE);
+        // All three retained AOV copies are gone, not only the one the UI borrowed.
+        const auto after = LiveTextures();
+        EXPECT_EQ(before.size() - after.size(), 3U);
+        // A new live inspection after reopening captures a fresh frame and works again.
+        control.inspector_open = true;
+        control.x = 4;
+        control.y = 4;
+        InspectorReadbacks readbacks;
+        capture(true);
+        ASSERT_FALSE(HasFatalFailure());
+        EXPECT_FALSE(control.probe_json.empty()) << control.result;
+        EXPECT_NE(control.image_texture, 0U);
+        EXPECT_FALSE(control.frozen);
+        EXPECT_EQ(readbacks.count, 1U);
+        EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    }
+};
+} // namespace
+
+TEST_F(DiagnosticViewportCloseGl, ClosingTheInspectorWidgetWhileFrozenReleasesTheRetainedFrame) {
+    close_while_frozen(true);
+}
+
+TEST_F(DiagnosticViewportCloseGl, ClosingTheInspectorFlagWhileFrozenReleasesTheRetainedFrame) {
+    close_while_frozen(false);
+}
+
+TEST(DiagnosticInspector, WidgetAndPanelHidingShareThePassOwnedInspectorClosePath) {
+    const auto widget = Source("src/luminumbra_client/debug/widgets/RenderControlWidgets.cpp");
+    EXPECT_NE(widget.find("Pass::close_inspector(control);"), std::string::npos);
+    EXPECT_EQ(widget.find("control.zoom_texture = 0;"), std::string::npos);
+    const auto begin =
+        SourceSection("src/luminumbra_client/rendering/passes/DebugViewPass.cpp",
+                      "std::shared_ptr<DebugViewPass::Frame> DebugViewPass::begin_frame(",
+                      "void DebugViewPass::end_frame(");
+    EXPECT_NE(begin.find("m_snapshot->release_images();"), std::string::npos);
+    EXPECT_LT(begin.find("m_snapshot->release_images();"), begin.find("if (geometry_requested())"));
+    Pass::Controls control;
+    control.enabled = true;
+    control.inspector_open = true;
+    control.armed = true;
+    control.frozen = true;
+    control.inspect_requested = true;
+    control.image_texture = 5;
+    control.zoom_texture = 6;
+    control.probe_json = "{}";
+    control.result = "frozen";
+    Pass::close_inspector(control);
+    EXPECT_TRUE(control.enabled);
+    EXPECT_FALSE(control.inspector_open);
+    EXPECT_FALSE(control.armed);
+    EXPECT_FALSE(control.frozen);
+    EXPECT_FALSE(control.inspect_requested);
+    EXPECT_EQ(control.image_texture, 0U);
+    EXPECT_EQ(control.zoom_texture, 0U);
+    EXPECT_TRUE(control.probe_json.empty());
+    EXPECT_TRUE(control.result.empty());
 }

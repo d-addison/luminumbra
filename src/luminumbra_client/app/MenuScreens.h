@@ -19,7 +19,7 @@
 struct GLFWwindow;
 
 namespace Luminumbra::Client {
-class Rml_UIManager;
+class RmlUiManager;
 class WorldgenPreview;
 } // namespace Luminumbra::Client
 namespace Luminumbra::Rendering {
@@ -77,7 +77,7 @@ void RenderMenuScreens(ClientAppContext& app,
                        Luminumbra::Rendering::Camera* camera,
                        Luminumbra::world::GameSession* gameSession,
                        Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                       Luminumbra::Client::Rml_UIManager* uiManager,
+                       Luminumbra::Client::RmlUiManager* uiManager,
                        Luminumbra::Client::WorldgenPreview* worldgenPreview,
                        MenuSceneState& previewState,
                        const UiInputRouter& inputRouter);

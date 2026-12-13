@@ -16,7 +16,7 @@ struct GLFWwindow;
 
 namespace Luminumbra::Client {
 class PlayerController;
-class Rml_UIManager;
+class RmlUiManager;
 } // namespace Luminumbra::Client
 namespace Luminumbra::Rendering {
 class Camera;
@@ -40,9 +40,13 @@ struct InputCallbackBindings {
     WindowState* windowState = nullptr;
     std::unique_ptr<Luminumbra::Rendering::Camera>* camera = nullptr;
     std::unique_ptr<Luminumbra::Client::PlayerController>* playerController = nullptr;
-    std::unique_ptr<Luminumbra::Client::Rml_UIManager>* uiManager = nullptr;
+    std::unique_ptr<Luminumbra::Client::RmlUiManager>* uiManager = nullptr;
 };
 
+// Closes the Codex screen: the one close path shared by the keyboard (C or Escape through the
+// UI owner) and the controller (a fresh dismiss press while the Codex owns input). Releases
+// no gameplay action; the next ownership refresh returns input to gameplay.
+void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::RmlUiManager* uiManager);
 void InstallInputCallbacks(GLFWwindow* window);
 void RefreshInputOwnership(GLFWwindow* window);
 void char_callback(GLFWwindow* window, unsigned int codepoint);

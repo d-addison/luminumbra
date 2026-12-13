@@ -33,7 +33,7 @@ parameter emits its `SysParam` id as u8, then a scalar type tag and little-endia
 After the registry slots, v4 appends these fixed-width little-endian values without
 padding: finite hydrology (u8, 0 or 1), rain scale (i32, modulo-2^32 representation), region
 work limit (u64), hold ticks (u32), reduced cadence shift (u8) and authority-rules
-revision (u32: 14 in both region modes). All six values are included even when their associated feature is disabled. No float conversion loses
+revision (u32: 15 in both region modes). All six values are included even when their associated feature is disabled. No float conversion loses
 adjacent integer values. The enabled defaults append `0119000000ffffffffffffffff1e000000010e000000`.
 The explicit historical revision-3 encoder starts with `system-config:v3:` and ends with
 `0119000000ffffffffffffffff1e00000001`, without an appended revision integer.
@@ -53,12 +53,12 @@ and reproduction integers would lose adjacent values if converted to binary32. S
 zeros remain distinct. FNV-1a uses offset
 14695981039346656037 and prime 1099511628211, with unsigned 64-bit wraparound. The result
 is 16 lowercase hex digits emitted without locale formatting. Shipped defaults serialize
-to **359 bytes → `458db7209241a996`** for revision 14 with active regions enabled.
+to **359 bytes → `342142f30fc7d753`** for revision 15 with active regions enabled.
 The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
 and fixed-tick regional water were activated.
-The off profile uses revision 14 and **339 bytes → `c9bde1ac55e9be1f`**.
+The off profile uses revision 15 and **339 bytes → `50ee4cebf51212de`**.
 The explicit legacy revision-3 encoder still yields **297 bytes → `60ab3c242d54ce89`**. The independent stdlib computation in
 `test/tools/test_system_config_identity.py` resolves JSON inputs through binary32 as
 SystemConfig does, applies effective fallback/clamping/count conversion, encodes with
@@ -96,7 +96,7 @@ still requires a boot contract supplying its stable IDs and cursor.
 Regional foliage pages, plant ownership and water continuation use the existing
 identity slots. Enabled active regions select fixed-tick regional water in production.
 These consumers add no configuration field or mutable-state hash binding;
-revisions 10 through 14 change the rules identity for the corrections described below.
+revisions 10 through 15 change the rules identity for the corrections described below.
 Persistence resource limits and autosave intervals remain outside the simulation identity.
 
 `GameSession` supplies the current finite-hydrology boolean, signed rain scale, all
@@ -127,7 +127,7 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The current encoder selects authority-rules revision 14 in both region modes so admission can distinguish
+The current encoder selects authority-rules revision 15 in both region modes so admission can distinguish
 compiled authority rules as well as configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
@@ -157,8 +157,14 @@ Revision 14 makes MSVC Windows AVX2 Simplex unskew and fractal accumulation matc
 GCC/Linux arithmetic. GCC/Linux terrain output and the existing mesh goldens are
 unchanged. Revision-13 peers and replays are refused in both region modes before
 advancement: their enabled identity is `d927d41f80a63381` and their off identity is
-`f3262c50214c5f40`. Current enabled configurations retain the regional cadence
-suffix and identify as `458db7209241a996`; off configurations identify as `c9bde1ac55e9be1f`.
+`f3262c50214c5f40`.
+Revision 15 (issues #1387 and #818) lets distinct colocated infected plants contribute
+disease pressure while excluding the receiving entity itself. Existing soil grids keep
+regenerating toward baseline with no feeders; existing regional soil pages retain staged
+publication and rollback. The page file format is unchanged. Revision-14 enabled recordings
+(`458db7209241a996`) and off identities (`c9bde1ac55e9be1f`) are refused by admission.
+Current enabled configurations retain the regional cadence suffix and identify as
+`342142f30fc7d753`; off configurations identify as `50ee4cebf51212de`.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
@@ -190,7 +196,7 @@ revision-3 identity `60ab3c242d54ce89`, earlier authority identity
 Existing matching codec literals are fixtures, not a live admission fallback.
 Hello version and wire layout are unchanged.
 
-The current historical-defaults-off configuration has identity `2171ad2c13d77cf3`;
+The current historical-defaults-off configuration has identity `2ec2ef3c6b7f59e2`;
 its explicit revision-3 identity remains `74f285c5fa387d66`. Newly created worlds
 record the current render calendar even when active regions are disabled, so the
 live identity continues to follow that marker.
@@ -438,7 +444,7 @@ Capturing shipping-default absolute hashes still requires native runs.
 
 ## Water scheduling and peer refusal
 
-Authority rules revision 14 retains the current configuration identity encoding and
+Authority rules revision 15 retains the current configuration identity encoding and
 its existing raw global water-scheduler cursor binding. Nonzero cursors contribute
 the existing water-cursor suffix to streamed world and water hashes; regional
 chunk captures also include the raw cursor in their established regional

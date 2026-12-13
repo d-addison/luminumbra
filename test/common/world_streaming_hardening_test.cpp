@@ -1394,30 +1394,62 @@ TEST(StreamingHardening, UnpublishedBatchesPreventStreamingQuiescence) {
     const Vec3 anchor(8.0f);
     ASSERT_TRUE(world.PrepareTerrainVoxelEdit(anchor, 1.0f));
     // Tick-keyed publication keeps the real mesh batch outstanding regardless
-    // of worker timing. No additional chunks activate during these three updates.
+    // of worker timing. The streaming activation pass runs on every fourth
+    // anchored update, so no additional chunks activate during the first three.
     world.begin_tick(0);
     world.update(registry, anchor, nullptr);
     world.quiesce_streaming_jobs_for_save();
     world.update(registry, anchor, nullptr);
+    // Contract: save quiescence only finishes workers. It never publishes, so
+    // the completed batch stays in the telemetry queue depth (the depth counts
+    // unpublished mesh work) until its due tick. Pending work is reported, not
+    // hidden, and the stats are not quiescent.
     const auto pending = world.get_streaming_telemetry_stats();
-    // Unpublished mesh items remain in the queue depth until activation.
     EXPECT_EQ(pending.last_queue_depth, 1u);
     EXPECT_EQ(pending.generation_batches, 0u);
     EXPECT_FALSE(pending.promotion_pending);
     EXPECT_EQ(pending.meshing_batches, 1u);
     EXPECT_EQ(pending.pending_lod_chunks, 1u);
     EXPECT_FALSE(pending.quiescent());
+    const auto chunk = world.find_streamed_chunk(IVec3(0));
+    ASSERT_NE(chunk, nullptr);
+    const auto published_mesh_version = chunk->mesh_version.load();
+    const auto published_lod = chunk->current_lod.load();
+    EXPECT_EQ(chunk->pending_lod.load(), 0);
 
-    // The fixed activation latency is eight ticks. Publishing the batch, rather
-    // than merely finishing its workers, releases the reload completion guard.
+    // The fixed activation latency is eight ticks: one tick before the due tick
+    // the batch is still unpublished and every pending figure is unchanged. This
+    // step deliberately skips world.update(): the fourth anchored update runs the
+    // streaming activation pass, which requests the surrounding chunks and would
+    // add unrelated generation work before the due tick.
+    world.begin_tick(7);
+    world.activate_due(7);
+    const auto before_due = world.get_streaming_telemetry_stats();
+    EXPECT_EQ(before_due.last_queue_depth, pending.last_queue_depth);
+    EXPECT_EQ(before_due.generation_batches, pending.generation_batches);
+    EXPECT_EQ(before_due.promotion_pending, pending.promotion_pending);
+    EXPECT_EQ(before_due.meshing_batches, pending.meshing_batches);
+    EXPECT_EQ(before_due.pending_lod_chunks, pending.pending_lod_chunks);
+    EXPECT_FALSE(before_due.quiescent());
+    EXPECT_EQ(chunk->pending_lod.load(), 0);
+    EXPECT_EQ(chunk->mesh_version.load(), published_mesh_version);
+    EXPECT_EQ(chunk->current_lod.load(), published_lod);
+
+    // Publishing the batch, rather than merely finishing its workers, releases
+    // the reload completion guard and drops the queue depth to zero. This is the
+    // third anchored update, so no activation pass runs and no new chunks load.
     world.begin_tick(8);
     world.activate_due(8);
     world.update(registry, anchor, nullptr);
     const auto complete = world.get_streaming_telemetry_stats();
     EXPECT_EQ(complete.last_queue_depth, 0u);
+    EXPECT_EQ(complete.generation_batches, 0u);
+    EXPECT_FALSE(complete.promotion_pending);
     EXPECT_EQ(complete.meshing_batches, 0u);
     EXPECT_EQ(complete.pending_lod_chunks, 0u);
     EXPECT_TRUE(complete.quiescent());
+    EXPECT_EQ(chunk->pending_lod.load(), -1);
+    EXPECT_GT(chunk->mesh_version.load(), published_mesh_version);
 }
 
 TEST(StreamingHardening, ScriptedDigPreparesFullLatticesBelowSurfaceBand) {

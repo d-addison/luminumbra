@@ -51,6 +51,11 @@ def write_archive(path: Path, entries: list[tuple[str, bytes | None]], member_ty
 
 
 class DocumentTests(unittest.TestCase):
+    def test_source_document_bytes_stay_identical_without_package_binding(self):
+        raw = generator.canonical_text(fixture_document()).encode("utf-8")
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         "ca430d4d0e01700537df2d28bee5973786374853b7ef2bf68ae9eeb3c4688fa4")
+
     def test_streaming_hashes_cover_all_file_bytes(self):
         data = bytes(range(256)) * 10000
         self.assertEqual(generator.checksums(io.BytesIO(data)), [
@@ -151,6 +156,9 @@ class DocumentTests(unittest.TestCase):
                 validator.validate_reproduction(original, archive, str(int(epoch) + 1),
                                                 "luminumbra-source", "1.2.3")
             mutations = {
+                "package checksum": lambda d: d["packages"][0].update(
+                    packageFileName=archive.name,
+                    checksums=[{"algorithm": "SHA256", "checksumValue": generator.package_sha256(archive)}]),
                 "created": lambda d: d["creationInfo"].update(created="1970-01-01T00:00:00Z"),
                 "comment": lambda d: d["creationInfo"].update(comment="Foreign convention."),
                 "digest": lambda d: d["files"][0]["checksums"][0].update(checksumValue="0" * 40),
@@ -266,6 +274,100 @@ class SbomFixture(unittest.TestCase):
 
 
 class InputTests(SbomFixture):
+    def test_package_file_cli_adds_binding_and_preserves_unbound_output(self):
+        package = self.base / "released package.zip"
+        data = b"package bytes" * 200000
+        package.write_bytes(data)
+        self.cli("--root", self.root)
+        unbound = self.output.read_bytes()
+        self.cli("--root", self.root, "--package-file", package)
+        document = json.loads(self.output.read_bytes())
+        self.assertEqual(document["packages"][0]["packageFileName"], package.name)
+        self.assertEqual(document["packages"][0]["checksums"], [
+            {"algorithm": "SHA256", "checksumValue": hashlib.sha256(data).hexdigest()}])
+        validator.validate_semantics(document)
+        self.assertNotEqual(document["documentNamespace"], json.loads(unbound)["documentNamespace"])
+        self.cli("--root", self.root)
+        self.assertEqual(self.output.read_bytes(), unbound)
+
+    def test_invalid_package_file_cli_fails_before_output(self):
+        for package in (self.base / "missing.zip", self.root):
+            with self.subTest(package=package):
+                failed = self.cli("--root", self.root, "--package-file", package, success=False)
+                self.assertIn("SBOM: FAIL -", failed.stderr)
+                self.assertFalse(self.output.exists())
+        self.output.write_bytes(b"released bytes")
+        failed = self.cli("--root", self.root, "--package-file", self.output, success=False)
+        self.assertIn("must not replace the package file", failed.stderr)
+        self.assertEqual(self.output.read_bytes(), b"released bytes")
+        package = self.base / "package.zip"
+        package.hardlink_to(self.output)
+        failed = self.cli("--root", self.root, "--package-file", package, success=False)
+        self.assertIn("must not replace the package file", failed.stderr)
+        self.assertEqual(package.read_bytes(), b"released bytes")
+
+    def test_package_file_rejects_links_reparse_points_and_special_files(self):
+        package = self.base / "package.zip"
+        package.write_bytes(b"bytes")
+        for mode, attributes in ((stat.S_IFLNK, 0), (stat.S_IFIFO, 0), (stat.S_IFDIR, 0),
+                                 (stat.S_IFREG, stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            metadata = SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+            with self.subTest(mode=mode, attributes=attributes), patch.object(Path, "lstat", return_value=metadata):
+                with self.assertRaisesRegex(ValueError, "unsupported package file"):
+                    generator.package_sha256(package)
+        # Exercise the CLI failure path without relying on Windows symlink privileges.
+        original_lstat = Path.lstat
+
+        def link_metadata(path, *args, **kwargs):
+            if path == package:
+                return SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0)
+            return original_lstat(path, *args, **kwargs)
+
+        with patch.object(sys, "argv", [str(SCRIPT), "--root", str(self.root), "--name", "binary",
+                                       "--version", "1", "--output", str(self.output),
+                                       "--package-file", str(package)]), \
+                patch.object(Path, "lstat", new=link_metadata), \
+                patch("sys.stderr", new_callable=io.StringIO) as error:
+            self.assertEqual(generator.main(), 1)
+            self.assertIn("SBOM: FAIL - unsupported package file", error.getvalue())
+        self.assertFalse(self.output.exists())
+
+    def test_package_hash_refuses_open_read_and_identity_failures(self):
+        package = self.base / "package.zip"
+        package.write_bytes(b"bytes")
+        info = package.stat()
+        for changed in (SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino + 1),
+                        SimpleNamespace(st_mode=stat.S_IFIFO),
+                        SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            with self.subTest(opened=changed), patch.object(os, "fstat", return_value=changed):
+                with self.assertRaisesRegex(ValueError, "changed while opening"):
+                    generator.package_sha256(package)
+        for field in ("st_size", "st_mtime_ns", "st_ctime_ns"):
+            metadata = {key: getattr(info, key) for key in ("st_size", "st_mtime_ns", "st_ctime_ns")}
+            metadata[field] += 1
+            with self.subTest(field=field), patch.object(os, "fstat", side_effect=[info, SimpleNamespace(**metadata)]):
+                with self.assertRaisesRegex(ValueError, "changed while hashing"):
+                    generator.package_sha256(package)
+        with patch.object(os, "open", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
+                generator.package_sha256(package)
+        original_fdopen = os.fdopen
+        for failure in ("partial", "read error"):
+            def changed_stream(fd, mode):
+                stream = original_fdopen(fd, mode)
+                if failure == "partial":
+                    stream.read = lambda size: b""
+                else:
+                    def read_error(size):
+                        raise OSError("read failed")
+                    stream.read = read_error
+                return stream
+            with self.subTest(failure=failure), patch.object(os, "fdopen", side_effect=changed_stream):
+                with self.assertRaisesRegex((ValueError, OSError), "truncated|read failed"):
+                    generator.package_sha256(package)
+        package.write_bytes(b"")
+        self.assertEqual(generator.package_sha256(package), hashlib.sha256(b"").hexdigest())
+
     def test_cli_reproducibility_and_actual_staged_bytes(self):
         self.cli("--root", self.root)
         first = self.output.read_bytes()

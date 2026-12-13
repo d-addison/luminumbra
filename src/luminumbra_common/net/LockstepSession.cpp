@@ -66,6 +66,8 @@ bool ReplayBootMatches(const Replay::ReplayHeader& captured, const LockstepConfi
                                captured.authority_boot->resolved_world_seed == config.seed;
     Systems::WeatherSchedule schedule;
     // Decode bounds both work and storage to WeatherSchedule::kMaxPhases (32).
+    // A schedule-only header implies the default workload: Replay::CaptureReplayHeader
+    // refuses to write one for any other workload.
     const bool scheduled_boot =
         captured.version == Replay::kLrec1WeatherVersion && !captured.authority_boot &&
         Systems::WeatherSchedule::Decode(captured.weather_schedule, schedule);

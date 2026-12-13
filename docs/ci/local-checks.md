@@ -524,6 +524,24 @@ at the deadline. The command then publishes evidence with
 `progress` snapshot, and exits with status 3 instead of being cancelled by the
 job timeout with no evidence.
 
+Tidy time is not budgeted apart from the scans: the job timeout bounds all of
+it, and a slow dependency scan leaves less for tidy. A tidy unit whose recorded
+time is at least the budget left when the tidy phase starts therefore cannot be
+judged, and running it would only end the whole job `budget_exceeded`. The
+recorded seconds per source file live in `tools/ci/fast_tidy_timings.json`
+(`version` 1 and a `tidy_seconds` map of repository path to positive finite
+seconds; a missing file records nothing and a malformed one refuses). Such a
+unit is named up front (`unjudged: <file> [variant N]` on stderr), is not
+tidied, and is listed in `unjudged` in the evidence. The other units still run,
+the result is `status: unjudged` (never `passed`) and the exit status is 0 like a
+`deferred` selection: the full required clang-tidy shards still judge the unit.
+A unit with no recorded time still runs, and if it overruns the result is
+`budget_exceeded` as above. Every finished unit's seconds are in
+`progress.unit_seconds`; refresh the file from there. The seed entry for
+`test/rendering/render_smoke_test.cpp` is a lower bound, not a measurement: its
+tidy did not finish in the 441 seconds left on one run, so it stays until a
+finished run records the real time.
+
 The sizing estimate is 60 CPU-seconds per GCC compile and 90 CPU-seconds per
 tidy configuration, with two tidy configurations per Clang variant. Five total
 variants allow at most 7 replay minutes on two vCPUs, including partially
