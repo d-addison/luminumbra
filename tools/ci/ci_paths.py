@@ -47,6 +47,7 @@ PYTHON_TESTS = (
     "test/tools/test_graphics_ui_contract.py",
     "test/tools/test_frame_pacing_contract.py",
     "test/tools/test_win32_macro_identifiers.py",
+    "test/tools/test_fixture_shebangs.py",
     "tools/ci/test_git_argv_braces.py",
     "test/tools/test_strict_warning_regex_guard.py",
     "tools/ci/test_bare_bash_argv.py",
