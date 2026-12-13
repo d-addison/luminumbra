@@ -36,7 +36,7 @@ Missing inputs or dependencies produce incomplete cells. The runner refuses
 malformed inputs, paths that escape the root and identity mismatches. Missing
 measurements never appear as measured zeros.
 
-## Running the harness
+## Running the harness {#running-the-harness}
 
 Set `EVIDENCE` to a directory outside the checkout. Run the planner without
 launching a client.
@@ -70,7 +70,7 @@ declares `"cli:--far-ladder-diagnostics":"true"`. Production omits both.
 The v2 evidence index and each cell carry `run_kind` set to `calibration`
 or `production`. Only production evidence can enter the acceptance receipt
 or serve as its approved baseline. A complete calibration measures the
-diagnostic path only. See the [binding requirements](far-world-horizon-v2.md#far-budget-calibration-and-production).
+diagnostic path only. See the [binding requirements](@ref far-budget-calibration-and-production).
 
 The runner reuses render process custody, isolated settings, sanitized environment,
 explicit configuration override declarations, executable/build/configuration hashes,

@@ -75,7 +75,7 @@ measured frames; use `--ladder-baseline` to require every measured frame to meet
 the full Ladder coverage and authority checks. Keep profile, capture size,
 warmup and measured frame count identical within each reference pair.
 
-### Far-budget calibration and production
+### Far-budget calibration and production {#far-budget-calibration-and-production}
 
 Use `tools/perf/run_far_budget.py --calibration` for the session-authority
 measurement. The runner requests `--far-ladder-diagnostics` and declares
@@ -93,7 +93,7 @@ identity. Both runs reject any measured Legacy fallback, selection or
 submission refusal, or suppressed submission. A diagnostic run cannot
 qualify production even if it passes every timing check. If the normal
 preset falls back to Legacy, production qualification stays blocked.
-See the [paired runner commands](far-streaming-budgets.md#running-the-harness).
+See the [paired runner commands](@ref running-the-harness).
 
 ## Legacy refusal fallback
 

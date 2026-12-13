@@ -135,7 +135,7 @@ Cold-fill validation includes streaming work and does not relax the independent
 settled Ladder baseline checks. Native captures and measured budget proposals
 remain pending; this block sets no enforced residency or streaming limits.
 
-The [far-budget runner](far-streaming-budgets.md#running-the-harness) defaults
+The [far-budget runner](@ref running-the-harness) defaults
 to production. Pass `--calibration` when capturing or inspecting session
 diagnostics. The runner adds `--far-ladder-diagnostics` and its exact string
 declaration, checks attachment and session freshness, and labels the index
