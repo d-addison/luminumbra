@@ -81,6 +81,11 @@ int RunLockstepLoopback(const ServerCliOptions& options) try {
                          options.lockstep_delay_input,
                          options.lockstep_corrupt_tick);
 
+    if (const auto refusal = ScheduledWorkloadRefusal(options); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("lockstep: {}", refusal);
+        return 1;
+    }
+
     if (options.avatars < 0 ||
         options.avatars >
             static_cast<int>(Luminumbra::world::AuthorityBootDescriptor::kMaxAvatars)) {

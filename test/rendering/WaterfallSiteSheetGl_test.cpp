@@ -3,6 +3,8 @@
 #include "../support/WorldgenTestData.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/DiagnosticDrawTable.h"
+#include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/PixelIo.h"
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/Shader.h"
@@ -719,6 +721,122 @@ TEST(WaterfallSiteSheetGl, ExecuteSubmitsUploadedCrestAfterLiveTopMoves) {
         EXPECT_FLOAT_EQ(crest_y, pass.sheet_diagnostic(0).top_y);
         EXPECT_NE(crest_y, pass.waterfall_sites()[0].crest.y);
         EXPECT_FLOAT_EQ(foot_y, pass.waterfall_sites()[0].foot.y);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+namespace {
+// One baked site over a generated river chunk. The caller picks the water depth that decides
+// whether the sheet is live; the pass keeps its real program until the test resets it.
+struct SingleSiteScene {
+    explicit SingleSiteScene(float depth)
+        : world_system(nullptr, nullptr, Params(), 777)
+        , water(nullptr, &world_system)
+        , chunk(std::make_shared<Chunk>(IVec3(0, 0, 0))) {
+        water.InitializeGeneratedWater(*chunk);
+        adopted = world_system.adopt_streamed_chunk(chunk);
+        const float bed = world_system.GetTerrainHeightAt(0.5f, 0.5f);
+        pass.init_shader(fs::path(LUMINUMBRA_SOURCE_ROOT));
+        WaterfallPass::PreparedGeometry geometry;
+        geometry.sites.resize(1);
+        geometry.sites[0].crest = {0.5f, bed + 3.82f, 0.5f};
+        geometry.sites[0].foot = {0.5f, bed - 3.0f, 4.5f};
+        geometry.vertices.resize(kFloatsPerSite, 0.0f);
+        for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
+            geometry.vertices[vertex * 6 + 1] = bed + 0.4f;
+        }
+        pass.begin_adoption(std::move(geometry));
+        adopted = adopted && pass.adopt_next(nullptr, {});
+        std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), bed + depth);
+        pass.update_liveness(world_system, nullptr);
+        draw_context.camera = &camera;
+        draw_context.screen_width = kWidth;
+        draw_context.screen_height = kHeight;
+    }
+    static Systems::TerrainGenParams Params() {
+        auto params = Luminumbra::Test::SyntheticTerrainParams();
+        params.height_offset = 200.0f;
+        params.base_amplitude = params.peaks_amplitude = 0.0f;
+        params.continental_spline = {{-1, 0}, {1, 0}};
+        params.rivers_enabled = true;
+        params.river_pv_min = -2.0f;
+        params.river_pv_max = 2.0f;
+        return params;
+    }
+    Systems::SHIELD_WorldSystem world_system;
+    Systems::WaterSystem water;
+    std::shared_ptr<Chunk> chunk;
+    WaterfallPass pass;
+    Camera camera;
+    RenderContext draw_context;
+    bool adopted = false;
+};
+
+// Executes with a capture installed and reports whether the pass left coverage complete. The
+// capture never attaches a deferred frame here, so only the coverage table and refusal count.
+bool CapturedExecuteKeepsCoverage(SingleSiteScene& scene, std::string& json) {
+    DiagnosticTargets targets;
+    DiagnosticDrawTable table;
+    GBufferDiagnosticCapture capture(targets, table);
+    EXPECT_NO_THROW(scene.pass.execute(scene.draw_context));
+    json = table.json();
+    return table.complete_coverage() && !capture.refused();
+}
+} // namespace
+
+TEST(WaterfallSiteSheetGl, MissingProgramRefusesLiveSheetsInsteadOfCertifyingTheCapture) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    SingleSiteScene scene(0.8f);
+    ASSERT_TRUE(scene.adopted);
+    ASSERT_TRUE(scene.pass.shader()->IsValid());
+    scene.pass.execute(scene.draw_context);
+    // The sheet is live, so the missing program would omit a visible draw.
+    ASSERT_EQ(scene.pass.sheet_diagnostic(0).sheet_draws, 1U);
+    scene.pass.reset_shader();
+    std::string json;
+    EXPECT_FALSE(CapturedExecuteKeepsCoverage(scene, json));
+    EXPECT_NE(json.find("waterfall_shader_unavailable"), std::string::npos) << json;
+    EXPECT_EQ(scene.pass.sheet_diagnostic(0).sheet_draws, 0U);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(WaterfallSiteSheetGl, MissingProgramRefusesOnlyWhenACaptureWouldHaveSeenALiveSheet) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    {
+        // Extinguished sheet: the draw loop would skip it, so nothing is omitted.
+        SingleSiteScene dry(-5.0f);
+        ASSERT_TRUE(dry.adopted);
+        dry.pass.execute(dry.draw_context);
+        ASSERT_EQ(dry.pass.sheet_diagnostic(0).sheet_draws, 0U);
+        dry.pass.reset_shader();
+        std::string json;
+        EXPECT_TRUE(CapturedExecuteKeepsCoverage(dry, json));
+        EXPECT_EQ(json.find("waterfall_shader_unavailable"), std::string::npos) << json;
+    }
+    {
+        // No capture: the same live scene with a missing program stays a silent no-op.
+        SingleSiteScene live(0.8f);
+        ASSERT_TRUE(live.adopted);
+        live.pass.reset_shader();
+        EXPECT_NO_THROW(live.pass.execute(live.draw_context));
+        EXPECT_EQ(live.pass.sheet_diagnostic(0).sheet_draws, 0U);
+    }
+    {
+        // No baked sites: there is nothing to attribute.
+        WaterfallPass empty;
+        RenderContext draw_context;
+        Camera camera;
+        draw_context.camera = &camera;
+        draw_context.screen_width = kWidth;
+        draw_context.screen_height = kHeight;
+        DiagnosticTargets targets;
+        DiagnosticDrawTable table;
+        GBufferDiagnosticCapture capture(targets, table);
+        EXPECT_NO_THROW(empty.execute(draw_context));
+        EXPECT_TRUE(table.complete_coverage());
+        EXPECT_EQ(table.json().find("waterfall_shader_unavailable"), std::string::npos);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }

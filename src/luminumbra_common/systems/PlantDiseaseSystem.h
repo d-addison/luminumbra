@@ -4,7 +4,7 @@
 //
 // A configurable blight that spreads by PROXIMITY and is resisted by tending /
 // quality. Each fixed 30 Hz tick:
-//   1. (snapshot) collect every INFECTED plant's position + infectious strength.
+//   1. (snapshot) collect every INFECTED plant's entity and position.
 //   2. (expose)   for every plant, sum the infection pressure from infected
 //      neighbours within kDiseaseRadius, scaled by (1 - this plant's resistance).
 //      A Healthy or Recovered plant at kInfectThreshold tips to Infected.
@@ -124,6 +124,7 @@ inline std::vector<entt::entity> Collect(entt::registry& reg,
 }
 
 struct Source {
+    entt::entity entity;
     float x, y, z;
 };
 
@@ -137,7 +138,7 @@ inline PlantDiseaseStats Run(entt::registry& reg,
     if (ents.empty())
         return stats; // explicit no-op for the empty roster
 
-    //  (snapshot): record every INFECTED plant's position. Reading the
+    //  (snapshot): record every INFECTED plant's entity and position. Reading the
     // infected set BEFORE any mutation makes spread order-independent within a tick.
     // At most one source per admitted plant; regional steps retain this capacity.
     sources.clear();
@@ -146,7 +147,7 @@ inline PlantDiseaseStats Run(entt::registry& reg,
         const auto& h = view.get<Comp::PlantHealthComponent>(e);
         if (h.state == static_cast<std::uint8_t>(Comp::PlantDiseaseState::Infected)) {
             const auto& tf = view.get<const Comp::TransformComponent>(e);
-            sources.push_back(Source{tf.position.x, tf.position.y, tf.position.z});
+            sources.push_back(Source{e, tf.position.x, tf.position.y, tf.position.z});
         }
     }
 
@@ -164,8 +165,8 @@ inline PlantDiseaseStats Run(entt::registry& reg,
         }
 
         // Sum incoming infection pressure from the snapshot of infected sources,
-        // skipping a source coincident with this plant (its own position) so a
-        // plant never re-infects itself. Linear distance falloff -> 0 at the radius.
+        // excluding only this entity so distinct colocated plants still spread.
+        // Linear distance falloff -> 0 at the radius.
         std::uint32_t pressure = 0;
         for (const Source& s : sources) {
             const float dx = tf.position.x - s.x;
@@ -174,10 +175,10 @@ inline PlantDiseaseStats Run(entt::registry& reg,
             const float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 >= radius2)
                 continue; // out of range
-            if (d2 <= 0.0000001f)
-                continue; // self / coincident source
+            if (s.entity == e)
+                continue; // never re-infect the source entity itself
             const float dist = ::Luminumbra::DeterministicMath::Sqrt(d2);
-            // falloff in [0,1): (radius - dist) / radius.
+            // falloff in [0,1]: (radius - dist) / radius.
             const float falloff = (kDiseaseRadius - dist) * (1.0f / kDiseaseRadius);
             pressure +=
                 static_cast<std::uint32_t>(static_cast<float>(kDiseaseBasePressure) * falloff);

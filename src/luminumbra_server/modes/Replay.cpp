@@ -85,6 +85,11 @@ int RunRecord(const ServerCliOptions& options) {
                          options.ticks,
                          options.record_path);
 
+    if (const auto refusal = ScheduledWorkloadRefusal(options); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("record: {}", refusal);
+        return 1;
+    }
+
     // Do not clear another recorder's failure marker or silently supersede it.
     if (ReplayFinalizationIncomplete(options.record_path)) {
         LUMINUMBRA_CORE_ERROR("record: destination has an incomplete recording");
@@ -298,6 +303,10 @@ int RunReplay(const ServerCliOptions& options) {
     }
 
     // Boot the session from the header parameters (mirror ServerWorldRunnerConfig).
+    if (const auto refusal = ScheduledWorkloadRefusal(options, header); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("replay: {}", refusal);
+        return 1;
+    }
     auto config = ReplayRunnerConfigFrom(options, header);
     if (!config) {
         LUMINUMBRA_CORE_ERROR("replay: invalid preset or incompatible configuration identity");

@@ -387,6 +387,96 @@ class ScanTests(unittest.TestCase):
                                               "(no longer a missing-shader mention); remove it"])
         self.assertEqual(stats["files"], 0)
 
+    def refuse_to_stat(self, *blocked, error=None):
+        """Patch is_file so the named files fail to stat; every other path answers normally."""
+        real_is_file = MODULE.Path.is_file
+        error = error or PermissionError(errno.EACCES, "Permission denied")
+
+        def is_file(path, *args, **kwargs):
+            if path.name in blocked:
+                raise error
+            return real_is_file(path, *args, **kwargs)
+
+        return mock.patch.object(MODULE.Path, "is_file", autospec=True, side_effect=is_file)
+
+    def test_a_stat_denied_allowlisted_file_is_reported_once_and_not_called_stale(self):
+        files = {"docs/a.md": "ghost.frag\n", "docs/b.md": "ghost.frag\n"}
+        allowed = [entry("docs/a.md", "ghost.frag", "spare.vert"), entry("docs/b.md", "ghost.frag")]
+        for kind, error in (("denied", PermissionError(errno.EACCES, "Permission denied")),
+                            ("io", OSError(errno.EIO, "Input/output error"))):
+            with self.subTest(kind=kind), self.refuse_to_stat("a.md", error=error):
+                errors, stats = self.scan(files, allowed)
+                self.assertEqual(errors, [f"docs/a.md: cannot read file ({error.strerror}); not scanned"])
+                self.assertEqual(stats["files"], 1)  # only docs/b.md was scanned
+
+    def test_a_stat_denied_file_without_an_exemption_is_still_reported(self):
+        with self.refuse_to_stat("a.md"):
+            errors, _ = self.scan({"docs/a.md": "ghost.frag\n"})
+        self.assertEqual(errors, ["docs/a.md: cannot read file (Permission denied); not scanned"])
+
+    def test_a_genuinely_gone_file_is_still_reported_as_gone(self):
+        files = {"docs/a.md": "fine\n"}
+        allowed = [entry("docs/a.md", "ghost.frag"), entry("docs/gone.md", "missing.comp")]
+        errors, _ = self.scan(files, allowed)
+        self.assertEqual(errors, [
+            ALLOWLIST + ": stale entry 'ghost.frag' for docs/a.md (no longer a missing-shader mention); remove it",
+            ALLOWLIST + ": stale entry 'missing.comp' for docs/gone.md (file is gone); remove it"])
+
+    def test_a_file_deleted_after_listing_is_reported_gone_not_unreadable(self):
+        directory, root = repository({"docs/a.md": "ghost.frag\n"}, [entry("docs/a.md", "ghost.frag")])
+        self.addCleanup(directory.cleanup)
+        (root / "docs/a.md").unlink()  # still in the git index, gone from disk
+        errors, _ = MODULE.scan(root)
+        self.assertEqual(errors, [ALLOWLIST + ": stale entry 'ghost.frag' for docs/a.md (file is gone); remove it"])
+
+    def test_ignorable_stat_errors_are_still_ignored(self):
+        files = {"docs/a.md": "ghost.frag\n"}
+        allowed = [entry("docs/a.md", "ghost.frag")]
+        for code in sorted(MODULE.IGNORED_ERRNOS):
+            error = OSError(code, os.strerror(code))
+            with self.subTest(errno=errno.errorcode[code]), self.refuse_to_stat("a.md", error=error):
+                errors, stats = self.scan(files, allowed)
+                self.assertEqual(errors, [ALLOWLIST + ": stale entry 'ghost.frag' for docs/a.md (file is gone); "
+                                                      "remove it"])
+                self.assertEqual(stats["files"], 0)
+
+    def test_a_windows_directory_permission_error_on_stat_is_still_ignored(self):
+        directory, root = repository({"docs/a.md": "fine\n"})
+        self.addCleanup(directory.cleanup)
+        real_is_dir = MODULE.Path.is_dir
+
+        def is_dir(path, *args, **kwargs):
+            return path.name == "a.md" or real_is_dir(path, *args, **kwargs)
+
+        with self.refuse_to_stat("a.md"), mock.patch.object(MODULE.Path, "is_dir", autospec=True,
+                                                            side_effect=is_dir):
+            files, errors, unreadable = MODULE.listed(root)
+        self.assertNotIn("docs/a.md", files)
+        self.assertEqual((errors, unreadable), ([], set()))
+
+    def test_a_stat_failure_on_a_parent_directory_is_reported(self):
+        files = {"docs/deep/a.md": "ghost.frag\n"}
+        allowed = [entry("docs/deep/a.md", "ghost.frag")]
+        with self.refuse_to_stat("a.md"):
+            errors, _ = self.scan(files, allowed)
+        self.assertEqual(errors, ["docs/deep/a.md: cannot read file (Permission denied); not scanned"])
+
+    def test_a_stat_failure_message_names_no_absolute_path(self):
+        error = PermissionError(errno.EACCES, "Permission denied", "/secret/absolute/a.md")
+        with self.refuse_to_stat("a.md", error=error):
+            errors, _ = self.scan({"docs/a.md": "x\n"})
+        self.assertEqual(errors, ["docs/a.md: cannot read file (Permission denied); not scanned"])
+
+    def test_main_reports_a_stat_denied_file_as_a_failure(self):
+        directory, root = repository({"docs/a.md": "ghost.frag\n"}, [entry("docs/a.md", "ghost.frag")])
+        self.addCleanup(directory.cleanup)
+        out, err = io.StringIO(), io.StringIO()
+        with self.refuse_to_stat("a.md"), redirect_stdout(out), redirect_stderr(err):
+            status = MODULE.main(["--root", str(root)])
+        self.assertEqual(status, 1)
+        self.assertIn("docs/a.md: cannot read file (Permission denied); not scanned", err.getvalue())
+        self.assertNotIn("stale", err.getvalue())
+
     def test_main_reports_an_unreadable_file_as_a_failure(self):
         directory, root = repository({"docs/a.md": "ghost.frag\n"}, [entry("docs/a.md", "ghost.frag")])
         self.addCleanup(directory.cleanup)
