@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <map>
 #include <set>
+#include <utility>
 
 namespace {
 using namespace Luminumbra;
@@ -142,9 +143,9 @@ TEST(TerrainPlayability, RejectsEachBrokenGuard) {
     Generator generator(nullptr, nullptr, preset.params, seeds.front());
     auto grid = Sample(generator);
     const auto good = Measure(grid, generator);
-    auto check = [&](std::string pointer, Json value, std::string expected) {
+    auto check = [&](const std::string& pointer, Json value, const std::string& expected) {
         auto bad = good;
-        bad[Json::json_pointer(pointer)] = value;
+        bad[Json::json_pointer(pointer)] = std::move(value);
         EXPECT_EQ(Violation(bad, worlds.at("default")), expected);
     };
     check("/steep", .10, "steep");

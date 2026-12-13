@@ -48,7 +48,7 @@ namespace Luminumbra::Systems {
 
 class PhysicsSystem;
 class WaterSystem;
-class WeatherSystem; // Weather-driven rain passthrough.
+class WeatherSystem;                               // Weather-driven rain passthrough.
 inline constexpr int kSurfaceSamplingRevision = 2; // Complete material and activation sampling.
 inline constexpr int kClimateTerrainRevision = 3;
 struct TerrainGenParams {

@@ -2461,6 +2461,12 @@ if(BUILD_TESTING)
                 LocalRecipeRecovery.test_failed_restoration_preserves_recoverable_input_and_both_errors)
     set_tests_properties(LocalRmlUiRecoveryFailureContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
+    # Each fixture gets a private copy of the verified configure-time pin.
+    # The command-only partitions deliberately exercise acquisition in isolation.
+    get_property(_rmlui_fixtures DIRECTORY PROPERTY TESTS)
+    list(FILTER _rmlui_fixtures INCLUDE REGEX "^(RmlUiSource(Script|Fixture|Interruption|Recovery)|LocalRmlUi)")
+    set_tests_properties(${_rmlui_fixtures} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}" ENVIRONMENT "LUMINUMBRA_RMLUI_TEST_BUILD_ROOT=.")
     add_test(
         NAME SlowestTestsScriptContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_slowest_tests.py")

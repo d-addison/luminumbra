@@ -29,6 +29,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 6223,
+      "license": "MIT",
+      "path": "data/common/atlas_biomes.json",
+      "sha256": "9ac722dd13544dfd8c4dad3b42006e54d4d2393c731845a7e9ec6a17abb65a89",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 3983,
       "license": "MIT",
       "path": "data/common/biomes.json",
@@ -1597,6 +1604,20 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 2890,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/default-rev8.json",
+      "sha256": "54d96e92cf6c08037ac3cb822d76cf60ab1c7c8b45abbfb2757ae867578c7466",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1121,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/digests.json",
+      "sha256": "3b39041d3e032fc5636e3ac22665796b0b86b114529c52e4843b58d021706238",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 49167,
       "license": "MIT",
       "path": "test/rendering/shader_scenes/references/material.ppm",
@@ -1723,66 +1744,66 @@
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2157,
+      "bytes": 2203,
       "license": "MIT",
       "path": "worlds/atlas/presets/amplified.json",
-      "sha256": "eafc6542e1961226b03c6fff14d9a146bc12704f5ce73dac67cb951365e362e2",
+      "sha256": "d642ccd74a0c81c2a890685c21061f580c2d598d84b9a614b6767e400dcb514c",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1716,
+      "bytes": 1784,
       "license": "MIT",
       "path": "worlds/atlas/presets/archipelago.json",
-      "sha256": "7a2eca05ad9fc2145529cfcd2eaee3237b0fe97bddde61989ab6b9a7ca0575f0",
+      "sha256": "084a3ab430956b2740daa0bc31a9825ecdaf31acd7e23f910f810b965e730daa",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2137,
+      "bytes": 2181,
       "license": "MIT",
       "path": "worlds/atlas/presets/cave_dense.json",
-      "sha256": "416c5a8d847c31e240fe3d103ed73e769131e3488a9ef1096076f01235d67a18",
+      "sha256": "23b28d23e30b9aa20d9dca488ec08a1b2f628c0a8b7d592c802cb234e11cf798",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2164,
+      "bytes": 2208,
       "license": "MIT",
       "path": "worlds/atlas/presets/caverns.json",
-      "sha256": "ce2b4554cb192a0b933389dcf156c45050f09faaa85ce7ddf958b64263c2dd25",
+      "sha256": "b6dc362f8212bfe9ac5f9956d2f82756b6f35a42d3ffc647e4d549f47dca3c8a",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 2890,
+      "bytes": 2934,
       "license": "MIT",
       "path": "worlds/atlas/presets/default.json",
-      "sha256": "54d96e92cf6c08037ac3cb822d76cf60ab1c7c8b45abbfb2757ae867578c7466",
+      "sha256": "8f611b924b213deb0e9d5194461b095b906e68addb59d642ad6dba026d39e524",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1392,
+      "bytes": 1416,
       "license": "MIT",
       "path": "worlds/atlas/presets/flat_lands.json",
-      "sha256": "ed5193fec54cd59b1c41484f598c9a42bca92fb5fd39bed7956b71f6cb9d14e9",
+      "sha256": "59ba606ea5012fc188c2436ff0de3d93438482fa2cf6e0f68121c4a647e3892c",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1800,
+      "bytes": 1844,
       "license": "MIT",
       "path": "worlds/atlas/presets/mountains.json",
-      "sha256": "d9166554506783e4ac45d97aac4c757ea3117bac5004ac97fc927b7407e91b0b",
+      "sha256": "9be1b55ac5210e7828ef5b63239b8c7548c7e84c50ee35811e5b4989aafe17c8",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1807,
+      "bytes": 1851,
       "license": "MIT",
       "path": "worlds/atlas/presets/mountains_band_limited.json",
-      "sha256": "b027bb37db2baf7bffda18e0d48f58d8e144de96c2c61240d9d2defff9c08632",
+      "sha256": "3d965860d4164546e271bcf0915b3371a9357d6f18fa70eea83379c252898ed7",
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 1530,
+      "bytes": 1642,
       "license": "MIT",
       "path": "worlds/atlas/presets/temperate_forest.json",
-      "sha256": "611c0a6e2d6bcdca79c2ebcad07dd3bb8d7fd0bae1d44f9a5cccfba318b77bb2",
+      "sha256": "70108ef913490035a3a4d54b7ae6c696240246f5d09c0955a2a6a2645f4330e4",
       "source": "Luminumbra authored worlds"
     }
   ],
