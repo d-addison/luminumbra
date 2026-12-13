@@ -12,6 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/perf/compare_runtime_boot.py"
@@ -47,8 +50,7 @@ class CompareRuntimeBootTests(unittest.TestCase):
     def run_tool(self, *arguments):
         return subprocess.run(
             [sys.executable, "-I", "-B", str(TOOL), *map(str, arguments)],
-            capture_output=True, text=True, check=False, timeout=10,
-        )
+            capture_output=True, text=True, check=False, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
 
     def assert_invalid(self, data, problem):
         directory = self.write_capture("warm", data)

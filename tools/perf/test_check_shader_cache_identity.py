@@ -15,6 +15,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_shader_cache_identity as checker
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 COUNTER_KEYS = ('hits', 'misses', 'rejects', 'stores', 'skip_zero_length', 'skip_too_large',
                 'skip_short_write', 'skip_unlisted_format', 'skip_write_failed', 'skip_exception')
 DONE = '[shader-cache] run complete exit_code=0'
@@ -587,7 +590,7 @@ class IdentityTest(unittest.TestCase):
         for name in ('manifest.fifo', 'capture.fifo'):
             worker = threading.Thread(target=attempt, args=(name,), daemon=True)
             worker.start()
-            worker.join(10)
+            worker.join(HANG_GUARD_SECONDS)
             self.assertFalse(worker.is_alive(), f'{name} blocked the reader')
         self.assertEqual([item[0] for item in outcome], ['manifest.fifo', 'capture.fifo'])
         for _, message in outcome:
