@@ -23,6 +23,7 @@
 #include "rendering/PixelIo.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/Shader.h"
+#include "ui/PhotographicArt.h"
 #include "ui/Rml_UIManager.h"
 
 #include <charconv>
@@ -219,9 +220,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                 if (auto* list = doc->GetElementById("codex_list")) {
                     std::string rows_rml;
                     for (const auto& r : cv.rows) {
-                        std::string stars;
-                        for (int s = 0; s < 5; ++s)
-                            stars += (s < r.stars) ? "\xE2\x98\x85" : "\xE2\x98\x86";
+                        const auto stars = UiTexture::PhotoRating(r.stars);
                         const std::string cls =
                             r.discovered ? "codex-row codex-found" : "codex-row codex-locked";
                         const std::string name = r.discovered ? r.display_name : "? ? ?";
@@ -553,7 +552,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
                     }
                     if (auto* note = doc->GetElementById("verdict_note")) {
                         if (is_discovery) {
-                            note->SetInnerRML("New species discovered! \xE2\x98\x85 " +
+                            note->SetInnerRML("New species discovered! · " +
                                               std::to_string(app.hud.photoCodex.species_count()) +
                                               " in codex");
                             note->SetClass("verdict-discovery", true);
@@ -566,16 +565,7 @@ void UpdatePhotoCapture(ClientAppContext& app,
                         }
                     }
                     if (auto* st = doc->GetElementById("verdict_stars")) {
-                        std::string stars_rml;
-                        for (int si = 0; si < 5; ++si) {
-                            stars_rml += (si < app.hud.photoMode.last_stars)
-                                             ? "<span class=\"verdict-star "
-                                               "verdict-star-on\">\xE2\x98\x85</span>"
-                                             : "<span "
-                                               "class=\"verdict-star\">\xE2\x98\x85</"
-                                               "span>";
-                        }
-                        st->SetInnerRML(stars_rml);
+                        st->SetInnerRML(UiTexture::PhotoRating(app.hud.photoMode.last_stars));
                     }
                 }
             }
@@ -757,10 +747,10 @@ void DrawCreatureNameplates(ClientAppContext& app,
                 }
                 const ImVec2 sz = ImGui::CalcTextSize(label);
                 const ImVec2 at(sx - sz.x * 0.5f, sy - sz.y);
-                dl->AddText(ImVec2(at.x + 1.0f, at.y + 1.0f),
-                            IM_COL32(0, 0, 0, 200),
-                            label); // shadow
-                dl->AddText(at, IM_COL32(255, 255, 255, 235), label);
+                dl->AddRectFilled({at.x - 4, at.y - 2},
+                                  {at.x + sz.x + 4, at.y + sz.y + 2},
+                                  ImGui::GetColorU32(ImGuiCol_WindowBg));
+                dl->AddText(at, ImGui::GetColorU32(ImGuiCol_Text), label);
             }
         }
     }
@@ -781,11 +771,11 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
                             gp.skybox_gpu_ms + gp.particle_gpu_ms + gp.foliage_gpu_ms +
                             gp.aerial_gpu_ms + gp.final_blit_gpu_ms;
     if (!gp.gpu_timers_supported) {
-        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered),
                            "GPU timers unsupported on this context");
     }
-    const ImVec4 over(1.0f, 0.45f, 0.45f, 1.0f);
-    const ImVec4 okc(0.70f, 0.85f, 0.70f, 1.0f);
+    const auto& over = ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered);
+    const auto& okc = ImGui::GetStyleColorVec4(ImGuiCol_PlotLines);
     ImGui::TextColored(total_ms > 3.333 ? over : okc,
                        "Selected GPU passes: %6.3f ms   (reference 3.333 ms @ 300fps)",
                        total_ms);
@@ -1065,9 +1055,9 @@ void DrawShaderContents(ClientAppContext& app,
         ImGui::PushID(sh_name);
         if (ImGui::CollapsingHeader(sh_name)) {
             const bool sh_ok = sh->IsValid();
-            ImGui::TextColored(sh_ok ? ImVec4(0.70f, 0.85f, 0.70f, 1.0f)
-                                     : ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
-                               sh_ok ? "valid" : "INVALID (prior program kept)");
+            ImGui::TextColored(
+                ImGui::GetStyleColorVec4(sh_ok ? ImGuiCol_PlotLines : ImGuiCol_PlotLinesHovered),
+                sh_ok ? "valid" : "INVALID (prior program kept)");
             if (!sh->Diagnostic().empty()) {
                 ImGui::TextWrapped("%s", sh->Diagnostic().c_str());
             }
