@@ -26,6 +26,10 @@
 #include <unordered_set>
 #include <vector>
 
+namespace luminumbra::ai {
+struct CreatureSnapshot;
+}
+
 namespace Luminumbra::Ecs {
 struct EntityRegistrySnapshot;
 }
@@ -933,7 +937,8 @@ public:
                     const std::unordered_set<ChunkID>* retain_chunks = nullptr,
                     std::vector<IVec3>* authoritative_inventory = nullptr,
                     std::size_t* decoded_chunk_count = nullptr,
-                    bool regional_water = false) const;
+                    bool regional_water = false,
+                    luminumbra::ai::CreatureSnapshot* creatures = nullptr) const;
 
     // Deterministic hash of the streaming state, reusing the persistence hash
     // machinery (fnv1a_64 over the canonical snapshot bytes). Format
@@ -967,7 +972,8 @@ private:
                          std::vector<IVec3>* authoritative_inventory,
                          std::size_t* decoded_chunk_count,
                          bool catalog_only,
-                         bool* payloads_verified = nullptr) const;
+                         bool* payloads_verified = nullptr,
+                         luminumbra::ai::CreatureSnapshot* creatures = nullptr) const;
 };
 
 } // namespace Luminumbra::Persistence

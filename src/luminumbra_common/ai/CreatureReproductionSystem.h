@@ -54,9 +54,9 @@ namespace dm = ::Luminumbra::DeterministicMath;
 
 inline constexpr std::uint64_t kReproSeedOffset = 16ull;
 
-// Runtime ownership only: deliberately absent from snapshots, saves, wire and hashes.
-// Replay recreates this tag by re-simulating births. Ambient/founder carcasses retain
-// their historical lifetime, including their entity IDs in the ecology hash.
+// Only offspring participate in newborn carcass cleanup. Regional snapshots
+// preserve this marker so reopening cannot change a carcass's lifetime.
+// Legacy replay recreates it by re-simulating births.
 struct ReproductionBorn {};
 
 struct NewbornCarcassCleanupStats {
