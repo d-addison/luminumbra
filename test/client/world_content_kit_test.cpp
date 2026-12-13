@@ -134,6 +134,39 @@ TEST_F(WorldContentKitTest, RejectsUnsupportedOrAmbiguousData) {
     EXPECT_THROW((void)Load(), std::invalid_argument);
 }
 
+TEST_F(WorldContentKitTest, AcceptsProducerRelativeGlbPathsOnly) {
+    const auto original = manifest;
+    const auto files = glbs;
+    const auto keyFarMeshAs = [&](const std::string& path) {
+        auto doc = Json::parse(original);
+        const auto digest = doc.at("glbs").at("far.glb");
+        doc.at("glbs").erase("far.glb");
+        doc.at("glbs")[path] = digest;
+        for (auto& part : doc.at("parts"))
+            for (auto& lod : part.at("lods"))
+                if (lod.at("glb") == "far.glb")
+                    lod.at("glb") = path;
+        manifest = doc.dump();
+        glbs = files;
+        glbs.erase("far.glb");
+        glbs.emplace(path, Bytes(farMesh));
+    };
+    // A valid path passes every structural check; only the content pin, which covers
+    // file names, differs from the shipped snapshot.
+    for (const auto* path : {"parts/tuft/1/default/lod1.glb", "parts/wheel/1.2.0/large-brushed/lod1.glb"}) {
+        SCOPED_TRACE(path);
+        keyFarMeshAs(path);
+        Refuses("digest mismatch");
+    }
+    for (const auto* path : {"../far.glb", "/far.glb", "parts//far.glb", "parts/../far.glb",
+                             "parts/./far.glb", "Parts/far.glb", "parts/far.GLB", "parts/1far.glb",
+                             "a/b/c/d/e/f/g/h/far.glb", "parts\\far.glb"}) {
+        SCOPED_TRACE(path);
+        keyFarMeshAs(path);
+        Refuses("invalid GLB name");
+    }
+}
+
 TEST_F(WorldContentKitTest, RejectsHiddenTrailingInput) {
     manifest.push_back('\0');
     manifest += "{}";

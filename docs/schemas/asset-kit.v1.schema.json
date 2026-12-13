@@ -46,6 +46,6 @@
   },
   "$defs": {
     "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
-    "glb": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}\\.glb$"}
+    "glb": {"type": "string", "maxLength": 255, "pattern": "^(?:[a-z0-9][a-z0-9_.-]{0,63}/){0,7}[a-z][a-z0-9_]{0,63}\\.glb$"}
   }
 }

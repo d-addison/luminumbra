@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <string_view>
 #include <stdexcept>
 #include <utility>
 
@@ -58,6 +59,35 @@ bool Identifier(std::string_view id, bool surface = false) {
            });
 }
 
+// Producer kits key GLBs by relative path (parts/<id>/<version>/<variant>/lod<N>.glb).
+// Directory segments start with a lowercase letter or digit, which rules out "." and "..";
+// the file stem is an identifier. Absolute, empty and parent segments are refused.
+bool GlbPath(std::string_view path) {
+    constexpr std::size_t kMaxSegments = 8;
+    if (path.size() > 255 || !path.ends_with(".glb"))
+        return false;
+    std::size_t segments = 0;
+    std::size_t start = 0;
+    for (;;) {
+        const auto end = path.find('/', start);
+        ++segments;
+        if (end == std::string_view::npos) {
+            const auto file = path.substr(start);
+            return segments <= kMaxSegments && Identifier(file.substr(0, file.size() - 4));
+        }
+        const auto segment = path.substr(start, end - start);
+        const auto plain = [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        };
+        if (segment.empty() || segment.size() > 64 || !plain(segment.front()) ||
+            !std::all_of(segment.begin(), segment.end(), [&](char c) {
+                return plain(c) || c == '_' || c == '.' || c == '-';
+            }))
+            return false;
+        start = end + 1;
+    }
+}
+
 std::string Id(const Json& object, const char* field) {
     auto id = object.at(field).get<std::string>();
     Require(Identifier(id), std::string("invalid ") + field);
@@ -79,8 +109,7 @@ void LoadParts(WorldContentKit& kit, const Json& manifest, const KitGlbs& glbs) 
     Require(files.is_object() && !files.empty() && files.size() == glbs.size(),
             "GLB inventory mismatch");
     for (const auto& [name, digest] : files.items()) {
-        Require(name.ends_with(".glb") && Identifier(name.substr(0, name.size() - 4)),
-                "invalid GLB name " + name);
+        Require(GlbPath(name), "invalid GLB name " + name);
         const auto it = glbs.find(name);
         Require(it != glbs.end() && !it->second.empty() && digest == Sha256(it->second),
                 "GLB digest mismatch " + name);
