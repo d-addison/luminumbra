@@ -1,5 +1,6 @@
 """AST detector, baseline, refusal, and repository encoding contracts."""
 
+import ast
 import contextlib
 import io
 import json
@@ -15,7 +16,61 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_python_text_encoding as check
 
 
+def implicit_subprocess_encodings(source, filename="<source>"):
+    """Find explicit text-mode subprocess calls, including import aliases."""
+    tree = ast.parse(source, filename=filename)
+    modules = {"subprocess"}
+    functions = set()
+    methods = {"run", "Popen", "call", "check_call", "check_output"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.asname or alias.name for alias in node.names
+                           if alias.name == "subprocess")
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            functions.update(alias.asname or alias.name for alias in node.names
+                             if alias.name in methods)
+    result = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        if not ((isinstance(function, ast.Name) and function.id in functions)
+                or (isinstance(function, ast.Attribute) and function.attr in methods
+                    and isinstance(function.value, ast.Name) and function.value.id in modules)):
+            continue
+        keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+        text = any(name in keywords and not (isinstance(keywords[name], ast.Constant)
+                   and not keywords[name].value) for name in ("text", "universal_newlines"))
+        encoding = keywords.get("encoding")
+        if text and (encoding is None or isinstance(encoding, ast.Constant) and encoding.value is None):
+            result.append(node.lineno)
+    return sorted(result)
+
+
 class TextEncodingTests(unittest.TestCase):
+    def test_subprocess_detector_covers_text_flags_aliases_and_binary_calls(self):
+        for call in ("subprocess.run([], text=True)", "subprocess.Popen([], universal_newlines=True)",
+                     "subprocess.check_output([], text=mode)", "sp.call([], text=True, encoding=None)",
+                     "capture([], text=True)", "check_call([], universal_newlines=True)"):
+            source = "import subprocess as sp\nfrom subprocess import check_output as capture, check_call\n" + call
+            with self.subTest(call=call):
+                self.assertEqual(implicit_subprocess_encodings(source), [3])
+        for call in ("subprocess.run([])", "subprocess.Popen([], text=False)",
+                     "subprocess.check_output([], universal_newlines=False)",
+                     "subprocess.run([], text=True, encoding='utf-8', errors='strict')",
+                     "subprocess.run([], text=True, encoding=codec)", "other.run([], text=True)",
+                     "# subprocess.run([], text=True)", "value = 'subprocess.run([], text=True)'", ""):
+            with self.subTest(call=call):
+                self.assertEqual(implicit_subprocess_encodings(call), [])
+
+    def test_blender_text_subprocesses_have_explicit_encodings(self):
+        findings = []
+        for path in sorted((check.ROOT / "tools/blender").rglob("*.py")):
+            name = path.relative_to(check.ROOT).as_posix()
+            findings.extend(f"{name}:{line}" for line in
+                            implicit_subprocess_encodings(check.read_source(path), name))
+        self.assertEqual(findings, [], "implicit subprocess decoding:\n" + "\n".join(findings))
+
     def test_implicit_text_calls_and_unknown_modes_are_detected(self):
         for source in ("p.read_text()", "p.write_text('data')", "open('p')", "p.open()",
                        "open('p', 'w')", "p.open(mode='a+')", "open('p', mode=mode)",

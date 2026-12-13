@@ -200,7 +200,7 @@ class ScriptPins(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", "-S", "-B", str(SERVICE / "launch.py"), "--scripts",
             "--project", str(self.game if project_root is None else project_root), "--toolchain", str(self.manifest)],
             env=environment or dict(os.environ, PYTHONPATH=str(self.game), PYTHONDONTWRITEBYTECODE="1"),
-            cwd=cwd or self.root, capture_output=True, text=True, timeout=15)
+            cwd=cwd or self.root, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=15)
 
     def check_root_alias(self, alias, source_path):
         self.helper.write_text("print('aliased pinned source')\n", encoding="utf-8")
@@ -252,7 +252,7 @@ class ScriptPins(unittest.TestCase):
                 link = self.game / name
                 # Directory junctions do not require Windows symlink privilege.
                 subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
-                               check=True, capture_output=True, text=True, timeout=15)
+                               check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
                 try:
                     with self.subTest(target=target), self.assertRaises(Refusal) as caught:
                         inventory.source(link / member)
@@ -407,7 +407,7 @@ class ScriptPins(unittest.TestCase):
                            PYTHONUSERBASE=str(userbase))
         query = subprocess.run([sys.executable, "-I", "-S", "-B", "-c",
             "import site, sys; site.USER_BASE = sys.argv[1]; print(site.getusersitepackages())", str(userbase)],
-            capture_output=True, text=True, timeout=15, check=True)
+            capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=15, check=True)
         usersite = Path(query.stdout.strip()); usersite.mkdir(parents=True)
         for name in ("sitecustomize.py", "usercustomize.py"):
             (usersite / name).write_text(source, encoding="utf-8")
@@ -438,7 +438,7 @@ class ScriptPins(unittest.TestCase):
             result = subprocess.run([sys.executable, *flags, "-c", source, str(source_root),
                 "--project", str(self.game), "--toolchain", str(self.manifest)],
                 env={k: v for k, v in os.environ.items() if not k.startswith("PYTHON")},
-                cwd=self.root, capture_output=True, text=True, timeout=15)
+                cwd=self.root, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=15)
             with self.subTest(flags=flags, extra=extra):
                 self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
                 self.assertEqual(json.loads(result.stdout)["findings"][0]["rule_id"], "toolchain.bootstrap")
