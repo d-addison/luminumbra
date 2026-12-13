@@ -131,6 +131,8 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             options.aether_bench = true;
         } else if (std::strcmp(arg, "--smoke") == 0) {
             options.smoke = true;
+        } else if (std::strcmp(arg, "--populated-continuation") == 0) {
+            options.populated_continuation = true;
         } else if (std::strcmp(arg, "--heavy") == 0) {
             options.heavy = true;
         } else if (std::strcmp(arg, "--heavy-resim") == 0) {
@@ -381,7 +383,8 @@ int main(int argc, char* argv[]) {
     ServerCliOptions options = ParseOptions(argc, argv);
     if (options.parse_error) {
         LUMINUMBRA_CORE_ERROR(
-            "Usage: luminumbra_server_app [--smoke] [--water-smoke] [--sim-budget] [--no-audio] "
+            "Usage: luminumbra_server_app [--smoke] [--populated-continuation] [--water-smoke] "
+            "[--sim-budget] [--no-audio] "
             "[--sim-budget-profile <path>] [--regional-cadence-workload "
             "[--regional-cadence-anchors <1|8|32|64>]] "
             "[--heavy [--heavy-resim <n>]] "
@@ -445,6 +448,12 @@ int main(int argc, char* argv[]) {
         options.preset_json_override = std::move(json_text);
     }
 
+    if (options.populated_continuation) {
+        if (!options.SupportsRegionalCadenceWorkload() || options.regional_cadence_workload ||
+            options.sim_budget || options.smoke)
+            return 2;
+        return RunPopulatedContinuation(options);
+    }
     if (!options.mutate_replay_fixture.empty()) {
         return RunMutateReplayFixture(options);
     }
