@@ -36,11 +36,76 @@ jobs:
       qualification_capture: ${{ inputs.qualification_capture == true }}
       expected_sha: ${{ inputs.expected_sha || '' }}
 
+  hosted-msvc:
+    name: Windows / Hosted MSVC compile
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'schedule' && 'devel' || github.sha) }}
+          persist-credentials: false
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+      - name: Select Python runtime
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+          architecture: x64
+          check-latest: false
+          allow-prereleases: false
+          freethreaded: false
+          update-environment: true
+      - name: Configure and compile with hosted MSVC
+        id: compile
+        shell: pwsh
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Invalid hosted candidate revision' }
+          $installPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $installPath) { throw 'Hosted MSVC installation unavailable' }
+          Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          Set-Alias -Name python -Value $env:CI_PYTHON_EXECUTABLE
+          $compiler = Get-Item (Get-Command cl.exe).Source
+          "Hosted MSVC: $env:VCToolsVersion; compiler $($compiler.VersionInfo.FileVersion); commit $sha" >> $env:GITHUB_STEP_SUMMARY
+          python -I -B -m pip install --disable-pip-version-check numpy Pillow
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted configure dependencies unavailable' }
+          python -I -B tools/ci/rmlui_source.py init --root build/release
+          if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC configure failed' }
+          cmake --build --preset release --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC compile failed' }
+          Set-Content -Encoding utf8 hosted-msvc-compile.txt $sha
+          "head_sha=$sha" >> $env:GITHUB_OUTPUT
+      - name: Publish hosted compile identity
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hosted-msvc-compile-${{ steps.compile.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hosted-msvc-compile.txt
+          if-no-files-found: error
+          retention-days: 7
+
   report:
     # Manual dispatches from other branches still build and show results in the run;
     # only the trusted refs may hold issue-write access on the runner.
     if: ${{ always() && github.event_name != 'pull_request' && (github.ref == 'refs/heads/devel' || github.ref == 'refs/heads/main') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) }}
-    needs: build
+    needs: [build, hosted-msvc]
     runs-on: [self-hosted, windows, x64, lum-windows]
     timeout-minutes: 5
     permissions:
