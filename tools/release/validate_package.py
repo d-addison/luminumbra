@@ -226,7 +226,11 @@ def main() -> int:
     for archive in args.archives:
         with open_archive(archive) as opened:
             members = archive_entries(opened)
-            layout_errors = runtime_layout_errors(members, opened)
+            # ZIP consumers truncate at NUL; refuse before layout checks or payload reads.
+            layout_errors = [f"NUL in package entry: {name!r}"
+                             for name, _ in members if "\x00" in name]
+            if not layout_errors:
+                layout_errors = runtime_layout_errors(members, opened)
         offenders = [name for name, _ in members if is_forbidden(name)]
         if offenders:
             failed = True
