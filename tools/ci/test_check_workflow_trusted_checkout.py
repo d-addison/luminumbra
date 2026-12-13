@@ -1207,6 +1207,20 @@ class FixtureAndRepositoryTests(unittest.TestCase):
                 result = checker.check_text(path.read_text(encoding="utf-8"), path.name)
                 self.assertEqual([item.render() for item in result.findings], [])
 
+    def test_every_workflow_on_this_tree_keeps_half_the_analysis_budget_spare(self):
+        # A workflow that outgrows the budget fails closed with a finding on every step it
+        # touches; this names the workflow and the remedy before that happens.
+        files = checker.workflow_files(ROOT)
+        if not files:
+            self.skipTest("no .github/workflows in this tree")
+        half = checker.MAX_TAINT_VISITS // 2
+        for path in files:
+            with self.subTest(path=path.name), mock.patch.object(checker, "MAX_TAINT_VISITS", half):
+                result = checker.check_text(path.read_text(encoding="utf-8"), path.name)
+                self.assertFalse(any(checker.BUDGET_ATOM in item.atoms for item in result.findings),
+                                 f"{path.name} needs more than half of MAX_TAINT_VISITS "
+                                 f"({half}); simplify the workflow or raise the bound with a measurement")
+
     def test_known_privileged_checkouts_are_examined_and_quiet(self):
         expected = {
             "windows-build.yml": {"changes", "windows-msvc"},
@@ -2781,7 +2795,8 @@ class ShellAliasWorkBudgetTests(unittest.TestCase):
         self.assertIn(checker.BUDGET_ATOM, hard)
 
     def test_an_oversized_alias_chain_is_refused_quickly_and_without_a_result_blowup(self):
-        document = self.document(800)
+        # Every alias link costs at least one visit, so this chain always overruns the budget.
+        document = self.document(checker.MAX_TAINT_VISITS)
         started = time.monotonic()
         taint = checker._Taint(document)
         items, hard = self.argument_items(document, taint)
