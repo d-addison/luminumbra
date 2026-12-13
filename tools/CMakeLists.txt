@@ -1914,9 +1914,31 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}"
                 -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
                 AcceptanceMatrixPublicTreeTests.test_partition_3)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract5
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_4)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract6
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_5)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract7
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_6)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract8
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_7)
     set_tests_properties(
         AcceptanceMatrixPublicTreeContract1 AcceptanceMatrixPublicTreeContract2
         AcceptanceMatrixPublicTreeContract3 AcceptanceMatrixPublicTreeContract4
+        AcceptanceMatrixPublicTreeContract5 AcceptanceMatrixPublicTreeContract6
+        AcceptanceMatrixPublicTreeContract7 AcceptanceMatrixPublicTreeContract8
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
         NAME AcceptanceMatrixTree
