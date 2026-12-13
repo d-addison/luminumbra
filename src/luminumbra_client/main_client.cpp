@@ -43,6 +43,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "audio/IAudioManager.h"
 #include "audio/NullAudioManager.h"
 #include "core/BenchmarkPose.h"
+#include "core/CaptureSizePolicy.h"
 #include "core/Debug.h"
 #include "core/EngineVersion.h"
 #include "core/FrameLimiter.h"
@@ -856,6 +857,21 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
         } else {
             int vw = 0, vh = 0;
             glfwGetFramebufferSize(window, &vw, &vh);
+            if (capture_verdict) {
+                using namespace Luminumbra::Client::ScenarioHarness;
+                const auto size =
+                    JudgeCaptureSize({kCapturePinnedWidth, kCapturePinnedHeight},
+                                     {vw, vh},
+                                     {static_cast<int>(renderPipeline.internal_width()),
+                                      static_cast<int>(renderPipeline.internal_height())},
+                                     {static_cast<int>(renderPipeline.screen_width()),
+                                      static_cast<int>(renderPipeline.screen_height())});
+                if (!size.accepted) {
+                    LUMINUMBRA_CORE_ERROR("Capture refused: {}", size.detail);
+                    capture_verdict->mark_unmeasured(size.detail);
+                    return false;
+                }
+            }
             std::size_t pixel_bytes = 0;
             if (Luminumbra::Rendering::CapturePixelBytes(vw, vh, 3, pixel_bytes)) {
                 char nm[32];
@@ -2389,7 +2405,7 @@ int main(int argc, char* argv[]) {
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 
     // --- Window-mode resolution ---
-    // GATE PROTECTION: any scenario/capture run PINS the window to 1280x720 so
+    // GATE PROTECTION: any scenario/capture run PINS the window to the calibrated size so
     // every pixel-ROI gate sees the same framebuffer regardless of CLI flags.
     // Outside scenarios, --window-mode / --resolution select the arrangement.
     using Luminumbra::Client::ScenarioHarness::kCapturePinnedHeight;
@@ -2397,8 +2413,11 @@ int main(int argc, char* argv[]) {
     // RenderBudget is a native-resolution capture contract too. Pin it even
     // though it does not use a RuntimeScenarioHarness scenario, otherwise a
     // decorated 3840x1600 window yields a 3840x1581 framebuffer on this host.
-    const bool capture_pinned =
-        scenario_config.requires_pinned_capture() || !g_app.capture.render_benchmark_path.empty();
+    const bool capture_pinned = Luminumbra::Client::ScenarioHarness::IsCapturePinned(
+        scenario_config.requires_pinned_capture(),
+        !g_app.capture.render_benchmark_path.empty(),
+        capture_verdict && g_app.capture.timelapse_frames > 0,
+        capture_verdict && g_app.capture.survey_active);
     g_windowState.capture_pinned = capture_pinned;
     g_windowState.mode = scenario_config.window_mode;
 
@@ -2409,10 +2428,15 @@ int main(int argc, char* argv[]) {
         create_height = scenario_config.windowed_height;
     }
     if (!capture_size.empty()) {
-        if (scenario_config.active()) {
-            LUMINUMBRA_CORE_ERROR("--capture-size cannot change a scenario's pinned framebuffer");
+        if (scenario_config.active() || capture_verdict) {
+            LUMINUMBRA_CORE_ERROR(
+                "--capture-size cannot change a scenario or verdict's pinned framebuffer");
+            const auto code =
+                capture_verdict ? refuse_verdict_run(
+                                      "--capture-size cannot change a verdict's pinned framebuffer")
+                                : 2;
             teardown_client(ignore_shutdown, [] {});
-            return 2;
+            return code;
         }
         create_width = capture_width;
         create_height = capture_height;
@@ -2421,7 +2445,7 @@ int main(int argc, char* argv[]) {
     g_windowState.windowedHeight = create_height;
 
     // Headless (and runtime-boot metrics) keep a hidden window. Capture-pinned
-    // runs also create the window hidden/decorated at the pinned size; the mode
+    // runs also create the window undecorated at the pinned size; the mode
     // application below is suppressed for them.
     const bool hidden_window = runtime_boot_recorder.enabled() || scenario_config.hidden_window ||
                                scenario_config.window_mode == WindowMode::Headless;
@@ -2463,7 +2487,7 @@ int main(int argc, char* argv[]) {
         g_systemConfig.ReplaceSystemsFrom(*scenario_config.systems_config_override);
     }
 
-    if (!capture_size.empty())
+    if (!capture_size.empty() || capture_verdict)
         glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
     window = glfwCreateWindow(create_width, create_height, "Luminumbra", nullptr, nullptr);
     if (!window) {
@@ -2535,6 +2559,15 @@ int main(int argc, char* argv[]) {
 
     int framebufferWidth, framebufferHeight;
     glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+    if (capture_verdict &&
+        (framebufferWidth != kCapturePinnedWidth || framebufferHeight != kCapturePinnedHeight)) {
+        const auto code = refuse_verdict_run(
+            "verdict capture size requires " + std::to_string(kCapturePinnedWidth) + "x" +
+            std::to_string(kCapturePinnedHeight) + "; got framebuffer " +
+            std::to_string(framebufferWidth) + "x" + std::to_string(framebufferHeight));
+        teardown_client(ignore_shutdown, [] {});
+        return code;
+    }
     if (!capture_size.empty() &&
         (framebufferWidth != capture_width || framebufferHeight != capture_height)) {
         LUMINUMBRA_CORE_ERROR("Requested capture framebuffer {}x{} is unavailable (got {}x{})",
@@ -2776,8 +2809,11 @@ int main(int argc, char* argv[]) {
         environment_render_scale = scale;
     }
     // Scenario captures read their sky mask from the internal depth, which only aligns with the
-    // output pixels at native scale. The pin wins over saved settings, profile and environment.
-    const bool pin_native_render_scale = scenario_config.requires_pinned_capture();
+    // output pixels at native scale, and verdict limits were calibrated without internal
+    // upscaling. The pin wins over saved settings, profile and environment for this session,
+    // including later graphics applies.
+    const bool pin_native_render_scale =
+        scenario_config.requires_pinned_capture() || capture_verdict;
     const auto graphics_session_overrides = Luminumbra::Client::GraphicsSessionOverrides(
         perf_profile, environment_render_scale, volumetric_override, pin_native_render_scale);
     Luminumbra::Client::GraphicsSettingsState graphics_state(
@@ -2959,8 +2995,8 @@ int main(int argc, char* argv[]) {
     // Apply the requested interactive window mode now that the GL context and
     // render pipeline exist: the framebuffer-size callback this triggers drives
     // RenderPipeline::on_resize so all targets are reallocated to the real
-    // framebuffer size. Capture-pinned (scenario) runs are intentionally left at
-    // the pinned 1280x720 window (ApplyWindowMode is a no-op for them).
+    // framebuffer size. Capture-pinned runs are intentionally left at the
+    // calibrated window size (ApplyWindowMode is a no-op for them).
     if (!capture_pinned && scenario_config.window_mode != WindowMode::Headless) {
         ApplyWindowMode(window, g_windowState, scenario_config.window_mode);
         // The framebuffer-size callback only fires on a real change; for the
@@ -5893,8 +5929,10 @@ int main(int argc, char* argv[]) {
                                   sp.x, sp.y + 34.0f, sp.z + 36.0f) // high look over the burn patch
                         : g_app.capture.timelapse_creatures
                             ? glm::vec3(sp.x, sp.y + 30.0f, sp.z + 30.0f)
-                        : showcase ? glm::vec3(sp.x, sp.y + 4.0f, sp.z + 22.0f)
-                                   : glm::vec3(sp.x, sp.y + 7.0f, sp.z + 20.0f);
+                        : showcase
+                            ? glm::vec3(sp.x, sp.y + 4.0f, sp.z + 22.0f)
+                            : Luminumbra::TimelapseVista::GroveFraming(glm::vec3(sp.x, sp.y, sp.z))
+                                  .position;
                     const glm::vec3 target =
                         g_app.capture.timelapse_vista
                             ? Luminumbra::TimelapseVista::VistaFraming(glm::vec3(sp.x, sp.y, sp.z))
@@ -5907,8 +5945,10 @@ int main(int argc, char* argv[]) {
                             ? glm::vec3(sp.x, sp.y - 3.0f, sp.z) // the deepening crater at spawn
                         : g_app.capture.timelapse_fire      ? glm::vec3(sp.x, sp.y, sp.z)
                         : g_app.capture.timelapse_creatures ? glm::vec3(sp.x, sp.y, sp.z - 8.0f)
-                        : showcase ? glm::vec3(sp.x, sp.y + 3.0f, sp.z + 10.0f)
-                                   : glm::vec3(sp.x, sp.y + 2.0f, sp.z);
+                        : showcase
+                            ? glm::vec3(sp.x, sp.y + 3.0f, sp.z + 10.0f)
+                            : Luminumbra::TimelapseVista::GroveFraming(glm::vec3(sp.x, sp.y, sp.z))
+                                  .target;
                     const glm::vec3 d = glm::normalize(target - camPos);
                     g_camera->Position = camPos;
                     g_camera->Yaw = glm::degrees(std::atan2(d.z, d.x));

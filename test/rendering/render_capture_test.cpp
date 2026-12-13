@@ -1178,9 +1178,9 @@ TEST(TwilightScene, FadeIsSmoothAndKeepsFortyPercentAtMinusFiveDegrees) {
 }
 
 TEST(TwilightScene, MoonlitSurfaceHasNavigableLumaAndMoonlessFloor) {
-    // With the complete shipped grade below, the cool full-moon diffuse surface
-    // must land in [35,60] display bytes. A moonless surface retains at least 6.
-    const glm::vec3 full = ExposedGreySurface(-30.0f, 1.0f, 1.0f);
+    // With the complete shipped grade, a cool full-moon 12% diffuse surface
+    // must land in [35,60] display bytes. Retain the old moonless calibration.
+    const glm::vec3 full = ExposedGreySurface(-30.0f, 1.0f, 1.0f) * 0.4f;
     const glm::vec3 moonless = ExposedGreySurface(-30.0f, 0.0f, 1.0f);
     EXPECT_GE(SceneLuminance(full), 0.03f);
     EXPECT_LE(SceneLuminance(full), 0.06f);
@@ -1190,11 +1190,27 @@ TEST(TwilightScene, MoonlitSurfaceHasNavigableLumaAndMoonlessFloor) {
     EXPECT_GE(DisplayGreySurfaceLuma(moonless), 6.0f);
     EXPECT_LT(SceneLuminance(moonless), SceneLuminance(full));
     EXPECT_EQ(ExposedGreySurface(-30.0f, 1.0f, -1.0f), moonless);
-    // The shipped full-moon cast-shadow floor is 0.25. Redistributed fill must
-    // lift that shaded surface above 44 bytes (the previous model gives 37.4).
-    const glm::vec3 shaded = ExposedGreySurface(-30.0f, 1.0f, 1.0f, 0.25f);
+    // The shipped full-moon cast-shadow floor is 0.25. A 12% receiver must
+    // remain navigable there as well as under the unobstructed lunar key.
+    const glm::vec3 shaded = ExposedGreySurface(-30.0f, 1.0f, 1.0f, 0.25f) * 0.4f;
     EXPECT_GE(DisplayGreySurfaceLuma(shaded), 44.0f);
     EXPECT_LT(SceneLuminance(shaded), SceneLuminance(full));
+}
+
+TEST(TwilightScene, MoonlitDarkSoilStaysReadableThroughAstronomicalTwilight) {
+    // Native captures contain dark soil and shaded slopes, not the old 30%
+    // unoccluded grey calibration. Exercise a 12% diffuse receiver under the
+    // shipped cast-shadow floor, including the low moon at night entrance.
+    for (const float sun : {-19.2f, -30.0f, -59.0f}) {
+        for (const float phase : {0.9f, 1.0f}) {
+            for (const float moonUp : {0.32f, 0.35f, 0.85f, 1.0f}) {
+                SCOPED_TRACE(::testing::Message() << sun << ' ' << phase << ' ' << moonUp);
+                const auto soil = ExposedGreySurface(sun, phase, moonUp, 0.25f) * 0.4f;
+                EXPECT_GE(DisplayGreySurfaceLuma(soil), 35.0f);
+                EXPECT_LE(DisplayGreySurfaceLuma(soil), 60.0f);
+            }
+        }
+    }
 }
 
 TEST(TwilightScene, GoldenHourAndDaylightStayPinned) {
@@ -1341,6 +1357,35 @@ TEST(ExposureModel, AutomaticNightAdaptationCannotRestoreDaylight) {
         EXPECT_LE(exposure, R::kManualExposureM0);
         previous = exposure;
     }
+}
+
+TEST(ExposureModel, SkyAdaptationFollowsTwilightAndLeavesAstronomicalNightUnchanged) {
+    namespace R = Luminumbra::Rendering;
+    EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(0.0f), 1.0f);
+    EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(1.0f), 3.0f);
+    // Issue #2199: below -18 degrees the dome keeps its floor whatever the moon does; a
+    // moon-driven gain opened a seam between the horizon sky and distant moonlit land.
+    for (const float degrees : {-18.5f, -19.2f, -40.0f, -59.1f, -90.0f}) {
+        EXPECT_FLOAT_EQ(
+            R::NightSkyRadianceGain(R::SkyTwilightGlow(std::sin(glm::radians(degrees)))), 1.0f)
+            << degrees;
+    }
+    // Twilight adapts smoothly and monotonically as the sun rises toward -6.9 degrees.
+    float previous = 1.0f;
+    for (int sample = 0; sample <= 100; ++sample) {
+        const float sun_y = -0.30901699f + 0.18901699f * static_cast<float>(sample) / 100.0f;
+        const float gain = R::NightSkyRadianceGain(R::SkyTwilightGlow(sun_y));
+        EXPECT_GE(gain, previous);
+        EXPECT_LE(gain - previous, 0.09f);
+        EXPECT_LE(gain, 3.0f);
+        previous = gain;
+    }
+    // Absolute starlight is unchanged by the increased full-moon ambient gain.
+    const auto moonless = R::NightAmbientColor(0.0f, 1.0f);
+    const auto original = glm::vec3(0.008f, 0.010f, 0.015f) * (3.0f * glm::pi<float>() * 0.12f);
+    EXPECT_NEAR(moonless.r, original.r, 1e-8f);
+    EXPECT_NEAR(moonless.g, original.g, 1e-8f);
+    EXPECT_NEAR(moonless.b, original.b, 1e-8f);
 }
 
 // the SEASON facet extracted from update_time_of_day

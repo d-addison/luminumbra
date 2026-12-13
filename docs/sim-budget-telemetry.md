@@ -435,6 +435,17 @@ mixed-identity samples refuse publication. Source, content and executable
 identity are checked again before publishing. Failed captures retain partial
 evidence and their synthetic saves; they never replace an existing directory.
 
+The two `ActiveRegionScaleProducerContract*` CTests use ledger sizes 1 and 8,
+one chunk and two independent repetitions per size. They run the same producer
+and all scheduler/save phases with `--durable false`, skipping storage barriers
+so shared-host flush latency does not determine contract runtime. Each phase's
+`skipped_barriers` must equal its requested file/directory flushes plus
+write-through moves, including world creation. Schema, ledger counts, save
+counts and repeat comparisons still pass through the capture/report checks.
+Samples and reports identify their `durable` mode; mixed modes are refused.
+The perf capture CLI keeps the full durable workload above and refuses
+non-durable producer output. Non-durable contract timings are not perf evidence.
+
 The report preserves individual `SaveWorkCounts`, snapshot-copy and priority
 comparison observations and interpolates elapsed p50/p95/p99/maximum using the
 same percentile convention as stage telemetry. Memory observations are logical

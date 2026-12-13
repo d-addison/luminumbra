@@ -74,6 +74,17 @@ class RecordsFixture:
 
 
 class RecordsTests(RecordsFixture, unittest.TestCase):
+    def test_wrong_capture_size_refuses_smoke_assembly(self):
+        report = smoke_record(VERSION, COMMIT)
+        sweep = sweep_verdict(VERSION, COMMIT)
+        for frame in sweep["frame_records"]:
+            frame.update(analysis_width=1028, analysis_height=749)
+        raw = json.dumps(sweep).encode()
+        report["steps"][1]["evidence"]["verdict_json"] = raw.decode()
+        report["frames"] = gates.smoke_frames(gates.smoke_frame_records(raw), hashlib.sha256(raw).hexdigest())
+        (self.inputs / "smoke.json").write_text(json.dumps(report), encoding="utf-8")
+        self.assert_refused(self.assemble(), "unhealthy-frames")
+
     def test_runner_smoke_assembles_and_passes_release_gate_validation(self):
         client = self.root / "fake client.py"
         config = client.with_suffix(".json")
@@ -337,6 +348,18 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
                 self.assertNotIn(incompatible, recipe["flags"])
         source = (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
         self.assertIn('"--timelapse-weather accepts only clear in a timelapse run"', source)
+
+    def test_wrong_capture_size_refuses_capture(self):
+        def client(command, **kwargs):
+            value = verdict()
+            for frame in value["frame_records"]:
+                frame.update(analysis_width=1028, analysis_height=749)
+            Path(command[command.index("--verdict-out") + 1]).write_text(json.dumps(value), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+        with mock.patch.object(records.subprocess, "run", side_effect=client):
+            result = self.invoke("capture", "--client", "client", "--out", self.root / "verdicts")
+        self.assertEqual(result[0], 1, result)
+        self.assertIn("capture size requires 3840x1600 (analysis 1920x800); got analysis 1028x749", result[2])
 
     def test_capture_exit_missing_timeout_and_check_failure(self):
         for kind in ("exit", "missing", "timeout", "check"):

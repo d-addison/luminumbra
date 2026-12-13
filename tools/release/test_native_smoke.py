@@ -289,6 +289,9 @@ if "--verdict-out" in args:
             frame["sun_elevation_degrees"] = 1
     if mode == "failed-verdict":
         verdict["verdict"] = "fail"
+    if mode == "wrong-capture-size":
+        for frame in verdict["frame_records"]:
+            frame.update(analysis_width=1028, analysis_height=749)
     if mode == "missing-records":
         del verdict["frame_records"]
     if mode == "wrong-count":
@@ -370,6 +373,12 @@ class NativeSmokeTests(unittest.TestCase):
                               ("--timelapse-tod", "0"), ("--timelapse-ticks", "60"),
                               ("--timelapse-weather", "clear"), ("--readiness-timeout", "120")):
             self.assertEqual(args[args.index(key) + 1], expected)
+
+    def test_wrong_capture_size_refuses_smoke_verdict(self):
+        report = self.run_fixture("wrong-capture-size", gates.SMOKE_STEP_IDS[1])
+        self.assertEqual(report["result"], "unhealthy-frames")
+        self.assertEqual(report["steps"][1]["status"], "fail")
+        self.assertTrue(all(step["status"] == "skipped" for step in report["steps"][2:]))
 
     def test_launch_uses_hashed_copy_after_original_replacement(self):
         original = self.client.read_bytes()

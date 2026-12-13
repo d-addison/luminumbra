@@ -574,9 +574,10 @@ Integers, booleans, strings and nulls match exactly by type. Statuses are derive
 from the exact recomputed values: every check must recompute to `pass`. A report
 whose values differ beyond that tolerance or whose statuses differ is refused.
 
-`docs/release-gates/v0.3.2.json` is a pending template, not a qualified record: every gate is
-`pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
-Replace it with the completed record described above when qualifying the release.
+`docs/release-gates/v0.3.2.json` starts as a pending template, not a qualified record: every gate
+is `pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
+Release records replace it with the completed record described above. The tag may change nothing
+outside the record, so repository tests must accept both the template and the qualified record.
 
 ## Automatic release cut
 

@@ -6232,7 +6232,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
         self.assertIn("EXPECT_GE(luma, 28);", native)
-        self.assertIn("EXPECT_LE(luma, .40f * day_luma);", native)
+        self.assertIn("EXPECT_LE(luma, .75f * day_luma);", native)
 
     def test_lunar_albedo_retains_material_chroma_in_both_shipping_paths(self):
         for path in ("lighting_pass.frag", "foliage.frag"):
@@ -7791,8 +7791,9 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
 
     def test_scenario_captures_pin_native_render_scale_over_every_other_source(self):
         main = read(CLIENT / "main_client.cpp")
-        self.assertIn("const bool pin_native_render_scale = scenario_config.requires_pinned_capture();",
-                      main)
+        # Verdict captures pin too: their limits were calibrated without internal upscaling.
+        self.assertIn("const bool pin_native_render_scale = scenario_config.requires_pinned_capture() "
+                      "|| capture_verdict;", compact(main))
         self.assertIn("perf_profile, environment_render_scale, volumetric_override, "
                       "pin_native_render_scale);", main)
         header = read(CLIENT / "app/GraphicsSessionOverrides.h")

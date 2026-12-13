@@ -411,7 +411,8 @@ class CaptureContract(unittest.TestCase):
         doc, run, native, companion = self.msvc_proof()
         variants = [[], [companion, {**companion, "id": 4}]]
         for field, values in (
-                ("name", ("Windows / MSVC Python contracts qualification", "build / Windows / MSVC shard 2/2", "")),
+                ("name", ("Windows / MSVC Python contracts qualification", "build / Windows / MSVC Python contracts",
+                          "build / Windows / MSVC shard 2/2", "")),
                 ("status", ("queued", "in_progress", "unknown", "", None)),
                 ("conclusion", ("failure", "cancelled", "skipped", "timed_out", "neutral", "unknown", "", None)),
                 ("run_id", (11, "10", True, None)),
@@ -513,6 +514,15 @@ class CaptureContract(unittest.TestCase):
             capture.validate_archives(HEAD, [])
         with patch.object(capture, "command", return_value=OTHER), self.assertRaisesRegex(ValueError, "same candidate"):
             capture.validate_chain(HEAD, [])
+
+    def test_dirty_source_refusal_names_the_paths(self):
+        # The server-capture lane refused three dispatches as dirty without saying why;
+        # a server run had written logs/crash/ into the checkout.
+        status = "?? logs/\n M tools/perf/capture_sim_budget.py"
+        with patch.object(capture, "identity", return_value={}), \
+                patch.object(capture, "command", side_effect=[HEAD, status]):
+            with self.assertRaisesRegex(ValueError, r"dirty: \?\? logs/; M tools/perf/capture_sim_budget\.py$"):
+                capture.source_identity("server-capture", HEAD)
 
     def test_server_capture_wrong_revision_dirty_parameters_and_command_refuse(self):
         source = self.root.resolve()

@@ -206,6 +206,11 @@ def main() -> int:
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Capture refused: {exc}\n")
     evidence.mkdir(parents=True)
+    # Every server start opens a crash report (crash-<pid>.txt), even for a clean run. Its
+    # default, logs/crash under the working directory, would leave untracked files in the
+    # checkout, and qualification refuses a dirty checkout. The capture directory itself
+    # must hold only files, so the reports go to a sibling directory.
+    server_env = {**os.environ, "LUMINUMBRA_CRASH_DIR": str(evidence.with_name(evidence.name + "-crash"))}
     binary_digest = hashlib.sha256()
     with binary.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -227,7 +232,7 @@ def main() -> int:
                            args.radius, args.collision_radius)
             print(f"Capturing {preset}: {args.ticks} ticks per replay", flush=True)
             with (evidence / f"{preset}.log").open("wb") as log:
-                subprocess.run(argv, cwd=root, stdout=log, stderr=subprocess.STDOUT, check=True)
+                subprocess.run(argv, cwd=root, env=server_env, stdout=log, stderr=subprocess.STDOUT, check=True)
             data = json.loads(read_text(evidence, resolve_reference(evidence, artifact.name), encoding="utf-8-sig"))
             validate_artifact(data, preset, args.seed, args.ticks)
             run = {"preset": preset, "artifact": artifact.name, "command": argv}
@@ -239,7 +244,7 @@ def main() -> int:
                 disabled_argv[-1] = str(counterpart)
                 print(f"Checking telemetry neutrality for {preset}", flush=True)
                 with counterpart.with_suffix(".log").open("wb") as log:
-                    subprocess.run(disabled_argv, cwd=root, stdout=log,
+                    subprocess.run(disabled_argv, cwd=root, env=server_env, stdout=log,
                                    stderr=subprocess.STDOUT, check=True)
                 disabled = json.loads(read_text(evidence, resolve_reference(evidence, counterpart.name),
                                                 encoding="utf-8-sig"))

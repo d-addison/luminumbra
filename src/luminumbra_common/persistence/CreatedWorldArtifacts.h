@@ -60,7 +60,15 @@ namespace Detail {
 // Flush the supplied bound file and record the attempt in durability diagnostics.
 inline bool FlushSavedFile(HANDLE file) {
     ++detail::DurabilityCounters().file_flushes;
+    if (detail::SkipDurabilityBarrierForTesting())
+        return true;
     return ::FlushFileBuffers(file) != 0;
+}
+
+inline DWORD SavedMoveFlags(DWORD flags) {
+    if ((flags & MOVEFILE_WRITE_THROUGH) != 0 && detail::SkipDurabilityBarrierForTesting())
+        return flags & ~MOVEFILE_WRITE_THROUGH;
+    return flags;
 }
 
 inline std::error_code WindowsStatusError(NTSTATUS status) {

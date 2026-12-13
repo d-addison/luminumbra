@@ -434,6 +434,7 @@ def capture(args):
         try:
             data = read_regular(verdict, gates.VERDICT_LIMIT)
             report = gates.parse_json(data, gates.VERDICT_LIMIT)
+            gates.validate_verdict_capture_size(report.get("frame_records"), recipe["name"])
             failed = [check.get("id", "unknown") for check in report.get("checks", [])
                       if check.get("status") != "pass"]
             if failed or report.get("verdict") != "pass":

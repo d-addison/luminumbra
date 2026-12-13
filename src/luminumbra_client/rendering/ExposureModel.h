@@ -116,10 +116,13 @@ inline glm::vec3 MoonKeyRadiance(const glm::vec3& base, float moonUpFactor) {
     return base * kMoonRadianceGain * MoonLightFactor(1.0f, moonUpFactor);
 }
 
-// Minimum ambient fraction supplied by starlight when the lunar key is absent.
-inline constexpr float kStarlightFillFloor = 0.12f;
-// Full-moon ambient irradiance luminance is approximately 0.094 before albedo.
-inline constexpr float kNightAmbientGain = 3.0f;
+// Full-moon ambient irradiance luminance is approximately 0.22 before albedo.
+// Calibrate shaded, low-reflectance soil rather than an unoccluded 30% grey card.
+// Moonlight reaches the night frame through this surface term only (see
+// NightSkyRadianceGain), so it carries the whole full-moon readability margin.
+inline constexpr float kNightAmbientGain = 7.0f;
+// Preserve the original absolute starlight fill (3.0 * 0.12) without a lunar key.
+inline constexpr float kStarlightFillFloor = 0.36f / kNightAmbientGain;
 
 inline glm::vec3 NightAmbientColor(float illumination, float moonUpFactor) {
     const float fill =
@@ -130,7 +133,18 @@ inline glm::vec3 NightAmbientColor(float illumination, float moonUpFactor) {
 // Automatic exposure ceiling without a visible lunar key.
 inline constexpr float kNightExposureCeilingNewMoon = 0.75f;
 // Automatic exposure ceiling for an elevated full moon, below the 4.0 metering maximum.
-inline constexpr float kNightExposureCeilingFullMoon = 1.30f;
+inline constexpr float kNightExposureCeilingFullMoon = 1.75f;
+
+// The sky has its own filmic transfer and does not consume surface exposure.
+// Retain a broad, smooth floor through twilight. The shader applies this to the
+// night floor and coloured twilight together, preserving their hue balance,
+// daylight scattering, stars and the lunar disc. Below -18 degrees the gain is
+// exactly 1: a moon-driven dome gain lifted the horizon sky far above distant
+// moonlit land (a hard sky/land seam on the horizon row, issue #2199), so the
+// moon brightens the night frame through NightAmbientColor instead.
+inline float NightSkyRadianceGain(float twilight) {
+    return 1.0f + 2.0f * glm::clamp(twilight, 0.0f, 1.0f);
+}
 
 // Bound both analytic and GPU-metered adaptation so neither restores daylight
 // brightness at night. Preserve the daytime curve and apply manual EV afterwards.

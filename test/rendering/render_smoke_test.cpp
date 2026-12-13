@@ -17,6 +17,7 @@
 #include "luminumbra_client/rendering/DiagnosticDrawTable.h"
 #include "luminumbra_client/rendering/DiagnosticReadback.h"
 #include "luminumbra_client/rendering/EnvironmentBrdfLut.gen.h"
+#include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/FarLodSystem.h"
 #include "luminumbra_client/rendering/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/FarVolumeTilePool.h"
@@ -4064,6 +4065,9 @@ void SetSkyProbeSun(GLuint program, float degrees) {
                 Luminumbra::Rendering::SkyTwilightGlow(sun_y));
     glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"),
                 Luminumbra::Rendering::SkyTwilightWarmth(sun_y));
+    glUniform1f(
+        glGetUniformLocation(program, "u_nightSkyGain"),
+        Luminumbra::Rendering::NightSkyRadianceGain(Luminumbra::Rendering::SkyTwilightGlow(sun_y)));
 }
 
 TEST(RenderSmokeTest, SkyDomeFairWeatherCloudsReceiveTwilightTint) {
@@ -4405,6 +4409,81 @@ TEST(RenderSmokeTest, SkyDomeDawnGradientIsCoolThenWarmTowardTheSun) {
 // WorstSingleRowStepExcess. The window stops below the aurora feather (which starts at
 // 0.12 and is real structure). Measured on the shipped shader the row steps are 0.12 to
 // 0.24 of an 8-bit level and each is within 15 percent of its neighbours.
+TEST(RenderSmokeTest, TwilightSkyGainLeavesDaylightUnchanged) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        SetSkyHorizonSun(program, 60.0f);
+        glUniform1f(glGetUniformLocation(program, "u_nightSkyGain"), 1.0f);
+        const auto day = SkyHorizonRowMeans(program, probe, 0.0f, 0.02f, 0.0f, 6.2831853f, 16);
+        glUniform1f(glGetUniformLocation(program, "u_nightSkyGain"), 3.0f);
+        const auto adaptedDay =
+            SkyHorizonRowMeans(program, probe, 0.0f, 0.02f, 0.0f, 6.2831853f, 16);
+        EXPECT_EQ(day, adaptedDay);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue #2199. The release_records grove timelapse audits the sky 8% to 20% of the frame
+// height above the horizon (about +4 to +11 degrees) for a horizon glow after astronomical
+// dusk. A full moon opposite a sun at -19.2 degrees rises 19.2 degrees in the east, just off
+// the frame; the broad pow-6 floor lobe and the pow-48 halo lifted that band on the moon
+// side by 9 display levels natively. Compare the band 20 degrees of azimuth from the moon
+// with the band 90 degrees away: the moon may light its own aureole, not the horizon.
+TEST(RenderSmokeTest, LowFullMoonLeavesNoHorizonGlowAfterAstronomicalDusk) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.0f);
+    const float pi = 3.14159265f;
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float sun : {-19.2f, -22.3f}) {
+            SetSkyHorizonSun(program, sun);
+            // The sun sits at azimuth 0 (+X); the full moon is at azimuth pi.
+            const float moon = glm::radians(-sun);
+            glUniform3f(glGetUniformLocation(program, "u_moonDirection"),
+                        -std::cos(moon),
+                        std::sin(moon),
+                        0.0f);
+            const glm::vec3 near = MeanOfRows(SkyHorizonRowMeans(
+                program, probe, 0.07f, 0.004f, pi - glm::radians(25.0f), glm::radians(10.0f), 8));
+            const glm::vec3 side = MeanOfRows(SkyHorizonRowMeans(program,
+                                                                 probe,
+                                                                 0.07f,
+                                                                 0.004f,
+                                                                 pi / 2.0f - glm::radians(5.0f),
+                                                                 glm::radians(10.0f),
+                                                                 8));
+            SCOPED_TRACE(::testing::Message() << "sun=" << sun << " lut=" << use_lut);
+            EXPECT_LT(255.0f * (SkyProbeLuma(near) - SkyProbeLuma(side)), 1.0f);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeNightHorizonRowsHaveNoSingleRowStep) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();

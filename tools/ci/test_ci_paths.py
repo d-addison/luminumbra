@@ -701,58 +701,46 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
     def test_required_jobs_run_python_plan_on_mixed_changes_and_publish_route(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         workflow += (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
-        for job in ("python-contracts", "windows-msvc"):
+        for job in ("python-contracts", "windows-msvc-python-contracts"):
             # Split on a job boundary, not nested YAML mappings.
             body = re.split(r"\n  [\w-]+:\n", workflow.split(f"  {job}:\n", 1)[1])[0]
+            job_condition = body.split("    if: ", 1)[1].splitlines()[0]
             for step in ("Install standalone Python test dependencies",
                          "Run standalone Python contracts (including CTest-registered suites)"):
-                condition = body.split(f"      - name: {step}\n", 1)[1].splitlines()[0].strip()
-                expression = condition.removeprefix("if: ${{ ").removesuffix(" }}")
-                # Routine MSVC runs contracts on shard 2; qualification uses its companion.
-                shard_bound = job == "windows-msvc" and step.startswith("Run standalone")
-                for shard in (0, 1, 2):
-                    for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
-                        expected = cpp == "false" or python != "false"
-                        actual = expression.replace("needs.changes.outputs.needs_cpp", repr(cpp)).replace(
-                            "needs.changes.outputs.needs_python", repr(python)
-                        ).replace("matrix.shard", repr(shard)).replace("||", "or").replace("&&", "and")
-                        with self.subTest(job=job, step=step, shard=shard, cpp=cpp, python=python):
-                            self.assertEqual(eval(actual, {"__builtins__": {}}),
-                                             expected and (shard == 2 or not shard_bound))
+                first_line = body.split(f"      - name: {step}\n", 1)[1].splitlines()[0].strip()
+                # Linux gates the steps; Windows gates the entire companion.
+                condition = first_line if job == "python-contracts" else re.search(
+                    r"\((needs\.changes\.outputs\.needs_cpp .*?)\)", job_condition)[1]
+                expression = condition.removeprefix("if: ").removeprefix("${{ ").removesuffix(" }}")
+                for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
+                    expected = cpp == "false" or python != "false"
+                    actual = expression.replace("needs.changes.outputs.needs_cpp", repr(cpp)).replace(
+                        "needs.changes.outputs.needs_python", repr(python)).replace("||", "or")
+                    with self.subTest(job=job, step=step, cpp=cpp, python=python):
+                        self.assertEqual(eval(actual, {"__builtins__": {}}), expected)
             self.assertIn("tools/ci/ci_paths.py python-tests", body)
-            if job == "python-contracts":
-                continue
-            self.assertIn("route: ${{ steps.route.outputs.route }}", body)
-            self.assertIn('echo "$message" >> "$GITHUB_STEP_SUMMARY"', body)
-            self.assertIn("native build skipped by Classify changed paths", body)
-        companion = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc-python-contracts:\n", 1)[1])[0]
-        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.qualification_capture", companion)
+        native = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc:\n", 1)[1])[0]
+        self.assertIn("route: ${{ steps.route.outputs.route }}", native)
+        self.assertIn('echo "$message" >> "$GITHUB_STEP_SUMMARY"', native)
+        self.assertIn("native build skipped by Classify changed paths", native)
+
+    def test_windows_python_contract_failure_is_independent_and_required(self):
+        workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        bodies = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
+                                 workflow.split("\njobs:\n", 1)[1], re.MULTILINE | re.DOTALL))
+        native = bodies["windows-msvc"]
+        self.assertNotIn("Run standalone Python contracts", native)
+        self.assertNotIn("Fail when standalone Python contracts failed", native)
+        self.assertNotIn("steps.python-contracts", native)
+        self.assertIn("Configure, build, and test", native)
+        companion = bodies["windows-msvc-python-contracts"]
         self.assertIn("python -B tools/ci/ci_paths.py python-tests", companion)
         self.assertNotIn("continue-on-error", companion)
         self.assertNotRegex(companion, r"\bcmake\b|\bctest\b|matrix\.shard")
-
-    def test_windows_python_contract_failure_keeps_native_results_and_fails_the_job(self):
-        workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
-        body = re.split(r"\n  [\w-]+:\n", workflow.split("  windows-msvc:\n", 1)[1])[0]
-        steps = re.split(r"\n(?=      - name: )", body)
-        names = [step.split("\n", 1)[0].removeprefix("      - name: ") for step in steps[1:]]
-        python_name = "Run standalone Python contracts (including CTest-registered suites)"
-        fail_name = "Fail when standalone Python contracts failed"
-        python_step = steps[1 + names.index(python_name)]
-        fail_step = steps[1 + names.index(fail_name)]
-        # The contract step reports its outcome without ending the job, so CTest still runs.
-        self.assertIn("\n        id: python-contracts\n", python_step)
-        self.assertIn("\n        continue-on-error: true\n", python_step)
-        self.assertLess(names.index(python_name), names.index("Configure, build, and test"))
-        # The job still fails, after every native and evidence step.
-        self.assertEqual(names[-1], fail_name)
-        self.assertIn("if: ${{ always() && steps.python-contracts.outcome == 'failure' }}", fail_step)
-        self.assertIn("exit 1", fail_step)
-        self.assertNotIn("continue-on-error", fail_step)
-        for name, step in zip(names, steps[1:]):
-            if name != fail_name:
-                with self.subTest(step=name):
-                    self.assertNotIn("steps.python-contracts", step)
+        aggregate = bodies["windows-msvc-result"]
+        self.assertIn("needs: [changes, windows-msvc, windows-msvc-python-contracts]", aggregate)
+        self.assertIn("SHARD_RESULT: ${{ needs.windows-msvc-python-contracts.result }}", aggregate)
+        self.assertIn("name: Require expected Python contracts", aggregate)
 
     def test_linux_python_contracts_have_an_independent_required_lane(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -966,6 +954,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                         # test_workflow_policy; here it is a passing dependency.
                         expression = expression.replace("needs.fast-lane.result", repr("success"))
                         expression = expression.replace("needs.python-contracts.result", repr("success"))
+                        expression = expression.replace("needs.windows-msvc-python-contracts.result", repr("success"))
                         expression = expression.replace("github.event_name", repr("push"))
                         expression = expression.replace("github.event.pull_request.draft", "False")
                         expression = expression.replace("== false", "== False").replace("&&", "and").replace("||", "or")
@@ -1416,8 +1405,10 @@ class PythonTestsRunnerTests(unittest.TestCase):
                         code = gate.run_python_tests(self.root, [command], jobs, (command,) if tail else ())
                     self.assertEqual(code, int(expected != 0))
                     self.assertEqual([child.returncode for child in children], [expected])
+                    # run_path names the absolute script in argv[0], as `python <absolute path>` does.
+                    script = os.path.abspath(os.path.join(self.root, command[0]))
                     self.assertEqual(json.loads((self.root / "execution.json").read_text(encoding="utf-8")), [
-                        list(command), "__main__", True, str(self.root), 1, 0, "sibling imported",
+                        [script, *command[1:]], "__main__", True, str(self.root), 1, 0, "sibling imported",
                     ])
                     self.assertFalse((self.root / "nested/__pycache__").exists())
 
@@ -1461,7 +1452,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 patch.object(sys, "argv", ["-c", "test_script.py", "--flag"]), \
                 patch("runpy.run_path") as run_path:
             exec(compile(argv[3], "<bootstrap>", "exec"), {"__name__": "__main__"})
-        run_path.assert_called_once_with("test_script.py", run_name="__main__")
+        run_path.assert_called_once_with(os.path.abspath("test_script.py"), run_name="__main__")
         self.assertEqual(len(registered), 1, "no console control handler was registered")
         handler, add = registered[0]
         self.assertTrue(add)
@@ -1469,6 +1460,31 @@ class PythonTestsRunnerTests(unittest.TestCase):
         self.assertEqual(raised, [])
         self.assertTrue(handler(fake_signal.CTRL_BREAK_EVENT))
         self.assertEqual(raised, [signal.SIGINT])
+
+    def test_break_launcher_gives_scripts_an_absolute_file_path(self):
+        # A direct `python test_x.py` launch makes __main__.__file__ absolute; run_path keeps
+        # whatever path it is given. With the lane's relative command and cwd=root, a test
+        # that ran a sibling script from another directory (release_cut.py from a temporary
+        # checkout) failed every such case on Windows only: "can't open file".
+        command = self.script("test_file_path.py", (
+            "import json, os, pathlib, sys\n"
+            "here = __file__\n"
+            "os.chdir(pathlib.Path(here).parent.parent)\n"
+            "pathlib.Path(here).with_name('file-path.json').write_text(json.dumps(here), encoding='utf-8')\n"
+        ))
+        baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
+                                  capture_output=True, text=True, check=False)
+        self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
+        expected = json.loads((self.root / "file-path.json").read_text(encoding="utf-8"))
+        self.assertTrue(os.path.isabs(expected), expected)
+        for jobs in (1, 2):
+            (self.root / "file-path.json").unlink(missing_ok=True)
+            with self.subTest(jobs=jobs), self.break_launcher(), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gate.run_python_tests(self.root, [command], jobs), 0)
+                here = json.loads((self.root / "file-path.json").read_text(encoding="utf-8"))
+                self.assertTrue(os.path.isabs(here), here)
+                self.assertEqual(Path(here).resolve(), Path(expected).resolve())
 
     @unittest.skipUnless(hasattr(sys.flags, "safe_path"),
                          "sys.flags.safe_path and PYTHONSAFEPATH need Python 3.11+")
@@ -1479,7 +1495,9 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "    sys.argv, sys.path, sys.flags.safe_path, sys.flags.isolated]), encoding='utf-8')\n"
         ))
         with patch.dict(os.environ, PYTHONSAFEPATH="1"):
-            baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
+            # The launcher runs the script by its absolute path (see the __file__ test below).
+            script = os.path.abspath(os.path.join(self.root, command[0]))
+            baseline = subprocess.run([sys.executable, "-B", script, *command[1:]], cwd=self.root,
                                       capture_output=True, text=True, check=False)
             self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
             expected = json.loads((self.root / "safe-path.json").read_text(encoding="utf-8"))
