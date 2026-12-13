@@ -133,7 +133,7 @@ public:
     }
     RmlUiManager(const std::string& asset_root_path);
     RmlUiManager(const std::string& asset_root_path,
-                  const std::function<void(Debug::DeveloperWidgetRegistry&)>& register_screens);
+                 const std::function<void(Debug::DeveloperWidgetRegistry&)>& register_screens);
     ~RmlUiManager();
 
     // Prevent copying

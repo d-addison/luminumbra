@@ -5212,9 +5212,14 @@ class ShellDocuments(unittest.TestCase):
     def test_preview_uses_authored_seed(self):
         client = ROOT / "src/luminumbra_client"
         menu = (client / "app/MenuScreens.cpp").read_text(encoding="utf-8")
-        self.assertRegex(menu, r"ResolveWorldSeed\(\s*pv\.seed")
-        self.assertRegex(menu, r"sig\s*\+=.*seedVal")
-        self.assertIn("set_candidate(resolved, data_root, seedVal)", menu)
+        key, render = menu.split("void RenderMenuScreens(", 1)
+        self.assertRegex(key, r"pv\.seed\.empty\(\)\s*\?\s*4242\s*:")
+        self.assertRegex(key, r"ResolveWorldSeed\(\s*pv\.seed,\s*Luminumbra::world::kSeedConversionVersion")
+        self.assertRegex(key, r"sig\s*\+=.*seedVal")
+        self.assertIn("return {std::move(sig), seedVal};", key)
+        self.assertIn("const auto [sig, seedVal] = PreviewCandidateKey(pv);", render)
+        self.assertLess(render.index("if (sig != previewState.lastSig)"),
+                        render.index("set_candidate(resolved, data_root, seedVal)"))
 
     def test_module_coverage(self):
         client = ROOT / "src/luminumbra_client"

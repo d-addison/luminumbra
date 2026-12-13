@@ -3,7 +3,6 @@
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/authoring/PrefabRuntime.h"
 #include "rendering/Mesh.h"
-#include "rendering/RenderPipeline.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -144,28 +143,19 @@ DeveloperWidgetService AuthoringTools::Environment(Debug::AvailabilityFn availab
             environment.fields,
             environment.Access()};
 }
-void AuthoringTools::Restore(Rendering::RenderPipeline& pipeline) {
-    weather.Restore(pipeline);
-    if (time)
-        pipeline.set_time_of_day(*time);
-    time.reset();
-}
-void AuthoringTools::Preview(Rendering::RenderPipeline& pipeline) {
+AuthoringTools::EnvironmentPreview AuthoringTools::Preview() const {
+    EnvironmentPreview preview;
     const auto& values = environment.values;
-    if (std::get<bool>(values.at("sky.override"))) {
-        time = pipeline.get_time_of_day();
-        pipeline.set_time_of_day(static_cast<float>(std::get<double>(values.at("sky.time"))));
-    }
+    if (std::get<bool>(values.at("sky.override")))
+        preview.time_of_day = static_cast<float>(std::get<double>(values.at("sky.time")));
     const auto& names = environment.fields[2].choices;
     const auto selected =
         std::find(names.begin(), names.end(), std::get<std::string>(values.at("weather.mode")));
-    const auto mode = CyclePhotoWeather({}, static_cast<int>(selected - names.begin()));
-    if (mode.weather_active)
-        weather.Apply(pipeline,
-                      mode.weather,
-                      mode.weather_index == 1
-                          ? 0.0f
-                          : static_cast<float>(std::get<double>(values.at("weather.strength"))));
+    if (selected != names.end())
+        preview.weather_index = static_cast<int>(selected - names.begin());
+    if (preview.weather_index > 1)
+        preview.intensity = static_cast<float>(std::get<double>(values.at("weather.strength")));
+    return preview;
 }
 
 // Draw a bounded orthographic wire preview using the existing CPU mesh snapshot.
