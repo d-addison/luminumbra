@@ -2442,6 +2442,96 @@ TEST(ActiveRegionLedgerTest, CombinedExtensionsShareTheFileCapAndRefuseAtomicall
     EXPECT_LE(ledger.encode().size(), ActiveRegionLedger::kMaxFileBytes);
 }
 
+TEST(ActiveRegionLedgerTest, WaterPatchPreflightsDistinctPendingOwnersAndAdoptionAtomically) {
+    ActiveRegionLedger ledger;
+    for (std::uint32_t index = 0; index + 3 < ActiveRegionLedger::kMaxRegions; ++index) {
+        ledger.mark_edited(CapacityKey(index), WorldClock{});
+    }
+    const std::array adopted{RegionKey{-3, 0}, RegionKey{-2, 0}, RegionKey{-1, 0}};
+    ASSERT_TRUE(ledger.prepare_owner_adoption(adopted));
+    ledger.mark_edited({-4, 0}, WorldClock{});
+    ASSERT_EQ(ledger.records().size(), ActiveRegionLedger::kMaxRegions - 2);
+    ActiveRegionLedger::WaterDebts adoption_scratch{{CapacityKey(20), 11}};
+    const auto adoption_bytes = ledger.encode();
+    const std::array adoption_work{RegionWork{.key = CapacityKey(0), .region_ticks = 1}};
+    EXPECT_FALSE(ledger.prepare_water_patch({}, adoption_scratch, adoption_work));
+    EXPECT_EQ(adoption_scratch, (ActiveRegionLedger::WaterDebts{{CapacityKey(20), 11}}));
+    EXPECT_EQ(ledger.encode(), adoption_bytes);
+    ASSERT_TRUE(ledger.prepare_owner_adoption({}));
+    const auto first = CapacityKey(0);
+    ASSERT_TRUE(ledger.set_energy_age(first, 1));
+    ASSERT_TRUE(ledger.reserve_persistent_ids(2));
+    const std::array patch{ActiveRegionLedger::WaterPatch{.key = first, .debt = 7, .cursor = 2}};
+    ActiveRegionLedger::WaterDebts scratch{{CapacityKey(20), 11}};
+    const auto scratch_before = scratch;
+    const auto bytes = ledger.encode();
+    const auto visits = ledger.capacity_record_visits();
+    std::vector<RegionWork> pending;
+    for (std::uint32_t index = 0; index < 8; ++index) {
+        pending.push_back({.key = CapacityKey(index), .entity_updates = 1});
+    }
+    // Two unused record slots leave 219 bytes for extensions and the checksum envelope.
+    ASSERT_TRUE(ledger.prepare_water_patch(patch, scratch, pending));
+    EXPECT_EQ(scratch, (ActiveRegionLedger::WaterDebts{{first, 7}}));
+    scratch = scratch_before;
+    pending.push_back({.key = first,
+                       .region_ticks = std::numeric_limits<std::uint64_t>::max(),
+                       .entity_updates = 1,
+                       .water_cells = std::numeric_limits<std::uint64_t>::max(),
+                       .page_updates = 1});
+    pending.push_back({.key = CapacityKey(8)});
+    EXPECT_TRUE(ledger.prepare_water_patch(patch, scratch, pending));
+    scratch = scratch_before;
+    pending.push_back({.key = CapacityKey(8), .water_cells = 1});
+    EXPECT_FALSE(ledger.prepare_water_patch(patch, scratch, pending));
+    EXPECT_EQ(scratch, scratch_before);
+    EXPECT_EQ(ledger.encode(), bytes);
+    pending.pop_back();
+    pending.push_back({.key = {-1, 0}});
+    EXPECT_FALSE(ledger.prepare_water_patch(patch, scratch, pending));
+    EXPECT_EQ(scratch, scratch_before);
+    EXPECT_EQ(ledger.encode(), bytes);
+    EXPECT_TRUE(ledger.prepare_water_patch(patch, scratch));
+    const std::array zero_work{RegionWork{.key = first}};
+    EXPECT_TRUE(ledger.prepare_water_patch(patch, scratch, zero_work));
+    pending.back().water_cells = 1;
+    scratch = scratch_before;
+    EXPECT_FALSE(ledger.prepare_water_patch(patch, scratch, pending));
+    EXPECT_EQ(scratch, scratch_before);
+    EXPECT_EQ(ledger.encode(), bytes);
+
+    // A pending reduction cannot bypass the retained committed-completion envelope.
+    std::vector<RegionWork> committed;
+    for (std::uint32_t index = 0; index < 10; ++index) {
+        committed.push_back({.key = CapacityKey(index), .page_updates = 1});
+    }
+    ASSERT_TRUE(ledger.prepare_energy_work({}, committed));
+    ledger.commit_energy_work();
+    const auto committed_bytes = ledger.encode();
+    EXPECT_FALSE(ledger.prepare_water_patch(patch, scratch));
+    EXPECT_FALSE(ledger.prepare_water_patch(patch, scratch, zero_work));
+    EXPECT_EQ(scratch, scratch_before);
+    EXPECT_EQ(ledger.encode(), committed_bytes);
+    ASSERT_TRUE(ledger.prepare_energy_work({}, {}));
+    ledger.commit_energy_work();
+
+    const std::array adoption{RegionKey{-1, 0}};
+    const std::array three_owners{RegionWork{.key = first, .region_ticks = 1},
+                                  RegionWork{.key = CapacityKey(1), .water_cells = 1},
+                                  RegionWork{.key = CapacityKey(2), .page_updates = 1}};
+    ASSERT_TRUE(ledger.prepare_water_patch(patch, scratch, three_owners));
+    ASSERT_TRUE(ledger.prepare_owner_adoption(adoption));
+    scratch = scratch_before;
+    EXPECT_FALSE(ledger.prepare_water_patch(patch, scratch, three_owners));
+    EXPECT_EQ(scratch, scratch_before);
+    EXPECT_EQ(ledger.encode(), bytes);
+    EXPECT_TRUE(ledger.prepare_water_patch(patch, scratch, std::span(three_owners).first(2)));
+    // An admitted callback owner must not be counted twice by the staged adoption.
+    ledger.mark_edited(adoption.front(), WorldClock{});
+    EXPECT_TRUE(ledger.prepare_water_patch(patch, scratch, std::span(three_owners).first(2)));
+    EXPECT_EQ(ledger.capacity_record_visits(), visits);
+}
+
 TEST(ActiveRegionLedgerTest,
      FrozenCapacityAccountingSurvivesCopiesMovesAcknowledgementAndEviction) {
     for (const auto digest : {std::uint64_t{0}, std::uint64_t{7}}) {

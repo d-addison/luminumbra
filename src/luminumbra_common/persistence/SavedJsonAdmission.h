@@ -313,6 +313,13 @@ inline bool ReadSavedJson(const std::filesystem::path& path,
             *failure = SavedJsonFailure::Unreadable;
         return false;
     }
+    // The pinned JSON lexer treats a raw NUL as end of input, which would adopt a valid
+    // document followed by NUL and garbage. JSON text never contains a raw NUL.
+    if (bytes.find('\0') != std::string::npos) {
+        if (failure)
+            *failure = SavedJsonFailure::Malformed;
+        return false;
+    }
     auto* scope = SavedJsonReadScope::active();
     if (scope) {
         if (const auto* document = scope->find(bytes, metadata_input)) {

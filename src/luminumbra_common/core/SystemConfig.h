@@ -116,7 +116,7 @@ enum class SysParam : std::uint8_t {
 struct SimulationIdentityValues {
     // Bump whenever compiled authority membership/advancement rules change.
     // Negotiated by every transport and recorded in replay admission identity.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 14;
+    static constexpr std::uint32_t kAuthorityRulesRevision = 15;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.

@@ -18,6 +18,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import timelapse_critique as tc
+import test_frame_defects as tfd
 
 
 def manifest(elevation, tick=0, **settings):
@@ -1002,6 +1003,79 @@ class TemporalTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     with tc.regular_file(fifo):
                         self.fail('FIFO accepted')
+
+
+class PixelDefectTests(unittest.TestCase):
+    """Issue #1873: per-frame pixel detectors run on every time-lapse frame, so frames
+    without a native verdict.json are still judged (red on the defect, quiet when clean)."""
+
+    def series(self, frames, elevation, **settings):
+        return [(a, manifest(elevation, i*1800, **settings)) for i, a in enumerate(frames)]
+
+    def flags(self, frames, elevation, **settings):
+        return tc.analyze_frames(self.series(frames, elevation, **settings))
+
+    def test_edge_black_wedge_is_flagged_on_the_frame_that_has_it(self):
+        clean = tfd.clean_scene()
+        report = self.flags([clean, tfd.with_edge_wedge(clean), clean], 30)
+        self.assertIn('EDGE_BLACK_WEDGE', report['flags'])
+        self.assertEqual([('EDGE_BLACK_WEDGE' in f['flags']) for f in report['frames']], [False, True, False])
+        self.assertIsNone(report['frames'][0]['edge_black_bbox'])
+        x0, y0, x1, y1 = report['frames'][1]['edge_black_bbox']
+        self.assertEqual((x1, y0, y1), (tfd.W - 1, 100, 180))
+        self.assertNotIn('EDGE_BLACK_WEDGE', self.flags([clean]*3, 30)['flags'])
+        self.assertIn('EDGE_BLACK_WEDGE', tc.HARD_FLAGS)
+
+    def test_floating_dots_only_in_dry_weather(self):
+        dots = tfd.with_specks(tfd.clean_scene())
+        self.assertIn('BRIGHT_SPECKS', self.flags([dots], 30)['flags'])
+        self.assertGreaterEqual(self.flags([dots], 30)['frames'][0]['bright_speck_per_megapixel'], 80)
+        self.assertNotIn('BRIGHT_SPECKS', self.flags([dots], 30, rain_intensity=0.5)['flags'])
+        self.assertNotIn('BRIGHT_SPECKS', self.flags([dots], 30, weather_intensity=0.4)['flags'])
+        self.assertNotIn('BRIGHT_SPECKS', self.flags([tfd.clean_scene()], 30)['flags'])
+        self.assertIn('BRIGHT_SPECKS', tc.HARD_FLAGS)
+
+    def test_snow_streaks_need_snow_weather_without_rain(self):
+        streaks = tfd.with_streaks(tfd.clean_scene())
+        snow = dict(weather_type=2, weather_intensity=0.8)
+        report = self.flags([streaks], 30, **snow)
+        self.assertIn('SNOW_RAIN_STREAKS', report['flags'])
+        self.assertGreater(report['frames'][0]['snow_streaks_per_megapixel'], 100)
+        self.assertNotIn('SNOW_RAIN_STREAKS', self.flags([tfd.with_snowflakes(tfd.clean_scene())], 30, **snow)['flags'])
+        # rain_intensity > 0 is real rain: streaks are expected, not a snow defect
+        self.assertNotIn('SNOW_RAIN_STREAKS', self.flags([streaks], 30, rain_intensity=0.6, **snow)['flags'])
+        self.assertNotIn('SNOW_RAIN_STREAKS', self.flags([streaks], 30, weather_type=1, weather_intensity=0.8)['flags'])
+        self.assertIsNone(self.flags([streaks], 30)['frames'][0]['snow_streaks_per_megapixel'])
+        self.assertIn('SNOW_RAIN_STREAKS', tc.HARD_FLAGS)
+
+    def test_dusk_fog_wedge_needs_low_sun(self):
+        wedge = tfd.with_fog_wedge(tfd.fog_scene())
+        self.assertIn('DUSK_FOG_WEDGE', self.flags([wedge], 3)['flags'])
+        self.assertNotIn('DUSK_FOG_WEDGE', self.flags([wedge], 40)['flags'])
+        self.assertNotIn('DUSK_FOG_WEDGE', self.flags([tfd.fog_scene()], 3)['flags'])
+        self.assertIn('DUSK_FOG_WEDGE', tc.HARD_FLAGS)
+
+    def test_orange_canopy_shadow_needs_high_sun(self):
+        shaded = tfd.shaded_scene((72, 44, 20))
+        self.assertIn('CANOPY_SHADOW_ORANGE', self.flags([shaded], 45)['flags'])
+        self.assertNotIn('CANOPY_SHADOW_ORANGE', self.flags([shaded], 4)['flags'])
+        self.assertNotIn('CANOPY_SHADOW_ORANGE', self.flags([tfd.shaded_scene((46, 58, 66))], 45)['flags'])
+        self.assertIn('CANOPY_SHADOW_ORANGE', tc.HARD_FLAGS)
+
+    def test_cli_strict_blocks_a_defect_series_and_passes_the_clean_one(self):
+        def run(root, *args):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return tc.main(['analyze', str(root), *args])
+        for name, frames, expected in (('clean', [tfd.clean_scene()]*3, 0),
+                                       ('wedge', [tfd.clean_scene(), tfd.with_edge_wedge(tfd.clean_scene())], 1)):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root/'report.json'
+                for i, (a, m) in enumerate(self.series(frames, 30)):
+                    Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).save(root/f'frame_{i:04}.ppm')
+                    (root/f'frame_{i:04}.manifest.json').write_text(json.dumps(m), encoding='utf-8')
+                self.assertEqual(run(root, '--strict', '--json', str(output)), expected, name)
+                self.assertEqual('EDGE_BLACK_WEDGE' in json.loads(output.read_text(encoding='utf-8'))['flags'], bool(expected))
 
 
 if __name__ == '__main__':

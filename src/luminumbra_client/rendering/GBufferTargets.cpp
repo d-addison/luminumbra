@@ -148,7 +148,7 @@ Shader* GBufferDiagnosticCapture::variant(Shader* shader,
                     state_->forward ? DiagnosticPass::Forward : DiagnosticPass::GBuffer);
         return shader;
     }
-    // At most six programs and three 64-byte feedback names per program.
+    // At most kMaxVariants programs and three 64-byte feedback names per program.
     if (feedback_varyings.size() > 3 ||
         std::any_of(feedback_varyings.begin(), feedback_varyings.end(), [](const auto& name) {
             return name.size() > 64;
@@ -167,7 +167,7 @@ Shader* GBufferDiagnosticCapture::variant(Shader* shader,
             return entry.shader.get();
         }
     }
-    if (state_->variants.size() == 6) {
+    if (state_->variants.size() >= kMaxVariants) {
         abort();
         unsupported("diagnostic_shader_variant_limit",
                     0,

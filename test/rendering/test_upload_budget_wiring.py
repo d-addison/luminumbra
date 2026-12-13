@@ -340,7 +340,10 @@ class UploadBudgetWiring(unittest.TestCase):
         replay = body(source, "if (replay)")
         self.assertIn("std::swap(m_impostorSelection, impostor_selection);", replay)
         header = read(RENDERING / "passes/GBufferPass.h")
-        self.assertIn("return m_staticPropIndex.work();", header)
+        self.assertIn("return m_staticPropWork;", header)
+        self.assertIn("m_staticPropWork = m_staticPropIndex.work();", query)
+        self.assertIn("m_staticPropWork = {.cells = 0, .instances = m_staticPropAllCandidates.size()};", query)
+        self.assertIn("if (!PerformanceLevers().Enabled(PerfLever::StaticPropSpatial))", query)
         cmake = read(ROOT / "test/CMakeLists.txt")
         self.assertIn("rendering/StaticPropSpatialIndex_test.cpp", cmake)
 
@@ -2999,7 +3002,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (saved_id > 0)", overlay)
         self.assertIn("Photo could not be saved.", overlay)
         gallery = compact(body(read(ROOT / "src/luminumbra_client/ui/Rml_UIManager.cpp"),
-                               "void Rml_UIManager::PopulateGallery("))
+                               "void RmlUiManager::PopulateGallery("))
         self.assertIn("!Rendering::ReadCompletedPhotoCapture(m_assetRoot, id, photo.stars, legacy)", gallery)
         self.assertIn('legacy ? ".tga" : "/thumbnail.tga"', gallery)
         self.assertIn("parsed.ptr != digits.data() + digits.size()", gallery)

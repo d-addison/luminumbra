@@ -722,6 +722,8 @@ struct VerifiedFileInput::State {
             throw;
         }
         size_ = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        identity_ = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
+        directory_ = kind == Kind::Directory;
 #else
         resolved_ = std::filesystem::canonical(path);
         if (resolved_.native().size() > 32767)
@@ -754,8 +756,36 @@ struct VerifiedFileInput::State {
             throw std::runtime_error("opened workload path changed resolution");
         }
         size_ = static_cast<std::uint64_t>(info.st_size);
+        identity_ = {
+            static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino), 0};
+        directory_ = kind == Kind::Directory;
 #endif
     }
+    // Leaf of an open directory handle. The directory's own spelling names the result,
+    // but every byte comes from the handle opened here.
+    State(const State& directory, const std::filesystem::path& leaf)
+#if defined(_WIN32) && !defined(__CYGWIN__)
+        // The directory handle shares read only, so it cannot be renamed or deleted
+        // while open and this path still names the same directory.
+        : State(ChildPath(directory, leaf), Kind::File) {
+    }
+#else
+    {
+        const auto child_path = ChildPath(directory, leaf);
+        handle_ = ::openat(
+            directory.handle_, leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+        struct stat info {};
+        if (handle_ < 0 || ::fstat(handle_, &info) != 0 || !S_ISREG(info.st_mode) ||
+            info.st_size < 0) {
+            close();
+            throw std::runtime_error("unsupported workload save file");
+        }
+        resolved_ = child_path;
+        size_ = static_cast<std::uint64_t>(info.st_size);
+        identity_ = {
+            static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino), 0};
+    }
+#endif
     ~State() {
         close();
     }
@@ -765,6 +795,14 @@ struct VerifiedFileInput::State {
     }
     std::uint64_t size() const {
         return size_;
+    }
+    static std::filesystem::path ChildPath(const State& directory,
+                                           const std::filesystem::path& leaf) {
+        if (!directory.directory_ || leaf.empty() || leaf.has_parent_path() ||
+            leaf.has_root_path() || leaf == "." || leaf == ".." ||
+            directory.resolved_.native().size() + leaf.native().size() + 1 > 32767)
+            throw std::runtime_error("invalid leaf of an opened workload directory");
+        return directory.resolved_ / leaf;
     }
     std::size_t read(std::array<char, 65536>& buffer) {
 #if defined(_WIN32) && !defined(__CYGWIN__)
@@ -835,6 +873,8 @@ struct VerifiedFileInput::State {
     int handle_ = -1;
 #endif
     std::uint64_t size_ = 0;
+    std::array<std::uint64_t, 3> identity_{};
+    bool directory_ = false;
     std::filesystem::path resolved_;
 };
 
@@ -871,6 +911,12 @@ VerifiedFileInput::VerifiedFileInput(const std::filesystem::path& path,
     }
 }
 VerifiedFileInput::~VerifiedFileInput() = default;
+VerifiedFileInput::VerifiedFileInput(const VerifiedFileInput& directory,
+                                     const std::filesystem::path& leaf)
+    : state_(std::make_unique<State>(*directory.state_, leaf)) {}
+VerifiedFileInput::ObjectIdentity VerifiedFileInput::identity() const {
+    return state_->identity_;
+}
 const std::filesystem::path& VerifiedFileInput::resolved_path() const {
     return state_->resolved_path();
 }

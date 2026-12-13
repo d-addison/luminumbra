@@ -14,8 +14,9 @@ bool ValidIntent(const World::FarVolumeCoverageIntent& intent) {
 }
 bool Covers(const World::FarVolumeRequest& request, const World::FarVolumeCoverageIntent& intent) {
     return request.key == intent.key &&
-           (!intent.extra_span || (request.span.min_y <= intent.extra_span->min_y &&
-                                   request.span.max_y >= intent.extra_span->max_y));
+           (!intent.extra_span ||
+            (static_cast<float>(request.span.min_y) <= intent.extra_span->min_y &&
+             static_cast<float>(request.span.max_y) >= intent.extra_span->max_y));
 }
 } // namespace
 FarVolumeUploadedTile::FarVolumeUploadedTile(FarVolumeUploadedTile&& other) noexcept {

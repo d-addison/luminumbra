@@ -140,6 +140,14 @@ BiomeTable BiomeTable::LoadImpl(const std::filesystem::path& table_path,
         return table;
     }
 
+    // The JSON lexer treats a raw NUL as end of input, so refuse it before parsing.
+    if (bytes.find('\0') != std::string::npos) {
+        table.m_errors.push_back("failed to parse biome table JSON '" +
+                                 Filesystem::GenericUtf8PathString(table_path) +
+                                 "': raw NUL in content");
+        return table;
+    }
+
     nlohmann::json data;
     try {
         data = nlohmann::json::parse(bytes);
