@@ -33,6 +33,9 @@ from test_meshgen_backend import TOKEN, planning, png, changed_glb
 sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 def chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind+data) & 0xffffffff)
@@ -241,6 +244,10 @@ class IntakeReviewTests(RuleAssertions, unittest.TestCase):
                     jobs.inspect_raw_glb(data, effective)
                 shared.assert_not_called()
         self.assertLess(time.process_time()-started, 3)
+
+    def test_raw_intake_cost_does_not_charge_host_suspension(self):
+        with patch.object(time, "monotonic", side_effect=[0, HANG_GUARD_SECONDS]):
+            self.test_raw_glb_container_refuses_before_shared_parser_or_payload_allocation()
 
     def test_nc_dataset_executed_false_always_blocks(self):
         card = deepcopy(MOCK_CAPABILITY)
@@ -480,7 +487,7 @@ class LedgerReviewTests(RuleAssertions, unittest.TestCase):
         args = [sys.executable, "-I", "-S", "-B", "-c", code, str(self.project), *arguments]
         if interactive:
             return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="strict")
-        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=10)
+        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
 
     def test_separate_process_lock_contention(self):
         owner = self.child('from luminumbra_author.meshgen_jobs import RequestLedger; from luminumbra_author.contracts import digest; '
@@ -496,7 +503,7 @@ class LedgerReviewTests(RuleAssertions, unittest.TestCase):
             self.assertEqual(contender.stdout.strip(), "busy")
             owner.stdin.write("stop\n")
             owner.stdin.flush()
-            stdout, stderr = owner.communicate(timeout=10)
+            stdout, stderr = owner.communicate(timeout=HANG_GUARD_SECONDS)
             self.assertEqual(owner.returncode, 0, stderr)
             self.assertEqual(jobs.RequestLedger(self.project).result(identifier)["state"], "cancelled")
         finally:

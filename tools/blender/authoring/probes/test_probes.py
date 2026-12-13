@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import configparser
 import importlib
 import io
 import json
@@ -17,12 +18,16 @@ from unittest.mock import Mock, MagicMock, patch
 
 if sys.version_info >= (3, 11):  # tomllib is absent on the Python 3.10 floor
     import tomllib
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from common import atomic_json, canonical, digest, parse_json, read_json
 from compare_exports import compare
 from contracts import Refusal, graph_semantic_digest, project_path, validate_asset
 from fixtures import asset, cases, graph, run
 from mock_service import MockService
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
 
 
 class Contracts(unittest.TestCase):
@@ -188,7 +193,13 @@ class Contracts(unittest.TestCase):
     @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib needs Python 3.11")
     def test_blender_manifest_exact_profile(self):
         manifest = Path(__file__).parent / "extension/blender_manifest.toml"
-        value = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        # These assertions inspect string fields; ConfigParser preserves the TOML
+        # string literals without requiring Python 3.11's TOML parser.
+        fields = configparser.ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#",))
+        fields.optionxform = str
+        fields.read_string("[manifest]\n" + manifest.read_text(encoding="utf-8"))
+        value = {key: json.loads(fields["manifest"][key])
+                 for key in ("blender_version_min", "blender_version_max")}
         self.assertEqual(value["blender_version_min"], "5.2.4")
         self.assertEqual(value["blender_version_max"], "5.2.5")
 
@@ -549,7 +560,7 @@ class Service(unittest.TestCase):
                 job = result["result"]["job_id"]
             finally:
                 process.terminate()  # Only our isolated child; no external process discovery.
-                process.wait(timeout=10)
+                process.wait(timeout=HANG_GUARD_SECONDS)
         self.service = MockService(self.root, self.token)
         self.assertEqual(self.call("job.status", job_id=job)["status"], "failed")
 

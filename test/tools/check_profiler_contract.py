@@ -288,7 +288,7 @@ def check_enabled_compile():
     configure_index = commands.index(configure)
     bootstrap = commands[:configure_index]
     for package in ("python3-numpy", "python3-pil"):
-        require(any(re.search(r"\bapt-get install\b.*\b" + package + r"\b", command)
+        require(any(re.search(r"\bapt-get(?: -o \S+)* install\b.*\b" + package + r"\b", command)
                     for command in bootstrap),
                 f"Profile BUILD_TESTING configuration requires {package} before configure")
     require(any(command.startswith(

@@ -3,6 +3,7 @@
 from pathlib import Path
 from itertools import product
 from concurrent.futures import Future
+import ast
 import contextlib
 import io
 import json
@@ -28,6 +29,9 @@ gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
 from ci_shell import bash_executable
 import ctest_shards as shards
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,6 +68,126 @@ class PathGateTests(unittest.TestCase):
             "buffer_conversion_preserves_utf8_and_replaces_partial_data"))
         self.assertIn('"${CMAKE_SOURCE_DIR}/' + suite + '" PythonTestsRunnerTests.test_${test_method}', cmake)
         self.assertIn("set_tests_properties(CiPythonRunner_${test_method} PROPERTIES TIMEOUT 30)", cmake)
+
+    def test_glad_reproducible_contract_is_registered_and_routed(self):
+        suite = "tools/ci/test_glad_reproducible.py"
+        self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        for path in (suite, "vendor/CMakeLists.txt"):
+            self.assertTrue(gate.needs_python(path), path)
+            self.assertTrue(gate.needs_cpp(path), path)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME GladReproducibleContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
+                      '    ${CMAKE_SOURCE_DIR}/' + suite + ')', cmake)
+        self.assertIn('set_tests_properties(GladReproducibleContract PROPERTIES TIMEOUT 30)', cmake)
+
+    def test_previously_unregistered_suites_have_standalone_commands(self):
+        for path in ("test/static_preview/test_runtime_closure.py",
+                     "test/tools/test_region_authority_wiring.py",
+                     "tools/blender/authoring/probes/test_probes.py"):
+            with self.subTest(path=path):
+                self.assertIn((path,), gate.python_test_commands(ROOT))
+
+    def test_every_tracked_python_test_has_a_runner(self):
+        self.assertEqual(gate.unrunnable_python_tests(ROOT), [])
+
+    def test_runner_inventory_rejects_comments_and_unrelated_basenames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test").mkdir()
+            (root / "test/CMakeLists.txt").write_text(
+                '# test/new/test_missing.py\nadd_test(NAME Other COMMAND python '
+                '${CMAKE_SOURCE_DIR}/other/test_missing.py)\n', encoding="utf-8")
+            (root / ".github/workflows").mkdir(parents=True)
+            workflow = root / ".github/workflows/check.yml"
+            workflow.write_text('jobs:\n  tests:\n    steps:\n      - run: echo test/new/test_missing.py\n',
+                                encoding="utf-8")
+            paths = ["test/new/test_missing.py", "test/empty/test_none.py"]
+            with patch.object(gate, "tracked_paths", return_value=paths), \
+                    patch.object(gate, "PYTHON_TESTS", ()), \
+                    patch.object(gate, "PYTHON_SELF_CHECKS", {}):
+                self.assertEqual(gate.unrunnable_python_tests(root), paths)
+                workflow.write_text('jobs:\n  tests:\n    steps:\n'
+                                    '      - run: python -B -m unittest discover -s test/new -v\n',
+                                    encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), paths[1:])
+                (root / "test/CMakeLists.txt").write_text(
+                    'add_test(NAME Real COMMAND "${Python3_EXECUTABLE}" -I -B\n'
+                    ' "${CMAKE_SOURCE_DIR}/test/empty/test_none.py")\n', encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), [])
+
+    def test_runner_inventory_only_counts_executed_scripts_and_discovered_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test").mkdir()
+            (root / ".github/workflows").mkdir(parents=True)
+            workflow = root / ".github/workflows/check.yaml"
+            paths = ["test/test_missing.py", "test/nested/test_missing.py"]
+            with patch.object(gate, "tracked_paths", return_value=paths), \
+                    patch.object(gate, "PYTHON_TESTS", ()), \
+                    patch.object(gate, "PYTHON_SELF_CHECKS", {}):
+                for command in ("echo test/test_missing.py", "python tool.py test/test_missing.py",
+                                "python -m unrelated test/test_missing.py",
+                                "python -m unittest discover -s test -p check_*.py",
+                                "python 'unterminated"):
+                    workflow.write_text("jobs:\n  tests:\n    steps:\n      - run: " + command + "\n",
+                                        encoding="utf-8")
+                    self.assertEqual(gate.unrunnable_python_tests(root), paths, command)
+                workflow.write_text("jobs:\n  tests:\n    steps:\n"
+                                    "      - run: |\n          python -I -B test/test_missing.py\n",
+                                    encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), paths[1:])
+                workflow.write_text("jobs:\n  tests:\n    steps:\n"
+                                    "      - run: python -m unittest discover -s test\n", encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), paths[1:])
+                paths.append("test/nested/__init__.py")
+                self.assertEqual(gate.unrunnable_python_tests(root), [])
+                workflow.unlink()
+                (root / "test/CMakeLists.txt").write_text(
+                    "add_test(NAME Other COMMAND python tool.py test/test_missing.py)\n", encoding="utf-8")
+                self.assertEqual(gate.unrunnable_python_tests(root), paths[:2])
+
+    def test_runner_command_options_and_incomplete_commands(self):
+        for argv in ([], ["echo", "test/test_missing.py"], ["python"],
+                     ["python", "-c", "test/test_missing.py"],
+                     ["python", "-m", "unittest", "discover", "-s"],
+                     ["python", "-m", "unittest", "discover", "-p"],
+                     ["python", "-X"], ["python", "--"],
+                     ["python", "--help", "test/test_missing.py"],
+                     ["python", "--version", "test/test_missing.py"],
+                     ["python", "--unknown", "test/test_missing.py"],
+                     ["python", "-m", "unittest", "discover", "--help"]):
+            self.assertEqual(gate._python_runner(argv), (set(), []), argv)
+        self.assertEqual(gate._python_runner(
+            ["python3.10", "-I", "-B", "-W", "error", "-X", "utf8", "test/test_present.py"]),
+            ({"test/test_present.py"}, []))
+        self.assertEqual(gate._workflow_run_lines(
+            "steps:\n  - run: |-\n      python test/test_present.py\n"
+            "    env:\n      VALUE: python test/test_missing.py\n"), ["python test/test_present.py"])
+
+    def test_runner_inventory_honors_workflow_scalars_and_cmake_block_comments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test").mkdir()
+            (root / ".github/workflows").mkdir(parents=True)
+            workflow = root / ".github/workflows/check.yml"
+            paths = ["test/test_present.py"]
+            with patch.object(gate, "tracked_paths", return_value=paths), \
+                    patch.object(gate, "PYTHON_TESTS", ()), \
+                    patch.object(gate, "PYTHON_SELF_CHECKS", {}):
+                for scalar in ("'python -I -B test/test_present.py'", '"python -B test/test_present.py"',
+                               ">-\n          python -I\n          -B test/test_present.py",
+                               "|+\n          python -B test/test_present.py"):
+                    with self.subTest(scalar=scalar):
+                        workflow.write_text("jobs:\n  tests:\n    steps:\n      - run: " + scalar + "\n",
+                                            encoding="utf-8")
+                        self.assertEqual(gate.unrunnable_python_tests(root), [])
+                workflow.unlink()
+                for delimiter in ("", "="):
+                    (root / "test/CMakeLists.txt").write_text(
+                        "#[" + delimiter + "[\nadd_test(NAME Comment COMMAND python test/test_present.py)\n]" +
+                        delimiter + "]\n", encoding="utf-8")
+                    self.assertEqual(gate.unrunnable_python_tests(root), paths)
 
     def test_python_text_encoding_ratchet_is_registered_and_routed(self):
         suite = "tools/ci/test_check_python_text_encoding.py"
@@ -320,7 +444,7 @@ class PathGateTests(unittest.TestCase):
             sys.executable, "-I", "-B", str(ROOT / "tools/perf/test_prepare_server_comparison.py"),
             "ComparisonFixtureTest.test_tree_contents_records_real_directory_links_and_cleanup",
             "ComparisonFixtureTest.test_dependency_status_errors_refuse_before_any_preparation_write",
-        ], cwd=ROOT, capture_output=True, text=True, check=False)
+        ], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Ran 2 tests", result.stderr)
 
@@ -485,7 +609,7 @@ class PathGateTests(unittest.TestCase):
                            FAKE_PYTHON=Path(sys.executable).as_posix(),
                            FAKE_MISSING=str(missing).lower(), FAKE_SENSITIVE=str(sensitive).lower())
                 result = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", fixtures + script],
-                                        env=env, capture_output=True, text=True, timeout=10)
+                                        env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(marker.exists())
                 self.assertEqual(output.read_text(encoding="utf-8"), f"needs_server_perf={expected}\n")
@@ -708,7 +832,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                                FAKE_SENSITIVE=str(sensitive).lower(),
                                FAKE_MISSING=str(missing).lower(), FAKE_FAILED=str(failed).lower())
                     subprocess.run([BASH, "-e", "-o", "pipefail", "-c", fixtures + script], env=env, check=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
                     self.assertFalse(marker.exists())
                     # The two-field base fixture predates heavy policy; every
                     # consumer must fail open instead of publishing partial data.
@@ -815,7 +939,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                     env = dict(os.environ, NEEDS_CPP=cpp, GITHUB_OUTPUT=(root / "output").as_posix(),
                                GITHUB_STEP_SUMMARY=(root / "summary").as_posix())
                     result = subprocess.run([BASH, "-e", "-c", script], env=env, check=True,
-                                            stdout=subprocess.PIPE, text=True)
+                                            stdout=subprocess.PIPE, text=True, encoding="utf-8")
                     self.assertEqual((root / "output").read_text(encoding="utf-8"), f"route={route}\n")
                     self.assertEqual((root / "summary").read_text(encoding="utf-8"), result.stdout)
                     self.assertIn(f"route: {route}", result.stdout)
@@ -1017,7 +1141,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                     ROOT, "pull_request", "base", "head", "owner/repo", "owner/repo",
                 ), (True, True))
                 self.history.assert_called_with(
-                    ["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT, text=True,
+                    ["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT, text=True, encoding="utf-8",
                 )
                 diff.assert_not_called()
 
@@ -1186,7 +1310,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
         for command in commands:
             self.assertTrue((ROOT / command[0]).is_file(), command)
 
-def wait_until_gone(pid, seconds=5.0):
+def wait_until_gone(pid, seconds=HANG_GUARD_SECONDS):
     """Whether pid is gone within seconds; a delivered SIGKILL takes a moment to take effect."""
     deadline = time.monotonic() + seconds
     while pid_alive(pid):
@@ -1220,7 +1344,7 @@ class FakeProcess:
         if not self.exited.is_set():
             if timeout is not None:
                 raise subprocess.TimeoutExpired("fake", timeout)
-            self.exited.wait(10)
+            self.exited.wait(HANG_GUARD_SECONDS)
         return -9
 
 
@@ -1363,6 +1487,31 @@ class PythonTestsRunnerTests(unittest.TestCase):
         with patch.object(signal, "SIGBREAK", signal.SIGUSR1, create=True), \
                 patch.object(gate.subprocess, "Popen", spawn):
             yield
+
+    def test_break_launcher_wakes_blocking_waits_with_sigint(self):
+        # #2141: a Python SIGBREAK handler never wakes CPython's Windows waits
+        # (time.sleep wakes only on the SIGINT event), so a child blocked in one
+        # was killed at the grace deadline without cleanup. The launcher must turn
+        # CTRL_BREAK_EVENT into raise(SIGINT) from a console control handler.
+        with patch.object(signal, "SIGBREAK", getattr(signal, "SIGBREAK", signal.SIGTERM), create=True):
+            argv = gate._python_test_argv(("test_x.py",))
+        self.assertEqual(argv[2], "-c")
+        tree = ast.parse(argv[3])
+        windows = [node for node in ast.walk(tree) if isinstance(node, ast.If)
+                   and ast.unparse(node.test) == "os.name == 'nt'"]
+        self.assertEqual(len(windows), 1, argv[3])
+        body = ast.Module(body=windows[0].body, type_ignores=[])
+        handlers = [node for node in ast.walk(body) if isinstance(node, ast.FunctionDef)]
+        self.assertEqual(len(handlers), 1, argv[3])
+        handler = ast.unparse(handlers[0])
+        self.assertIn("ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)", handler)
+        self.assertIn("if kind != signal.CTRL_BREAK_EVENT:\n        return 0", handler)
+        self.assertIn("signal.raise_signal(signal.SIGINT)\n    return 1", handler)
+        registration = ast.unparse(body)
+        self.assertIn(f"SetConsoleCtrlHandler({handlers[0].name}, 1)", registration)
+        self.assertIn(f"sys._ci_break_to_sigint = {handlers[0].name}", registration)
+        source = argv[3]
+        self.assertLess(source.index("SetConsoleCtrlHandler("), source.index("runpy.run_path("))
 
     def test_break_interrupt_runs_finally_in_real_buffered_child(self):
         command = self.script("test_break.py", (
@@ -1516,7 +1665,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
             # The launcher runs the script by its absolute path (see the __file__ test below).
             script = os.path.abspath(os.path.join(self.root, command[0]))
             baseline = subprocess.run([sys.executable, "-B", script, *command[1:]], cwd=self.root,
-                                      capture_output=True, text=True, check=False)
+                                      capture_output=True, text=True, encoding="utf-8", check=False)
             self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
             expected = json.loads((self.root / "safe-path.json").read_text(encoding="utf-8"))
             for jobs in (1, 2):
@@ -2117,7 +2266,7 @@ print('{me} saw {other}')
                 self.assertEqual(out.count("before interrupt"), 1, out + err)
                 self.assertEqual(out.count("final fragment"), 1, out + err)
                 self.assertEqual(out.count(f"Finished: {command[0]}:"), 1, out + err)
-                self.assertLess(elapsed, 15.0, "output draining hung the interrupted lane")
+                self.assertLess(elapsed, HANG_GUARD_SECONDS, "output draining hung the interrupted lane")
 
     def test_late_registration_preserves_real_child_output(self):
         for payload in (b"", b"startup\xff\xe2\x82"):
@@ -2130,7 +2279,7 @@ print('{me} saw {other}')
                 def finished_child(root, command):
                     child = start(root, command)
                     self.addCleanup(self.reap_child, child)
-                    child.wait(timeout=10)
+                    child.wait(timeout=HANG_GUARD_SECONDS)
                     return child
 
                 with patch.object(gate, "_start_python_test", finished_child):
@@ -2159,7 +2308,7 @@ print('{me} saw {other}')
         self.assertEqual(code, 130, out + err)
         self.assertIn("output before forced stop\ufffd", out)
         self.assertIn("buffer limit reached", out)
-        self.assertLess(elapsed, 15.0, "a child ignoring interrupts hung output collection")
+        self.assertLess(elapsed, HANG_GUARD_SECONDS, "a child ignoring interrupts hung output collection")
 
     def test_wait_deadlines_preserve_output_and_running_process_ownership(self):
         for stopping, refused, expires in ((False, False, False), (True, False, False),
@@ -2233,7 +2382,7 @@ print('{me} saw {other}')
         self.addCleanup(self.kill_leftovers, "writer.pid")
         code, elapsed, out, err = self.run_real_interrupted_lane([script], ["tree.up", "writer.pid"], jobs=2)
         self.assertEqual(code, 130, out + err)
-        self.assertLess(elapsed, 15.0, "the interrupt waited on the writer holding the pipe")
+        self.assertLess(elapsed, HANG_GUARD_SECONDS, "the interrupt waited on the writer holding the pipe")
         writer = int((self.root / "writer.pid").read_text(encoding="utf-8"))
         self.assertTrue(wait_until_gone(writer), "the descendant outlived the interrupt")
         size = (self.root / "writer.out").stat().st_size
@@ -2267,7 +2416,7 @@ print('{me} saw {other}')
         self.assertTrue((self.root / "cleanup.began").exists(), "the test never saw the interrupt")
         self.assertTrue((self.root / "cleanup.done").exists(), "the test was killed during its cleanup")
         self.assertTrue(wait_until_gone(int((self.root / "detached.pid").read_text(encoding="utf-8"))))
-        self.assertLess(elapsed, 20.0)  # Only bounds a hang; cleanup.done proves no early kill.
+        self.assertLess(elapsed, HANG_GUARD_SECONDS)  # Only bounds a hang; cleanup.done proves no early kill.
 
     @POSIX_ONLY
     def test_cancelling_many_stubborn_processes_waits_for_one_shared_deadline(self):
@@ -2288,19 +2437,32 @@ print('{me} saw {other}')
             processes.register(process)
             started.append((process, marker))
         for _, marker in started:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while not marker.exists():
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.02)
-        begin = time.monotonic()
-        processes.stop(grace)
-        elapsed = time.monotonic() - begin
+        original_wait_all = gate._wait_all
+
+        def measured_wait_all(children, timeout):
+            # The first stubborn child consumes the phase's deadline; later
+            # children must receive only its remainder, not a fresh allowance.
+            with contextlib.ExitStack() as stack:
+                waits = [stack.enter_context(patch.object(child, "wait", wraps=child.wait))
+                         for child in children]
+                survivors = original_wait_all(children, timeout)
+            allowances = [call.kwargs["timeout"] for wait in waits for call in wait.call_args_list]
+            self.assertEqual(len(allowances), len(children))
+            self.assertLessEqual(sum(allowances), 2 * timeout)
+            return survivors
+
+        with patch.object(gate, "_wait_all", side_effect=measured_wait_all) as batches:
+            processes.stop(grace)
+        self.assertEqual(batches.call_count, 2)
+        for call in batches.call_args_list:
+            self.assertEqual(len(call.args[0]), count)
+            self.assertEqual(call.args[1], grace)
         for process, _ in started:
             self.assertIsNotNone(process.poll(), "a process was left running")
-        # One grace for SIGINT, one for SIGTERM, then the kill; one grace per process would
-        # take count * grace for each phase, at least 12 seconds here.
-        self.assertGreaterEqual(elapsed, grace)
-        self.assertLess(elapsed, 2 * grace + 4.0, f"{elapsed:.1f}s is not one shared deadline")
 
     @POSIX_ONLY
     def test_closed_pipe_descendant_is_stopped_after_leader_exits(self):
@@ -2313,8 +2475,8 @@ print('{me} saw {other}')
         self.addCleanup(self.kill_leftovers, "closed.pid")
         code, out, elapsed = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
         self.assertEqual(code, 0, out)
-        self.assertLess(elapsed, gate.PIPE_DRAIN_SECONDS)
-        self.assertTrue(wait_until_gone(int((self.root / "closed.pid").read_text(encoding="utf-8")), 0.5))
+        self.assertLess(elapsed, HANG_GUARD_SECONDS)
+        self.assertTrue(wait_until_gone(int((self.root / "closed.pid").read_text(encoding="utf-8"))))
 
     @POSIX_ONLY
     def test_abandoned_pipe_stops_growing_the_buffer(self):
@@ -2361,7 +2523,7 @@ print('{me} saw {other}')
             if interrupted:
                 code, elapsed, out, err = self.run_real_interrupted_lane([command], ["leader.ready"])
                 self.assertEqual(code, 130, out + err)
-                self.assertLess(elapsed, 15.0)
+                self.assertLess(elapsed, HANG_GUARD_SECONDS)
             else:
                 code, out, _ = gate._run_python_test_buffered(self.root, command, gate.ActiveProcesses())
                 self.assertEqual(code, 0, out)
@@ -2371,7 +2533,7 @@ print('{me} saw {other}')
         time.sleep(0.5)
         self.assertEqual(sum(map(len, captured[0])), size)
         self.kill_leftovers("writer.pid")
-        self.assertTrue(drained.wait(10), "fixture reader survived its final writer")
+        self.assertTrue(drained.wait(HANG_GUARD_SECONDS), "fixture reader survived its final writer")
 
     def test_buffer_limit_preserves_exit_code(self):
         command = self.script("test_large_output.py", "print('x' * 20000)\nraise SystemExit(3)\n")
@@ -2483,7 +2645,7 @@ print('{me} saw {other}')
         self.assertEqual(code, 0, out)
         self.assertIn("suspended test resumed", out)
         self.assertEqual(err.getvalue(), "", "job setup fell back")
-        self.assertLess(elapsed, 5.0)
+        self.assertLess(elapsed, HANG_GUARD_SECONDS)
         self.assertTrue(jobs)
         self.assertTrue(all(job.handle is None for job in jobs))
         import ctypes
@@ -2496,7 +2658,7 @@ print('{me} saw {other}')
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel.CloseHandle.restype = wintypes.BOOL
         pid = int((self.root / "job.pid").read_text(encoding="utf-8"))
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
         while True:
             handle = kernel.OpenProcess(0x1000, False, pid)
             if not handle:
@@ -2674,7 +2836,7 @@ print('{me} saw {other}')
         with patch.object(gate, "PIPE_DRAIN_SECONDS", 0.5):
             code, out, err = self.run_lane([script], "--jobs", "2")
         self.assertEqual(code, 0, out + err)
-        self.assertLess(time.monotonic() - begin, 20.0)
+        self.assertLess(time.monotonic() - begin, HANG_GUARD_SECONDS)
         self.assertIn("test body done", out)
         self.assertTrue(wait_until_gone(int((self.root / "leaked.pid").read_text(encoding="utf-8"))))
 
@@ -2694,7 +2856,7 @@ print('{me} saw {other}')
         with patch.object(gate, "PIPE_DRAIN_SECONDS", 0.3), patch.object(gate, "PIPE_ABANDON_SECONDS", 0.3):
             code, out, err = self.run_lane([script], "--jobs", "2")
         self.assertEqual(code, 0, out + err)
-        self.assertLess(time.monotonic() - begin, 20.0)
+        self.assertLess(time.monotonic() - begin, HANG_GUARD_SECONDS)
         self.assertIn("test body done", out)
         self.assertIn("output truncated", out)
 

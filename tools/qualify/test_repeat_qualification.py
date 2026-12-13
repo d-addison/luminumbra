@@ -29,6 +29,9 @@ from unittest import mock
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tools" / "ci"))
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 SCRIPT = Path(__file__).resolve().with_name("repeat_qualification.py")
 FIXTURE_DIAGNOSTIC_ENV = "LUMINUMBRA_RQ_CONTRACT_DIAGNOSTIC_DIR"
 FIXTURE_MAX_WAIT_SECONDS = 120.0
@@ -250,12 +253,12 @@ def posix_crash_capture_ready(cwd: Path) -> bool:
     )
 
 
-def pid_alive(pid: int, timeout: float = 30) -> bool:
+def pid_alive(pid: int, timeout: float = HANG_GUARD_SECONDS) -> bool:
     if os.name == "nt":
         listing = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8",
             check=False,
             timeout=timeout,
         ).stdout
@@ -475,7 +478,7 @@ class HarnessTestCase(unittest.TestCase):
                         process.stdin.write(b"!")
                         process.stdin.close()
                     if ready_file is not None:
-                        startup_deadline = time.monotonic() + 30
+                        startup_deadline = time.monotonic() + HANG_GUARD_SECONDS
                         while not ready_file.is_file():
                             if process.poll() is not None:
                                 startup_failure = "fixture exited before readiness"
@@ -1179,7 +1182,7 @@ class InterruptCleanupTest(HarnessTestCase):
                     nonlocal grandchild_pid, injected
                     if injected:
                         return original_wait(timeout=timeout)
-                    deadline = time.monotonic() + 30
+                    deadline = time.monotonic() + HANG_GUARD_SECONDS
                     while not ready.exists():
                         if process.poll() is not None:
                             self.fail("interrupt fixture exited before readiness")
@@ -4118,7 +4121,7 @@ class QualificationSafetyTest(HarnessTestCase):
             (folder / names[owner]).write_bytes(owner.encode("ascii"))
             if owner == "first":
                 first_in_child.set()
-                if not release_first.wait(10):
+                if not release_first.wait(HANG_GUARD_SECONDS):
                     raise RuntimeError("first synthetic child was not released")
             else:
                 second_in_child.set()
@@ -4141,14 +4144,14 @@ class QualificationSafetyTest(HarnessTestCase):
                 ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(qualify, "first")
             try:
-                self.assertTrue(first_in_child.wait(10), "first invocation never launched")
+                self.assertTrue(first_in_child.wait(HANG_GUARD_SECONDS), "first invocation never launched")
                 second = workers.submit(qualify, "second")
-                self.assertTrue(second_at_lock.wait(10), "second invocation never attempted its lock")
+                self.assertTrue(second_at_lock.wait(HANG_GUARD_SECONDS), "second invocation never attempted its lock")
                 self.assertFalse(second_in_child.wait(0.2), "shared dump writers overlapped")  # short-wait: negative check; the writers must not overlap within the window
             finally:
                 release_first.set()
-            self.assertEqual(first.result(timeout=10), 0)
-            self.assertEqual(second.result(timeout=10), 0)
+            self.assertEqual(first.result(timeout=HANG_GUARD_SECONDS), 0)
+            self.assertEqual(second.result(timeout=HANG_GUARD_SECONDS), 0)
 
         self.assertTrue(second_in_child.is_set())
         for owner, name in names.items():
