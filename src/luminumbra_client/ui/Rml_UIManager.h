@@ -2,6 +2,8 @@
 
 #include "BackdropBlurQuality.h"
 #include "GraphicsSettingsState.h"
+#include "debug/DeveloperWidgetRegistry.h"
+#include "ui/core/ScreenStack.h"
 
 #include "RmlInterfaces.h"          // The one true source for interface definitions
 #include "gl3/RmlUi_Renderer_GL3.h" // RmlUi 6.1 reference backend: real blur/box-shadow/layers
@@ -67,10 +69,19 @@ using PauseActionCallback = std::function<void(const std::string&)>;
 // pushes live changes via the setters, and persists via Save. Every field is optional —
 // any null callback is simply skipped, so the screen degrades gracefully if unwired.
 struct SettingsBridge {
+    // Optional game settings indexed by the registered field id.
+    std::map<std::string, UI::ParameterAccess> fields;
+    std::function<void()> ResetControls;
     // Graphics requests are queued by the host and applied together on the render thread.
     std::function<GraphicsSettingsDisplay()> GetGraphics;
     std::function<void(const GraphicsEdit&)> EditGraphics;
     std::function<void()> SaveGraphics;
+    std::function<void(bool)> GraphicsCheckpoint;
+    std::function<void(bool)> ControlsCheckpoint;
+    std::function<float()> GetTextScale;
+    std::function<void(float)> SetTextScale;
+    std::function<bool()> GetContrast;
+    std::function<void(bool)> SetContrast;
     // Video
     std::function<std::string()> GetResolution; // "" = native/default, else "WxH"
     std::function<void(const std::string&)> SetResolution;
@@ -121,6 +132,8 @@ public:
         return m_backdropBlur;
     }
     Rml_UIManager(const std::string& asset_root_path);
+    Rml_UIManager(const std::string& asset_root_path,
+                  const std::function<void(Debug::DeveloperWidgetRegistry&)>& register_screens);
     ~Rml_UIManager();
 
     // Prevent copying
@@ -140,6 +153,16 @@ public:
     }
 
     void RequestLoadDocument(std::string path);
+    void PushScreen(const std::string& path, const std::string& focus = {});
+    void ReplaceScreen(const std::string& path);
+    bool Back();
+    void PollController(bool enabled);
+    void ApplyTheme();
+    Debug::DeveloperWidgetRegistry& Screens() {
+        return m_screens;
+    }
+    Rml::Element* HostedElement(const std::string& id) const;
+    UI::ParameterAccess SettingsAccess();
 
     // Runs synchronously when navigation is requested, before a queued entry
     // can advance in the host's next frame. Also covers the menu quit action.
@@ -167,6 +190,7 @@ public:
     struct PreviewState {
         bool active = false;
         std::string worldType = "default";
+        std::string seed;
         std::vector<WorldGenParam> params;
         int pane_x = 0;
         int pane_y = 0;
@@ -319,7 +343,16 @@ private:
     PauseActionCallback m_pauseActionCallback;
     std::function<void()> m_navigationAwayCallback;
 
-    std::string m_documentToLoad;
+    Debug::DeveloperBindings m_screenBindings;
+    Debug::DeveloperWidgetRegistry m_screens{m_screenBindings};
+    UI::ScreenStack m_stack;
+    std::optional<UI::ScreenStack> m_pendingStack;
+    std::map<std::string, UI::Value> m_checkpoint;
+    bool m_syncing = false;
+    unsigned m_padButtons = 0;
+    void QueueScreen(UI::ScreenStack next);
+    void Checkpoint();
+    void GenerateSettings(Rml::ElementDocument* document);
     std::string m_activeDocument;
     std::uint64_t m_documentGeneration = 0;
     std::string m_selectedWorldId;

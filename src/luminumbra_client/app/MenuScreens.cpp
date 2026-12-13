@@ -7,6 +7,7 @@
 #include "app/MenuSceneSchedule.h"
 #include "app/MenuScreens.h"
 #include "app/UiInputRouter.h"
+#include "luminumbra_common/world/WorldMetadata.h"
 
 #include "core/Log.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
@@ -446,7 +447,11 @@ void RenderMenuScreens(ClientAppContext& app,
                     sig += '=';
                     sig += p.value;
                 }
-                const int seedVal = 4242;
+                const int seedVal = pv.seed.empty()
+                                        ? 4242
+                                        : static_cast<int>(Luminumbra::world::ResolveWorldSeed(
+                                              pv.seed, Luminumbra::world::kSeedConversionVersion));
+                sig += "|seed=" + std::to_string(seedVal);
                 if (sig != previewState.lastSig) {
                     previewState.candidate_source_failed = true;
                     previewState.lastSig = sig;

@@ -14,6 +14,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <glad/glad.h>
 
 #include "WorldDressing.h" // background world-dressing placement computation
+#include "app/AuthoringTools.h"
 #include "app/CaveFlourishes.h"
 #include "app/ClientAppContext.h"
 #include "app/CrashHandler.h"
@@ -2528,7 +2529,7 @@ int main(int argc, char* argv[]) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGui::GetIO().IniFilename = nullptr; // Layouts persist only through user.developer.
-        ImGui::StyleColorsDark();
+        Luminumbra::Client::Debug::ApplyDeveloperTheme();
         ImGui_ImplGlfw_InitForOpenGL(window, false);
         ImGui_ImplOpenGL3_Init("#version 450");
         imgui_started = true;
@@ -3675,6 +3676,42 @@ int main(int argc, char* argv[]) {
         sb.SaveGraphics = [&] {
             graphics_state.ScheduleSave(glfwGetTime());
         };
+        sb.GraphicsCheckpoint = [&, saved = graphics_state.Settings()](bool restore) mutable {
+            if (restore)
+                graphics_state.Restore(saved);
+            else
+                saved = graphics_state.Pending().value_or(graphics_state.Settings());
+        };
+        sb.ControlsCheckpoint = [&, saved = g_systemConfig.user().keybinds](bool restore) mutable {
+            if (restore) {
+                g_systemConfig.user().keybinds = saved;
+                if (g_playerController)
+                    g_playerController->ApplyKeyBindings(g_systemConfig);
+                developerConsole.Bindings().Validate();
+            } else
+                saved = g_systemConfig.user().keybinds;
+        };
+        sb.ResetControls = [&] {
+            auto& keys = g_systemConfig.user().keybinds;
+            for (const auto& id : g_uiManager->Screens().Find("settings.rml")->elements)
+                if (id.starts_with("kb_"))
+                    keys.erase(id.substr(3));
+            if (g_playerController)
+                g_playerController->ApplyKeyBindings(g_systemConfig);
+            developerConsole.Bindings().Validate();
+        };
+        sb.GetTextScale = [&] {
+            return g_systemConfig.user().text_scale;
+        };
+        sb.SetTextScale = [&](float value) {
+            g_systemConfig.user().text_scale = value;
+        };
+        sb.GetContrast = [&] {
+            return g_systemConfig.user().high_contrast;
+        };
+        sb.SetContrast = [&](bool value) {
+            g_systemConfig.user().high_contrast = value;
+        };
         sb.GetResolution = [&] {
             return g_systemConfig.user().resolution;
         };
@@ -3932,6 +3969,18 @@ int main(int argc, char* argv[]) {
             gameStateManager.GetCurrentState() == GameState::IN_GAME && g_playerController;
         return Developer::Availability{available, available ? "" : "Requires a current player"};
     };
+    AuthoringTools authoring(root_dir, g_systemConfig);
+    widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
+                                           authoring.Models();
+                                       }};
+    widgetServices["assets.animations"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
+                                               authoring.Animations();
+                                           }};
+    widgetServices["assets.materials"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
+                                              authoring.Materials();
+                                          }};
+    widgetServices["render.environment"] = authoring.Environment(worldAvailable);
+    widgetServices["system.config"] = authoring.Systems();
     widgetServices["perf.hud"] = {
         {}, [&](Developer::DeveloperFrameAdapter&) {
             Developer::PerfHudSample sample;
@@ -3966,7 +4015,7 @@ int main(int argc, char* argv[]) {
     widgetServices["world.generation"] = {
         {}, [&](Developer::DeveloperFrameAdapter&) {
             if (!worldGenViewer) {
-                worldGenViewer = std::make_unique<Luminumbra::Client::WorldGenViewer>();
+                worldGenViewer = std::make_unique<Luminumbra::Client::WorldGenViewer>(root_dir);
                 worldGenViewer->SetGraphEnabled(worldgenGraphAtBoot);
             }
             // Menu backdrop and automated/networked scenarios must never be live application
@@ -3975,8 +4024,14 @@ int main(int argc, char* argv[]) {
                 worldAvailable().available && !scenario_config.active() && DeveloperUiAllowed(g_app)
                     ? gameSession->GetWorldSystem()
                     : nullptr;
-            worldGenViewer->DrawContents(liveWorld, renderPipeline);
+            worldGenViewer->DrawContents(
+                liveWorld,
+                renderPipeline,
+                developerConsole.Widgets().ParameterFilter("world.generation"));
         }};
+    widgetServices.at("world.generation").current_fields = [&] {
+        return worldGenViewer ? &worldGenViewer->Fields() : nullptr;
+    };
     widgetServices["client.settings"] = {playerAvailable,
                                          [&](Developer::DeveloperFrameAdapter&) {
                                              DrawSettingsContents(g_app,
@@ -3991,6 +4046,14 @@ int main(int argc, char* argv[]) {
                                              if (!visible)
                                                  g_app.hud.rebindCaptureAction = -1;
                                          }};
+    if (g_uiManager) {
+        auto& service = widgetServices.at("client.settings");
+        service.access = g_uiManager->SettingsAccess();
+        for (const auto& field : g_uiManager->Screens().Find("settings.rml")->parameters) {
+            if (field.page != "graphics" && (field.page != "display" || field.id == "setting_fov"))
+                service.parameters.push_back(field);
+        }
+    }
     widgetServices["runtime.time"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                           Developer::DrawTimeControlContents(
                                               developerConsole, g_app.capture.timeScale);
@@ -5105,6 +5168,7 @@ int main(int argc, char* argv[]) {
             uiInputRouter, scenario_config.world_visual_sweep() || scenario_config.temporal_audit);
         LUMIN_PROFILE_FRAME_N("Client");
         // Release weather before any frame writer, including menu previews.
+        authoring.Restore(renderPipeline);
         g_app.hud.photoWeather.Restore(renderPipeline);
         if (benchmark_v4 && Luminumbra::Filesystem::capture_content_paths().refused()) {
             LUMINUMBRA_CORE_ERROR("Benchmark content reference escapes inventoried trees");
@@ -5542,6 +5606,9 @@ int main(int argc, char* argv[]) {
         audioManager->Update();
 
         if (g_uiManager) {
+            g_uiManager->PollController(uiInputRouter.Owner() == InputOwner::RmlUi &&
+                                        !g_app.hud.codexOpen && g_app.hud.rebindCaptureAction < 0 &&
+                                        !scenario_config.active());
             g_uiManager->Update();
             if (runtime_state_recorder.audio_controls_changed()) {
                 runtime_state_recorder.capture("audio_controls_observed",
@@ -5698,6 +5765,8 @@ int main(int argc, char* argv[]) {
             ImGui_ImplGlfw_NewFrame();
             if (frame_presentation.imgui_delta)
                 ImGui::GetIO().DeltaTime = *frame_presentation.imgui_delta;
+            ImGui::GetStyle().FontScaleMain = std::clamp(
+                g_systemConfig.user().ui_scale * g_systemConfig.user().text_scale, 0.75f, 2.5f);
             ImGui::NewFrame();
             RefreshInputOwnership(window);
         }
@@ -6733,6 +6802,10 @@ int main(int argc, char* argv[]) {
                         g_app.capture.frame_scan_active || g_app.capture.render_parity_active ||
                         g_app.capture.survey_active || !g_app.capture.bake_impostor_path.empty() ||
                         !g_app.capture.ui_screenshot_screen.empty() || g_app.capture.ui_thumbs != 0;
+                    if (!photo_capture_pinned && !g_app.hud.photoMode.active &&
+                        DeveloperUiAllowed(g_app) &&
+                        developerConsole.Widgets().Visible("render.environment"))
+                        authoring.Preview(renderPipeline);
                     UpdatePhotoEnvironment(
                         g_app, g_playerController.get(), renderPipeline, photo_capture_pinned);
                     // Time-lapse day drift: the live clock above rewrites time of day every

@@ -1,5 +1,6 @@
 #include "ui/Rml_UIManager.h"
 #include "app/FrameAttribution.h"
+#include "app/GameScreens.h"
 #include "audio/AudioAcceptance.h"
 #include "audio/IAudioManager.h"
 #include "core/StrictNumeric.h"
@@ -252,6 +253,7 @@ Rml_UIManager::PreviewState Rml_UIManager::GetWorldCreationPreviewState() const 
 
     st.active = true;
     st.params = CollectWorldGenParams(doc);
+    st.seed = ReadFormControlValue(doc->GetElementById("world_seed"), "");
     st.worldType = ReadFormControlValue(doc->GetElementById("world_type"), "default");
 
     // Selected weather pill (defaults to clear).
@@ -295,8 +297,13 @@ bool Rml_UIManager::ConsumeWorldCreationResetView() {
 
 // --- Constructor / Destructor ---
 Rml_UIManager::Rml_UIManager(const std::string& asset_root_path)
+    : Rml_UIManager(asset_root_path, App::RegisterGameScreens) {}
+Rml_UIManager::Rml_UIManager(
+    const std::string& asset_root_path,
+    const std::function<void(Debug::DeveloperWidgetRegistry&)>& register_screens)
     : m_fileInterface(asset_root_path)
     , m_assetRoot(asset_root_path) {
+    register_screens(m_screens);
     s_active_manager = this;
 }
 
@@ -402,10 +409,65 @@ void Rml_UIManager::Render() {
     m_lastUiFrameMs = std::chrono::duration<double, std::milli>(ui_t1 - ui_t0).count();
 }
 
-void Rml_UIManager::RequestLoadDocument(std::string path) {
+void Rml_UIManager::QueueScreen(UI::ScreenStack next) {
+    const auto path = next.Current().path;
+    const auto* screen = m_screens.Find(path);
+    if (!screen || screen->presentation != Debug::Presentation::Screen) {
+        ShowMessage("Screen not registered");
+        return;
+    }
+    if (screen->available) {
+        const auto state = screen->available();
+        if (!state.available) {
+            ShowMessage(state.reason);
+            return;
+        }
+    }
     if (path != m_activeDocument && m_navigationAwayCallback)
         m_navigationAwayCallback();
-    m_documentToLoad = std::move(path);
+    m_pendingStack = std::move(next);
+}
+
+void Rml_UIManager::RequestLoadDocument(std::string path) {
+    UI::ScreenStack next;
+    next.Replace(std::move(path));
+    QueueScreen(std::move(next));
+}
+
+void Rml_UIManager::PushScreen(const std::string& path, const std::string& focus) {
+    auto next = m_stack;
+    const auto* current = m_context ? m_context->GetFocusElement() : nullptr;
+    next.Push(path, focus.empty() && current ? current->GetId() : focus);
+    QueueScreen(std::move(next));
+}
+
+void Rml_UIManager::ReplaceScreen(const std::string& path) {
+    auto next = m_stack;
+    next.Replace(path);
+    QueueScreen(std::move(next));
+}
+
+bool Rml_UIManager::Back() {
+    auto next = m_stack;
+    const auto* screen = m_screens.Find(m_activeDocument);
+    if (!next.Pop()) {
+        if (!screen || screen->back.empty())
+            return false;
+        next.Replace(screen->back);
+    }
+    if (m_activeDocument == "settings.rml" && m_settingsBridge.Save)
+        m_settingsSaveFailed = !m_settingsBridge.Save();
+    QueueScreen(std::move(next));
+    return true;
+}
+
+Rml::Element* Rml_UIManager::HostedElement(const std::string& id) const {
+    const auto* screen = m_screens.Find(m_activeDocument);
+    if (!m_context || !screen ||
+        std::find(screen->elements.begin(), screen->elements.end(), id) == screen->elements.end())
+        return nullptr;
+    auto* doc = m_context->GetDocument(m_activeDocument.substr(0, m_activeDocument.rfind('.')));
+    return doc ? doc->GetElementById(id) : nullptr;
 }
 
 void Rml_UIManager::ReloadActiveDocument() {
@@ -423,9 +485,28 @@ void Rml_UIManager::ReloadActiveDocument() {
 // --- Private Implementation ---
 
 void Rml_UIManager::ProcessDocumentLoadRequest() {
-    if (!m_documentToLoad.empty()) {
-        LoadDocument(m_documentToLoad);
-        m_documentToLoad.clear();
+    if (!m_pendingStack)
+        return;
+    auto next = std::move(*m_pendingStack);
+    m_pendingStack.reset();
+    const auto target = next.Current();
+    LoadDocument(target.path);
+    if (m_activeDocument != target.path)
+        return;
+    const bool transition = !m_stack.Current().path.empty() &&
+                            m_stack.Current().path != target.path &&
+                            (m_stack.HasParent() || next.HasParent());
+    m_stack = std::move(next);
+    const auto* screen = m_screens.Find(target.path);
+    auto* doc = m_context->GetDocument(target.path.substr(0, target.path.rfind('.')));
+    if (doc && screen) {
+        if (transition && !Filesystem::capture_content_paths().active() &&
+            !screen->first_focus.empty())
+            doc->SetClass("screen-enter", true);
+        const auto& id = target.focus.empty() ? screen->first_focus : target.focus;
+        if (!id.empty())
+            if (auto* element = doc->GetElementById(id))
+                element->Focus(true);
     }
 }
 
@@ -465,6 +546,7 @@ void Rml_UIManager::LoadDocument(const std::string& rml_path, bool reload) {
     if (document->GetId() == "gallery")
         PopulateGallery(document);
     document->Show();
+    ApplyTheme();
     if (m_settingsSaveFailed) {
         ShowMessage("Settings could not be saved. Reopen settings for details.");
         m_settingsSaveFailed = false;
@@ -630,18 +712,15 @@ void Rml_UIManager::BindWorldItems(Rml::ElementDocument* document) {
 }
 
 void Rml_UIManager::BindEventListeners(Rml::ElementDocument* document) {
-    // The rest of your BindEventListeners implementation is fine...
-    if (auto* e = document->GetElementById("new_world_btn"))
-        AddClickSoundListener(
-            e, [this](Rml::Event&) { this->RequestLoadDocument("world_creation.rml"); });
-    if (auto* e = document->GetElementById("load_world_btn"))
-        AddClickSoundListener(
-            e, [this](Rml::Event&) { this->RequestLoadDocument("world_selection.rml"); });
-    if (auto* e = document->GetElementById("settings_btn"))
-        AddClickSoundListener(e,
-                              [this](Rml::Event&) { this->RequestLoadDocument("settings.rml"); });
-    if (auto* e = document->GetElementById("gallery_btn"))
-        AddClickSoundListener(e, [this](Rml::Event&) { this->RequestLoadDocument("gallery.rml"); });
+    Rml::ElementList links;
+    document->GetElementsByTagName(links, "button");
+    for (auto* element : links) {
+        const auto target = element->GetAttribute<Rml::String>("data-screen", "");
+        if (!target.empty())
+            AddClickSoundListener(element, [this, target, id = element->GetId()](Rml::Event&) {
+                PushScreen(target, id);
+            });
+    }
     if (auto* e = document->GetElementById("quit_btn"))
         AddClickSoundListener(e, [this](Rml::Event&) {
             if (m_navigationAwayCallback)
@@ -649,13 +728,7 @@ void Rml_UIManager::BindEventListeners(Rml::ElementDocument* document) {
             glfwSetWindowShouldClose(this->m_window, true);
         });
     if (auto* e = document->GetElementById("back_btn"))
-        AddClickSoundListener(e, [this, document](Rml::Event&) {
-            // Leaving settings persists the live-applied changes (sliders apply on change; the
-            // overlay is saved here since there's no explicit apply button in the new design).
-            if (document->GetId() == "settings" && m_settingsBridge.Save)
-                m_settingsSaveFailed = !m_settingsBridge.Save();
-            this->RequestLoadDocument("main_menu.rml");
-        });
+        AddClickSoundListener(e, [this](Rml::Event&) { Back(); });
     // Pause menu (pause.rml): route resume / quit-to-menu back to main_client (it owns cursor +
     // state).
     if (auto* e = document->GetElementById("resume_btn"))
@@ -1285,9 +1358,183 @@ void Rml_UIManager::PopulateGallery(Rml::ElementDocument* document) {
     grid->SetInnerRML(html);
 }
 
+void Rml_UIManager::ApplyTheme() {
+    if (!m_context)
+        return;
+    const auto& bridge = m_settingsBridge;
+    const float scale = bridge.GetTextScale ? bridge.GetTextScale() : 1.0f;
+    const bool contrast = bridge.GetContrast && bridge.GetContrast();
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
+        auto* document = m_context->GetDocument(i);
+        if (!document || document->GetId().starts_with("rmlui-debug"))
+            continue;
+        document->SetProperty("font-size", std::to_string(scale * 16.0f) + "dp");
+        document->SetClass("contrast", contrast);
+    }
+}
+
+void Rml_UIManager::GenerateSettings(Rml::ElementDocument* document) {
+    const auto& schema = m_screens.Find("settings.rml")->parameters;
+    std::vector<std::string> pages;
+    std::map<std::string, std::string> rows;
+    for (const auto& p : schema) {
+        if (std::find(pages.begin(), pages.end(), p.page) == pages.end())
+            pages.push_back(p.page);
+        if (auto* authored = document->GetElementById(p.id)) {
+            // Authored steppers and graphics/session annotations retain their layout.
+            if (authored->GetAttribute<Rml::String>("type", "") == "range") {
+                authored->SetAttribute("min", UI::Format(p.minimum));
+                authored->SetAttribute("max", UI::Format(p.maximum));
+                authored->SetAttribute("step", UI::Format(p.step));
+            }
+            continue;
+        }
+        auto& html = rows[p.page];
+        html += "<div class=\"form-group settings-row\"><label for=\"" + p.id + "\">" +
+                Rml::StringUtilities::EncodeRml(p.label);
+        if (p.restart)
+            html += " (restart required)";
+        html += " <span class=\"settings-value\" id=\"" + p.id + "_value\"></span></label>";
+        if (!p.choices.empty() || std::holds_alternative<bool>(p.initial)) {
+            html += "<select class=\"form-control\" id=\"" + p.id + "\">";
+            const auto choices =
+                p.choices.empty() ? std::vector<std::string>{"on", "off"} : p.choices;
+            for (const auto& option : choices) {
+                const auto escaped = Rml::StringUtilities::EncodeRml(option);
+                html += "<option value=\"" + escaped + "\">" +
+                        (option.empty() ? "Native" : escaped) + "</option>";
+            }
+            html += "</select>";
+        } else {
+            html += "<input type=\"range\" class=\"form-control settings-slider\" id=\"" + p.id +
+                    "\" min=\"" + UI::Format(p.minimum) + "\" max=\"" + UI::Format(p.maximum) +
+                    "\" step=\"" + UI::Format(p.step) + "\" value=\"" + UI::Format(p.initial) +
+                    "\" />";
+        }
+        html += "</div>";
+    }
+    std::string tabs;
+    for (const auto& page : pages) {
+        tabs += "<button id=\"tab_" + page + "\">" + page + "</button>";
+        if (auto* fields = document->GetElementById("fields_" + page))
+            fields->SetInnerRML(rows[page]);
+    }
+    document->GetElementById("settings_tabs")->SetInnerRML(tabs);
+    const auto select = [document, pages](const std::string& selected) {
+        for (const auto& page : pages) {
+            document->GetElementById("tab_" + page)->SetClass("selected", page == selected);
+            if (auto* content = document->GetElementById("page_" + page))
+                content->SetClass("hidden", page != selected);
+        }
+        document->GetElementById("settings_body")->SetScrollTop(0);
+    };
+    for (const auto& page : pages)
+        AddClickSoundListener(document->GetElementById("tab_" + page),
+                              [select, page](Rml::Event&) { select(page); });
+    select(pages.front());
+}
+
+UI::ParameterAccess Rml_UIManager::SettingsAccess() {
+    UI::ParameterAccess access;
+    access.read = [this](const std::string& id) -> UI::Value {
+        const auto& b = m_settingsBridge;
+        if (const auto it = b.fields.find(id); it != b.fields.end() && it->second.read)
+            return it->second.read(id);
+        if (id == "setting_resolution" && b.GetResolution)
+            return b.GetResolution();
+        if (id == "setting_window_mode" && b.GetWindowMode)
+            return b.GetWindowMode();
+        if (id == "setting_vsync" && b.GetVSync)
+            return b.GetVSync();
+        if (id == "setting_frame_cap" && b.GetFrameCap)
+            return std::to_string(b.GetFrameCap());
+        if (id == "setting_fov" && b.GetFov)
+            return static_cast<double>(b.GetFov());
+        if (id == "setting_mouse_sensitivity" && b.GetMouseSensitivity)
+            return static_cast<double>(b.GetMouseSensitivity());
+        if (id == "setting_ui_scale" && b.GetUiScale)
+            return static_cast<double>(b.GetUiScale());
+        if (id == "setting_text_scale" && b.GetTextScale)
+            return static_cast<double>(b.GetTextScale());
+        if (id == "setting_high_contrast" && b.GetContrast)
+            return b.GetContrast();
+        if (id == "setting_audio_master" && b.GetAudioMaster)
+            return static_cast<double>(b.GetAudioMaster());
+        if (id == "setting_audio_sfx" && b.GetAudioSfx)
+            return static_cast<double>(b.GetAudioSfx());
+        if (id == "setting_audio_music" && b.GetAudioMusic)
+            return static_cast<double>(b.GetAudioMusic());
+        for (const auto& field : m_screens.Find("settings.rml")->parameters)
+            if (field.id == id)
+                return field.initial;
+        return false;
+    };
+    access.write = [this](const std::string& id, const UI::Value& next) {
+        auto& b = m_settingsBridge;
+        if (const auto it = b.fields.find(id); it != b.fields.end() && it->second.write)
+            return it->second.write(id, next);
+        if (id == "setting_resolution" && b.SetResolution)
+            b.SetResolution(std::get<std::string>(next));
+        if (id == "setting_window_mode" && b.SetWindowMode)
+            b.SetWindowMode(std::get<std::string>(next));
+        if (id == "setting_vsync" && b.SetVSync)
+            b.SetVSync(std::get<bool>(next));
+        if (id == "setting_frame_cap" && b.SetFrameCap) {
+            int cap = 0;
+            if (Core::ParseNumber(std::get<std::string>(next), cap) &&
+                luminumbra::core::IsValidFrameCap(cap))
+                b.SetFrameCap(cap);
+        }
+        if (id == "setting_fov" && b.SetFov)
+            b.SetFov(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_mouse_sensitivity" && b.SetMouseSensitivity)
+            b.SetMouseSensitivity(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_ui_scale" && b.SetUiScale)
+            b.SetUiScale(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_text_scale" && b.SetTextScale)
+            b.SetTextScale(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_high_contrast" && b.SetContrast)
+            b.SetContrast(std::get<bool>(next));
+        if (id == "setting_audio_master" && b.SetAudioMaster)
+            b.SetAudioMaster(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_audio_sfx" && b.SetAudioSfx)
+            b.SetAudioSfx(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_audio_music" && b.SetAudioMusic)
+            b.SetAudioMusic(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_text_scale" || id == "setting_high_contrast")
+            ApplyTheme();
+    };
+    access.unavailable = [this](const std::string& id) -> std::string {
+        if (const auto it = m_settingsBridge.fields.find(id); it != m_settingsBridge.fields.end()) {
+            if (!it->second.read || !it->second.write)
+                return "Setting service unavailable";
+            if (it->second.unavailable)
+                return it->second.unavailable(id);
+        }
+        if (id.starts_with("setting_audio_") && m_audioManager &&
+            !m_audioManager->IsPlaybackEnabled())
+            return "Audio playback disabled or unavailable";
+        return {};
+    };
+    return access;
+}
+
+void Rml_UIManager::Checkpoint() {
+    const auto access = SettingsAccess();
+    m_checkpoint.clear();
+    for (const auto& p : m_screens.Find("settings.rml")->parameters)
+        if (p.page != "graphics")
+            m_checkpoint[p.id] = access.read(p.id);
+    if (m_settingsBridge.GraphicsCheckpoint)
+        m_settingsBridge.GraphicsCheckpoint(false);
+    if (m_settingsBridge.ControlsCheckpoint)
+        m_settingsBridge.ControlsCheckpoint(false);
+}
+
 void Rml_UIManager::PopulateSettingsForm(Rml::ElementDocument* document) {
     if (!document)
         return;
+    m_syncing = true;
     const SettingsBridge& b = m_settingsBridge;
     PopulateGraphicsForm(document);
 
@@ -1298,36 +1545,30 @@ void Rml_UIManager::PopulateSettingsForm(Rml::ElementDocument* document) {
             help->SetInnerRML(Rml::StringUtilities::EncodeRml(b.GetDeveloperHelp()));
     }
 
-    // Video
-    if (b.GetResolution) {
-        SetControlValue(document->GetElementById("setting_resolution"), b.GetResolution());
+    const auto access = SettingsAccess();
+    for (const auto& field : m_screens.Find("settings.rml")->parameters) {
+        if (field.page == "graphics")
+            continue;
+        const auto value = access.read(field.id);
+        auto* control = document->GetElementById(field.id);
+        SetControlValue(control, UI::Format(value));
+        const auto reason = access.unavailable(field.id);
+        if (control && !reason.empty()) {
+            control->SetAttribute("disabled", "");
+            SetValueLabel(document, field.id + "_value", Rml::StringUtilities::EncodeRml(reason));
+            continue;
+        }
+        if (control)
+            control->RemoveAttribute("disabled");
+        if (const auto* number = std::get_if<double>(&value)) {
+            const float f = static_cast<float>(*number);
+            SetValueLabel(document,
+                          field.id + "_value",
+                          field.page == "audio" || field.page == "accessibility"
+                              ? FormatPercent(f)
+                              : FormatFloat(f, field.id == "setting_fov" ? 0 : 3));
+        }
     }
-    if (b.GetWindowMode) {
-        SetControlValue(document->GetElementById("setting_window_mode"), b.GetWindowMode());
-    }
-    if (b.GetVSync) {
-        SetControlValue(document->GetElementById("setting_vsync"), b.GetVSync() ? "on" : "off");
-    }
-    if (b.GetFrameCap) {
-        SetControlValue(document->GetElementById("setting_frame_cap"),
-                        std::to_string(b.GetFrameCap()));
-    }
-    if (b.GetFov) {
-        const float fov = b.GetFov();
-        SetControlValue(document->GetElementById("setting_fov"), FormatFloat(fov, 0));
-        SetValueLabel(document, "setting_fov_value", FormatFloat(fov, 0));
-    }
-    if (b.GetMouseSensitivity) {
-        const float s = b.GetMouseSensitivity();
-        SetControlValue(document->GetElementById("setting_mouse_sensitivity"), FormatFloat(s, 3));
-        SetValueLabel(document, "setting_mouse_sensitivity_value", FormatFloat(s, 3));
-    }
-    if (b.GetUiScale) {
-        const float s = b.GetUiScale();
-        SetControlValue(document->GetElementById("setting_ui_scale"), FormatFloat(s, 2));
-        SetValueLabel(document, "setting_ui_scale_value", FormatPercent(s));
-    }
-
     // A host without an audio manager can still edit saved levels through the bridge.
     // A real null backend explicitly disables playback and the volume controls.
     const bool audio_disabled = m_audioManager && !m_audioManager->IsPlaybackEnabled();
@@ -1344,23 +1585,6 @@ void Rml_UIManager::PopulateSettingsForm(Rml::ElementDocument* document) {
                 control->RemoveAttribute("disabled");
         }
     }
-    // Audio
-    if (b.GetAudioMaster) {
-        const float v = b.GetAudioMaster();
-        SetControlValue(document->GetElementById("setting_audio_master"), FormatFloat(v, 2));
-        SetValueLabel(document, "setting_audio_master_value", FormatPercent(v));
-    }
-    if (b.GetAudioSfx) {
-        const float v = b.GetAudioSfx();
-        SetControlValue(document->GetElementById("setting_audio_sfx"), FormatFloat(v, 2));
-        SetValueLabel(document, "setting_audio_sfx_value", FormatPercent(v));
-    }
-    if (b.GetAudioMusic) {
-        const float v = b.GetAudioMusic();
-        SetControlValue(document->GetElementById("setting_audio_music"), FormatFloat(v, 2));
-        SetValueLabel(document, "setting_audio_music_value", FormatPercent(v));
-    }
-
     // Custom widgets mirror the hidden controls: vsync toggle.on state, window-mode stepper
     // label, and each keybind chip filled from the live bindings.
     if (b.GetVSync) {
@@ -1385,6 +1609,7 @@ void Rml_UIManager::PopulateSettingsForm(Rml::ElementDocument* document) {
             }
         }
     }
+    m_syncing = false;
 }
 
 void Rml_UIManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
@@ -1456,19 +1681,11 @@ void Rml_UIManager::ApplySettingFromElement(Rml::Element* element) {
     SettingsBridge& b = m_settingsBridge;
     Rml::ElementDocument* doc = element->GetOwnerDocument();
 
-    auto as_float = [&value](float fallback) {
-        float parsed = fallback;
-        Core::ParseNumber(value, parsed);
-        return parsed;
-    };
-
-    if (id == "setting_resolution") {
-        if (b.SetResolution)
-            b.SetResolution(value);
-    } else if (id == "setting_window_mode") {
-        if (b.SetWindowMode)
-            b.SetWindowMode(value);
-    } else if (id == "setting_vsync") {
+    if (m_syncing)
+        return;
+    if (id.empty())
+        return;
+    if (id == "setting_vsync") {
         if (b.SetVSync && (value == "on" || value == "off" || value == "1" || value == "0" ||
                            value == "true" || value == "false"))
             b.SetVSync(value == "on" || value == "1" || value == "true");
@@ -1482,42 +1699,32 @@ void Rml_UIManager::ApplySettingFromElement(Rml::Element* element) {
                 }
             }
         }
-    } else if (id == "setting_fov") {
-        const float f = as_float(45.0f);
-        if (b.SetFov)
-            b.SetFov(f);
-        if (doc)
-            SetValueLabel(doc, "setting_fov_value", FormatFloat(f, 0));
-    } else if (id == "setting_mouse_sensitivity") {
-        const float f = as_float(0.025f);
-        if (b.SetMouseSensitivity)
-            b.SetMouseSensitivity(f);
-        if (doc)
-            SetValueLabel(doc, "setting_mouse_sensitivity_value", FormatFloat(f, 3));
-    } else if (id == "setting_ui_scale") {
-        const float f = as_float(1.0f);
-        if (b.SetUiScale)
-            b.SetUiScale(f);
-        if (doc)
-            SetValueLabel(doc, "setting_ui_scale_value", FormatPercent(f));
-    } else if (id == "setting_audio_master") {
-        const float f = as_float(1.0f);
-        if (b.SetAudioMaster)
-            b.SetAudioMaster(f);
-        if (doc)
-            SetValueLabel(doc, "setting_audio_master_value", FormatPercent(f));
-    } else if (id == "setting_audio_sfx") {
-        const float f = as_float(1.0f);
-        if (b.SetAudioSfx)
-            b.SetAudioSfx(f);
-        if (doc)
-            SetValueLabel(doc, "setting_audio_sfx_value", FormatPercent(f));
-    } else if (id == "setting_audio_music") {
-        const float f = as_float(1.0f);
-        if (b.SetAudioMusic)
-            b.SetAudioMusic(f);
-        if (doc)
-            SetValueLabel(doc, "setting_audio_music_value", FormatPercent(f));
+    } else {
+        for (const auto& p : m_screens.Find("settings.rml")->parameters) {
+            if (p.id != id)
+                continue;
+            auto next = p.Parse(value);
+            if (next) {
+                if (const auto* base = std::get_if<double>(&p.initial)) {
+                    const auto read_slider = [&value](float fallback) {
+                        float parsed = fallback;
+                        Core::ParseNumber(value, parsed);
+                        return parsed;
+                    };
+                    next = p.Normalize(static_cast<double>(read_slider(static_cast<float>(*base))));
+                }
+                SettingsAccess().write(id, *next);
+                if (const auto* number = std::get_if<double>(&*next)) {
+                    const float f = static_cast<float>(*number);
+                    SetValueLabel(doc,
+                                  id + "_value",
+                                  p.page == "audio" || p.page == "accessibility"
+                                      ? FormatPercent(f)
+                                      : FormatFloat(f, id == "setting_fov" ? 0 : 3));
+                }
+            }
+            break;
+        }
     }
 }
 
@@ -1530,6 +1737,8 @@ void Rml_UIManager::BindSettingsListeners(Rml::ElementDocument* document) {
         return;
     }
 
+    GenerateSettings(document);
+    Checkpoint();
     // Seed widgets from the current settings.
     PopulateSettingsForm(document);
 
@@ -1598,19 +1807,10 @@ void Rml_UIManager::BindSettingsListeners(Rml::ElementDocument* document) {
     }
 
     // Live-apply every control on "change" (sliders, selects).
-    static const char* kControlIds[] = {
-        "setting_resolution",
-        "setting_window_mode",
-        "setting_vsync",
-        "setting_frame_cap",
-        "setting_fov",
-        "setting_mouse_sensitivity",
-        "setting_ui_scale",
-        "setting_audio_master",
-        "setting_audio_sfx",
-        "setting_audio_music",
-    };
-    for (const char* control_id : kControlIds) {
+    for (const auto& field : m_screens.Find("settings.rml")->parameters) {
+        if (field.page == "graphics")
+            continue;
+        const auto& control_id = field.id;
         if (auto* el = document->GetElementById(control_id)) {
             el->AddEventListener("change", new LambdaEventListener([this](Rml::Event& event) {
                                      this->ApplySettingFromElement(event.GetTargetElement());
@@ -1618,37 +1818,38 @@ void Rml_UIManager::BindSettingsListeners(Rml::ElementDocument* document) {
         }
     }
 
-    // Apply & Save button: flush every control then persist the overlay.
-    if (auto* apply = document->GetElementById("apply_settings_btn")) {
-        apply->AddEventListener(
-            "click", new LambdaEventListener([this, document](Rml::Event&) {
-                if (m_audioManager)
-                    m_audioManager->PlayOneShot2D("ui_button_click", BusId::Ui);
-                for (const char* control_id : kControlIds) {
-                    this->ApplySettingFromElement(document->GetElementById(control_id));
+    for (const auto& [id, defaults] :
+         {std::pair{"settings_defaults", true}, std::pair{"settings_revert", false}}) {
+        AddClickSoundListener(
+            document->GetElementById(id), [this, document, defaults](Rml::Event&) {
+                const auto access = SettingsAccess();
+                for (const auto& field : m_screens.Find("settings.rml")->parameters) {
+                    if (field.page != "graphics" && access.unavailable(field.id).empty())
+                        access.write(field.id,
+                                     defaults ? field.initial : m_checkpoint.at(field.id));
                 }
-                bool ok = true;
-                if (m_settingsBridge.Save)
-                    ok = m_settingsBridge.Save();
-                if (auto* note = document->GetElementById("notification")) {
-                    note->SetClass("hidden", false);
-                    if (auto* txt = document->GetElementById("notification_text")) {
-                        txt->SetInnerRML(ok ? "Settings saved" : "Save failed");
-                    }
-                }
-            }));
-        apply->AddEventListener("mouseover", new LambdaEventListener([this](Rml::Event&) {
-                                    if (m_audioManager)
-                                        m_audioManager->PlayOneShot2D("ui_button_hover", BusId::Ui);
-                                }));
+                if (defaults && m_settingsBridge.EditGraphics) {
+                    GraphicsEdit edit;
+                    edit.kind = GraphicsEditKind::Preset;
+                    edit.preset = luminumbra::core::GraphicsPreset::Ultra;
+                    m_settingsBridge.EditGraphics(edit);
+                } else if (!defaults && m_settingsBridge.GraphicsCheckpoint)
+                    m_settingsBridge.GraphicsCheckpoint(true);
+                if (defaults && m_settingsBridge.ResetControls)
+                    m_settingsBridge.ResetControls();
+                if (!defaults && m_settingsBridge.ControlsCheckpoint)
+                    m_settingsBridge.ControlsCheckpoint(true);
+                PopulateSettingsForm(document);
+            });
     }
+    AddClickSoundListener(document->GetElementById("apply_settings_btn"), [this](Rml::Event&) {
+        const bool saved = m_settingsBridge.Save && m_settingsBridge.Save();
+        if (saved)
+            Checkpoint();
+        ShowMessage(saved ? "Settings saved" : "Save failed");
+    });
 
     // --- Custom widgets that drive the hidden form controls (settings apply live + persist) ---
-    auto persist = [this]() {
-        if (m_settingsBridge.Save)
-            m_settingsBridge.Save();
-    };
-
     if (auto* toggle = document->GetElementById("perf_hud_toggle")) {
         toggle->AddEventListener(
             "click", new LambdaEventListener([this, document](Rml::Event&) {
@@ -1677,24 +1878,23 @@ void Rml_UIManager::BindSettingsListeners(Rml::ElementDocument* document) {
 
     // vsync toggle: flip.on, mirror to hidden #setting_vsync, apply + save.
     if (auto* toggle = document->GetElementById("vsync_toggle")) {
-        toggle->AddEventListener(
-            "click", new LambdaEventListener([this, document, persist](Rml::Event&) {
-                if (m_audioManager)
-                    m_audioManager->PlayOneShot2D("ui_button_click", BusId::Ui);
-                auto* t = document->GetElementById("vsync_toggle");
-                const bool now_on = !(t && t->IsClassSet("on"));
-                if (t)
-                    t->SetClass("on", now_on);
-                if (auto* sel = document->GetElementById("setting_vsync")) {
-                    SetControlValue(sel, now_on ? "on" : "off");
-                    this->ApplySettingFromElement(sel);
-                }
-                persist();
-            }));
+        toggle->AddEventListener("click", new LambdaEventListener([this, document](Rml::Event&) {
+                                     if (m_audioManager)
+                                         m_audioManager->PlayOneShot2D("ui_button_click",
+                                                                       BusId::Ui);
+                                     auto* t = document->GetElementById("vsync_toggle");
+                                     const bool now_on = !(t && t->IsClassSet("on"));
+                                     if (t)
+                                         t->SetClass("on", now_on);
+                                     if (auto* sel = document->GetElementById("setting_vsync")) {
+                                         SetControlValue(sel, now_on ? "on" : "off");
+                                         this->ApplySettingFromElement(sel);
+                                     }
+                                 }));
     }
 
     // window-mode stepper: cycle windowed/borderless/fullscreen, mirror to hidden select.
-    auto cycle_window = [this, document, persist](int dir) {
+    auto cycle_window = [this, document](int dir) {
         static const char* kModes[] = {"windowed", "borderless", "fullscreen"};
         auto* val = document->GetElementById("window_mode_value");
         std::string cur = val ? val->GetInnerRML() : std::string("borderless");
@@ -1710,7 +1910,6 @@ void Rml_UIManager::BindSettingsListeners(Rml::ElementDocument* document) {
             SetControlValue(sel, next);
             this->ApplySettingFromElement(sel);
         }
-        persist();
     };
     if (auto* prev = document->GetElementById("window_mode_prev")) {
         prev->AddEventListener("click", new LambdaEventListener([this, cycle_window](Rml::Event&) {
@@ -1727,8 +1926,7 @@ void Rml_UIManager::BindSettingsListeners(Rml::ElementDocument* document) {
                                }));
     }
 
-    // keybind rows: click to capture the next key as that action's binding (chip updates on the
-    // next settings open). Highlights the active row and shows a prompt.
+    // Capture the next key and show a prompt until capture ends.
     Rml::ElementList kb_rows;
     document->GetElementsByClassName(kb_rows, "keybind-rebind");
     for (Rml::Element* row : kb_rows) {
@@ -1776,6 +1974,17 @@ void Rml_UIManager::RefreshDeveloperSettings() {
         auto* document = m_context->GetDocument(i);
         if (!document || document->GetId() != "settings")
             continue;
+        if (m_settingsBridge.GetKeybind) {
+            Rml::ElementList rows;
+            document->GetElementsByClassName(rows, "keybind-rebind");
+            for (auto* row : rows) {
+                row->SetClass("selected", false);
+                const auto action = row->GetAttribute<Rml::String>("data-action", "");
+                if (auto* chip = document->GetElementById("kb_" + action))
+                    chip->SetInnerRML(
+                        Rml::StringUtilities::EncodeRml(m_settingsBridge.GetKeybind(action)));
+            }
+        }
         if (auto* toggle = document->GetElementById("perf_hud_toggle")) {
             const bool visible = !m_settingsBridge.GetPerfHud || m_settingsBridge.GetPerfHud();
             toggle->SetClass("on", visible);
@@ -1815,11 +2024,57 @@ bool Rml_UIManager::HasTextInputFocus() const {
            type == "email" || type == "url" || type == "tel";
 }
 
+void Rml_UIManager::PollController(bool enabled) {
+    GLFWgamepadstate state{};
+    unsigned pressed = 0;
+    constexpr std::pair<int, int> mapping[] = {{GLFW_GAMEPAD_BUTTON_DPAD_UP, GLFW_KEY_UP},
+                                               {GLFW_GAMEPAD_BUTTON_DPAD_DOWN, GLFW_KEY_DOWN},
+                                               {GLFW_GAMEPAD_BUTTON_DPAD_LEFT, GLFW_KEY_LEFT},
+                                               {GLFW_GAMEPAD_BUTTON_DPAD_RIGHT, GLFW_KEY_RIGHT},
+                                               {GLFW_GAMEPAD_BUTTON_A, GLFW_KEY_ENTER},
+                                               {GLFW_GAMEPAD_BUTTON_B, GLFW_KEY_ESCAPE},
+                                               {GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER, GLFW_KEY_TAB}};
+    if (enabled && glfwGetGamepadState(GLFW_JOYSTICK_1, &state)) {
+        for (const auto& [button, key] : mapping) {
+            const auto mask = 1u << static_cast<unsigned>(button);
+            if (state.buttons[button] != GLFW_PRESS)
+                continue;
+            pressed |= mask;
+            if (!(m_padButtons & mask)) {
+                KeyCallback(m_window, key, 0, GLFW_PRESS, 0);
+                KeyCallback(m_window, key, 0, GLFW_RELEASE, 0);
+            }
+        }
+    }
+    m_padButtons = pressed;
+}
+
 // --- Static GLFW Callbacks ---
 void Rml_UIManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods) {
     if (!s_active_manager || !s_active_manager->m_context)
         return;
 
+    auto& ui = *s_active_manager;
+    if (action == GLFW_PRESS && key == GLFW_KEY_ESCAPE) {
+        if (!ui.Back() && ui.m_activeDocument == "pause.rml" && ui.m_pauseActionCallback)
+            ui.m_pauseActionCallback("resume");
+        return;
+    }
+    if (action != GLFW_RELEASE) {
+        auto* focused = ui.m_context->GetFocusElement();
+        if (key == GLFW_KEY_ENTER && focused && !ui.HasTextInputFocus() &&
+            focused->GetTagName() != "select") {
+            if (action == GLFW_PRESS)
+                focused->Click();
+            return;
+        }
+        if ((key == GLFW_KEY_DOWN || key == GLFW_KEY_UP) &&
+            (!focused || focused->GetTagName() != "select")) {
+            if (key == GLFW_KEY_UP)
+                mods |= GLFW_MOD_SHIFT;
+            key = GLFW_KEY_TAB;
+        }
+    }
     Rml::Input::KeyIdentifier rml_key = GlfwToRmlKey(key);
     int rml_mods = GlfwToRmlMods(mods);
 

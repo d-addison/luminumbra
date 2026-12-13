@@ -48,7 +48,7 @@
       "compiler": "clang",
       "file": "src/luminumbra_client/debug/WorldGenViewer.cpp",
       "option": "implicit-int-float-conversion",
-      "count": 6
+      "count": 4
     },
     {
       "tu": "src/luminumbra_client/rendering/FarLodSystem.cpp",
