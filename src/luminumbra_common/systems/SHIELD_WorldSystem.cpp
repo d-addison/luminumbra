@@ -299,12 +299,16 @@ float exp_smax(float a, float b, float k) {
     }
     // -k * log2(exp2(-a/k) + exp2(-b/k)) is the exp-smin; smax(a,b)=-smin(-a,-b).
     const float res = std::exp2(a / k) + std::exp2(b / k);
+    // Keep historical finite results exactly. Extreme smoothing widths may
+    // overflow or underflow both exponentials, so factor out the larger term.
+    if (!std::isfinite(res) || res == 0.0f)
+        return std::max(a, b) + k * std::log2(1.0f + std::exp2(-std::abs(a - b) / k));
     return k * std::log2(res);
 }
 
 //  apply: combine caves with the per-column cap, then CSG-subtract the
-// analytic sinkhole carve. max(F, -carve) opens the funnel (carve>0 -> -carve<0 ->
-// where terrain is solid/negative this can flip it positive == air). Order-free.
+// analytic sinkhole carve. Revision 3 carries a density delta that can make
+// solid ground positive (air). Older worlds retain the negated carve field.
 // When effective_cap==18 and feature_carve==0 and carve_smoothness<=0 this is
 // byte-identical to the original apply_cave_field.
 float apply_cave_field(float terrain_density,
@@ -318,6 +322,8 @@ float apply_cave_field(float terrain_density,
     if (feature_carve <= 0.0f) {
         return caves;
     }
+    if (params.surface_sampling_revision >= kClimateTerrainRevision)
+        return std::max(caves, terrain_density + feature_carve);
     return exp_smax(caves, -feature_carve, params.carve_smoothness);
 }
 
@@ -1492,7 +1498,11 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
         auto river_fractal = NewWorldNoise<FastNoise::FractalRidged>();
         river_fractal->SetSource(NewWorldNoise<FastNoise::Simplex>());
         river_fractal->SetOctaveCount(2);
-        m_river_generator = river_fractal;
+        // A single meander field avoids doubling every course at ridged cusps.
+        if (m_params.surface_sampling_revision >= kClimateTerrainRevision)
+            m_river_generator = NewWorldNoise<FastNoise::Simplex>();
+        else
+            m_river_generator = river_fractal;
     } else {
         m_river_generator = {};
     }
@@ -1701,13 +1711,15 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
 
     const float base_level =
         EvaluateShapingSpline(m_params.continental_spline, noise.continentalness, 0.0f);
-    const float amplitude_multiplier =
+    float amplitude_multiplier =
         EvaluateShapingSpline(m_params.erosion_spline, noise.erosion, 1.0f);
     // Ridge term: peaks only where erosion is low (eroded land is flat).
     const float erosion_01 = std::clamp((noise.erosion + 1.0f) * 0.5f, 0.0f, 1.0f);
     float ridge = EvaluateShapingSpline(m_params.peaks_spline, noise.peaks_valleys, 0.0f) *
                   m_params.peaks_amplitude * std::max(0.0f, 1.0f - erosion_01);
 
+    const bool climate_terrain = m_params.surface_sampling_revision >= kClimateTerrainRevision;
+    float basin = 0.0f;
     //  per-biome morphology: scale the ridge by the (continuous)
     // temperature field — cold ground (alpine) gets taller/rugged peaks, warm
     // lowlands gentler. Only the ridge term; smooth so no seams. Byte-identical
@@ -1719,12 +1731,33 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
                                                  m_seed + 8);
         const float cold01 = std::clamp(0.5f - 0.5f * temp, 0.0f, 1.0f);
         ridge *= 1.0f + m_params.biome_relief_strength * (2.0f * cold01 - 1.0f);
+        if (climate_terrain) {
+            // Continuous climate weights, independent of first-match palette edges.
+            // Wet, eroded lowlands settle towards water. Exposed cold uplands
+            // retain rock shoulders. Dry ground has subdued detail between benches.
+            const float humidity =
+                m_humidity_generator->GenSingle2D(world_x * m_params.humidity_frequency,
+                                                  world_z * m_params.humidity_frequency,
+                                                  m_seed + 9);
+            const float wet = smoothstep01(0.5f + humidity);
+            const float low = smoothstep01(0.65f - noise.continentalness);
+            const float strength = m_params.biome_relief_strength;
+            basin = strength * wet * low * erosion_01;
+            amplitude_multiplier *=
+                std::max(0.0f, 1.0f - strength * (0.45f * (1.0f - wet) + 0.6f * erosion_01));
+            ridge *= 1.0f - basin;
+        }
     }
 
+    // Limit the gradient contribution of high-amplitude FBM without clipping peaks.
+    if (climate_terrain)
+        amplitude_multiplier /= 1.0f + m_params.base_amplitude * m_params.base_frequency;
     sample.base_noise = noise.base_noise;
     float terrain_height = m_params.height_offset + base_level +
                            amplitude_multiplier * (sample.base_noise * m_params.base_amplitude) +
                            ridge;
+    if (climate_terrain)
+        terrain_height -= 14.0f * basin;
     //  cliffs: terrace the shaped height inside cliff zones (byte-identical
     // to ComputeShapedHeightGrid). No-op when cliffs disabled / outside a zone.
     if (complete_shaping) {
@@ -1736,7 +1769,8 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     if (m_params.island_mask_enabled) {
         sample.island_applied = true;
         sample.island_noise = noise.island_noise;
-        sample.island_mask = glm::smoothstep(0.1f, 0.25f, sample.island_noise);
+        sample.island_mask = climate_terrain ? glm::smoothstep(-0.25f, 0.55f, sample.island_noise)
+                                             : glm::smoothstep(0.1f, 0.25f, sample.island_noise);
         sample.final_height = glm::mix(m_params.height_offset, terrain_height, sample.island_mask);
     }
 
@@ -1845,7 +1879,8 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x,
                                                    zs.data(),
                                                    cells,
                                                    heights.data(),
-                                                   /*complete_shaping=*/false);
+                                                   m_params.surface_sampling_revision >=
+                                                       kClimateTerrainRevision);
         World::HydroErosionParams p;
         p.iterations = m_params.hydro_iterations;
         p.talus_height = m_params.hydro_talus_height;
@@ -2120,7 +2155,11 @@ float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x,
     const float a = h00 + (h10 - h00) * tx;
     const float b = h01 + (h11 - h01) * tx;
     const float surface = a + (b - a) * tz;
-    return surface - m_params.lake_bank_offset;
+    const float bank = surface - m_params.lake_bank_offset;
+    // WaterLevelAt also floors the lake at sea level. Deeper banks must
+    // not deepen a submerged basin after the water plane stops moving.
+    return m_params.surface_sampling_revision >= kClimateTerrainRevision ? std::max(SEA_LEVEL, bank)
+                                                                         : bank;
 }
 
 float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
@@ -2244,6 +2283,8 @@ float SHIELD_WorldSystem::EvaluateCaveDensity(const Vec3& wp,
     if (cave_surface_blend(terrain_density, effective_cap) == 0.0f) {
         if (feature_carve <= 0.0f)
             return terrain_density;
+        if (m_params.surface_sampling_revision >= kClimateTerrainRevision)
+            return terrain_density + feature_carve;
         return exp_smax(terrain_density, -feature_carve, m_params.carve_smoothness);
     }
     // Cheese BODY field shared by scalar and batch samplers.
@@ -2323,7 +2364,9 @@ float SHIELD_WorldSystem::AnalyticSurfaceOpeningDensity(const Vec3& wp, float su
             const float sd =
                 f.shaft ? sdVerticalCapsule(distance, depth, 0.0f, f.depth, f.radius * 0.45f)
                         : sdCappedCone(distance,
-                                       depth - f.depth * 0.5f,
+                                       m_params.surface_sampling_revision >= kClimateTerrainRevision
+                                           ? f.depth * 0.5f - depth
+                                           : depth - f.depth * 0.5f,
                                        0.0f,
                                        f.depth * 0.5f,
                                        f.radius * 0.15f,
@@ -2480,7 +2523,14 @@ SHIELD_WorldSystem::SurfaceBreakSample SHIELD_WorldSystem::sample_surface_breaks
                 const float cap_here =
                     kCaveSurfaceCapDepth +
                     (m_params.entrance_min_cap - kCaveSurfaceCapDepth) * smoothstep01(t);
-                min_cap = std::min(min_cap, cap_here);
+                const float proximity =
+                    m_params.surface_sampling_revision >= kClimateTerrainRevision
+                        ? smoothstep01((cave_val - m_params.cave_threshold) * 10.0f)
+                        : 1.0f;
+                min_cap = std::min(min_cap,
+                                   proximity == 1.0f
+                                       ? cap_here
+                                       : glm::mix(kCaveSurfaceCapDepth, cap_here, proximity));
             }
 
             // SINKHOLE carve (always, gated by footprint): a funnel/shaft whose mouth
@@ -2499,11 +2549,23 @@ SHIELD_WorldSystem::SurfaceBreakSample SHIELD_WorldSystem::sample_surface_breaks
                 // Inverted capped cone: wide at the surface (top), narrow at the floor.
                 // Cone center is at half-depth below the surface.
                 const float h = f.depth * 0.5f;
-                const float cone_y = ry - h; // shift so cone spans [0, depth]
+                const float cone_y = m_params.surface_sampling_revision >= kClimateTerrainRevision
+                                         ? h - ry
+                                         : ry - h; // shift so cone spans [0, depth]
                 sd = sdCappedCone(dist, cone_y, 0.0f, h, f.radius * 0.15f, f.radius);
             }
-            const float carve_here = std::max(0.0f, -sd);
-            max_carve = std::max(max_carve, carve_here);
+            if (m_params.surface_sampling_revision >= kClimateTerrainRevision) {
+                // Positive air, including at a hard (zero smoothing) mouth.
+                // Carry the increase over uncut terrain. Fade the signed field
+                // at its finite support and round only the intersection lip.
+                const float blend = smoothstep01(t * 5.0f);
+                const float width = m_params.carve_smoothness;
+                const float overlap = std::max(0.0f, width - std::abs(ry - sd));
+                const float round = width > 0.0f ? (overlap / width) * overlap * 0.25f : 0.0f;
+                max_carve = std::max(max_carve, blend * (std::max(0.0f, ry - sd) + round));
+            } else {
+                max_carve = std::max(max_carve, std::max(0.0f, -sd));
+            }
         }
     }
     out.effective_cap = min_cap;
@@ -2848,6 +2910,24 @@ float SHIELD_WorldSystem::RiverInfluenceFromNoise(float world_x, float world_z) 
     if (band <= 0.0f) {
         return 1.0f;
     }
+    if (m_params.surface_sampling_revision >= kClimateTerrainRevision) {
+        // A band starting at the fold has a single bed. A detached band has two
+        // banks. Fade streams across dry divides to leave connected crossings.
+        const float t = (pv - m_params.river_pv_min) / band;
+        // As the lower bank leaves the fold, widen it continuously from
+        // zero to half the band instead of jumping the bed to the midpoint.
+        const float center = std::min(0.5f, (m_params.river_pv_min + 1.0f) / band);
+        const float course = t < center ? t / center : (1.0f - t) / (1.0f - center);
+        const float wet =
+            m_humidity_generator && m_params.biome_relief_enabled
+                ? m_humidity_generator->GenSingle2D(world_x * m_params.humidity_frequency,
+                                                    world_z * m_params.humidity_frequency,
+                                                    m_seed + 9)
+                : m_erosion_generator->GenSingle2D(world_x * m_params.erosion_frequency,
+                                                   world_z * m_params.erosion_frequency,
+                                                   m_seed + 4);
+        return smoothstep01(course) * smoothstep01((wet + 0.24f) * 4.0f);
+    }
     // Triangular ramp peaking at the band center (channel thalweg).
     const float t = (pv - m_params.river_pv_min) / band; // 0..1 across the band
     const float influence = 1.0f - std::abs(2.0f * t - 1.0f);
@@ -2875,7 +2955,9 @@ MaterialType SHIELD_WorldSystem::SurfaceMaterialForColumn(float world_y,
     // same float-op sequence) but maps each band to the biome palette: the
     // waterline/sand band -> underwater, the surface skin -> top, the shallow
     // subsurface -> filler, the deep interior -> depth.
-    if (world_y < 34.0f && final_height < 36.0f) {
+    if (m_params.surface_sampling_revision >= kClimateTerrainRevision
+            ? final_height <= SEA_LEVEL
+            : world_y < 34.0f && final_height < 36.0f) {
         return static_cast<MaterialType>(palette.underwater);
     }
     const float depth = final_height - world_y;

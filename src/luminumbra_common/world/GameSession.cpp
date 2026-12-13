@@ -16,6 +16,7 @@
 #include "FarWorldAuthorityProducer.h"
 #include "SurfaceWorkBudget.h"
 #include "TerrainCollision.h"
+#include "TerrainSpawn.h"
 #include "entt/entity/fwd.hpp"
 #include "entt/entt.hpp"
 #include "luminumbra/core/Types.h"
@@ -250,12 +251,14 @@ fs::path PresetPathFor(const std::string& root_path, const std::string& world_ty
 }
 
 // Clamp generation params to sane invariants BEFORE building the world system. The preset loader
-// only type-checks; a customized (or hand-edited) preset can still carry octaves=0, negative
-// amplitude, persistence outside (0,1], etc., which are degenerate/UB in the noise backend. This
-// runs on both the create and load paths so headless/server generation is protected too.
+// validates current worlds. Keep legacy save clamping intact since a customized (or hand-edited)
+// preset can still carry octaves=0, negative amplitude, persistence outside (0,1], etc., which are
+// degenerate/UB in the noise backend. This runs on both the create and load paths so
+// headless/server generation is protected too.
 void ClampTerrainParams(TerrainGenParams& p) {
     p.octaves = std::clamp(p.octaves, 1, 12);
-    p.persistence = std::clamp(p.persistence, 0.05f, 1.0f);
+    if (p.surface_sampling_revision < Luminumbra::Systems::kClimateTerrainRevision)
+        p.persistence = std::clamp(p.persistence, 0.05f, 1.0f);
     p.lacunarity = std::max(p.lacunarity, 1.0f);
     p.base_frequency = std::max(p.base_frequency, 1e-5f);
     p.base_amplitude = std::max(p.base_amplitude, 0.0f);
@@ -3449,6 +3452,18 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
 
     if (stop.stop_requested())
         return prepared;
+    // Locate dry ground before creating files or displacing the active session.
+    auto params = preset.params;
+    ClampTerrainParams(params);
+    Systems::SHIELD_WorldSystem sampler(
+        nullptr, nullptr, params, static_cast<int>(metadata.resolvedSeed));
+    const auto ground = World::TerrainSpawn(sampler);
+    if (params.surface_sampling_revision >= Systems::kClimateTerrainRevision &&
+        !World::ViableSpawn(sampler, ground.x, ground.z)) {
+        prepared->error = "No dry walkable spawn within 1024 metres.";
+        return prepared;
+    }
+    metadata.spawnPoint = Vec3(ground.x, ground.y + kSpawnEyeHeight, ground.z);
     prepared->metadata = std::move(metadata);
     prepared->preset = std::move(preset);
     prepared->preset_json = std::move(saved_preset_json);
@@ -3571,13 +3586,7 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // sim.aether_state opted in (explicit OFF -> null -> byte-identical).
     InitializeEnergyFieldState();
 
-    // Calculate appropriate spawn point based on actual terrain height
-    const float spawn_x = 8.0f;
-    const float spawn_z = 8.0f;
-    float terrain_height = m_worldSystem->GetTerrainHeightAt(spawn_x, spawn_z);
-    LUMINUMBRA_CORE_INFO("Initial terrain height sampled at spawn: {}.", terrain_height);
-
-    m_metadata.spawnPoint = Vec3(spawn_x, terrain_height + kSpawnEyeHeight, spawn_z);
+    const float terrain_height = m_metadata.spawnPoint.y - kSpawnEyeHeight;
     m_ambientFieldAnchor = m_metadata.spawnPoint;
     if (m_activeRegionsEnabled)
         m_activeRegionLedger.try_set_local_anchor(m_metadata.spawnPoint);

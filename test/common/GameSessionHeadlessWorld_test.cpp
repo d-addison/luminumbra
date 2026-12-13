@@ -125,6 +125,7 @@
 #include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
+#include "luminumbra_common/world/TerrainSpawn.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 
 namespace fs = std::filesystem;
@@ -1319,7 +1320,7 @@ TEST(GameSessionHeadlessWorldTest, MissingRuntimeDependenciesRefuseCreateReloadA
     // An absent biome table supports legacy classification; a present invalid
     // table and absent/empty structure pools are errors.
     for (const auto& [relative, empty] :
-         {std::pair{fs::path("common/biomes.json"), true},
+         {std::pair{fs::path("common/atlas_biomes.json"), true},
           std::pair{fs::path("common/structures"), false},
           std::pair{fs::path("common/structures"), true},
           std::pair{fs::path("common/structures/cairn/cairn.json"), false},
@@ -1359,10 +1360,29 @@ TEST(GameSessionHeadlessWorldTest, MissingRuntimeDependenciesRefuseCreateReloadA
     jobs.shutdown();
 }
 
+TEST(GameSessionHeadlessWorldTest, RejectsFloodedWorldBeforeReplacingActiveSession) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Dry", "1337", "default"));
+    const auto id = session.GetMetadata().worldId;
+    auto preset = nlohmann::json::parse(ReadClockTestFile(SourcePresetPath()));
+    auto& terrain = preset["generation_params"]["terrain"];
+    terrain["height_offset"] = -128;
+    terrain["hydro"]["enabled"] = false;
+    const auto custom = preset.dump();
+    EXPECT_FALSE(session.CreateWorld("Flooded", "1337", "default", &custom));
+    EXPECT_NE(session.GetWorldOpenError().find("walkable spawn"), std::string::npos);
+    EXPECT_EQ(session.GetMetadata().worldId, id);
+}
+
 TEST(GameSessionHeadlessWorldTest, MissingBiomeTableUsesLegacyFallbackForCreateReloadAndCatalog) {
     const HeadlessRoot assets;
     const HeadlessRoot storage;
-    ASSERT_TRUE(fs::remove(assets.path() / "data/common/biomes.json"));
+    ASSERT_TRUE(fs::remove(assets.path() / "data/common/atlas_biomes.json"));
     JobSystem jobs;
     jobs.startup(1);
     std::string world_id;
@@ -1475,9 +1495,9 @@ TEST(GameSessionHeadlessWorldTest, HeadlessCreateWorldSucceedsWithSimulationAsse
         std::ifstream input(saved_preset);
         ASSERT_TRUE(input);
         const auto resolved = nlohmann::json::parse(input);
-        EXPECT_EQ(resolved.at("schema_rev"), 8);
+        EXPECT_EQ(resolved.at("schema_rev"), 9);
         EXPECT_EQ(resolved.at("generation_params").at("terrain").at("surface_sampling_revision"),
-                  2);
+                  3);
         EXPECT_TRUE(
             resolved.at("generation_params").at("terrain").at("island_mask_enabled").get<bool>());
 
@@ -2665,7 +2685,7 @@ TEST_P(SavedWorldPresetTest, FreshAndTransientRefusalsAndExactCustomReplacement)
     const auto save = session.GetWorldSaveDir();
     EXPECT_EQ(ReadClockTestFile(save / "preset.json"), resolved.dump() + "\n");
     EXPECT_EQ(session.PresetContentHash(), expected.preset_content_hash);
-    EXPECT_EQ(session.GetWorldSystem()->get_params().surface_sampling_revision, 2);
+    EXPECT_EQ(session.GetWorldSystem()->get_params().surface_sampling_revision, 3);
     EXPECT_FLOAT_EQ(session.GetWorldSystem()->get_params().height_offset, 123.0f);
     const auto info = nlohmann::json::parse(ReadClockTestFile(save / "world_info.json"));
     EXPECT_EQ(info.at("presetIdentity"), P::StableChecksum(resolved.dump()));
@@ -2674,7 +2694,7 @@ TEST_P(SavedWorldPresetTest, FreshAndTransientRefusalsAndExactCustomReplacement)
     Configure(reopened);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
     EXPECT_EQ(reopened.PresetContentHash(), expected.preset_content_hash);
-    EXPECT_EQ(reopened.GetWorldSystem()->get_params().surface_sampling_revision, 2);
+    EXPECT_EQ(reopened.GetWorldSystem()->get_params().surface_sampling_revision, 3);
     EXPECT_FLOAT_EQ(reopened.GetWorldSystem()->get_params().height_offset, 123.0f);
 }
 
@@ -5406,7 +5426,10 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionMatchesWorkAndAllResidentOwnersh
     session.SetRootPath(root.root_string());
     session.SetJobSystem(&jobs);
     session.SetActiveRegionsEnabled(true);
-    ASSERT_TRUE(session.CreateWorld("Idle retention", "1337", "default"));
+    // This oracle pins the procedural storm at the original (8,8) anchor.
+    const auto storm_preset = ReadClockTestFile(fs::path(LUMINUMBRA_SOURCE_ROOT) /
+                                                "test/fixtures/worldgen/default-rev8.json");
+    ASSERT_TRUE(session.CreateWorld("Idle retention", "1337", "default", &storm_preset));
     ASSERT_TRUE(session.SaveWorldState());
 
     const RegionKey pending{40, -40}, duplicate{41, -40}, zero_count{42, -40};
@@ -5534,7 +5557,10 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionUsesWorkRegardlessOfStreamedResi
         current->SetJobSystem(&jobs);
         current->SetActiveRegionsEnabled(true);
     }
-    ASSERT_TRUE(session.CreateWorld("Idle retention", "1337", "default"));
+    // This oracle pins the procedural storm at the original (8,8) anchor.
+    const auto storm_preset = ReadClockTestFile(fs::path(LUMINUMBRA_SOURCE_ROOT) /
+                                                "test/fixtures/worldgen/default-rev8.json");
+    ASSERT_TRUE(session.CreateWorld("Idle retention", "1337", "default", &storm_preset));
     ASSERT_TRUE(session.SaveWorldState());
 
     const RegionKey pending{40, -40}, duplicate{41, -40}, zero_count{42, -40};
@@ -10742,6 +10768,13 @@ TEST(GameSessionHeadlessWorldTest, FreshDueRegionCreatesAmbientAuthority) {
     }
 }
 
+Luminumbra::Vec3 ScheduledFieldAnchor(const HeadlessRoot& root) {
+    const auto preset = Luminumbra::world::LoadTerrainPreset(
+        root.path() / "worlds/atlas/presets/default.json", root.path() / "data");
+    const Luminumbra::Systems::SHIELD_WorldSystem sampler(nullptr, nullptr, preset.params, 1337);
+    return Luminumbra::World::TerrainSpawn(sampler);
+}
+
 TEST(GameSessionHeadlessWorldTest, FirstActivationRetainsSavedStormIdentity) {
     const HeadlessRoot root;
     JobSystem jobs;
@@ -10749,7 +10782,7 @@ TEST(GameSessionHeadlessWorldTest, FirstActivationRetainsSavedStormIdentity) {
     constexpr std::uint64_t saved_tick = 468;
     Luminumbra::Systems::WindFieldSystem wind(1337);
     Luminumbra::Systems::WeatherSystem weather(1337);
-    weather.RestoreAtTick(saved_tick, {8, 0, 8}, wind);
+    weather.RestoreAtTick(saved_tick, ScheduledFieldAnchor(root), wind);
     const auto storms = weather.StormCells();
     ASSERT_FALSE(storms.empty());
     const auto frozen = ActiveRegionLedger::region_at(
@@ -10907,7 +10940,7 @@ TEST(GameSessionHeadlessWorldTest, FirstActivationAdvancesDueStormOwnersOnce) {
     jobs.startup(1);
     Luminumbra::Systems::WindFieldSystem wind(1337);
     Luminumbra::Systems::WeatherSystem weather(1337);
-    weather.RestoreAtTick(468, {8, 0, 8}, wind);
+    weather.RestoreAtTick(468, ScheduledFieldAnchor(root), wind);
     const auto storms = weather.StormCells();
     ASSERT_FALSE(storms.empty());
     std::map<RegionKey, RegionState> owners;
@@ -13488,8 +13521,14 @@ void CheckActiveScentContinuation(bool moved_spawn) {
     JobSystem jobs;
     jobs.startup(1);
     GameSession session, reopened;
-    const auto ledger = ScheduledFieldLedger(
-        31, {{kFieldOwner, RegionState::Active}, {{2, 0}, RegionState::Active}});
+    const auto anchor = ScheduledFieldAnchor(root);
+    auto moved = anchor;
+    moved.x += 1024.25f;
+    const auto ledger =
+        ScheduledFieldLedger(31,
+                             {{kFieldOwner, RegionState::Active},
+                              {ActiveRegionLedger::region_at(anchor), RegionState::Active},
+                              {ActiveRegionLedger::region_at(moved), RegionState::Active}});
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
     const auto old_emitter = AddSessionScentParticipant(session, 0, 1);
     TickOnce(session);
@@ -13497,9 +13536,7 @@ void CheckActiveScentContinuation(bool moved_spawn) {
     session.GetRegistry().destroy(old_emitter);
     auto historical = session.GetFieldPages();
     if (moved_spawn) {
-        auto spawn = session.GetMetadata().spawnPoint;
-        spawn.x += 1024.25f;
-        session.SetSpawnPoint(spawn);
+        session.SetSpawnPoint(moved);
     }
     const auto spawn = session.GetMetadata().spawnPoint;
     const auto emitter = AddSessionScentParticipant(session, 0, spawn.x + 1);
@@ -21246,7 +21283,8 @@ TEST(GameSessionHeadlessWorldTest, DefaultSimulationSmokeRefusesAnEntirelyDryPre
     const auto path = root.path() / "worlds/atlas/presets/default.json";
     auto preset = nlohmann::json::parse(ReadClockTestFile(path));
     preset["generation_params"]["terrain"]["island_mask_enabled"] = false;
-    preset["generation_params"]["terrain"]["height_offset"] = 4096.0f;
+    // Keep the dry fixture within the terrain and far-height domains.
+    preset["generation_params"]["terrain"]["height_offset"] = 256.0f;
     preset["generation_params"]["features"]["lakes_enabled"] = false;
     preset["generation_params"]["features"]["rivers_enabled"] = false;
     {

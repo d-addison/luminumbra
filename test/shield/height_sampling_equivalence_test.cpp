@@ -72,94 +72,100 @@ TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBounda
                                       IVec3(7, 0, -9),
                                       IVec3(6, 0, -7),
                                       IVec3(-7, 0, 6)};
-    for (const int seed : {1337, 8675309}) {
-        for (const bool hydro : {false, loaded.params.hydro_enabled}) {
-            SCOPED_TRACE(::testing::Message()
-                         << GetParam() << " seed=" << seed << " hydro=" << hydro);
-            auto params = loaded.params;
-            params.surface_sampling_revision = Luminumbra::Systems::kSurfaceSamplingRevision;
-            params.hydro_enabled = hydro;
-            const SHIELD_WorldSystem world(nullptr, nullptr, params, seed);
-            for (const auto& coords : chunks) {
-                const auto base = coords * IVec3(Luminumbra::CHUNK_SIZE_X,
-                                                 Luminumbra::CHUNK_SIZE_Y,
-                                                 Luminumbra::CHUNK_SIZE_Z);
-                std::array<float,
-                           static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_X + 1) *
-                               static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_Z + 1)>
-                    xs{};
-                auto zs = xs;
-                auto heights = xs;
-                std::size_t index = 0;
-                for (int z = 0; z <= Luminumbra::CHUNK_SIZE_Z; ++z) {
-                    for (int x = 0; x <= Luminumbra::CHUNK_SIZE_X; ++x) {
-                        xs[index] = static_cast<float>(base.x + x);
-                        zs[index] = static_cast<float>(base.z + z);
-                        ++index;
+    for (int revision : {2, 3}) {
+        SCOPED_TRACE(revision);
+        for (const int seed : {1337, 8675309}) {
+            for (const bool hydro : {false, loaded.params.hydro_enabled}) {
+                SCOPED_TRACE(::testing::Message()
+                             << GetParam() << " seed=" << seed << " hydro=" << hydro);
+                auto params = loaded.params;
+                params.surface_sampling_revision = revision;
+                params.hydro_enabled = hydro;
+                const SHIELD_WorldSystem world(nullptr, nullptr, params, seed);
+                for (const auto& coords : chunks) {
+                    const auto base = coords * IVec3(Luminumbra::CHUNK_SIZE_X,
+                                                     Luminumbra::CHUNK_SIZE_Y,
+                                                     Luminumbra::CHUNK_SIZE_Z);
+                    std::array<float,
+                               static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_X + 1) *
+                                   static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_Z + 1)>
+                        xs{};
+                    auto zs = xs;
+                    auto heights = xs;
+                    std::size_t index = 0;
+                    for (int z = 0; z <= Luminumbra::CHUNK_SIZE_Z; ++z) {
+                        for (int x = 0; x <= Luminumbra::CHUNK_SIZE_X; ++x) {
+                            xs[index] = static_cast<float>(base.x + x);
+                            zs[index] = static_cast<float>(base.z + z);
+                            ++index;
+                        }
+                    }
+                    world.ComputeShapedHeightsAtPositions(
+                        xs.data(), zs.data(), xs.size(), heights.data());
+                    for (const int step : {1, 2}) {
+                        Chunk chunk(coords);
+                        world.GenerateChunkData(chunk, step);
+                        ASSERT_EQ(chunk.heightmap_data.size(), heights.size());
+                        for (std::size_t i = 0; i < heights.size(); ++i) {
+                            SCOPED_TRACE(::testing::Message()
+                                         << "x=" << xs[i] << " z=" << zs[i] << " step=" << step);
+                            EXPECT_EQ(Bits(heights[i]), Bits(chunk.heightmap_data[i]));
+                            EXPECT_EQ(Bits(heights[i]),
+                                      Bits(world.GetTerrainHeightAt(xs[i], zs[i])));
+                        }
                     }
                 }
-                world.ComputeShapedHeightsAtPositions(
-                    xs.data(), zs.data(), xs.size(), heights.data());
-                for (const int step : {1, 2}) {
-                    Chunk chunk(coords);
-                    world.GenerateChunkData(chunk, step);
-                    ASSERT_EQ(chunk.heightmap_data.size(), heights.size());
-                    for (std::size_t i = 0; i < heights.size(); ++i) {
-                        SCOPED_TRACE(::testing::Message()
-                                     << "x=" << xs[i] << " z=" << zs[i] << " step=" << step);
-                        EXPECT_EQ(Bits(heights[i]), Bits(chunk.heightmap_data[i]));
-                        EXPECT_EQ(Bits(heights[i]), Bits(world.GetTerrainHeightAt(xs[i], zs[i])));
-                    }
-                }
-            }
 
-            // Fractional samples on both sides of hydro seams; tiny and partial
-            // SIMD batches also prove that callers need no padding of their own.
-            const std::array<float, 17> xs{511.75f,
-                                           512.0f,
-                                           512.25f,
-                                           -512.25f,
-                                           -512.0f,
-                                           -511.75f,
-                                           127.75f,
-                                           128.0f,
-                                           128.25f,
-                                           -128.25f,
-                                           -128.0f,
-                                           -127.75f,
-                                           767.75f,
-                                           768.0f,
-                                           768.25f,
-                                           -768.25f,
-                                           -767.75f};
-            auto zs = xs;
-            std::reverse(zs.begin(), zs.end());
-            auto in_place_xs = xs;
-            world.ComputeShapedHeightsAtPositions(
-                in_place_xs.data(), zs.data(), xs.size(), in_place_xs.data());
-            for (std::size_t i = 0; i < xs.size(); ++i) {
-                EXPECT_EQ(Bits(in_place_xs[i]), Bits(world.GetTerrainHeightAt(xs[i], zs[i])));
-            }
-            for (const std::size_t count : {0u, 1u, 5u, 15u, 16u, 17u}) {
-                std::array<float, 19> heights{};
-                heights.fill(123456.0f);
+                // Fractional samples on both sides of hydro seams; tiny and partial
+                // SIMD batches also prove that callers need no padding of their own.
+                const std::array<float, 17> xs{511.75f,
+                                               512.0f,
+                                               512.25f,
+                                               -512.25f,
+                                               -512.0f,
+                                               -511.75f,
+                                               127.75f,
+                                               128.0f,
+                                               128.25f,
+                                               -128.25f,
+                                               -128.0f,
+                                               -127.75f,
+                                               767.75f,
+                                               768.0f,
+                                               768.25f,
+                                               -768.25f,
+                                               -767.75f};
+                auto zs = xs;
+                std::reverse(zs.begin(), zs.end());
+                auto in_place_xs = xs;
                 world.ComputeShapedHeightsAtPositions(
-                    xs.data(), zs.data(), count, heights.data() + 1);
-                EXPECT_EQ(heights.front(), 123456.0f);
-                EXPECT_EQ(heights[count + 1], 123456.0f);
-                for (std::size_t i = 0; i < count; ++i) {
-                    EXPECT_EQ(Bits(heights[i + 1]), Bits(world.GetTerrainHeightAt(xs[i], zs[i])));
+                    in_place_xs.data(), zs.data(), xs.size(), in_place_xs.data());
+                for (std::size_t i = 0; i < xs.size(); ++i) {
+                    EXPECT_EQ(Bits(in_place_xs[i]), Bits(world.GetTerrainHeightAt(xs[i], zs[i])));
                 }
-            }
-            if (hydro) {
-                auto analytic_params = params;
-                analytic_params.hydro_enabled = false;
-                const SHIELD_WorldSystem analytic(nullptr, nullptr, analytic_params, seed);
-                std::array<float, 17> heights{};
-                world.ComputeShapedHeightsAtPositions(
-                    xs.data(), zs.data(), xs.size(), heights.data(), false);
-                for (std::size_t i = 0; i < heights.size(); ++i) {
-                    EXPECT_EQ(Bits(heights[i]), Bits(analytic.GetTerrainHeightAt(xs[i], zs[i])));
+                for (const std::size_t count : {0u, 1u, 5u, 15u, 16u, 17u}) {
+                    std::array<float, 19> heights{};
+                    heights.fill(123456.0f);
+                    world.ComputeShapedHeightsAtPositions(
+                        xs.data(), zs.data(), count, heights.data() + 1);
+                    EXPECT_EQ(heights.front(), 123456.0f);
+                    EXPECT_EQ(heights[count + 1], 123456.0f);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        EXPECT_EQ(Bits(heights[i + 1]),
+                                  Bits(world.GetTerrainHeightAt(xs[i], zs[i])));
+                    }
+                }
+                if (hydro) {
+                    auto analytic_params = params;
+                    analytic_params.hydro_enabled = false;
+                    const SHIELD_WorldSystem analytic(nullptr, nullptr, analytic_params, seed);
+                    std::array<float, 17> heights{};
+                    world.ComputeShapedHeightsAtPositions(
+                        xs.data(), zs.data(), xs.size(), heights.data(), false);
+                    for (std::size_t i = 0; i < heights.size(); ++i) {
+                        EXPECT_EQ(Bits(heights[i]),
+                                  Bits(analytic.GetTerrainHeightAt(xs[i], zs[i])));
+                    }
                 }
             }
         }
@@ -222,49 +228,53 @@ TEST(HeightSamplingEquivalenceStages, EachPreviouslyMissingStageChangesSampledHe
 TEST(HeightSamplingCompatibility, ErosionRetainsHistoricalSubstrate) {
     const auto loaded = Luminumbra::world::LoadTerrainPreset(PresetPath("caverns"));
     ASSERT_TRUE(loaded.ok);
-    auto analytic_params = loaded.params;
-    analytic_params.hydro_enabled = false;
-    auto substrate_params = analytic_params;
-    substrate_params.biome_relief_enabled = false;
-    substrate_params.cliffs_enabled = false;
-    substrate_params.lakes_enabled = false;
-    substrate_params.surface_breaks_enabled = false;
-    constexpr int seed = 1337;
-    const SHIELD_WorldSystem substrate(nullptr, nullptr, substrate_params, seed);
-    const SHIELD_WorldSystem analytic(nullptr, nullptr, analytic_params, seed);
-
-    // Rebuild the historical region (0,0) independently through public scalar
-    // sampling, then the erosion kernel. This pins the compatibility boundary,
-    // rather than comparing two consumers of the same cached offset.
-    constexpr int region_cells = 64;
-    const int halo = loaded.params.hydro_iterations + 8;
-    const int side = region_cells + 2 * halo;
-    const float cell_size = loaded.params.hydro_cell_size_m;
-    std::vector<float> heights(static_cast<std::size_t>(side) * static_cast<std::size_t>(side));
-    for (int z = 0; z < side; ++z) {
-        for (int x = 0; x < side; ++x) {
-            heights[static_cast<std::size_t>(z) * static_cast<std::size_t>(side) +
-                    static_cast<std::size_t>(x)] =
-                substrate.GetTerrainHeightAt(static_cast<float>(x - halo) * cell_size,
-                                             static_cast<float>(z - halo) * cell_size);
+    for (const int revision : {1, 2, 3}) {
+        SCOPED_TRACE(revision);
+        auto analytic_params = loaded.params;
+        analytic_params.surface_sampling_revision = revision;
+        analytic_params.hydro_enabled = false;
+        auto substrate_params = analytic_params;
+        if (revision < Luminumbra::Systems::kClimateTerrainRevision) {
+            substrate_params.biome_relief_enabled = false;
+            substrate_params.cliffs_enabled = false;
+            substrate_params.lakes_enabled = false;
+            substrate_params.surface_breaks_enabled = false;
         }
-    }
-    const auto& params = loaded.params;
-    const Luminumbra::World::HydroErosionParams erosion{
-        .iterations = params.hydro_iterations,
-        .talus_height = params.hydro_talus_height,
-        .thermal_rate = params.hydro_thermal_rate,
-        .rain_per_sweep = params.hydro_rain_per_sweep,
-        .solubility = params.hydro_solubility,
-        .deposition = params.hydro_deposition,
-        .evaporation = params.hydro_evaporation,
-        .sediment_capacity = params.hydro_sediment_capacity,
-        .max_offset = params.hydro_max_offset};
-    std::vector<float> offsets;
-    Luminumbra::World::BakeHydraulicErosion(heights, region_cells, halo, erosion, offsets);
-    ASSERT_EQ(offsets.size(), static_cast<std::size_t>(region_cells * region_cells));
-    bool nonzero = false;
-    for (const int revision : {1, 2}) {
+        constexpr int seed = 1337;
+        const SHIELD_WorldSystem substrate(nullptr, nullptr, substrate_params, seed);
+        const SHIELD_WorldSystem analytic(nullptr, nullptr, analytic_params, seed);
+
+        // Rebuild the historical region (0,0) independently through public scalar
+        // sampling, then the erosion kernel. This pins the compatibility boundary,
+        // rather than comparing two consumers of the same cached offset.
+        constexpr int region_cells = 64;
+        const int halo = loaded.params.hydro_iterations + 8;
+        const int side = region_cells + 2 * halo;
+        const float cell_size = loaded.params.hydro_cell_size_m;
+        std::vector<float> heights(static_cast<std::size_t>(side) * static_cast<std::size_t>(side));
+        for (int z = 0; z < side; ++z) {
+            for (int x = 0; x < side; ++x) {
+                heights[static_cast<std::size_t>(z) * static_cast<std::size_t>(side) +
+                        static_cast<std::size_t>(x)] =
+                    substrate.GetTerrainHeightAt(static_cast<float>(x - halo) * cell_size,
+                                                 static_cast<float>(z - halo) * cell_size);
+            }
+        }
+        const auto& params = loaded.params;
+        const Luminumbra::World::HydroErosionParams erosion{
+            .iterations = params.hydro_iterations,
+            .talus_height = params.hydro_talus_height,
+            .thermal_rate = params.hydro_thermal_rate,
+            .rain_per_sweep = params.hydro_rain_per_sweep,
+            .solubility = params.hydro_solubility,
+            .deposition = params.hydro_deposition,
+            .evaporation = params.hydro_evaporation,
+            .sediment_capacity = params.hydro_sediment_capacity,
+            .max_offset = params.hydro_max_offset};
+        std::vector<float> offsets;
+        Luminumbra::World::BakeHydraulicErosion(heights, region_cells, halo, erosion, offsets);
+        ASSERT_EQ(offsets.size(), static_cast<std::size_t>(region_cells * region_cells));
+        bool nonzero = false;
         auto world_params = params;
         world_params.surface_sampling_revision = revision;
         const SHIELD_WorldSystem world(nullptr, nullptr, world_params, seed);
@@ -280,14 +290,14 @@ TEST(HeightSamplingCompatibility, ErosionRetainsHistoricalSubstrate) {
                           Bits(analytic.GetTerrainHeightAt(wx, wz) + offset));
             }
         }
-    }
     EXPECT_TRUE(nonzero);
+    }
 }
 
 TEST(HeightSamplingReset, ParametersAndSeedsMatchFreshInstances) {
     const auto loaded = Luminumbra::world::LoadTerrainPreset(PresetPath("default"));
     ASSERT_TRUE(loaded.ok);
-    for (const int revision : {1, 2}) {
+    for (const int revision : {1, 2, 3}) {
         for (const bool change_seed : {false, true}) {
             SCOPED_TRACE(::testing::Message() << revision << " seed=" << change_seed);
             auto params = loaded.params;

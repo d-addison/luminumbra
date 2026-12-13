@@ -79,8 +79,11 @@ public:
             "luminumbra_water_determinism_test_");
         const fs::path src(LUMINUMBRA_SOURCE_ROOT);
         fs::create_directories(root_ / "worlds" / "atlas" / "presets");
-        fs::copy_file(src / "worlds" / "atlas" / "presets" / "default.json",
-                      root_ / "worlds" / "atlas" / "presets" / "default.json");
+        // The flow-scaling scenario also depends on the original river and climate inputs.
+        const auto preset_path = historical_physics_scenario
+                                     ? src / "test/fixtures/worldgen/default-rev8.json"
+                                     : src / "worlds/atlas/presets/default.json";
+        fs::copy_file(preset_path, root_ / "worlds/atlas/presets/default.json");
         if (historical_physics_scenario) {
             const auto path = root_ / "worlds" / "atlas" / "presets" / "default.json";
             std::ifstream input(path);

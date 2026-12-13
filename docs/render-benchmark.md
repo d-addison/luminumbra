@@ -305,9 +305,9 @@ tick_rate 30
 speed_mps 8
 seed 424242
 preset default
-preset_revision 8
-preset_identity 56ffbe1771cddfa6
-content_identity 7583622726659997707
+preset_revision 9
+preset_identity 94470a731111cfd6
+content_identity 16529643185356425388
 expected_ticks 1800
 cold_cache true
 points 3
@@ -956,9 +956,9 @@ wall timing has no cap wait because measurement always runs uncapped.
 
 Spatial parity, upscale seam and terrain AOV captures
 explicitly disable TAAU and record zero jitter; normal-default captures retain the
-temporal path. Validators accept preset revisions 6, 7 and 8. The shipping hills traversal
-now declares revision 8 and sampling revision 2. Its preset identity was regenerated
-with the canonical checksum oracle; the terrain content identity is unchanged.
+temporal path. Validators accept preset revisions 6 through 9. The shipping hills traversal
+now declares revision 9 and sampling revision 3. Its preset identity comes from
+the checksum oracle and its terrain content identity from the native headless report.
 See the provenance beside `surface-flight.traversal`.
 
 ## Continuous CPU attribution (issue #387)

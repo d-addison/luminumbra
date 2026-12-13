@@ -249,7 +249,7 @@ def validate_matrix(matrix):
                       'seed', 'inputs', 'script', 'script_sha256', 'pose', 'recipe', 'blocked_by'), 'world')
         if world['preset'] != {'cave-dense': 'cave_dense', 'edited': 'default'}.get(world['id'], world['id']):
             raise ValueError('world preset differs')
-        if type(world['preset_revision']) is not int or world['preset_revision'] != 8:
+        if type(world['preset_revision']) is not int or world['preset_revision'] != 9:
             raise ValueError('world preset revision differs')
         render_contract.integer(world['seed'], 'seed', 0, 2**32 - 1)
         for key, pattern in (('preset_identity', '[0-9a-f]{16}'),
@@ -268,7 +268,7 @@ def validate_matrix(matrix):
         inputs = world['inputs']
         if not isinstance(inputs, dict) or not 1 <= len(inputs) <= 32:
             raise ValueError('missing or excessive fixture inputs')
-        required = {'worlds/atlas/presets/' + world['preset'] + '.json', 'data/common/biomes.json'}
+        required = {'worlds/atlas/presets/' + world['preset'] + '.json', 'data/common/atlas_biomes.json'}
         if not required.issubset(inputs):
             raise ValueError('fixture must pin preset and referenced biome data')
         for path, identity in inputs.items():

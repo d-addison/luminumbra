@@ -98,7 +98,7 @@ TEST(TerrainPresetLoaderTest, WrongTypedOptionalFieldsReturnLoadErrors) {
 TEST(TerrainPresetLoaderTest, LoadsShippedDefaultPreset) {
     const TerrainPresetLoadResult result = LoadTerrainPreset(PresetDir() / "default.json");
     ASSERT_TRUE(result.ok) << (result.errors.empty() ? "" : result.errors.front());
-    EXPECT_EQ(result.params.surface_sampling_revision, 2);
+    EXPECT_EQ(result.params.surface_sampling_revision, 3);
 
     // DELIBERATE preset bump: default.json was
     // recalibrated against real-world DEM statistics (foothills class) and
@@ -187,8 +187,8 @@ TEST(TerrainPresetLoaderTest, EffectivePresetResolvesSelectorBeforeIdentityAndCo
     const auto current = ResolveEffectivePreset(original, TerrainPresetUse::NewWorld);
     EXPECT_FALSE(
         historical.at("generation_params").at("terrain").contains("surface_sampling_revision"));
-    EXPECT_EQ(current.at("generation_params").at("terrain").at("surface_sampling_revision"), 2);
-    EXPECT_EQ(current.at("schema_rev"), 8);
+    EXPECT_EQ(current.at("generation_params").at("terrain").at("surface_sampling_revision"), 3);
+    EXPECT_EQ(current.at("schema_rev"), 9);
     // Simulate the enforced upper bound of the older preset reader. The saved
     // contract must be refused there, rather than accepted with unknown-key warnings.
     constexpr int historical_reader_max = 7;
@@ -218,7 +218,7 @@ TEST(TerrainPresetLoaderTest, EffectivePresetResolvesSelectorBeforeIdentityAndCo
                   loaded.preset_content_hash);
     }
     EXPECT_NE(hashes[0], hashes[1]);
-    for (const auto& schema : {nlohmann::json(5), nlohmann::json(9), nlohmann::json("8")}) {
+    for (const auto& schema : {nlohmann::json(5), nlohmann::json(10), nlohmann::json("8")}) {
         auto invalid = current;
         invalid["schema_rev"] = schema;
         const auto resolved = ResolveEffectivePreset(invalid, TerrainPresetUse::NewWorld);
@@ -292,6 +292,8 @@ TEST(TerrainPresetLoaderTest, SnapshotReaderSuppliesEveryDependencyAndRefusesPar
     const auto root = temp.Path().parent_path();
     Luminumbra::TestSupport::CopyWorldgenTestData(LUMINUMBRA_SOURCE_ROOT, root);
     const auto data_root = root / "data";
+    // This revision-seven fixture reads only the historical table.
+    fs::remove(data_root / "common/atlas_biomes.json");
     const auto species = data_root / "common/creatures/species/fixture.json";
     fs::create_directories(species.parent_path());
     {
@@ -1003,7 +1005,7 @@ TEST(TerrainPresetLoaderTest, MountainsOptsIntoBiomesAndRivers) {
 
     ASSERT_TRUE(result.extras.biomes.present);
     EXPECT_TRUE(result.extras.biomes.enabled);
-    EXPECT_EQ(result.extras.biomes.table, "common/biomes.json");
+    EXPECT_EQ(result.extras.biomes.table, "common/atlas_biomes.json");
     EXPECT_TRUE(result.params.biomes_enabled);
     EXPECT_FALSE(result.params.biome_table_path.empty());
 
@@ -1040,7 +1042,7 @@ TEST(TerrainPresetLoaderTest, BandLimitedMountainsPreservesResolvedContent) {
     EXPECT_EQ(current, preset);
     const auto saved = nlohmann::json::parse(CanonicalResolvedTerrainPresetJson(current));
     EXPECT_EQ(saved, preset);
-    EXPECT_EQ(TerrainPresetContentHash(saved), "957792f21f80de77");
+    EXPECT_EQ(TerrainPresetContentHash(saved), "0f39947f28602a1f");
 
     const auto loaded = LoadTerrainPreset(PresetDir() / "mountains_band_limited.json");
     ASSERT_TRUE(loaded.ok);
@@ -1053,7 +1055,7 @@ TEST(TerrainPresetLoaderTest, BandLimitedMountainsPreservesResolvedContent) {
     const auto original = LoadTerrainPreset(PresetDir() / "mountains.json");
     ASSERT_TRUE(original.ok);
     EXPECT_NE(loaded.preset_content_hash, original.preset_content_hash);
-    EXPECT_EQ(loaded.params.surface_sampling_revision, 2);
+    EXPECT_EQ(loaded.params.surface_sampling_revision, 3);
     EXPECT_EQ(loaded.params.octaves, 4);
     EXPECT_FLOAT_EQ(loaded.params.base_amplitude, 66.6666667f);
     const std::vector<std::array<float, 2>> continental{
@@ -1083,7 +1085,7 @@ TEST(TerrainPresetLoaderTest, AllShippedPresetsLoadWithoutErrorsOrWarnings) {
                              "cave_dense"}) {
         std::ifstream input(PresetDir() / (std::string(name) + ".json"));
         ASSERT_TRUE(input.good()) << name;
-        EXPECT_EQ(nlohmann::json::parse(input).at("schema_rev"), 8) << name;
+        EXPECT_EQ(nlohmann::json::parse(input).at("schema_rev"), 9) << name;
         const TerrainPresetLoadResult result =
             LoadTerrainPreset(PresetDir() / (std::string(name) + ".json"));
         EXPECT_TRUE(result.ok) << name;
@@ -1397,7 +1399,7 @@ TEST(TerrainPresetLoaderTest, PreservesContentSwitchesAndOptionalErosionAndBiome
         ASSERT_TRUE(result.ok);
         const bool enabled = std::string(name) == "temperate_forest";
         EXPECT_EQ(result.params.hydro_enabled, enabled) << name;
-        EXPECT_EQ(result.params.biomes_enabled, enabled) << name;
+        EXPECT_TRUE(result.params.biomes_enabled) << name;
     }
     const auto archipelago = LoadTerrainPreset(PresetDir() / "archipelago.json");
     ASSERT_TRUE(archipelago.ok);
