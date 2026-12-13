@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "selection": "267865babfb9c43b485014d2411d7a3d9b8d1131c09ea6f30a17415fc0825fb8",
-  "reason": "This is the v0.3.3 integration batch: dozens of merged PRs touching shared client headers, so the selection covers 788 compiler-unit pairs. A full local run over this exact selection against devel, with no pair limit and a longer budget, found three new diagnostics (FarVolumeUpload.cpp and RenderView.cpp). This change fixes them, and a shrink-only run over the same selection dropped the entries the batch fixed. Both files then rechecked clean with --tu. Remove this file once the batch has landed."
+  "selection": "9f4e9c1a329eb3b791a182db4bab57b4a8bcfa75048e9d5dc2f15cff6933e658",
+  "reason": "This is the v0.3.3 integration batch: dozens of merged PRs touching shared client headers, so CI selects 790 compiler-unit pairs. A full local run against devel, with no pair limit and a longer budget, analyzed 788 of them (the local compile databases lack two CI-only units) and found three new diagnostics in FarVolumeUpload.cpp and RenderView.cpp. This change fixes them, a shrink-only run over the same selection dropped the entries the batch fixed, and both files rechecked clean with --tu. Remove this file once the batch has landed."
 }
