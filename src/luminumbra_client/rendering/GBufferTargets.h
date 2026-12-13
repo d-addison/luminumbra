@@ -4,6 +4,7 @@
 #include "GBuffer.h"
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -52,6 +53,12 @@ public:
     bool attach_forward(std::uint32_t framebuffer,
                         std::uint32_t color_texture,
                         const DiagnosticExtent& extent);
+    // Upper bound on diagnostic programs one capture compiles. A fully populated frame needs
+    // one program per producer: four deferred geometry programs (chunk, instanced static,
+    // skinned, impostor refusal), authored statics, plant procgen, ground decals, the weather
+    // overlay, particles, glass, waterfall and water. The rest is headroom for new producers;
+    // a test counts the producer call sites against this bound.
+    static constexpr std::size_t kMaxVariants = 16;
     // zero_ids preserves an uninstrumented fragment's discard/depth behaviour,
     // but writes zero for every surviving fragment. Variant failures refuse display.
     Shader* variant(Shader* shader,
@@ -100,7 +107,7 @@ private:
             std::unique_ptr<Shader> shader;
             int identity;
         };
-        // Deferred and contributor variants share the six-program capture budget.
+        // Deferred and contributor variants share the kMaxVariants program budget.
         std::vector<Variant> variants;
         std::string_view failure;
     };

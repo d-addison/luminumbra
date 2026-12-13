@@ -101,8 +101,8 @@ RenderView RenderView::Validate(const RenderViewDescription& description) {
     result.m_projection = Packed(gpu_projection);
     result.m_inverse_view = Packed(inverse_view);
     result.m_view_projection = Packed(view_projection);
-    for (int axis = 0; axis < 3; ++axis)
-        result.m_eye[axis] = inverse_view[3][axis];
+    for (std::size_t axis = 0; axis < result.m_eye.size(); ++axis)
+        result.m_eye[axis] = inverse_view[3][static_cast<glm::length_t>(axis)];
 
     const auto row = [&](int r) {
         return glm::vec4(view_projection[0][r],
@@ -120,9 +120,10 @@ RenderView RenderView::Validate(const RenderViewDescription& description) {
         const float length = glm::length(glm::vec3(planes[i]));
         Require(std::isfinite(length) && length > 0, "Degenerate render culling plane");
         const glm::vec4 normalized = planes[i] / length;
-        for (int axis = 0; axis < 4; ++axis) {
-            Require(std::isfinite(normalized[axis]), "Nonfinite render culling plane");
-            result.m_planes[i][axis] = normalized[axis];
+        for (std::size_t axis = 0; axis < result.m_planes[i].size(); ++axis) {
+            const float component = normalized[static_cast<glm::length_t>(axis)];
+            Require(std::isfinite(component), "Nonfinite render culling plane");
+            result.m_planes[i][axis] = component;
         }
     }
     return result;

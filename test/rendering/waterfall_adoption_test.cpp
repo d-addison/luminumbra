@@ -357,6 +357,117 @@ TEST(WaterfallLatticeStep, FractionalStepsDoNotSurveyBeyondTheWindow) {
     }
 }
 
+// Crest coordinates come straight from the lattice, so every crest must sit on a multiple
+// of the effective step measured from the window corner.
+void ExpectCrestsOnLattice(const std::vector<Luminumbra::World::WaterfallSite>& sites,
+                           int half,
+                           float step) {
+    for (const auto& site : sites) {
+        for (const float coordinate : {site.crest.x, site.crest.z}) {
+            const double index = (static_cast<double>(coordinate) + half) / step;
+            EXPECT_NEAR(index, std::round(index), 1.0e-3)
+                << "crest " << coordinate << " off the " << step << " m lattice";
+        }
+    }
+}
+
+TEST(WaterfallLatticeStep, FractionalStepsSurveyExactlyTheRequestedLattice) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    struct Case {
+        float step;
+        int side;
+    };
+    // side = floor(128 / step) + 1 over the 64 m half extent.
+    for (const Case c : {Case{1.5f, 86}, Case{2.5f, 52}, Case{3.5f, 37}}) {
+        SCOPED_TRACE(c.step);
+        WaterfallDetectParams params;
+        params.half_extent = 64;
+        params.lattice_step = c.step;
+        Luminumbra::World::WaterfallSurveyStats stats;
+        const auto sites = DetectWaterfalls(world, params, &stats);
+        EXPECT_FLOAT_EQ(stats.lattice.step, c.step);
+        EXPECT_EQ(stats.lattice.side, c.side);
+        EXPECT_EQ(stats.river_samples, static_cast<std::int64_t>(c.side) * c.side);
+        ASSERT_FALSE(sites.empty());
+        ExpectCrestsOnLattice(sites, 64, c.step);
+    }
+}
+
+TEST(WaterfallLatticeStep, SubOneStepsSurveyExactlyTheRequestedLattice) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    struct Case {
+        float step;
+        int side;
+    };
+    for (const Case c : {Case{0.5f, 257}, Case{0.75f, 171}}) {
+        SCOPED_TRACE(c.step);
+        WaterfallDetectParams params;
+        params.half_extent = 64;
+        params.lattice_step = c.step;
+        Luminumbra::World::WaterfallSurveyStats stats;
+        const auto sites = DetectWaterfalls(world, params, &stats);
+        EXPECT_FLOAT_EQ(stats.lattice.step, c.step);
+        EXPECT_EQ(stats.lattice.side, c.side);
+        EXPECT_EQ(stats.river_samples, static_cast<std::int64_t>(c.side) * c.side);
+        ExpectCrestsOnLattice(sites, 64, c.step);
+    }
+}
+
+TEST(WaterfallLatticeStep, DegenerateStepsAreValidatedByTheDetector) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    constexpr float kDefaultStep = Luminumbra::World::WaterfallDetectParams{}.lattice_step;
+    constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    struct Case {
+        float requested;
+        float effective;
+        int side;
+    };
+    // A 16 m window: 0.5 m needs 33 samples per axis, 4 m needs 5.
+    for (const Case c : {Case{0.0f, 0.5f, 33},
+                         Case{-0.0f, 0.5f, 33},
+                         Case{-2.0f, 0.5f, 33},
+                         Case{0.1f, 0.5f, 33},
+                         Case{kNaN, kDefaultStep, 5},
+                         Case{kInf, kDefaultStep, 5},
+                         Case{-kInf, kDefaultStep, 5}}) {
+        SCOPED_TRACE(c.requested);
+        WaterfallDetectParams params;
+        params.half_extent = 8;
+        params.lattice_step = c.requested;
+        Luminumbra::World::WaterfallSurveyStats stats;
+        (void)DetectWaterfalls(world, params, &stats);
+        EXPECT_FLOAT_EQ(stats.lattice.step, c.effective);
+        EXPECT_EQ(stats.lattice.side, c.side);
+        EXPECT_EQ(stats.river_samples, static_cast<std::int64_t>(c.side) * c.side);
+    }
+}
+
+TEST(WaterfallLatticeStep, IntegralDefaultSurveyOfTheSeedCensusWorldIsUnchanged) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Systems::TerrainGenParams{}, 424242);
+    const WaterfallDetectParams defaults;
+    ASSERT_FLOAT_EQ(defaults.lattice_step, 4.0f);
+    ASSERT_EQ(defaults.half_extent, 768);
+    Luminumbra::World::WaterfallSurveyStats stats;
+    const auto sites = DetectWaterfalls(world, defaults, &stats);
+    EXPECT_FLOAT_EQ(stats.lattice.step, 4.0f);
+    EXPECT_EQ(stats.lattice.side, 385);
+    EXPECT_EQ(stats.river_samples, 385 * 385);
+    ExpectCrestsOnLattice(sites, 768, 4.0f);
+    // Measured on the unmodified integral-step arithmetic; any change to the survey of the
+    // shipped defaults changes this list.
+    EXPECT_EQ(sites.size(), 303u);
+    EXPECT_EQ(HashWaterfallSites(sites), 14497064988100410296ull);
+}
+
 // The survey reads only generated noise (terrain height, river and lake surfaces), so a
 // terraform edit advances the water epoch and re-keys the render cache without changing
 // the site set. The simulation's crest-column cache is therefore correct to stay keyed on

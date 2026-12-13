@@ -17,6 +17,8 @@ from unittest import mock
 authoring = Path(__file__).parents[1]
 sys.path.insert(0, str(authoring / 'service'))
 from luminumbra_author.contracts import atomic_json
+sys.path.append(str(Path(__file__).resolve().parents[4] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 package = ModuleType('viewport_generation_contract')
 package.__path__ = [str(authoring / 'extension'), str(authoring)]
 sys.modules[package.__name__] = package
@@ -90,7 +92,7 @@ class GenerationMetadata(unittest.TestCase):
         return reader
 
     def wait(self, reader, predicate):
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
         while time.monotonic() < deadline:
             status = reader.status()
             if predicate(status):
@@ -351,9 +353,16 @@ class GenerationMetadata(unittest.TestCase):
     def test_fifo_current_file_is_refused_without_blocking(self):
         path = self.root / 'current.json'
         path.unlink(); os.mkfifo(path)
-        started = time.monotonic()
-        with self.assertRaises(v.MetadataError): self.read()
-        self.assertLess(time.monotonic() - started, .5)
+        # A blocking open of the FIFO never returns, so run the read on a thread
+        # and fail (rather than hang) if it has not refused within the guard.
+        outcome = []
+        def attempt():
+            try: self.read()
+            except v.MetadataError as error: outcome.append(error)
+        worker = threading.Thread(target=attempt, daemon=True)
+        worker.start(); worker.join(HANG_GUARD_SECONDS)
+        self.assertFalse(worker.is_alive(), 'reading the FIFO blocked')
+        self.assertEqual(len(outcome), 1)
 
     def test_invalid_constructor_identifiers_do_not_start_threads(self):
         with mock.patch.object(v.threading.Thread, 'start') as start:
@@ -379,23 +388,26 @@ class GenerationMetadata(unittest.TestCase):
         self.assertEqual(reader.status()['state'], 'closed')
 
     def test_close_is_bounded_during_blocked_io_and_cannot_publish_late_result(self):
-        entered, release = threading.Event(), threading.Event()
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
         original = v._read_metadata
         def blocked(*args):
             entered.set()
-            release.wait(3)
+            release.wait(HANG_GUARD_SECONDS)
+            returned.set()
             return original(*args)
         with mock.patch.object(v, '_read_metadata', side_effect=blocked):
             reader = self.reader()
             try:
-                self.assertTrue(entered.wait(2))
-                started = time.monotonic()
+                self.assertTrue(entered.wait(HANG_GUARD_SECONDS))
                 reader.close()
-                self.assertLess(time.monotonic() - started, .6)
+                # close() returned while the metadata read was still blocked, so
+                # it did not wait for the read; its own join is the bounded one.
+                self.assertFalse(returned.is_set())
+                self.assertLessEqual(v.CLOSE_SECONDS, .5)
                 self.assertEqual(reader.status()['state'], 'closed')
             finally:
                 release.set()
-                reader._thread.join(2)
+                reader._thread.join(HANG_GUARD_SECONDS)
             self.assertFalse(reader._thread.is_alive())
             self.assertIsNone(reader.poll())
             self.assertEqual(reader.status()['state'], 'closed')

@@ -11,10 +11,12 @@ import runpy
 import subprocess
 import sys
 import tempfile
-import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, MagicMock, patch
+
+if sys.version_info >= (3, 11):  # tomllib is absent on the Python 3.10 floor
+    import tomllib
 
 from common import atomic_json, canonical, digest, parse_json, read_json
 from compare_exports import compare
@@ -183,6 +185,7 @@ class Contracts(unittest.TestCase):
                 self.assertEqual(repos.new.call_count, int(version == (5, 2, 4)))
                 bpy.ops.extensions.package_install_files.assert_not_called()
 
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib needs Python 3.11")
     def test_blender_manifest_exact_profile(self):
         manifest = Path(__file__).parent / "extension/blender_manifest.toml"
         value = tomllib.loads(manifest.read_text(encoding="utf-8"))

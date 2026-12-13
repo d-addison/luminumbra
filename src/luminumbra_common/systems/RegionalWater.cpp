@@ -1090,7 +1090,8 @@ void Transaction::FinishInterior(ChunkID id) {
 }
 
 void Transaction::Publish(SHIELD_WorldSystem* shield,
-                          std::unordered_set<ChunkID>* mesh_invalidations) {
+                          std::unordered_set<ChunkID>* mesh_invalidations,
+                          std::span<const world::RegionWork> pending_work) {
     // At most one addition per captured participant (<= kMaxResidents). Never copy
     // the pending work set: it can contain unrelated residents from earlier ticks.
     std::vector<ChunkID> added_invalidations;
@@ -1127,7 +1128,7 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
             authority.emplace(shield->prepare_water_authority_publication(changed));
         }
         // Recheck ledger admission before preparing mesh additions and committing water.
-        if (!m_ledger->prepare_water_patch(m_patches, m_debts)) {
+        if (!m_ledger->prepare_water_patch(m_patches, m_debts, pending_work)) {
             Refuse();
         }
         if (mesh_invalidations) {
@@ -1475,11 +1476,16 @@ void WaterSystem::ExecuteRegionalPlan(const RegionalWater::Plan& plan,
     completed.reserve(completed.size() + contributions.size());
     static_assert(std::is_nothrow_copy_constructible_v<world::RegionWork>);
     static_assert(std::is_nothrow_swappable_v<RegionalWork>);
-    stage.Publish(m_shield_system, &m_mesh_invalidations);
-    // Every allocation/refusal precedes this tail; the append has reserved capacity.
+    const auto original_size = completed.size();
     for (const auto& [owner, work] : contributions) {
         static_cast<void>(owner);
         completed.push_back(work);
+    }
+    try {
+        stage.Publish(m_shield_system, &m_mesh_invalidations, completed);
+    } catch (...) {
+        completed.resize(original_size);
+        throw;
     }
     m_debug_source_injected_mm += injected;
     m_debug_sources_seen += static_cast<std::int64_t>(source_count);

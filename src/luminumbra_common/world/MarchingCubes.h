@@ -20,6 +20,14 @@ struct FarLodRegionSdfAssembly;
 } // namespace Luminumbra::World
 
 namespace Luminumbra::World::MarchingCubes {
+// Revision of the terrain mesher's output. Saved worlds record the revision that built
+// the terrain meshes persisted with them; a world saved by an older mesher drops those
+// meshes on load and rebuilds them. Bump it whenever a mesher change alters the geometry
+// or winding that PolygoniseTerrain emits for the same samples. Revision 1 covers the winding
+// fix and the chunk-boundary surface precheck fix; saves that predate the field read as 0.
+// Water meshes come from GenerateWaterMesh, a separate generator, and are not versioned.
+inline constexpr std::uint32_t kTerrainMesherRevision = 1;
+
 // Water cells just outside a square water grid, captured from the adjacent
 // columns so chunks on either side of a border share one corner height. Layout:
 // the west column (x = -1), east column (x = resolution), north row (z = -1),

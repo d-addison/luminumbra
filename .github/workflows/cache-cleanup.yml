@@ -69,6 +69,9 @@ jobs:
                   trigger_sha and cache['key'].endswith('-' + trigger_sha)) or any(
                   cache['key'].endswith('-' + sha) for sha in active_shas if sha)
 
+          def is_pull_request(cache):
+              return cache['ref'].startswith('refs/pull/')
+
           def is_recent(cache, now):
               # Creation time only: every pull-request restore refreshes access
               # time through the lane prefix, which kept every generation recent.
@@ -94,7 +97,9 @@ jobs:
               newest = {}
               for cache in caches:
                   group = retention_group(cache)
-                  if group is not None:
+                  # Pull request caches only serve that pull request's reruns; they
+                  # are kept while recent or while a run of their SHA is active.
+                  if group is not None and not is_pull_request(cache):
                       newest.setdefault(group, cache['id'])
               protected_ids = set(newest.values())
               # Delayed cleanup must preserve its triggering SHA, live heads and
@@ -112,6 +117,9 @@ jobs:
               obsolete = []
               for cache in caches:
                   if cache['id'] in protected_ids:
+                      continue
+                  if is_pull_request(cache):
+                      obsolete.append(cache['id'])
                       continue
                   group = retention_group(cache)
                   duplicate = group is not None and group in retained

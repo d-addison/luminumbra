@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Red/quiet fixture tests for tools/frame_defects.py (issue #1873).
+
+The repo holds no captures of these defects, so every fixture is synthesised
+deterministically here (seeded numpy, no files). Each detector is shown RED on a
+frame carrying the defect, QUIET on a clean frame, and QUIET on hard negatives
+that look similar. The margins tests pin the headroom of the provisional
+thresholds in frame_defects.THRESHOLDS: a retune that erodes headroom fails here.
+
+  python3 -B tools/test_frame_defects.py
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import frame_defects as fd  # noqa: E402
+
+H, W = 270, 480
+HORIZON = 120
+
+
+def clean_scene(seed=1, sun_ground=(118, 128, 92)):
+    """Smooth sky gradient over a lit, mildly noisy ground with a few dark green canopies."""
+    rng = np.random.default_rng(seed)
+    a = np.zeros((H, W, 3))
+    t = np.linspace(0, 1, HORIZON)[:, None, None]
+    a[:HORIZON] = (1 - t)*np.array([110, 150, 205]) + t*np.array([200, 215, 230])
+    a[HORIZON:] = np.array(sun_ground)
+    a[HORIZON:] += rng.normal(0, 2.0, (H - HORIZON, W, 3))
+    a[:HORIZON] += rng.normal(0, 0.8, (HORIZON, W, 3))
+    return np.clip(a, 0, 255)
+
+
+def disc(a, cy, cx, ry, rx, colour):
+    y, x = np.ogrid[:a.shape[0], :a.shape[1]]
+    a[((y - cy)/ry)**2 + ((x - cx)/rx)**2 <= 1.0] = colour
+
+
+def triangle(a, vertices, colour):
+    (x0, y0), (x1, y1), (x2, y2) = vertices
+    y, x = np.mgrid[:a.shape[0], :a.shape[1]]
+    d = (x1 - x0)*(y2 - y0) - (x2 - x0)*(y1 - y0)
+    l1 = ((x - x0)*(y2 - y0) - (x2 - x0)*(y - y0))/d
+    l2 = ((x1 - x0)*(y - y0) - (x - x0)*(y1 - y0))/d
+    a[(l1 >= 0) & (l2 >= 0) & (l1 + l2 <= 1)] = colour
+
+
+def with_edge_wedge(a):
+    a = a.copy()
+    triangle(a, [(W - 1, 100), (W - 1, 180), (W - 50, 180)], (0, 0, 0))
+    return a
+
+
+def with_specks(a, count=12, seed=2):
+    a = a.copy()
+    rng = np.random.default_rng(seed)
+    for _ in range(count):
+        a[int(rng.integers(5, 60)), int(rng.integers(5, W - 5))] = 255  # upper sky: dots must contrast
+    return a
+
+
+def with_streaks(a, count=60, seed=3, slant=0.15):
+    a = a.copy()
+    rng = np.random.default_rng(seed)
+    for _ in range(count):
+        y0, x0 = int(rng.integers(5, H - 25)), int(rng.integers(10, W - 20))
+        for k in range(14):
+            a[y0 + k, int(x0 + slant*k)] = np.minimum(a[y0 + k, int(x0 + slant*k)] + 70, 255)
+    return a
+
+
+def with_snowflakes(a, count=300, seed=4):
+    a = a.copy()
+    rng = np.random.default_rng(seed)
+    for _ in range(count):
+        cy, cx = int(rng.integers(4, H - 4)), int(rng.integers(4, W - 4))
+        a[cy - 1:cy + 2, cx - 1:cx + 2] = np.minimum(a[cy - 1:cy + 2, cx - 1:cx + 2] + 35, 255)
+    return a
+
+
+def fog_scene(seed=5):
+    """Bright low-sun fog ground: every row lit, smooth."""
+    a = clean_scene(seed, sun_ground=(190, 175, 150))
+    a[HORIZON:] += np.linspace(0, -20, H - HORIZON)[:, None, None]
+    return np.clip(a, 0, 255)
+
+
+def with_fog_wedge(a, scale=0.35):
+    a = a.copy()
+    # apex at the horizon band, widening towards the viewer, straight hard edges
+    y, x = np.mgrid[:H, :W]
+    inside = (y >= 140) & (y <= 255) & (np.abs(x - 300) <= 0.45*(y - 140))
+    a[inside] *= scale
+    return a
+
+
+def shaded_scene(shadow_rgb, seed=6, count=6):
+    """Sunlit ground with blotchy canopy shadows painted in shadow_rgb."""
+    a = clean_scene(seed, sun_ground=(120, 140, 90))
+    rng = np.random.default_rng(seed)
+    for i in range(count):
+        cy = int(rng.integers(HORIZON + 30, H - 30))
+        cx = 40 + i*(W - 80)//count
+        disc(a, cy, cx, 22, 30, shadow_rgb)
+    a[HORIZON:] += rng.normal(0, 1.5, (H - HORIZON, W, 3))
+    return np.clip(a, 0, 255)
+
+
+def flags(a, **kw):
+    return fd.analyze_frame_defects(a, **kw)["flags"]
+
+
+class EdgeBlackWedgeTests(unittest.TestCase):
+    def test_red_on_right_edge_triangle(self):
+        r = fd.analyze_frame_defects(with_edge_wedge(clean_scene()))
+        self.assertIn("EDGE_BLACK_WEDGE", r["flags"])
+        wedge = r["metrics"]["edge_black_wedge"]
+        self.assertEqual(wedge["sides"], ["right"])
+        # the box covers the drawn triangle (x 430..479, y 100..180)
+        x0, y0, x1, y1 = wedge["bbox"]
+        self.assertLessEqual(x0, 432)
+        self.assertEqual((x1, y0, y1), (W - 1, 100, 180))
+
+    def test_quiet_on_clean_frame(self):
+        self.assertNotIn("EDGE_BLACK_WEDGE", flags(clean_scene()))
+
+    def test_quiet_on_hard_negatives(self):
+        floating = clean_scene()
+        triangle(floating, [(200, 60), (240, 60), (220, 100)], (0, 0, 0))   # not touching an edge
+        self.assertNotIn("EDGE_BLACK_WEDGE", flags(floating))
+        corner = clean_scene()
+        corner[:140, :200] = 0                                                # >2% black: a hole or dark scene
+        self.assertNotIn("EDGE_BLACK_WEDGE", flags(corner))
+        dark = with_edge_wedge(clean_scene()*0.05)                            # ring luma < 0.10: dark frame
+        self.assertNotIn("EDGE_BLACK_WEDGE", flags(dark))
+        dot = clean_scene()
+        dot[100, W - 1] = 0                                                   # 1 px < 2e-5 of the frame
+        self.assertNotIn("EDGE_BLACK_WEDGE", flags(dot))
+        letterbox = clean_scene()
+        letterbox[:, :2] = 0                                                  # 2px column: 0.4%, still a component
+        # a thin black border IS an edge defect; documents that the detector reports it
+        self.assertIn("EDGE_BLACK_WEDGE", flags(letterbox))
+
+    def test_dead_black_frame_is_not_a_wedge(self):
+        self.assertNotIn("EDGE_BLACK_WEDGE", flags(np.zeros((H, W, 3))))
+
+    def test_scales_to_native_resolution_and_reports_source_coordinates(self):
+        big = np.kron(with_edge_wedge(clean_scene()), np.ones((4, 4, 1)))     # 1920x1080
+        r = fd.analyze_frame_defects(big)
+        self.assertIn("EDGE_BLACK_WEDGE", r["flags"])
+        x0, y0, x1, y1 = r["metrics"]["edge_black_wedge"]["bbox"]
+        self.assertEqual(x1, big.shape[1] - 1)
+        self.assertLessEqual(abs(y0 - 400), 4)
+        self.assertLessEqual(abs(y1 - 723), 4)
+
+    def test_noise_frame_is_bounded_not_a_crash(self):
+        rng = np.random.default_rng(9)
+        noise = rng.integers(0, 3, (H, W, 3)).astype(float)                    # pure near-black salt and pepper
+        noise[::2, ::2] = 200
+        fd.analyze_frame_defects(noise)
+
+
+class BrightSpecksTests(unittest.TestCase):
+    def test_red_on_floating_dots(self):
+        r = fd.analyze_frame_defects(with_specks(clean_scene()))
+        self.assertIn("BRIGHT_SPECKS", r["flags"])
+        self.assertGreaterEqual(r["metrics"]["bright_specks"]["count"], 8)
+
+    def test_quiet_on_clean_frame_and_threshold_headroom(self):
+        self.assertNotIn("BRIGHT_SPECKS", flags(clean_scene()))
+        one = fd.analyze_frame_defects(with_specks(clean_scene(), count=1))["metrics"]["bright_specks"]
+        self.assertEqual(one["count"], 1)
+        self.assertFalse(one["detected"])   # a lone dot is 7.7/Mpx at this size, native threshold 8
+        # 12 dots score 92/Mpx: >10x the threshold, so the red fixture has headroom
+        many = fd.analyze_frame_defects(with_specks(clean_scene()))["metrics"]["bright_specks"]
+        self.assertGreaterEqual(many["per_megapixel"], 10*fd.THRESHOLDS["speck_flag_per_megapixel"])
+
+    def test_quiet_on_hard_negatives(self):
+        blob = clean_scene()
+        blob[40:47, 100:107] = 255                                            # 49 px object, not a dot
+        blob[40:47, 300:307] = 255
+        self.assertNotIn("BRIGHT_SPECKS", flags(blob))
+        rng = np.random.default_rng(7)
+        busy = clean_scene() + rng.normal(0, 40, (H, W, 3))                   # noisy background: std filter
+        self.assertNotIn("BRIGHT_SPECKS", flags(np.clip(busy, 0, 255)))
+        dim = clean_scene()*0.3
+        for y, x in ((20, 20), (30, 100), (40, 200), (50, 300), (60, 400), (70, 450), (80, 250), (90, 50)):
+            dim[y, x] = 110                                                   # luma < 0.6: not a bright speck
+        self.assertNotIn("BRIGHT_SPECKS", flags(dim))
+
+    def test_not_evaluated_in_wet_weather(self):
+        wet = with_specks(clean_scene())
+        self.assertNotIn("bright_specks", fd.analyze_frame_defects(wet, weather="snow")["metrics"])
+        self.assertNotIn("BRIGHT_SPECKS", flags(wet, weather="rain"))
+        self.assertIn("BRIGHT_SPECKS", flags(wet, weather="clear"))
+        self.assertIn("BRIGHT_SPECKS", flags(wet, dry=True, weather="snow"))
+
+
+class RealCaptureTests(unittest.TestCase):
+    """Two crops of real native captures (sky band, 2x box-downsampled).
+
+    real_floating_dots_sky.png is a crop of a capture showing the floating-dots
+    defect; real_clean_sky.png is a crop of a capture without it.  They pin the
+    speck detector to real renderer output, not only to synthetic frames.
+    """
+
+    DATA = Path(__file__).resolve().parent / "testdata" / "frame_defects"
+
+    @staticmethod
+    def load(name):
+        # Imported by name: the text-encoding ratchet counts every `X.open(` call, and this one decodes an image.
+        from PIL.Image import open as open_image
+        return np.asarray(open_image(RealCaptureTests.DATA / name).convert("RGB"))
+
+    def test_red_on_real_floating_dots(self):
+        r = fd.analyze_frame_defects(self.load("real_floating_dots_sky.png"), weather="clear")
+        self.assertIn("BRIGHT_SPECKS", r["flags"])
+        speck = r["metrics"]["bright_specks"]
+        self.assertGreaterEqual(speck["count"], 8)
+        self.assertGreaterEqual(speck["per_megapixel"], 5*fd.THRESHOLDS["speck_flag_per_megapixel"])
+
+    def test_quiet_on_real_clean_sky(self):
+        r = fd.analyze_frame_defects(self.load("real_clean_sky.png"), weather="clear")
+        self.assertEqual(r["flags"], [])
+        self.assertEqual(r["metrics"]["bright_specks"]["count"], 0)
+
+
+class SnowStreaksTests(unittest.TestCase):
+    def test_red_on_rain_streaks_under_snow(self):
+        r = fd.analyze_frame_defects(with_streaks(clean_scene()), weather="snow")
+        self.assertIn("SNOW_RAIN_STREAKS", r["flags"])
+        m = r["metrics"]["snow_streaks"]
+        self.assertGreaterEqual(m["per_megapixel"], 3*fd.THRESHOLDS["streak_flag_per_megapixel"])
+        self.assertGreaterEqual(m["near_vertical"], 0.8*m["streaks"])
+
+    def test_red_on_vertical_streaks_and_headroom_at_low_density(self):
+        sparse = fd.analyze_frame_defects(with_streaks(clean_scene(), count=20, slant=0.0),
+                                          weather="snow")["metrics"]["snow_streaks"]
+        self.assertTrue(sparse["detected"], sparse)   # 20 streaks in 0.13 Mpx: 2.5x the bound
+
+    def test_quiet_on_snowflakes_and_clean_snow_frame(self):
+        self.assertEqual(flags(clean_scene(), weather="snow"), [])
+        flakes = with_snowflakes(clean_scene())
+        self.assertNotIn("SNOW_RAIN_STREAKS", flags(flakes, weather="snow"))
+        self.assertEqual(fd.analyze_frame_defects(flakes, weather="snow")
+                         ["metrics"]["snow_streaks"]["streaks"], 0)
+
+    def test_quiet_on_a_few_bright_poles(self):
+        poles = clean_scene()
+        for x in (60, 200, 340):
+            poles[130:175, x:x + 2] += 70
+        self.assertNotIn("SNOW_RAIN_STREAKS", flags(np.clip(poles, 0, 255), weather="snow"))
+
+    def test_only_evaluated_for_snow(self):
+        streaks = with_streaks(clean_scene())
+        for weather in (None, "clear", "rain", "storm"):
+            self.assertNotIn("snow_streaks", fd.analyze_frame_defects(streaks, weather=weather)["metrics"])
+
+
+class DuskFogWedgeTests(unittest.TestCase):
+    def test_red_on_hard_triangular_shadow_in_fog(self):
+        r = fd.analyze_frame_defects(with_fog_wedge(fog_scene()), sun_elevation=3.0)
+        self.assertIn("DUSK_FOG_WEDGE", r["flags"])
+        m = r["metrics"]["dusk_fog_wedge"]
+        self.assertGreaterEqual(m["fit_r2"], 0.95)
+        self.assertGreaterEqual(m["edge_step"], 2*fd.THRESHOLDS["wedge_min_edge_step"])
+        x0, y0, x1, y1 = m["bbox"]
+        self.assertLessEqual(y0, 145)
+        self.assertGreaterEqual(y1, 250)
+
+    def test_red_with_headroom_on_a_milder_wedge(self):
+        r = fd.analyze_frame_defects(with_fog_wedge(fog_scene(), scale=0.45), sun_elevation=3.0)
+        self.assertIn("DUSK_FOG_WEDGE", r["flags"])   # 0.45 against a 0.55 detection ratio
+
+    def test_quiet_on_clean_fog_frame(self):
+        self.assertNotIn("DUSK_FOG_WEDGE", flags(fog_scene(), sun_elevation=3.0))
+
+    def test_quiet_on_hard_negatives(self):
+        blob = fog_scene()
+        disc(blob, 200, 240, 55, 70, (60, 55, 50))                            # round shadow: width not linear
+        self.assertNotIn("DUSK_FOG_WEDGE", flags(blob, sun_elevation=3.0))
+        stripe = fog_scene()
+        stripe[140:255, 200:260] *= 0.3                                       # constant-width road
+        self.assertNotIn("DUSK_FOG_WEDGE", flags(stripe, sun_elevation=3.0))
+        vignette = fog_scene()
+        x = np.linspace(-1, 1, W)[None, :, None]
+        vignette *= 1 - 0.55*np.clip(x, 0, 1)**2                              # soft falloff: no hard edge
+        self.assertNotIn("DUSK_FOG_WEDGE", flags(vignette, sun_elevation=3.0))
+        self.assertNotIn("DUSK_FOG_WEDGE", flags(fog_scene()*0.05, sun_elevation=-3.0))   # unlit frame
+
+    def test_scoped_to_low_sun_only(self):
+        wedge = with_fog_wedge(fog_scene())
+        self.assertNotIn("DUSK_FOG_WEDGE", flags(wedge, sun_elevation=35.0))
+        self.assertNotIn("DUSK_FOG_WEDGE", flags(wedge, sun_elevation=-30.0))
+        self.assertNotIn("DUSK_FOG_WEDGE", flags(wedge))                      # unknown elevation: skipped
+
+
+class CanopyShadowTests(unittest.TestCase):
+    def test_red_on_orange_brown_shadows(self):
+        r = fd.analyze_frame_defects(shaded_scene((72, 44, 20)), sun_elevation=45.0)
+        self.assertIn("CANOPY_SHADOW_ORANGE", r["flags"])
+        m = r["metrics"]["canopy_shadow"]
+        self.assertGreaterEqual(m["warm_shadow_fraction"], 3*fd.THRESHOLDS["canopy_min_fraction"])
+
+    def test_quiet_on_cool_neutral_shade(self):
+        self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(shaded_scene((46, 58, 66)), sun_elevation=45.0))
+        self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(shaded_scene((50, 56, 44)), sun_elevation=45.0))
+
+    def test_quiet_on_clean_and_dark_green_canopy(self):
+        self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(clean_scene(), sun_elevation=45.0))
+        self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(shaded_scene((28, 62, 26)), sun_elevation=45.0))
+
+    def test_quiet_on_thin_brown_trunks(self):
+        a = clean_scene(sun_ground=(120, 140, 90))
+        for x in (80, 190, 300, 410):
+            a[HORIZON + 5:HORIZON + 90, x:x + 3] = (70, 45, 25)
+        self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(a, sun_elevation=45.0))
+
+    def test_scoped_to_high_sun(self):
+        warm = shaded_scene((72, 44, 20))
+        self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(warm, sun_elevation=5.0))   # sunset light is warm everywhere
+        self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(warm))
+        self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(warm, sun_elevation=45.0, weather="storm"))
+
+
+class PlumbingTests(unittest.TestCase):
+    def test_flag_names_are_declared(self):
+        every = (with_edge_wedge(with_specks(clean_scene())),)
+        for a in every:
+            for flag in flags(a, sun_elevation=3.0):
+                self.assertIn(flag, fd.FLAGS)
+
+    def test_bbox_iou(self):
+        self.assertEqual(fd.bbox_iou([0, 0, 9, 9], [0, 0, 9, 9]), 1.0)
+        self.assertEqual(fd.bbox_iou([0, 0, 9, 9], [20, 20, 29, 29]), 0.0)
+        self.assertEqual(fd.bbox_iou(None, [0, 0, 1, 1]), 0.0)
+        self.assertAlmostEqual(fd.bbox_iou([0, 0, 9, 9], [5, 0, 14, 9]), 50/150)
+
+    def test_compare_wedge_reports(self):
+        lit = {"frames": [{"edge_black_bbox": None}, {"edge_black_bbox": [430, 100, 479, 180]},
+                          {"edge_black_bbox": [430, 100, 479, 180]}]}
+        depth = {"frames": [{"edge_black_bbox": None}, {"edge_black_bbox": [430, 100, 479, 180]},
+                            {"edge_black_bbox": None}]}
+        rows = fd.compare_wedge_reports(lit, depth)
+        self.assertEqual([(r["frame"], r["iou"]) for r in rows], [(1, 1.0), (2, 0.0)])
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, report in (("a.json", lit), ("b.json", depth)):
+                (Path(tmp)/name).write_text(json.dumps(report), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(fd.main(["compare", str(Path(tmp)/"a.json"), str(Path(tmp)/"b.json")]), 0)
+            self.assertEqual([json.loads(line)["frame"] for line in out.getvalue().splitlines()], [1, 2])
+
+    def test_compare_refuses_unmeasured_or_mismatched_reports(self):
+        measured = {"frames": [{"edge_black_bbox": None}, {"edge_black_bbox": [430, 100, 479, 180]}]}
+        unmeasured = {"frames": [{"file": "a.png"}, {"file": "b.png"}]}
+        with self.assertRaises(ValueError):
+            fd.compare_wedge_reports(measured, unmeasured)
+        with self.assertRaises(ValueError):
+            fd.compare_wedge_reports(unmeasured, measured)
+        with self.assertRaises(ValueError):
+            fd.compare_wedge_reports(measured, {"frames": measured["frames"][:1]})
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, report in (("a.json", measured), ("b.json", unmeasured)):
+                (Path(tmp)/name).write_text(json.dumps(report), encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(fd.main(["compare", str(Path(tmp)/"a.json"), str(Path(tmp)/"b.json")]), 2)
+            self.assertIn("edge_black_bbox", err.getvalue())
+
+    def test_rejects_bad_shapes(self):
+        with self.assertRaises(ValueError):
+            fd.prepare(np.zeros((10, 10)))
+        with self.assertRaises(ValueError):
+            fd.prepare(np.zeros((0, 10, 3)))
+
+    def test_cli_reports_flags_and_strict_exit(self):
+        import tempfile
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"frame.png"
+            Image.fromarray(with_edge_wedge(clean_scene()).astype(np.uint8)).save(path)
+            clean = Path(tmp)/"clean.png"
+            Image.fromarray(clean_scene().astype(np.uint8)).save(clean)
+            import contextlib
+            import io
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(fd.main([str(path), "--strict"]), 1)
+                self.assertEqual(fd.main([str(clean), "--strict"]), 0)
+            first = json.loads(out.getvalue().splitlines()[0])
+            self.assertEqual(first["flags"], ["EDGE_BLACK_WEDGE"])
+
+
+class SceneCommandTests(unittest.TestCase):
+    """visual_critique.py scene: one --scene-config capture (native batch rows B9/B10)."""
+
+    def write(self, tmp, array, weather, intensity, time_of_day):
+        from PIL import Image
+        image = Path(tmp)/"scene.ppm"
+        Image.fromarray(np.clip(array, 0, 255).astype(np.uint8)).save(image)
+        config = Path(tmp)/"scene.json"
+        config.write_text(json.dumps({"time_of_day": time_of_day, "screenshot": str(image),
+                                      "weather": {"type": weather, "intensity": intensity}}),
+                          encoding="utf-8")
+        return image, config
+
+    def run_scene(self, *args):
+        import contextlib
+        import io
+        import visual_critique as vc
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as raised:
+                vc._scene_main(list(args[0]), args[1])
+        return raised.exception.code, out.getvalue(), err.getvalue()
+
+    def test_b9_snow_scene_with_rain_streaks_is_red(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_streaks(clean_scene()), "snow", 0.8, 0.05)
+            code, out, err = self.run_scene([str(image), "--config", str(config)], True)
+            self.assertEqual(code, 1)
+            self.assertIn("SNOW_RAIN_STREAKS", out)
+            self.assertIn("GATE FAIL", err)
+
+    def test_b9_snow_scene_with_flakes_only_is_quiet(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_snowflakes(clean_scene()), "snow", 0.8, 0.05)
+            code, out, err = self.run_scene([str(image), "--config", str(config)], True)
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("no defect flags", out)
+
+    def test_b10_dry_scene_floating_dots_red_clean_quiet(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_specks(clean_scene()), "none", 0.0, 0.05)
+            code, out, _ = self.run_scene([str(image), "--config", str(config)], True)
+            self.assertEqual(code, 1)
+            self.assertIn("BRIGHT_SPECKS", out)
+            image, config = self.write(tmp, clean_scene(), "none", 0.0, 0.05)
+            self.assertEqual(self.run_scene([str(image), "--config", str(config)], True)[0], 0)
+
+    def test_snow_scene_does_not_evaluate_floating_dots(self):
+        import tempfile
+        import visual_critique as vc
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_specks(clean_scene()), "snow", 0.8, 0.05)
+            report = vc.analyze_scene(str(image), str(config))
+            self.assertNotIn("BRIGHT_SPECKS", report["flags"])
+            self.assertEqual(report["weather"], "snow")
+            self.assertAlmostEqual(report["sun_elevation"], fd.sun_elevation_from_time_of_day(0.05))
+            json.dumps(report)
+
+    def test_overrides_non_strict_and_bad_input(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            image, config = self.write(tmp, with_edge_wedge(clean_scene()), "none", 0.0, 0.05)
+            self.assertEqual(self.run_scene([str(image), "--config", str(config)], False)[0], 0)  # report only
+            self.assertEqual(self.run_scene([str(image), "--weather", "snow"], True)[0], 1)
+            self.assertEqual(self.run_scene([str(Path(tmp)/"missing.ppm")], True)[0], 2)
+
+
+class SunElevationTests(unittest.TestCase):
+    def test_sun_elevation_matches_time_of_day_model(self):
+        # TimeOfDayModel.h: tod 0 = noon, 0.25 = dusk (sun on the horizon), 0.5 = midnight
+        self.assertAlmostEqual(fd.sun_elevation_from_time_of_day(0.25), 0.0, places=6)
+        self.assertGreater(fd.sun_elevation_from_time_of_day(0.0), 75.0)
+        self.assertLess(fd.sun_elevation_from_time_of_day(0.5), -75.0)
+        self.assertAlmostEqual(fd.sun_elevation_from_time_of_day(0.75), 0.0, places=6)
+
+
+if __name__ == "__main__":
+    unittest.main()

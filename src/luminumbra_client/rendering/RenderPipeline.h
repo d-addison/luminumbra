@@ -768,12 +768,17 @@ public:
     std::string_view diagnostic_capture_refusal() const;
     // Detach, then evaluate diagnostic_capture_refusal() before publication.
     bool diagnostic_capture_ready();
-    bool diagnostic_capture_destination_available(const std::filesystem::path& capture) const;
-    // Owns the destination across image, manifest and bundle publication.
+    // Sidecars are capture-specific outputs beside the image (see
+    // FrameScanCaptureSidecars); each must be vacant for the destination to admit.
+    bool diagnostic_capture_destination_available(
+        const std::filesystem::path& capture,
+        std::span<const std::filesystem::path> sidecars = {}) const;
+    // Owns the destination across image, manifest, bundle and sidecar publication.
     class CaptureDestinationReservation {
     public:
         CaptureDestinationReservation(const RenderPipeline& pipeline,
-                                      const std::filesystem::path& capture);
+                                      const std::filesystem::path& capture,
+                                      std::span<const std::filesystem::path> sidecars = {});
         ~CaptureDestinationReservation();
         CaptureDestinationReservation(const CaptureDestinationReservation&) = delete;
         CaptureDestinationReservation& operator=(const CaptureDestinationReservation&) = delete;

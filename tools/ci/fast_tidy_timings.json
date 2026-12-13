@@ -1,0 +1,6 @@
+{
+  "tidy_seconds": {
+    "test/rendering/render_smoke_test.cpp": 450
+  },
+  "version": 1
+}

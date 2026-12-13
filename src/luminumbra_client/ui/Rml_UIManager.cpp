@@ -228,9 +228,9 @@ static std::vector<WorldGenParam> CollectWorldGenParams(Rml::ElementDocument* do
 }
 
 // --- Static Instance for Callbacks ---
-Rml_UIManager* Rml_UIManager::s_active_manager = nullptr;
+RmlUiManager* RmlUiManager::s_active_manager = nullptr;
 
-Rml_UIManager::PreviewState Rml_UIManager::GetWorldCreationPreviewState() const {
+RmlUiManager::PreviewState RmlUiManager::GetWorldCreationPreviewState() const {
     PreviewState st;
     if (!m_context)
         return st;
@@ -276,7 +276,7 @@ Rml_UIManager::PreviewState Rml_UIManager::GetWorldCreationPreviewState() const 
     return st;
 }
 
-bool Rml_UIManager::ConsumeWorldCreationResetView() {
+bool RmlUiManager::ConsumeWorldCreationResetView() {
     if (!m_context)
         return false;
     for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
@@ -294,18 +294,18 @@ bool Rml_UIManager::ConsumeWorldCreationResetView() {
 }
 
 // --- Constructor / Destructor ---
-Rml_UIManager::Rml_UIManager(const std::string& asset_root_path)
+RmlUiManager::RmlUiManager(const std::string& asset_root_path)
     : m_fileInterface(asset_root_path)
     , m_assetRoot(asset_root_path) {
     s_active_manager = this;
 }
 
-Rml_UIManager::~Rml_UIManager() {
+RmlUiManager::~RmlUiManager() {
     s_active_manager = nullptr;
 }
 
 // --- Core Functions ---
-void Rml_UIManager::Init(GLFWwindow* window, IAudioManager* audioManager) {
+void RmlUiManager::Init(GLFWwindow* window, IAudioManager* audioManager) {
     m_window = window;
     m_audioManager = audioManager;
 
@@ -342,7 +342,7 @@ void Rml_UIManager::Init(GLFWwindow* window, IAudioManager* audioManager) {
     LUMINUMBRA_CORE_INFO("UI Manager Initialized.");
 }
 
-void Rml_UIManager::Shutdown() {
+void RmlUiManager::Shutdown() {
     m_developerDebuggerVisible = false;
     m_savedWorldScan.Cancel();
     m_worldScanPending = false;
@@ -354,7 +354,7 @@ void Rml_UIManager::Shutdown() {
     LUMINUMBRA_CORE_INFO("UI Manager Shutdown.");
 }
 
-void Rml_UIManager::Update() {
+void RmlUiManager::Update() {
     const Luminumbra::Client::Attribution::PhaseScope phase_scope(
         Luminumbra::Client::Attribution::Phase::UiUpdate);
     if (m_context) {
@@ -373,7 +373,7 @@ void Rml_UIManager::Update() {
     }
 }
 
-void Rml_UIManager::Render() {
+void RmlUiManager::Render() {
     Luminumbra::Rendering::PassGl::ScopedDebugGroup group("rml_ui");
     const Luminumbra::Client::Attribution::PhaseScope phase_scope(
         Luminumbra::Client::Attribution::Phase::UiRender);
@@ -402,13 +402,13 @@ void Rml_UIManager::Render() {
     m_lastUiFrameMs = std::chrono::duration<double, std::milli>(ui_t1 - ui_t0).count();
 }
 
-void Rml_UIManager::RequestLoadDocument(std::string path) {
+void RmlUiManager::RequestLoadDocument(std::string path) {
     if (path != m_activeDocument && m_navigationAwayCallback)
         m_navigationAwayCallback();
     m_documentToLoad = std::move(path);
 }
 
-void Rml_UIManager::ReloadActiveDocument() {
+void RmlUiManager::ReloadActiveDocument() {
     if (!m_context || m_activeDocument.empty())
         return;
     // Drop cached stylesheets/templates so edited.rcss/.rml is re-read from disk.
@@ -422,14 +422,14 @@ void Rml_UIManager::ReloadActiveDocument() {
 
 // --- Private Implementation ---
 
-void Rml_UIManager::ProcessDocumentLoadRequest() {
+void RmlUiManager::ProcessDocumentLoadRequest() {
     if (!m_documentToLoad.empty()) {
         LoadDocument(m_documentToLoad);
         m_documentToLoad.clear();
     }
 }
 
-void Rml_UIManager::LoadDocument(const std::string& rml_path, bool reload) {
+void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
     const Luminumbra::Client::Attribution::PhaseScope phase_scope(
         Luminumbra::Client::Attribution::Phase::DocumentLoad);
     if (!m_context || (!reload && rml_path == m_activeDocument))
@@ -473,7 +473,7 @@ void Rml_UIManager::LoadDocument(const std::string& rml_path, bool reload) {
         LUMINUMBRA_CORE_INFO("UI hot-reloaded: {}", rml_path);
 }
 
-void Rml_UIManager::ShowMessage(const std::string& message) {
+void RmlUiManager::ShowMessage(const std::string& message) {
     if (!m_context)
         return;
     for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
@@ -486,7 +486,7 @@ void Rml_UIManager::ShowMessage(const std::string& message) {
     }
 }
 
-void Rml_UIManager::StartWorldScan(Rml::ElementDocument* document) {
+void RmlUiManager::StartWorldScan(Rml::ElementDocument* document) {
     if (auto* load = document->GetElementById("load_selected_btn"))
         load->SetAttribute("disabled", "");
     if (!m_savedWorldList) {
@@ -508,7 +508,7 @@ void Rml_UIManager::StartWorldScan(Rml::ElementDocument* document) {
     m_savedWorldScan.Request(m_savedWorldList);
 }
 
-void Rml_UIManager::PollWorldScan() {
+void RmlUiManager::PollWorldScan() {
     if (!m_worldScanPending)
         return;
     auto catalog = m_savedWorldScan.Poll();
@@ -526,8 +526,8 @@ void Rml_UIManager::PollWorldScan() {
     }
 }
 
-void Rml_UIManager::PopulateWorlds(Rml::ElementDocument* document,
-                                   const Persistence::SavedWorldCatalog& catalog) {
+void RmlUiManager::PopulateWorlds(Rml::ElementDocument* document,
+                                  const Persistence::SavedWorldCatalog& catalog) {
     auto* items = document->GetElementById("world_list_items");
     if (!items)
         return;
@@ -566,8 +566,8 @@ void Rml_UIManager::PopulateWorlds(Rml::ElementDocument* document,
     }
 }
 
-void Rml_UIManager::AddClickSoundListener(Rml::Element* element,
-                                          std::function<void(Rml::Event&)> callback) {
+void RmlUiManager::AddClickSoundListener(Rml::Element* element,
+                                         std::function<void(Rml::Event&)> callback) {
     if (element) {
         element->AddEventListener(
             "click", new LambdaEventListener([this, cb = std::move(callback)](Rml::Event& event) {
@@ -584,7 +584,7 @@ void Rml_UIManager::AddClickSoundListener(Rml::Element* element,
     }
 }
 
-void Rml_UIManager::BindWorldItems(Rml::ElementDocument* document) {
+void RmlUiManager::BindWorldItems(Rml::ElementDocument* document) {
     Rml::ElementList world_items;
     document->GetElementsByClassName(world_items, "list-item");
     for (Rml::Element* item : world_items) {
@@ -629,7 +629,7 @@ void Rml_UIManager::BindWorldItems(Rml::ElementDocument* document) {
     }
 }
 
-void Rml_UIManager::BindEventListeners(Rml::ElementDocument* document) {
+void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
     // The rest of your BindEventListeners implementation is fine...
     if (auto* e = document->GetElementById("new_world_btn"))
         AddClickSoundListener(
@@ -821,7 +821,7 @@ void Rml_UIManager::BindEventListeners(Rml::ElementDocument* document) {
                 if (auto* modal = document->GetElementById("preset_overwrite_modal"))
                     modal->SetClass("hidden", false);
                 if (auto* label = document->GetElementById("preset_overwrite_name"))
-                    label->SetInnerRML(name);
+                    label->SetInnerRML(Rml::StringUtilities::EncodeRml(name));
                 return;
             }
             this->CommitSavePreset(document, name);
@@ -961,8 +961,8 @@ void Rml_UIManager::BindEventListeners(Rml::ElementDocument* document) {
     }
 }
 
-void Rml_UIManager::SeedWorldGenParams(Rml::ElementDocument* document,
-                                       const std::string& worldType) {
+void RmlUiManager::SeedWorldGenParams(Rml::ElementDocument* document,
+                                      const std::string& worldType) {
     if (!document || !m_worldParamGetter)
         return;
 
@@ -1013,7 +1013,7 @@ void Rml_UIManager::SeedWorldGenParams(Rml::ElementDocument* document,
     }
 }
 
-void Rml_UIManager::PopulateUserPresets(Rml::ElementDocument* document) {
+void RmlUiManager::PopulateUserPresets(Rml::ElementDocument* document) {
     if (!document || !m_worldPresetList)
         return;
     Rml::Element* row = document->GetElementById("user_presets_row");
@@ -1029,7 +1029,7 @@ void Rml_UIManager::PopulateUserPresets(Rml::ElementDocument* document) {
             continue;
         chip->SetClassNames("preset-chip user-preset-chip");
         chip->SetAttribute("data-preset", type);
-        chip->SetInnerRML(name);
+        chip->SetInnerRML(Rml::StringUtilities::EncodeRml(name));
         // A small delete affordance per user chip (curated chips have none). The id encodes
         // the preset type so the e2e can target a specific chip's delete control.
         Rml::ElementPtr delete_control = document->CreateElement("span");
@@ -1066,7 +1066,7 @@ void Rml_UIManager::PopulateUserPresets(Rml::ElementDocument* document) {
                             modal->SetAttribute("data-pending", del);
                         }
                         if (auto* lbl = document->GetElementById("preset_delete_name"))
-                            lbl->SetInnerRML(disp);
+                            lbl->SetInnerRML(Rml::StringUtilities::EncodeRml(disp));
                         return;
                     }
                     if (!t->GetAttribute<Rml::String>("data-preset", "").empty())
@@ -1092,9 +1092,9 @@ void Rml_UIManager::PopulateUserPresets(Rml::ElementDocument* document) {
     }
 }
 
-void Rml_UIManager::CommitSavePreset(Rml::ElementDocument* document,
-                                     const std::string& name,
-                                     bool overwrite_confirmed) {
+void RmlUiManager::CommitSavePreset(Rml::ElementDocument* document,
+                                    const std::string& name,
+                                    bool overwrite_confirmed) {
     if (!document || !m_worldPresetSaver)
         return;
     const std::string baseType =
@@ -1112,12 +1112,12 @@ void Rml_UIManager::CommitSavePreset(Rml::ElementDocument* document,
 
 // --- settings.rml support ---
 
-void Rml_UIManager::ApplyBackdropClass(Rml::ElementDocument* document) {
+void RmlUiManager::ApplyBackdropClass(Rml::ElementDocument* document) {
     document->SetClass("backdrop-off", m_backdropBlur.radius(1.0f) == 0.0f);
     document->SetClass("backdrop-half", m_backdropBlur.radius(1.0f) == 0.5f);
 }
 
-void Rml_UIManager::SetBackdropBlurQuality(luminumbra::core::UiBlurQuality quality) {
+void RmlUiManager::SetBackdropBlurQuality(luminumbra::core::UiBlurQuality quality) {
     m_backdropBlur.set(quality);
     if (m_context) {
         for (int i = 0; i < m_context->GetNumDocuments(); ++i)
@@ -1125,7 +1125,7 @@ void Rml_UIManager::SetBackdropBlurQuality(luminumbra::core::UiBlurQuality quali
     }
 }
 
-AudioControlState Rml_UIManager::AudioControlsState() const {
+AudioControlState RmlUiManager::AudioControlsState() const {
     if (!m_context) {
         return {};
     }
@@ -1147,7 +1147,7 @@ AudioControlState Rml_UIManager::AudioControlsState() const {
     return state;
 }
 
-void Rml_UIManager::RefreshGraphicsSettings() {
+void RmlUiManager::RefreshGraphicsSettings() {
     if (m_context) {
         for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
             auto* document = m_context->GetDocument(i);
@@ -1190,7 +1190,7 @@ std::string FormatPercent(float v01) {
 
 } // namespace
 
-void Rml_UIManager::PopulateGallery(Rml::ElementDocument* document) {
+void RmlUiManager::PopulateGallery(Rml::ElementDocument* document) {
     if (!document)
         return;
     Rml::Element* grid = document->GetElementById("gallery_grid");
@@ -1285,7 +1285,7 @@ void Rml_UIManager::PopulateGallery(Rml::ElementDocument* document) {
     grid->SetInnerRML(html);
 }
 
-void Rml_UIManager::PopulateSettingsForm(Rml::ElementDocument* document) {
+void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
     if (!document)
         return;
     const SettingsBridge& b = m_settingsBridge;
@@ -1387,7 +1387,7 @@ void Rml_UIManager::PopulateSettingsForm(Rml::ElementDocument* document) {
     }
 }
 
-void Rml_UIManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
+void RmlUiManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
     if (m_populatingGraphics || !m_settingsBridge.GetGraphics)
         return;
     m_populatingGraphics = true;
@@ -1443,7 +1443,7 @@ void Rml_UIManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
     m_populatingGraphics = false;
 }
 
-void Rml_UIManager::ApplySettingFromElement(Rml::Element* element) {
+void RmlUiManager::ApplySettingFromElement(Rml::Element* element) {
     if (!element)
         return;
     const std::string id = element->GetId();
@@ -1521,7 +1521,7 @@ void Rml_UIManager::ApplySettingFromElement(Rml::Element* element) {
     }
 }
 
-void Rml_UIManager::BindSettingsListeners(Rml::ElementDocument* document) {
+void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
     if (!document)
         return;
     // Only wire the settings screen.
@@ -1755,21 +1755,21 @@ void Rml_UIManager::BindSettingsListeners(Rml::ElementDocument* document) {
     }
 }
 
-void Rml_UIManager::SetDeveloperDebuggerVisible(bool visible) {
+void RmlUiManager::SetDeveloperDebuggerVisible(bool visible) {
     visible = visible && m_context;
     if (m_developerDebuggerVisible == visible)
         return;
     m_developerDebuggerVisible = visible;
     Rml::Debugger::SetVisible(visible);
 }
-bool Rml_UIManager::DeveloperDebuggerVisible() const {
+bool RmlUiManager::DeveloperDebuggerVisible() const {
     return m_developerDebuggerVisible;
 }
-void Rml_UIManager::DrawDeveloperDebuggerContents() {
+void RmlUiManager::DrawDeveloperDebuggerContents() {
     ImGui::TextWrapped("The RmlUi inspector renders in its own context. Close the console and "
                        "other developer panels to interact with it. Escape closes this adapter.");
 }
-void Rml_UIManager::RefreshDeveloperSettings() {
+void RmlUiManager::RefreshDeveloperSettings() {
     if (!m_context)
         return;
     for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
@@ -1789,7 +1789,7 @@ void Rml_UIManager::RefreshDeveloperSettings() {
     }
 }
 
-bool Rml_UIManager::HasInputInteraction() const {
+bool RmlUiManager::HasInputInteraction() const {
     if (!m_context)
         return false;
     const auto* focus = m_context->GetFocusElement();
@@ -1801,7 +1801,7 @@ bool Rml_UIManager::HasInputInteraction() const {
            tag == "a" || focus->GetAttribute<Rml::String>("contenteditable", "") == "true";
 }
 
-bool Rml_UIManager::HasTextInputFocus() const {
+bool RmlUiManager::HasTextInputFocus() const {
     const auto* focus = m_context ? m_context->GetFocusElement() : nullptr;
     if (!focus)
         return false;
@@ -1816,7 +1816,7 @@ bool Rml_UIManager::HasTextInputFocus() const {
 }
 
 // --- Static GLFW Callbacks ---
-void Rml_UIManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods) {
+void RmlUiManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods) {
     if (!s_active_manager || !s_active_manager->m_context)
         return;
 
@@ -1831,7 +1831,7 @@ void Rml_UIManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods)
         }
     }
 }
-void Rml_UIManager::CharCallback(GLFWwindow*, unsigned int codepoint) {
+void RmlUiManager::CharCallback(GLFWwindow*, unsigned int codepoint) {
     // GLFW delivers a Unicode scalar value. A bare unsigned int would bind to the
     // ProcessTextInput(char) overload and truncate everything above U+007F to its low byte.
     const bool surrogate = codepoint >= 0xd800u && codepoint <= 0xdfffu;
@@ -1841,7 +1841,7 @@ void Rml_UIManager::CharCallback(GLFWwindow*, unsigned int codepoint) {
         s_active_manager->m_context->ProcessTextInput(static_cast<Rml::Character>(codepoint));
     }
 }
-void Rml_UIManager::MouseButtonCallback(GLFWwindow*, int button, int action, int mods) {
+void RmlUiManager::MouseButtonCallback(GLFWwindow*, int button, int action, int mods) {
     if (s_active_manager && s_active_manager->m_context) {
         int rml_mods = GlfwToRmlMods(mods);
         if (action == GLFW_PRESS)
@@ -1850,12 +1850,12 @@ void Rml_UIManager::MouseButtonCallback(GLFWwindow*, int button, int action, int
             s_active_manager->m_context->ProcessMouseButtonUp(button, rml_mods);
     }
 }
-void Rml_UIManager::CursorPosCallback(GLFWwindow*, double xpos, double ypos) {
+void RmlUiManager::CursorPosCallback(GLFWwindow*, double xpos, double ypos) {
     if (s_active_manager && s_active_manager->m_context) {
         s_active_manager->m_context->ProcessMouseMove((int)xpos, (int)ypos, GlfwToRmlMods(0));
     }
 }
-void Rml_UIManager::ScrollCallback(GLFWwindow*, double, double yoffset) {
+void RmlUiManager::ScrollCallback(GLFWwindow*, double, double yoffset) {
     if (s_active_manager && s_active_manager->m_context) {
         s_active_manager->m_context->ProcessMouseWheel((float)-yoffset, GlfwToRmlMods(0));
     }

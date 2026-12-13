@@ -7,6 +7,7 @@
 #include "nlohmann/json.hpp"
 #include "rendering/DiagnosticCapture.h"
 #include "rendering/TemporalSweep.h"
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -25,6 +26,11 @@ bool HasCommandLineFlag(int argc, char* argv[], const std::string& flag);
 bool HasCommandLineOption(int argc, char* argv[], const std::string& flag);
 std::string
 GetCommandLineOption(int argc, char* argv[], const std::string& flag, const std::string& fallback);
+// Absent options produce no value; present operands must be complete, finite
+// numbers without whitespace. Invalid operands throw invalid_argument naming flag.
+std::optional<float> ParseCommandLineFloatOption(int argc, char* argv[], const std::string& flag);
+std::optional<std::array<float, 3>>
+ParseCommandLineFloat3Option(int argc, char* argv[], const std::string& flag);
 int GetCommandLineIntOption(int argc, char* argv[], const std::string& flag, int fallback);
 uint64_t
 GetCommandLineUInt64Option(int argc, char* argv[], const std::string& flag, uint64_t fallback);
