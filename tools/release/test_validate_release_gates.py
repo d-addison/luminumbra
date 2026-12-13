@@ -610,16 +610,30 @@ class RecordTests(unittest.TestCase):
         self.assertIn('"luminumbra-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}"',
                       cmake)
 
-    def test_v032_gate_record_is_a_valid_unqualified_template(self):
+    def test_v032_gate_record_is_a_template_or_a_qualified_record(self):
+        # Release records replace the pending template with the qualified record on main, and
+        # the tag may change nothing outside the record, so both states must pass here.
         path = ROOT / "docs/release-gates/v0.3.2.json"
         value = gate.parse_json(path.read_bytes(), gate.RECORD_LIMIT)
-        gate.validate_record_template(value, "0.3.2")
         self.assertEqual(tuple(item["id"] for item in value["gates"]), gate.GATE_IDS)
-        # The template names the engine version in VERSION and can never publish.
+        # The record names the engine version in VERSION until the release ships. After that
+        # VERSION moves on to the next -dev and the record stays behind as the qualified record.
         version = gate.parse_release_version((ROOT / "VERSION").read_text(encoding="utf-8").strip(), "file")
-        self.assertEqual(version.core, value["version"])
-        with self.assertRaises(gate.GateError):
-            gate.validate_record(value, "0.3.2")
+        def numeric(core):
+            return tuple(int(part) for part in core.split("."))
+        if version.core != value["version"]:
+            self.assertGreater(numeric(version.core), numeric(value["version"]))
+            self.assertIsNotNone(value["qualified_commit"],
+                                 "VERSION moved past a release whose record is still a template")
+        if value["qualified_commit"] is None:
+            # A pending template can never publish.
+            gate.validate_record_template(value, "0.3.2")
+            with self.assertRaises(gate.GateError):
+                gate.validate_record(value, "0.3.2")
+        else:
+            self.assertEqual(gate.validate_record(value, "0.3.2"), value["qualified_commit"])
+            with self.assertRaises(gate.GateError):
+                gate.validate_record_template(value, "0.3.2")
         with self.assertRaises(gate.GateError):
             gate.validate_record_template(value, "0.3.3")
 
