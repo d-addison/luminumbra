@@ -34,9 +34,10 @@ selection refusals: `enabled`, `attempted`, `attached`, `refused` are booleans;
 `refusal` is the binding refusal name, `error` retains at most 255 bytes of host
 error text, and `epoch` is the uint64 world epoch passed to configuration.
 `enabled:false` means the diagnostics object does not exist; when systems.json
-suppresses the flag, `error` names the disabled setting. A host attachment
-refusal can have `refusal:"None"` after successful configuration; inspect
-`refused` and `error` together. Missing cave policy records `InvalidCavePolicy`.
+suppresses the flag, `error` names the disabled setting. A failed host
+attachment records `HostAttachFailed`. Older captures can report `refusal:"None"`
+after a failed attachment, so inspect `refused`, `attached` and `error` together.
+Missing cave policy records `InvalidCavePolicy`.
 The validator refuses a binding that contradicts this lifecycle: `attempted`
 needs `enabled`, `attached` or `refused` needs `attempted`, and `attached` and
 `refused` are never both true.
@@ -73,6 +74,26 @@ observed render overrides. The Ladder run must show effective Ladder on settled
 measured frames; use `--ladder-baseline` to require every measured frame to meet
 the full Ladder coverage and authority checks. Keep profile, capture size,
 warmup and measured frame count identical within each reference pair.
+
+### Far-budget calibration and production
+
+Use `tools/perf/run_far_budget.py --calibration` for the session-authority
+measurement. The runner requests `--far-ladder-diagnostics` and declares
+`"cli:--far-ladder-diagnostics":"true"` alongside the systems configuration.
+The binding must be enabled, attempted and attached at a nonzero epoch, with
+no refusal or error. Every measured frame must serve the current session
+target at that epoch. Each accepted budget observation must also belong to
+that epoch and carry a nonzero target serial. Session frames leave the fixture
+identity at `"0"` and identify authority through the manifest, serials and
+committed generation.
+
+Capture production evidence in a fresh directory without `--calibration`.
+Production requires the default inactive binding and a nonzero far fixture
+identity. Both runs reject any measured Legacy fallback, selection or
+submission refusal, or suppressed submission. A diagnostic run cannot
+qualify production even if it passes every timing check. If the normal
+preset falls back to Legacy, production qualification stays blocked.
+See the [paired runner commands](far-streaming-budgets.md#running-the-harness).
 
 ## Legacy refusal fallback
 

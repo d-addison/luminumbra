@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import far_budget as budget
 import render_contract
 import test_render_contract as controls
-from test_perf import far_capture, update_far_summary
+from test_perf import default_binding, far_capture, update_far_summary
 from test_render_contract import budget_artifact
 from test_fixture_hash import directory_link, remove_directory_link
 
@@ -41,20 +41,10 @@ def receipt_evidence(root):
     for cell in budget.cells(matrix):
         world = next(world for world in matrix['worlds'] if world['id'] == cell['world'])
         overrides = {'cli:--systems-config': str(root / 'runtime/data/common/systems.json')}
-        selected, receipt = write_evidence(root, cell, {'workload': {'script': text},
+        selected, _ = write_evidence(root, matrix, cell, world, {'workload': {'script': text},
             'debug_overrides': {'active': overrides, 'declared': overrides}})
-        work = root / 'work' / cell['id']
-        receipt.update(client_path=str(root / 'client'), runtime_root=str(root / 'runtime'),
-                       save_root=str(work / 'storage'))
-        receipt['systems_config']['path'] = str(root / 'runtime/data/common/systems.json')
-        receipt['command'] = runner.command(cell, world, matrix, receipt['client_path'], selected['capture'],
-            work / 'workload.traversal' if cell['workload'] == 'traversal' else None)
-        receipt['command'] += budget.qualification.runtime_options(receipt['systems_config']['path'],
-            receipt['runtime_root'], receipt['save_root'])
-        receipt['command'] += ['--declare-render-overrides', str(work / 'render-overrides.json')]
-        selected['receipt'].write_bytes(budget.canonical(receipt))
         snapshots = {key: path.read_bytes() for key, path in selected.items() if key != 'log'}
-        results.append(dict(cell, **copy.deepcopy(checked),
+        results.append(dict(cell, run_kind='production', **copy.deepcopy(checked),
             fixture_sha256=budget.fixture_identity(world),
             capture_sha256=budget.digest(snapshots['capture']),
             process=runner.custody(root, cell, snapshots),
@@ -144,6 +134,24 @@ class FarBudgetReceiptTests(unittest.TestCase):
             section = dict(self.section, approval_sha256=budget.digest(budget.canonical(approval)))
             with self.subTest(approval=key), self.assertRaises(ValueError):
                 budget.qualify_receipt(section, self.root, approval, '1' * 40)
+
+    def test_qualification_requires_production_index_and_cells(self):
+        for target in (self.index, self.index['cells'][1]):
+            for value in ('calibration', 'unknown', None):
+                target['run_kind'] = value
+                self.write_index()
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'production'):
+                    self.qualify()
+            target['run_kind'] = 'production'
+
+    def test_owner_approval_cannot_turn_calibration_into_a_production_baseline(self):
+        payload = budget.canonical(dict(self.index, run_kind='calibration'))
+        (self.root / 'baseline.json').write_bytes(payload)
+        self.approval['baseline_sha256'] = budget.digest(payload)
+        self.section.update(baseline_sha256=self.approval['baseline_sha256'],
+                            approval_sha256=budget.digest(budget.canonical(self.approval)))
+        with self.assertRaisesRegex(ValueError, 'production'):
+            self.qualify()
 
     def test_single_failed_cell_blocks_acceptance(self):
         baseline = copy.deepcopy(self.index)
@@ -258,6 +266,7 @@ class FarBudgetReceiptTests(unittest.TestCase):
         selected = runner.paths(self.root, cell)
         original = selected['receipt'].read_bytes()
         mutations = [lambda r: r['command'].append('--far-budget-unreviewed'),
+                     lambda r: r['command'].append('--far-ladder-diagnostics'),
                      lambda r: r['client'].update(sha256_verified=False),
                      lambda r: r.update(outcome='timed_out'),
                      lambda r: r['systems_config'].update(sha256='0' * 64),
@@ -291,6 +300,7 @@ class FarBudgetReceiptTests(unittest.TestCase):
                     {'active': expected, 'declared': expected, 'unknown': {}},
                     {'active': None, 'declared': None}]
         for override in ({**expected, 'LUMIN_TREE_IMPOSTORS': '0'},
+                         {**expected, 'cli:--far-ladder-diagnostics': 'true'},
                          {'cli:--systems-config': 'other.json'}):
             variants.extend([{'active': override, 'declared': override},
                              {'active': override, 'declared': expected},
@@ -380,6 +390,9 @@ class FarBudgetReceiptTests(unittest.TestCase):
 def synthetic_capture(directory):
     data = budget_artifact()
     data['far_world'] = far_capture()['far_world']
+    data['far_world']['diagnostics_binding'] = default_binding()
+    for overrides in data['debug_overrides'].values():
+        overrides['cli:--systems-config'] = str(directory / 'runtime/data/common/systems.json')
     text = '''luminumbra.traversal.v1
  duration_seconds 0.13333333333333333
  tick_rate 30
@@ -410,6 +423,19 @@ def synthetic_capture(directory):
     data.update(width=width, height=height, internal_width=width, internal_height=height)
     data['profile'].update(width=width, height=height)
     return data, matrix, cell, world, path
+
+
+def enable_calibration(data):
+    for overrides in data['debug_overrides'].values():
+        overrides['cli:--far-ladder-diagnostics'] = 'true'
+    authority = controls.session_authority()
+    data['far_world']['diagnostics_binding'].update(enabled=True, attempted=True, attached=True,
+                                                   epoch=authority['world_epoch'])
+    for row in data['far_world']['frames']:
+        row.update(authority)
+    for row in data['far_budget']['frames']:
+        row.update(world_epoch=authority['world_epoch'], target_serial=authority['target_serial'],
+                   bake_generation=authority['committed_generation'])
 
 
 class FarBudgetTests(unittest.TestCase):
@@ -444,7 +470,7 @@ class FarBudgetTests(unittest.TestCase):
         matrix = budget.load_matrix()
         placeholders = set()
         for world in matrix['worlds']:
-            if world['content_identity'] is not None and int(world['content_identity']) < 2**32:
+            if world['content_identity_placeholder']:
                 placeholders.add(world['id'])
                 self.assertIsNotNone(world['blocked_by'], world['id'])
                 self.assertIn('content identity unverified', world['blocked_by'])
@@ -468,13 +494,40 @@ class FarBudgetTests(unittest.TestCase):
             budget.validate_matrix(broken)
             world['content_identity'] = '14922126372934891479'
             world['blocked_by'] = None
-            with self.subTest(world=world_id, real=True):
+            with self.subTest(world=world_id, high=True), self.assertRaisesRegex(ValueError, 'placeholder'):
                 budget.validate_matrix(broken)
+            world['content_identity_placeholder'] = False
+            budget.validate_matrix(broken)
+
+    def test_verified_content_hash_uses_the_full_uint64_range(self):
+        matrix = budget.load_matrix()
+        world = matrix['worlds'][0]
+        for value in (0, 1, 2**32 - 1, 2**32, 2**64 - 1):
+            with self.subTest(value=value):
+                world['content_identity'] = str(value)
+                settled = budget.cells(matrix)[0]
+                self.assertEqual(budget.dependencies(world, settled), [])
+        for value in ('', '00', '01', '-1', str(2**64), True):
+            world['content_identity'] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                budget.validate_matrix(matrix)
+
+    def test_placeholder_marker_is_required_and_boolean(self):
+        matrix = budget.load_matrix()
+        world = matrix['worlds'][0]
+        world.pop('content_identity_placeholder', None)
+        with self.assertRaises(ValueError):
+            budget.validate_matrix(matrix)
+        for marker in (None, 0, 1, 'false'):
+            world['content_identity_placeholder'] = marker
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                budget.validate_matrix(matrix)
 
     def test_fixture_hash_covers_dependencies_and_metadata(self):
         world = budget.load_matrix()['worlds'][0]
         identity = budget.fixture_identity(world)
         for key, value in [('seed', 1), ('pose', {'x': 1}), ('preset_identity', '1' * 16),
+                           ('content_identity_placeholder', True),
                            ('inputs', {'data/common/biomes.json': 'a' * 64}), ('script_sha256', 'b' * 64)]:
             changed = copy.deepcopy(world)
             changed[key] = value
@@ -603,6 +656,87 @@ class FarBudgetTests(unittest.TestCase):
             world_edited = budget.load_matrix()['worlds'][-1]
             self.assertTrue(any('commit' in r for r in budget.dependencies(world_edited, cell)))
 
+    def test_production_rejects_diagnostics_even_with_valid_ladder_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, matrix, cell, world, script = synthetic_capture(Path(directory))
+            for binding in (None, dict(default_binding(), enabled=True),
+                            dict(default_binding(), error='disabled'),
+                            dict(default_binding(), refusal='HostAttachFailed'),
+                            dict(default_binding(), enabled=True, attempted=True, attached=True, epoch=12),
+                            dict(default_binding(), enabled=True, attempted=True, refused=True,
+                                 refusal='None', error='host attach failed', epoch=12)):
+                broken = copy.deepcopy(data)
+                if binding is None:
+                    del broken['far_world']['diagnostics_binding']
+                else:
+                    broken['far_world']['diagnostics_binding'] = binding
+                with self.subTest(binding=binding), self.assertRaises(ValueError):
+                    budget.evaluate(broken, matrix, cell, world, script)
+            for overrides in data['debug_overrides'].values():
+                overrides['cli:--far-ladder-diagnostics'] = 'true'
+            with self.assertRaises(ValueError):
+                budget.evaluate(data, matrix, cell, world, script)
+            enable_calibration(data)
+            with self.assertRaises(ValueError):
+                budget.evaluate(data, matrix, cell, world, script)
+
+    def test_calibration_requires_attached_current_session_for_every_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, matrix, cell, world, script = synthetic_capture(Path(directory))
+            enable_calibration(data)
+            def evaluate(capture):
+                return budget.evaluate(capture, matrix, cell, world, script, calibration=True)
+
+            self.assertEqual(evaluate(data)['state'], 'complete')
+            for changes in (dict(attached=False), dict(attached=False, refused=True),
+                            dict(error='failed'), dict(refusal='HostAttachFailed'), dict(epoch=0),
+                            dict(epoch=13)):
+                broken = copy.deepcopy(data)
+                broken['far_world']['diagnostics_binding'].update(changes)
+                with self.subTest(binding=changes), self.assertRaises(ValueError):
+                    evaluate(broken)
+            for changes in (dict(authority_kind='fixture', content_identity='43'),
+                            dict(effective_mode='legacy'), dict(requested_mode='legacy'),
+                            dict(refusal='AdmissionFailed'), dict(suppressed=True),
+                            dict(world_epoch=13), dict(manifest_fingerprint='0'),
+                            dict(latest_target_ready=False), dict(serving_serial=6),
+                            dict(serving_committed_generation=8), dict(source_error=1), dict(capture_error=1)):
+                broken = copy.deepcopy(data)
+                broken['far_world']['frames'][1].update(changes)
+                update_far_summary(broken)
+                with self.subTest(frame=changes), self.assertRaises(ValueError):
+                    evaluate(broken)
+            for override in (None, 'false'):
+                broken = copy.deepcopy(data)
+                for overrides in broken['debug_overrides'].values():
+                    if override is None:
+                        overrides.pop('cli:--far-ladder-diagnostics')
+                    else:
+                        overrides['cli:--far-ladder-diagnostics'] = override
+                with self.subTest(override=override), self.assertRaises(ValueError):
+                    evaluate(broken)
+
+    def test_calibration_rejects_budget_observations_from_unbound_cohorts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, matrix, cell, world, script = synthetic_capture(Path(directory))
+            enable_calibration(data)
+            for changes in (dict(world_epoch=13), dict(target_serial=0)):
+                broken = copy.deepcopy(data)
+                for row in broken['far_budget']['frames']:
+                    row.update(changes)
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    budget.evaluate(broken, matrix, cell, world, script, calibration=True)
+
+    def test_independent_pool_peak_may_lag_the_sampled_total(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, matrix, cell, world, script = synthetic_capture(Path(directory))
+            memory = data['far_budget']['frames'][0]['tiers'][0]['memory']
+            memory.update(cpu_bytes=80, gpu_bytes=20, total_bytes=100, peak_bytes=41)
+            result = budget.evaluate(data, matrix, cell, world, script)
+            self.assertEqual(result['state'], 'complete')
+            peaks = result['metrics']['phases']['cold_or_settling']['tiers'][0]['memory_peaks']
+            self.assertEqual((peaks['total_bytes'], peaks['peak_bytes']), (100, 41))
+
     def test_capture_binding_and_malformed_inputs_cannot_pass(self):
         with tempfile.TemporaryDirectory() as directory:
             data, matrix, cell, world, script = synthetic_capture(Path(directory))
@@ -611,7 +745,7 @@ class FarBudgetTests(unittest.TestCase):
                 lambda d: d['workload'].update(seed=1), lambda d: d.pop('far_world'),
                 lambda d: d.pop('far_budget'), lambda d: d['frame_samples'].pop(),
                 lambda d: d['far_budget']['frames'][0]['tiers'][0]['memory'].update(total_bytes=99),
-                lambda d: d['far_budget']['frames'][0]['tiers'][0]['memory'].update(peak_bytes=1)]
+                lambda d: d['far_budget']['frames'][0]['tiers'][0]['memory'].update(peak_bytes=-1)]
             for mutate in mutations:
                 broken = copy.deepcopy(data)
                 mutate(broken)
@@ -652,17 +786,22 @@ class FarBudgetTests(unittest.TestCase):
             report['render_uniforms']['lighting']['u_sun.direction'] = [math.sin(2 * math.pi * 0.04), -math.cos(2 * math.pi * 0.04), 0]
             report['streaming'] = dict(terrain_draws=1, generation_pending=0, meshing_pending=0, terrain_uploads_pending=0)
             report['camera_chunk'] = dict(resident=True)
-            self.assertEqual(budget.evaluate(report, matrix, cell, world)['state'], 'complete')
             mutations = [lambda d: d['camera'].update(position=[1, 0, 0]),
                          lambda d: d['streaming'].update(terrain_draws=0),
                          lambda d: d['streaming'].update(generation_pending=1),
                          lambda d: d['camera_chunk'].update(resident=False),
                          lambda d: d['render_uniforms']['geometry'].update(available=False)]
-            for mutate in mutations:
-                broken = copy.deepcopy(report)
-                mutate(broken)
-                with self.subTest(mutation=mutations.index(mutate)), self.assertRaises(ValueError):
-                    budget.evaluate(broken, matrix, cell, world)
+            for calibration in (False, True):
+                if calibration:
+                    enable_calibration(report)
+                checked = budget.evaluate(report, matrix, cell, world, calibration=calibration)
+                self.assertEqual(checked['state'], 'complete')
+                for mutate in mutations:
+                    broken = copy.deepcopy(report)
+                    mutate(broken)
+                    with self.subTest(calibration=calibration, mutation=mutations.index(mutate)):
+                        with self.assertRaises(ValueError):
+                            budget.evaluate(broken, matrix, cell, world, calibration=calibration)
 
     def test_incomplete_cold_and_refill_evidence_refused(self):
         data = budget_artifact()

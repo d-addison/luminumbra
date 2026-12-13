@@ -1,5 +1,5 @@
 {
-  "schema": "luminumbra.far_budget_matrix.v1",
+  "schema": "luminumbra.far_budget_matrix.v2",
   "renderer": "NVIDIA GeForce RTX 5070 Ti",
   "profiles": [
     "quality",
@@ -16,6 +16,7 @@
       "preset_revision": 8,
       "preset_identity": "56ffbe1771cddfa6",
       "content_identity": "7583622726659997707",
+      "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
         "worlds/atlas/presets/default.json": "228dcc6ed261266fdbcd8a30fa6338e79ccdeb2971dc2fe82bfe13e356c0f22a",
@@ -39,6 +40,7 @@
       "preset_revision": 8,
       "preset_identity": "f723bfc0c4c63dde",
       "content_identity": "1",
+      "content_identity_placeholder": true,
       "seed": 424242,
       "inputs": {
         "worlds/atlas/presets/mountains.json": "9224ad8055f73f986bc85acfdabcd10b0d8765b4224db6cf3d1c66722a113b29",
@@ -62,6 +64,7 @@
       "preset_revision": 8,
       "preset_identity": "a9296ce03a5d9f33",
       "content_identity": "1",
+      "content_identity_placeholder": true,
       "seed": 424242,
       "inputs": {
         "worlds/atlas/presets/cave_dense.json": "c2cf4b30fbe7196c43c9845c21a03b4f134cc150bcee2ae3d729cd3ef2da540a",
@@ -85,6 +88,7 @@
       "preset_revision": 8,
       "preset_identity": "56ffbe1771cddfa6",
       "content_identity": "7583622726659997707",
+      "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
         "worlds/atlas/presets/default.json": "228dcc6ed261266fdbcd8a30fa6338e79ccdeb2971dc2fe82bfe13e356c0f22a",
