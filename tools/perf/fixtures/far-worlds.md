@@ -22,9 +22,10 @@ Mountain and cave-dense content identities are explicitly the placeholder `1`
 in both matrix and scripts. Those two worlds are blocked in the matrix
 (`blocked_by` names the unverified native content identity), so none of their
 cells is offered for qualification, launched or reported as measured; the matrix
-validator refuses a placeholder identity that carries no blocker. Unblocking
-requires replacing the placeholder with the actual decimal
-`ComputeTerrainParamsHash` of the preset, new traversal SHA-256 pins, and clearing
+validator uses that explicit blocker rather than inferring placeholder status
+from a numeric hash range. Missing identities are also incomplete. Unblocking
+requires verifying the actual decimal `ComputeTerrainParamsHash` of the preset,
+updating the matrix, scripts and traversal SHA-256 pins as needed, and clearing
 `blocked_by`. No native identity or clearance verification is claimed here.
 Default and edited reuse the existing default content identity
 `7583622726659997707`.
