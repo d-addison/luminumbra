@@ -1,0 +1,162 @@
+#include "luminumbra_client/app/WorldContentKit.h"
+
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <iterator>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+
+namespace {
+namespace fs = std::filesystem;
+using namespace Luminumbra::Client::App;
+using Json = nlohmann::json;
+const fs::path root = LUMINUMBRA_SOURCE_ROOT;
+constexpr std::string_view pin = "c7f79e0a84ea88d24f9db2980492fa20715744bec93fcfda2514d55e2be03b34";
+
+std::string Read(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        throw std::runtime_error("missing fixture " + path.filename().string());
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+std::span<const std::uint8_t> Bytes(const std::string& data) {
+    return {reinterpret_cast<const std::uint8_t*>(data.data()), data.size()};
+}
+
+class WorldContentKitTest : public testing::Test {
+protected:
+    std::string atlas = Read(root / "data/common/atlas_biomes.json");
+    std::string bindings = Read(root / "data/common/atlas_content.json");
+    std::string manifest = Read(root / "test/fixtures/world_content/atlas_kit.json");
+    std::string nearMesh = Read(fs::path(KIT_FIXTURE_DIR) / "near.glb");
+    std::string farMesh = Read(fs::path(KIT_FIXTURE_DIR) / "far.glb");
+    KitGlbs glbs{{"near.glb", Bytes(nearMesh)}, {"far.glb", Bytes(farMesh)}};
+
+    WorldContentKit Load() const {
+        return LoadWorldContentKit(atlas, bindings, manifest, glbs, pin);
+    }
+
+    void Refuses(std::string_view reason) const {
+        try {
+            (void)Load();
+            FAIL() << "accepted broken snapshot, expected " << reason;
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos)
+                << error.what() << " expected " << reason;
+        }
+    }
+
+    void
+    Change(std::string& document, const char* path, const Json& value, std::string_view reason) {
+        SCOPED_TRACE(path);
+        const auto original = document;
+        auto broken = Json::parse(document);
+        broken.at(Json::json_pointer(path)) = value;
+        document = broken.dump();
+        Refuses(reason);
+        document = original;
+    }
+};
+
+TEST_F(WorldContentKitTest, ResolvesShippingAtlas) {
+    const auto kit = Load();
+    const auto rows = Json::parse(atlas).at("biomes");
+    const auto mapping = Json::parse(bindings);
+    ASSERT_EQ(kit.biomes.size(), 9u);
+    ASSERT_EQ(kit.biomes.size(), rows.size());
+    EXPECT_EQ(kit.parts.size(), 14u);
+    EXPECT_EQ(kit.kitId, "atlas");
+    std::size_t scatterCount = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& biome = kit.biomes[i];
+        const auto& row = rows.at(i);
+        SCOPED_TRACE(biome.name);
+        EXPECT_EQ(row.at("id"), biome.id);
+        EXPECT_EQ(row.at("name"), biome.name);
+        ASSERT_EQ(biome.surfaceParts.size(), 4u);
+        for (const auto& [slot, key] : row.at("surface").items()) {
+            const auto& id = biome.surfaceParts.at(slot);
+            EXPECT_EQ(mapping.at("surface").at(key.get<std::string>()), id);
+            EXPECT_EQ(kit.parts.at(id).kind, "surface");
+        }
+        const auto& scatter = row.at("vegetation").at("scatter");
+        ASSERT_EQ(biome.scatterParts.size(), scatter.size());
+        for (std::size_t j = 0; j < scatter.size(); ++j) {
+            const auto& id = biome.scatterParts[j];
+            EXPECT_EQ(mapping.at("scatter").at(scatter.at(j).get<std::string>()), id);
+            const auto& part = kit.parts.at(id);
+            EXPECT_EQ(part.kind, "scatter");
+            EXPECT_EQ(part.soundId, "sound_" + id);
+            EXPECT_EQ(part.lodGlbs, (std::vector<std::string>{"near.glb", "far.glb"}));
+            ++scatterCount;
+        }
+    }
+    EXPECT_EQ(scatterCount, 18u);
+}
+
+TEST_F(WorldContentKitTest, RejectsBrokenJoinsBeforeCheckingPin) {
+    Change(bindings, "/kit_id", "foreign", "kit_id mismatch");
+    Change(bindings, "/surface/Stone", "fern", "unresolved Stone");
+    Change(bindings, "/scatter/grass_tuft", "lost", "unresolved grass_tuft");
+    Change(atlas, "/biomes/0/surface/depth", "Unknown", "unmapped biome key Unknown");
+    Change(atlas, "/biomes/0/vegetation/scatter/0", "unknown", "unmapped biome key unknown");
+    Change(atlas, "/biomes/0/vegetation/scatter", {"lichen", "lichen"}, "duplicate scatter");
+    Change(atlas, "/biomes/0/id", 255, "invalid biome id");
+    Change(atlas, "/biomes/1/id", 0, "duplicate biome");
+    Change(atlas, "/biomes/1/name", "alpine", "duplicate biome");
+    auto mapping = Json::parse(bindings);
+    mapping["scatter"]["typo"] = "fern";
+    bindings = mapping.dump();
+    Refuses("unused biome binding");
+}
+
+TEST_F(WorldContentKitTest, RejectsUnsupportedOrAmbiguousData) {
+    Change(atlas, "/schema", "future", "unsupported biome schema");
+    Change(bindings, "/schema", "future", "unsupported bindings schema");
+    Change(manifest, "/schema", "future", "unsupported kit schema");
+    Change(manifest, "/material_version", 2, "unsupported material version");
+    Change(manifest, "/acoustic_version", 1.0, "unsupported acoustic version");
+    Change(manifest, "/parts/0/id", "soil", "duplicate part");
+    Change(manifest, "/parts/0/sound_id", "", "invalid sound_id");
+    Change(manifest, "/parts/0/sound_id", "sound_soil", "duplicate sound_id");
+    Change(manifest, "/parts/0/lods", Json::array(), "invalid LOD count");
+    Change(manifest, "/parts/5/lods/1/level", 2, "non-contiguous LOD");
+    Change(manifest, "/parts/5/lods/1/glb", "near.glb", "repeated LOD");
+    Change(manifest, "/parts/5/lods/1/glb", "../far.glb", "unresolved GLB");
+    auto bad = Json::parse(manifest);
+    bad["parts"][5]["lods"][1]["sound_id"] = "different";
+    Change(manifest, "/parts/5", bad.at("parts").at(5), "unexpected kit fields");
+    manifest.insert(manifest.find("\"parts\""), "\"kit_id\":\"other\",");
+    Refuses("duplicate JSON key");
+    manifest = "{";
+    EXPECT_THROW((void)Load(), std::invalid_argument);
+}
+
+TEST_F(WorldContentKitTest, RejectsHiddenTrailingInput) {
+    manifest.push_back('\0');
+    manifest += "{}";
+    Refuses("embedded zero byte");
+}
+
+TEST_F(WorldContentKitTest, ChecksTheActualSnapshotBytes) {
+    farMesh.back() ^= 1;
+    Refuses("GLB digest mismatch far.glb");
+    glbs.erase("far.glb");
+    Refuses("GLB inventory mismatch");
+}
+
+TEST_F(WorldContentKitTest, PinsContentAndOrderedJoinsButIgnoresFormatting) {
+    bindings = Json::parse(bindings).dump();
+    manifest = Json::parse(manifest).dump();
+    EXPECT_NO_THROW((void)Load());
+    Change(manifest, "/parts/0/sound_id", "new_sound", "digest mismatch");
+    Change(atlas, "/biomes/0/surface/top", "Grass", "digest mismatch");
+    Change(atlas, "/biomes/1/vegetation/scatter", {"dry_shrub", "cactus"}, "digest mismatch");
+    auto reordered = Json::parse(atlas);
+    std::swap(reordered.at("biomes").at(0), reordered.at("biomes").at(1));
+    atlas = reordered.dump();
+    Refuses("digest mismatch");
+}
+} // namespace
