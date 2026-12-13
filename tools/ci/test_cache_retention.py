@@ -297,10 +297,10 @@ class CacheRetentionTests(unittest.TestCase):
         self.assertEqual(self.obsolete(caches, heads, "B", active_shas={"", "Z"}), [1])
 
     def test_pull_request_caches_live_only_while_recent_or_rerunning(self):
-        pull = "refs/pull/7/merge"
+        pull = "refs/pull/first/merge"
         caches = [self.cache(1, "linux-x64-gcc-ccache-config-devel"),
                   self.cache(2, "linux-x64-gcc-ccache-config-P", pull, size=400_000_000),
-                  self.cache(3, "linux-x64-gcc-ccache-config-Q", "refs/pull/8/merge", size=400_000_000)]
+                  self.cache(3, "linux-x64-gcc-ccache-config-Q", "refs/pull/second/merge", size=400_000_000)]
         heads = {"refs/heads/devel": "devel"}
         # Alone in their groups, pull request caches are still not reserved as newest.
         self.assertEqual(self.obsolete(caches, heads, "devel"), [3, 2])
