@@ -705,8 +705,10 @@ invocation, including tool fallback and failure propagation.
 
 Acceptance refresh and restart custody are specified in
 [acceptance-refresh.md](acceptance-refresh.md). Its registered contract partitions include
-recovery and custody tests, with four separate public-tree partitions; all keep
-the existing labels and 30-second deadlines. Run the complete Python suite and
+recovery and custody tests, with eight separate public-tree partitions; all keep
+the existing labels and 30-second deadlines. The headroom tooling contract pins
+at least eight public-tree scans and bounds the active-region report fixtures
+and C++ source-search scope without wall-clock assertions. Run the complete Python suite and
 static inventories without a project build. For document generation, choose a
 fresh receipt path in an existing caller metadata directory outside the checkout
 and Git metadata (the `callerMetadata` variable below):
