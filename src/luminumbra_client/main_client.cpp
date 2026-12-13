@@ -2547,7 +2547,7 @@ int main(int argc, char* argv[]) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGui::GetIO().IniFilename = nullptr; // Layouts persist only through user.developer.
-        Luminumbra::Client::Debug::ApplyDeveloperTheme();
+        Luminumbra::Client::Debug::ApplyDeveloperTheme({}, root_path_str);
         ImGui_ImplGlfw_InitForOpenGL(window, false);
         ImGui_ImplOpenGL3_Init("#version 450");
         imgui_started = true;
@@ -3720,6 +3720,18 @@ int main(int argc, char* argv[]) {
             if (g_playerController)
                 g_playerController->ApplyKeyBindings(g_systemConfig);
             developerConsole.Bindings().Validate();
+        };
+        sb.GetThemeId = [&] {
+            return g_systemConfig.user().theme_id;
+        };
+        sb.SetThemeId = [&](const std::string& id) {
+            g_systemConfig.user().theme_id = id;
+        };
+        sb.GetReducedMotion = [&] {
+            return g_systemConfig.user().reduced_motion;
+        };
+        sb.SetReducedMotion = [&](bool value) {
+            g_systemConfig.user().reduced_motion = value;
         };
         sb.GetTextScale = [&] {
             return g_systemConfig.user().text_scale;
