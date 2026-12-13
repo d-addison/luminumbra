@@ -77,6 +77,34 @@ GetCommandLineOption(int argc, char* argv[], const std::string& flag, const std:
     return fallback;
 }
 
+std::optional<float> ParseCommandLineFloatOption(int argc, char* argv[], const std::string& flag) {
+    if (!HasCommandLineOption(argc, argv, flag))
+        return std::nullopt;
+    const std::string value = GetCommandLineOption(argc, argv, flag, {});
+    float parsed = 0.0f;
+    if (!Core::ParseNumber(value, parsed))
+        throw std::invalid_argument("Invalid numeric operand for " + flag);
+    return parsed;
+}
+
+std::optional<std::array<float, 3>>
+ParseCommandLineFloat3Option(int argc, char* argv[], const std::string& flag) {
+    if (!HasCommandLineOption(argc, argv, flag))
+        return std::nullopt;
+    const std::string value = GetCommandLineOption(argc, argv, flag, {});
+    std::string_view remaining = value;
+    std::array<float, 3> parsed{};
+    for (std::size_t index = 0; index < parsed.size(); ++index) {
+        const auto comma = remaining.find(',');
+        if ((index < parsed.size() - 1) != (comma != std::string_view::npos) ||
+            !Core::ParseNumber(remaining.substr(0, comma), parsed[index]))
+            throw std::invalid_argument("Invalid three-component numeric operand for " + flag);
+        if (comma != std::string_view::npos)
+            remaining.remove_prefix(comma + 1);
+    }
+    return parsed;
+}
+
 int GetCommandLineIntOption(int argc, char* argv[], const std::string& flag, int fallback) {
     const std::string value = GetCommandLineOption(argc, argv, flag, {});
     if (value.empty()) {

@@ -57,7 +57,8 @@ enum class NearTerrainRefinementResult {
 // original triangle at the same X/Z (allow 0.001 m for float interpolation
 // roundoff). Non-height-like lattices refuse wholesale. The mesh and lattice
 // must come from the same immutable snapshot; this kernel never accesses a world.
-// Child triangles preserve the source's flat last-vertex material convention.
+// Child triangles preserve the source's flat last-vertex material convention;
+// foliage ground queries classify every child by that same centre vertex.
 // Input material IDs must fit a byte. Added render vertices use bit 31 as a
 // coverage flag, bits 0..7 as the flat ID, and five 3-bit numerators in bits
 // 8..22 (Stone, Soil, Grass, Sand, Deepslate), each divided by six. Both halves

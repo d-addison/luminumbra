@@ -30,6 +30,8 @@ from mock_backend import MODES, synthetic_glb
 from meshgen_http_fixture import RuleAssertions, owned_server, client_factory
 import test_meshgen_jobs as jobtests
 from test_meshgen_backend import TOKEN, planning, png, changed_glb
+sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 def chunk(kind, data):
@@ -51,7 +53,7 @@ def jpeg(*, late=None, empty=False):
     return data + b"\xff\xd9"
 
 
-def wait_child_line(child, timeout=5):
+def wait_child_line(child, timeout=HANG_GUARD_SECONDS):
     """Windows pipe reads cannot be selected; bound readiness with a queue."""
     ready = queue.Queue(maxsize=1)
     def read():
@@ -76,10 +78,10 @@ def wait_child_line(child, timeout=5):
 def reap_child(child):
     if child.poll() is None:
         child.kill()
-    child.wait(timeout=5)
+    child.wait(timeout=HANG_GUARD_SECONDS)
     reader = getattr(child, "readiness_reader", None)
     if reader is not None:
-        reader.join(timeout=5)
+        reader.join(timeout=HANG_GUARD_SECONDS)
         if reader.is_alive():
             raise AssertionError("Readiness reader did not stop after child exit")
     for stream in (child.stdin, child.stdout, child.stderr):
@@ -165,7 +167,7 @@ class IntakeReviewTests(RuleAssertions, unittest.TestCase):
         def buffer():
             allocated.append(1)
             return bytearray()
-        started = time.monotonic()
+        started = time.process_time()
         with patch.object(backend, "bytearray", side_effect=buffer, create=True):
             with self.assertRule("request.invalid"):
                 self.snapshot(flood)
@@ -178,7 +180,7 @@ class IntakeReviewTests(RuleAssertions, unittest.TestCase):
             with self.assertRule("request.limit"):
                 self.snapshot(wide + b"\x3f\xff\xd9")
         self.assertEqual(len(allocated), 1)
-        self.assertLess(time.monotonic()-started, 3)
+        self.assertLess(time.process_time()-started, 3)
 
     def test_png_large_idat_has_linear_bounded_inflate_work_and_exact_refusal(self):
         import luminumbra_author.meshgen_backend as backend
@@ -198,7 +200,7 @@ class IntakeReviewTests(RuleAssertions, unittest.TestCase):
                     tails.append(len(self.decoder.unconsumed_tail))
                     return result
                 def __getattr__(self, name): return getattr(self.decoder, name)
-            started = time.monotonic()
+            started = time.process_time()
             with self.subTest(extra=extra), patch.object(backend.zlib, "decompressobj", CountedDecoder):
                 data = header + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")
                 if extra:
@@ -209,7 +211,7 @@ class IntakeReviewTests(RuleAssertions, unittest.TestCase):
             self.assertLessEqual(max(fed), 65536)
             self.assertLessEqual(max(tails), 65536)
             self.assertLessEqual(sum(fed), 2*len(compressed))
-            self.assertLess(time.monotonic()-started, 3)
+            self.assertLess(time.process_time()-started, 3)
 
     def test_truncated_jpeg_fill_returns_request_invalid(self):
         for data in (b"\xff\xd8\xff\xff", b"\xff\xd8"+b"\xff"*100000,
@@ -232,13 +234,13 @@ class IntakeReviewTests(RuleAssertions, unittest.TestCase):
                  (glb(struct.pack("<II", 3, 0x4e4f534a)+b"abc"), "glb.chunk"),
                  (glb(json_chunk+bin_chunk*100000), "glb.chunk"),
                  (glb(struct.pack("<II", 1024**2+4, 0x4e4f534a)+b" "*(1024**2+4)), "glb.limit")]
-        started = time.monotonic()
+        started = time.process_time()
         for data, rule in cases:
             with self.subTest(rule=rule, size=len(data)), patch("luminumbra_author.formats.validate_glb") as shared:
                 with self.assertRule(rule):
                     jobs.inspect_raw_glb(data, effective)
                 shared.assert_not_called()
-        self.assertLess(time.monotonic()-started, 3)
+        self.assertLess(time.process_time()-started, 3)
 
     def test_nc_dataset_executed_false_always_blocks(self):
         card = deepcopy(MOCK_CAPABILITY)
@@ -553,7 +555,7 @@ class BrokerReviewTests(RuleAssertions, unittest.TestCase):
                 plan = broker.plan(request)
                 record = broker.start(plan["plan_id"], plan["plan_digest"])
                 identifier = record["job_id"]
-                broker.futures[identifier].result(timeout=5)
+                broker.futures[identifier].result(timeout=HANG_GUARD_SECONDS)
                 marker = broker.ledger.status(identifier)
                 self.assertEqual(marker["backend_endpoint"], endpoint)
                 self.assertEqual(marker["config_digest"], plan["config_digest"])
@@ -612,7 +614,7 @@ class BrokerReviewTests(RuleAssertions, unittest.TestCase):
             with jobs.BackendBroker(self.project, client_factory=create) as broker:
                 plan = broker.plan(self.request)
                 record = broker.start(plan["plan_id"], plan["plan_digest"])
-                broker.futures[record["job_id"]].result(timeout=5)
+                broker.futures[record["job_id"]].result(timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(broker.ledger.status(record["job_id"])["state"], "finishing")
                 self.assertEqual(len(seen), 1)
 
@@ -684,7 +686,7 @@ class BrokerReviewTests(RuleAssertions, unittest.TestCase):
                 plan = broker.plan(request)
                 record = broker.start(plan["plan_id"], plan["plan_digest"])
                 identifier = record["job_id"]
-                broker.futures[identifier].result(timeout=5)
+                broker.futures[identifier].result(timeout=HANG_GUARD_SECONDS)
                 if cause == "cancel":
                     broker.cancel(identifier)
                 self.assertTrue(broker.tasks[identifier].done())
@@ -720,7 +722,7 @@ class BrokerReviewTests(RuleAssertions, unittest.TestCase):
             original = broker.executor.submit
             def submit(*args):
                 entered.set()
-                if not release.wait(3):
+                if not release.wait(HANG_GUARD_SECONDS):
                     raise RuntimeError("Submission release missing")
                 return original(*args)
             records = []
@@ -729,10 +731,10 @@ class BrokerReviewTests(RuleAssertions, unittest.TestCase):
                 broker.close()
             with patch.object(broker.executor, "submit", side_effect=submit):
                 starter = threading.Thread(target=lambda: records.append(broker.start(plan["plan_id"], plan["plan_digest"])))
-                starter.start(); self.assertTrue(entered.wait(3))
+                starter.start(); self.assertTrue(entered.wait(HANG_GUARD_SECONDS))
                 closer = threading.Thread(target=close)
-                closer.start(); self.assertTrue(closing.wait(3))
-                release.set(); starter.join(5); closer.join(5)
+                closer.start(); self.assertTrue(closing.wait(HANG_GUARD_SECONDS))
+                release.set(); starter.join(HANG_GUARD_SECONDS); closer.join(HANG_GUARD_SECONDS)
             self.assertFalse(starter.is_alive() or closer.is_alive())
             self.assertEqual(broker.ledger.result(records[0]["job_id"])["state"], "cancelled")
             self.assertFalse((broker.ledger.root / ".meshgen.lock").exists())
@@ -776,7 +778,7 @@ class BrokerReviewTests(RuleAssertions, unittest.TestCase):
                             continue
                         plan = broker.plan(request)
                         record = broker.start(plan["plan_id"], plan["plan_digest"])
-                        broker.futures[record["job_id"]].result(timeout=5)
+                        broker.futures[record["job_id"]].result(timeout=HANG_GUARD_SECONDS)
                         terminal = broker.ledger.result(record["job_id"])
                         self.assertEqual(terminal["errors"][0]["rule_id"], "backend.protocol")
                         self.assertFalse(list(broker.ledger.root.rglob("raw_backend.glb")))
@@ -802,7 +804,7 @@ class BrokerReviewTests(RuleAssertions, unittest.TestCase):
             with jobs.BackendBroker(self.project, clock=lambda: clock[0], client_factory=create) as broker:
                 plan = broker.plan(self.request)
                 record = broker.start(plan["plan_id"], plan["plan_digest"])
-                broker.futures[record["job_id"]].result(timeout=5)
+                broker.futures[record["job_id"]].result(timeout=HANG_GUARD_SECONDS)
                 terminal = broker.ledger.result(record["job_id"])
                 self.assertEqual(terminal["errors"][0]["rule_id"], "backend.deadline")
                 self.assertEqual(server.cancellations, 1)

@@ -48,6 +48,10 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/debug/WorldGenViewer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DebugCamera.cpp
 
+    # Input devices (backend-neutral gamepad seam + GLFW backend)
+    ${CMAKE_CURRENT_LIST_DIR}/input/GamepadInput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/input/GlfwGamepadBackend.cpp
+
     # Player
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 

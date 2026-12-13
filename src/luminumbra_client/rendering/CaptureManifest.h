@@ -7,6 +7,7 @@
 #include <map>
 #include <string>
 #include <variant>
+#include <vector>
 
 namespace Luminumbra::Rendering {
 
@@ -64,6 +65,25 @@ std::string BuildCaptureManifest(const CaptureManifestInput& input,
                                  CaptureManifestStatus status,
                                  const std::string& reason);
 std::filesystem::path CaptureManifestPath(const std::filesystem::path& capture);
+
+// Capture-specific outputs written beside the image and diagnostic bundle. Every
+// one of them belongs in destination admission before any writer is admitted.
+// Frame-scan health verdict, named from the scan report path.
+inline std::filesystem::path FrameScanHealthPath(const std::filesystem::path& report) {
+    auto health = report;
+    health.replace_extension(".health.json");
+    return health;
+}
+// The scan report is the report path itself; the health verdict is its sidecar.
+inline std::vector<std::filesystem::path>
+FrameScanCaptureSidecars(const std::filesystem::path& report) {
+    return {report, FrameScanHealthPath(report)};
+}
+// Failure report written next to a benchmark screenshot.
+inline std::filesystem::path
+BenchmarkScreenshotFailureReport(const std::filesystem::path& screenshot) {
+    return std::filesystem::path(screenshot.string() + ".json");
+}
 
 // Render-thread owner, used only inside explicit CLI capture branches. Begin must
 // succeed before readback/output. Finish publishes the verdict after all payloads

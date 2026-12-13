@@ -313,6 +313,18 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("else { EXPECT_EQ(carried, credited); }", regression)
         self.assertNotIn("Planning::Build(", regression)
 
+    def test_water_publication_preflights_appended_consumer_and_water_work(self):
+        source = (ROOT / "src/luminumbra_common/systems/RegionalWater.cpp").read_text(
+            encoding="utf-8")
+        execute = function(source, "void WaterSystem::ExecuteRegionalPlan(")
+        publication = "stage.Publish(m_shield_system, &m_mesh_invalidations, completed);"
+        self.assertLess(execute.index("completed.push_back(work);"),
+                        execute.index(publication))
+        self.assertIn("completed.resize(original_size); throw;",
+                      function(execute, "catch (...)"))
+        publish = function(source, "void Transaction::Publish(")
+        self.assertIn("prepare_water_patch(m_patches, m_debts, pending_work)", publish)
+
     def test_simulation_filters_large_due_schedules_before_both_planning_passes(self):
         source = (ROOT / "src/luminumbra_common/systems/RegionalWater.cpp").read_text(
             encoding="utf-8")

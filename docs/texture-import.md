@@ -27,6 +27,15 @@ single texel cannot represent half coverage with a binary test. Coverage filteri
 does not prove silhouette or final renderer fidelity; inspect cutout edges and LOD
 transitions in the consuming renderer.
 
+Coverage matching scales alpha bytes only, and conversions are deterministic: the
+same inputs and arguments give identical bytes. Mip zero is the source (or its
+resized form) verbatim. The first generated mip is scaled to the closest coverage
+that one alpha factor can reach, preferring more coverage on a tie. Deeper mips are
+filtered from already scaled alpha, so their coverage can drift by a few texels from
+the base fraction; the importer tests bound that drift on their fixtures. Because
+the resampler weights color by alpha, color below the first generated mip can differ
+from an unscaled conversion by rounding.
+
 The existing `--alpha-mask opacity.png` option replaces alpha from a separate,
 matching opacity image and preserves coverage at cutoff 0.5. Supplying
 `--alpha-cutoff` alongside that mask selects a different threshold. Existing calls

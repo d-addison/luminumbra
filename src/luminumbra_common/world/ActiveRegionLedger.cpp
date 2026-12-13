@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -261,6 +262,76 @@ struct ActiveRegionLedger::EnergyPublication {
         return completed.insert(std::move(node)).position->second;
     }
 };
+
+bool ActiveRegionLedger::prepare_water_patch(std::span<const WaterPatch> patches,
+                                             WaterDebts& scratch,
+                                             std::span<const RegionWork> pending_work) const {
+    if (patches.size() > kMaxRegions || &scratch == &m_waterDebts) {
+        return false;
+    }
+    auto count = m_waterDebts.size();
+    for (std::size_t i = 0; i < patches.size(); ++i) {
+        const auto& patch = patches[i];
+        const auto record = m_records.find(patch.key);
+        if ((i != 0 && patches[i - 1].key >= patch.key) || record == m_records.end() ||
+            record->second.state == RegionState::Frozen || patch.debt > kMaxWaterDebt) {
+            return false;
+        }
+        count -= m_waterDebts.contains(patch.key) ? std::size_t{1} : std::size_t{0};
+        if (patch.debt != 0) {
+            ++count;
+        }
+    }
+    // Every count is <= 2^20; the full envelope sum fits even 32-bit size_t.
+    const auto extension_bytes = [](std::size_t owners) {
+        return owners == 0 ? std::size_t{0} : 10u + 16u * owners;
+    };
+    const auto bytes = kHeaderBytes + m_records.size() * kRecordBytes + 8u + 4u + 7u +
+                       (m_nextPersistentId == 1 ? 0u : 14u) +
+                       extension_bytes(energy_ages().size()) + extension_bytes(count) +
+                       extension_bytes(completed_work().size());
+    if (count > kMaxRegions || bytes > kMaxFileBytes) {
+        return false;
+    }
+    if (!pending_work.empty()) {
+        // Saturating nonnegative sums stay positive across duplicate owner entries.
+        // Known-owner validation bounds this set to kMaxRegions nodes.
+        std::set<RegionKey> owners;
+        for (const auto& work : pending_work) {
+            if (!m_records.contains(work.key)) {
+                return false;
+            }
+            const auto total = Sum(Sum(work.region_ticks, work.entity_updates),
+                                   Sum(work.water_cells, work.page_updates));
+            if (total != 0) {
+                owners.insert(work.key);
+            }
+        }
+        std::size_t additions = 0;
+        if (m_energyPublication) {
+            for (const auto& [key, record] : m_energyPublication->adopted_owners) {
+                (void)record;
+                additions += m_records.contains(key) ? 0u : 1u;
+            }
+        }
+        if (additions > kMaxRegions - m_records.size() ||
+            !encodable_with_counts(energy_ages().size(),
+                                   count,
+                                   owners.size(),
+                                   next_persistent_id() != 1,
+                                   m_records.size() + additions)) {
+            return false;
+        }
+    }
+    WaterDebts next;
+    for (const auto& patch : patches) {
+        if (patch.debt != 0) {
+            next.emplace(patch.key, patch.debt);
+        }
+    }
+    scratch.swap(next);
+    return true;
+}
 
 bool ActiveRegionLedger::prepare_owner_adoption(std::span<const RegionKey> owners) {
     if (owners.size() > kMaxRegions)

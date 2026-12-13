@@ -106,7 +106,7 @@ struct SettingsBridge {
     std::function<bool()> Save;
 };
 
-class Rml_UIManager {
+class RmlUiManager {
 public:
     // Changes on successful document replacement, including hot reload.
     // Menu images must not cross that boundary.
@@ -120,12 +120,12 @@ public:
     const BackdropBlurQuality& GetBackdropBlurQuality() const {
         return m_backdropBlur;
     }
-    Rml_UIManager(const std::string& asset_root_path);
-    ~Rml_UIManager();
+    RmlUiManager(const std::string& asset_root_path);
+    ~RmlUiManager();
 
     // Prevent copying
-    Rml_UIManager(const Rml_UIManager&) = delete;
-    Rml_UIManager& operator=(const Rml_UIManager&) = delete;
+    RmlUiManager(const RmlUiManager&) = delete;
+    RmlUiManager& operator=(const RmlUiManager&) = delete;
 
     void Init(GLFWwindow* window, IAudioManager* audioManager);
     void Shutdown();
@@ -340,7 +340,10 @@ private:
     double m_lastUiFrameMs = 0.0;
 
     // Static pointer to the active instance for callbacks
-    static Rml_UIManager* s_active_manager;
+    static RmlUiManager* s_active_manager;
 };
+
+// Temporary alias for callers that still use the old name; #1603 removes it once they are migrated.
+using Rml_UIManager = RmlUiManager;
 
 } // namespace Luminumbra::Client

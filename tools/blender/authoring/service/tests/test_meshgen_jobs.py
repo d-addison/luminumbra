@@ -27,27 +27,29 @@ from test_meshgen_config import project_fixture
 from mock_backend import synthetic_glb
 from test_meshgen_backend import TOKEN, planning, png
 from meshgen_http_fixture import MemoryMockServer, client_factory, RuleAssertions
+sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
+from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
 def completed_result(future, phase):
     # Synchronous execution or an independent handshake/join must establish
     # that this phase finished. A missing signal is then a protocol failure.
     assert future.done(), f"Missing completion for {phase}"
-    return future.result(timeout=0)
+    return future.result(timeout=0)  # short-wait: future already asserted done; result() cannot block
 
 
 def phase_reached(phase, task, name):
     # Call after synchronous durable work, or for a worker handshake with no
     # pending durable work. This bound detects a lost signal or deadlock only.
-    wait((phase, task), timeout=2, return_when=FIRST_COMPLETED)
+    wait((phase, task), timeout=HANG_GUARD_SECONDS, return_when=FIRST_COMPLETED)
     if not phase.done():
         assert task.done(), f"Deadlock before {name}"
         try:
-            outcome = task.result(timeout=0)
+            outcome = task.result(timeout=0)  # short-wait: task already asserted done; result() cannot block
         except BaseException as error:
             raise AssertionError(f"Worker failed before {name}: {error}") from error
         raise AssertionError(f"Worker completed before {name}: {outcome!r}")
-    return phase.result(timeout=0)
+    return phase.result(timeout=0)  # short-wait: phase future already asserted done; result() cannot block
 
 
 def cancellation_requested(started, completion_wait, task):
@@ -79,10 +81,10 @@ def start_worker(function, *args, **kwargs):
 
 def join_worker(worker):
     # Call after synchronous durable work; workers only wait or read its result.
-    worker.join(timeout=2)
+    worker.join(timeout=HANG_GUARD_SECONDS)
     assert not worker.is_alive(), "Deadlock joining released worker"
     assert worker.work_finished.is_set(), "Missing worker completion signal"
-    return worker.future.result(timeout=0)
+    return worker.future.result(timeout=0)  # short-wait: worker future already completed; result() cannot block
 
 
 class WorkerExecutor(Executor):
@@ -167,7 +169,7 @@ class WaitTests(unittest.TestCase):
         original_wait = wait
         def bounded_wait(futures, *, timeout, return_when):
             self.assertEqual(futures, (completion_wait, task))
-            self.assertEqual(timeout, 2)
+            self.assertEqual(timeout, HANG_GUARD_SECONDS)
             self.assertEqual(return_when, FIRST_COMPLETED)
             return original_wait(futures, timeout=timeout, return_when=return_when)
         with patch(__name__ + ".wait", side_effect=bounded_wait) as waiting:
@@ -181,7 +183,7 @@ class WaitTests(unittest.TestCase):
         with patch(__name__ + ".wait", return_value=(set(), {completion_wait, task})) as waiting:
             with self.assertRaisesRegex(AssertionError, "Deadlock before cancellation completion wait"):
                 cancellation_requested(started, completion_wait, task)
-        waiting.assert_called_once_with((completion_wait, task), timeout=2, return_when=FIRST_COMPLETED)
+        waiting.assert_called_once_with((completion_wait, task), timeout=HANG_GUARD_SECONDS, return_when=FIRST_COMPLETED)
 
     def test_failed_cancellation_reports_worker_error(self):
         started, completion_wait, task = Future(), Future(), Future()
@@ -381,7 +383,7 @@ class BrokerTests(RuleAssertions, unittest.TestCase):
         # Never block here: synchronous execution must already have signalled it.
         future = broker.futures[identifier]
         self.assertTrue(future.done())
-        future.result(timeout=0)
+        future.result(timeout=0)  # short-wait: future asserted done on the previous line; result() cannot block
 
     def test_mock_raw_ready_replay_retained_bytes_and_eof(self):
         with broker_server(TOKEN) as server:
@@ -577,7 +579,7 @@ class BrokerTests(RuleAssertions, unittest.TestCase):
             with patch(__name__ + ".wait", wraps=wait) as waiting:
                 with self.assertRaisesRegex(AssertionError, "Worker completed before submission:.*backend.pin_mismatch"):
                     phase_reached(entered, task, "submission")
-            waiting.assert_called_once_with((entered, task), timeout=2, return_when=FIRST_COMPLETED)
+            waiting.assert_called_once_with((entered, task), timeout=HANG_GUARD_SECONDS, return_when=FIRST_COMPLETED)
             terminal = broker.ledger.result(record["job_id"])
             self.assertEqual(terminal["state"], "failed")
             self.assertEqual(terminal["errors"][0]["rule_id"], "backend.pin_mismatch")

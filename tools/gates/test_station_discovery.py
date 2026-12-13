@@ -39,6 +39,17 @@ def candidate(x=0, z=0, cz=0, cx=0, index=0):
 
 
 class ContractTests(unittest.TestCase):
+    def test_diagnostic_hydro_validation_precedes_world_construction(self):
+        for filename in ("station_discovery.cpp", "world_anomaly_sweep.cpp"):
+            with self.subTest(filename=filename):
+                source = (HERE.parent / filename).read_text(encoding="utf-8")
+                entry = source[source.index("const auto loaded = LoadTerrainPreset"):]
+                self.assertIn("CheckHydroDomain(", entry)
+                self.assertLess(entry.index("CheckHydroDomain("),
+                                entry.index("const Systems::SHIELD_WorldSystem world(")
+                                if filename == "world_anomaly_sweep.cpp" else
+                                entry.index("const Luminumbra::Systems::SHIELD_WorldSystem world("))
+
     def test_capture_bounds_names_and_entries_before_retaining_validated_json(self):
         source = (HERE.parent / "station_discovery.cpp").read_text(encoding="utf-8")
         capture = source[source.index("Snapshot CaptureInputs("):

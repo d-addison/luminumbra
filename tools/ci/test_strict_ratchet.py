@@ -438,6 +438,16 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, sr.EXIT_ERROR)
         self.assertIn("missing compile database entry", err)
 
+    def test_changed_source_outside_first_party_without_a_database_entry_is_not_an_error(self):
+        # The vendored GL3 backend has no default-build entry; changed_tus selects fully for it.
+        self.write_baseline(Counter())
+        gl3 = self.root / "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp"
+        gl3.parent.mkdir(parents=True, exist_ok=True)
+        gl3.write_text("", encoding="utf-8")
+        self.changed = {gl3}
+        code, _, err = self.main(tu=None)
+        self.assertEqual((code, self.compiled), (0, []), err)
+
     def test_seed_creates_but_never_overwrites_a_baseline(self):
         self.violation()
         self.output[OTHER] = gcc_line(str(self.other), 3, "conversion")

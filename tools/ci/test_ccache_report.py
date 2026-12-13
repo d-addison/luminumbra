@@ -102,6 +102,12 @@ def report_problems(job: str, label_prefix: str) -> list[str]:
     stats = code_only(step_text(job, "Report compiler cache statistics"))
     if "ccache -s -v" not in stats:
         problems.append("the report step lost ccache -s -v")
+    # A lane may run the report from its own single-command step (the workflow-trust
+    # checker only proves a setup-python interpreter call when it is the whole step).
+    try:
+        stats += "\n" + code_only(step_text(job, "Summarize compiler cache statistics"))
+    except AssertionError:
+        pass
     if not re.search(r"tools/ci/ccache_report\.py report --label \"" + re.escape(label_prefix), stats):
         problems.append("the report step does not run ccache_report.py with its lane label")
     return problems
