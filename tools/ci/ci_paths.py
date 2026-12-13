@@ -110,6 +110,7 @@ PYTHON_TESTS = (
     "tools/static_preview/test_refusal_filesystem_calls.py",
     "tools/ci/test_slowest_tests.py",
     "tools/ci/test_validate_performance_measurement.py",
+    "tools/ci/test_validate_assets.py",
     "tools/ci/test_validate_public_tree.py",
     "tools/ci/test_validate_visual_catalog.py",
     "tools/ci/test_tidy_cache.py",
