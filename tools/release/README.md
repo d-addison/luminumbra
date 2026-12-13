@@ -149,6 +149,20 @@ replacing the SHA and location with the actual result. Bare issue references,
 generic issue URLs, placeholder text, abbreviated or different SHAs, local paths
 and extra fields refuse draft creation. These offline evidence-syntax checks are
 a fail-closed precondition; they do not fetch URLs or inspect record contents.
+Before CUT-RC or CUT-FINAL, the gate validator requires the exact regular file
+`docs/release-notes-<tag>.md` (including the tag's `v` prefix) in the candidate
+commit. Add it to the qualified source commit before producing release records:
+the record-only commit cannot change qualified source content. An untracked file,
+a symlink, empty notes, invalid UTF-8, or more than 125,000 Unicode characters
+refuses qualification. Missing-file diagnostics name the exact path to add.
+
+`release_notes.py` also checks the exact body immediately before release creation.
+The fallback for generated notes captures the body through the generate-notes API,
+validates it, then uses `--notes-file`; it never passes `--generate-notes` directly
+to release creation. Oversized bodies fail with the actual count and the limit,
+before a draft is created. Shorten curated notes before retrying; changing main
+cannot repair the contents of an already-cut tag.
+
 The workflow creates a **draft** GitHub release with `gh release create --draft`
 on both the notes-file and generated-notes paths. For manual tag pushes, the repository
 owner must review every gate record's referenced evidence, verify that it exists
