@@ -8765,6 +8765,8 @@ int main(int argc, char* argv[]) {
             !runtime_state_recorder.write_shutdown_progress(shutdown_milestones)) {
             LUMINUMBRA_CORE_ERROR("Shutdown progress record after '{}' was not written completely",
                                   milestone);
+            if (exit_code == 0)
+                exit_code = 1;
         }
     };
     if (incremental_shutdown_record) {
@@ -8772,6 +8774,8 @@ int main(int argc, char* argv[]) {
         // in the first stage cannot leave a previous run's completed record in place.
         if (!runtime_state_recorder.write_shutdown_progress(shutdown_milestones)) {
             LUMINUMBRA_CORE_ERROR("Initial shutdown progress record was not written completely");
+            if (exit_code == 0)
+                exit_code = 1;
         }
     }
 
@@ -8856,9 +8860,11 @@ int main(int argc, char* argv[]) {
         if (!runtime_state_recorder.write_shutdown(shutdown_milestones, shutdown_job_stats)) {
             LUMINUMBRA_CORE_ERROR("Final shutdown record was not written completely; this run's "
                                   "shutdown is not recorded as complete");
-            // Do not let a run whose final shutdown record is missing or truncated pass as a
+            // Normal play writes under the runtime root, which a packaged install may keep
+            // read-only, so the failure is only logged there. With the hang watchdog's
+            // evidence record armed, a missing or truncated final record must not pass as a
             // clean shutdown: reuse the generic failure code when nothing worse is set.
-            if (exit_code == 0)
+            if (incremental_shutdown_record && exit_code == 0)
                 exit_code = 1;
         }
         if (hang_watchdog) {

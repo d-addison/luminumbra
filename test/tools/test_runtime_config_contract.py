@@ -542,6 +542,21 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertLess(self.client.index("if(!capture_size.empty()&&"),
                         self.client.index("g_uiManager=std::make_unique<"))
 
+    def test_failed_shutdown_records_fail_the_exit_only_in_evidence_mode(self):
+        progress = cpp_block(self.client, "if(incremental_shutdown_record&&"
+                             "!runtime_state_recorder.write_shutdown_progress(")
+        self.assertIn("LUMINUMBRA_CORE_ERROR(", progress)
+        self.assertIn("if(exit_code==0)exit_code=1;", progress)
+        armed = cpp_block(self.client, "if(incremental_shutdown_record){")
+        initial = cpp_block(armed, "if(!runtime_state_recorder.write_shutdown_progress(")
+        self.assertIn("if(exit_code==0)exit_code=1;", initial)
+        # Normal play may run from a read-only package root: only the watchdog's evidence
+        # record turns a failed final shutdown write into a nonzero exit.
+        final = cpp_block(self.client, "if(!runtime_state_recorder.write_shutdown(")
+        self.assertIn("LUMINUMBRA_CORE_ERROR(", final)
+        self.assertIn("if(incremental_shutdown_record&&exit_code==0)exit_code=1;", final)
+        self.assertNotIn("if(exit_code==0)exit_code=1;", final)
+
     def test_all_initialization_refusals_share_normal_teardown(self):
         for anchor, code in (("if(!window)", "-1"),
                              ("if(!gladLoadGLLoader(", "-1"),
