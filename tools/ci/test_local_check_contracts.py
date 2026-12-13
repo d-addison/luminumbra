@@ -511,7 +511,10 @@ class RegistrationTests(unittest.TestCase):
         workflow = workflow_sources()
         jobs = policy.jobs(workflow)
         names = []
-        for job, platform in (("linux", "linux"), ("windows-msvc", "windows")):
+        # Linux runs the same two-shard union for routine and qualification
+        # runs; Windows keeps its single full qualification producer.
+        for job, platform, expected in (("linux", "linux", [[1, 2]]),
+                                        ("windows-msvc", "windows", [[0], [1, 2]])):
             with self.subTest(job=job):
                 steps = {step.splitlines()[0].removeprefix("      - name: "): step
                          for step in policy.steps(jobs[job])}
@@ -522,7 +525,9 @@ class RegistrationTests(unittest.TestCase):
                                  "${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.shard }}")
                 matrix = policy.value(jobs[job], "shard", 8)
                 selections = [json.loads(value) for value in re.findall(r"fromJSON\('([^']+)'\)", matrix)]
-                self.assertEqual(selections, [[0], [1, 2]])
+                if not selections and matrix.startswith("["):
+                    selections = [json.loads(matrix)]
+                self.assertEqual(selections, expected)
                 for selection in selections:
                     for shard in selection:
                         rendered = name
@@ -531,7 +536,7 @@ class RegistrationTests(unittest.TestCase):
                             rendered = rendered.replace("${{ " + key + " }}", value)
                         self.assertNotIn("${{", rendered)
                         names.append(rendered)
-        self.assertEqual(len(names), 6)
+        self.assertEqual(len(names), 5)
         self.assertEqual(len(set(names)), len(names))
 
     def test_local_check_junit_producer_checker_and_upload_share_an_absolute_path(self):
