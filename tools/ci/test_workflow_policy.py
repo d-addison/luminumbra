@@ -2114,7 +2114,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Standalone Python contracts run separately from the GCC shards.
-            "linux": "72ad559a5f1791fccb2c608080a784f315e77bdbab6ee2ca7a9524a1c1c2f4a7",
+            "linux": "76374097b8c675e2033c835a07c003d4fb04f60c1c1dd5ac707171051f78b07a",
             "gns-compile-probe": "526ac5338e887912d62da8f29aea39ff6869e9d313a9cf00cdc5b4c64d452d40",
             "diligent-rhi": "2701e961c96d0ed1334fd2c90062af8d636bc3f827cdfa1e95b9dc5a6fa4e13c",
             "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
@@ -2938,7 +2938,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             producer_steps = {step.splitlines()[0].removeprefix("      - name: "): step for step in steps(producer)}
             if profile == "gcc":
                 for step in ("Clean compiler cache before saving", "Save compiler cache"):
-                    self.assertTrue(value(producer_steps[step], "if", 8).startswith("${{ matrix.shard == 1 && "))
+                    condition = value(producer_steps[step], "if", 8)
+                    self.assertTrue(condition.startswith("${{ matrix.shard == 1 && "))
+                    # Trusted pushes and non-draft pull requests save; a pull request's
+                    # cache is scoped to its merge ref, so only its own reruns restore it.
+                    self.assertIn("((github.event_name == 'push' && (github.ref == 'refs/heads/main' || "
+                                  "github.ref == 'refs/heads/devel')) || github.event_name == 'pull_request')", condition)
+                    self.assertIn("(github.event_name != 'pull_request' || github.event.pull_request.draft == false)", condition)
+                    self.assertIn("steps.compiler-cache.outputs.cache-hit != 'true'", condition)
                 self.assertNotIn("matrix.shard", producer_steps["Restore compiler cache"])
             else:
                 self.assertNotIn("actions/cache", producer)

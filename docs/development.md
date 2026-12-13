@@ -103,7 +103,12 @@ leaves 5.3 GB of the repository's 10 GB cache limit for package and analysis
 caches, grace-window generations and saves in progress. Devel receives frequent pushes; main rarely
 does. Main's newest caches remain reserved even when old, so infrequent main
 pushes do not create more headroom. The hosted lanes use standard runners and the
-existing cache actions, with zero extra cache spend and no paid cache service.
+existing cache actions, with zero extra cache spend and no paid cache service. The Linux/GCC lane's
+shard 1 also saves on non-draft pull requests (at most 400 MB each). GitHub scopes that cache to
+the pull request's merge ref, so only its own reruns restore it: a pull request whose header
+changes miss most of devel's cache can rerun warm instead of exceeding the job limit. Cleanup
+never reserves a pull request cache as a newest generation; it survives only the one-hour grace
+window or while a run of its SHA is queued or running.
 Fast compile also saves verified FetchContent sources under an exact dependency
 key, with a 500 MB uncompressed save cap and one retained generation per branch.
 Those two source generations add at most 1 GB to the 4.7 GB compiler-cache total,

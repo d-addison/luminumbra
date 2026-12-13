@@ -296,6 +296,24 @@ class CacheRetentionTests(unittest.TestCase):
         self.assertEqual(self.obsolete(caches, heads, "B", active_shas={"A"}), [])
         self.assertEqual(self.obsolete(caches, heads, "B", active_shas={"", "Z"}), [1])
 
+    def test_pull_request_caches_live_only_while_recent_or_rerunning(self):
+        pull = "refs/pull/7/merge"
+        caches = [self.cache(1, "linux-x64-gcc-ccache-config-devel"),
+                  self.cache(2, "linux-x64-gcc-ccache-config-P", pull, size=400_000_000),
+                  self.cache(3, "linux-x64-gcc-ccache-config-Q", "refs/pull/8/merge", size=400_000_000)]
+        heads = {"refs/heads/devel": "devel"}
+        # Alone in their groups, pull request caches are still not reserved as newest.
+        self.assertEqual(self.obsolete(caches, heads, "devel"), [3, 2])
+        # A queued or running rerun of the pull request keeps its exact SHA's cache.
+        self.assertEqual(self.obsolete(caches, heads, "devel", active_shas={"P"}), [3])
+        # Saves from the last hour survive for an immediate rerun.
+        caches[2]["created_at"] = (NOW - timedelta(minutes=10)).isoformat()
+        self.assertEqual(self.obsolete(caches, heads, "devel"), [2])
+        # A cleanup triggered by the pull request's own run keeps its cache.
+        self.assertEqual(self.obsolete(caches, heads, "P"), [])
+        # Branch caches keep their newest generation regardless.
+        self.assertNotIn(1, self.obsolete(caches, {}, ""))
+
     def test_cleanup_queries_every_active_status_and_protects_rerun_caches(self):
         self.assertEqual(len(IDLE_RUNS), 5)
         refs = json.dumps([{"ref": "refs/heads/devel", "object": {"sha": "B"}}])
