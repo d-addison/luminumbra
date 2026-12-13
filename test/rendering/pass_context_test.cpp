@@ -1291,9 +1291,9 @@ TEST(PassContext, GroundDecalTintsFromContextPositionAndScentMirror) {
         for (int i = 0; i < W; ++i) {
             const std::size_t o =
                 (static_cast<std::size_t>(j) * W + static_cast<std::size_t>(i)) * 4;
-            pos[o + 0] = (i + 0.5f) / W * 16.0f; // world X in [0,16]
-            pos[o + 1] = 1.0f;                   // nonzero -> not rejected as sky
-            pos[o + 2] = (j + 0.5f) / H * 16.0f; // world Z in [0,16]
+            pos[o + 0] = (static_cast<float>(i) + 0.5f) / W * 16.0f; // world X in [0,16]
+            pos[o + 1] = 1.0f; // nonzero -> not rejected as sky
+            pos[o + 2] = (static_cast<float>(j) + 0.5f) / H * 16.0f; // world Z in [0,16]
             pos[o + 3] = 1.0f;
         }
     }
@@ -2640,7 +2640,7 @@ TEST(PassContext, FoliageCappedCompactionAndIndependentRebuildAreByteStable) {
         for (int z = -3; z <= 3; ++z) {
             FoliagePass::ChunkScatter chunk;
             chunk.chunk_xz = {x, z};
-            chunk.origin = {x * 32.0f, 0, z * 32.0f};
+            chunk.origin = {static_cast<float>(x) * 32.0f, 0, static_cast<float>(z) * 32.0f};
             chunk.density = 1;
             chunk.biome_id = 1;
             chunks.push_back(chunk);
@@ -2711,7 +2711,7 @@ TEST(PassContext, FoliageGpuCapacityCountsOnlyColumnsInsideTheScatterHorizon) {
             for (int z = -radius; z <= radius; ++z) {
                 FoliagePass::ChunkScatter chunk;
                 chunk.chunk_xz = {x, z};
-                chunk.origin = {x * 16.0f, 0, z * 16.0f};
+                chunk.origin = {static_cast<float>(x) * 16.0f, 0, static_cast<float>(z) * 16.0f};
                 chunk.extent_m = 16;
                 chunk.density = 1;
                 chunk.biome_id = 1;
@@ -2770,7 +2770,8 @@ TEST(PassContext, FoliageGpuCapacityKeepsTheExistingUploadedColumnLimit) {
         for (int i = 0; i < live_columns + 600; ++i) {
             FoliagePass::ChunkScatter chunk;
             chunk.chunk_xz = {i % 32, i / 32};
-            chunk.origin = {(i % 32) * 16.0f, 0, (i / 32) * 16.0f};
+            chunk.origin = {
+                static_cast<float>(i % 32) * 16.0f, 0, static_cast<float>(i / 32) * 16.0f};
             chunk.extent_m = 16;
             chunk.density = i < live_columns ? 1.0f : 0.0f;
             chunk.biome_id = 1;
@@ -2838,7 +2839,7 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
         for (int z = -3; z <= 3; ++z) {
             FoliagePass::ChunkScatter chunk;
             chunk.chunk_xz = {x, z};
-            chunk.origin = {x * 32.0f, 0, z * 32.0f};
+            chunk.origin = {static_cast<float>(x) * 32.0f, 0, static_cast<float>(z) * 32.0f};
             chunk.density = 1;
             chunk.biome_id = 1;
             chunks.push_back(chunk);

@@ -286,8 +286,12 @@ void WorldGenViewer::RegenerateTexture() {
     for (int y = 0; y < m_textureSize; ++y) {
         for (int x = 0; x < m_textureSize; ++x) {
             // Map pixel coordinates to world coordinates for sampling
-            float worldX = (x - m_textureSize / 2.0f) * m_zoom + m_offsetX;
-            float worldZ = (y - m_textureSize / 2.0f) * m_zoom + m_offsetZ;
+            float worldX =
+                (static_cast<float>(x) - static_cast<float>(m_textureSize) / 2.0f) * m_zoom +
+                m_offsetX;
+            float worldZ =
+                (static_cast<float>(y) - static_cast<float>(m_textureSize) / 2.0f) * m_zoom +
+                m_offsetZ;
             Vec3 world_pos(worldX, m_sliceY, worldZ);
 
             const Systems::WorldGenLayerSample sample =

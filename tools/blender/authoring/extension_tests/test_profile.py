@@ -5,10 +5,12 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+if sys.version_info >= (3, 11):  # tomllib is absent on the Python 3.10 floor
+    import tomllib
 
 
 AUTHORING = Path(__file__).resolve().parents[1]
@@ -18,12 +20,14 @@ EXPORTER_PIN = "06723e7f58aa29513f951b67f1a5788d74693066c0cae6432da7230b162172fd
 
 
 class ProfileContracts(unittest.TestCase):
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib needs Python 3.11")
     def test_manifest_version_range(self):
         with (EXTENSION / "blender_manifest.toml").open("rb") as stream:
             manifest = tomllib.load(stream)
         self.assertEqual(manifest["blender_version_min"], "5.2.4")
         self.assertEqual(manifest["blender_version_max"], "5.2.5")
 
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib needs Python 3.11")
     def test_manifest_permission_and_tagline_lengths(self):
         with (EXTENSION / "blender_manifest.toml").open("rb") as stream:
             manifest = tomllib.load(stream)

@@ -1,3 +1,4 @@
+#include "FailureReport.h"
 #include "PreviewBuildIdentity.h"
 #include "ViewportServe.h"
 #include "authoring/PrefabDigest.h"
@@ -141,17 +142,6 @@ Json Parse(const std::vector<std::uint8_t>& bytes) {
             keys.pop_back();
         return true;
     });
-}
-// The refusal handler may only report on a directory it can inspect without throwing: an
-// output directory that became inaccessible must not replace the refusal with std::terminate.
-bool CanWriteFailureReport(const fs::path& output) {
-    std::error_code error;
-    if (!fs::is_directory(fs::status(output, error)) || error)
-        return false;
-    const auto report = fs::status(output / "failure.json", error);
-    if (error && report.type() != fs::file_type::not_found)
-        return false;
-    return !fs::exists(report);
 }
 } // namespace
 int main(int argc, char** argv) {
@@ -392,7 +382,7 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "static-preview refused: " << error.what() << '\n';
-        if (owns_output && CanWriteFailureReport(output)) {
+        if (owns_output && Luminumbra::Viewport::CanWriteFailureReport(output)) {
             try {
                 WriteJson(
                     output / "failure.json",

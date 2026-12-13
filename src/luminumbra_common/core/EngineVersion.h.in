@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <string_view>
@@ -17,12 +19,141 @@ std::string_view GetEngineVersion() noexcept;
 std::string_view GetEngineGitSha() noexcept;
 std::string_view GetEngineVersionString() noexcept;
 
+// Options of the client and the server that consume the next argument as their value, in
+// ascending byte order. The early version scan skips each value so that an option's value is
+// never mistaken for a version flag (`--seed --version` is a seed, not a version request).
+// tools/ci/test_engine_version_scan.py keeps this table in step with both parsers.
+inline constexpr std::array<std::string_view, 112> kEarlyScanValueOptions = {
+    "--artifact",
+    "--audio-telemetry-path",
+    "--autosave-ticks",
+    "--avatars",
+    "--bake-tree-impostor",
+    "--cam-pitch",
+    "--cam-pos",
+    "--cam-yaw",
+    "--capture-feature-profile",
+    "--capture-probe",
+    "--capture-size",
+    "--clients",
+    "--collision-radius",
+    "--coverage-radius",
+    "--crash-dir",
+    "--creature-archetype",
+    "--debug-goto",
+    "--debug-view",
+    "--declare-render-overrides",
+    "--foliage-density-scale",
+    "--frame-scan",
+    "--hang-watchdog-seconds",
+    "--heavy-resim",
+    "--horizon-radius",
+    "--host",
+    "--isolation-backdrop",
+    "--isolation-layers",
+    "--load-world",
+    "--lockstep-corrupt-tick",
+    "--lockstep-delay-input",
+    "--lockstep-dump",
+    "--memory-watermark-mb",
+    "--min-collision-chunks",
+    "--min-renderable-chunks",
+    "--mutate-replay-fixture",
+    "--npcs",
+    "--parked-bytes-limit",
+    "--perf-profile",
+    "--persistence-phase",
+    "--persistence-session-dir",
+    "--player-id",
+    "--port",
+    "--preset",
+    "--preset-json",
+    "--preview-weather",
+    "--profile-fly",
+    "--radius",
+    "--readiness-timeout",
+    "--record",
+    "--regional-cadence-anchors",
+    "--render-benchmark",
+    "--render-benchmark-aovs",
+    "--render-benchmark-frames",
+    "--render-benchmark-schema",
+    "--render-benchmark-screenshot",
+    "--render-benchmark-stream-radius",
+    "--render-benchmark-warmup",
+    "--render-parity-frame",
+    "--render-parity-ssao",
+    "--replay",
+    "--resolution",
+    "--root",
+    "--runtime-artifact-dir",
+    "--runtime-boot-frames",
+    "--runtime-boot-output",
+    "--runtime-root",
+    "--save-root",
+    "--scenario",
+    "--scene-config",
+    "--seed",
+    "--sim-budget-profile",
+    "--skinned-albedo-texture",
+    "--skinned-normal-texture",
+    "--soak-cycles",
+    "--survey",
+    "--systems-config",
+    "--temporal-audit-plan",
+    "--temporal-dawn-tick",
+    "--temporal-day-ticks",
+    "--temporal-dusk-tick",
+    "--temporal-frame-limit",
+    "--temporal-moon-phase-milli",
+    "--temporal-output-bytes",
+    "--temporal-roi",
+    "--temporal-site",
+    "--temporal-start-tick",
+    "--temporal-strike-tick",
+    "--temporal-tick-limit",
+    "--temporal-tick-rate",
+    "--test-streaming-radius-cap",
+    "--ticks",
+    "--timed-run",
+    "--timelapse-daystep",
+    "--timelapse-dir",
+    "--timelapse-frames",
+    "--timelapse-pan",
+    "--timelapse-rain-mm",
+    "--timelapse-settle",
+    "--timelapse-ticks",
+    "--timelapse-tod",
+    "--timelapse-weather",
+    "--traversal",
+    "--ui-screenshot",
+    "--ui-screenshot-dir",
+    "--ui-thumbs",
+    "--ui-thumbs-dir",
+    "--upscale-seam-parity",
+    "--verdict-out",
+    "--volumetric-quality",
+    "--window-mode",
+    "--world-id",
+    "--world-preset",
+};
+
+inline constexpr bool IsEarlyScanValueOption(std::string_view argument) noexcept {
+    return std::binary_search(
+        kEarlyScanValueOptions.begin(), kEarlyScanValueOptions.end(), argument);
+}
+
 // Call before runtime initialization; the authority revision is a compiled constant.
 inline bool
 PrintEngineVersionIfRequested(int argc, char* argv[], std::uint32_t authority_rules_revision) {
     // Work is bounded by the process argument count; no runtime resources are opened.
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument(argv[index]);
+        if (IsEarlyScanValueOption(argument)) {
+            // The next argument is this option's value, whatever it spells.
+            ++index;
+            continue;
+        }
         if (argument == "--version-json") {
             // Strict SemVer and hexadecimal SHA strings require no JSON escaping.
             std::printf("{\"version\":\"%s\",\"numeric\":\"%s\",\"prerelease\":\"%s\","

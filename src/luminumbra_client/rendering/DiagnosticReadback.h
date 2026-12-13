@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <memory>
+#include <span>
 #include <utility>
 
 namespace Luminumbra::Rendering {
@@ -16,10 +17,15 @@ namespace Luminumbra::Rendering {
 // Validate the whole capture before its image or manifest can be replaced.
 // symlink_status treats even dangling links as occupied. Publication still uses
 // the bundle writer's exclusive creates. Callers must hold a destination
-// reservation across this check and every subsequent payload write.
-inline bool DiagnosticCaptureDestinationAvailable(const std::filesystem::path& capture,
-                                                  const DiagnosticCaptureOptions& options,
-                                                  bool owns_reservation = false) {
+// reservation across this check and every subsequent payload write. Sidecars
+// are the capture-specific reports and verdicts the caller writes beside the
+// image (frame-scan report and health, benchmark failure report); each must be
+// vacant too, so no writer is admitted that would truncate one of them.
+inline bool
+DiagnosticCaptureDestinationAvailable(const std::filesystem::path& capture,
+                                      const DiagnosticCaptureOptions& options,
+                                      bool owns_reservation = false,
+                                      std::span<const std::filesystem::path> sidecars = {}) {
     if (!options.enabled) {
         return true;
     }
@@ -66,6 +72,11 @@ inline bool DiagnosticCaptureDestinationAvailable(const std::filesystem::path& c
         probe += ".probe-" + std::to_string(coordinates[0]) + "-" + std::to_string(coordinates[1]) +
                  ".json";
         if (!vacant(probe)) {
+            return false;
+        }
+    }
+    for (const auto& sidecar : sidecars) {
+        if (sidecar.empty() || !vacant(sidecar)) {
             return false;
         }
     }

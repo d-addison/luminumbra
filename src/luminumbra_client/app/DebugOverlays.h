@@ -15,7 +15,7 @@ struct GLFWwindow;
 namespace Luminumbra::Client {
 class IAudioManager;
 class PlayerController;
-class Rml_UIManager;
+class RmlUiManager;
 } // namespace Luminumbra::Client
 namespace Luminumbra::Rendering {
 class Camera;
@@ -45,7 +45,7 @@ void UpdatePhotoModeAndHud(ClientAppContext& app,
                            const std::string& root_path_str,
                            Luminumbra::Client::PlayerController* playerController,
                            Luminumbra::Rendering::Camera* camera,
-                           Luminumbra::Client::Rml_UIManager* uiManager,
+                           Luminumbra::Client::RmlUiManager* uiManager,
                            Luminumbra::Client::IAudioManager* audioManager,
                            Luminumbra::world::GameSession* gameSession,
                            Luminumbra::Rendering::RenderPipeline& renderPipeline,
@@ -65,7 +65,7 @@ void DrawCreatureNameplates(ClientAppContext& app,
 // Registered widget contents; visibility/window ownership belongs to the registry.
 void DrawFarmDiagnosticsContents(ClientAppContext& app);
 void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                             Luminumbra::Client::Rml_UIManager* uiManager);
+                             Luminumbra::Client::RmlUiManager* uiManager);
 
 // --debug-glass-pane: stage the three stained-glass panes near spawn once.
 void SpawnDebugGlassPanes(ClientAppContext& app,
