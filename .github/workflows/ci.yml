@@ -810,7 +810,8 @@ jobs:
         # touches no client C++. A selection too large for the step analyzes a
         # bounded subset and then fails as deferred, unless a committed override
         # accepts that exact selection. The step has its own time budget inside the
-        # job's.
+        # job's. Proven release promotions reuse the identical devel content and
+        # report "promotion: units already ratcheted on devel" instead.
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}

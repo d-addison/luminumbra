@@ -8,6 +8,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -545,6 +546,81 @@ class RunTests(unittest.TestCase):
         self.assertIn("--all", err)
         self.assertNotIn("time budget exhausted", err)
         self.assertNotIn("strict ratchet ok", out)
+
+    def promotion_history(self):
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=self.root, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        git("init", "--quiet", "-b", "main")
+        git("config", "user.email", "test@example.invalid")
+        git("config", "user.name", "Test")
+        git("add", ".")
+        git("commit", "--quiet", "-m", "previous main")
+        git("checkout", "--quiet", "-b", "devel")
+        self.header.write_text("// release changes\n", encoding="utf-8")
+        git("commit", "--quiet", "-am", "ratcheted devel change")
+        git("update-ref", "refs/remotes/origin/devel", "HEAD")
+        git("checkout", "--quiet", "-b", "release/v1.2.3-rc.1")
+        return git
+
+    def test_promotion_pr_and_main_push_do_not_defer_oversized_release(self):
+        self.write_baseline(Counter())
+        patches = self.oversized()
+        git = self.promotion_history()
+        for event in ("pull_request", "push"):
+            if event == "push":
+                git("checkout", "--quiet", "main")
+                git("merge", "--quiet", "--no-ff", "release/v1.2.3-rc.1", "-m", "Promotion")
+            summary = self.root / "summary.md"
+            with self.subTest(event=event), mock.patch.dict(os.environ, {
+                    "GITHUB_EVENT_NAME": event, "GITHUB_BASE_REF": "main",
+                    "GITHUB_HEAD_REF": "release/v1.2.3-rc.1", "GITHUB_REF": "refs/heads/main"}):
+                code, out, err = self.run_with(patches, "--committed-only", "--summary-file", str(summary))
+                self.assertEqual(code, 0, err)
+                self.assertIn("promotion: units already ratcheted on devel", out)
+                self.assertIn("promotion: units already ratcheted on devel", summary.read_text())
+                self.assertEqual(self.compiled, [])
+
+    def test_unproven_or_nonpromotion_context_keeps_the_limit(self):
+        self.write_baseline(Counter())
+        patches = self.oversized()
+        git = self.promotion_history()
+        for base, branch, committed in (("devel", "release/v1.2.3-rc.1", True),
+                                        ("main", "topic", True),
+                                        ("main", "release/v1.2.3-rc.1", False)):
+            with self.subTest(base=base, branch=branch, committed=committed), mock.patch.dict(os.environ, {
+                    "GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": base,
+                    "GITHUB_HEAD_REF": branch}):
+                self.assertEqual(self.run_with(patches, *(["--committed-only"] if committed else []))[0],
+                                 sr.EXIT_DEFERRED)
+        self.header.write_text("// release-only code must be ratcheted\n", encoding="utf-8")
+        git("commit", "--quiet", "-am", "unratcheted change")
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main",
+                                         "GITHUB_HEAD_REF": "release/v1.2.3-rc.1"}):
+            self.assertEqual(self.run_with(patches, "--committed-only")[0], sr.EXIT_DEFERRED)
+
+    def test_promotion_allows_only_release_metadata_differences(self):
+        self.write_baseline(Counter())
+        self.oversized()
+        git = self.promotion_history()
+        (self.root / "VERSION").write_text("1.2.3-rc.1\n", encoding="utf-8")
+        records = self.root / "docs/release-gates/v1.2.3-rc.1.json"
+        records.parent.mkdir(parents=True)
+        records.write_text("{}\n", encoding="utf-8")
+        git("add", "VERSION", "docs")
+        git("commit", "--quiet", "-m", "release metadata")
+        arguments = dict(event="pull_request", base="main", branch="release/v1.2.3-rc.1")
+        self.assertIsNotNone(sr.promotion_base(self.root, **arguments))
+        # origin/devel may advance after the candidate was cut.
+        git("checkout", "--quiet", "devel")
+        self.header.write_text("// next development change\n", encoding="utf-8")
+        git("commit", "--quiet", "-am", "next devel")
+        git("update-ref", "refs/remotes/origin/devel", "HEAD")
+        git("checkout", "--quiet", "release/v1.2.3-rc.1")
+        self.assertIsNotNone(sr.promotion_base(self.root, **arguments))
+        self.baseline.write_text("{}\n", encoding="utf-8")
+        git("commit", "--quiet", "-am", "baseline tampering")
+        self.assertIsNone(sr.promotion_base(self.root, **arguments))
 
     def test_a_deferred_selection_still_analyzes_a_deterministic_bounded_subset(self):
         self.write_baseline(Counter())
