@@ -141,6 +141,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
     #  semantic-knob -> generation_params response table + persisted layer.
     ${CMAKE_CURRENT_LIST_DIR}/world/KnobLayer.cpp
     #  constrained fixed-topology layer graph (compiles bit-exact to params).

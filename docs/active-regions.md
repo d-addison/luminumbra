@@ -23,7 +23,9 @@ PLANNED for v0.3.3 (in preparation), issue #629: the ledger will own one shared 
 PLANNED IDs occupy `[1, 2^63)` with next cursor `[1, 2^63]`, zero invalid and `2^63` exhausted; allocation/reservation stays O(1) and extinction never resets the cursor.
 PLANNED: a mandatory `luminumbra.plants.v2` envelope persists that cursor even for zero plants, replaces the v1 payload and sidecar entirely, and refuses pre-v2 saves rather than converting them; a truly absent world bootstraps normally.
 PLANNED: the envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation.
-PLANNED creature IDs remain stable only within the current session until issue #137 adds creature persistence; reopening creates new wildlife incarnations with new IDs from the restored cursor.
+For issue #137, authority revision 16 persists admitted kinematic creatures
+and their references across reloads. Runtime-only spawns still receive new
+incarnations. See [Creature entities](creature-entities.md) for the supported roster.
 The independent plant field inventory and the ecology projection inventory in [the distant-world guide](distant-world.md) define later codec/projection completeness; the earlier region-gated identity/hash plan is superseded only at activation in both region modes.
 PLANNED activation changes seeds, ordering, hashes and session persistence together with a then-current authority revision increment; this preparation changes no saved bytes, hash/fixture pins, `kAuthorityRulesRevision` or configuration identity.
 
@@ -76,6 +78,13 @@ A region is due when `(absoluteTick & (divisor - 1)) == phase`; active is always
 due, frozen never is. All stamps use WorldClock, with no load-time restart.
 Repeated/backward scheduler ticks refuse. Frozen scheduling metadata can change;
 its simulation cursor, last-ticked stamp and frozen content digest do not advance.
+
+The session synchronizes the populated flag with admitted creature owners
+before scheduling, after movement and births, and at save/load boundaries.
+Creatures sharing a region hold it until the final departure. Releasing the
+flag leaves every other eviction condition in force, including ambient pages
+and completed work. Live runtime-only creatures also protect their current
+region through the ownership probe.
 
 Idle retention probes ownership only for otherwise evictable records. On the first
 ownership probe of a tick, the host builds one set of pending work keys and all
