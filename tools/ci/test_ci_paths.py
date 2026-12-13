@@ -2401,8 +2401,9 @@ print('{me} saw {other}')
             "detached = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
             "    start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "(root / 'detached.pid').write_text(str(detached.pid), encoding='utf-8')\n"
-            "(root / 'cleanup.up').write_text('x', encoding='utf-8')\n"
             "try:\n"
+            # The parent can interrupt as soon as the marker exists, even inside write_text.
+            "    (root / 'cleanup.up').write_text('x', encoding='utf-8')\n"
             "    time.sleep(60)\n"
             "except KeyboardInterrupt:\n"
             "    (root / 'cleanup.began').write_text('x', encoding='utf-8')\n"
@@ -2415,6 +2416,7 @@ print('{me} saw {other}')
         self.assertEqual(code, 130, out + err)
         self.assertTrue((self.root / "cleanup.began").exists(), "the test never saw the interrupt")
         self.assertTrue((self.root / "cleanup.done").exists(), "the test was killed during its cleanup")
+        self.assertIn(f"Finished: {script[0]}: ok", out, out + err)
         self.assertTrue(wait_until_gone(int((self.root / "detached.pid").read_text(encoding="utf-8"))))
         self.assertLess(elapsed, HANG_GUARD_SECONDS)  # Only bounds a hang; cleanup.done proves no early kill.
 

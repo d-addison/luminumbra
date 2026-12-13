@@ -202,6 +202,11 @@ class TemporalCapture(unittest.TestCase):
         self.assertEqual(event['interpretation'], 'unexplained')
         self.assertEqual(event['before']['asset'], 'res/terrain0.glb')
 
+    def test_neutral_light_preserves_the_continuity_ramp(self):
+        for level in (.25, .375, .5, .625, .75):
+            with self.subTest(level=level):
+                self.assertEqual(C['luminance']((level,) * 3), level)
+
     def test_continuity_positive_negative_and_tick_normalization(self):
         for i, frame in enumerate(self.seq.frames):
             frame['light'] = [.25 + i * .125, .5 + i * .125]
@@ -209,6 +214,7 @@ class TemporalCapture(unittest.TestCase):
         self.seq.write()
         event = self.metric('lighting_continuity')['events'][0]
         self.assertEqual(event['light']['first'], [.0625, .0625])
+        self.assertEqual(event['first_residual'], [0., 0.])
         self.assertEqual(event['exposure']['first'], [.125, .125])
         self.assertEqual(event['residual_second'], 0.)
         self.seq.frames[1]['light'] = [1., 1.25]

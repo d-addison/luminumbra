@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "selection": "9f4e9c1a329eb3b791a182db4bab57b4a8bcfa75048e9d5dc2f15cff6933e658",
-  "reason": "This is the v0.3.3 integration batch: dozens of merged PRs touching shared client headers, so CI selects 790 compiler-unit pairs. A full local run against devel, with no pair limit and a longer budget, analyzed 788 of them (the local compile databases lack two CI-only units) and found three new diagnostics in FarVolumeUpload.cpp and RenderView.cpp. This change fixes them, a shrink-only run over the same selection dropped the entries the batch fixed, and both files rechecked clean with --tu. Remove this file once the batch has landed."
+  "selection": "2d632ac7e9896f363007c7e173ec3de8cd329ce9cdf593c775095d39c7d660d8",
+  "reason": "Shared header changes in v0.3.3 integration batch 2 select the full client scope, including the new glass reveal target test. Ten local --tu runs against the devel baseline covered all 303 translation units and reproduced this fingerprint from 396 GCC and 396 Clang commands. All 151 diagnostics matched the unchanged baseline. Remove this file once the batch lands."
 }

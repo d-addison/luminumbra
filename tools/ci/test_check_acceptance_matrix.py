@@ -8734,7 +8734,7 @@ class AcceptanceSelectionTests(_PhaseCase):
                 preparation.finish()
             # Exercise the shared interruption oracle with real escaped paths
             # on every host, including hosts without Windows path semantics.
-            unicode_root = base / "caf\u00e9"
+            unicode_root = base / "caf\u00e9-\u96ea"
             unicode_root.mkdir()
             with mock.patch.object(tempfile, "tempdir", str(unicode_root)):
                 self.preparation_exit("original", "create", True)
@@ -8982,6 +8982,8 @@ raise SystemExit("termination boundary was not reached")
             snapshot = {path: (path.read_bytes(), path.stat()) for path in base.iterdir() if path.is_file()}
             restart = r'''
 import pathlib, importlib.util, sys
+# The parent decodes the pipe as UTF-8 even on Windows with an ANSI code page.
+sys.stderr.reconfigure(encoding="utf-8")
 spec = importlib.util.spec_from_file_location("acceptance_child", sys.argv[1])
 checker = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = checker
@@ -9004,6 +9006,9 @@ except (g["MatrixError"], OSError) as error:
             if any(path.exists() for path in markers):
                 self.assertEqual(resumed.returncode, 2, (resumed.stdout, resumed.stderr))
                 self.assertIn("uncertain recovery preparation", resumed.stderr)
+                for marker in markers:
+                    if marker.exists():
+                        self.assertIn(str(marker), resumed.stderr)
                 self.assertEqual(set(snapshot), {path for path in base.iterdir() if path.is_file()})
                 for path, (data, identity) in snapshot.items():
                     self.assertEqual(path.read_bytes(), data)
