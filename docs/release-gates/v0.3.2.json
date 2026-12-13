@@ -1,37 +1,37 @@
 {
   "schema_version": 1,
   "version": "0.3.2",
-  "qualified_commit": null,
+  "qualified_commit": "9857591e9184c23481886a8b9112a9b286ac7aaf",
   "gates": [
     {
       "id": "required-ci-strict-promotion",
-      "status": "pending",
-      "evidence": ""
+      "status": "passed",
+      "evidence": "9857591e9184c23481886a8b9112a9b286ac7aaf https://github.com/d-addison/luminumbra/actions/runs/49069470201"
     },
     {
       "id": "final-revision-native-manual",
-      "status": "pending",
-      "evidence": ""
+      "status": "passed",
+      "evidence": "9857591e9184c23481886a8b9112a9b286ac7aaf https://github.com/d-addison/luminumbra/actions/runs/49069580216"
     },
     {
       "id": "ucrt64-120-second-guard",
-      "status": "pending",
-      "evidence": ""
+      "status": "passed",
+      "evidence": "9857591e9184c23481886a8b9112a9b286ac7aaf https://github.com/d-addison/luminumbra/actions/runs/49069580216"
     },
     {
       "id": "server-load-qualification",
-      "status": "pending",
-      "evidence": ""
+      "status": "passed",
+      "evidence": "9857591e9184c23481886a8b9112a9b286ac7aaf https://github.com/d-addison/luminumbra/actions/runs/49069620878"
     },
     {
       "id": "paired-performance-gates",
-      "status": "pending",
-      "evidence": ""
+      "status": "passed",
+      "evidence": "9857591e9184c23481886a8b9112a9b286ac7aaf https://github.com/d-addison/luminumbra/actions/runs/49069470206"
     },
     {
       "id": "owner-native-windows-smoke",
-      "status": "pending",
-      "evidence": ""
+      "status": "passed",
+      "evidence": "9857591e9184c23481886a8b9112a9b286ac7aaf https://github.com/d-addison/luminumbra/actions/runs/49069580216"
     }
   ]
 }
