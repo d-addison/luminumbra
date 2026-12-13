@@ -2,7 +2,7 @@
 
 Start with a verified snapshot, then qualify the most expensive path, instanced
 vegetation, before increasing variety. Keep a playable route through the same
-world at every release. The [issue drafts](world-content-issues.md) use the
+world at every release. The [filed issues](world-content-issues.md) use the
 numbers below. Only the interchange and its small test snapshot are implemented
 here. All new limits below are **proposed acceptance criteria**, separate from
 existing engine limits and measurements.

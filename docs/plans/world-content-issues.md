@@ -1,11 +1,10 @@
-# Atlas world content issue drafts
+# Atlas world content issues
 
-These are drafts for the [world content plan](world-content-layers.md).
-Each heading supplies a title. The paragraph is the issue body. Numbers refer
-to the delivery order in that plan. The interchange has a reference
-implementation in this change. All other work is proposed.
+These are the filed issues for the [world content plan](world-content-layers.md),
+in that plan's delivery order. Item 1 has a reference implementation in this
+change. All other work is proposed.
 
-## 1. Validate Atlas palette and scatter bindings against a versioned kit
+## 1. Validate Atlas palette and scatter bindings against a versioned kit (#2245)
 
 **Suggested milestone** v0.3.3
 
@@ -20,7 +19,7 @@ the real first-match atlas without installing assets.
 - [ ] A renamed tuft, missing or corrupt GLB, ambiguous JSON, bad version, LOD gap or sound override fails before publication. Restoring the reviewed snapshot passes.
 - [ ] The independent SHA-256 covers row order, mappings, sound IDs and file hashes. Formatting changes preserve it. No startup work, preset diff or save change.
 
-## 2. Qualify the producer exporter and freeze reference workloads
+## 2. Qualify the producer exporter and freeze reference workloads (#2246)
 
 **Suggested milestone** v0.3.3
 
@@ -35,7 +34,7 @@ existing pin until a separate compatibility decision.
 - [ ] An incorrect exporter receipt and displaced socket fail. Record build identities, corrected readback and the agreed supported profiles.
 - [ ] Pin machine, renderer, settings, routes, camera, seeds and capture recipe for forest, coast, falls and cave. Include oblique foliage overdraw and source-frame GPU timings.
 
-## 3. Admit part acoustics and bound spatial audio
+## 3. Admit part acoustics and bound spatial audio (#2247)
 
 **Suggested milestone** v0.3.4
 
@@ -49,7 +48,7 @@ positioning in the first mix, optional recordings and the null backend.
 - [ ] At 48 kHz and 480 frames per callback, cap 1,024 logical and 64 rendered sources. The 65th audible source exercises deterministic priority and retains traversal cues.
 - [ ] Require p99 callback ≤5 ms, no underruns or callback allocations and unchanged replay with silent audio. Reuse this test for each content set.
 
-## 4. Select ground cover from the active biome without increasing draw cost
+## 4. Select ground cover from the active biome without increasing draw cost (#2248)
 
 **Suggested milestone** v0.3.4
 
@@ -63,7 +62,7 @@ candidates, terrain triangle support, density and wind data.
 - [ ] All nine keys appear in eligible fixtures. Roots drift ≤1 mm. Keep tall plants off the spawn route and group rustles by source.
 - [ ] Keep ≤8,192 candidates per chunk, ≤262,144 instances and the ≥100,000 in-ring reference. Each of 32 measured draws per phase stays ≤0.6 ms GPU.
 
-## 5. Gate canopy meshes, wind and impostors on silhouette and fill cost
+## 5. Gate canopy meshes, wind and impostors on silhouette and fill cost (#2249)
 
 **Suggested milestone** v0.3.4
 
@@ -77,7 +76,7 @@ batches impostors and handles temporal history and shadows.
 - [ ] Projected switch error ≤2 px and per-view silhouette intersection over union ≥0.90. Check both travel directions, grounded wind and continuous sound.
 - [ ] At 16,000 trees hold ≤24 draws and ≤60 million triangles. No p95 increase in G-buffer time or shaded fragments at ground, aerial or oblique poses.
 
-## 6. Show biomass depletion and regrowth from existing plant state
+## 6. Show biomass depletion and regrowth from existing plant state (#2250)
 
 **Suggested milestone** v0.3.4
 
@@ -91,7 +90,7 @@ band. Retain clear harvest cues and the existing simulation roster.
 - [ ] The visual toggle leaves soil, irrigation, grazing and replay hashes unchanged. No field pages or additional contact voices per blade.
 - [ ] Apply ≤256 dirty changes per frame and ≤0.15 ms p95 CPU. Preserve the forest and ground-cover limits.
 
-## 7. Verify terrain layer identity and near-to-far continuity
+## 7. Verify terrain layer identity and near-to-far continuity (#2251)
 
 **Suggested milestone** v0.3.4
 
@@ -105,7 +104,7 @@ and repeat-scale metadata. Expose readback for cuts and underwater beds.
 - [ ] Require texel density within 5%, linear seam error ≤2/255 and normal dot ≥0.99. Preserve calibrated albedo and dry/wet footfall selection.
 - [ ] Cap blends at four contributors, extra textures at 64 MiB and added p95 GPU at 0.25 ms. Keep terrain pins and traversal unchanged.
 
-## 8. Carry authored emission into lighting and measure readable nights
+## 8. Carry authored emission into lighting and measure readable nights (#2252)
 
 **Suggested milestone** v0.3.5
 
@@ -119,7 +118,7 @@ and selects nearby landmark lights.
 - [ ] Every night and cave view retains ≥1.5 luminance contrast on ≥95% of marked step pairs and <1% clipped route pixels. Reject a washed-out route.
 - [ ] Use ≤8 unshadowed lights within 6 m radius each, ≤0.25 ms added p95 GPU, restrained pulses and no hum masking footsteps. Preserve the field hash.
 
-## 9. Derive watertight water bodies from generated and live levels
+## 9. Derive watertight water bodies from generated and live levels (#2253)
 
 **Suggested milestone** v0.3.5
 
@@ -134,7 +133,7 @@ material samples and flow conventions.
 - [ ] Cross near/far and edited tile seams. Verify a dry below-sea cave, correct immersion, readable crossings, independent wetness and no solver or save changes.
 - [ ] Limit rebuilds to two dirty tiles per frame, added p95 CPU to 0.25 ms and GPU to 0.6 ms within the shared upload policy.
 
-## 10. Synchronize waterfall sheets, spray and roar to one site
+## 10. Synchronize waterfall sheets, spray and roar to one site (#2254)
 
 **Suggested milestone** v0.3.5
 
@@ -148,7 +147,7 @@ survey identity.
 - [ ] A missing site and stale roar fail. Dam, reopen and remove support. Require synchronized sheet, spray and audio response without changing generated identity.
 - [ ] Keep landing zones visible. Cap visible sheets at 32 with stable ties, added p95 GPU at 0.2 ms and spray inside the shared pool.
 
-## 11. Prove cave entrances have a walkable way back
+## 11. Prove cave entrances have a walkable way back (#2255)
 
 **Suggested milestone** v0.3.5
 
@@ -162,7 +161,7 @@ and free-space envelopes to the producer via manifests.
 - [ ] Prove ≥20 m dry out-and-back travel in both Caverns and Cave Dense across the seed matrix. Every promoted entrance passes a controller sweep with ≤50° slope and ≥0.10 m extra headroom.
 - [ ] Survey at most one new 32 m cube per scheduling step off-thread. Preserve old terrain pins. Any required carving change goes through a separately scoped generation revision.
 
-## 12. Fit cave dressing without blocking passages
+## 12. Fit cave dressing without blocking passages (#2256)
 
 **Suggested milestone** v0.3.5
 
@@ -176,7 +175,7 @@ the swept route and retires unsupported parts on edits.
 - [ ] Verify room response against outdoor reverb, no orphan lights or voices and the same night thresholds. Keep cosmetic dressing out of saves.
 - [ ] Bound visible clusters to 32, combined cave adoption to 0.2 ms p95 CPU and additional GPU to 0.25 ms.
 
-## 13. Qualify creature bodies and gaits before habitat placement
+## 13. Qualify creature bodies and gaits before habitat placement (#2257)
 
 **Suggested milestone** v0.4.0
 
@@ -191,7 +190,7 @@ successful export.
 - [ ] Sample two strides at 120 Hz. Horizontal drift and vertical error each ≤2 cm during stance. Cadence and duty factor match cited speed-specific bounds. Check idle, loops, flight profiles and one contact event per step.
 - [ ] Require producer motion review, ≤32 detailed evaluations per frame and ≤0.75 ms p95 added GPU. Rig availability cannot control gameplay existence.
 
-## 14. Bound authoritative wildlife by habitat and route clearance
+## 14. Bound authoritative wildlife by habitat and route clearance (#2258)
 
 **Suggested milestone** v0.4.0
 
@@ -205,7 +204,7 @@ group budgets and cross-cell arbitration including births and migration.
 - [ ] Enforce 12 m spawn exclusion, 64 m predator exclusion, ≤6 individuals including ≤1 predator per 64 m square and ≤24 active within 96 m per player. Additional CPU ≤0.5 ms p95 per tick.
 - [ ] Require scoped authority revision, persistence decision, historical-selector coverage, replay, save/reopen, reversed activation and headless parity before enabling gameplay.
 
-## 15. Reproduce particle frames and enforce effect quotas
+## 15. Reproduce particle frames and enforce effect quotas (#2259)
 
 **Suggested milestone** v0.4.0
 
@@ -219,7 +218,7 @@ overflow priority and parent retirement.
 - [ ] Stay within 256 emitters and 65,536 particles. Reserve 32,768 for weather and 8,192 for contacts/spray. Ambient ≤4,096 per visible biome and ≤24,576 total.
 - [ ] Limit route coverage at alpha ≥0.5 to 5%, p95 CPU to 0.2 ms and GPU to 0.5 ms. Keep night contrast, grouped audio and replay parity.
 
-## 16. Qualify the combined Atlas content snapshot
+## 16. Qualify the combined Atlas content snapshot (#2260)
 
 **Suggested milestone** v0.4.0
 
