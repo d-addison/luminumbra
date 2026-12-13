@@ -5,29 +5,37 @@
         <link type="text/css" href="game_theme.rcss" />
     </head>
     <body id="settings" class="fade-in">
+        <img class="grain" src="film-grain"/>
+        <img class="motes" src="film-motes"/>
         <div class="settings-panel">
-            <h1>settings</h1>
-            <div id="settings_tabs"></div>
-            <div id="settings_body">
-                <div class="hidden"><select id="setting_window_mode" name="window_mode" class="form-control">
-                    <option value="windowed">Windowed</option>
-                    <option value="borderless">Borderless</option>
-                    <option value="fullscreen">Fullscreen</option>
-                </select>
-                <select id="setting_vsync" name="vsync" class="form-control">
-                    <option value="on">On</option>
-                    <option value="off">Off</option>
-                </select></div>
-                <div id="page_display">
-                    <div id="fields_display"></div>
-                    <!-- vsync toggle (drives hidden #setting_vsync via C++ handler) -->
+            <div class="settings-index">
+                <img class="seal" src="glyph-aperture"/>
+                <div class="eyebrow">Settings</div>
+                <div id="settings_tabs"></div>
+            </div>
+            <div class="settings-page">
+                <h1 id="section_title">Display</h1>
+                <div id="settings_body">
+                    <div class="hidden">
+                        <select id="setting_window_mode" name="window_mode" class="form-control">
+                            <option value="windowed">Windowed</option>
+                            <option value="borderless">Borderless</option>
+                            <option value="fullscreen">Fullscreen</option>
+                        </select>
+                        <select id="setting_vsync" name="vsync" class="form-control">
+                            <option value="on">On</option>
+                            <option value="off">Off</option>
+                        </select>
+                    </div>
+                    <div id="page_display">
+                        <div id="fields_display"></div>
+                        <!-- vsync toggle (drives hidden #setting_vsync via C++ handler) -->
                         <div class="form-group settings-row-inline">
-                            <label>vsync</label>
+                            <label>VSync</label>
                             <button class="toggle on" id="vsync_toggle"><span class="toggle-knob"></span></button>
                         </div>
-
                         <div class="form-group settings-row">
-                            <label for="setting_frame_cap">frame cap</label>
+                            <label for="setting_frame_cap">Frame cap</label>
                             <select id="setting_frame_cap" name="frame_cap" class="form-control">
                                 <option value="0">Unlimited</option>
                                 <option value="30">30</option>
@@ -39,33 +47,31 @@
                             </select>
                         </div>
                         <div class="form-group settings-row-inline">
-                            <label>performance HUD</label>
+                            <label>Performance HUD</label>
                             <button class="toggle on" id="perf_hud_toggle"><span class="toggle-knob"></span></button>
                         </div>
                         <button id="developer_help_btn" class="btn">Show resolved shortcuts</button>
-                        <pre id="developer_help" class="hidden" style="white-space: pre; max-height: 160px; overflow: auto;"></pre>
-
+                        <pre id="developer_help" class="hidden" style="white-space: pre-wrap; max-height: 160dp; overflow: auto;"></pre>
                         <!-- window mode stepper (drives hidden #setting_window_mode) -->
                         <div class="form-group settings-row-inline">
-                            <label>Window mode (restart required)</label>
+                            <label>Window mode (restart)</label>
                             <span class="stepper">
                                 <button class="stepper-arrow" id="window_mode_prev">&#8249;</button>
                                 <span class="stepper-value" id="window_mode_value">borderless</span>
                                 <button class="stepper-arrow" id="window_mode_next">&#8250;</button>
                             </span>
                         </div>
-                </div>
-                <div id="page_audio" class="hidden">
-                    <div id="setting_audio_status"></div>
-                    <div id="fields_audio"></div>
-                </div>
-                <div id="page_controls" class="hidden">
-                    <div id="fields_controls"></div>
-                    <button id="open_developer_console" class="btn">Developer bindings and hotkey help</button>
-
+                    </div>
+                    <div id="page_audio" class="hidden">
+                        <div id="setting_audio_status"></div>
+                        <div id="fields_audio"></div>
+                    </div>
+                    <div id="page_controls" class="hidden">
+                        <div id="fields_controls"></div>
+                        <button id="open_developer_console" class="btn">Developer shortcuts</button>
                         <!-- Keybind rows bound to real input actions; click a row to rebind
-                             (the next key press is captured). Chips are filled from the current
-                             bindings on load. -->
+                        (the next key press is captured). Chips are filled from the current
+                        bindings on load. -->
                         <div class="keybind-row keybind-rebind" data-action="TogglePhotoMode">
                             <span class="keybind-label">photo mode</span>
                             <span class="keybind-chip" id="kb_TogglePhotoMode">P</span>
@@ -90,99 +96,114 @@
                             <span class="keybind-label">sprint</span>
                             <span class="keybind-chip" id="kb_Sprint">Shift</span>
                         </div>
-                </div>
-                <div id="page_accessibility" class="hidden">
-                    <div id="fields_accessibility"></div>
-                </div>
-                <div id="page_graphics" class="hidden">
-                    <div class="graphics-section settings-section">
-                    <h2 class="settings-heading">graphics</h2>
-                    <div id="graphics_state"></div>
-                    <div class="form-group settings-row">
-                        <label for="graphics_preset">base preset</label>
-                        <select id="graphics_preset" class="form-control">
-                            <option value="low">Low</option>
-                            <option value="medium">Medium</option>
-                            <option value="high">High</option>
-                            <option value="ultra">Ultra</option>
-                        </select>
                     </div>
-                    <button id="graphics_reset">Reset overrides</button>
-                    <button id="graphics_detect">Detect &amp; Apply</button>
-                    <div id="graphics_hardware"></div>
-                    <div id="graphics_status"></div>
-                    <div class="settings-columns">
-                        <div class="settings-column">
-                            <div class="form-group settings-row">
-                                <label for="graphics_render_scale">render scale <span id="graphics_render_scale_value" class="settings-value"></span><span id="graphics_render_scale_session"></span></label>
-                                <input type="range" id="graphics_render_scale" data-key="render_scale" min="0.5" max="1" step="0.01" class="form-control settings-slider graphics-control" />
-                            </div>
-                            <div class="form-group settings-row">
-                                <label for="graphics_grass_density">grass density <span id="graphics_grass_density_value" class="settings-value"></span><span id="graphics_grass_density_session"></span></label>
-                                <input type="range" id="graphics_grass_density" data-key="grass_density" min="0.1" max="2" step="0.01" class="form-control settings-slider graphics-control" />
-                            </div>
-                            <div class="form-group settings-row">
-                                <label for="graphics_grass_fade_start_m">grass fade start (m) <span id="graphics_grass_fade_start_m_value" class="settings-value"></span><span id="graphics_grass_fade_start_m_session"></span></label>
-                                <input type="range" id="graphics_grass_fade_start_m" data-key="grass_fade_start_m" min="0" max="160" step="1" class="form-control settings-slider graphics-control" />
-                            </div>
-                            <div class="form-group settings-row">
-                                <label for="graphics_grass_fade_end_m">grass fade end (m) <span id="graphics_grass_fade_end_m_value" class="settings-value"></span><span id="graphics_grass_fade_end_m_session"></span></label>
-                                <input type="range" id="graphics_grass_fade_end_m" data-key="grass_fade_end_m" min="1" max="160" step="1" class="form-control settings-slider graphics-control" />
-                            </div>
-                            <div class="form-group settings-row">
-                                <label for="graphics_far_terrain_radius_m">far terrain distance (m) <span id="graphics_far_terrain_radius_m_value" class="settings-value"></span><span id="graphics_far_terrain_radius_m_session"></span></label>
-                                <input type="range" id="graphics_far_terrain_radius_m" data-key="far_terrain_radius_m" min="768" max="3000" step="1" class="form-control settings-slider graphics-control" />
-                            </div>
+                    <div id="page_accessibility" class="hidden">
+                        <div class="form-group settings-row">
+                            <label for="setting_theme_id">Theme</label>
+                            <select id="setting_theme_id" class="form-control">
+                                <option value="C">C · Hybrid</option>
+                                <option value="A">A · Print</option>
+                                <option value="B">B · Luminous</option>
+                            </select>
                         </div>
-                        <div class="settings-column">
-                            <div class="form-group settings-row">
-                                <label for="graphics_grass_enabled">grass<span id="graphics_grass_enabled_session"></span></label>
-                                <select id="graphics_grass_enabled" data-key="grass_enabled" class="form-control graphics-control">
-                                    <option value="on">On</option>
-                                    <option value="off">Off</option>
-                                </select>
-                            </div>
-                            <div class="form-group settings-row">
-                                <label for="graphics_terrain_near_refinement">near terrain refinement<span id="graphics_terrain_near_refinement_session"></span></label>
-                                <select id="graphics_terrain_near_refinement" data-key="terrain_near_refinement" class="form-control graphics-control">
-                                    <option value="on">On</option>
-                                    <option value="off">Off</option>
-                                </select>
-                            </div>
-                            <div class="form-group settings-row">
-                                <label for="graphics_shadow_resolution">shadow resolution<span id="graphics_shadow_resolution_session"></span></label>
-                                <select id="graphics_shadow_resolution" data-key="shadow_resolution" class="form-control graphics-control">
-                                    <option value="1024">1024</option>
-                                    <option value="1536">1536</option>
-                                    <option value="2048">2048</option>
-                                </select>
-                            </div>
-                            <div class="form-group settings-row">
-                                <label for="graphics_volumetric_quality">froxel volumetrics<span id="graphics_volumetric_quality_session"></span></label>
-                                <select id="graphics_volumetric_quality" data-key="volumetric_quality" class="form-control graphics-control">
-                                    <option value="0">Off</option>
-                                    <option value="1">On</option>
-                                </select>
-                            </div>
-                            <div class="form-group settings-row">
-                                <label for="graphics_ui_blur">UI backdrop blur<span id="graphics_ui_blur_session"></span></label>
-                                <select id="graphics_ui_blur" data-key="ui_blur" class="form-control graphics-control">
-                                    <option value="off">Off</option>
-                                    <option value="half">Half</option>
-                                    <option value="full">Full</option>
-                                </select>
-                            </div>
+                        <div id="fields_accessibility"></div>
+                        <div class="sample">
+                            <div class="eyebrow">Text preview</div>
+                            <p>Photograph your first creature</p>
+                            <p class="text-secondary">Press P to raise your camera.</p>
                         </div>
                     </div>
-                    <button id="graphics_retry_save">Save graphics</button>
+                    <div id="page_graphics" class="hidden">
+                        <div class="graphics-section settings-section">
+                            <div class="preset-tools">
+                                <div class="form-group settings-row">
+                                    <label for="graphics_preset">Preset</label>
+                                    <select id="graphics_preset" class="form-control">
+                                        <option value="low">Low</option>
+                                        <option value="medium">Medium</option>
+                                        <option value="high">High</option>
+                                        <option value="ultra">Ultra</option>
+                                    </select>
+                                </div>
+                                <button id="graphics_reset">Reset overrides</button>
+                                <button id="graphics_detect">Auto-detect</button>
+                                <button id="graphics_retry_save">Save graphics</button>
+                            </div>
+                            <div id="graphics_state"></div>
+                            <div id="graphics_hardware"></div>
+                            <div id="graphics_status"></div>
+                            <div class="settings-columns">
+                                <div class="settings-column">
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_render_scale">Render scale <span id="graphics_render_scale_value" class="settings-value"></span><span id="graphics_render_scale_session"></span></label>
+                                        <input type="range" id="graphics_render_scale" data-key="render_scale" min="0.5" max="1" step="0.01" class="form-control settings-slider graphics-control" />
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_grass_density">Grass density <span id="graphics_grass_density_value" class="settings-value"></span><span id="graphics_grass_density_session"></span></label>
+                                        <input type="range" id="graphics_grass_density" data-key="grass_density" min="0.1" max="2" step="0.01" class="form-control settings-slider graphics-control" />
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_grass_fade_start_m">Grass fade start (m) <span id="graphics_grass_fade_start_m_value" class="settings-value"></span><span id="graphics_grass_fade_start_m_session"></span></label>
+                                        <input type="range" id="graphics_grass_fade_start_m" data-key="grass_fade_start_m" min="0" max="160" step="1" class="form-control settings-slider graphics-control" />
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_grass_fade_end_m">Grass fade end (m) <span id="graphics_grass_fade_end_m_value" class="settings-value"></span><span id="graphics_grass_fade_end_m_session"></span></label>
+                                        <input type="range" id="graphics_grass_fade_end_m" data-key="grass_fade_end_m" min="1" max="160" step="1" class="form-control settings-slider graphics-control" />
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_far_terrain_radius_m">Far terrain distance (m) <span id="graphics_far_terrain_radius_m_value" class="settings-value"></span><span id="graphics_far_terrain_radius_m_session"></span></label>
+                                        <input type="range" id="graphics_far_terrain_radius_m" data-key="far_terrain_radius_m" min="768" max="3000" step="1" class="form-control settings-slider graphics-control" />
+                                    </div>
+                                </div>
+                                <div class="settings-column">
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_grass_enabled">Grass<span id="graphics_grass_enabled_session"></span></label>
+                                        <select id="graphics_grass_enabled" data-key="grass_enabled" class="form-control graphics-control">
+                                            <option value="on">On</option>
+                                            <option value="off">Off</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_terrain_near_refinement">Near terrain refinement<span id="graphics_terrain_near_refinement_session"></span></label>
+                                        <select id="graphics_terrain_near_refinement" data-key="terrain_near_refinement" class="form-control graphics-control">
+                                            <option value="on">On</option>
+                                            <option value="off">Off</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_shadow_resolution">Shadow resolution<span id="graphics_shadow_resolution_session"></span></label>
+                                        <select id="graphics_shadow_resolution" data-key="shadow_resolution" class="form-control graphics-control">
+                                            <option value="1024">1024</option>
+                                            <option value="1536">1536</option>
+                                            <option value="2048">2048</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_volumetric_quality">Froxel volumetrics<span id="graphics_volumetric_quality_session"></span></label>
+                                        <select id="graphics_volumetric_quality" data-key="volumetric_quality" class="form-control graphics-control">
+                                            <option value="0">Off</option>
+                                            <option value="1">On</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_ui_blur">Backdrop blur<span id="graphics_ui_blur_session"></span></label>
+                                        <select id="graphics_ui_blur" data-key="ui_blur" class="form-control graphics-control">
+                                            <option value="off">Off</option>
+                                            <option value="half">Half</option>
+                                            <option value="full">Full</option>
+                                        </select>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
+                <div id="settings_actions" class="actions">
+                    <button id="back_btn">Back</button>
+                    <button id="settings_defaults">Defaults</button>
+                    <button id="settings_revert">Revert</button>
+                    <button id="apply_settings_btn" class="primary">Apply &amp; save</button>
                 </div>
-            </div>
-            <div id="settings_actions">
-                <button id="back_btn">Back</button>
-                <button id="settings_defaults">Defaults</button>
-                <button id="settings_revert">Revert</button>
-                <button id="apply_settings_btn">Apply &amp; save</button>
             </div>
         </div>
         <!-- Notification area -->
