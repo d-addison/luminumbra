@@ -366,7 +366,12 @@ class OfflineDependenciesTests(unittest.TestCase):
 
     def test_declared_lock_matches_generic_dependencies_and_owned_rmlui(self):
         declared = deps.declarations(ROOT)
-        self.assertEqual(set(declared), set("entt glm glfw glad nlohmann_json joltphysics freetype soil2 miniaudio meshoptimizer luau spdlog imgui_src stb googletest lz4_upstream".split()))
+        self.assertEqual(set(declared), set("entt glm glfw glad nlohmann_json joltphysics freetype soil2 miniaudio meshoptimizer luau spdlog imgui_src stb googletest lz4_upstream diligentcore tracy gamenetworkingsockets".split()))
+        core = set(deps.declarations(ROOT, "core"))
+        self.assertEqual(set(deps.declarations(ROOT, "gns")) - core, {"tracy", "gamenetworkingsockets"})
+        self.assertEqual(set(deps.declarations(ROOT, "diligent")) - core, {"diligentcore"})
+        for name in set(declared) - core:
+            self.assertRegex(declared[name]["revision"], r"^[0-9a-f]{40}$")
         committed = json.loads((ROOT / "tools/ci/deps-lock.json").read_text(encoding="utf-8"))
         self.assertEqual(committed, deps.unresolved_lock(ROOT))
         for name, expected in declared.items():
@@ -2020,11 +2025,11 @@ class CachedGitSafetyTests(unittest.TestCase):
             self.assertFalse((self.root / "scratch/staged").exists())
             self.assertFalse((self.root / "scratch/init.cmake").exists())
 
-    def test_generic_stage_cli_verifies_all_sixteen_sources_without_rmlui_override(self):
+    def test_generic_stage_cli_verifies_all_sources_without_rmlui_override(self):
         template = json.loads((ROOT / "tools/ci/deps-lock.json").read_bytes())
         names = set(template["dependencies"])
         self.assertEqual(names, set(deps.declarations(ROOT)))
-        self.assertEqual(len(names), 16)
+        self.assertEqual(len(names), 19)
         declarations = []
         for name in sorted(names):
             source = self.cache / name
@@ -2039,6 +2044,12 @@ class CachedGitSafetyTests(unittest.TestCase):
         copy_jolt_overlay_inputs(self.root)
         lock = deps.unresolved_lock(self.root)
         lock["status"] = "resolved"
+        manifest = self.root / deps.RMLUI_MANIFEST
+        manifest.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / deps.RMLUI_MANIFEST, manifest)
+        pack = self.cache / "rmlui.pack"
+        pack.write_bytes(b"PACK" + b"x" * 40)
+        lock["rmlui_pack"] = deps.rmlui_digest(self.cache)
         for name, entry in lock["dependencies"].items():
             entry.update(commit=deps.head(self.cache / name, self.cache),
                          sha256=deps.source_digest(self.cache / name), submodules={})
@@ -2049,10 +2060,13 @@ class CachedGitSafetyTests(unittest.TestCase):
         result = subprocess.run(argv, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         text = (self.root / "scratch/offline-init.cmake").read_text(encoding="utf-8")
-        self.assertEqual(text.count("set(FETCHCONTENT_SOURCE_DIR_"), 16)
+        self.assertEqual(text.count("set(FETCHCONTENT_SOURCE_DIR_"), 19)
         for name in names:
             self.assertIn(f"FETCHCONTENT_SOURCE_DIR_{name.upper()} ", text)
         self.assertNotIn("FETCHCONTENT_SOURCE_DIR_RMLUI", text)
+        staged = self.root / "scratch/offline-deps/rmlui.pack"
+        self.assertIn("set(LUMINUMBRA_RMLUI_PACK " + deps.cmake_string(staged.as_posix()), text)
+        self.assertEqual(staged.read_bytes(), pack.read_bytes())
         self.assertEqual(self.cache_state(), before)
         lock["dependencies"]["rmlui"] = dict(lock["dependencies"]["entt"])
         self.lock.write_text(json.dumps(lock), encoding="utf-8")

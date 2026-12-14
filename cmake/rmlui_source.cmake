@@ -55,11 +55,15 @@ if(NOT rmlui_SOURCE_DIR STREQUAL _rmlui_population OR
    NOT rmlui_BINARY_DIR STREQUAL _rmlui_expected_binary)
   message(FATAL_ERROR "RmlUi population substituted an unexpected directory")
 endif()
+set(_rmlui_pack)
+if(LUMINUMBRA_RMLUI_PACK)
+  list(APPEND _rmlui_pack --pack "${LUMINUMBRA_RMLUI_PACK}")
+endif()
 # Keep the exact bootstrap interpreter out of generated CMake source strings.
 # Population remains owned and empty; delivery still precedes verification and
 # upstream configuration, including when fully disconnected.
 execute_process(COMMAND "${_rmlui_python}" -I -B "${_rmlui_helper}"
-  download --root "${CMAKE_BINARY_DIR}" ${_rmlui_disconnected}
+  download --root "${CMAKE_BINARY_DIR}" ${_rmlui_disconnected} ${_rmlui_pack}
   RESULT_VARIABLE _rmlui_downloaded)
 if(NOT _rmlui_downloaded EQUAL 0)
   message(FATAL_ERROR "RmlUi source delivery failed before upstream configuration")

@@ -911,7 +911,7 @@ class Workspace:
         # Only this invocation creates/removes admission, under workspace exclusivity.
         self.admission.unlink()
 
-    def download(self) -> None:
+    def download(self, pack: Path | None = None) -> None:
         self.preflight(False)
         if os.path.lexists(self.receipt):
             return
@@ -922,7 +922,15 @@ class Workspace:
         self.stage.parent.mkdir(exist_ok=True)
         self.stage.mkdir()
         git(self.stage, "init", "--template=")
-        git(self.stage, "fetch", "--depth=1", "--no-tags", UPSTREAM, REVISION)
+        if pack is None:
+            git(self.stage, "fetch", "--depth=1", "--no-tags", UPSTREAM, REVISION)
+        else:
+            data = read_file(canonical(pack), STORAGE_BYTES)
+            require(data.startswith(b"PACK") and len(data) > 32, "invalid offline object pack")
+            name = "pack-" + data[-20:].hex() + ".pack"
+            local = self.stage / ".git/objects/pack" / name
+            write_exclusive(local, data)
+            git(self.stage, "index-pack", str(local))
         git(self.stage, "-c", "advice.detachedHead=false", "checkout", "--detach", REVISION)
         self.publish(owner)
 
@@ -931,6 +939,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("init", "preflight", "download", "verify"))
     parser.add_argument("--root", required=True)
+    parser.add_argument("--pack", type=Path, help="import a local Git object pack instead of fetching")
     parser.add_argument("--fully-disconnected", action="store_true")
     args = parser.parse_args(argv)
     repository = Path(__file__).resolve().parents[2]
@@ -948,7 +957,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.fully_disconnected:
                 workspace.preflight(True)
             else:
-                workspace.download()
+                workspace.download(args.pack)
         return 0
     except (OSError, ValueError, KeyError, TypeError, configparser.Error) as error:
         print(f"RmlUi source refused: {error}", file=sys.stderr)
