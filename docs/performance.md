@@ -95,6 +95,80 @@ The manual `test/performance/run_runtime_boot_metrics.ps1` runner accepts
 budget evaluation. Its default `-CacheRole none` omits cache validation. Every run
 copies `shader_cache` into the observed block of `runtime_boot_summary.json`.
 
+### Program creation and first-use measurements
+
+The render thread runs the same shader variant manifest before startup's timed sky
+precompute and during the staged `PrepareHorizon` step. This also covers menu
+previews and direct entry, which can render before any staged load. The GPU sky
+setting gates sky view, transmittance and multiscatter. Volumetric quality gates
+froxel injection and integration. Glass accumulation and resolve, lightning overlay
+and luminance reduction are prepared even when no pane, storm or meter is active.
+The glass targets and meter readback ring still wait for use. Foliage scatter and
+prefix already load at startup. Standalone Hi-Z, authored preview draws and
+developer-only capture variants are outside the normal world manifest.
+
+On shutdown, `[shader-programs] summary mid_frame_creations=<n>` counts nonzero GL
+program names created inside `render_frame` since startup. This includes binary
+loads, failed links and opt-in diagnostic variants. Loads and explicit reloads
+between frames are excluded. Expect zero in normal play with unchanged settings.
+First bind or dispatch can still cost driver time even when this count is zero.
+
+Run the following from the repository root on a native Linux GPU with GDB and two
+unstripped, matching `perf` builds. Set `BEFORE` and `AFTER` to their absolute client
+paths. Each revision gets a fresh program cache, reused on its second launch.
+Keep driver caches and graphics settings consistent. The first-swap timer starts
+just before GDB launches the process and ends when the first buffer swap returns,
+before display scanout. Both runs include debugger overhead, which can also inflate
+the first frame's wall time. Repeat the block to compare medians.
+
+```bash
+set -eu
+root=$PWD
+out=$(mktemp -d)
+echo "$out"
+for rev in before after; do
+  client=$BEFORE
+  if [ "$rev" = after ]; then client=$AFTER; fi
+  for state in cold warm; do
+    run="$out/$rev/$state"
+    mkdir -p "$run"
+    (
+      cd "$run"
+      export LUMINUMBRA_SHADER_CACHE=1 LUMINUMBRA_SHADER_CACHE_DIR="$out/$rev/cache"
+      gdb -nx -batch -return-child-result \
+        -ex 'set disable-randomization off' -ex 'set print thread-events off' \
+        -ex 'set auto-solib-add off' -ex 'tbreak glfwSwapBuffers' \
+        -ex 'shell date +%s%N > start.ns' -ex run -ex finish \
+        -ex 'shell date +%s%N > present.ns' -ex continue \
+        --args "$client" --runtime-root "$root" --save-root "$run/saves" \
+        --no-audio --no-menu-backdrop --no-ui --frame-attribution-csv \
+        --render-benchmark "$run/benchmark.json" --render-benchmark-schema v4 \
+        --traversal "$root/tools/perf/fixtures/edit.traversal" > launch.log 2>&1
+      echo "$rev $state"
+      echo "launch_to_first_swap_ms=$(( ($(cat present.ns) - $(cat start.ns)) / 1000000 ))"
+      grep -E '\[shader-(programs|cache)\] summary' logs/luminumbra.log
+      python3 -B - <<'PY'
+import csv
+with open("logs/frame-attribution.csv", newline="") as f:
+    frames = list(csv.DictReader(f))
+assert frames
+for key in ("shader_load_ms", "shader_first_use_ms"):
+    print(key, "frames over 12 ms in phase", sum(float(r[key]) > 12 for r in frames),
+          "slow frames containing phase",
+          sum(float(r["frame_ms"]) > 12 and float(r[key]) > 0 for r in frames))
+PY
+    )
+  done
+  python3 -B tools/perf/check_shader_cache_evidence.py --json \
+    --cold "$out/$rev/cold/logs/luminumbra.log" --warm "$out/$rev/warm/logs/luminumbra.log"
+done
+```
+
+The counts use the client's 12 ms slow-frame threshold across all loop frames,
+including warmup. A slow frame containing first use can have other causes.
+The base build may only print the cache summary. See the
+frame attribution columns under "Continuous CPU attribution" in the [render benchmark guide](render-benchmark.md).
+
 ### Cold, warm and corrupt identity
 
 Counters do not prove the cache is safe: the same fixed capture must render the same

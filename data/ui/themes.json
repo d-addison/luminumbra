@@ -1,0 +1,24 @@
+{
+    "schema_version": 1,
+    "theme_id": "C",
+    "themes": {
+        "A": {
+            "ink": "#fff6e4", "muted": "#d3c5ae", "accent": "#e9c684",
+            "highlight": "#ffe4ac", "inverse": "#241a0b", "paper": "#0f0d0b",
+            "panel": "#191610", "field": "#2b251d", "hover": "#413322",
+            "rule": "#705b3e", "rail": "#827258"
+        },
+        "B": {
+            "ink": "#eafffe", "muted": "#b3d4db", "accent": "#6ff8ea",
+            "highlight": "#b4fff4", "inverse": "#04222d", "paper": "#030c19",
+            "panel": "#061926", "field": "#0d2b3d", "hover": "#164053",
+            "rule": "#286574", "rail": "#538792"
+        },
+        "C": {
+            "ink": "#fff3dc", "muted": "#d0d4c3", "accent": "#8af0d1",
+            "highlight": "#ffda92", "inverse": "#0a2425", "paper": "#091415",
+            "panel": "#102021", "field": "#1d3132", "hover": "#26433e",
+            "rule": "#6f6851", "rail": "#728d84"
+        }
+    }
+}

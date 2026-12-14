@@ -328,6 +328,10 @@ class RegistrationTests(unittest.TestCase):
             for test in tests.values():
                 properties = {item["name"]: item["value"] for item in test["properties"]}
                 self.assertEqual(properties["RESOURCE_LOCK"], ["rmlui_offline_input"])
+                if not test["name"].startswith("RmlUiSourceCommandContract"):
+                    self.assertEqual(Path(properties["WORKING_DIRECTORY"]).resolve(), build.resolve())
+                    self.assertIn("LUMINUMBRA_RMLUI_TEST_BUILD_ROOT=.",
+                                  properties.get("ENVIRONMENT", []), test["name"])
                 self.assertFalse(properties.get("RUN_SERIAL", False))
                 self.assertEqual(properties["TIMEOUT"], 60)
                 self.assertFalse(properties.get("DISABLED", False))

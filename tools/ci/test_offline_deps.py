@@ -1518,6 +1518,7 @@ def _snapshot_paths(root):
 def _patch_snapshot_scandir(scan):
     """Intercept live and cached raw scanners without changing entry formats."""
     import glob
+    import pathlib
 
     original = os.scandir
     globber = getattr(glob, "_StringGlobber", None)
@@ -1527,6 +1528,11 @@ def _patch_snapshot_scandir(scan):
         # look up os.scandir themselves and must retain their entry format.
         if isinstance(descriptor, staticmethod) and descriptor.__func__ is original:
             patches.enter_context(patch.object(globber, "scandir", staticmethod(scan)))
+        # Python 3.10 pathlib binds os.scandir on its accessor class when the
+        # module loads, so Path.rglob never sees a patched os.scandir.
+        accessor = getattr(pathlib, "_NormalAccessor", None)
+        if accessor is not None and vars(accessor).get("scandir") is original:
+            patches.enter_context(patch.object(accessor, "scandir", staticmethod(scan)))
         patches.enter_context(patch.object(os, "scandir", scan))
         yield
 

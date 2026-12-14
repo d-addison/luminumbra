@@ -1,6 +1,6 @@
 # Far budget world provenance
 
-The matrix fixes seed 424242, preset revision 8 and ordered camera paths for
+The matrix fixes seed 424242, preset revision 9 and ordered camera paths for
 `default`, `mountains`, `cave_dense` and the edited default world. Traversals
 last 60 seconds at 30 ticks/second with speed 8 m/s and cold-cache intent.
 `far-mountains.traversal` follows a surface flight at 260 m; the cave traversal
@@ -13,8 +13,8 @@ contract requires.
 
 Preset identities use FNV-1a over sorted compact JSON without a trailing newline,
 matching `preset_checksum` in `tools/test_frozen_terrain_presets.py`. The oracle
-reproduces default `56ffbe1771cddfa6`, mountains `f723bfc0c4c63dde` and
-cave-dense `a9296ce03a5d9f33`. Matrix input pins instead use SHA-256 of sorted
+reproduces default `94470a731111cfd6`, mountains `ce1316097c816f1c` and
+cave-dense `dd8b34e77fc8ee3d`. Matrix input pins instead use SHA-256 of sorted
 compact ASCII JSON with a trailing newline. Traversal SHA-256 pins use decoded
 UTF-8 with universal newline translation, including the final newline.
 
@@ -28,7 +28,7 @@ requires verifying the actual decimal `ComputeTerrainParamsHash` of the preset,
 updating the matrix, scripts and traversal SHA-256 pins as needed, and clearing
 `blocked_by`. No native identity or clearance verification is claimed here.
 Default and edited reuse the existing default content identity
-`7583622726659997707`.
+`16529643185356425388`.
 
 The ordered edited recipe is stored in the matrix. Ten overlapping radius-5 m
 digs descend from y=64 to y=-8 at (8,8), cutting a pit about 10 m across.

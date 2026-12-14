@@ -353,6 +353,25 @@ std::optional<ModelRule> MatchModels(std::string_view renderer) {
 
 } // namespace
 
+bool IsSoftwareGlRenderer(std::string_view vendor, std::string_view renderer) {
+    // Check the full renderer so a translation layer such as Zink cannot hide its device.
+    const auto software = [](std::string_view identity) {
+        const auto normalized = NormalizeIdentity(identity);
+        constexpr std::array markers{"LLVMPIPE",
+                                     "SOFTPIPE",
+                                     "SWRAST",
+                                     "LAVAPIPE",
+                                     "SOFTWARE RASTERIZER",
+                                     "SWIFTSHADER",
+                                     "MICROSOFT BASIC RENDER",
+                                     "GDI GENERIC"};
+        return std::any_of(markers.begin(), markers.end(), [&](const auto* marker) {
+            return HasTokens(normalized, marker);
+        });
+    };
+    return software(vendor) || software(renderer);
+}
+
 GraphicsPresetRecommendation ClassifyGraphicsPreset(const GraphicsHardwareInputs& inputs) {
     GraphicsPresetRecommendation result;
     result.normalizedVendor = NormalizeIdentity(inputs.vendor);

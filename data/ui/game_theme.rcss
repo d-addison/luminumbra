@@ -21,11 +21,11 @@ body {
 
 /* RmlUi needs explicit scrollbar dimensions; an auto-width vertical scrollbar
    otherwise consumes the entire scroll container's content width. */
-scrollbarvertical { width: 12px; }
+scrollbarvertical { width: 12dp; }
 scrollbarvertical slidertrack { background-color: rgba(22, 19, 14, 140); }
 scrollbarvertical sliderbar {
-    width: 12px;
-    min-height: 30px;
+    width: 12dp;
+    min-height: 30dp;
     background-color: rgba(201, 168, 106, 110);
 }
 scrollbarvertical sliderbar:hover { background-color: #C9A86A; }
@@ -44,73 +44,73 @@ body#main_menu.container {
 
 /* ---- Title / hero ---- */
 h1 {
-    font-size: 96px;
+    font-size: 6.0rem;
     text-align: center;
     color: #F6F1E8;
     font-weight: normal;
-    letter-spacing: 22px;
-    margin-top: 8px;
-    margin-bottom: 10px;
+    letter-spacing: 22dp;
+    margin-top: 8dp;
+    margin-bottom: 10dp;
 }
 
 p.subtitle {
     text-align: center;
     font-style: italic;
     color: #C9B89A;
-    font-size: 17px;
-    letter-spacing: 5px;
-    margin-bottom: 32px;
+    font-size: 1.0625rem;
+    letter-spacing: 5dp;
+    margin-bottom: 32dp;
 }
 
 /* Shared title ornaments (used across settings / world pages). */
 .title-divider {
     display: block;
-    width: 64px;
-    height: 1px;
-    margin: 0 auto 40px auto;
+    width: 64dp;
+    height: 1dp;
+    margin: 0 auto 40dp auto;
     background-color: rgba(201, 168, 106, 110);
 }
 
 .title-ornament {
     text-align: center;
     color: rgba(201, 168, 106, 150);
-    font-size: 11px;
-    letter-spacing: 2px;
-    margin-bottom: 26px;
+    font-size: 0.6875rem;
+    letter-spacing: 2dp;
+    margin-bottom: 26dp;
 }
 
 /* ---- Main-menu navigation ---- */
 div#nav {
     text-align: center;
-    width: 360px;
+    width: 360dp;
     margin-left: auto;
     margin-right: auto;
 }
 
 /* Base button: a frosted pill — translucent warm fill, dusk-gold hairline, blur. */
 button {
-    height: 58px;
-    line-height: 56px;          /* vertically centre the single-line label */
-    padding-left: 28px;
-    padding-right: 28px;
+    height: 58dp;
+    line-height: 56dp;          /* vertically centre the single-line label */
+    padding-left: 28dp;
+    padding-right: 28dp;
     background-color: rgba(34, 28, 20, 140);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(201, 168, 106, 110);
-    border-radius: 26px;
+    border-radius: 26dp;
     color: #EDE5D6;
-    font-size: 20px;
+    font-size: 1.25rem;
     font-weight: normal;
     font-family: Lora;
     text-align: center;
     backdrop-filter: blur(12px);
-    box-shadow: 0px 2px 18px rgba(8, 6, 4, 120);
+    box-shadow: 0dp 2dp 18dp rgba(8, 6, 4, 120);
 }
 
 button:hover {
     background-color: rgba(201, 168, 106, 60);
     border-color: rgba(201, 168, 106, 200);
     color: #FFF9EE;
-    box-shadow: 0px 0px 22px rgba(201, 168, 106, 90);
+    box-shadow: 0dp 0dp 22dp rgba(201, 168, 106, 90);
 }
 
 button:active {
@@ -122,21 +122,21 @@ button:active {
 /* Main-menu navigation: the big stacked, centered frosted pills. */
 #nav button {
     display: block;
-    width: 360px;
-    margin-bottom: 16px;
+    width: 360dp;
+    margin-bottom: 16dp;
     margin-left: auto;
     margin-right: auto;
-    letter-spacing: 4px;
+    letter-spacing: 4dp;
 }
 
 /* Small inline buttons — the filter row in Load World. */
 .btn-sm {
     height: auto;
     width: auto;
-    padding-top: 6px;
-    padding-bottom: 6px;
-    font-size: 15px;
-    margin-right: 8px;
+    padding-top: 6dp;
+    padding-bottom: 6dp;
+    font-size: 0.9375rem;
+    margin-right: 8dp;
 }
 
 .container {
@@ -146,11 +146,11 @@ button:active {
 
 .version-info {
     position: absolute;
-    bottom: 18px;
-    right: 20px;
+    bottom: 18dp;
+    right: 20dp;
     color: rgba(180, 168, 140, 90);
-    font-size: 11px;
-    letter-spacing: 1px;
+    font-size: 0.6875rem;
+    letter-spacing: 1dp;
 }
 
 /* ============================================================================
@@ -158,7 +158,7 @@ button:active {
    ============================================================================ */
 
 .form-container {
-    width: 660px;
+    width: 660dp;
     margin-left: auto;
     margin-right: auto;
     text-align: left;
@@ -179,26 +179,26 @@ body#settings {
 
 /* body#settings header */
 body#settings h1 {
-    font-size: 42px;
-    letter-spacing: 16px;
+    font-size: 2.625rem;
+    letter-spacing: 16dp;
     color: #F2EDE4;
     font-weight: normal;
-    margin: 0 0 6px 0;
+    margin: 0 0 6dp 0;
     text-align: center;
 }
 
 /* One frosted panel containing both columns. */
 .settings-panel {
-    width: 1080px;
+    width: 1080dp;
     max-width: 76%;
     margin: 0 auto;
-    padding: 48px 64px 40px;
+    padding: 48dp 64dp 40dp;
     text-align: left;
     background-color: rgba(24, 20, 15, 150);
     backdrop-filter: blur(22px);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 28);
-    box-shadow: 0px 18px 60px rgba(0, 0, 0, 120);
+    box-shadow: 0dp 18dp 60dp rgba(0, 0, 0, 120);
 }
 
 .settings-columns {
@@ -221,35 +221,35 @@ body#settings h1 {
 
 h2 {
     font-weight: normal;
-    letter-spacing: 2px;
+    letter-spacing: 2dp;
 }
 
 h2.settings-heading {
-    font-size: 15px;
+    font-size: 0.9375rem;
     color: rgba(206, 189, 158, 210);
     font-weight: normal;
-    letter-spacing: 4px;
-    margin-bottom: 22px;
+    letter-spacing: 4dp;
+    margin-bottom: 22dp;
     border-bottom-width: 0;
     padding-bottom: 0;
 }
 
 .settings-row {
     display: block;
-    margin-bottom: 22px;
+    margin-bottom: 22dp;
 }
 
 .settings-row label {
     display: block;
     color: rgba(224, 215, 198, 200);
-    font-size: 16px;
-    margin-bottom: 8px;
-    letter-spacing: 1px;
+    font-size: 1.0rem;
+    margin-bottom: 8dp;
+    letter-spacing: 1dp;
 }
 
 .settings-value {
     color: #C9A86A;
-    font-size: 15px;
+    font-size: 0.9375rem;
     float: right;
 }
 
@@ -259,37 +259,40 @@ h2.settings-heading {
     flex-direction: row;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 18px;
+    margin-bottom: 18dp;
 }
 .settings-row-inline label {
     display: block;
     color: rgba(224, 215, 198, 200);
-    font-size: 16px;
-    letter-spacing: 1px;
+    font-size: 1.0rem;
+    letter-spacing: 1dp;
     margin-bottom: 0;
 }
 
 /* VSync toggle pill. */
 .toggle {
     display: inline-block;
-    width: 46px;
-    height: 22px;
-    border-radius: 11px;
+    width: 46dp;
+    padding: 0;
+    text-align: left;
+    line-height: 18dp;
+    height: 22dp;
+    border-radius: 11dp;
     background-color: rgba(60, 54, 40, 160);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 30);
 }
 .toggle.on { background-color: rgba(143, 166, 142, 220); }
 .toggle-knob {
     display: inline-block;
-    width: 16px;
-    height: 16px;
-    border-radius: 8px;
-    margin-top: 2px;
-    margin-left: 3px;
+    width: 16dp;
+    height: 16dp;
+    border-radius: 8dp;
+    margin-top: 2dp;
+    margin-left: 3dp;
     background-color: #F2EDE4;
 }
-.toggle.on.toggle-knob { margin-left: 27px; }
+.toggle.on .toggle-knob { margin-left: 27dp; }
 
 /* Window-mode stepper. */
 .stepper {
@@ -299,14 +302,14 @@ h2.settings-heading {
 }
 .stepper-arrow {
     color: rgba(216, 207, 188, 130);
-    font-size: 15px;
-    padding: 0 10px;
+    font-size: 0.9375rem;
+    padding: 0 10dp;
 }
 .stepper-arrow:hover { color: #F2EDE4; }
 .stepper-value {
     color: #D8CFBC;
-    font-size: 15px;
-    letter-spacing: 1px;
+    font-size: 0.9375rem;
+    letter-spacing: 1dp;
 }
 
 /* Keybind rows (right column). */
@@ -315,35 +318,35 @@ h2.settings-heading {
     flex-direction: row;
     justify-content: space-between;
     align-items: center;
-    padding: 9px 12px;
-    margin-bottom: 4px;
+    padding: 9dp 12dp;
+    margin-bottom: 4dp;
 }
 .keybind-row.selected {
     background-color: rgba(143, 166, 142, 90);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(143, 166, 142, 130);
 }
 .keybind-row:hover { background-color: rgba(242, 237, 228, 18); }
 .keybind-label {
     color: rgba(224, 215, 198, 200);
-    font-size: 15px;
-    letter-spacing: 1px;
+    font-size: 0.9375rem;
+    letter-spacing: 1dp;
 }
 .keybind-row.selected.keybind-label { color: #F2EDE4; }
 .keybind-chip {
     color: #D8CFBC;
-    font-size: 14px;
-    letter-spacing: 1px;
+    font-size: 0.875rem;
+    letter-spacing: 1dp;
 }
 
 /* Centered text-link back action. */
 .back-link {
     display: block;
     text-align: center;
-    margin-top: 30px;
+    margin-top: 30dp;
     color: rgba(216, 207, 188, 130);
-    font-size: 15px;
-    letter-spacing: 3px;
+    font-size: 0.9375rem;
+    letter-spacing: 3dp;
     background-color: transparent;
     border-width: 0;
     box-shadow: none;
@@ -360,73 +363,73 @@ h2.settings-heading {
 .form-control {
     display: block;
     width: 100%;
-    height: 38px;
+    height: 38dp;
     background-color: #14110C;
-    border-width: 1px;
+    border-width: 1dp;
     border-color: #3A3326;
     color: #F2EDE4;
-    font-size: 16px;
+    font-size: 1.0rem;
     font-family: Lora;
-    padding-left: 10px;
-    padding-right: 10px;
+    padding-left: 10dp;
+    padding-right: 10dp;
 }
 
 .form-control:focus {
     border-color: #C9A86A;
 }
 
-select.form-control { height: 38px; }
+select.form-control { height: 38dp; }
 select.form-control option {
     background-color: #14110C;
     color: #F2EDE4;
 }
 
 .settings-slider {
-    height: 24px;
-    padding-left: 0px;
-    padding-right: 0px;
+    height: 24dp;
+    padding-left: 0dp;
+    padding-right: 0dp;
 }
 
 input.settings-slider slidertrack {
     background-color: rgba(242, 237, 228, 70);
     border-width: 0;
-    height: 4px;
-    margin-top: 10px;
+    height: 4dp;
+    margin-top: 10dp;
 }
 
 input.settings-slider sliderbar {
-    width: 14px;
-    height: 14px;
-    /* Vertically centre the 14px knob on the 4px track (margin-top:10px): the knob
+    width: 14dp;
+    height: 14dp;
+    /* Vertically centre the 14dp knob on the 4dp track (margin-top:10dp): the knob
        centre must sit at the track centre. track top=10, centre=12; knob top must be
-       12-7=5 -> margin-top relative to track top = 5-10 = -5px (was -6, 1px high). */
-    margin-top: -5px;
-    border-radius: 7px;
+       12-7=5 -> margin-top relative to track top = 5-10 = -5dp (was -6, 1dp high). */
+    margin-top: -5dp;
+    border-radius: 7dp;
     background-color: #D8CFBC;
-    border-width: 0px;
+    border-width: 0dp;
 }
 
 input.settings-slider sliderbar:hover { background-color: #F2EDE4; }
 
 .field-help {
     color: #8A8270;
-    font-size: 13px;
+    font-size: 0.8125rem;
     font-style: italic;
-    margin-top: 5px;
+    margin-top: 5dp;
 }
 
-.settings-keybinds { color: #B3A892; font-size: 14px; }
+.settings-keybinds { color: #B3A892; font-size: 0.875rem; }
 
 .button-container {
     text-align: center;
-    margin-top: 16px;
+    margin-top: 16dp;
 }
 
 .button-container button {
     display: inline-block;
-    width: 200px;
-    margin-left: 10px;
-    margin-right: 10px;
+    width: 200dp;
+    margin-left: 10dp;
+    margin-right: 10dp;
 }
 
 /* Primary action (Create World) — a soft sage-green affirmative. */
@@ -442,17 +445,17 @@ input.settings-slider sliderbar:hover { background-color: #F2EDE4; }
 
 .notification {
     position: absolute;
-    top: 24px;
+    top: 24dp;
     left: 50%;
-    margin-left: -170px;
-    width: 340px;
-    padding: 14px;
+    margin-left: -170dp;
+    width: 340dp;
+    padding: 14dp;
     background-color: #1F1B14;
-    border-width: 1px;
+    border-width: 1dp;
     border-color: #8FA68E;
     color: #F2EDE4;
     text-align: center;
-    font-size: 15px;
+    font-size: 0.9375rem;
 }
 
 .notification.hidden { display: none; }
@@ -467,17 +470,17 @@ input.settings-slider sliderbar:hover { background-color: #F2EDE4; }
 
 /* World selection header. */
 body#world_selection h1 {
-    font-size: 40px;
-    letter-spacing: 8px;
+    font-size: 2.5rem;
+    letter-spacing: 8dp;
     color: #E8E0D2;
-    margin: 28px 0 8px;
+    margin: 28dp 0 8dp;
 }
 
 .list-container {
     text-align: center;
     overflow: visible;
     max-height: none;
-    margin-bottom: 28px;
+    margin-bottom: 28dp;
 }
 
 /* Centered row of photo cards. */
@@ -490,16 +493,16 @@ body#world_selection h1 {
 
 .list-item {
     display: block;
-    width: 300px;
-    margin: 0 14px;
-    padding: 14px 14px 18px;
+    width: 300dp;
+    margin: 0 14dp;
+    padding: 14dp 14dp 18dp;
     text-align: center;
     background-color: rgba(28, 24, 17, 110);
     backdrop-filter: blur(14px);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 28);
-    border-radius: 6px;
-    box-shadow: 0px 18px 40px rgba(8, 6, 4, 150);
+    border-radius: 6dp;
+    box-shadow: 0dp 18dp 40dp rgba(8, 6, 4, 150);
 }
 .list-item:hover {
     border-color: rgba(242, 237, 228, 60);
@@ -507,30 +510,30 @@ body#world_selection h1 {
 }
 .list-item.selected {
     border-color: #C9A86A;
-    box-shadow: 0px 18px 40px rgba(8, 6, 4, 170);
+    box-shadow: 0dp 18dp 40dp rgba(8, 6, 4, 170);
 }
 
 .list-item-title {
     color: #E8E0D2;
-    font-size: 22px;
+    font-size: 1.375rem;
     font-weight: normal;
-    letter-spacing: 2px;
+    letter-spacing: 2dp;
     text-align: center;
-    margin-top: 14px;
-    margin-bottom: 6px;
+    margin-top: 14dp;
+    margin-bottom: 6dp;
 }
 
 .list-item-description {
     color: #8A8270;
-    font-size: 12px;
-    letter-spacing: 1px;
+    font-size: 0.75rem;
+    letter-spacing: 1dp;
     text-align: center;
 }
 
 /* Save lists remain usable with more than three worlds. */
 body#world_selection .list-container { max-height: 55vh; overflow-y: auto; }
 body#world_selection .cards-row { flex-direction: column; align-items: center; }
-body#world_selection .list-item { width: 80%; height: auto; margin: 6px 0; line-height: 140%; }
+body#world_selection .list-item { width: 80%; height: auto; margin: 6dp 0; line-height: 140%; }
 body#world_selection .list-item.unavailable .list-item-description { color: #D8A39A; }
 body#world_selection .list-item-description { white-space: normal; }
 
@@ -538,21 +541,21 @@ body#world_selection .list-item-description { white-space: normal; }
 .world-thumbnail {
     display: block;
     width: 100%;
-    height: 150px;
+    height: 150dp;
     background-color: #14110C;
     decorator: linear-gradient(135deg, #2A2114 0%, #17130C 60%, #0B0906 100%);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 22);
-    border-radius: 4px;
+    border-radius: 4dp;
 }
 
 /* Selection dot under each card. */
 .select-dot {
     display: block;
-    width: 6px;
-    height: 6px;
-    margin: 12px auto 0;
-    border-radius: 4px;
+    width: 6dp;
+    height: 6dp;
+    margin: 12dp auto 0;
+    border-radius: 4dp;
     background-color: #C9A86A;
     opacity: 0;
 }
@@ -565,13 +568,13 @@ button:disabled { color: #6E6656; border-color: #2A2620; }
 
 /* Utility classes used across the form / list pages. */
 .text-center { text-align: center; }
-.text-sm { font-size: 14px; }
-.text-lg { font-size: 22px; }
+.text-sm { font-size: 0.875rem; }
+.text-lg { font-size: 1.375rem; }
 .text-secondary { color: #8A8270; }
-.mb-md { margin-bottom: 12px; }
-.mb-lg { margin-bottom: 24px; }
-.mt-md { margin-top: 12px; }
-.p-lg { padding: 24px; }
+.mb-md { margin-bottom: 12dp; }
+.mb-lg { margin-bottom: 24dp; }
+.mt-md { margin-top: 12dp; }
+.p-lg { padding: 24dp; }
 
 /* Delete-confirmation modal. */
 .modal-overlay {
@@ -590,17 +593,17 @@ button:disabled { color: #6E6656; border-color: #2A2620; }
 .hidden can't win on equal specificity — make the hidden state explicit for modals. */
 .modal-overlay.hidden { display: none; }
 .modal {
-    width: 440px;
-    padding: 26px;
+    width: 440dp;
+    padding: 26dp;
     background-color: #1F1B14;
-    border-width: 1px;
+    border-width: 1dp;
     border-color: #3A3326;
     text-align: center;
 }
-.modal-title { color: #C9A86A; font-size: 24px; font-weight: normal; letter-spacing: 2px; }
-.modal-body { margin-top: 12px; margin-bottom: 20px; color: #D8CFBC; }
-.modal-footer { display: flex; flex-direction: row; justify-content: center; margin-top: 8px; }
-.modal-footer button { margin-left: 8px; margin-right: 8px; }
+.modal-title { color: #C9A86A; font-size: 1.5rem; font-weight: normal; letter-spacing: 2dp; }
+.modal-body { margin-top: 12dp; margin-bottom: 20dp; color: #D8CFBC; }
+.modal-footer { display: flex; flex-direction: row; justify-content: center; margin-top: 8dp; }
+.modal-footer button { margin-left: 8dp; margin-right: 8dp; }
 
 /* ============================================================================
    World creation (world_creation.rml) — frosted panel, underline fields,
@@ -612,98 +615,98 @@ body#world_creation {
 
 .creation-panel {
     width: 64%;
-    max-width: 1000px;
+    max-width: 1000dp;
     box-sizing: border-box;
     height: 94vh;
     overflow-y: auto;
     margin: 3vh auto;
-    padding: 24px 36px;
+    padding: 24dp 36dp;
     text-align: center;
     background-color: rgba(22, 19, 14, 140);
     backdrop-filter: blur(22px);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 28);
-    box-shadow: 0px 24px 70px rgba(8, 6, 4, 150);
-    border-radius: 2px;
+    box-shadow: 0dp 24dp 70dp rgba(8, 6, 4, 150);
+    border-radius: 2dp;
 }
 
 #world_creation h1 {
-    font-size: 40px;
-    letter-spacing: 14px;
+    font-size: 2.5rem;
+    letter-spacing: 14dp;
     color: #EDE6D8;
-    margin: 4px 0 6px;
+    margin: 4dp 0 6dp;
 }
 
-#world_creation .title-ornament { margin-bottom: 34px; }
-#world_creation .preview-hint { position: static; display: block; margin-top: 12px; }
+#world_creation .title-ornament { margin-bottom: 34dp; }
+#world_creation .preview-hint { position: static; display: block; margin-top: 12dp; }
 
 /*   — live world-preview diorama. The pane is a TRANSPARENT
    framed hole: the host blits the rendered candidate world into this rect under
    the panel, so the pane itself only draws the frosted frame + vignette. */
 .preview-section {
     width: 100%;
-    margin-bottom: 30px;
+    margin-bottom: 30dp;
 }
 .preview-pane {
     width: 100%;
-    height: 320px;
+    height: 320dp;
     position: relative;
     background-color: transparent;
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 45);
-    box-shadow: 0px 18px 50px rgba(8, 6, 4, 150), inset 0px 0px 60px rgba(8, 6, 4, 90);
-    border-radius: 2px;
+    box-shadow: 0dp 18dp 50dp rgba(8, 6, 4, 150), inset 0dp 0dp 60dp rgba(8, 6, 4, 90);
+    border-radius: 2dp;
 }
 /* Soft edge-darkening so the slice reads as a model on a table, not infinite
    terrain. A radial vignette via inset shadow over the framed render. */
 .preview-vignette {
     width: 100%;
     height: 100%;
-    box-shadow: inset 0px 0px 90px 20px rgba(8, 6, 4, 170);
-    border-radius: 2px;
+    box-shadow: inset 0dp 0dp 90dp 20dp rgba(8, 6, 4, 170);
+    border-radius: 2dp;
 }
 .preview-reset {
     position: absolute;
-    top: 10px;
-    right: 12px;
-    height: 26px;
-    line-height: 24px;
-    padding: 0 12px;
+    top: 10dp;
+    right: 12dp;
+    height: 26dp;
+    line-height: 24dp;
+    padding: 0 12dp;
     background-color: rgba(20, 17, 11, 150);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 55);
     color: #D8CDB8;
-    font-size: 12px;
-    letter-spacing: 2px;
+    font-size: 0.75rem;
+    letter-spacing: 2dp;
 }
 .preview-reset:hover { border-color: #C9A86A; color: #F4EFE6; }
 .preview-hint {
     position: absolute;
-    bottom: 8px;
+    bottom: 8dp;
     left: 0;
     width: 100%;
     text-align: center;
     color: rgba(216, 205, 184, 150);
-    font-size: 11px;
-    letter-spacing: 3px;
+    font-size: 0.6875rem;
+    letter-spacing: 3dp;
 }
-.preview-controls { margin-top: 14px; }
+.preview-controls { margin-top: 14dp; }
 .preview-weather-row {
     display: flex;
     flex-direction: row;
-    margin-bottom: 12px;
+    margin-bottom: 12dp;
 }
 .preview-weather {
     flex: 1 1 0;
-    height: 34px;
-    line-height: 32px;
-    margin-right: 8px;
+    height: 34dp;
+    line-height: 32dp;
+    margin-right: 8dp;
     background-color: rgba(20, 17, 11, 110);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 38);
     color: #C9C0AE;
-    font-size: 13px;
-    letter-spacing: 2px;
+    font-size: 0.8125rem;
+    letter-spacing: 2dp;
     text-align: center;
 }
 .preview-weather:last-child { margin-right: 0; }
@@ -715,8 +718,8 @@ body#world_creation {
 }
 .preview-tod-row label {
     color: #C3B9A2;
-    font-size: 13px;
-    letter-spacing: 3px;
+    font-size: 0.8125rem;
+    letter-spacing: 3dp;
 }
 
 #world_creation .form-container {
@@ -725,25 +728,25 @@ body#world_creation {
 }
 
 #world_creation .form-group {
-    margin-bottom: 28px;
+    margin-bottom: 28dp;
 }
 
 #world_creation .form-group label {
     display: block;
     color: #C3B9A2;
-    font-size: 13px;
-    letter-spacing: 3px;
-    margin-bottom: 8px;
+    font-size: 0.8125rem;
+    letter-spacing: 3dp;
+    margin-bottom: 8dp;
 }
 
 /* Underline-style inputs. */
 #world_creation .form-control {
     background-color: transparent;
     border-width: 0;
-    border-bottom-width: 1px;
+    border-bottom-width: 1dp;
     border-bottom-color: rgba(242, 237, 228, 70);
-    height: 34px;
-    font-size: 18px;
+    height: 34dp;
+    font-size: 1.125rem;
     padding: 0;
 }
 #world_creation .form-control:focus {
@@ -754,19 +757,19 @@ body#world_creation {
 .preset-row {
     display: flex;
     flex-direction: row;
-    margin-top: 4px;
+    margin-top: 4dp;
 }
 .preset-chip {
     flex: 1 1 0;
-    height: 42px;
-    line-height: 40px;
-    margin-right: 10px;
+    height: 42dp;
+    line-height: 40dp;
+    margin-right: 10dp;
     background-color: rgba(20, 17, 11, 110);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 38);
     color: #C9C0AE;
-    font-size: 15px;
-    letter-spacing: 2px;
+    font-size: 0.9375rem;
+    letter-spacing: 2dp;
     text-align: center;
 }
 .preset-chip:last-child { margin-right: 0; }
@@ -782,7 +785,7 @@ body#world_creation {
 
 /* Saved user presets: a second chip row (dusk-gold tint to set them apart from curated) +
    the inline "save preset" control. */
-.user-preset-row { margin-top: 8px; }
+.user-preset-row { margin-top: 8dp; }
 .user-preset-row:empty { margin-top: 0; }
 .user-preset-chip { border-color: rgba(201, 168, 106, 90); color: #D8C6A2; }
 .user-preset-chip.selected {
@@ -795,64 +798,64 @@ body#world_creation {
     display: flex;
     flex-direction: row;
     align-items: center;
-    margin-top: 18px;
-    padding-top: 16px;
-    border-top-width: 1px;
+    margin-top: 18dp;
+    padding-top: 16dp;
+    border-top-width: 1dp;
     border-top-color: rgba(242, 237, 228, 22);
 }
 .save-preset-name {
     flex: 1 1 0;
-    height: 34px;
+    height: 34dp;
     background-color: transparent;
     border-width: 0;
-    border-bottom-width: 1px;
+    border-bottom-width: 1dp;
     border-bottom-color: rgba(242, 237, 228, 45);
     color: #F2EDE4;
-    font-size: 15px;
+    font-size: 0.9375rem;
     font-family: Lora;
-    margin-right: 14px;
+    margin-right: 14dp;
 }
 .save-preset-name:focus { border-bottom-color: #C9A86A; }
 .save-preset-btn {
-    height: 36px;
-    line-height: 34px;
-    padding-left: 18px;
-    padding-right: 18px;
+    height: 36dp;
+    line-height: 34dp;
+    padding-left: 18dp;
+    padding-right: 18dp;
     background-color: rgba(20, 17, 11, 110);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(201, 168, 106, 110);
     color: #EDE6D8;
-    font-size: 13px;
-    letter-spacing: 2px;
+    font-size: 0.8125rem;
+    letter-spacing: 2dp;
 }
 .save-preset-btn:hover { background-color: rgba(201, 168, 106, 80); border-color: #C9A86A; color: #16130E; }
-.rename-preset-btn { margin-left: 8px; }
+.rename-preset-btn { margin-left: 8dp; }
 
 /* Per-chip delete affordance on saved user presets (curated chips have none). */
 .user-preset-chip { position: relative; }
 .preset-delete {
-    margin-left: 8px;
+    margin-left: 8dp;
     color: rgba(242, 237, 228, 120);
-    font-size: 11px;
+    font-size: 0.6875rem;
 }
 .preset-delete:hover { color: #E8765A; }
 
 #world_creation #create_btn {
     display: block;
     width: 64%;
-    max-width: 400px;
+    max-width: 400dp;
     margin: 0 auto;
-    height: 48px;
-    line-height: 46px;
+    height: 48dp;
+    line-height: 46dp;
     background-color: rgba(20, 17, 11, 110);
-    border-width: 1px;
+    border-width: 1dp;
     border-color: rgba(242, 237, 228, 55);
     border-radius: 0;
     backdrop-filter: none;
     box-shadow: none;
     color: #EDE6D8;
-    font-size: 15px;
-    letter-spacing: 5px;
+    font-size: 0.9375rem;
+    letter-spacing: 5dp;
 }
 #world_creation #create_btn:hover {
     background-color: rgba(143, 166, 142, 90);
@@ -865,8 +868,8 @@ body#world_creation {
 /* The semantic knobs are the default surface — a prominent
    "world feel" block above the advanced fold. Same dusk palette as the params. */
 .knob-section {
-    margin-top: 20px;
-    margin-bottom: 8px;
+    margin-top: 20dp;
+    margin-bottom: 8dp;
 }
 
 /* Flex [label][slider][value] rows so the live value reads beside its
@@ -880,16 +883,16 @@ body#world_creation {
     display: flex;
     flex-direction: row;
     align-items: center;
-    margin-bottom: 12px;
+    margin-bottom: 12dp;
 }
 .settings-row.knob-row label,
 .settings-row.param-row label,
 .settings-row.preview-tod-row label {
     width: 42%;
     margin-bottom: 0;
-    font-size: 14px;
+    font-size: 0.875rem;
     color: rgba(224, 215, 198, 200);
-    letter-spacing: 1px;
+    letter-spacing: 1dp;
 }
 .settings-row.knob-row.settings-slider,
 .settings-row.param-row.settings-slider,
@@ -901,15 +904,15 @@ body#world_creation {
 }
 .knob-value,
 .param-value {
-    width: 58px;
-    margin-left: 10px;
+    width: 58dp;
+    margin-left: 10dp;
     text-align: right;
     color: #C9A86A;
-    font-size: 13px;
+    font-size: 0.8125rem;
 }
 
 .customize-section {
-    margin-top: 24px;
+    margin-top: 24dp;
 }
 
 /* Clickable header row — dusk-gold hairline above, spread label + caret. */
@@ -918,23 +921,23 @@ body#world_creation {
     flex-direction: row;
     justify-content: space-between;
     align-items: center;
-    padding-top: 16px;
-    padding-bottom: 4px;
-    border-top-width: 1px;
+    padding-top: 16dp;
+    padding-bottom: 4dp;
+    border-top-width: 1dp;
     border-top-color: rgba(201, 168, 106, 90);
-    letter-spacing: 3px;
+    letter-spacing: 3dp;
 }
 .customize-header:hover.customize-label { color: #F2EDE4; }
 .customize-header:hover.customize-caret { color: #E0C488; }
 
 .customize-label {
     color: #C9C0AE;
-    font-size: 13px;
-    letter-spacing: 3px;
+    font-size: 0.8125rem;
+    letter-spacing: 3dp;
 }
 .customize-caret {
     color: #C9A86A;
-    font-size: 16px;
+    font-size: 1.0rem;
     letter-spacing: 0;
 }
 
@@ -943,7 +946,7 @@ body#world_creation {
    removes the RmlUi scroll-container that intercepted slider drags inside the
    panel — sliders are now directly draggable. */
 .customize-body {
-    margin-top: 14px;
+    margin-top: 14dp;
 }
 .customize-body.collapsed { display: none; }
 
@@ -953,15 +956,15 @@ body#world_creation {
 .param-tabs {
     display: flex;
     flex-direction: row;
-    margin-bottom: 14px;
+    margin-bottom: 14dp;
 }
 .param-tab {
     color: rgba(216, 207, 188, 150);
-    font-size: 13px;
-    letter-spacing: 2px;
-    padding: 5px 14px;
-    margin-right: 6px;
-    border-bottom-width: 2px;
+    font-size: 0.8125rem;
+    letter-spacing: 2dp;
+    padding: 5dp 14dp;
+    margin-right: 6dp;
+    border-bottom-width: 2dp;
     border-bottom-color: rgba(201, 168, 106, 0);
 }
 .param-tab:hover { color: #F2EDE4; }
@@ -973,22 +976,22 @@ body#world_creation {
 .param-pane.active { display: block; }
 
 .param-group {
-    margin-bottom: 18px;
+    margin-bottom: 18dp;
 }
 .param-group-heading {
-    font-size: 13px;
-    letter-spacing: 4px;
+    font-size: 0.8125rem;
+    letter-spacing: 4dp;
     color: rgba(201, 184, 154, 200);
     font-weight: normal;
     margin-top: 0;
-    margin-bottom: 12px;
+    margin-bottom: 12dp;
 }
 
 /* Tighter than the stock.settings-row (applies to the inline toggle rows too;
    the slider rows get their flex layout from the.settings-row.param-row block
    above)..param-value styling lives with.knob-value above (flex sibling). */
 .param-row {
-    margin-bottom: 12px;
+    margin-bottom: 12dp;
 }
 
 /* Graphics quality changes only backdrop filters; other filters and shadows retain their rules. */
@@ -1004,12 +1007,93 @@ body.backdrop-off .creation-panel { backdrop-filter: none; }
 /* Keep the full settings form reachable at smaller window sizes and larger UI scales. */
 body#settings .settings-panel {
     box-sizing: border-box;
-    max-height: 72vh;
+    max-height: 92vh;
     overflow-y: auto;
 }
-.graphics-section { margin-top: 28px; }
+.graphics-section { margin-top: 28dp; }
 #graphics_hardware, #graphics_status, #graphics_state {
-    margin-top: 10px;
-    margin-bottom: 10px;
-    font-size: 14px;
+    margin-top: 10dp;
+    margin-bottom: 10dp;
+    font-size: 0.875rem;
+}
+
+/* Shared navigation and accessible focus. Font sizes use the root text scale. */
+button, input, select, .keybind-rebind, .back-link, .gallery-back, .list-item,
+.preset-chip, .toggle, .stepper-arrow { tab-index: auto; }
+button:focus-visible, select:focus-visible, input:focus-visible,
+.keybind-rebind:focus-visible, .back-link:focus-visible, .gallery-back:focus-visible,
+.list-item:focus-visible, .preset-chip:focus-visible {
+    color: #FFF9E6;
+    background-color: #514329;
+    border-color: #F6C672;
+}
+@keyframes menu-entry {
+    from { opacity: 0.68; }
+    to { opacity: 1; }
+}
+body.screen-enter { animation: 0.14s ease-out menu-entry; }
+body.contrast { color: #FFFFFF; }
+body#settings.contrast, body#main_menu.contrast, body#world_creation.contrast,
+body#world_selection.contrast { background-color: rgba(8, 8, 8, 210); }
+body.contrast label, body.contrast span, body.contrast button, body.contrast select,
+body.contrast h2, body.contrast input, body.contrast p { color: #FFFFFF; }
+body.contrast button, body.contrast select, body.contrast .settings-panel {
+    background-color: #101010;
+    border-color: #FFFFFF;
+}
+body.contrast button:focus, body.contrast input:focus, body.contrast select:focus {
+    color: #101010;
+    background-color: #FFE08B;
+}
+
+body#settings .settings-panel {
+    width: 86%;
+    max-width: 960dp;
+    height: 80%;
+    padding: 2% 3%;
+    background-color: rgba(20, 17, 14, 227);
+    display: flex;
+    flex-direction: column;
+}
+body#settings h1 { font-size: 1.9rem; letter-spacing: 6dp; margin-bottom: 12dp; }
+#settings_tabs, #settings_actions {
+    display: block;
+    text-align: center;
+    flex-shrink: 0;
+}
+#settings_body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    margin: 12dp 0dp;
+    padding: 0dp 12dp;
+}
+#settings_tabs button, #settings_actions button, #settings_body button.btn,
+#graphics_reset, #graphics_detect, #graphics_retry_save {
+    height: 1.65rem;
+    line-height: 1.6rem;
+    font-size: 0.95rem;
+    width: auto;
+    padding: 6dp 10dp;
+    margin: 2dp;
+    letter-spacing: 0dp;
+}
+#settings_tabs button.selected, #apply_settings_btn {
+    background-color: #CEB27B;
+    color: #16130E;
+}
+#settings_body .settings-row { margin: 8dp 0dp; }
+#settings_body .settings-row-inline { margin: 8dp 0dp; }
+#settings_body .form-control { box-sizing: border-box; width: 96%; }
+#settings_body .settings-slider { width: 96%; }
+#settings_body .stepper-arrow { height: 1.5rem; line-height: 1.4rem; }
+#settings_body .settings-row-inline { padding-right: 12dp; }
+#settings_body .settings-value { margin-left: 10dp; }
+#settings_body .stepper-arrow { width: auto; padding: 1dp 8dp; margin: 0; }
+#settings_body .hidden { display: none; }
+#settings_body .keybind-row { tab-index: auto; }
+
+#page_display, #page_graphics, #page_controls, #page_audio, #page_accessibility {
+    height: 100%;
+    overflow: auto;
 }

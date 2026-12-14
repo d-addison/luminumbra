@@ -48,15 +48,16 @@ namespace Luminumbra::Systems {
 
 class PhysicsSystem;
 class WaterSystem;
-class WeatherSystem; // Weather-driven rain passthrough.
-inline constexpr int kSurfaceSamplingRevision = 2;
+class WeatherSystem;                               // Weather-driven rain passthrough.
+inline constexpr int kSurfaceSamplingRevision = 2; // Complete material and activation sampling.
+inline constexpr int kClimateTerrainRevision = 3;
 struct TerrainGenParams {
     // The preset load result carries its immutable inputs through parameter
     // adoption (including GameSession create/open). Null retains direct loading.
     std::shared_ptr<const World::WorldgenDependencySnapshot> worldgen_dependencies;
     // Saved presets without this selector retain historical activation spans and
-    // vertex materials. New worlds record revision 2 (issue #453). This does not
-    // change generated terrain or the frozen hydraulic-erosion substrate.
+    // vertex materials. Revision 2 adds complete sampling. Revision 3 changes
+    // generated terrain and the hydraulic-erosion substrate for new worlds.
     int surface_sampling_revision = 1;
     float base_frequency = 0.01f;
     float base_amplitude = 50.0f;
