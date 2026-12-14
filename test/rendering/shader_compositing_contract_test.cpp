@@ -953,7 +953,8 @@ TEST(GlassOitContract, DestroyedBeforeLightingDepthInEveryLifecyclePath) {
     ExpectContains(replacement, "!replacement.create_fbo(name, fbo.desc).id");
     // Success retires old targets through the same guard; rollback retires only
     // candidates. In either case every framebuffer precedes depth storage.
-    const auto retire = ExtractBlock(registry, "void RenderResourceRegistry::destroy_all_owned()");
+    const auto storage = ReadShader("src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp");
+    const auto retire = ExtractBlock(storage, "void RenderResourceRegistry::destroy_all_owned()");
     const auto delete_fbos = retire.find("glDeleteFramebuffers(");
     const auto delete_depth = retire.find("glDeleteRenderbuffers(");
     ASSERT_NE(delete_fbos, std::string::npos);

@@ -3072,7 +3072,7 @@ class UploadBudgetWiring(unittest.TestCase):
             r'|glGetError\(\)\s*==\s*GL_NO_ERROR\)\s*\{?\s*break;')
         infrastructure = {
             'src/luminumbra_client/core/HardwareInfo.cpp': 1,
-            'src/luminumbra_client/rendering/RenderResourceRegistry.cpp': 2,
+            'src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp': 2,
             'src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp': 2,
             'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp': 1,
         }
@@ -3151,7 +3151,7 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertLess(check, capture.index("std::filesystem::create_directories("))
         resize = body(self.pipeline, "bool RenderPipeline::resize_graphics_targets(")
         self.assertIn("m_render_registry.replace_targets(", resize)
-        registry = read(RENDERING / "RenderResourceRegistry.cpp")
+        registry = read(RENDERING / "rhi/gl/ResourceStorage.cpp")
         allocation = body(registry, "bool allocate_texture_storage(")
         self.assertIn("while (glGetError() != GL_NO_ERROR)", allocation)
 

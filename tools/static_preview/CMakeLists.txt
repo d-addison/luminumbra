@@ -19,6 +19,7 @@ add_library(luminumbra_render_static SHARED
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/ShaderReflection.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/PassShaderLayouts.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/RenderResourceRegistry.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_common/core/Log.cpp")
 target_compile_features(luminumbra_render_static PUBLIC cxx_std_20)
 target_include_directories(luminumbra_render_static PUBLIC

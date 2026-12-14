@@ -1024,6 +1024,7 @@ target_link_libraries(capture_sdk_trigger_test PRIVATE
 add_executable(registry_ownership_test
     rendering/registry_ownership_test.cpp
 ../src/luminumbra_client/rendering/RenderResourceRegistry.cpp
+../src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp
 )
 
 target_compile_definitions(registry_ownership_test PRIVATE
