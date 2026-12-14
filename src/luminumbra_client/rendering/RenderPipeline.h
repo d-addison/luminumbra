@@ -718,16 +718,14 @@ public:
     int volumetric_quality() const {
         return m_volumetric_quality;
     }
-    // Creates, ahead of the first frame that needs them, the GL programs and volumes that
-    // passes otherwise build lazily on first use (a first-encounter hitch). Call it on the
-    // GL owner thread with the context current, during staged world loading. Each pass
-    // keeps its own lazy-init gates (quality, frozen replay, latched failure), so this is
-    // idempotent and never changes what a later frame renders. Extend this function, not
-    // the call site, when another pass gains a prewarm step. Currently prewarms: Froxel
-    // (both compute programs and both fixed-size volumes, when volumetric quality > 0),
-    // the glass OIT shaders (its targets stay lazy), the lightning overlay shader, and
-    // the luminance meter program and SSBO (its readback ring stays lazy).
+    // Run the shader variant manifest on the GL owner thread at startup and
+    // staged world entry. Passes retain their quality, replay and failure gates.
     void prewarm_lazy_programs();
+    // Successful GL program allocations inside render_frame since startup,
+    // including binary loads. Explicit reloads between frames are excluded.
+    std::uint64_t mid_frame_program_creations() const {
+        return m_mid_frame_program_creations;
+    }
     RenderHealthSnapshot get_render_health_snapshot(bool drain_gl_errors = false) const;
     // Owner-thread lifetime allocation count for light/snapshot/upload/submission
     // scratch and exact terrain membership. Upload payloads and captures are separate.
@@ -2167,6 +2165,7 @@ private:
 
     void gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
 
+    std::uint64_t m_mid_frame_program_creations = 0;
     bool m_started = false;
 
     // Hierarchical frustum culling system
