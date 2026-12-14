@@ -1,0 +1,101 @@
+name: Linux GCC qualification build targets
+
+on:
+  workflow_call:
+    inputs:
+      phase:
+        type: number
+        required: true
+      previous-artifact:
+        type: string
+        default: ''
+      expected-sha:
+        type: string
+        required: true
+    outputs:
+      artifact:
+        value: ${{ jobs.build.outputs.artifact }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CCACHE_DISABLE: "1"
+      QUALIFICATION_WORKFLOW_SHA: ${{ github.workflow_sha }}
+      QUALIFICATION_WORKFLOW_REF: ${{ github.workflow_ref }}
+      QUALIFICATION_EXPECTED_SHA: ${{ inputs.expected-sha }}
+    outputs:
+      artifact: ${{ steps.checkpoint.outputs.artifact }}
+    steps:
+      - name: Record job start
+        run: date +%s > "$RUNNER_TEMP/job-start"
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify manual qualification identity and dependencies
+        run: python3 -B tools/ci/qualification_capture.py preflight --lane linux-gcc --expected-sha "$QUALIFICATION_EXPECTED_SHA"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
+            ninja-build pkg-config python3-numpy python3-pil wayland-protocols \
+            xauth xorg-dev xvfb
+      - name: Download preceding build targets
+        if: inputs.phase != 1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.previous-artifact }}
+          path: ${{ runner.temp }}/gcc-checkpoint
+      - name: Restore build tree and source timestamps
+        if: inputs.phase != 1
+        run: |
+          tar -xf "$RUNNER_TEMP/gcc-checkpoint/build.tar"
+          rm "$RUNNER_TEMP/gcc-checkpoint/build.tar"
+      - name: Configure cold build
+        if: inputs.phase == 1
+        run: |
+          python3 -I -B tools/ci/rmlui_source.py init --root build/release
+          cmake --preset release "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DLUMINUMBRA_ENABLE_PREFAB_RUNTIME=ON
+      - name: Build target partition
+        env:
+          PHASE: ${{ inputs.phase }}
+        run: |
+          # Ordered dependency closures: completed objects cross job boundaries.
+          # The last incremental default build retains every original target.
+          case "$PHASE" in
+            1) targets=(--target luminumbra_common) ;;
+            2) targets=(--target luminumbra_client) ;;
+            3) targets=(--target common_tests) ;;
+            4) targets=() ;;
+            *) echo 'Invalid build partition' >&2; exit 1 ;;
+          esac
+          cmake --build --preset release --parallel 4 "${targets[@]}"
+      - name: Checkpoint completed targets
+        id: checkpoint
+        env:
+          PHASE: ${{ inputs.phase }}
+        run: |
+          # Artifact ZIPs do not preserve modes/mtimes. A tar preserves both,
+          # including tracked sources, so a new checkout cannot force recompiles.
+          git ls-files -z > "$RUNNER_TEMP/gcc-checkpoint-files"
+          printf 'build/release\0' >> "$RUNNER_TEMP/gcc-checkpoint-files"
+          tar --format=posix --null -T "$RUNNER_TEMP/gcc-checkpoint-files" -cf "$RUNNER_TEMP/build.tar"
+          echo "artifact=gcc-build-${{ github.sha }}-${{ github.run_id }}-phase-$PHASE-attempt-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+      - name: Upload build checkpoint
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.checkpoint.outputs.artifact }}
+          path: ${{ runner.temp }}/build.tar
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check job time headroom
+        if: always()
+        run: python3 -B tools/ci/job_headroom.py --start-file "$RUNNER_TEMP/job-start" --timeout-minutes 60 --qualification true
