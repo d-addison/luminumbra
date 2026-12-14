@@ -91,6 +91,25 @@ target_compile_definitions(world_generation_test PRIVATE
     LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
 )
 
+add_library(terrain_analysis STATIC diagnostics/TerrainAnalysis.cpp)
+target_link_libraries(terrain_analysis PUBLIC luminumbra_common nlohmann_json)
+target_include_directories(terrain_analysis PUBLIC ../src ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(terrain_analysis PUBLIC LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(terrain_analysis)
+
+add_executable(terrain_report diagnostics/terrain_report.cpp)
+target_link_libraries(terrain_report PRIVATE terrain_analysis stb_headers)
+luminumbra_configure_first_party_target(terrain_report)
+
+add_executable(terrain_contract_test shield/terrain_contract_test.cpp shield/terrain_settings_test.cpp)
+target_link_libraries(terrain_contract_test PRIVATE terrain_analysis gtest_main)
+luminumbra_configure_first_party_target(terrain_contract_test)
+foreach(suite IN ITEMS TerrainSettings TerrainPlayability TerrainDeterminism)
+    add_test(NAME ${suite} COMMAND terrain_contract_test --gtest_filter=${suite}.*)
+endforeach()
+add_test(NAME TerrainSettingsCompleteness
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/test_terrain_settings.py")
+
 add_executable(preset_schema_rev_test shield/preset_schema_rev_test.cpp)
 target_include_directories(preset_schema_rev_test PRIVATE ../src)
 target_compile_definitions(preset_schema_rev_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
@@ -566,6 +585,27 @@ add_executable(game_assets_test
 )
 target_include_directories(game_assets_test PRIVATE ../src)
 target_link_libraries(game_assets_test PRIVATE gtest_main nlohmann_json)
+
+# Exercise the snapshot boundary without a renderer, device or installed asset pack.
+set(kit_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/world-content")
+set(kit_fixture_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_glbs.py")
+add_custom_command(
+    OUTPUT "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb"
+    COMMAND "${Python3_EXECUTABLE}" -B "${kit_fixture_script}" "${kit_fixture_dir}"
+    DEPENDS "${kit_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
+            "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
+    VERBATIM)
+add_executable(world_content_kit_test
+    client/world_content_kit_test.cpp
+    ../src/luminumbra_client/app/WorldContentKit.cpp
+    ../src/luminumbra_common/authoring/PrefabDigest.cpp
+    "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb")
+target_compile_definitions(world_content_kit_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
+target_include_directories(world_content_kit_test PRIVATE ../src)
+target_link_libraries(world_content_kit_test PRIVATE gtest_main nlohmann_json)
+luminumbra_configure_first_party_target(world_content_kit_test)
+add_test(NAME WorldContentKit COMMAND world_content_kit_test)
 
 # Tree LOD selection remains independent of content acquisition.
 # under test (src/luminumbra_client/rendering/TreeLod.h) is OpenGL-free pure logic,
@@ -1475,6 +1515,7 @@ endif()
 # (hidden GL window), loads every shipped data/ui/*.rml and asserts a populated body.
 add_executable(ui_page_load_test
     ui/ui_page_load_test.cpp
+    ui/shell_test.cpp
 ../src/luminumbra_client/ui/core/UIComponent.cpp
 ../src/luminumbra_client/ui/core/UIStateManager.cpp
 )

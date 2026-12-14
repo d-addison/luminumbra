@@ -9,6 +9,8 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "audio/sfx_main.bank.json"
     "common/albedo_calibration_reference.json"
     "common/archetypes/grovestrider.json"
+    "common/atlas_biomes.json"
+    "common/atlas_content.json"
     "common/biomes.json"
     "common/creatures/species/ashen_corvid.json"
     "common/creatures/species/dusk_heron.json"

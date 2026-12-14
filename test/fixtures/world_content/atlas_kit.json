@@ -1,0 +1,26 @@
+{
+  "schema": "luminumbra.asset_kit.v1",
+  "kit_id": "atlas",
+  "material_version": 1,
+  "acoustic_version": 1,
+  "glbs": {
+    "near.glb": "a66396d1225fb5591a20b07809f17209d584954c2791b112deb2b4731c4f4873",
+    "far.glb": "12d00eecd66f60d22a8cad9fc3f1e3eb5b0fc343b7b671ed6a7db10d0be09cf0"
+  },
+  "parts": [
+    {"id": "stone", "kind": "surface", "sound_id": "sound_stone", "lods": [{"level": 0, "glb": "near.glb"}]},
+    {"id": "soil", "kind": "surface", "sound_id": "sound_soil", "lods": [{"level": 0, "glb": "near.glb"}]},
+    {"id": "turf", "kind": "surface", "sound_id": "sound_turf", "lods": [{"level": 0, "glb": "near.glb"}]},
+    {"id": "sand", "kind": "surface", "sound_id": "sound_sand", "lods": [{"level": 0, "glb": "near.glb"}]},
+    {"id": "deepslate", "kind": "surface", "sound_id": "sound_deepslate", "lods": [{"level": 0, "glb": "near.glb"}]},
+    {"id": "lichen", "kind": "scatter", "sound_id": "sound_lichen", "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]},
+    {"id": "cactus", "kind": "scatter", "sound_id": "sound_cactus", "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]},
+    {"id": "scrub", "kind": "scatter", "sound_id": "sound_scrub", "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]},
+    {"id": "reed", "kind": "scatter", "sound_id": "sound_reed", "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]},
+    {"id": "fern", "kind": "scatter", "sound_id": "sound_fern", "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]},
+    {"id": "moss", "kind": "scatter", "sound_id": "sound_moss", "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]},
+    {"id": "heath", "kind": "scatter", "sound_id": "sound_heath", "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]},
+    {"id": "flower", "kind": "scatter", "sound_id": "sound_flower", "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]},
+    {"id": "tuft", "kind": "scatter", "sound_id": "sound_tuft", "lods": [{"level": 0, "glb": "near.glb"}, {"level": 1, "glb": "far.glb"}]}
+  ]
+}
