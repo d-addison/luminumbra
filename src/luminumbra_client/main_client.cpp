@@ -2760,6 +2760,7 @@ int main(int argc, char* argv[]) {
             Measurement::FarBudgetMeasurement::kMaxObservations);
     std::optional<std::chrono::steady_clock::time_point> budget_origin;
     std::optional<std::uint64_t> budget_timing_frame;
+    double frame_far_refresh_ms = 0.0;
     bool budget_storage_complete = true;
     const auto begin_budget_frame = [&] {
         if (!budget_measurement)
@@ -2773,6 +2774,9 @@ int main(int argc, char* argv[]) {
         if (!budget_measurement || !budget_origin)
             return;
         const auto end = std::chrono::steady_clock::now();
+        // Reload can render several times in one measured frame. Menu-only
+        // frames have no render and must not inherit the previous sample.
+        frame_far_refresh_ms += renderPipeline.get_last_render_pass_stats().cpu_far_refresh_ms;
         auto observed =
             Measurement::ProjectFarBudget(renderPipeline.far_world_diagnostic(),
                                           !Luminumbra::Rendering::FarWorldReportSuppressed(
@@ -4526,6 +4530,7 @@ int main(int argc, char* argv[]) {
                                                    Luminumbra::BenchmarkPose::kPosZ);
     // Ten appended GPU intervals; the final two are included in Skybox.
     std::array<double, Measurement::kPassCount - Measurement::kLegacyPassCount> gpu_stage_totals{};
+    double rb_cpu_refresh = 0.0;
     std::unique_ptr<Measurement::SampleRing> measured_samples;
     std::unique_ptr<Luminumbra::Rendering::BenchmarkGpuQueries> benchmark_queries;
     std::uint64_t traversal_ticks = 0;
@@ -5327,6 +5332,7 @@ int main(int argc, char* argv[]) {
         const auto measured_frame_id = static_cast<std::uint64_t>(
             g_app.capture.render_benchmark_warmup + g_app.benchmark.measuredFrames);
         budget_timing_frame.reset();
+        frame_far_refresh_ms = 0.0;
         if (!benchmark_v3 && g_rb_active && upload_warmup_complete &&
             g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames)
             budget_timing_frame = measured_frame_id;
@@ -5884,9 +5890,13 @@ int main(int argc, char* argv[]) {
 
         const bool timelapse_waiting =
             g_app.capture.timelapse_frames > 0 && !timelapse_presentation_ready;
+        const bool fixed_view_capture = benchmark_v3 && !traversal &&
+                                        g_app.capture.profile_fly_seconds <= 0.0 &&
+                                        g_app.capture.timelapse_frames <= 0;
         const bool simulate_frame = !timelapse_waiting && !scenario_config.temporal_audit &&
                                     Measurement::frame_simulation_enabled(benchmark_v4,
                                                                           traversal.has_value(),
+                                                                          fixed_view_capture,
                                                                           measuring_v3,
                                                                           g_app.hud.paused,
                                                                           g_app.capture.timeScale);
@@ -7989,14 +7999,15 @@ int main(int argc, char* argv[]) {
                         LUMINUMBRA_CORE_WARN(
                             "  far-refresh: read_bytes={} copied_bytes={} decode_work={} "
                             "source_ms={:.3f} capture_work={} admission_work={} "
-                            "height_observations={}",
+                            "height_observations={} cpu_far_refresh_ms={:.3f}",
                             work.source_read_bytes,
                             work.source_copied_bytes,
                             work.source_decode_work,
                             work.source_ms,
                             work.capture_work,
                             work.admission_work,
-                            work.admission_height_observations);
+                            work.admission_height_observations,
+                            renderPipeline.get_last_render_pass_stats().cpu_far_refresh_ms);
                     } else {
                         LUMINUMBRA_CORE_WARN("  far-refresh: work unavailable");
                     }
@@ -8334,6 +8345,8 @@ int main(int argc, char* argv[]) {
                     static_cast<std::uint64_t>(rb_warm) + static_cast<std::uint64_t>(rb_count);
                 auto& frame_sample = benchmark_v3 ? measured_samples->at(frame_id)
                                                   : measured_samples->append(frame_id);
+                frame_sample.cpu_far_refresh_ms = frame_far_refresh_ms;
+                rb_cpu_refresh += frame_sample.cpu_far_refresh_ms;
                 const auto far_state = renderPipeline.far_world_reporting_state();
                 auto& far_sample = frame_sample.far_world;
                 far_sample.requested_mode =
@@ -8650,6 +8663,7 @@ int main(int argc, char* argv[]) {
                             {"gpu_power_w", rb_nv_ever ? rb_power / np : 0.0},
                             {"gpu_clock_mhz", rb_nv_ever ? rb_clock / np : 0.0},
                             // CPU submit broken down by phase (localizes the bound).
+                            {"cpu_far_refresh_ms", rb_cpu_refresh / n},
                             {"cpu_prepare_ms", rb_cpu_prep / n},
                             {"cpu_shadow_ms", rb_cpu_shadow / n},
                             {"cpu_gbuffer_ms", rb_cpu_gbuf / n},
@@ -8840,19 +8854,17 @@ int main(int argc, char* argv[]) {
                                      rb_nv_ever ? rb_clock / np : 0.0,
                                      j["bound"].get<std::string>());
                 LUMINUMBRA_CORE_INFO(
-                    "  CPU submit breakdown: prepare {:.3f} | shadow {:.3f} | gbuffer {:.3f} "
+                    "  CPU submit breakdown: far_refresh {:.3f} | prepare {:.3f} | "
+                    "shadow {:.3f} | gbuffer {:.3f} "
                     "(static_prop {:.3f}) | post {:.3f} ms",
+                    rb_cpu_refresh / n,
                     rb_cpu_prep / n,
                     rb_cpu_shadow / n,
                     rb_cpu_gbuf / n,
                     rb_cpu_prop / n,
                     rb_cpu_post / n);
                 {
-                    // render_frame FULL wall captures every pass's CPU submit
-                    // (skybox/water/foliage/lighting/aerial had no cpu_* sub-timer);
-                    // poll is the window/input pump. Whatever remains after these +
-                    // sim/stream/foliage-rebuild/ui is the true residual (scenario harness,
-                    // etc).
+                    // The render call already includes the refresh and pass timers.
                     const double _rcall = rb_render_call / n, _poll = rb_poll / n,
                                  _scatter = rb_scatter / n;
                     const double _known = _rcall + _poll + _scatter + rb_sim / n + rb_stream / n +
@@ -8868,12 +8880,11 @@ int main(int argc, char* argv[]) {
                         rb_ui / n,
                         _poll);
                     LUMINUMBRA_CORE_INFO(
-                        "  render_frame FULL wall {:.3f} ms (vs cpu_* sub-timers {:.3f}: the "
-                        "delta "
-                        "is "
-                        "skybox/water/foliage/lighting/aerial submit) | residual {:.3f} ms",
+                        "  render_frame FULL wall {:.3f} ms (cpu_* sub-timers {:.3f} ms) "
+                        "| residual {:.3f} ms",
                         _rcall,
-                        (rb_cpu_prep + rb_cpu_shadow + rb_cpu_gbuf + rb_cpu_post) / n,
+                        (rb_cpu_refresh + rb_cpu_prep + rb_cpu_shadow + rb_cpu_gbuf + rb_cpu_post) /
+                            n,
                         std::max(0.0, cpu - _known));
                 }
                 glfwSetWindowShouldClose(window, GLFW_TRUE);

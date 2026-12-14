@@ -1,16 +1,19 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/GameSessionTestWorld.h"
 #include "../support/UniqueTempPath.h"
+#include "../support/WaterSchedulerFixture.h"
 #include "core/Environment.h"
 #include "core/JobSystem.h"
 #include "core/Log.h"
 #include "core/LogDispatcherSink.h"
 #include "core/SystemConfig.h"
 #include "luminumbra_client/app/FarBudgetMeasurement.h"
+#include "luminumbra_client/app/RenderBenchmarkReport.h"
 #include "luminumbra_client/rendering/FarWorldHandoffDiagnostics.h"
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "world/FarWorldCapturePlan.h"
+#include "world/MarchingCubes.h"
 #include "world/WorldStreamingState.h"
 #include <algorithm>
 #include <array>
@@ -161,6 +164,32 @@ protected:
         jobs.shutdown();
         std::error_code error;
         std::filesystem::remove_all(root, error);
+    }
+    // Entry can attach the producer before the fixed camera's activation
+    // passes have finished. Drive real generation with simulation held.
+    void WarmupWithStreaming() {
+        world->debug_set_streaming_radius_cap(2);
+        ASSERT_TRUE(world->set_far_world_authority_changes(producer->changes()));
+        ASSERT_TRUE(controller.Request(keys));
+        ASSERT_EQ(controller.Pump(++frame, true), Controller::Phase::Planning);
+        ASSERT_FALSE(producer->needs_capture_boundary());
+        entt::registry registry;
+        for (unsigned pass = 0; pass < 12; ++pass) {
+            world->update(registry, Vec3{8, 80, 8}, nullptr, false);
+            world->sync_water_authority();
+            world->wait_for_streaming_jobs();
+            ASSERT_NE(controller.Pump(++frame, true), Controller::Phase::Refused);
+        }
+        const auto chunks = world->snapshot_streamed_chunks();
+        ASSERT_FALSE(chunks.empty());
+        for (const auto& chunk : chunks)
+            ASSERT_FALSE(chunk->has_simulation_authority());
+        ASSERT_TRUE(producer->capture()->published.empty());
+        for (unsigned pass = 0; pass < 2048 && controller.phase() != Controller::Phase::Waiting;
+             ++pass)
+            ASSERT_NE(controller.Pump(++frame, true), Controller::Phase::Refused);
+        ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+        ASSERT_NO_FATAL_FAILURE(FinishBuild());
     }
     void Admit() {
         Admit(keys);
@@ -558,14 +587,16 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
 class RefreshReceipt final : public spdlog::sinks::base_sink<std::mutex> {
 public:
     // A separate scoped attachment below owns the sink; this class only stores
-    // a bounded terminal line and count, never the complete logging stream.
-    std::string line;
+    // the latest request and terminal lines, never the complete logging stream.
+    std::string request, line;
     unsigned receipts = 0, rejections = 0;
     std::string rejection;
 
 private:
     void sink_it_(const spdlog::details::log_msg& message) override {
         const std::string_view text(message.payload.data(), message.payload.size());
+        if (text.starts_with("Far ladder refresh request:") && text.size() <= 2048)
+            request.assign(text);
         if (text.starts_with("Far ladder request rejected") && text.size() <= 2048) {
             rejection.assign(text);
             ++rejections;
@@ -905,7 +936,8 @@ TEST_F(FarWorldSessionController, FailedOpenResumesAndSuccessfulSwapCancels) {
     EXPECT_EQ(producer->capture(), source);
     EXPECT_EQ(producer->capture_status().serving_serial, serial);
     ASSERT_NO_FATAL_FAILURE(FinishBuild());
-    ASSERT_TRUE(controller.Request(keys));
+    const std::array<FarTileKey, 1> moved{{{5, 1, 0}}};
+    ASSERT_TRUE(controller.Request(moved));
     ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Planning);
     ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Planning);
     ASSERT_TRUE(producer->frozen_active());
@@ -917,6 +949,217 @@ TEST_F(FarWorldSessionController, FailedOpenResumesAndSuccessfulSwapCancels) {
     EXPECT_EQ(controller.phase(), Controller::Phase::Idle);
     EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
     EXPECT_EQ(renderer.SessionDiagnostic(), nullptr);
+}
+
+// A published, wet LOD0 column inside the V5 source window. Each live regional
+// step adds 2 mm, enough to advance the mesh cadence without moving the camera.
+struct BenchmarkWater {
+    explicit BenchmarkWater(JobSystem& jobs)
+        : streaming(&jobs, nullptr, Test::SyntheticTerrainParams(), 1337)
+        , water(&jobs, &streaming) {
+        streaming.SetWaterSystem(&water);
+        water.SetSimResolution(4);
+        water.SetRegionalScheduling(true);
+        water.SetHydrology(true, 2, 0);
+        column->water_depth_mm.assign(16, 1000);
+        column->water_bed_mm.assign(16, 4000);
+        column->water_sim_terrain_height.assign(16, 4.0f);
+        column->water_level_data.assign(16, 5.0f);
+        column->water_rest_level.assign(16, 4.0f);
+        column->current_lod.store(0);
+        column->set_state(ChunkState::Ready);
+        EXPECT_TRUE(streaming.adopt_streamed_chunk(column));
+        World::MarchingCubes::GenerateWaterMesh(water, streaming, *column);
+        Stream(false);
+    }
+
+    void Step(bool measuring, bool traversal = false) {
+        const bool advance = Client::Measurement::frame_simulation_enabled(
+            false, traversal, !traversal, measuring, false, 1.0f);
+        if (advance) {
+            const std::array anchors{Vec3{8, 5, 8}};
+            const auto schedule = ledger.schedule(world::WorldClock(ledger.tick() + 1),
+                                                  std::optional<std::span<const Vec3>>(anchors));
+            std::vector<world::RegionWork> completed;
+            water.UpdateRegional(registry, std::array{column}, ledger, schedule, completed);
+        }
+        Stream(advance);
+    }
+
+    void Stream(bool advance) {
+        // Empty anchors keep just the adopted resident. Always run streaming,
+        // including on held frames, and observe dispatch before the worker drain.
+        streaming.update(registry, std::vector<Vec3>{}, nullptr, advance);
+        streaming.wait_for_streaming_jobs();
+    }
+
+    Systems::SHIELD_WorldSystem streaming;
+    Systems::WaterSystem water;
+    entt::registry registry;
+    world::ActiveRegionLedger ledger;
+    std::shared_ptr<Chunk> column = TestSupport::SchedulerChunk(0, 4);
+};
+
+TEST_F(FarWorldSessionController, FixedCameraGenerationDoesNotRearmCompletedRefresh) {
+    ReceiptCapture capture;
+    ASSERT_NO_FATAL_FAILURE(WarmupWithStreaming());
+    EXPECT_FALSE(producer->needs_capture_boundary());
+    EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Complete);
+    EXPECT_EQ(producer->capture_status().serving_serial, 1u);
+    controller.Cancel();
+    EXPECT_EQ(capture.sink->receipts, 1u);
+    EXPECT_NE(capture.sink->line.find("reason=initial"), std::string::npos);
+}
+
+TEST_F(FarWorldSessionController, FixedCameraBenchmarkKeepsServingTargetThroughReport) {
+    using namespace Client::Measurement;
+    ASSERT_NO_FATAL_FAILURE(WarmupWithStreaming());
+    // The first measured pump consumes the final warmup build diagnostic.
+    // Check the benchmark projection, including its private admission veto.
+    for (unsigned sample = 400; sample <= 640; ++sample) {
+        SCOPED_TRACE(sample);
+        if (sample > 400) {
+            controller.Pump(++frame);
+            ASSERT_TRUE(renderer.PrepareFrame(frame, {}));
+        }
+        renderer.CaptureDiagnostic(
+            renderer.Selection(FarWorldPurpose::World), frame, {}, kFarPlaneMeters, true, 0, 0);
+        const auto& snapshot = renderer.Diagnostic();
+        ASSERT_TRUE(snapshot.latest_target_ready);
+        FarFrameSample row;
+        row.coverage_settled = FarWorldReportState(snapshot).coverage_settled;
+        capture_far_world_authority(
+            row, snapshot, renderer.AdmissionStatus() == FarHandoffAdmissionStatus::Pending);
+        ASSERT_EQ(row.target_serial, 1u);
+        ASSERT_EQ(row.serving_serial, row.target_serial);
+        ASSERT_TRUE(row.latest_target_ready && row.coverage_settled)
+            << "pending=" << (renderer.AdmissionStatus() == FarHandoffAdmissionStatus::Pending)
+            << " planning=" << controller.work().capture_work
+            << " admission=" << controller.work().admission_work;
+    }
+}
+
+TEST_F(FarWorldSessionController, FixedCameraMeasuredPumpsSpendNoPreparationOperations) {
+    ASSERT_NO_FATAL_FAILURE(WarmupWithStreaming());
+    const auto finished = controller.work();
+    for (unsigned sample = 401; sample < 640; ++sample) {
+        SCOPED_TRACE(sample);
+        controller.Pump(++frame);
+        ASSERT_EQ(controller.work().capture_work, finished.capture_work);
+        ASSERT_EQ(controller.work().admission_work, finished.admission_work);
+    }
+}
+
+TEST_F(FarWorldSessionController, FixedCameraRepeatedWantedSetDoesNotHideRealChanges) {
+    ReceiptCapture capture;
+    ASSERT_NO_FATAL_FAILURE(Admit());
+    const std::array<FarTileKey, 1> moved{{{5, 1, 0}}};
+    const std::array duplicate{keys.front(), keys.front()};
+    ASSERT_TRUE(controller.Request(moved));
+    ASSERT_TRUE(controller.Request(duplicate));
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Complete);
+    ASSERT_TRUE(controller.Request(keys));
+    ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Complete);
+    producer->changes()->notify({0, 0, 0}, FarWorldAuthorityChange::Water);
+    ASSERT_TRUE(controller.Request(duplicate));
+    ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Planning);
+    EXPECT_NE(capture.sink->request.find("reason=water source_frame=" + std::to_string(frame) +
+                                         " start_frame=" + std::to_string(frame) +
+                                         " warmup=false wanted_changed=false"),
+              std::string::npos);
+    controller.Cancel();
+    EXPECT_NE(capture.sink->line.find("reason=water"), std::string::npos);
+}
+
+TEST_F(FarWorldSessionController, FixedViewWarmupDoesNotQueueASecondRefresh) {
+    BenchmarkWater scene(jobs);
+    ASSERT_TRUE(scene.streaming.set_far_world_authority_changes(producer->changes()));
+    ReceiptCapture capture;
+    ASSERT_NO_FATAL_FAILURE(Admit());
+    const auto serial = producer->capture_status().serving_serial;
+    const auto depth = scene.column->water_depth_mm;
+    // A change during the build would be queued until the next pump after Complete.
+    scene.Step(false);
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    EXPECT_EQ(scene.column->water_depth_mm, depth);
+    EXPECT_FALSE(producer->needs_capture_boundary());
+    EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Complete);
+    EXPECT_EQ(producer->capture_status().serving_serial, serial);
+    controller.Cancel();
+    EXPECT_EQ(capture.sink->receipts, 1u);
+    EXPECT_NE(capture.sink->line.find("outcome=Complete"), std::string::npos);
+}
+
+TEST_F(FarWorldSessionController, FixedViewMeasuredFramesSpendNoRefreshOrBuildWork) {
+    limits.warmup_operations_per_pump =
+        FarWorldSessionLimits(limits.capture.clock.now).warmup_operations_per_pump;
+    ASSERT_NO_FATAL_FAILURE(ConfigureSource());
+    BenchmarkWater scene(jobs);
+    ASSERT_TRUE(scene.streaming.set_far_world_authority_changes(producer->changes()));
+    ASSERT_NO_FATAL_FAILURE(Admit());
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    const auto before = producer->counters();
+    const auto prepared = controller.work();
+    const auto serial = producer->capture_status().serving_serial;
+    for (int sample = 400; sample < 640; ++sample) {
+        SCOPED_TRACE(sample);
+        scene.Step(true);
+        const auto phase = controller.Pump(++frame);
+        ASSERT_TRUE(renderer.PrepareFrame(frame, {}));
+        renderer.CaptureDiagnostic(
+            renderer.Selection(FarWorldPurpose::World), frame, {}, kFarPlaneMeters, true, 0, 0);
+        ASSERT_EQ(producer->counters().copied_bytes, before.copied_bytes);
+        ASSERT_EQ(phase, Controller::Phase::Complete);
+        ASSERT_EQ(controller.work().capture_work, prepared.capture_work);
+        ASSERT_EQ(controller.work().admission_work, prepared.admission_work);
+        ASSERT_TRUE(renderer.Diagnostic().latest_target_ready);
+        ASSERT_TRUE(FarWorldReportState(renderer.Diagnostic()).coverage_settled);
+        ASSERT_EQ(renderer.LastFrame().build_attempts, 0u);
+        ASSERT_EQ(renderer.LastFrame().upload_attempts, 0u);
+    }
+    // A genuine live publication at the same committed generation still
+    // refreshes, using only the normal measured-frame slice.
+    scene.Step(true, true);
+    ASSERT_TRUE(producer->needs_capture_boundary());
+    EXPECT_EQ(producer->capture_boundary_reason(), Producer::CaptureReason::Water);
+    ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Planning);
+    EXPECT_GT(producer->capture_status().serving_serial, serial);
+    for (unsigned pump = 0; pump < 16; ++pump) {
+        const auto previous = controller.work();
+        controller.Pump(++frame);
+        const auto planning = controller.work().capture_work - previous.capture_work;
+        const auto admission = controller.work().admission_work - previous.admission_work;
+        ASSERT_LE(planning + admission, limits.operations_per_pump);
+        controller.Pump(frame);
+        ASSERT_EQ(controller.work().capture_work, previous.capture_work + planning);
+        ASSERT_EQ(controller.work().admission_work, previous.admission_work + admission);
+        if (admission)
+            return;
+    }
+    FAIL() << "real change never reached admission";
+}
+
+TEST_F(FarWorldSessionController, FixedViewMeshingStaysIdleAcrossWaterCadence) {
+    BenchmarkWater scene(jobs);
+    ASSERT_TRUE(scene.column->water_mesh_generated.load());
+    const auto terrain = scene.column->mesh_version.load();
+    const auto water = scene.column->water_mesh_version.load();
+    for (int sample = 400; sample < 640; ++sample) {
+        scene.Step(true);
+        const auto& budget = scene.streaming.get_last_streaming_budget_stats();
+        ASSERT_FALSE(budget.meshing_job_active) << sample;
+        ASSERT_EQ(budget.scheduled_meshing, 0u);
+    }
+    EXPECT_EQ(scene.column->water_mesh_version.load(), water);
+    for (int tick = 1; tick <= 30; ++tick) {
+        scene.Step(true, true);
+        const auto& budget = scene.streaming.get_last_streaming_budget_stats();
+        EXPECT_EQ(budget.meshing_job_active, tick % 15 == 0) << tick;
+        EXPECT_EQ(budget.deferred_meshing, 0u);
+    }
+    EXPECT_EQ(scene.column->water_mesh_version.load(), water + 2);
+    EXPECT_EQ(scene.column->mesh_version.load(), terrain);
 }
 
 TEST_F(FarWorldSessionController, RejectedT2BuildRetriesAfterScratchPressureAndCompletesRefresh) {
@@ -1075,7 +1318,8 @@ TEST_F(FarWorldSessionController, DiagnosticsReceiptsCoverCompletionRefusalAndCa
     ASSERT_NO_FATAL_FAILURE(FinishBuild());
     ASSERT_EQ(sink->receipts, 4u);
     ticks = std::numeric_limits<std::uint64_t>::max() - limits.refresh_ticks + 1;
-    ASSERT_TRUE(controller.Request(keys));
+    const std::array<FarTileKey, 1> moved{{{5, 1, 0}}};
+    ASSERT_TRUE(controller.Request(moved));
     EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Refused);
     EXPECT_EQ(sink->receipts, 5u);
     EXPECT_NE(sink->line.find("source_ops=0 planning_ops=0 admission_ops=0 "), std::string::npos);
@@ -1199,6 +1443,7 @@ TEST_F(FarWorldSessionController, PublicationDuringIncrementalSourceQueuesSucces
     }
     EXPECT_EQ(controller.phase(), Controller::Phase::Planning);
     EXPECT_TRUE(producer->capture_status().queued);
+    EXPECT_EQ(producer->capture_boundary_reason(), Producer::CaptureReason::Water);
     ASSERT_NE(producer->capture(), nullptr);
     ASSERT_EQ(producer->capture()->published.size(), 1u);
     EXPECT_EQ(producer->capture()->published[0].depth[0], 0);
@@ -1335,8 +1580,10 @@ TEST_F(FarWorldSessionController, IncrementalSourcePauseAndRefreshExpiryUnwind) 
 }
 
 TEST_F(FarWorldSessionController, ContinuousEditsCompleteActiveTransaction) {
+    ReceiptCapture capture;
     ASSERT_TRUE(controller.Request(keys));
     ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Planning);
+    const auto first_dirty_frame = frame + 1;
     const auto serial = producer->capture_status().serving_serial;
     const auto* source = producer->capture();
     std::uint64_t previous_planning = 0, previous_admission = 0;
@@ -1373,6 +1620,10 @@ TEST_F(FarWorldSessionController, ContinuousEditsCompleteActiveTransaction) {
     EXPECT_EQ(producer->capture_status().serving_serial, serial);
     ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Planning);
     EXPECT_GT(producer->capture_status().serving_serial, serial);
+    EXPECT_NE(capture.sink->request.find(
+                  "reason=water source_frame=" + std::to_string(first_dirty_frame) +
+                  " start_frame=" + std::to_string(frame) + " warmup=false wanted_changed=true"),
+              std::string::npos);
     FarVolumeTileKey volume;
     Save::AuthorityWindow expected;
     ASSERT_TRUE(ToFarVolumeTileKey(last[0], volume));

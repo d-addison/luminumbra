@@ -502,11 +502,12 @@ void reload_boundaries() {
     for (const bool measuring : {false, true}) {
         for (const bool paused : {false, true}) {
             for (const float scale : scales) {
-                require(frame_simulation_enabled(true, true, measuring, paused, scale) ==
+                require(frame_simulation_enabled(true, true, false, measuring, paused, scale) ==
                         (measuring && !paused));
-                require(frame_simulation_enabled(false, true, measuring, paused, scale) ==
+                require(frame_simulation_enabled(false, true, false, measuring, paused, scale) ==
                         measuring);
-                require(frame_simulation_enabled(false, false, measuring, paused, scale) ==
+                require(!frame_simulation_enabled(false, false, true, measuring, paused, scale));
+                require(frame_simulation_enabled(false, false, false, measuring, paused, scale) ==
                         (scale > 0.0f));
             }
         }

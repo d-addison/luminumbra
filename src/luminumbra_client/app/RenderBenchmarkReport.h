@@ -327,6 +327,7 @@ inline void add_distributions(nlohmann::json& report, SampleRing& ring) {
     for (std::size_t i = 0; i < ring.size(); ++i) {
         const auto& sample = ring.at(ring.first() + i);
         nlohmann::json row = {{"frame", sample.frame}, {"gpu_frame", sample.frame}};
+        row["cpu_far_refresh_ms"] = sample.cpu_far_refresh_ms;
         const std::array<std::optional<double>, 5> values = {
             sample.wall, sample.cpu, sample.present, sample.gpu, sample.passSum};
         for (std::size_t metric = 0; metric < names.size(); ++metric) {

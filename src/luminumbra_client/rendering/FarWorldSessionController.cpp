@@ -12,6 +12,28 @@ using namespace World;
 using Producer = FarWorldAuthorityProducer;
 using Plan = FarWorldCapturePlan;
 namespace {
+const char* SourceReasonName(Producer::CaptureReason reason) {
+    using Reason = Producer::CaptureReason;
+    switch (reason) {
+        case Reason::None:
+            return "none";
+        case Reason::Request:
+            return "capture_request";
+        case Reason::SavedSource:
+            return "saved_source";
+        case Reason::Terrain:
+            return "terrain";
+        case Reason::Water:
+            return "water";
+        case Reason::Membership:
+            return "membership";
+        case Reason::AllDirty:
+            return "all_dirty";
+        case Reason::Overflow:
+            return "overflow";
+    }
+    return "unknown";
+}
 bool Finite(std::uint64_t value) {
     return value != 0 && value != std::numeric_limits<std::uint64_t>::max();
 }
@@ -97,7 +119,10 @@ struct FarWorldSessionController::Impl {
     std::array<FarSessionHandoffTile, Producer::kSlots> tiles{};
     std::array<FarTileKey, Producer::kSlots> successor{}, retained{};
     std::size_t history_count = 0, pending_count = 0, tile_count = 0, successor_count = 0;
-    bool queued = false;
+    bool wanted_requested = false;
+    Producer::CaptureReason source_reason = Producer::CaptureReason::None;
+    std::uint64_t source_frame = 0;
+    const char* reason = "initial";
     std::optional<std::uint64_t> frame;
     std::uint64_t start_frame = 0, epoch = 0, source_operations = 0;
     // Constant-size terminal measurement receipt. Source progress survives a
@@ -107,6 +132,14 @@ struct FarWorldSessionController::Impl {
     std::uint64_t start_ticks = 0, elapsed_ticks = 0;
     std::uint64_t source_frames = 0, preparation_frames = 0;
     bool receipt_pending = false;
+    bool SameWanted() const {
+        if (successor_count != tile_count)
+            return false;
+        for (std::size_t i = 0; i < tile_count; ++i)
+            if (successor[i] != tiles[i].wanted.identity.key)
+                return false;
+        return true;
+    }
     void Record(const FarWorldRefreshWork& work,
                 FarWorldRefusal refusal,
                 const Producer::FrozenResult& failure,
@@ -130,7 +163,7 @@ struct FarWorldSessionController::Impl {
             "compressed_bytes={} decoded_bytes={} source_ops={} planning_ops={} "
             "admission_ops={} height_samples={} density_samples={} water_samples={} "
             "source_frames={} preparation_frames={} elapsed_ticks={} refusal={} "
-            "source_error={} capture_error={} outcome={}",
+            "source_error={} capture_error={} outcome={} reason={} start_frame={}",
             measured_source.reads,
             measured_source.columns,
             measured_source.members,
@@ -148,7 +181,9 @@ struct FarWorldSessionController::Impl {
             FarWorldRefusalName(refusal),
             static_cast<int>(failure.source),
             static_cast<int>(failure.capture),
-            outcome);
+            outcome,
+            reason,
+            start_frame);
     }
 };
 FarWorldSessionController::FarWorldSessionController(FarWorldRenderer& renderer)
@@ -239,7 +274,7 @@ bool FarWorldSessionController::Request(std::span<const FarTileKey> keys) {
     std::sort(impl_->successor.begin(), end);
     end = std::unique(impl_->successor.begin(), end);
     impl_->successor_count = static_cast<std::size_t>(end - impl_->successor.begin());
-    impl_->queued = true;
+    impl_->wanted_requested = true;
     return true;
 }
 void FarWorldSessionController::Refuse(FarWorldRefusal refusal,
@@ -292,7 +327,8 @@ void FarWorldSessionController::Begin() {
         Refuse(FarWorldProducerRefusal(failure), failure);
         return;
     }
-    state.queued = false;
+    state.wanted_requested = false;
+    state.source_reason = Producer::CaptureReason::None;
     phase_ = Phase::Source;
 }
 void FarWorldSessionController::PlanAdmission() {
@@ -402,10 +438,32 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
     }
     // Dirty publication queues at most the last wanted set. It does not pump,
     // tick, replace source images or disturb either active sampling cursor.
-    state.queued = state.queued || state.producer->needs_capture_boundary();
+    if (state.source_reason == Producer::CaptureReason::None) {
+        state.source_reason = state.producer->capture_boundary_reason();
+        if (state.source_reason != Producer::CaptureReason::None)
+            state.source_frame = frame;
+    }
     if (phase_ == Phase::Idle || phase_ == Phase::Complete || phase_ == Phase::Refused) {
-        if (!state.queued)
+        // The camera may have returned to the serving set while the build ran.
+        // Drop only that request. An edit at the same keys still needs capture.
+        if (phase_ == Phase::Complete && state.wanted_requested && state.SameWanted())
+            state.wanted_requested = false;
+        const bool source_changed = state.source_reason != Producer::CaptureReason::None;
+        if (!state.wanted_requested && !source_changed)
             return phase_;
+        state.reason = source_changed             ? SourceReasonName(state.source_reason)
+                       : phase_ == Phase::Idle    ? "initial"
+                       : phase_ == Phase::Refused ? "retry"
+                                                  : "wanted_set";
+        LUMINUMBRA_CORE_INFO("Far ladder refresh request: reason={} source_frame={} start_frame={} "
+                             "warmup={} wanted_changed={} tiles={} world_epoch={}",
+                             state.reason,
+                             source_changed ? state.source_frame : 0,
+                             frame,
+                             benchmark_warmup,
+                             state.wanted_requested,
+                             state.successor_count,
+                             state.epoch);
         RetireIdleHistory();
         Begin();
     }

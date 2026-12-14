@@ -83,6 +83,20 @@ python3 tools/perf/validate_render_capture.py build/quality.json \
   --qualified-renderer 'NVIDIA GeForce RTX 5070 Ti'
 ```
 
+Fixed-view v3 runs hold simulation, physics and water at the post-entry state
+through warmup, upload waits, measurement and the report frame. This applies
+to both Legacy and Ladder. Streaming, meshing, far-world preparation and
+uploads keep running. The hold starts before warmup because even one water
+update can queue a new far target behind the initial build. A real edit or
+unfinished mesh still counts against settlement. Profile flights and
+timelapses keep their own timing.
+
+Streaming pristine procedural chunks into the fixed view leaves the Ladder
+source unchanged. The producer tracks those chunks for future edits. Gaining
+or losing terrain or water authority still invalidates affected windows.
+Ending warmup changes the planning and admission allowance. Neither the
+transition nor the report capture requests another refresh.
+
 Add `--traversal tools/perf/fixtures/surface-flight.traversal` to the client
 command (omit the fixed-view frame count), and supply that same `--traversal`
 path to the checker. This example advances 1800 host ticks (60 seconds of
@@ -306,6 +320,7 @@ heuristic. The additive keys have these meanings:
 | `frame_samples` | Ordered measured rows; exactly `frames` entries, IDs `warmup_frames` through `warmup_frames + frames - 1` |
 | Row `frame`, `gpu_frame` | Integer originating frame IDs, equal even when queries resolve late |
 | Row `frame_wall_ms`, `cpu_submit_ms`, `present_ms`, `gpu_frame_ms`, `gpu_pass_sum_ms` | Finite nonnegative milliseconds, or JSON `null` for unavailable measurements |
+| Row `cpu_far_refresh_ms` and `avg.cpu_far_refresh_ms` | Render-thread time in Ladder session preparation, including source capture, planning and admission. The row sums the frame's render calls and the average covers measured frames. Already included in CPU submit and render wall time. Older reports may omit it. |
 | Row `passes` | Objects for `shadow`, `gbuffer`, `ssao`, `ssao_blur`, `lighting`, `water`, `skybox`, `particle`, `foliage`, `aerial`, `final_blit`; each contains boolean `issued` and number-or-null `ms` |
 | Row `gpu_timer_unavailable` | Additive object mapping `frame` and each issued pass with null `ms` to its rejection rule; empty when all issued timers resolve. Older captures may omit it. Qualification failures print these names and rules in the CI log. |
 | `distribution` | One object for each of the five row metrics, with `unit: "ms"`, `sample_count`, `unavailable_count`, `p50`, `p95`, `p99`, `max`, `mad` |

@@ -134,6 +134,28 @@ both cases. Only benchmark warmup gets a larger bounded slice of planning and
 admission work. Synchronous read limits, deadlines and the per-frame work
 allowance during play and measurement stay unchanged.
 
+The client logs one `Far ladder refresh request` when it starts a transaction.
+`reason` identifies `initial`, `wanted_set`, `retry` or a source change
+(`terrain`, `water`, `membership`, `saved_source`, `all_dirty`, `overflow`
+or `capture_request`). `source_frame` is the first controller pump that saw
+the pending source change, or zero for a camera-only or initial request.
+`start_frame` and `warmup` describe when the request actually started.
+These are renderer frame IDs, which include loading and extra warmup renders.
+The terminal receipt repeats `reason` and `start_frame`. A change can wait
+behind an active build until the pump after completion.
+
+Check `far_world.frames[].refresh_work` across the measured window. Its
+counters accumulate within a refresh and retain the completed values while
+idle. A new source read and reset of `capture_work` and `admission_work`
+can precede a change in the reported serials. Live water can change within
+one committed generation. The old tiles can still cover while a new target
+is in admission, when `latest_target_ready` and `coverage_settled` are false.
+This starts on the pump that finishes planning, even before the first
+admission operation. Compare per-frame `frame_samples[].cpu_far_refresh_ms`
+with changes in the work counters to identify costly pumps.
+For a settled fixed-view v3 run, expect unchanged counters, both flags true
+and no further refresh receipt at shutdown.
+
 Benchmark JSON records the normal Ladder binding in `far_world.session_binding`
 and leaves `far_world.diagnostics_binding` inactive. Calibration uses
 `diagnostics_binding` alone. Both records use the same fields. The booleans
