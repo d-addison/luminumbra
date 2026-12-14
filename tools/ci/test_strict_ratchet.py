@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections import Counter
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -25,6 +26,7 @@ sr = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sr)
 
 REAL_SELECT = sr.CT.select  # RunTests replaces select; the selection tests restore the real one.
+REAL_READ_DATABASE = sr.CT.read_database
 TU = "src/luminumbra_client/audio/Player.cpp"
 HEADER = "src/luminumbra_client/audio/Player.h"
 OTHER = "src/luminumbra_client/rendering/Draw.cpp"
@@ -337,6 +339,29 @@ class RunTests(unittest.TestCase):
 
     def violation(self, path=TU, option="shadow"):
         self.output[TU] = "\n".join([gcc_line(str(self.root / path), 12, option)])
+
+    def test_stale_second_database_stops_before_selection_and_fingerprinting(self):
+        self.write_baseline(Counter())
+        self.changed = {self.tu, self.other}
+        for label, entries in self.entries.items():
+            build = self.root / "build" / label
+            (build / "build.ninja").touch()
+            (build / "compile_commands.json").write_text(json.dumps(entries, default=str), encoding="utf-8")
+        fresh = subprocess.CompletedProcess([], 0, "ninja: no work to do.\n", "")
+        stale = subprocess.CompletedProcess([], 0, "[0/1] Re-running CMake...\n", "")
+        with mock.patch.object(sr.CT, "read_database", REAL_READ_DATABASE), \
+                mock.patch.object(sr.CT, "run_bounded", side_effect=[fresh, stale, fresh, fresh]):
+            code, out, err = self.main("--max-pairs", "1", tu=None)
+            self.assertEqual(code, 2, err)
+            self.assertEqual(len(err.splitlines()), 1)
+            self.assertIn("stale", err)
+            self.assertIn("build/clang", err.replace("\\", "/"))
+            self.assertIn("cmake -S", err)
+            self.assertEqual((out, self.compiled, self.changed_calls), ("", [], []))
+            code, out, err = self.main("--all")
+            self.assertEqual(code, 0, err)
+            self.assertIn("4 compiler-unit pairs analyzed", out)
+            self.assertNotIn("ninja", err)
 
     def test_synthetic_new_violation_is_red(self):
         self.write_baseline(Counter())
@@ -664,11 +689,16 @@ class RunTests(unittest.TestCase):
     def test_a_committed_override_for_the_exact_selection_accepts_the_deferral_and_logs_it(self):
         self.write_baseline(Counter())
         self.write_override(selection=self.fingerprint(), reason="mechanical rename reviewed in full")
-        code, out, err = self.run_with(self.oversized())
+        self.compiled.clear()
+        summary = self.root / "summary.md"
+        code, out, err = self.run_with(self.oversized(), "--summary-file", str(summary))
         self.assertEqual(code, 0)
+        self.assertEqual(len(self.compiled), sr.DEFAULT_MAX_PAIRS)
         self.assertIn("accepted by the committed override", err)
         self.assertIn("mechanical rename reviewed in full", err)
         self.assertIn("accepted deferral", out)
+        for text in (out, err, summary.read_text(encoding="utf-8")):
+            self.assertIn("schema 1", text)
 
     def test_an_override_for_another_selection_or_a_malformed_one_does_not_accept(self):
         self.write_baseline(Counter())
@@ -682,8 +712,159 @@ class RunTests(unittest.TestCase):
 
     def test_the_selection_fingerprint_names_the_pairs_not_their_order(self):
         units = [("gcc", {"file": self.tu}), ("clang", {"file": self.other})]
+        expected = hashlib.sha256(f"clang {OTHER}\ngcc {TU}".encode("utf-8")).hexdigest()
+        self.assertEqual(sr.selection_fingerprint(self.root, units), expected)
         self.assertEqual(sr.selection_fingerprint(self.root, units), sr.selection_fingerprint(self.root, units[::-1]))
         self.assertNotEqual(sr.selection_fingerprint(self.root, units), sr.selection_fingerprint(self.root, units[:1]))
+
+    def write_reviewed(self, reviewed, **fields):
+        data = {"schema": 2, "reviewed": reviewed, "reason": "checked locally", **fields}
+        (self.root / sr.DEFERRAL_OVERRIDE).write_text(json.dumps(data), encoding="utf-8")
+
+    def oversized_pairs(self):
+        """The header consumers built by oversized(), excluding the unrelated Draw.cpp."""
+        return sorted(f"{label} {entry['file'].relative_to(self.root).as_posix()}"
+                      for label, entries in self.entries.items() for entry in entries if entry["file"] != self.other)
+
+    def test_reviewed_superset_analyzes_nothing_and_counts_unused_pairs(self):
+        self.write_baseline(Counter())
+        patches = self.oversized()
+        pairs = self.oversized_pairs()
+        self.write_reviewed(sorted([*pairs, f"gcc {OTHER}", "clang test/ui/Removed.cpp"]))
+        code, out, err = self.run_with(patches)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.compiled, [])
+        self.assertIn(f"accepted reviewed override: {len(pairs)} reviewed, 0 analyzed", out + err)
+        self.assertIn("2 ignored", out + err)
+
+    def test_grown_selection_defers_with_schema_1_and_analyzes_only_four_new_pairs_with_schema_2(self):
+        self.write_baseline(Counter())
+        patches = self.oversized()
+        # Only one compiler is new for each of these four files.
+        new = {f"clang src/luminumbra_client/audio/Unit{i}.cpp" for i in range(4)}
+        reviewed = sorted(set(self.oversized_pairs()) - new)
+        self.write_override(selection=hashlib.sha256("\n".join(reviewed).encode("utf-8")).hexdigest())
+        self.assertEqual(self.run_with(patches)[0], sr.EXIT_DEFERRED)
+        self.assertEqual(len(self.compiled), sr.DEFAULT_MAX_PAIRS)
+        self.compiled.clear()
+        self.write_reviewed(reviewed)
+        summary = self.root / "summary.md"
+        code, out, err = self.run_with(patches, "--summary-file", str(summary))
+        self.assertEqual(code, 0, err)
+        self.assertCountEqual(self.compiled, [pair.replace("clang ", "clang++:") for pair in new])
+        self.assertIn(f"accepted reviewed override: {len(reviewed)} reviewed, 4 analyzed", out + err)
+        self.assertIn("checked locally", out + err)
+        report = summary.read_text(encoding="utf-8")
+        self.assertIn("schema 2", report)
+        for line in (out + err + report).splitlines():
+            if "override" in line:
+                self.assertIn("schema 2", line)
+
+    def test_more_than_the_limit_unreviewed_still_defers_after_a_bounded_sample(self):
+        self.write_baseline(Counter())
+        patches = self.oversized()
+        self.write_reviewed([pair for pair in self.oversized_pairs() if pair.startswith("gcc ")])
+        code, out, err = self.run_with(patches)
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+        self.assertEqual(len(self.compiled), sr.DEFAULT_MAX_PAIRS)
+        self.assertTrue(all(pair.startswith("clang++:") for pair in self.compiled))
+        self.assertIn("schema 2", err)
+        self.assertIn(f"{sr.DEFAULT_MAX_PAIRS + 1} unreviewed", err)
+        self.assertIn("extend the reviewed list after a full local run", err)
+        self.assertNotIn("accepted reviewed override", out + err)
+
+    def test_reviewed_pairs_do_not_hide_a_violation_at_the_limit_or_skip_a_small_selection(self):
+        self.write_baseline(Counter())
+        patches = self.oversized()
+        pairs = self.oversized_pairs()
+        self.write_reviewed([pair for pair in pairs if pair.startswith("gcc ") or pair == f"clang {TU}"])
+        # The last Clang path is outside the original bounded sample.
+        paths = [pair.removeprefix("clang ") for pair in pairs
+                 if pair.startswith("clang ") and pair != f"clang {TU}"]
+        self.assertEqual(len(paths), sr.DEFAULT_MAX_PAIRS)
+        self.output[paths[-1]] = gcc_line(str(self.root / paths[-1]), 1, "shadow")
+        code, out, err = self.run_with(patches)
+        self.assertEqual(code, sr.EXIT_VIOLATION, err)
+        self.assertIn(f"{paths[-1]} [clang]", err)
+        self.assertCountEqual(self.compiled, [f"clang++:{path}" for path in paths])
+        self.assertNotIn("accepted reviewed override", out + err)
+        self.compiled.clear()
+        self.changed = {self.tu}
+        self.assertEqual(self.main("--max-pairs", "2", tu=None)[0], 0)
+        self.assertCountEqual(self.compiled, [f"g++:{TU}", f"clang++:{TU}"])
+
+    def test_duplicate_reviewed_key_cannot_replace_the_reviewed_list(self):
+        self.write_baseline(Counter())
+        self.changed = {self.tu}
+        text = '{"schema": 2, "reviewed": [], "reviewed": ["gcc ' + TU + '"], "reason": "reviewed"}'
+        (self.root / sr.DEFERRAL_OVERRIDE).write_text(text, encoding="utf-8")
+        self.assertEqual(self.main("--max-pairs", "1", tu=None)[0], sr.EXIT_ERROR)
+
+    def test_malformed_reviewed_overrides_are_rejected(self):
+        self.write_baseline(Counter())
+        self.changed = {self.tu}
+        pair = f"gcc {TU}"
+        for bad in ({"extra": True}, {"selection": "old"}, {"reason": " \t"}, {"reason": 2},
+                    {"schema": 2.0}, {"schema": True}, {"schema": 3}, {"reviewed": pair},
+                    {"reviewed": [pair, pair]}, {"reviewed": [pair, f"clang {TU}"]}):
+            with self.subTest(bad=bad):
+                self.write_reviewed(**{"reviewed": [pair], **bad})
+                self.assertEqual(self.main("--max-pairs", "1", tu=None)[0], sr.EXIT_ERROR)
+        for entry in (None, 1, [], "", "gcc", "clang ", "gcc  file.cpp", "gcc file.cpp ", "msvc file.cpp",
+                      "gcc /file.cpp", "gcc C:/file.cpp", "gcc ..", "gcc ./file.cpp", "gcc src/../file.cpp",
+                      "gcc src//file.cpp", "gcc src/", "gcc src\\file.cpp", "gcc a\nb.cpp", "gcc a\0b.cpp"):
+            with self.subTest(entry=entry):
+                self.write_reviewed([entry])
+                self.assertEqual(self.main("--max-pairs", "1", tu=None)[0], sr.EXIT_ERROR)
+
+    def test_writer_records_exactly_the_full_clean_selection_in_fingerprint_order(self):
+        self.write_baseline(Counter())
+        self.changed = {self.tu}
+        args = ("--write-reviewed-override", sr.DEFERRAL_OVERRIDE, "--reason", "checked locally")
+        for options, paths in ((("--max-pairs", "2"), [TU]), (("--all", "--max-pairs", "1"), [TU, OTHER])):
+            with self.subTest(options=options):
+                self.compiled.clear()
+                code, out, err = self.main(*args, *options, tu=None)
+                self.assertEqual(code, 0, err)
+                data = json.loads((self.root / sr.DEFERRAL_OVERRIDE).read_text(encoding="utf-8"))
+                pairs = sorted(f"{label} {path}" for label in sr.COMPILERS for path in paths)
+                self.assertEqual(data, {"schema": 2, "reviewed": pairs, "reason": "checked locally"})
+                self.assertEqual(len(self.compiled), len(pairs))
+                self.assertIn("schema 2", out + err)
+
+    def test_writer_checks_the_diff_even_when_a_promotion_could_reuse_devel(self):
+        self.write_baseline(Counter())
+        self.changed = {self.tu}
+        with mock.patch.object(sr, "promotion_base", return_value="devel"):
+            code, out, err = self.main("--committed-only", "--write-reviewed-override", "review.json",
+                                       "--reason", "checked locally", tu=None)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(sr.PROMOTION_MESSAGE, out)
+        self.assertCountEqual(self.compiled, [f"g++:{TU}", f"clang++:{TU}"])
+        data = json.loads((self.root / "review.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["reviewed"], [f"clang {TU}", f"gcc {TU}"])
+
+    def test_writer_refuses_partial_or_failing_runs_and_preserves_the_previous_file(self):
+        self.write_baseline(Counter())
+        self.changed = {self.tu, self.other}
+        self.write_reviewed([f"clang {OTHER}", f"gcc {OTHER}"])
+        path = self.root / sr.DEFERRAL_OVERRIDE
+        before = path.read_text(encoding="utf-8")
+        args = ("--write-reviewed-override", sr.DEFERRAL_OVERRIDE, "--reason", "rechecked")
+        for options in (("--max-pairs", "2"), ("--tu", TU), ("--shrink-only",), ("--all", "--seed")):
+            with self.subTest(options=options):
+                self.assertEqual(self.main(*args, *options, tu=None)[0], sr.EXIT_ERROR)
+                self.assertEqual(path.read_text(encoding="utf-8"), before)
+        for reason in ((), ("--reason", "  ")):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.main(*args[:2], *reason, tu=None)[0], sr.EXIT_ERROR)
+                self.assertEqual(path.read_text(encoding="utf-8"), before)
+        with mock.patch.object(sr.CT.CiBudget, "remaining", return_value=-1.0):
+            self.assertEqual(self.main(*args, tu=None)[0], sr.EXIT_BUDGET)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        self.violation()
+        self.assertEqual(self.main(*args, tu=None)[0], sr.EXIT_VIOLATION)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
 
     def test_the_pair_limit_is_adjustable_and_deferral_never_hides_a_bounded_selection(self):
         self.write_baseline(Counter())

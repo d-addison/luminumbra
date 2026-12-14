@@ -28,15 +28,17 @@ restricts the diff to commits, as CI does on a clean checkout.
 A header selection that the configure provenance cannot prove falls back, in
 changed_tus.select, to every unit. The ratchet does not follow that fallback: it
 analyzes the units whose dependency scan includes a changed input, which is what
-it documents. A selection above --max-pairs compiler-unit pairs is deferred by
-name instead of attempted: it could not finish inside the CI step budget. A
-deferral never passes silently. The first --max-pairs pairs, in path then compiler
-order, are still analyzed, and the run then exits 4 (deferred) because the rest
-was not checked. Run --all (or name units with --tu) for the whole selection. A
-reviewed change may accept one deferral by committing DEFERRAL_OVERRIDE: it names
-the sha256 fingerprint the deferral message prints and a reason, applies to that
-exact selection only, and is logged by the run. Violations in the analyzed subset
-still fail.
+it documents. Above --max-pairs, the ratchet analyzes the first --max-pairs
+pairs in path then compiler order and exits 4 (deferred) if they pass.
+
+A committed tools/ci/strict_ratchet_deferral.json records a review and its
+reason. Schema 1 accepts a deferral only for the exact SHA-256 fingerprint
+printed by the gate. Schema 2 lists the sorted, unique "compiler path" lines
+used for that fingerprint. For oversized selections the ratchet skips reviewed
+pairs, ignores entries outside the selection and applies the same limit and
+time budget to the remaining pairs. Violations in analyzed pairs still fail.
+Use --write-reviewed-override PATH --reason TEXT with --max-pairs covering
+the full diff or with --all to write schema 2 only after a clean full run.
 
 Committed-only release promotions whose content matches reachable devel history
 (except VERSION and release-gate records) reuse that ratchet and report
@@ -467,8 +469,13 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> 
             for entry in scoped[label] if entry["file"] in files or entry["file"] in chosen[label]]
 
 
+def pair_line(root: Path, unit: tuple[str, dict]) -> str:
+    label, entry = unit
+    return f"{label} {entry['file'].relative_to(root).as_posix()}"
+
+
 def selection_fingerprint(root: Path, units: list[tuple[str, dict]]) -> str:
-    lines = sorted(f"{label} {entry['file'].relative_to(root).as_posix()}" for label, entry in units)
+    lines = sorted(pair_line(root, unit) for unit in units)
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
@@ -478,21 +485,47 @@ def bounded_subset(units: list[tuple[str, dict]], limit: int, root: Path) -> lis
     return ordered[:limit]
 
 
-def accepted_deferral(root: Path, relative: str, fingerprint: str) -> str | None:
-    """The reviewed reason a committed override gives for exactly this selection, else None."""
+def valid_reviewed_pair(line: str) -> bool:
+    """Check the spelling only. A reviewed path may have disappeared from the checkout."""
+    if not isinstance(line, str):
+        return False
+    label, _, path = line.partition(" ")
+    return (label in COMPILERS and path == path.strip() and path.isprintable()
+            and "\\" not in path and ":" not in path
+            and all(part not in {"", ".", ".."} for part in path.split("/")))
+
+
+def matching_override(root: Path, relative: str, fingerprint: str) -> dict | None:
+    """Schema 1 must match the fingerprint. Schema 2 is applied pair by pair."""
     path = root / relative
     if not path.is_file():
         return None
+
+    def unique_fields(items):
+        fields = dict(items)
+        if len(fields) != len(items):
+            raise ValueError("duplicate key")
+        return fields
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
     except ValueError as error:
-        raise RatchetError(f"invalid deferral override {relative}: {error}") from error
-    if (not isinstance(data, dict) or set(data) != {"schema", "selection", "reason"}
-            or type(data["schema"]) is not int or data["schema"] != SCHEMA
-            or not isinstance(data["selection"], str) or not isinstance(data["reason"], str)
-            or not data["reason"].strip()):
-        raise RatchetError(f"invalid deferral override {relative}: expected schema, selection and reason")
-    return data["reason"].strip() if data["selection"] == fingerprint else None
+        raise RatchetError(f"invalid deferral override {relative} (no schema matched): {error}") from error
+    if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] not in (1, 2):
+        raise RatchetError(f"invalid deferral override {relative}: expected schema 1 or 2")
+    invalid = f"invalid deferral override {relative} (schema {data['schema']})"
+    if not isinstance(data.get("reason"), str) or not data["reason"].strip():
+        raise RatchetError(f"{invalid}: expected a non-empty reason")
+    data["reason"] = data["reason"].strip()
+    if data["schema"] == 1:
+        if set(data) != {"schema", "selection", "reason"} or not isinstance(data["selection"], str):
+            raise RatchetError(f"{invalid}: expected schema, selection and reason")
+        return data if data["selection"] == fingerprint else None
+    reviewed = data.get("reviewed")
+    if (set(data) != {"schema", "reviewed", "reason"} or not isinstance(reviewed, list)
+            or not all(valid_reviewed_pair(line) for line in reviewed) or reviewed != sorted(set(reviewed))):
+        raise RatchetError(f"{invalid}: expected schema, sorted unique reviewed 'gcc|clang path' pairs and reason")
+    return data
 
 
 def run(args, root: Path) -> int:
@@ -508,8 +541,17 @@ def run(args, root: Path) -> int:
             raise CT.BudgetExceeded("the job's own setup used the time left before its timeout")
         if not 1 <= args.jobs <= 4:
             raise RatchetError("--jobs must be between 1 and 4")
+        writing = args.write_reviewed_override is not None
+        if writing:
+            if args.tu or args.seed or args.shrink_only:
+                raise RatchetError("schema 2 --write-reviewed-override needs a full diff or --all "
+                                   "without --tu, --seed or --shrink-only")
+            if not args.reason or not args.reason.strip():
+                raise RatchetError("schema 2 --write-reviewed-override requires a non-empty --reason")
+        elif args.reason is not None:
+            raise RatchetError("--reason requires schema 2 --write-reviewed-override")
         promotion = None
-        if args.committed_only and not (args.all or args.tu or args.seed or args.shrink_only):
+        if args.committed_only and not (args.all or args.tu or args.seed or args.shrink_only or writing):
             promotion = promotion_base(root)
         if promotion:
             summary.update(status="passed", promotion=PROMOTION_MESSAGE, analyzed=0, devel=promotion)
@@ -542,14 +584,32 @@ def run(args, root: Path) -> int:
         units = select_units(args, root, budget, databases)
         budget.log(f"{len(units)} compiler-unit pairs: "
                    + ", ".join(f"{label} {sum(1 for l, _ in units if l == label)}" for label in databases))
-        deferral = None
-        if len(units) > args.max_pairs and not (args.all or args.tu or args.shrink_only):
-            # The cap bounds the CI step, not the verdict: analyze a deterministic
-            # subset of that size and fail afterwards, so deferral cannot pass silently.
-            deferral = (len(units), selection_fingerprint(root, units))
-            units = bounded_subset(units, args.max_pairs, root)
-            budget.log(f"selection above {args.max_pairs} pairs; analyzing the first {len(units)} "
-                       "in path order and deferring the rest")
+        selected = len(units)
+        override = None
+        deferred = 0
+        if selected > args.max_pairs and not (args.all or args.tu or args.shrink_only):
+            if writing:
+                raise RatchetError("cannot write schema 2 override for a partial run: "
+                                   f"pass --max-pairs {selected} or --all")
+            fingerprint = selection_fingerprint(root, units)
+            summary.update(selected_pairs=selected, max_pairs=args.max_pairs, selection=fingerprint[:16])
+            override = matching_override(root, args.deferral_override, fingerprint)
+            if override:
+                summary["override_schema"] = override["schema"]
+            if override and override["schema"] == 2:
+                reviewed = set(override["reviewed"])
+                covered = len(reviewed.intersection(pair_line(root, unit) for unit in units))
+                units = [unit for unit in units if pair_line(root, unit) not in reviewed]
+                unreviewed = len(units)
+                unused = len(reviewed) - covered
+                summary.update(reviewed=covered, unreviewed=unreviewed, ignored_reviewed=unused)
+                budget.log(f"schema 2 override {args.deferral_override}: {covered} reviewed, "
+                           f"{unreviewed} unreviewed, {unused} ignored outside the selection")
+            if len(units) > args.max_pairs:
+                deferred = len(units) - args.max_pairs
+                units = bounded_subset(units, args.max_pairs, root)
+                budget.log(f"selection above {args.max_pairs} pairs; analyzing the first {len(units)} "
+                           "in path order and deferring the rest")
         templates = find_templates(root)
         results = budget.map("strict", lambda unit: analyze_entry(root, unit[1], unit[0], templates), units,
                              args.jobs, lambda index, unit: f"{unit[0]}:{CT.unit_name(root, unit[1], index)}")
@@ -575,35 +635,52 @@ def run(args, root: Path) -> int:
                 return EXIT_VIOLATION
             return 0
         errors = compare(observed, allowed, analyzed, root)
-        if deferral:
-            selected, fingerprint = deferral
-            summary.update(selected_pairs=selected, max_pairs=args.max_pairs, selection=fingerprint[:16])
         if errors:
             print("\n".join(errors), file=sys.stderr)
             print(f"strict ratchet: {len(errors)} violation(s) over {len(analyzed)} compiler-unit pairs"
-                  + (f" (selection of {deferral[0]} pairs deferred past them)" if deferral else ""),
+                  + (f" (selection of {selected} pairs deferred past them)" if deferred else ""),
                   file=sys.stderr)
             return EXIT_VIOLATION
-        if deferral:
-            selected, fingerprint = deferral
-            reason = accepted_deferral(root, args.deferral_override, fingerprint)
-            if reason is None:
-                summary["status"] = "deferred"
+        if deferred and (not override or override["schema"] == 2):
+            summary["status"] = "deferred"
+            if override:
+                print(f"strict ratchet deferred: schema 2 override leaves {unreviewed} unreviewed pairs, "
+                      f"above the limit of {args.max_pairs}. The first {len(analyzed)} in path order passed "
+                      f"({deferred} NOT analyzed). "
+                      "Please extend the reviewed list after a full local run "
+                      f"with --max-pairs {selected} or --all.", file=sys.stderr)
+            else:
                 print(f"strict ratchet deferred: the selection is {selected} compiler-unit pairs, above the limit "
                       f"of {args.max_pairs}. The first {len(analyzed)} pairs in path order passed; the remaining "
-                      f"{selected - len(analyzed)} were NOT analyzed, so the gate fails. Run "
+                      f"{deferred} were NOT analyzed, so the gate fails. Run "
                       "tools/ci/strict_ratchet.py --all (about an hour at two jobs) or name units with --tu to "
-                      f"check the whole selection. To accept this exact selection, commit {args.deferral_override} "
+                      "check the whole selection. For schema 2, rerun the full diff locally with "
+                      f'--max-pairs {selected} --write-reviewed-override {args.deferral_override} --reason "<why>". '
+                      f"To accept this exact selection with schema 1, commit {args.deferral_override} "
                       f'as {{"schema": 1, "selection": "{fingerprint}", "reason": "<why>"}} for review.',
                       file=sys.stderr)
-                return EXIT_DEFERRED
+            return EXIT_DEFERRED
+        if override:
+            schema = override["schema"]
             summary["status"] = "deferral_overridden"
-            print(f"strict ratchet: deferral of {selected - len(analyzed)} of {selected} compiler-unit pairs "
-                  f"accepted by the committed override {args.deferral_override} (selection {fingerprint}): "
-                  f"{reason}", file=sys.stderr)
-            print(f"strict ratchet ok with accepted deferral: {len(analyzed)} compiler-unit pairs analyzed, "
+            if schema == 2:
+                print(f"strict ratchet (schema 2): accepted reviewed override: {covered} reviewed, "
+                      f"{len(analyzed)} analyzed. {override['reason']}", file=sys.stderr)
+            else:
+                print(f"strict ratchet (schema 1): deferral of {deferred} of {selected} compiler-unit pairs "
+                      f"accepted by the committed override {args.deferral_override} (selection {fingerprint}): "
+                      f"{override['reason']}", file=sys.stderr)
+            print(f"strict ratchet ok with accepted deferral (schema {schema}): "
+                  f"{len(analyzed)} compiler-unit pairs analyzed, "
                   f"{sum(observed.values())} baselined diagnostics, {ignored} third-party ignored")
             return 0
+        if writing:
+            pairs = sorted({pair_line(root, unit) for unit in units})
+            if not all(valid_reviewed_pair(line) for line in pairs):
+                raise RatchetError("cannot write schema 2 override: invalid compiler-unit path")
+            data = {"schema": 2, "reviewed": pairs, "reason": args.reason.strip()}
+            write_atomic(root / args.write_reviewed_override, json.dumps(data, indent=2) + "\n")
+            print(f"strict ratchet: wrote schema 2 override {args.write_reviewed_override} ({len(pairs)} pairs)")
         print(f"strict ratchet ok: {len(analyzed)} compiler-unit pairs analyzed, "
               f"{sum(observed.values())} baselined diagnostics, {ignored} third-party ignored")
         summary["status"] = "passed"
@@ -667,10 +744,13 @@ def main(argv=None) -> int:
                         help="select from commits only; the default also covers staged, unstaged and "
                              "untracked changes (CI runs on a clean checkout)")
     parser.add_argument("--max-pairs", type=positive_count, default=DEFAULT_MAX_PAIRS,
-                        help="analyze only this many compiler-unit pairs of a larger diff selection, "
-                             "then fail as deferred unless the committed override accepts the selection")
+                        help="cap diff analysis at this many compiler-unit pairs, excluding reviewed "
+                             "pairs for oversized selections with a schema 2 override")
     parser.add_argument("--deferral-override", default=DEFERRAL_OVERRIDE,
-                        help="checkout-relative file that accepts one named deferred selection")
+                        help="checkout-relative schema 1 fingerprint or schema 2 reviewed pairs file")
+    parser.add_argument("--write-reviewed-override", type=Path, metavar="PATH",
+                        help="write a schema 2 override after a clean full diff or --all run")
+    parser.add_argument("--reason", metavar="TEXT", help="review reason for --write-reviewed-override (schema 2)")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--time-budget-seconds", type=positive_seconds, default=DEFAULT_BUDGET_SECONDS)
     parser.add_argument("--job-started-epoch", type=positive_seconds)
