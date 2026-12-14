@@ -28,8 +28,9 @@ restricts the diff to commits, as CI does on a clean checkout.
 A header selection that the configure provenance cannot prove falls back, in
 changed_tus.select, to every unit. The ratchet does not follow that fallback: it
 analyzes the units whose dependency scan includes a changed input, which is what
-it documents. Above --max-pairs, the ratchet analyzes the first --max-pairs
-pairs in path then compiler order and exits 4 (deferred) if they pass.
+it documents. Above --max-pairs, the ratchet samples up to --max-pairs in path
+then compiler order, sized to the time left after selection. A clean sample
+still exits 4 (deferred) without an applicable override.
 
 A committed tools/ci/strict_ratchet_deferral.json records a review and its
 reason. Schema 1 accepts a deferral only for the exact SHA-256 fingerprint
@@ -45,7 +46,8 @@ Committed-only release promotions whose content matches reachable devel history
 "promotion: units already ratcheted on devel". Other events retain the pair cap.
 
 Exit status: 0 passed (or a deferral accepted by the committed override), 1 ratchet
-violation, 2 error, 3 time budget exhausted, 4 selection deferred.
+violation, 2 error, 3 time budget exhausted, 4 selection deferred,
+5 insufficient time for even one bounded sample pair after selection.
 """
 
 from __future__ import annotations
@@ -84,14 +86,14 @@ TEMPLATE_SUFFIX = ".in"
 TEMPLATE_SKIPPED_DIRECTORIES = frozenset({".git", "node_modules", "third_party", "vendor"})
 COMPILERS = ("gcc", "clang")
 DEFAULT_BUDGET_SECONDS = 900
-# Largest diff selection analyzed. A pair costs about 12 CPU-seconds (the whole
-# scope, roughly 590 pairs, takes about an hour at two jobs), so 40 pairs fit the
-# 600 s CI step with room for the dependency scans. Larger selections are deferred.
 DEFAULT_MAX_PAIRS = 40
+# A pair costs about 12 CPU-seconds. Allow 25% headroom for variation and
+# count only whole parallel batches. The shared deadline still bounds every tool.
+SAMPLE_BATCH_SECONDS = 15
 DEFERRAL_OVERRIDE = "tools/ci/strict_ratchet_deferral.json"
 JOB_TIMEOUT_SECONDS = CT.CI_JOB_TIMEOUT_SECONDS
 JOB_RESERVE_SECONDS = CT.CI_JOB_RESERVE_SECONDS
-EXIT_VIOLATION, EXIT_ERROR, EXIT_BUDGET, EXIT_DEFERRED = 1, 2, 3, 4
+EXIT_VIOLATION, EXIT_ERROR, EXIT_BUDGET, EXIT_DEFERRED, EXIT_NO_SAMPLE = 1, 2, 3, 4, 5
 
 COMMON_FLAGS = ("-Wall", "-Wextra", "-Wpedantic", "-Wunused", "-Wmissing-field-initializers",
                 "-Wshadow", "-Wconversion", "-Wsign-conversion")
@@ -347,8 +349,38 @@ def budget_seconds(args) -> tuple[float, float | None]:
     return max(0.0, min(seconds, JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - used)), used
 
 
+def fast_scans(args, root: Path, budget, databases: dict[str, list[dict]]) -> dict[int, set[Path]]:
+    """Accept only complete raw scans from the preceding step of this job."""
+    if not args.committed_only or not getattr(args, "scan_file", None) or not args.scan_sha256:
+        return {}
+    try:
+        raw = args.scan_file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != args.scan_sha256:
+            raise ValueError("scan file digest mismatch")
+        data = json.loads(raw)
+        if data["identity"] != CT.scan_identity(root, databases):
+            raise ValueError("checkout or compile database changed")
+        paths = [Path(path) for path in data["paths"]]
+        if any(not p.is_absolute() or not p.is_file() for p in paths):
+            raise ValueError("missing dependency")
+        # Database order is authenticated above. Keep variant identity through
+        # scope filtering and path sorting, including multiple commands per TU.
+        scans = {}
+        for label, entries in databases.items():
+            for entry, row in zip(entries, data["scans"][label], strict=True):
+                found = {paths[index] for index in row}
+                if entry["file"] not in found:
+                    raise ValueError("incomplete dependency scan")
+                scans[id(entry)] = found
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        budget.log(f"cannot reuse fast-checks scans ({error}); scanning dependencies again")
+        return {}
+    budget.log(f"reusing fast-checks dependency scans for {len(scans)} command variants")
+    return scans
+
+
 def header_consumers(args, root: Path, budget, label: str, entries: list[dict], headers: set[Path],
-                     templates: set[Path]) -> set[Path]:
+                     templates: set[Path], cached: dict[int, set[Path]] | None = None) -> set[Path]:
     """Units of one compiler's database that consume a changed header or header template.
 
     Each compiler is scanned on its own: a unit that only one compiler builds, or
@@ -357,8 +389,11 @@ def header_consumers(args, root: Path, budget, label: str, entries: list[dict], 
     scans = []
 
     def scan_runner(function, items, jobs):
-        scans.append(budget.map("scan-" + label, function, items, jobs,
-                                lambda index, entry: CT.unit_name(root, entry, index)))
+        if cached:
+            scans.append([cached[id(entry)] for entry in items])
+        else:
+            scans.append(budget.map("scan-" + label, function, items, jobs,
+                                    lambda index, entry: CT.unit_name(root, entry, index)))
         return scans[-1]
     build = CT.checked_resolve(root / getattr(args, label + "_build_dir"))
     consumers = set()
@@ -463,8 +498,9 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> 
                                + ", ".join(orphans))
         files = sources & listed
         if headers or templates:
+            cached = fast_scans(args, root, budget, databases)
             for label, entries in scoped.items():
-                chosen[label] = header_consumers(args, root, budget, label, entries, headers, templates)
+                chosen[label] = header_consumers(args, root, budget, label, entries, headers, templates, cached)
     return [(label, entry) for label in COMPILERS if label in scoped
             for entry in scoped[label] if entry["file"] in files or entry["file"] in chosen[label]]
 
@@ -585,6 +621,7 @@ def run(args, root: Path) -> int:
         budget.log(f"{len(units)} compiler-unit pairs: "
                    + ", ".join(f"{label} {sum(1 for l, _ in units if l == label)}" for label in databases))
         selected = len(units)
+        templates = find_templates(root)
         override = None
         deferred = 0
         if selected > args.max_pairs and not (args.all or args.tu or args.shrink_only):
@@ -605,12 +642,22 @@ def run(args, root: Path) -> int:
                 summary.update(reviewed=covered, unreviewed=unreviewed, ignored_reviewed=unused)
                 budget.log(f"schema 2 override {args.deferral_override}: {covered} reviewed, "
                            f"{unreviewed} unreviewed, {unused} ignored outside the selection")
+            # Only shrink a sample that would already defer. At or below the
+            # cap every unreviewed pair remains mandatory, even on a slow run.
             if len(units) > args.max_pairs:
-                deferred = len(units) - args.max_pairs
-                units = bounded_subset(units, args.max_pairs, root)
-                budget.log(f"selection above {args.max_pairs} pairs; analyzing the first {len(units)} "
-                           "in path order and deferring the rest")
-        templates = find_templates(root)
+                remaining = max(0.0, budget.remaining())
+                limit = min(args.max_pairs, int(remaining // SAMPLE_BATCH_SECONDS) * args.jobs)
+                summary.update(sample_seconds_left=round(remaining, 1), sample_pairs=limit)
+                if not limit:
+                    summary.update(status="insufficient_sample_budget", analyzed=0)
+                    budget.log("insufficient time for even one bounded sample pair after selection "
+                               f"({remaining:.1f}s left, need {SAMPLE_BATCH_SECONDS}s). "
+                               "No pairs analyzed. The gate fails even with a matching override.")
+                    return EXIT_NO_SAMPLE
+                deferred = len(units) - limit
+                units = bounded_subset(units, limit, root)
+                budget.log(f"selection above {args.max_pairs} pairs; {remaining:.1f}s left after selection, "
+                           f"analyzing the first {limit} in path order and deferring {deferred}")
         results = budget.map("strict", lambda unit: analyze_entry(root, unit[1], unit[0], templates), units,
                              args.jobs, lambda index, unit: f"{unit[0]}:{CT.unit_name(root, unit[1], index)}")
         observed, ignored = Counter(), 0
@@ -743,6 +790,8 @@ def main(argv=None) -> int:
     parser.add_argument("--committed-only", action="store_true",
                         help="select from commits only; the default also covers staged, unstaged and "
                              "untracked changes (CI runs on a clean checkout)")
+    parser.add_argument("--scan-file", type=Path, help="same-job dependency scans from changed_tus.py ci")
+    parser.add_argument("--scan-sha256", help="digest from the fast-checks step output (committed-only)")
     parser.add_argument("--max-pairs", type=positive_count, default=DEFAULT_MAX_PAIRS,
                         help="cap diff analysis at this many compiler-unit pairs, excluding reviewed "
                              "pairs for oversized selections with a schema 2 override")

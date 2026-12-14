@@ -1823,10 +1823,16 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         evidence = native_steps["Upload fast selection and replay evidence"]
         self.assertEqual(value(evidence, "if", 8), "always() && steps.route.outputs.native != 'false'")
         self.assertIn("uses: actions/upload-artifact@", evidence)
-        self.assertIn("path: build/fast-checks-evidence.json", evidence)
+        self.assertIn("path: ${{ runner.temp }}/fast-checks-evidence.json", evidence)
         self.assertIn("if-no-files-found: error", evidence)
-        self.assertIn("--evidence-file build/fast-checks-evidence.json",
-                      native_steps["Replay selected compiles and both tidy configurations"])
+        self.assertIn('--evidence-file "$RUNNER_TEMP/fast-checks-evidence.json"', replay)
+        self.assertEqual(value(replay, "id", 8), "fast-checks")
+        self.assertIn('--scan-file "$RUNNER_TEMP/fast-scans.json" --output "$GITHUB_OUTPUT"', replay)
+        ratchet = native_steps["Ratchet strict diagnostics in the client libraries"]
+        self.assertIn("CI_SCAN_SHA256: ${{ steps.fast-checks.outputs.scan_sha256 }}", ratchet)
+        self.assertIn('--scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256"', ratchet)
+        self.assertIn("--jobs 2 --time-budget-seconds 600", ratchet)
+        self.assertIn('--job-started-epoch "$CI_JOB_STARTED_EPOCH"', ratchet)
         # The replay budget derives from the job's elapsed time, so the start is recorded
         # before anything else runs and handed to the replay command.
         start = steps(fast)[0]
