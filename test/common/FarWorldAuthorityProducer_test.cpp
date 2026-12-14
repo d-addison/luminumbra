@@ -2363,16 +2363,24 @@ TEST_F(FarWorldFrozenComposeTest, ClimateFrequenciesInvalidateOnlyEnabledBiomePo
     ASSERT_FALSE(dependencies->biome_table.empty());
     WorldStreamingState disk;
     ASSERT_NO_FATAL_FAILURE(Capture(disk));
-    for (const bool enabled : {false, true}) {
+    const auto check_policy = [&](int revision, bool enabled) {
+        SCOPED_TRACE(testing::Message() << "revision " << revision << " biomes " << enabled);
         auto params = world->get_params();
+        params.surface_sampling_revision = revision;
         params.biomes_enabled = enabled;
+        // Distinct frequencies expose reversed fields in the incremental identity.
+        params.temperature_frequency = 0.01f;
+        params.humidity_frequency = 0.005f;
         params.worldgen_dependencies = dependencies;
         world->set_params(params);
         policy.pristine_identity =
             World::WorldFarVolumeIdentity(*world, policy.caves, policy.numeric, 4);
         ASSERT_NE(policy.pristine_identity, 0u);
         std::shared_ptr<const World::FarFrozenObservation> image;
-        ASSERT_TRUE(Compose(image).ok());
+        const auto initial = Compose(image);
+        ASSERT_EQ(initial.source, Producer::Error::None);
+        ASSERT_EQ(initial.capture, World::FarFrozenCaptureError::None);
+        ASSERT_TRUE(image);
         const auto accepted = image;
         for (const bool temperature : {true, false}) {
             auto changed = params;
@@ -2397,6 +2405,11 @@ TEST_F(FarWorldFrozenComposeTest, ClimateFrequenciesInvalidateOnlyEnabledBiomePo
             }
             world->set_params(params);
         }
+    };
+    for (const int revision :
+         {1, Systems::kSurfaceSamplingRevision, Systems::kClimateTerrainRevision}) {
+        check_policy(revision, false);
+        check_policy(revision, true);
     }
 }
 
