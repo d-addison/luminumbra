@@ -3811,6 +3811,30 @@
       "text": "ARL1 bytes and timestamps are unchanged;"
     },
     {
+      "id": "ar.activation.068",
+      "source": "docs/active-regions.md#activation-and-ordering",
+      "quote": "The session synchronizes the populated flag with admitted creature owners before scheduling, after movement and births, and at save/load boundaries.",
+      "text": "The session synchronizes the populated flag with admitted creature owners before scheduling, after movement and births, and at save/load boundaries."
+    },
+    {
+      "id": "ar.activation.069",
+      "source": "docs/active-regions.md#activation-and-ordering",
+      "quote": "Creatures sharing a region hold it until the final departure.",
+      "text": "Creatures sharing a region hold it until the final departure."
+    },
+    {
+      "id": "ar.activation.070",
+      "source": "docs/active-regions.md#activation-and-ordering",
+      "quote": "Releasing the flag leaves every other eviction condition in force, including ambient pages and completed work.",
+      "text": "Releasing the flag leaves every other eviction condition in force, including ambient pages and completed work."
+    },
+    {
+      "id": "ar.activation.071",
+      "source": "docs/active-regions.md#activation-and-ordering",
+      "quote": "Live runtime-only creatures also protect their current region through the ownership probe.",
+      "text": "Live runtime-only creatures also protect their current region through the ownership probe."
+    },
+    {
       "id": "dw.station.001",
       "source": "docs/distant-world.md#station-discovery-req-e4",
       "quote": "`luminumbra_station_discovery` is a CPU-only tool linked to `luminumbra_common`.",
@@ -5155,18 +5179,6 @@
       "text": "PLANNED: the envelope cursor and saved ledger allocator TLV must agree, while in-session adoption retains the greater live/saved cursor and checks incoming IDs against preserved authoritative residents before mutation."
     },
     {
-      "id": "sim.identity.096",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "PLANNED creature IDs remain stable only within the current session until issue #137 adds creature persistence;",
-      "text": "PLANNED creature IDs remain stable only within the current session until issue #137 adds creature persistence;"
-    },
-    {
-      "id": "sim.identity.097",
-      "source": "docs/active-regions.md#planned-shared-simulation-identity",
-      "quote": "reopening creates new wildlife incarnations with new IDs from the restored cursor.",
-      "text": "reopening creates new wildlife incarnations with new IDs from the restored cursor."
-    },
-    {
       "id": "sim.identity.098",
       "source": "docs/active-regions.md#planned-shared-simulation-identity",
       "quote": "The independent plant field inventory and the ecology projection inventory in [the distant-world guide](distant-world.md) define later codec/projection completeness;",
@@ -5189,6 +5201,42 @@
       "source": "docs/active-regions.md#planned-shared-simulation-identity",
       "quote": "this preparation changes no saved bytes, hash/fixture pins, `kAuthorityRulesRevision` or configuration identity.",
       "text": "this preparation changes no saved bytes, hash/fixture pins, `kAuthorityRulesRevision` or configuration identity."
+    },
+    {
+      "id": "sim.identity.102",
+      "source": "docs/active-regions.md#planned-shared-simulation-identity",
+      "quote": "For issue #137, authority revision 16 persists admitted kinematic creatures and their references across reloads.",
+      "text": "For issue #137, authority revision 16 persists admitted kinematic creatures and their references across reloads."
+    },
+    {
+      "id": "sim.identity.103",
+      "source": "docs/active-regions.md#planned-shared-simulation-identity",
+      "quote": "Runtime-only spawns still receive new incarnations.",
+      "text": "Runtime-only spawns still receive new incarnations."
+    },
+    {
+      "id": "sim.identity.104",
+      "source": "docs/active-regions.md#planned-shared-simulation-identity",
+      "quote": "See [Creature entities](creature-entities.md) for the supported roster.",
+      "text": "See [Creature entities](creature-entities.md) for the supported roster."
+    },
+    {
+      "id": "sim.identity.105",
+      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "quote": "Revision 16 implements [creature continuation](creature-entities.md) for admitted kinematic creatures in regional worlds.",
+      "text": "Revision 16 implements [creature continuation](creature-entities.md) for admitted kinematic creatures in regional worlds."
+    },
+    {
+      "id": "sim.identity.106",
+      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "quote": "The session-only plan above still describes runtime spawns outside that roster.",
+      "text": "The session-only plan above still describes runtime spawns outside that roster."
+    },
+    {
+      "id": "sim.identity.107",
+      "source": "docs/distant-world.md#planned-stable-simulation-identity",
+      "quote": "The `PopulatedWorldReplay` gate compares full projections, persistent references and travel and promotion events across an uninterrupted run and a midpoint reload at 30 Hz for 30 minutes.",
+      "text": "The `PopulatedWorldReplay` gate compares full projections, persistent references and travel and promotion events across an uninterrupted run and a midpoint reload at 30 Hz for 30 minutes."
     },
     {
       "id": "ar.snapshot-peer.001",

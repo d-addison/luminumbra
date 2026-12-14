@@ -1,7 +1,7 @@
 {
   "id": "sim.stable-identity-v2",
   "source": "docs/distant-world.md#planned-stable-simulation-identity",
-  "statement": "PLANNED for v0.3.3 (in preparation), issue #629: one shared allocator in both region modes, mandatory luminumbra.plants.v2 with pre-v2 refusal and no converter, session-only creature identity until issue #137, and independent plant/ecology field inventories. The registered contract TU pins the declaration and plant inventory only; runtime codec, ordering, continuation, refusal and mutation regressions remain planned. Preparatory paths leave shipping behavior, saved bytes, hashes, fixtures, authority revision and configuration identity unchanged. Activation selects the full change with then-current authority revision plus one and existing transport/replay identity fields.",
+  "statement": "PLANNED for v0.3.3 (in preparation), issue #629: one shared allocator in both region modes, mandatory luminumbra.plants.v2 with pre-v2 refusal and no converter, and independent plant/ecology field inventories. The registered contract TU pins the declaration and plant inventory. Runtime v2 codec, ordering, continuation, refusal and mutation regressions remain planned. Preparatory paths leave shipping behavior, saved bytes, hashes, fixtures, authority revision and configuration identity unchanged. Activation selects the full change with then-current authority revision plus one and existing transport/replay identity fields.",
   "status": "planned",
   "evidence": [
     {
@@ -111,8 +111,6 @@
     "sim.identity.093",
     "sim.identity.094",
     "sim.identity.095",
-    "sim.identity.096",
-    "sim.identity.097",
     "sim.identity.098",
     "sim.identity.099",
     "sim.identity.100",
