@@ -3530,7 +3530,11 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     // One presentation snapshot per frame, shared by every pass
     // via RenderContext.time_seconds so converted passes are deterministic w.r.t.
     // each other (no per-pass glfwGetTime drift). Render-only (u_time sway etc.).
-    m_wall_clock_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));
+    // Keep animated material inputs fixed during the timing-only replay. The
+    // pixel capture clock deliberately selects synchronous sky publication.
+    m_wall_clock_time = PerfLeverProbe::current
+                            ? 0.0f
+                            : static_cast<float>(Client::presentation_clock().now(glfwGetTime));
 
     update_time_of_day(deltaTime, sky_publication);
 
@@ -3918,6 +3922,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
     // 2. GEOMETRY / G-BUFFER PASS (-T11: routed through the RenderContext seam).
     record_frame_stage("gbuffer");
     begin_gpu_pass_timer(GpuTimerPass::GBuffer);
+    const PerfLeverProbe::Interval timing(PerfLeverProbe::Pass::GBuffer);
     {
         RenderContext gbuffer_ctx = make_gbuffer_context(camera, frustum_planes);
         gbuffer_ctx.frozen_replay = m_far_world_paired;
@@ -4287,8 +4292,11 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     (void)camera;
     // Prepare once in the original chunk order, before deciding whether to copy.
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
+    // The timing fixture needs a dry input even if a distant streamed chunk
+    // contains water. Keep the graph, water pass and both skip decisions live.
     m_frame_water_input.draw_items.clear();
-    if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
+    if (!PerfLeverProbe::current &&
+        m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
         for (const auto& chunk : renderable_chunk_snapshots) {
             auto it = m_water_render_data.find(chunk.id);
             if (it != m_water_render_data.end() &&
@@ -4315,6 +4323,7 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     const Rendering::RenderGraphPlan frame_plan = plan_frame_passes();
     m_frame_pruned_passes = frame_plan.pruned;
     // A name the graph does not know is a declaration bug: keep the copy rather than skip it.
+    const PerfLeverProbe::Interval timing(PerfLeverProbe::Pass::OpaqueSnapshot);
     const bool snapshot_pruned = PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune) &&
                                  frame_plan.unknown_inputs.empty() &&
                                  frame_plan.prunes("opaque_snapshot");
@@ -7244,8 +7253,22 @@ void RenderPipeline::update_time_of_day(float deltaTime,
          .benchmark = m_benchmark_gpu_queries != nullptr,
          .headless = false,
          .test_harness = false});
-    const bool refreshed =
-        m_sky_lut.ready() && m_sky_lut.refresh_sky_view(toward_sun, &refresh_ms, publication);
+    auto* probe = PerfLeverProbe::current;
+    const bool pending = probe && m_sky_lut.readback_pending();
+    const auto previous_tag = probe ? m_sky_lut.completed_synchronous_tag() : 0;
+    bool refreshed = false;
+    {
+        const PerfLeverProbe::Interval timing(PerfLeverProbe::Pass::SkyView);
+        refreshed =
+            m_sky_lut.ready() && m_sky_lut.refresh_sky_view(toward_sun, &refresh_ms, publication);
+    }
+    if (probe) {
+        const auto tag = m_sky_lut.completed_synchronous_tag();
+        probe->sky_submitted = !pending && m_sky_lut.readback_pending();
+        probe->sky_adopted = pending && refreshed && !m_sky_lut.readback_pending() &&
+                             m_sky_lut.deferred_mapping_retained();
+        probe->sky_synchronous = refreshed && tag != 0 && tag != previous_tag;
+    }
     if (refreshed) {
         m_skyScatterAmbient = m_sky_lut.sky_ambient();
     }

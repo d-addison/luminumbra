@@ -5,6 +5,72 @@ whole-frame profiling. Measurements compare a candidate revision with its base
 using the same scenario, preset, compiler, operating system, CPU/GPU class, driver,
 and runtime settings.
 
+## Per-pass timings for render optimizations
+
+Use the QA executable from an optimized [perf build](development.md). Run from
+the repository root on a native GPU with OpenGL timestamp queries. This hidden
+window diagnostic runs separately from the [render benchmark](render-benchmark.md)
+and its visible-window qualification. Use a fresh output directory. In a POSIX
+shell run
+
+```sh
+cmake --build --preset perf -j4 --target luminumbra_client_qa_app &&
+build/perf/bin/luminumbra_client_qa_app --scenario perf_lever_timing \
+  --hidden-window --no-audio --no-ui --no-menu-backdrop \
+  --save-root "$PWD/build/lever-run/saves" \
+  --runtime-artifact-dir "$PWD/build/lever-run" &&
+python3 -B tools/perf/report_perf_levers.py build/lever-run/perf-lever-timing.json \
+  > build/lever-run/perf-lever-deltas.json
+```
+
+The QA client writes `perf-lever-timing.json` (schema
+`luminumbra.perf_lever_timing.v1`) alongside `last-known-runtime.json`,
+`streaming-telemetry.json` and `shutdown.json`. The Python tool writes
+`perf-lever-deltas.json` (schema `luminumbra.perf_lever_deltas.v1`). Exit 0
+means every lever had evidence, 1 leaves valid results in `levers` and reasons
+in `refused`, and 2 indicates unreadable or structurally invalid input.
+
+The scenario creates one `flat_lands` world with seed `424242`, settles uploads,
+then holds the simulation tick and material animation time. It disables far
+submission, temporal upscaling and metered exposure and enables GPU sky updates
+for this run. Every measured and warmup frame gives the real water pass an
+empty draw list so distant water cannot mask the dry-scene optimizations.
+Six views pan from −90° to 60° at the same spawn-relative eye.
+Each `path` entry gives yaw, pitch and solar time. The same sun is requested
+twice so the deferred path can submit and then publish. The timing scenario
+alone opts into this behavior among QA scenarios. Ordinary pixel captures
+still use same-frame publication.
+
+Each round starts with all switches on (`off` is empty), followed by four runs
+with one switch off. The order of those four rotates between rounds. The
+render thread scopes the comparison to one frame at a time, overriding any
+valid `LUMIN_PERF_LEVERS_OFF` selection. The first complete round warms both
+paths and is discarded. `rounds` holds the eight measured repetitions with
+per-frame `cpu_ms`, `gpu_ms` and work counters for these passes.
+
+| Switch | Pass | Evidence required in each paired sweep |
+|---|---|---|
+| `static_prop_spatial` | `gbuffer` | The spatial index visits cells and rejects some candidates. Off scans the same entire prop population. |
+| `water_caustics_skip` | `water` | No caustics draw on the dry path, one actual generator draw per frame with the skip disabled. |
+| `opaque_copy_prune` | `opaque_snapshot` | The graph skips the unused copy. Off submits a texture copy each frame. The interval includes the decision. |
+| `sky_lut_async_readback` | `sky_view_refresh` | Successful deferred submission and adoption per sun change versus successful synchronous GPU readback. CPU fallback cannot qualify. |
+
+The validator also checks that other passes' work counters match at each
+pose. A wet scene, absent props, GPU fallback or missing counter can prevent
+attribution even when timings differ. Inspect the raw frames for that pass.
+CPU time covers submission including in-pass waits. GPU timestamps bracket
+the same region. The client resolves them after each frame, outside the CPU
+intervals, so these numbers describe serialized pass costs.
+
+For each clock the tool averages the six frames in a run, subtracts the
+same-round baseline from the off run and reports the median of those eight
+differences as `delta` in ms/frame. Positive means enabling the optimization
+saved time. The `band` spans the smallest and largest paired differences.
+Pairing limits slow drift and whole sweeps keep correlated views and adjacent
+sky updates together. This is observed repeatability, without a confidence
+level. A band crossing zero leaves the direction uncertain even when counters
+prove that work changed.
+
 ## Interactive performance HUD
 
 The developer registry's `perf.hud` is available in Release and QA clients and

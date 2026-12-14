@@ -179,6 +179,7 @@ set(CLIENT_QA_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/MaterialVisual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/NetworkedSessionDriver.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/ParticleEmitterDeterminism.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/PerfLeverTiming.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/PersistenceRoundtrip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/PlayerViewSmoke.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/Precipitation.cpp
