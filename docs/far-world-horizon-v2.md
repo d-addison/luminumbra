@@ -41,18 +41,26 @@ A Ladder request can select Legacy for any of these reasons.
 A preparation refusal can switch to Legacy in the same frame. A suppressed
 draw or `submission_refusal` alone leaves the selected mode intact.
 
-## Reference admission test
+## Reference admission and coverage test
 
 `DefaultPresetAdmitsLadderWithinQualificationWarmup` reads the default preset,
 seed, camera position and warmup from the far-budget matrix. The standard test
-checks full-set capacity and admits a real outer tile from the saved world.
-Run the extended release test to capture all 116 wanted tiles without a client.
+checks full-set capacity and builds one tile per tier from the saved world.
+It drains the job system, uploads to a fake GPU backend and checks all-tier
+coverage. The extended release test exercises all 116 wanted tiles without
+a client.
 
 ```sh
 cmake --build --preset release --target common_tests -j4
 LUMINUMBRA_TEST_FULL_FAR_CAPTURE=1 ctest --preset release --no-tests=error -V \
   -R '^FarWorldSessionController.DefaultPresetAdmitsLadderWithinQualificationWarmup$'
 ```
+
+At the reference pose, the V1 tile at `(-1, -3)` requires 358,959 vertices
+and 2,067,522 indices including water. The V3 tile at the same coordinates
+uses 982,296 terrain indices and 1,002,852 combined indices. Session tiers
+V1 through V3 allow up to 524,288 vertices and 2,621,440 indices per combined
+mesh, within the existing 16 MiB conversion and upload limits.
 
 The reference took one source frame, four planning frames and 222 admission
 frames. The frozen set retained approximately 502, 278, 175, 124 and 112 MiB

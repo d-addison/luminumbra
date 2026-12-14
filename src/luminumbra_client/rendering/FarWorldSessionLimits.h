@@ -33,6 +33,15 @@ FarWorldSessionLimits(std::uint64_t (*now)(const void*) noexcept,
     // tier. These are pool limits, not eager allocations.
     constexpr std::uint64_t mib = 1024 * 1024;
     limits.rendering.budgets.bytes = {1152 * mib, 768 * mib, 512 * mib, 448 * mib, 512 * mib};
+    // Dense cave surfaces at the reference pose need over two million
+    // indices in V1. V3 can cross one million when water is appended.
+    // Split the existing 16 MiB combined mesh allowance into 6 MiB of
+    // 12-byte vertices and 10 MiB of 32-bit indices for these tiers.
+    for (std::size_t tier = 0; tier < 3; ++tier) {
+        auto& mesh = limits.rendering.residency.queues[tier].compilation.mesh;
+        mesh.max_vertices = 512 * 1024;
+        mesh.max_indices = 2560 * 1024;
+    }
     // Index records are per resident/parked chunk, not per tile or window.
     limits.source = {
         World::FarWorldAuthorityProducer::kMaxIndexRecords, 4u * 1024u * 1024u, 300'000, {}};

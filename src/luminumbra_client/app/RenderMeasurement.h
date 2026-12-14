@@ -104,6 +104,16 @@ struct FarFrameSample {
     std::uint64_t world_epoch = 0, committed_generation = 0, serving_committed_generation = 0;
     std::uint64_t serving_serial = 0, target_serial = 0, manifest_fingerprint = 0;
     bool latest_target_ready = false;
+    bool captured = false, complete = false, advancement_occurred = false;
+    bool ladder_water_available = false, horizon_refused = false;
+    struct Tier {
+        std::size_t wanted = 0, settled = 0, covering = 0, building = 0, stuck_building = 0;
+        std::uint64_t oldest_building_age_frames = 0;
+        std::size_t water_known_dry_tiles = 0, water_wet_tiles = 0;
+        std::size_t request_rejected = 0, budget_evicted = 0;
+        std::size_t dispatched = 0, completed = 0, uploaded = 0, rejected = 0;
+    };
+    std::array<Tier, 5> tiers{};
     int source_error = 0, capture_error = 0;
     // Keep measurement storage independent of renderer headers and resources.
     struct RefreshWork {

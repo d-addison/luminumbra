@@ -50,6 +50,31 @@ inline void capture_far_world_authority(FarFrameSample& sample,
     sample.target_serial = snapshot.target_serial;
     sample.manifest_fingerprint = snapshot.manifest_fingerprint;
     sample.latest_target_ready = snapshot.latest_target_ready;
+    sample.captured = snapshot.captured;
+    sample.complete = snapshot.complete;
+    sample.advancement_occurred = snapshot.advanced;
+    sample.ladder_water_available = snapshot.ladder_water_available;
+    sample.horizon_refused = snapshot.upload.horizon_refused;
+    static_assert(std::tuple_size_v<decltype(sample.tiers)> == World::kFarTierCount);
+    for (std::size_t i = 0; i < sample.tiers.size(); ++i) {
+        const auto& tier = snapshot.tiers[i];
+        const auto& resident = tier.resident;
+        const auto& work = snapshot.upload.tiers[i];
+        sample.tiers[i] = {.wanted = resident.wanted,
+                           .settled = resident.settled,
+                           .covering = resident.covering,
+                           .building = resident.building,
+                           .stuck_building = tier.stuck_building,
+                           .oldest_building_age_frames = tier.oldest_building_age_frames,
+                           .water_known_dry_tiles = resident.water_known_dry_tiles,
+                           .water_wet_tiles = resident.water_wet_tiles,
+                           .request_rejected = resident.request_rejected,
+                           .budget_evicted = resident.budget_evicted,
+                           .dispatched = work.dispatched,
+                           .completed = work.completed,
+                           .uploaded = work.uploaded,
+                           .rejected = work.rejected};
+    }
     // A newer candidate remains private during admission. The old admitted target
     // may still cover, but cannot stand in for the pending refresh in a baseline.
     if (snapshot.authority_kind == Rendering::FarWorldAuthorityKind::Session && admission_pending) {
@@ -193,6 +218,25 @@ inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
     for (std::size_t i = 0; i < ring.size(); ++i) {
         const auto& sample = ring.at(ring.first() + i);
         const auto& far_state = sample.far_world;
+        auto tiers = nlohmann::json::array();
+        for (std::size_t index = 0; index < far_state.tiers.size(); ++index) {
+            const auto& t = far_state.tiers[index];
+            tiers.push_back({{"tier", index + 1},
+                             {"wanted", t.wanted},
+                             {"settled", t.settled},
+                             {"covering", t.covering},
+                             {"building", t.building},
+                             {"stuck_building", t.stuck_building},
+                             {"oldest_building_age_frames", t.oldest_building_age_frames},
+                             {"water_known_dry_tiles", t.water_known_dry_tiles},
+                             {"water_wet_tiles", t.water_wet_tiles},
+                             {"request_rejected", t.request_rejected},
+                             {"budget_evicted", t.budget_evicted},
+                             {"dispatched", t.dispatched},
+                             {"completed", t.completed},
+                             {"uploaded", t.uploaded},
+                             {"rejected", t.rejected}});
+        }
         block["frames"].push_back(
             {{"frame", sample.frame},
              {"requested_mode", far_state.requested_mode},
@@ -216,6 +260,12 @@ inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
              {"target_serial", far_state.target_serial},
              {"manifest_fingerprint", std::to_string(far_state.manifest_fingerprint)},
              {"latest_target_ready", far_state.latest_target_ready},
+             {"captured", far_state.captured},
+             {"complete", far_state.complete},
+             {"advancement_occurred", far_state.advancement_occurred},
+             {"ladder_water_available", far_state.ladder_water_available},
+             {"frame_upload", {{"horizon_refused", far_state.horizon_refused}}},
+             {"tiers", std::move(tiers)},
              {"source_error", far_state.source_error},
              {"capture_error", far_state.capture_error},
              {"refresh_work", refresh_work_json(far_state.refresh_work)},

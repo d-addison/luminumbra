@@ -6,8 +6,10 @@
 #include "core/Log.h"
 #include "core/LogDispatcherSink.h"
 #include "core/SystemConfig.h"
+#include "luminumbra_client/app/FarBudgetMeasurement.h"
 #include "luminumbra_client/rendering/FarWorldHandoffDiagnostics.h"
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
+#include "luminumbra_common/persistence/SaveTransaction.h"
 #include "world/FarWorldCapturePlan.h"
 #include "world/WorldStreamingState.h"
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <latch>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -79,7 +82,7 @@ public:
 
 private:
     std::uint32_t next_ = 1, vao_ = 0, vertex_ = 0, index_ = 0;
-    std::array<std::int64_t, 64> sizes_{};
+    std::array<std::int64_t, 3 * kFarHandoffDiagnosticSlots + 1> sizes_{};
 };
 class FarWorldSessionController : public testing::Test {
 protected:
@@ -172,6 +175,11 @@ protected:
                 return;
         }
         FAIL() << "bounded admission did not finish";
+    }
+    void AdvanceAndCapture() {
+        ASSERT_TRUE(renderer.PrepareFrame(++frame, {}));
+        renderer.CaptureDiagnostic(
+            renderer.Selection(FarWorldPurpose::World), frame, {}, kFarPlaneMeters, true, 0, 0);
     }
     void FinishBuild() {
         // Drain the actual worker after dispatch, then consume its completion.
@@ -523,8 +531,17 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
         finite(actual.compilation.mesh.max_cells, expected.compilation.mesh.max_cells);
         finite(actual.compilation.mesh.max_sample_evaluations,
                expected.compilation.mesh.max_sample_evaluations);
-        finite(actual.compilation.mesh.max_vertices, expected.compilation.mesh.max_vertices);
-        finite(actual.compilation.mesh.max_indices, expected.compilation.mesh.max_indices);
+        const auto& mesh = actual.compilation.mesh;
+        if (tier < 3) {
+            EXPECT_GE(mesh.max_vertices, 358'959u);
+            EXPECT_GE(mesh.max_indices, 2'067'522u);
+            EXPECT_LE(mesh.max_vertices * sizeof(FarTileVertex) +
+                          mesh.max_indices * sizeof(std::uint32_t),
+                      actual.max_converted_bytes);
+        } else {
+            finite(mesh.max_vertices, expected.compilation.mesh.max_vertices);
+            finite(mesh.max_indices, expected.compilation.mesh.max_indices);
+        }
     }
     EXPECT_TRUE(std::isfinite(profile.rendering.spans.min_y));
     EXPECT_TRUE(std::isfinite(profile.rendering.spans.max_y));
@@ -594,14 +611,15 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
     for (std::size_t tier = 0; tier < retained.size(); ++tier)
         EXPECT_GT(limits.rendering.budgets.bytes[tier],
                   2 * retained[tier] + limits.rendering.build_headroom_bytes);
-    // A full capture samples hundreds of millions of values. Exercise a
-    // real fallback tile on every build and the entire set on demand.
+    // The near tiles at (-1, -3) exercise dense cave geometry and the
+    // combined terrain/water index bound. Keep one real tile from every
+    // tier in the short run and the entire reference set on demand.
     if (Core::ReadEnvironment("LUMINUMBRA_TEST_FULL_FAR_CAPTURE") != "1") {
-        const auto fallback = std::find_if(wanted.begin(), wanted.end(), [](const auto& key) {
-            return key.tier == kFarTierCount;
+        std::erase_if(wanted, [](const auto& key) {
+            return key.tier == kFarTierCount ? key.tx != -2 || key.tz != -2
+                                             : key.tx != -1 || key.tz != -3;
         });
-        ASSERT_NE(fallback, wanted.end());
-        wanted = {*fallback};
+        ASSERT_EQ(wanted.size(), kFarTierCount);
     }
     ASSERT_TRUE(controller.Request(wanted));
     bool used_warmup_slice = false;
@@ -625,8 +643,141 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
     EXPECT_EQ(selected.effective, FarWorldMode::Ladder)
         << FarWorldRefusalName(selected.refusal) << " phase " << int(controller.phase())
         << " wanted " << wanted.size() << " admission " << controller.work().admission_work;
-    EXPECT_EQ(selected.refusal, FarWorldRefusal::None);
+    ASSERT_EQ(selected.refusal, FarWorldRefusal::None);
+    // Drain the real builds, including every tier in the full preset run.
+    for (std::size_t pass = 0; pass <= wanted.size(); ++pass) {
+        ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+        const auto& snapshot = renderer.Diagnostic();
+        for (std::size_t tier = 0; tier < snapshot.tiers.size(); ++tier)
+            EXPECT_EQ(snapshot.tiers[tier].resident.request_rejected, 0u) << "T" << tier + 1;
+        if (controller.Pump(frame, /*benchmark_warmup=*/true) == Controller::Phase::Complete)
+            break;
+        if (!Client::Measurement::LadderBuildsPending(snapshot))
+            break;
+        jobs.shutdown();
+        jobs.startup(2);
+    }
+    EXPECT_EQ(controller.phase(), Controller::Phase::Complete);
+    EXPECT_TRUE(Client::Measurement::ProjectFarBudget(renderer.Diagnostic()).current_coverage);
+    EXPECT_TRUE(renderer.Diagnostic().latest_target_ready);
+    EXPECT_TRUE(FarWorldReportState(renderer.Diagnostic()).coverage_settled);
     controller.Cancel();
+}
+
+TEST_F(FarWorldSessionController, LiveNearBuildsHoldWarmupAcrossCancelledRefresh) {
+    using namespace Luminumbra::Client::Measurement;
+    const std::array<FarTileKey, 6> wanted{
+        {{1, 0, 0}, {1, 1, 0}, {2, 0, 0}, {2, 1, 0}, {4, 0, 0}, {5, 0, 0}}};
+    ASSERT_NO_FATAL_FAILURE(Admit(wanted));
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    jobs.shutdown();
+    jobs.startup(1);
+    // Hold the sole worker while advancing a complete measurement window.
+    // No elapsed time or race against the worker determines the observations.
+    std::latch entered{1}, release{1};
+    jobs.dispatch([&] {
+        entered.count_down();
+        release.wait();
+    });
+    entered.wait();
+    const auto& snapshot = renderer.Diagnostic();
+    AdvanceAndCapture();
+    EXPECT_EQ(snapshot.upload.tiers[1].dispatched, 2u);
+    AdvanceAndCapture();
+    EXPECT_EQ(snapshot.upload.tiers[0].dispatched, 2u);
+    controller.Cancel();
+    bool held = true;
+    for (unsigned step = 0; step < 240; ++step) {
+        AdvanceAndCapture();
+        held = held && LadderBuildsPending(snapshot) && !snapshot.latest_target_ready &&
+               snapshot.upload.dispatched == 0 && snapshot.upload.completed == 0;
+    }
+    release.count_down();
+    jobs.shutdown();
+    EXPECT_TRUE(held);
+    const auto diagnostic = FarWorldDiagnosticJson(snapshot);
+    for (const auto i : {0u, 1u}) {
+        EXPECT_EQ(snapshot.tiers[i].resident.building, 2u);
+        EXPECT_EQ(diagnostic.at("tiers").at(i).at("stuck_building"), 2);
+        EXPECT_EQ(diagnostic.at("tiers").at(i).at("oldest_building_age_frames"), 240u + i);
+    }
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    EXPECT_EQ(snapshot.upload.completed, 4u);
+    EXPECT_TRUE(LadderBuildsPending(snapshot)); // Two results still await upload.
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    EXPECT_FALSE(LadderBuildsPending(snapshot));
+    EXPECT_TRUE(snapshot.latest_target_ready);
+    EXPECT_TRUE(FarWorldReportState(snapshot).coverage_settled);
+    for (const auto i : {0u, 1u}) {
+        EXPECT_EQ(snapshot.tiers[i].stuck_building, 0u);
+        EXPECT_EQ(snapshot.tiers[i].oldest_building_age_frames, 0u);
+    }
+}
+
+TEST_F(FarWorldSessionController, InterruptedNearDispatchRecoversAfterRefreshCancellation) {
+    using namespace Luminumbra::Client::Measurement;
+    WorldStreamingState disk;
+    Persistence::SaveTransaction transaction(root, 0, {}, Save::member_digest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(Save{}.save_world(disk, root));
+    ASSERT_TRUE(Save::finalize_indexed_envelope(root, nullptr));
+    ASSERT_TRUE(transaction.commit(nullptr));
+    ASSERT_NO_FATAL_FAILURE(ConfigureSource());
+    const std::array<FarTileKey, 6> wanted{
+        {{1, 0, 0}, {2, 0, 0}, {3, 0, 0}, {3, 1, 0}, {4, 0, 0}, {5, 0, 0}}};
+    ASSERT_NO_FATAL_FAILURE(Admit(wanted));
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    ASSERT_EQ(renderer.LastFrame().dispatched, 2u);
+    jobs.shutdown();
+    jobs.startup(1);
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    ASSERT_EQ(renderer.LastFrame().tiers[2].dispatched, 2u);
+    // Drain through T3, then interrupt dispatch for the two near tiers.
+    // The queue returns completed handles without ever entering the worker.
+    jobs.shutdown();
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    const auto& snapshot = renderer.Diagnostic();
+    ASSERT_EQ(snapshot.serving_serial, snapshot.target_serial);
+    ASSERT_NE(snapshot.serving_serial, 0u);
+    ASSERT_FALSE(snapshot.latest_target_ready);
+    for (const auto i : {0u, 1u})
+        ASSERT_EQ(snapshot.tiers[i].resident.building, 1u);
+    // Model the first publication after the generation-zero cold observation.
+    FarBudgetMeasurement fills(4);
+    const auto record = [&](FarBudgetObservation observed) {
+        observed.render_frame = fills.frames().size() + 1;
+        return fills.record(observed, static_cast<double>(observed.render_frame), 1.0);
+    };
+    ASSERT_TRUE(record(FarBudgetObservation{.world_epoch = snapshot.world_epoch}));
+    ASSERT_TRUE(record(ProjectFarBudget(snapshot)));
+    EXPECT_EQ(fills.frames().back().kind, FarFillKind::EditBake);
+    EXPECT_FALSE(fills.frames().back().completed_ms);
+    controller.Cancel();
+    jobs.startup(1);
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    const auto retry = ProjectFarBudget(snapshot);
+    ASSERT_TRUE(record(retry));
+    for (const auto i : {0u, 1u}) {
+        EXPECT_EQ(retry.tiers[i].work.build_attempts, 1u);
+        EXPECT_EQ(retry.tiers[i].work.dispatched, 1u);
+        EXPECT_EQ(retry.tiers[i].observation.resident.request_rejected, 0u);
+    }
+    jobs.shutdown();
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    const auto final = ProjectFarBudget(snapshot);
+    ASSERT_TRUE(record(final));
+    EXPECT_TRUE(final.current_coverage);
+    EXPECT_EQ(fills.frames().back().kind, FarFillKind::EditBake);
+    EXPECT_EQ(fills.frames().back().completed_ms, 4.0);
+    for (const auto i : {0u, 1u}) {
+        EXPECT_EQ(final.tiers[i].work.completed, 1u);
+        EXPECT_EQ(final.tiers[i].work.uploaded, 1u);
+        EXPECT_EQ(final.tiers[i].observation.resident.building, 0u);
+        EXPECT_TRUE(final.tiers[i].current_coverage);
+    }
+    EXPECT_TRUE(snapshot.latest_target_ready);
+    EXPECT_TRUE(FarWorldReportState(snapshot).coverage_settled);
+    EXPECT_NE(snapshot.manifest_fingerprint, 0u);
 }
 
 TEST_F(FarWorldSessionController, SavedBindingBecomesEffectiveLadder) {

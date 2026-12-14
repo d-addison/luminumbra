@@ -151,6 +151,7 @@ void ProjectFarWorldSessionDiagnostic(const FarWorldHandoffDiagnosticSnapshot& i
     out.water_capability = FarWorldWaterCapability::ExplicitlyDry;
     // A Legacy fallback keeps the caller's totals; only Ladder submission comes from the handoff.
     const bool ladder = out.selection.effective == FarWorldMode::Ladder;
+    out.upload = out.advanced && ladder ? in.upload : FarVolumeFrameResult{};
     const bool submitted = ladder && out.selection.submit && in.frame == out.frame;
     if (ladder) {
         out.draws = submitted ? in.submission.draws : 0;
@@ -197,7 +198,8 @@ void ProjectFarWorldSessionDiagnostic(const FarWorldHandoffDiagnosticSnapshot& i
         tile.terrain_indices = value.target_terrain_indices;
         tile.water_indices = value.target_water_indices;
         manifest.Add(tile);
-        auto& counters = out.tiers[tier - 1].resident;
+        auto& summary = out.tiers[tier - 1];
+        auto& counters = summary.resident;
         ++counters.wanted;
         switch (tile.eligibility) {
             case FarVolumeEligibility::Wanted:
@@ -207,6 +209,9 @@ void ProjectFarWorldSessionDiagnostic(const FarWorldHandoffDiagnosticSnapshot& i
                 break;
             case FarVolumeEligibility::Building:
                 ++counters.building;
+                summary.stuck_building += value.building_age_frames >= kFarStuckBuildingFrames;
+                summary.oldest_building_age_frames =
+                    std::max(summary.oldest_building_age_frames, value.building_age_frames);
                 break;
             case FarVolumeEligibility::Ready:
                 ++counters.ready;
@@ -383,6 +388,8 @@ nlohmann::json FarWorldDiagnosticJson(const FarWorldDiagnosticSnapshot& s) {
                          {"wanted", v.wanted},
                          {"pending", v.pending},
                          {"building", v.building},
+                         {"stuck_building", t.stuck_building},
+                         {"oldest_building_age_frames", t.oldest_building_age_frames},
                          {"ready", v.ready},
                          {"settled", v.settled},
                          {"uploaded_pairs", v.uploaded_pairs},

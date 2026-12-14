@@ -5219,9 +5219,14 @@ int main(int argc, char* argv[]) {
         const auto& work = renderPipeline.get_last_mesh_upload_stats();
         const auto pending = work.terrain_uploads_deferred + work.water_uploads_deferred +
                              work.asset_uploads_deferred;
-        const bool waiting = wait.waiting(pending,
-                                          work.terrain_budget.adopted + work.water_budget.adopted +
-                                              work.asset_budget.adopted);
+        // The upload queues can drain while an admitted Ladder target still
+        // has CPU builds in flight. Keep pumping within the same warmup cap.
+        const bool waiting =
+            wait.waiting(pending,
+                         work.terrain_budget.adopted + work.water_budget.adopted +
+                             work.asset_budget.adopted) ||
+            (frame_budget == &warmup_upload_budget &&
+             Measurement::LadderBuildsPending(renderPipeline.far_world_diagnostic()));
         if (frame_budget && (!frame_budget->observe(!waiting) || wait.failed())) {
             LUMINUMBRA_CORE_ERROR("Benchmark upload wait refused during {}", phase);
             exit_code = 2;
@@ -8241,7 +8246,8 @@ int main(int argc, char* argv[]) {
             const bool record_warmup =
                 g_app.benchmark.warmupFrames < g_app.capture.render_benchmark_warmup &&
                 (g_app.benchmark.warmupFrames + 1 < g_app.capture.render_benchmark_warmup ||
-                 renderPipeline.render_uploads_settled());
+                 (renderPipeline.render_uploads_settled() &&
+                  !Measurement::LadderBuildsPending(renderPipeline.far_world_diagnostic())));
             const bool record_measured =
                 upload_warmup_complete &&
                 g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames;
@@ -8435,6 +8441,12 @@ int main(int argc, char* argv[]) {
                                         "benchmark_capture",
                                         g_app.capture.render_benchmark_path,
                                         &capture_upload_budget)) {
+                runtime_state_recorder.capture("render_benchmark_complete",
+                                               &jobSystem,
+                                               gameSession.get(),
+                                               &renderPipeline,
+                                               renderPipeline.far_world_render_frame(),
+                                               last_readiness_report);
                 const double n = static_cast<double>(std::max(1, rb_count));
                 const double np = static_cast<double>(std::max(1, rb_nv_count));
                 const double gpu_sum = rb_total / n;

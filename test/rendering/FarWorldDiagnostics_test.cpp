@@ -412,6 +412,48 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
     EXPECT_EQ(pending.content_identity, 42u);
 }
 
+TEST(FarWorldDiagnostics, SessionBenchmarkProjectsSameFrameWorkAndReadiness) {
+    using namespace Luminumbra::Client::Measurement;
+    auto input = std::make_unique<FarWorldHandoffDiagnosticSnapshot>();
+    auto output = std::make_unique<FarWorldDiagnosticSnapshot>();
+    FillSessionManifest(*input);
+    input->upload.tiers.back().dispatched = 2;
+    input->upload.tiers.back().completed = 1;
+    input->upload.tiers.back().rejected = 1;
+    input->upload.horizon_refused = true;
+    input->tiles[0].observation.target_water_known_dry = false;
+    ProjectSessionManifest(*input, *output);
+    const auto observed = ProjectFarBudget(*output);
+    EXPECT_EQ(observed.tiers.back().work.dispatched, 2u);
+    EXPECT_EQ(observed.tiers.back().work.completed, 1u);
+    EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
+    SampleRing ring(1);
+    capture_far_world_authority(ring.append(input->frame).far_world, *output, false);
+    nlohmann::json report;
+    add_far_world_reporting(report, ring);
+    const auto& row = report.at("far_world").at("frames").at(0);
+    EXPECT_EQ(row.at("captured"), true);
+    EXPECT_EQ(row.at("complete"), true);
+    EXPECT_EQ(row.at("advancement_occurred"), true);
+    EXPECT_EQ(row.at("ladder_water_available"), true);
+    EXPECT_EQ(row.at("frame_upload").at("horizon_refused"), true);
+    const auto& tier = row.at("tiers").at(4);
+    EXPECT_EQ(tier.at("water_known_dry_tiles"), 1);
+    EXPECT_EQ(tier.at("water_wet_tiles"), 1);
+    EXPECT_EQ(tier.at("request_rejected"), 0);
+    EXPECT_EQ(tier.at("budget_evicted"), 0);
+    EXPECT_EQ(tier.at("dispatched"), 2);
+    EXPECT_EQ(tier.at("completed"), 1);
+    EXPECT_EQ(tier.at("rejected"), 1);
+    EXPECT_EQ(tier.at("stuck_building"), 0);
+    EXPECT_EQ(tier.at("oldest_building_age_frames"), 0);
+    ++output->frame;
+    ProjectFarWorldSessionDiagnostic(*input, output->numeric, *output);
+    EXPECT_FALSE(output->advanced);
+    EXPECT_EQ(output->upload.tiers.back().dispatched, 0u);
+    EXPECT_FALSE(output->upload.horizon_refused);
+}
+
 TEST(FarWorldDiagnostics, SessionManifestIdentityIsOrderIndependent) {
     auto input = std::make_unique<FarWorldHandoffDiagnosticSnapshot>();
     auto output = std::make_unique<FarWorldDiagnosticSnapshot>();

@@ -186,6 +186,28 @@ horizon refusal, incomplete water coverage or draw refusal. Tile and tier wanted
 counts must agree. This reports current far coverage, without
 certifying the independent station expected-set or 90-second qualification gate.
 
+Once a session has admitted a Ladder target, the last benchmark warmup
+frame also waits for its outstanding builds and uploads. These extra renders
+use the existing upload wait allowance and stay in `cold_or_settling`.
+The fill deadline still starts at the original observation boundary. A change
+in committed generation starts an `edit_bake` observation, including the first
+publication after a frame with generation zero. The label records the change
+and has no effect on worker lifetime.
+
+Each measured row includes `captured`, `complete`, `advancement_occurred`,
+`ladder_water_available`, `frame_upload.horizon_refused` and five `tiers`.
+The tier summaries include water, rejection and eviction counts. Work counts
+are per-frame deltas. A session tile starts with age zero on dispatch.
+`oldest_building_age_frames` counts subsequent handoff advances and
+`stuck_building` counts builds at least 240 advances old. This diagnostic
+threshold never cancels a worker. Validation checks the actual measured
+window length. It refuses an effective Ladder run if a tier has builds in
+flight on every frame without an upload, a gain in settled or covering tiles,
+or a frame with more completions than rejections. This excludes repeated
+dispatch refusals and counts progress between the first and last frames.
+The benchmark writes a final snapshot with tile details to
+`last-known-runtime.json` at `render_benchmark_complete`.
+
 Each row's `settings` records resolved `gns_compiled` (standalone
 GameNetworkingSockets build availability, including both enabled and disabled
 builds), `water_cells_per_side` (actual water solver resolution), `active_regions`

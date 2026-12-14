@@ -57,6 +57,7 @@ struct FarHandoffTileObservation {
     World::FarTileStatus serving_coverage, target_coverage;
     World::FarVolumeRequest serving_built, target_built;
     FarVolumeEligibility target_eligibility = FarVolumeEligibility::Wanted;
+    std::uint64_t building_age_frames = 0;
     std::optional<FarVolumeBuildStatus> target_build_failure;
     std::optional<FarVolumeUploadError> target_upload_failure;
     std::uint64_t ready_cpu_bytes = 0, ready_upload_bytes = 0;
@@ -178,6 +179,7 @@ private:
         std::optional<FarVolumeWantedRequest> history;
         World::FarVolumeRequest resolved, history_span;
         FarVolumeEligibility eligibility = FarVolumeEligibility::Wanted;
+        std::uint64_t building_age_frames = 0;
         std::optional<FarVolumeBuildStatus> build_failure;
         std::optional<FarVolumeUploadError> upload_failure;
         std::optional<FarVolumeQueueCompletion> completion;

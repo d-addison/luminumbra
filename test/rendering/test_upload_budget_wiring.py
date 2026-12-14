@@ -2280,6 +2280,17 @@ class UploadBudgetWiring(unittest.TestCase):
         presentation = body(self.header, "void SetPresentedLadderWaterUpload(")
         self.assertIn("SetLadderWaterUpload(upload, mesh_version, enabled)", presentation)
 
+    def test_benchmark_warmup_includes_admitted_ladder_builds(self):
+        wait = compact(body(self.main, "const auto wait_for_uploads ="))
+        self.assertIn("frame_budget == &warmup_upload_budget &&", wait)
+        self.assertIn("Measurement::LadderBuildsPending(renderPipeline.far_world_diagnostic())", wait)
+        self.assertLess(wait.index("LadderBuildsPending"), wait.index("frame_budget->observe(!waiting)"))
+
+    def test_completed_render_benchmark_updates_last_known_runtime(self):
+        capture = compact(body(self.main, "else if (wait_for_uploads(capture_upload_wait,"))
+        self.assertIn('runtime_state_recorder.capture("render_benchmark_complete", &jobSystem, '
+                      'gameSession.get(), &renderPipeline,', capture)
+
     def test_settled_capture_and_per_frame_telemetry_are_both_wired(self):
         settled = body(self.header, "bool render_uploads_settled() const")
         self.assertIn("terrain_uploads_deferred == 0", settled)

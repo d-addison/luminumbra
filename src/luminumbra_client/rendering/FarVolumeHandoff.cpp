@@ -1227,6 +1227,9 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             // Within-tier ordering priority; nearest distance when the camera is stationary.
             entry.distance = World::FarTilePriorityDistance(
                 entry.target->wanted.identity.key, x, z, limits.motion);
+            if (entry.eligibility == FarVolumeEligibility::Building &&
+                entry.building_age_frames < std::numeric_limits<std::uint64_t>::max())
+                ++entry.building_age_frames;
             if ((entry.eligibility == FarVolumeEligibility::Building ||
                  entry.eligibility == FarVolumeEligibility::Pending) &&
                 held < tier->completion_slots) {
@@ -1242,10 +1245,23 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
                         entry.completion.emplace(std::move(*completion));
                         entry.eligibility = FarVolumeEligibility::Ready;
                         ++held;
+                    } else if (completion->status() == FarVolumeBuildStatus::DispatchRejected ||
+                               completion->status() == FarVolumeBuildStatus::Cancelled) {
+                        // No build result was produced. The admitted request remains
+                        // valid and competes for the normal frame allowance below.
+                        ++result.rejected;
+                        ++result.tiers[request.identity.key.tier - 1].rejected;
+                        entry.eligibility = FarVolumeEligibility::Wanted;
                     } else {
                         entry.build_failure = completion->status();
                         Reject(entry, result);
                     }
+                } else if (entry.eligibility == FarVolumeEligibility::Building &&
+                           !tier->queue.WorkerRunning(request.identity.key)) {
+                    // Reaping a cancelled or stale slot may discard it without a
+                    // completion. Forget its descriptor so Submit can queue it anew.
+                    tier->queue.Forget(request.identity.key);
+                    entry.eligibility = FarVolumeEligibility::Wanted;
                 }
             }
         }
@@ -1363,6 +1379,7 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             const auto dispatched = tier.queue.Pump(1, key, held);
             result.dispatched += dispatched;
             result.tiers[n - 1].dispatched += dispatched;
+            entry.building_age_frames = 0;
             entry.eligibility =
                 dispatched ? FarVolumeEligibility::Building : FarVolumeEligibility::Pending;
         }
@@ -1474,6 +1491,8 @@ FarHandoffTileObservation FarVolumeHandoff::ObserveEntry(const Entry& entry) con
     if (result.target)
         result.target->water.reset();
     result.target_eligibility = entry.eligibility;
+    if (entry.eligibility == FarVolumeEligibility::Building)
+        result.building_age_frames = entry.building_age_frames;
     result.target_build_failure = entry.build_failure;
     result.target_upload_failure = entry.upload_failure;
     for (const auto view : {FarHandoffCoverageView::Serving, FarHandoffCoverageView::Target}) {
