@@ -1,7 +1,7 @@
 # Atlas world content issues
 
 These are the filed issues for the [world content plan](world-content-layers.md),
-in that plan's delivery order. Item 1 has a reference implementation in this
+in that plan's delivery order. The first issue has a reference implementation in this
 change. All other work is proposed.
 
 ## 1. Validate Atlas palette and scatter bindings against a versioned kit (#2245)
