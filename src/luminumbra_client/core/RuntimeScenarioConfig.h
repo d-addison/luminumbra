@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace Luminumbra::Systems {
 struct WeatherSchedule;
@@ -107,7 +108,20 @@ Rendering::TemporalSequenceStep DriveTemporalAuditTicks(Rendering::TemporalAudit
 // Dependency-free header so the scaling math is unit-testable without GL.
 // (Included here so every gate in RuntimeScenarioHarness.cpp sees the helpers.)
 
+struct RuntimeTimingModes {
+    bool render_benchmark = false;
+    bool runtime_boot = false;
+    bool gpu_pass_timing = false;
+    bool profile_fly = false;
+    bool frame_csv = false;
+    bool frame_attribution = false;
+};
+
 struct RuntimeScenarioConfig {
+    bool allow_software_renderer = false;
+    // Empty for gameplay, visual-only captures and explicitly opted-in diagnostics.
+    [[nodiscard]] std::string_view software_renderer_refusal(RuntimeTimingModes modes) const;
+
     std::optional<RuntimeTemporalAudit> temporal_audit;
     // Written by the scenario runner before rendering. Simulation uses only the
     // sequence driver above; held readiness renders always supply zero here.

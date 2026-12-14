@@ -168,6 +168,27 @@ TEST(PerfLeverTiming, StartsOneFreshWorldAndRefusesCompetingDrivers) {
     }
 }
 
+TEST(RuntimeSurfaceOptionsTest, SoftwareRendererRefusesOnlyTimingModesUnlessExplicitlyAllowed) {
+    const auto play = Parse({"client"});
+    EXPECT_TRUE(play.software_renderer_refusal({}).empty());
+    EXPECT_EQ(play.software_renderer_refusal({.render_benchmark = true}), "--render-benchmark");
+    EXPECT_EQ(play.software_renderer_refusal({.runtime_boot = true}), "--runtime-boot-metrics");
+    EXPECT_EQ(play.software_renderer_refusal({.gpu_pass_timing = true}), "--gpu-pass-timing");
+    EXPECT_EQ(play.software_renderer_refusal({.profile_fly = true}), "--profile-fly");
+    EXPECT_EQ(play.software_renderer_refusal({.frame_csv = true}), "--frame-attribution-csv");
+    EXPECT_EQ(play.software_renderer_refusal({.frame_attribution = true}), "--frame-attribution");
+    const auto visual = Parse({"client", "--scenario", "water_visual_smoke", "--timed-run", "30"});
+    EXPECT_TRUE(visual.software_renderer_refusal({}).empty());
+    for (const auto* scenario : {"perf_lever_timing", "foliage_visual_smoke"}) {
+        const auto timing = Parse({"client", "--scenario", scenario});
+        EXPECT_EQ(timing.software_renderer_refusal({}), scenario);
+        const auto diagnostic =
+            Parse({"client", "--scenario", scenario, "--allow-software-renderer"});
+        EXPECT_TRUE(diagnostic.software_renderer_refusal({}).empty());
+        EXPECT_TRUE(diagnostic.software_renderer_refusal({.render_benchmark = true}).empty());
+    }
+}
+
 TEST(RuntimeSurfaceOptionsTest, StrictFloatOperandsDistinguishAbsentValidAndInvalid) {
     using Luminumbra::Client::ScenarioHarness::ParseCommandLineFloatOption;
     struct ValidCase {

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../../../include/luminumbra/core/Types.h"
 #include "../Mesh.h"
+#include "luminumbra/core/Types.h"
 #include "luminumbra_common/world/Chunk.h"
 #include <cstddef>
 #include <deque>
