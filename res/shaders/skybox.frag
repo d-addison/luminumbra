@@ -16,6 +16,7 @@ uniform float u_skyDayFactor = 1.0;
 // Eye adaptation of diffuse night/twilight radiance, independent of the solar
 // LUT exposure and the star/disc emitters. Bound by the CPU lunar/twilight model.
 uniform float u_nightSkyGain = 1.0;
+uniform float u_moonSkyLight = 0.0;
 uniform float u_time;
 uniform float u_atmosDensity = 1.0;
 uniform float u_cloudCoverage = 0.5;
@@ -631,7 +632,14 @@ vec3 nightSkyFloor(vec3 viewDir) {
     const vec3 nightHorizon = vec3(0.010, 0.020, 0.050);
     const vec3 nightZenith = vec3(0.004, 0.009, 0.028);
     vec3 base = mix(nightHorizon, nightZenith, smoothstep(-0.35, 0.6, viewDir.y));
-    return base * u_nightSkyGain;
+    // Diffuse moonlight through the lower atmosphere. Extinction at grazing
+    // angles leaves the horizon floor intact, then the scattering column thins
+    // toward the zenith. Keep this azimuth-independent so a low moon cannot
+    // light up one side of the horizon. Twilight replaces it as the sun rises.
+    float scattering = smoothstep(0.012, 0.065, viewDir.y)
+                     * (1.0 - smoothstep(0.12, 0.45, viewDir.y));
+    vec3 moonlight = vec3(0.048, 0.0624, 0.1104) * u_moonSkyLight;
+    return base * u_nightSkyGain + moonlight * scattering * (1.0 - u_skyTwilight);
 }
 
 // Preserve the input luminance, then reduce chroma along its constant-luminance

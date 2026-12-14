@@ -150,6 +150,12 @@ public:
         return true;
     }
 
+    // Replay an admitted snapshot through the same render-thread apply path.
+    void Restore(const luminumbra::core::GraphicsSettings& saved) {
+        m_pending = saved;
+        m_status = "Restoring graphics";
+        m_apply_error.clear();
+    }
     const std::optional<luminumbra::core::GraphicsSettings>& Pending() const {
         return m_pending;
     }

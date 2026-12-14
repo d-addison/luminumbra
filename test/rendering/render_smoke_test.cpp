@@ -10,6 +10,7 @@
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/core/RuntimeScenarioHarness.h"
 #include "luminumbra_client/core/ScenarioRunner.h"
+#include "luminumbra_client/core/TimelapseVista.h"
 #include "luminumbra_client/core/scenarios/ScenarioCommon.h"
 #include "luminumbra_client/rendering/AsyncReadbackRing.h"
 #include "luminumbra_client/rendering/BenchmarkGpuQueries.h"
@@ -33,6 +34,7 @@
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
 #include "luminumbra_client/rendering/SkyAtmosphereLut.h"
+#include "luminumbra_client/rendering/SkyBandMetrics.h"
 #include "luminumbra_client/rendering/SkyDeckMetrics.h"
 #include "luminumbra_client/rendering/SkyTwilightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
@@ -4462,6 +4464,8 @@ TEST(RenderSmokeTest, LowFullMoonLeavesNoHorizonGlowAfterAstronomicalDusk) {
             SetSkyHorizonSun(program, sun);
             // The sun sits at azimuth 0 (+X); the full moon is at azimuth pi.
             const float moon = glm::radians(-sun);
+            glUniform1f(glGetUniformLocation(program, "u_moonSkyLight"),
+                        Luminumbra::Rendering::MoonAdaptation(1.0f, std::sin(moon)));
             glUniform3f(glGetUniformLocation(program, "u_moonDirection"),
                         -std::cos(moon),
                         std::sin(moon),
@@ -14616,6 +14620,7 @@ struct ControlledSkyCapture {
     Camera camera;
     Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
     WeatherRenderState weather;
+    float moon_illumination = 1.0f;
     std::size_t draws = 0;
     GLuint framebuffer = 0, target = 0, bright_lut = 0;
 
@@ -14674,6 +14679,7 @@ struct ControlledSkyCapture {
         ctx.sun.intensity = sun.sunIntensity;
         ctx.sky_day_factor = sun.skyDomeDayFactor;
         ctx.moon_direction = -sun.direction;
+        ctx.moon_illumination = moon_illumination;
         ctx.sky_lut_ready = use_lut;
         ctx.sky_view_lut.id = bright ? bright_lut : atmosphere.sky_view_texture();
         ctx.transmittance_lut.id = atmosphere.transmittance_texture();
@@ -14822,6 +14828,60 @@ TEST(RenderSmokeTest, SkyControlledNoonDuskNightAndBrightCloudsRetainOrdering) {
                 EXPECT_GE(stats[1].sky_warm_half_r_b_ratio, stats[0].sky_warm_half_r_b_ratio + .05);
             }
         }
+    }
+}
+
+TEST(RenderSmokeTest, MoonlitGroveLiftsOpenSkyAndPreservesTheHorizon) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    ControlledSkyCapture capture;
+    capture.Init(true);
+    ASSERT_FALSE(HasFatalFailure());
+    const auto grove = Luminumbra::TimelapseVista::GroveFraming(glm::vec3(0));
+    const auto forward = glm::normalize(grove.target - grove.position);
+    capture.camera.Yaw = glm::degrees(std::atan2(forward.z, forward.x));
+    capture.camera.Pitch = glm::degrees(std::asin(forward.y));
+    capture.camera.Zoom = 45.f;
+    capture.camera.updateCameraVectors();
+    constexpr int width = ControlledSkyCapture::width, height = ControlledSkyCapture::height;
+    const double horizon =
+        HorizonRowFromTop(height, glm::radians(capture.camera.Zoom), std::asin(forward.y));
+    const int rows = static_cast<int>(horizon);
+    ASSERT_GT(rows, 0);
+    ASSERT_LT(rows, height);
+    const auto seam = static_cast<std::size_t>((height - rows) * width * 3);
+    const auto skyMean = [seam, rows](const std::vector<unsigned char>& pixels) {
+        double sum = 0;
+        for (auto i = seam; i < pixels.size(); i += 3) {
+            sum += .2126 * pixels[i] + .7152 * pixels[i + 1] + .0722 * pixels[i + 2];
+        }
+        return sum / (rows * width);
+    };
+    // First and last astronomical-night samples, plus midnight. The moon and
+    // its aureole lie outside the field of view, isolating diffuse moonlight.
+    for (const float time : {30.f / 96.f, .5f, 66.f / 96.f}) {
+        SCOPED_TRACE(time);
+        capture.moon_illumination = 0;
+        const auto dark = capture.Draw(time, -kSeasonalTiltAmplitude, 0);
+        capture.moon_illumination = 1;
+        const auto lit = capture.Draw(time, -kSeasonalTiltAmplitude, 0);
+        ASSERT_EQ(dark.size(), ControlledSkyCapture::channels);
+        ASSERT_EQ(lit.size(), dark.size());
+        EXPECT_LT(skyMean(dark), 30);
+        // This view is roughly 20% sky. At 28 luma over the land, 63 over
+        // open sky supplies the remaining light for a 35-luma frame.
+        const double sky = skyMean(lit);
+        EXPECT_GE(sky, 63);
+        EXPECT_LE(sky, 75);
+        // The readback is bottom-up. Include the last sky row and all lower rows.
+        EXPECT_TRUE(std::equal(lit.data(), lit.data() + seam + width * 3, dark.data()));
+        const auto glow = MeasureHorizonGlow(lit, width, height, horizon);
+        ASSERT_TRUE(glow.judged);
+        EXPECT_LE(glow.excess_luma, kHorizonGlowMaxExcessLuma);
+        const auto band = MeasureHorizonRowStep(lit, width, height, horizon);
+        ASSERT_TRUE(band.judged);
+        EXPECT_LE(band.worst_step_excess, kHorizonRowStepMaxExcess);
+        EXPECT_LE(band.bright_band_excess, kHorizonBrightBandMaxExcess);
     }
 }
 
