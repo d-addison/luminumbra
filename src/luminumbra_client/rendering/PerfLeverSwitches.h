@@ -17,6 +17,16 @@ enum class PerfLever : std::size_t {
     FarUnmappedGeometry,
     FarCommandReuse,
     FarWaitPrune,
+    FarCopyWait,
+    FarFlatRecords,
+    FarPoolSplit,
+    FarVisibility,
+    ShadowReuse,
+    LadderSkySkip,
+    CloudReuse,
+    SsaoFastFilter,
+    GpuTimerPoll,
+
     Count
 };
 
@@ -32,7 +42,16 @@ public:
                 "far_uniform_draws",
                 "far_unmapped_geometry",
                 "far_command_reuse",
-                "far_wait_prune"};
+                "far_wait_prune",
+                "far_copy_wait",
+                "far_flat_records",
+                "far_pool_split",
+                "far_visibility",
+                "shadow_reuse",
+                "ladder_sky_skip",
+                "cloud_reuse",
+                "ssao_fast_filter",
+                "gpu_timer_poll"};
     }
 
     bool Enabled(PerfLever lever) const {

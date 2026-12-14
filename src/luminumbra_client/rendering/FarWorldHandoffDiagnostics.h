@@ -18,6 +18,8 @@ struct FarHandoffDrawDiagnostic {
     FarWorldArrival arrival;
     std::array<World::FarBuildIdentity, 4> child_identities{};
     bool submitted = false;
+    std::size_t indices = 0;
+    std::uint64_t water_indices = 0;
 };
 struct FarWorldHandoffDiagnosticSnapshot {
     FarHandoffState state;

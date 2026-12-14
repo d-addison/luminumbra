@@ -5,6 +5,7 @@
 #include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
+#include "luminumbra_client/app/RenderMeasurement.h"
 #include "luminumbra_client/app/RuntimeStateRecorder.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
@@ -20,6 +21,7 @@
 #include "luminumbra_client/rendering/EnvironmentBrdfLut.gen.h"
 #include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/FarLodSystem.h"
+#include "luminumbra_client/rendering/FarTileVisibility.h"
 #include "luminumbra_client/rendering/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/FarVolumeTilePool.h"
 #include "luminumbra_client/rendering/FarWorldDepthBias.h"
@@ -8337,6 +8339,105 @@ void ExpectRestoredRecordRange(GLint record_buffer, GLint64 start) {
 }
 } // namespace
 
+TEST(RenderSmokeTest, FarVisibilitySurfaceFlight) {
+    using namespace Luminumbra;
+    std::ifstream file(SourceRoot() / "tools/perf/fixtures/surface-flight.traversal");
+    const auto path = Client::Measurement::Traversal::read(file);
+    std::uint64_t before = 0, after = 0;
+    std::vector<World::FarTileKey> wanted;
+    for (int tick = 1; tick <= path.expectedTicks; ++tick) {
+        const auto pose = path.sample(tick);
+        Camera camera({static_cast<float>(pose.position[0]),
+                       static_cast<float>(pose.position[1]),
+                       static_cast<float>(pose.position[2])},
+                      {0, 1, 0},
+                      static_cast<float>(pose.yaw),
+                      static_cast<float>(pose.pitch));
+        camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+        const FarTileVisibility view{ReversedZPerspective(glm::radians(camera.Zoom),
+                                                          3840.0f / 1600.0f,
+                                                          camera.GetNearPlane(),
+                                                          camera.GetFarPlane()),
+                                     glm::mat3(camera.GetViewMatrix())};
+        ASSERT_EQ(World::ComputeFarWantedSet(camera.Position.x, camera.Position.z, wanted),
+                  World::FarWantedError::None);
+        for (const auto& key : wanted) {
+            // Deterministic 128 by 128 quad sheet per resident key. This is
+            // submission work, independent of worker completion or host saves.
+            FarWorldDrawCommand draw;
+            const float edge = static_cast<float>(World::FarTileEdgeMeters(key.tier));
+            draw.tile_edge_meters = edge;
+            draw.index_count = 128 * 128 * 6;
+            draw.relative_origin = {static_cast<float>(key.tx) * edge - camera.Position.x,
+                                    -camera.Position.y,
+                                    static_cast<float>(key.tz) * edge - camera.Position.z};
+            before += static_cast<std::uint64_t>(draw.index_count);
+            if (!view.Culled(draw, FarVolumeRenderBounds{{0, 0, 0}, {edge, 0, edge}}))
+                after += static_cast<std::uint64_t>(draw.index_count);
+        }
+    }
+    EXPECT_GT(after, 0u);
+    EXPECT_LT(after, before);
+    RecordProperty("indices_before", std::to_string(before));
+    RecordProperty("indices_after", std::to_string(after));
+}
+
+TEST(RenderSmokeTest, FarVisibilityRequiresStrictChildAndFrustumProof) {
+    FarTileVisibility view{ReversedZPerspective(glm::radians(60.0f), 1, .1f, 16384), glm::mat3(1)};
+    FarWorldDrawCommand draw;
+    draw.tile_edge_meters = 1024;
+    draw.relative_origin = {-50, -20, -500};
+    const FarVolumeRenderBounds box{{10, 10, 10}, {90, 30, 90}};
+    EXPECT_FALSE(view.Culled(draw, box));
+    draw.arrival_eligible = true;
+    draw.child_local_y_spans.fill({0, 40});
+    EXPECT_TRUE(view.Culled(draw, box));
+    EXPECT_FALSE(view.Culled(draw, std::nullopt));
+    draw.child_local_y_spans[3][1] = 29;
+    EXPECT_FALSE(view.Culled(draw, box));
+    draw.relative_origin[2] = -20;
+    EXPECT_FALSE(view.Culled(draw, box));
+    draw.relative_origin[2] = 400;
+    EXPECT_TRUE(view.Culled(draw, box));
+    view.roots.Include({80, 0, 80});
+    EXPECT_FALSE(view.Culled(draw, box));
+}
+
+TEST(RenderSmokeTest, FarIndexCapacityGrowsWithinOriginalStore) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    for (const bool split : {false, true}) {
+        const auto switches = PerfLeverSwitches::Parse(split ? "" : "far_pool_split");
+        ASSERT_TRUE(switches.Error().empty());
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+        FarVolumeGlDriver driver;
+        const auto mesh = TilePoolMeshes().front();
+        auto owner = UploadFarVolumeGpu(mesh, driver);
+        auto* tile = dynamic_cast<FarVolumeGlAllocation*>(owner.get());
+        ASSERT_TRUE(tile && tile->pooled());
+        ASSERT_TRUE(driver.BeginFarDrawRecords());
+        std::uint32_t index = 0;
+        ASSERT_TRUE(driver.AppendFarDrawRecord(tile->pool_slot(), {}, tile->index_count(), index));
+        ASSERT_TRUE(driver.UploadFarDrawRecords());
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        ASSERT_TRUE(driver.BindFarDrawRecordPass());
+        GLint total = 0;
+        for (GLuint binding : {5u, 6u}) {
+            GLint buffer = 0, bytes = 0;
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
+            glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_SIZE, &bytes);
+            total += bytes;
+            if (binding == 6) {
+                EXPECT_EQ(bytes, (split ? 56 : 32) * 1024 * 1024);
+            }
+        }
+        EXPECT_LE(total, 96 * 1024 * 1024);
+        driver.UnbindLiveOwnership();
+        EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    }
+}
+
 TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     HiddenGlContext context;
     if (!context.ready()) {
@@ -10807,7 +10908,23 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
     constexpr int size = 32;
     RenderResourceRegistry resources;
     GBufferPass pass;
-    pass.init_geometry_shader(SourceRoot());
+    {
+        const auto selected = PerfLeverSwitches::Parse("far_uniform_draws");
+        const PerfLeverProbe::Queries queries{};
+        PerfLeverProbe variant(selected, queries, [](std::uint32_t) {});
+        pass.init_geometry_shader(SourceRoot());
+        const auto* ladder = pass.geometry_shader(FarWorldMode::Ladder).get();
+        ASSERT_NE(ladder, nullptr);
+        ASSERT_TRUE(ladder->IsValid()) << ladder->Diagnostic();
+        const GLuint block =
+            glGetProgramResourceIndex(ladder->Id(), GL_SHADER_STORAGE_BLOCK, "FarWorldDrawRecords");
+        ASSERT_NE(block, GL_INVALID_INDEX);
+        constexpr GLenum property = GL_REFERENCED_BY_FRAGMENT_SHADER;
+        GLint referenced = -1;
+        glGetProgramResourceiv(
+            ladder->Id(), GL_SHADER_STORAGE_BLOCK, block, 1, &property, 1, nullptr, &referenced);
+        EXPECT_EQ(referenced, GL_FALSE);
+    }
     pass.init_instanced_static_mesh(SourceRoot());
     pass.init_skinned_mesh(SourceRoot());
     pass.init_gbuffer(resources, size, size);
@@ -10832,7 +10949,11 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
     };
     glViewport(0, 0, size, size);
     glDisable(GL_CULL_FACE);
-    const auto render = [&](bool direct, bool mdi) {
+    const auto render = [&](bool direct,
+                            bool mdi,
+                            bool culled = false,
+                            const char* metric = nullptr) {
+        const unsigned expected = culled ? 1u : 2u;
         input.submit_ladder = [&](const FarWorldPrepareDraw& prepare) {
             const std::array<double, 3> eye{256, 256, 512};
             // A custom tile callback must retain immediate uniform submission.
@@ -10842,16 +10963,35 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
                     return prepare(command);
                 });
             const auto submitted = renderer.Submit(eye, prepare);
-            EXPECT_EQ(submitted.mdi_commands, pooled && mdi ? 2u : 0u);
+            EXPECT_EQ(submitted.mdi_commands, pooled && mdi ? expected : 0u);
             EXPECT_EQ(submitted.mdi_indices, pooled && mdi ? submitted.indices : 0u);
             return submitted;
         };
         FarIndirectProbe probe;
         const auto stats = pass.execute(ctx, entities, input);
-        EXPECT_EQ(stats.far_region_draws, 2u);
+        EXPECT_EQ(stats.far_region_draws, expected);
         EXPECT_GT(stats.far_water_indices, 0u);
         EXPECT_EQ(probe.calls, pooled && !direct && mdi ? 1 : 0);
-        EXPECT_EQ(probe.commands, pooled && !direct && mdi ? 2 : 0);
+        EXPECT_EQ(probe.commands, pooled && !direct && mdi ? static_cast<int>(expected) : 0);
+        // Observation only, never a timing gate. Repeat the same warmed G-buffer
+        // draw on the same pair of allocations. The process switch chooses
+        // coherent or unmapped storage when the fixture uploads its tiles.
+        if (metric && pooled && std::is_same_v<Renderer, FarWorldHandoffRenderer>) {
+            std::array<GLuint, 5> queries{};
+            glGenQueries(static_cast<GLsizei>(queries.size()), queries.data());
+            for (auto query : queries) {
+                glBeginQuery(GL_TIME_ELAPSED, query);
+                const auto repeated = pass.execute(ctx, entities, input);
+                glEndQuery(GL_TIME_ELAPSED);
+                EXPECT_EQ(repeated.far_region_draws, expected);
+            }
+            std::array<GLuint64, 5> elapsed{};
+            for (std::size_t i = 0; i < queries.size(); ++i)
+                glGetQueryObjectui64v(queries[i], GL_QUERY_RESULT, &elapsed[i]);
+            glDeleteQueries(static_cast<GLsizei>(queries.size()), queries.data());
+            std::sort(elapsed.begin(), elapsed.end());
+            ::testing::Test::RecordProperty(metric, std::to_string(elapsed[elapsed.size() / 2]));
+        }
         ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
         glBindFramebuffer(GL_READ_FRAMEBUFFER, pass.gbuffer().fbo_id);
         constexpr std::size_t pixels = size * size;
@@ -10894,8 +11034,26 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
-    const auto actual = render(false, true);
+    const auto actual = render(false, true, false, "mdi_flat_ns");
     EXPECT_EQ(std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)), 0);
+    if constexpr (std::is_same_v<Renderer, FarWorldHandoffRenderer>) {
+        // The second terrain/water pair is wholly behind this view.
+        input.session_visibility = true;
+        const auto visible = render(false, true, true);
+        EXPECT_EQ(std::memcmp(reference.data(), visible.data(), reference.size() * sizeof(float)),
+                  0);
+        input.session_visibility = false;
+    }
+    // Keep a separate shader link for the original fragment record lookup.
+    const auto legacy = PerfLeverSwitches::Parse("far_uniform_draws,far_flat_records");
+    PerfLeverProbe old_records(legacy, ids, [](std::uint32_t) {});
+    pass.init_geometry_shader(SourceRoot());
+    const auto original = render(false, true, false, "mdi_reference_ns");
+    EXPECT_EQ(std::memcmp(reference.data(), original.data(), reference.size() * sizeof(float)), 0);
+    const auto defaults = PerfLeverSwitches::Parse("");
+    PerfLeverProbe uniform(defaults, ids, [](std::uint32_t) {});
+    const auto baseline = render(false, false, false, "uniform_ns");
+    EXPECT_EQ(std::memcmp(reference.data(), baseline.data(), reference.size() * sizeof(float)), 0);
     pass.destroy_instanced_static_mesh();
     pass.destroy_skinned_mesh();
     pass.destroy_gbuffer(resources);

@@ -1,6 +1,7 @@
 #include "LightingPass.h"
 #include "../FarWorldReplay.h"
 #include "../IndexedUniformNames.h"
+#include "../PerfLeverEnvironment.h"
 #include "../RenderingDefaults.h"
 #include "DebugViewPass.h"
 #include "core/Profiler.h"
@@ -445,8 +446,14 @@ void LightingPass::execute(const RenderContext& ctx,
                            !ctx.frozen_replay;
     const bool prepared = requested && prepare_contributions(ctx);
     Shader* lighting_shader = m_lighting_shader.get();
-    const bool skip_sky = skybox_follows && !ctx.far_world_ladder && !ctx.static_studio &&
-                          !requested && ctx.gbuffer_fbo.id != 0 && m_lighting_fbo.fbo_id != 0;
+    // The ladder reconstructs from the original float depth, including
+    // arbitrarily small positive samples. Test only against the separate
+    // D32F blit below. Zero is both the clear value and the shader's sky result.
+    const bool can_test_depth =
+        !ctx.far_world_ladder ||
+        (ctx.gbuffer_depth.id != 0 && PerformanceLevers().Enabled(PerfLever::LadderSkySkip));
+    const bool skip_sky = skybox_follows && can_test_depth && !ctx.static_studio && !requested &&
+                          ctx.gbuffer_fbo.id != 0 && m_lighting_fbo.fbo_id != 0;
     const LightingDepthState depth_state(caller.depth_test_enabled, skip_sky);
     glDisable(GL_DEPTH_TEST);
     glBindFramebuffer(GL_FRAMEBUFFER, m_lighting_fbo.fbo_id);

@@ -1,4 +1,5 @@
 #include "SsaoPass.h"
+#include "../PerfLeverEnvironment.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
 
@@ -210,6 +211,8 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
         // Render-optimization (ssao-gtao): XeGTAO horizon-slice AO. Reads the SAME
         // view-space G-buffer. High = 3x6 = 18 spp; Low = 2x4 = 8 spp.
         m_ssao.gtaoShader->use();
+        m_ssao.gtaoShader->setInt("u_fastFilter",
+                                  PerformanceLevers().Enabled(PerfLever::SsaoFastFilter) ? 1 : 0);
         m_ssao.gtaoShader->setInt("u_farWorldLadder", ctx.far_world_ladder ? 1 : 0);
         m_ssao.gtaoShader->setMat4("u_gbufferInverseProjection", ctx.gbuffer_inverse_projection);
         m_ssao.gtaoShader->setInt("gDepth", 2);
@@ -282,6 +285,8 @@ void SsaoPass::execute_blur(const RenderContext& ctx) {
                    static_cast<GLsizei>(ctx.internal_h())); // internal extent
         glClear(GL_COLOR_BUFFER_BIT);
         m_ssao.upsampleShader->use();
+        m_ssao.upsampleShader->setInt(
+            "u_fastFilter", PerformanceLevers().Enabled(PerfLever::SsaoFastFilter) ? 1 : 0);
         m_ssao.upsampleShader->setInt("u_farWorldLadder", ctx.far_world_ladder ? 1 : 0);
         m_ssao.upsampleShader->setMat4("u_gbufferInverseProjection",
                                        ctx.gbuffer_inverse_projection);
@@ -307,6 +312,8 @@ void SsaoPass::execute_blur(const RenderContext& ctx) {
     glBindFramebuffer(GL_FRAMEBUFFER, m_ssao.blurFBO);
     glClear(GL_COLOR_BUFFER_BIT);
     m_ssao.blurShader->use();
+    m_ssao.blurShader->setInt("u_fastFilter",
+                              PerformanceLevers().Enabled(PerfLever::SsaoFastFilter) ? 1 : 0);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_ssao.ssaoColorBuffer);
     m_ssao.blurShader->setInt("u_ssaoInput", 0);

@@ -241,18 +241,11 @@ void ProjectFarWorldSessionDiagnostic(const FarWorldHandoffDiagnosticSnapshot& i
         const auto& draw = in.draws[i];
         if (submitted && draw.submitted && draw.identity.key.tier >= 1 &&
             draw.identity.key.tier <= World::kFarTierCount) {
-            ++out.tiers[draw.identity.key.tier - 1].draws;
-        }
-    }
-    // Component totals become submission evidence only when every drawable target
-    // pair in that tier was actually submitted from the latest serving cohort.
-    for (std::size_t i = 0; i < out.tile_count; ++i) {
-        const auto& tile = out.tiles[i];
-        auto& tier = out.tiers[tile.desired.key.tier - 1];
-        if (out.serving_serial == out.target_serial && tier.draws == tier.resident.uploaded_pairs &&
-            tile.coverage.state == World::FarTileState::Uploaded) {
-            tier.indices += static_cast<std::size_t>(tile.terrain_indices + tile.water_indices);
-            tier.resident.submitted_water_indices += tile.water_indices;
+            auto& tier = out.tiers[draw.identity.key.tier - 1];
+            ++tier.draws;
+            // The serving draw can be culled or differ from the target.
+            tier.indices += draw.indices;
+            tier.resident.submitted_water_indices += draw.water_indices;
         }
     }
 }

@@ -19,6 +19,7 @@
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_client/rendering/GBufferInstanceData.h"
 #include "luminumbra_client/rendering/Mesh.h"
+#include "luminumbra_client/rendering/PerfLeverProbe.h"
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/RenderResourceRegistry.h"
@@ -361,6 +362,37 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
                 }
             }
         }
+    }
+    ctx.frozen_replay = false;
+    const auto dome = [&](bool expect_hit) {
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        glDisable(GL_DEPTH_TEST);
+        const auto draws = sky_draws;
+        EXPECT_EQ(skybox.execute_dome(ctx, camera, {.cull_enabled = GL_TRUE}, target.tex),
+                  expect_hit);
+        EXPECT_EQ(sky_draws, draws + (expect_hit ? 0U : 1U));
+        return ReadTarget(target);
+    };
+    const auto original = dome(false);
+    ctx.time_seconds += 1.f;
+    EXPECT_EQ(original, dome(true));
+    ctx.cloud_state.scroll_offset.x += .01f;
+    dome(false);
+    camera.Zoom += 1.f;
+    dome(false);
+    ctx.sky_day_factor = 0.f;
+    dome(false);
+    ctx.time_seconds += 1.f;
+    const auto night = dome(false);
+    EXPECT_EQ(night, dome(true));
+    skybox.invalidate_dome();
+    EXPECT_EQ(night, dome(false));
+    {
+        const auto off = PerfLeverSwitches::Parse("cloud_reuse");
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+        EXPECT_EQ(night, dome(false));
+        EXPECT_EQ(night, dome(false));
     }
     // Existing early validation remains a refusal before any GL state mutation.
     ctx.render_view = nullptr;
@@ -1426,6 +1458,82 @@ TEST(PassContext, ShadowCascadesDiscardPreviousFrameDepth) {
         }
     }
     pass.destroy_shadow_map(registry);
+}
+
+TEST(PassContext, ShadowReuseInvalidatesMovedCastersLightCameraAndIndividualLayers) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    RenderResourceRegistry registry;
+    ShadowPass pass;
+    pass.shadow_map().resolution = 8;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(pass.init_shadow_map(registry));
+    ShadowPassInput input;
+    input.terrain_revision = 1;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
+    // A triangle covering the atlas, translated with the same instance
+    // origin attribute used by the live chunk caster shader.
+    constexpr std::array<float, 9> triangle{-2, -2, 0, 6, -2, 0, -2, 6, 0};
+    GLuint vao = 0, vertices = 0;
+    glCreateVertexArrays(1, &vao);
+    glCreateBuffers(1, &vertices);
+    glNamedBufferStorage(vertices, sizeof(triangle), triangle.data(), 0);
+    glVertexArrayVertexBuffer(vao, 0, vertices, 0, 3 * sizeof(float));
+    glVertexArrayAttribFormat(vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glEnableVertexArrayAttrib(vao, 0);
+    int draws = 0;
+    float caster_depth = .25f;
+    input.submit_terrain = [&](const glm::vec4*) {
+        glBindVertexArray(vao);
+        glVertexAttrib3f(3, 0, 0, 2 * caster_depth - 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        ++draws;
+        return TerrainSubmitStats{};
+    };
+    const auto run = [&](int count) {
+        draws = 0;
+        ++input.frame_index;
+        pass.execute_external({}, input);
+        EXPECT_EQ(draws, count);
+        std::array<float, 8 * 8 * ShadowMap::CASCADE_COUNT> image{};
+        glGetTextureImage(pass.shadow_map().depth_texture_array,
+                          0,
+                          GL_DEPTH_COMPONENT,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(image)),
+                          image.data());
+        for (auto depth : image)
+            EXPECT_FLOAT_EQ(depth, caster_depth);
+    };
+    run(4);
+    run(0);
+    input.light_space_matrices[2][3].x = .01f;
+    run(1);
+    caster_depth = .75f;
+    ++*input.terrain_revision;
+    run(4);
+    run(0);
+    input.light_direction.x += .001f;
+    run(4);
+    input.camera_position.z += .01f;
+    run(4);
+    run(0);
+    input.force_full_refresh = true;
+    run(4);
+    input.force_full_refresh = false;
+    run(4);
+    run(0);
+    const auto off = PerfLeverSwitches::Parse("shadow_reuse");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+    run(4);
+    run(4);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vertices);
+    pass.destroy_shadow_map(registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(PassContext, ShadowTreeCasterPresetGate) {
@@ -2919,6 +3027,88 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
     glDeleteTextures(1, &target.tex);
 }
 
+TEST(PassContext, SsaoFastFilterPreservesDepthEdgesAndBoxBlur) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry resources;
+    SsaoPass pass;
+    pass.init_shaders(LUMINUMBRA_SOURCE_ROOT);
+    constexpr int w = 31, h = 17;
+    pass.init_ssao(resources, w, h);
+    ASSERT_TRUE(pass.ssao().gtaoShader && pass.ssao().upsampleShader && pass.ssao().blurShader);
+    GLuint quad = 0, buffer = 0;
+    constexpr std::array<float, 20> vertices{-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
+                                             -1, 1,  0, 0, 1, 1, 1,  0, 1, 1};
+    glGenVertexArrays(1, &quad);
+    glGenBuffers(1, &buffer);
+    glBindVertexArray(quad);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1,
+                          2,
+                          GL_FLOAT,
+                          GL_FALSE,
+                          5 * sizeof(float),
+                          reinterpret_cast<const void*>(3 * sizeof(float)));
+    std::vector<float> positions(w * h * 4), depths(w * h * 4);
+    for (std::size_t i = 0; i < w * h; ++i) {
+        positions[4 * i] = static_cast<float>(i % w) * .03f;
+        positions[4 * i + 1] = static_cast<float>(i / w) * .03f;
+        positions[4 * i + 2] = i % w < 15 ? -1.f : -1.4f;
+        depths[4 * i] = i % w < 3 ? 0.f : .1f;
+    }
+    Camera camera;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = w;
+    ctx.screen_height = h;
+    ctx.screen_quad_vao = quad;
+    ctx.gbuffer_position = TextureHandle{MakeFloatTexture(w, h, positions)};
+    ctx.gbuffer_depth = TextureHandle{MakeFloatTexture(w, h, depths)};
+    ctx.gbuffer_normal = TextureHandle{MakeFloatTexture(1, 1, {.5f, .5f, 0, 0})};
+    ctx.gbuffer_projection = camera.GetProjectionMatrix(w, h);
+    ctx.gbuffer_inverse_projection = glm::inverse(ctx.gbuffer_projection);
+    glViewport(0, 0, w, h);
+    glDisable(GL_DEPTH_TEST);
+    const auto draw = [&]() {
+        pass.execute_ssao(ctx);
+        pass.execute_blur(ctx);
+        std::array<float, w * h> image{};
+        glGetTextureImage(pass.ssao().ssaoColorBufferBlur,
+                          0,
+                          GL_RED,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(image)),
+                          image.data());
+        return image;
+    };
+    for (bool ladder : {false, true}) {
+        ctx.far_world_ladder = ladder;
+        for (int q = 0; q <= 3; ++q) {
+            ctx.ssao_quality = q;
+            const auto fast = draw();
+            const auto off = PerfLeverSwitches::Parse("ssao_fast_filter");
+            const PerfLeverProbe::Queries ids{};
+            PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+            EXPECT_EQ(fast, draw()) << q;
+            if (q == 3) {
+                EXPECT_NE(*std::min_element(fast.begin(), fast.end()),
+                          *std::max_element(fast.begin(), fast.end()));
+            }
+        }
+    }
+    for (GLuint texture : {ctx.gbuffer_position.id, ctx.gbuffer_normal.id, ctx.gbuffer_depth.id})
+        glDeleteTextures(1, &texture);
+    pass.destroy_ssao(resources);
+    glDeleteBuffers(1, &buffer);
+    glDeleteVertexArrays(1, &quad);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(PassContext, SsaoReinitializationKeepsExactlyTheOriginalKernelAndNoise) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -3201,6 +3391,59 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(PassContext, GpuTimerPollHalvesAvailabilityCallsWithoutReadingPendingQueries) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+    pipeline.set_far_lod_enabled(false);
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    entt::registry registry;
+    Camera camera({8, 80, 8}, {0, 1, 0}, -90, 0);
+    const auto render = [&] {
+        pipeline.render_frame(registry, world, camera, 0.f);
+    };
+    // Prime the same set of passes on two consecutive slots.
+    render();
+    render();
+    static unsigned polls;
+    struct Pending {
+        PFNGLGETQUERYOBJECTIVPROC get = glGetQueryObjectiv;
+        PFNGLGETQUERYOBJECTUI64VPROC result = glGetQueryObjectui64v;
+        static void GLAPIENTRY Unavailable(GLuint, GLenum mode, GLint* value) {
+            EXPECT_EQ(mode, GLenum{GL_QUERY_RESULT_AVAILABLE});
+            *value = GL_FALSE;
+            ++polls;
+        }
+        static void GLAPIENTRY Read(GLuint, GLenum, GLuint64* value) {
+            ADD_FAILURE() << "read pending GPU query";
+            *value = 0;
+        }
+        Pending() {
+            glGetQueryObjectiv = Unavailable;
+            glGetQueryObjectui64v = Read;
+        }
+        ~Pending() {
+            glGetQueryObjectiv = get;
+            glGetQueryObjectui64v = result;
+        }
+    } pending;
+    polls = 0;
+    render();
+    const unsigned single = polls;
+    ASSERT_GT(single, 0u);
+    const auto off = PerfLeverSwitches::Parse("gpu_timer_poll");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+    polls = 0;
+    render();
+    EXPECT_EQ(polls, 2 * single);
+}
+
 TEST(PassContext, CloudScrollIsDownwindAndContinuousAcrossWindChanges) {
     HiddenGlContext gl;
     if (!gl.ready()) {
@@ -3308,15 +3551,17 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
     using Producer = World::FarWorldAuthorityProducer;
     TestSupport::ScopedTempFile saved("far_warmup_", "");
     ASSERT_TRUE(Persistence::WorldSaveService{}.save_world(WorldStreamingState{}, saved.Path()));
-    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0;
+    params.height_offset = 8;
+    JobSystem jobs;
+    jobs.startup(1);
     Systems::WaterSystem water(nullptr, nullptr);
     struct Host {
         std::shared_ptr<Systems::SHIELD_WorldSystem> world;
         std::filesystem::path root;
-    } host{std::make_shared<Systems::SHIELD_WorldSystem>(nullptr, &water, params, 1337),
+    } host{std::make_shared<Systems::SHIELD_WorldSystem>(&jobs, &water, params, 1337),
            saved.Path()};
-    JobSystem jobs;
-    jobs.startup(1);
     bool warmup = true;
     int pumps = 0;
     RenderPipeline pipeline;
@@ -3368,10 +3613,20 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
             EXPECT_EQ(stats.cpu_far_pump_ms, 0);
         }
     }
+    // A real tick-keyed mesh batch remains outstanding until publication,
+    // regardless of worker speed. Moving the camera queues a successor while
+    // this frame only samples the already accepted source.
+    const Vec3 anchor(8.0f);
+    ASSERT_TRUE(host.world->PrepareTerrainVoxelEdit(anchor, 1.0f));
+    host.world->begin_tick(0);
+    host.world->update(registry, anchor, nullptr, false);
+    ASSERT_GT(host.world->get_streaming_telemetry_stats().meshing_batches, 0u);
+    camera.Position.x += 512.0f;
     warmup = false;
     pipeline.render_frame(registry, *host.world, camera, 1.0f / 30.0f);
     EXPECT_FALSE(pipeline.render_uploads_settled());
     EXPECT_EQ(pumps, 2);
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().cpu_far_wait_ms, 0.0);
     const auto& diagnostic = pipeline.far_world_diagnostic();
     ASSERT_TRUE(diagnostic.refresh_work);
     EXPECT_TRUE(diagnostic.source_failure.ok());

@@ -1850,27 +1850,35 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
     if (World::ComputeFarWantedSet(camera.Position.x, camera.Position.z, state.wanted) !=
         World::FarWantedError::None)
         return;
-    // Waiting only checks readiness of the immutable target. A camera change
-    // replaces the queued keys, and dirty notifications stay pending. Even a
-    // Waiting -> Complete transition cannot start a copy until the next pump.
     const bool wanted_changed = state.wanted != state.previous;
-    if (state.stream_wait.Take(state.controller->phase(),
-                               stream_wait_requested || wanted_changed,
-                               PerformanceLevers().Enabled(PerfLever::FarWaitPrune))) {
+    // The controller can queue a successor in any phase. Fence only when the
+    // producer actually starts copying published data. Keep the older eager
+    // boundary as a comparison, including its coalesced readiness requests.
+    const bool copy_only = PerformanceLevers().Enabled(PerfLever::FarCopyWait);
+    const auto drain = [&] {
         const auto begin = std::chrono::steady_clock::now();
         world_system.quiesce_streaming_jobs_for_save();
         state.wait_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
                 .count();
-    }
+    };
+    if (!copy_only && state.stream_wait.Take(state.controller->phase(),
+                                             stream_wait_requested || wanted_changed,
+                                             PerformanceLevers().Enabled(PerfLever::FarWaitPrune)))
+        drain();
     if (wanted_changed && state.controller->Request(state.wanted))
         state.previous = state.wanted;
     const bool warmup = state.host.benchmark_warmup && state.host.benchmark_warmup();
     const auto pump_begin = std::chrono::steady_clock::now();
-    state.controller->Pump(m_far_world_frame + 1, warmup);
+    state.controller->Pump(m_far_world_frame + 1, warmup, [&] {
+        if (copy_only)
+            drain();
+    });
+    // Keep the benchmark's wait and pump intervals disjoint.
     state.pump_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pump_begin)
-            .count();
+            .count() -
+        (copy_only ? state.wait_ms : 0.0);
     state.pumped_while_settling = presentation == UploadPresentation::Settled;
 }
 
@@ -3036,6 +3044,7 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
+    slot.issued[index] = false;
     glQueryCounter(slot.begin_queries[static_cast<size_t>(pass)], GL_TIMESTAMP);
 }
 
@@ -3063,6 +3072,7 @@ void RenderPipeline::collect_gpu_pass_timers() {
     m_last_render_pass_stats.gpu_timers_supported = m_gpu_timers.supported;
     bool resolved_sample_this_frame = false;
     if (m_gpu_timers.supported) {
+        const bool single_poll = PerformanceLevers().Enabled(PerfLever::GpuTimerPoll);
         // Read the slot written two frames ago. The slot is not reused until
         // the next frame, so polling here never has to block the CPU.
         GpuTimerFrameSlot& read_slot =
@@ -3076,10 +3086,14 @@ void RenderPipeline::collect_gpu_pass_timers() {
                 }
                 continue;
             }
-            GLint begin_available = GL_FALSE;
+            // GL 4.5 query objects guarantee that earlier queries of the same
+            // type are available once the later timestamp is available.
+            GLint begin_available = GL_TRUE;
             GLint end_available = GL_FALSE;
-            glGetQueryObjectiv(
-                read_slot.begin_queries[pass], GL_QUERY_RESULT_AVAILABLE, &begin_available);
+            if (!single_poll) {
+                glGetQueryObjectiv(
+                    read_slot.begin_queries[pass], GL_QUERY_RESULT_AVAILABLE, &begin_available);
+            }
             glGetQueryObjectiv(
                 read_slot.end_queries[pass], GL_QUERY_RESULT_AVAILABLE, &end_available);
             if (begin_available != GL_TRUE || end_available != GL_TRUE) {
@@ -3315,6 +3329,7 @@ void RenderPipeline::ensure_terrain_culling_hierarchy(
     }
 
     m_hierarchicalCuller.BuildHierarchy(renderable_chunks);
+    ++m_shadow_terrain_revision;
     m_terrainCullingCache.residency_revision = m_terrain_residency.revision();
     m_terrainCullingCache.chunk_count = m_terrain_residency.size();
     m_terrainCullingCache.valid = true;
@@ -3950,7 +3965,6 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         RenderContext shadow_ctx;
         shadow_ctx.frozen_replay = m_far_world_paired;
         shadow_ctx.registry = &m_render_registry;
-        m_shadow_pass->set_tree_caster_frame(camera.Position, m_wall_clock_time);
         if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired) {
             RenderContext caster_ctx;
             caster_ctx.camera = &camera;
@@ -3958,9 +3972,12 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             m_gbuffer_pass->prepare_shadow_casters(
                 caster_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
         }
+        m_shadow_pass->set_tree_caster_frame(
+            camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions().empty());
         ShadowPassInput shadow_input;
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
+        shadow_input.terrain_revision = m_shadow_terrain_revision;
         // translucent occluders for the tint cascade.
         shadow_input.glass_items = &m_glass_pane_items;
         shadow_input.glass_vao = m_glass_quad_vao;
@@ -4072,6 +4089,10 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             return TerrainSubmitStats{visible_chunks.size(), draws, indices};
         };
         gbuffer_input.far_selection = m_frame_far_selection;
+        // Full-manifest qualification and paired replay require every draw.
+        gbuffer_input.session_visibility =
+            m_far_session && m_far_session->controller && !m_far_world_full_manifest &&
+            !m_far_world_paired && !m_offscreen_target_active && !m_terrain_coverage_enabled;
         gbuffer_input.legacy_far = legacy_far_compatibility();
         if (m_frame_far_selection.effective == FarWorldMode::Ladder)
             gbuffer_input.ladder_terrain_coverage = &m_far_world->TerrainCoverage();
@@ -4318,7 +4339,8 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
                    static_cast<GLsizei>(m_halfres_cloud.height));
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
-        m_skybox_pass->execute(skybox_ctx, camera, false, caller);
+        const bool reused =
+            m_skybox_pass->execute_dome(skybox_ctx, camera, caller, m_halfres_cloud.color_texture);
         end_gpu_pass_timer(GpuTimerPass::CloudDome);
         begin_gpu_pass_timer(GpuTimerPass::CloudComposite);
         // (b) Depth-masked upsample composite -> lighting FBO (full res). Writes the
@@ -4348,6 +4370,9 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
         glEnable(GL_DEPTH_TEST);
         if (blend_was)
             glEnable(GL_BLEND);
+        // A reused dome still contributes one sky draw through the composite.
+        if (reused)
+            ++m_last_render_pass_stats.skybox_draws;
         end_gpu_pass_timer(GpuTimerPass::CloudComposite);
     } else {
         begin_gpu_pass_timer(GpuTimerPass::CloudDome);
@@ -5211,6 +5236,7 @@ void RenderPipeline::clear_all_chunk_data() {
     }
     m_free_chunk_render_slots.clear();
     m_chunk_geometry_pool.clear();
+    ++m_shadow_terrain_revision;
 
     for (auto& [id, data] : m_water_render_data) {
         (void)id;
@@ -5260,6 +5286,8 @@ void RenderPipeline::init_sky_lut() {
     const glm::vec3 toward_sun = -glm::normalize(m_sun.direction);
     double precompute_ms = 0.0;
     if (m_sky_lut.initialize(toward_sun, &precompute_ms)) {
+        if (m_skybox_pass)
+            m_skybox_pass->invalidate_dome();
         m_skyScatterAmbient = m_sky_lut.sky_ambient();
         LUMINUMBRA_CORE_INFO("Sky scattering LUTs precomputed in {:.3f} ms", precompute_ms);
     } else {
@@ -5396,6 +5424,8 @@ void RenderPipeline::set_cloud_quality(int quality) {
 }
 
 void RenderPipeline::destroy_halfres_cloud() {
+    if (m_skybox_pass)
+        m_skybox_pass->invalidate_dome();
     if (m_halfres_cloud.color_texture) {
         glDeleteTextures(1, &m_halfres_cloud.color_texture);
         m_halfres_cloud.color_texture = 0;
@@ -6355,6 +6385,7 @@ void RenderPipeline::upload_chunk_mesh(const ChunkMeshSnapshot& chunk,
     render_data.index_capacity = alloc.index_slot;
     render_data.element_count = index_count;
     render_data.mesh_version = payload.mesh_version;
+    ++m_shadow_terrain_revision;
     render_data.refinement = payload.refinement;
     render_data.diagnostic_lod = payload.diagnostic_lod;
     render_data.frames_since_inactive = 0;
@@ -6412,6 +6443,7 @@ void RenderPipeline::unload_chunk_resources(ChunkID chunk_id) {
         // recycled record must NOT carry a stale handle into the free list.
         if (data.pool_handle != ChunkRenderData::kInvalidPoolHandle) {
             m_chunk_geometry_pool.free(data.pool_handle);
+            ++m_shadow_terrain_revision;
             data.pool_handle = ChunkRenderData::kInvalidPoolHandle;
         }
         data.element_count = 0;
@@ -7386,6 +7418,8 @@ void RenderPipeline::update_time_of_day(float deltaTime,
         probe->sky_synchronous = refreshed && tag != 0 && tag != previous_tag;
     }
     if (refreshed) {
+        if (m_skybox_pass)
+            m_skybox_pass->invalidate_dome();
         m_skyScatterAmbient = m_sky_lut.sky_ambient();
     }
     if (publication == SkyAtmosphereLut::Publication::Deferred && m_sky_lut.ready() &&

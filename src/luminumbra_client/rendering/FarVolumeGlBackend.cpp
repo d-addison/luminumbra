@@ -49,6 +49,15 @@ bool FunctionsLoaded() noexcept {
            glBufferData && glGetBufferParameteri64v && glVertexAttribPointer &&
            glVertexAttribIPointer && glEnableVertexAttribArray && glDrawElements;
 }
+FarVolumeGlPoolConfig SelectPool(FarVolumeGlPoolConfig config) noexcept {
+    if (!PerformanceLevers().Enabled(PerfLever::FarPoolSplit) &&
+        config.vertex_pool_bytes == kFarVolumeVertexPoolBytes &&
+        config.index_pool_bytes == kFarVolumeIndexPoolBytes) {
+        config.vertex_pool_bytes = 64 * 1024 * 1024;
+        config.index_pool_bytes = 32 * 1024 * 1024;
+    }
+    return config;
+}
 bool PoolFunctionsLoaded() noexcept {
     return glCreateBuffers && glNamedBufferStorage && glNamedBufferSubData &&
            glGetNamedBufferParameteri64v && glCreateVertexArrays && glVertexArrayVertexBuffer &&
@@ -193,7 +202,7 @@ struct FarVolumeGlDriver::TilePool {
 };
 
 FarVolumeGlDriver::FarVolumeGlDriver(const FarVolumeGlPoolConfig& config) noexcept
-    : pool_config_(config)
+    : pool_config_(SelectPool(config))
     , context_(glfwGetCurrentContext())
     , owner_(std::this_thread::get_id()) {}
 

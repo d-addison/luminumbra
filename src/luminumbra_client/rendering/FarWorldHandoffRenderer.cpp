@@ -438,6 +438,8 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
                     ++c.stats.refused;
                     return;
                 }
+                if (c.batch.Culled(*allocation, command))
+                    return;
                 command.live_cell_count =
                     static_cast<std::int32_t>(c.owner.ownership_.cells().size());
                 if (!c.batch.Prepare(*allocation, command) ||
@@ -454,8 +456,11 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
                 c.owner.terrain_coverage_.RecordSubmitted(record);
                 if (diagnostic_index < c.owner.diagnostic_.draw_count) {
                     auto& diagnostic = c.owner.diagnostic_.draws[diagnostic_index];
-                    if (diagnostic.identity == record.identity)
+                    if (diagnostic.identity == record.identity) {
                         diagnostic.submitted = true;
+                        diagnostic.indices = static_cast<std::size_t>(command.index_count);
+                        diagnostic.water_indices = record.water_indices;
+                    }
                 }
                 c.stats.indices += static_cast<std::size_t>(command.index_count);
                 c.stats.water_indices += record.water_indices;

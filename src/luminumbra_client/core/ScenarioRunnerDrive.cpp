@@ -807,7 +807,8 @@ bool ScenarioRunnerImpl::driveFarLodHorizon() {
                 .count();
         const double duration = static_cast<double>(std::max(1, scenario_config.timed_run_seconds));
         const double progress = std::clamp(elapsed_play_seconds / duration, 0.0, 0.999);
-        renderPipeline.set_far_world_submission(progress >= kFarLodHorizonPhaseSplit);
+        renderPipeline.set_far_world_submission(progress >= kFarLodHorizonPhaseSplit,
+                                                /*require_full_manifest=*/true);
         const std::size_t station_count = farlod_horizon_stations.size();
         std::size_t station_index = 0;
         if (progress >= kFarLodHorizonPhaseSplit) {
