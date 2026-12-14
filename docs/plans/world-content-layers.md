@@ -77,7 +77,7 @@ evidence. Review intentional pin changes manually. Never regenerate them in CI.
   changed persistence records at their owning codec, prove save/reopen and
   old-format handling, and refuse incompatible peers before mutation.
   Keep container, terrain and gameplay revisions independent. Follow the
-  [engine guide](../engine-guide.md#world-format-compatibility).
+  [engine guide](../engine-guide.md) (section "World format compatibility").
 
 ### Performance comes first
 
@@ -119,8 +119,8 @@ and `geonodes_bake_core.py` handle parameterized bakes. The vegetation family
 fixture is a bake request. `tools/blender/authoring/README.md` distinguishes
 mock probes from native compilation. None supplies a biome join.
 
-**Implemented boundary.** [Kit schema](../schemas/asset-kit.v1.schema.json)
-and [binding schema](../schemas/biome-content.v1.schema.json) describe the
+**Implemented boundary.** [Kit schema](https://github.com/d-addison/luminumbra/blob/devel/docs/schemas/asset-kit.v1.schema.json)
+and [binding schema](https://github.com/d-addison/luminumbra/blob/devel/docs/schemas/biome-content.v1.schema.json) describe the
 Lum v1 subset proposed to the producer. `client/app/WorldContentKit.cpp`
 accepts a biome table, `data/common/atlas_content.json`, one kit manifest, a
 map of profile-validated GLB byte spans and an independently reviewed SHA-256.
