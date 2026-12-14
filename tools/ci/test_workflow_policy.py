@@ -201,8 +201,8 @@ class WorkflowShellTests(unittest.TestCase):
         self.assertNotIn("sha256sum.txt", msvc)
         self.assertNotIn("$entries", msvc)
         ucrt = windows["windows-ucrt64"]
-        install = ucrt.split("          install: >-", 1)[1].split("      - name:", 1)[0]
-        self.assertIn("            jq\n", install)
+        self.assertIn("list: pacman/ucrt64.txt", ucrt)
+        self.assertIn("jq", (ROOT / "tools/ci/packages/pacman/ucrt64.txt").read_text(encoding="utf-8").split())
 
     def test_windows_candidates_prefer_git_over_wsl_for_all_git_layouts(self):
         root = r"C:\Program Files\Git"
@@ -2119,7 +2119,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         configure = run[run.index("cmake --preset release "):run.index("\ncmake --build")]
         self.assertEqual(configure,
                          'cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl '
-                         '"-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `\n'
+                         '"-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `\n'
                          '  -DCMAKE_C_FLAGS=/Z7 \'-DCMAKE_CXX_FLAGS=/Z7 /EHsc\' `\n'
                          '  -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `\n'
                          '  \'-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF\' @compilerLaunchers')
@@ -2250,9 +2250,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
             # The ccache report runs its setup-python call as its own single-command step, and the
             # standalone Python contracts always run in the required companion job.
-            "windows-msvc": "5c0a83988e8a4e3d43e8669fe7c74894aebb8d1acaf9813ea1edb08519308477",
-            "windows-msvc-python-contracts": "510b04629ba8e05be91adc842eddac9ad81bc1d9294cdc34fd1050fd3a85082b",
-            "windows-ucrt64": "c0973b94a899822837391298d018a26353e82a12a2455b6d8026df0324967669",
+            "windows-msvc": "acae2bfe614e4d296af6ca194fdbbdd8551327e9ca3bc82e7558729d2abcdef1",
+            "windows-msvc-python-contracts": "d58fa18ecb57c3af3fa368ba79907c2b75bf053c11977a2c609e4633af9dd2b8",
+            "windows-ucrt64": "eda515eee6beb815ee86d1d325f84afca484e7db180919ce91376be34ed1af9f",
             "windows-msvc-result": "a2ead7b5f6a4970b6b7363feec2897f4e8d5623854471df24bb52737887bbc60",
             "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
@@ -2293,6 +2293,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             configures = 0
             for step in blocks:
                 script = value(step, "run", 8) or ""
+                if (value(step, "list", 10) or "").startswith("pip/"):
+                    consumers += 1
+                    self.assertLess(blocks.index(selector), blocks.index(step))
+                    self.assertEqual(value(step, "python", 10), output)
                 if "windows_runner_preflight.py" in script and "--lane native" not in script:
                     self.assertIn('& "${{ steps.python.outputs.python-path }}" -I -B', script)
                 configure = re.findall(r"(?m)^cmake (?:-S |--preset )[^\n]*", script)
@@ -2342,7 +2346,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 (' "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"', ""),
                 (' "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"', ""),
                 ("Set-Alias -Name python -Value $pythonExecutable", ""),
-                ('& "$env:CI_PYTHON_EXECUTABLE" -m pip', "python -m pip")):
+                ("python: ${{ steps.python.outputs.python-path }}", "python: python")):
             with self.subTest(mutation=old):
                 self.assertIn(old, producer)
                 with self.assertRaises(AssertionError):
@@ -3760,7 +3764,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         configure, = [step for step in steps(job) if step.startswith("      - name: Configure\n")]
         self.assertEqual(value(configure, "run", 8),
                          'cmake --preset release -DCMAKE_C_COMPILER_LAUNCHER=ccache '
-                         '"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE" '
+                         '"-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake '
                          '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache '
                          '-DCMAKE_C_FLAGS=-g1 -DCMAKE_CXX_FLAGS=-g1 '
                          '-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON')
@@ -4300,7 +4304,7 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
                                 ("python-version", 10), ("architecture", 10), ("ref", 10)):
                 self.assertEqual(value(python_steps[name], key, indent), value(native_steps[name], key, indent))
         self.assertLess(companion.index("Stage jq"), companion.index(contracts))
-        self.assertIn('numpy Pillow jsonschema', python_steps["Install standalone Python test dependencies"])
+        self.assertIn('list: pip/contracts.txt', python_steps["Install standalone Python test dependencies"])
         self.assertNotRegex(companion, r"cmake |ctest |qualification_capture\.py|actions/(?:upload|download)-artifact")
         self.assertEqual(value(python_steps["Check out repository"], "ref", 10), "${{ needs.changes.outputs.head_sha }}")
         full = value(native, "shard", 8)
@@ -7217,6 +7221,8 @@ class WorkflowNativeSmokePolicyTests(unittest.TestCase):
         self.assertIn("value: ${{ jobs.smoke.outputs.result }}", workflow)
         items = steps(job)
         used = [item for item in items if value(item, "uses", 8)]
+        stage, = [item for item in used if value(item, "uses", 8) == "./tools/ci/sources"]
+        used.remove(stage)
         self.assertEqual(len(used), 4)
         self.assertEqual(job_permissions(job), PRODUCER_PERMISSIONS)
         for item in used:
@@ -7227,6 +7233,7 @@ class WorkflowNativeSmokePolicyTests(unittest.TestCase):
         # Every trigger, including manual dispatch, proves the commit is on trusted main before checkout.
         guard = next(item for item in items if "name: Validate requested commit" in item)
         self.assertLess(items.index(guard), items.index(checkout))
+        self.assertLess(items.index(checkout), items.index(stage))
         self.assertIsNone(value(guard, "if", 8))
         guard_run = value(guard, "run", 8)
         self.assertIn("/compare/$($env:REQUESTED_COMMIT)...main", guard_run)
@@ -7697,7 +7704,8 @@ class WorkflowWindowsPythonBoundaryPolicyTests(unittest.TestCase):
             "pwsh binding unquoted": self.windows.replace(native, "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE", 1),
             "pwsh binding to the PATH interpreter": self.windows.replace(native, '"-DPython3_EXECUTABLE=python"', 1),
             "native smoke binding dropped": None,
-            "ucrt64 binding dropped": self.windows.replace(' "-DPython3_EXECUTABLE=$CI_PYTHON_EXECUTABLE"\n          -DCMAKE_CXX', "\n          -DCMAKE_CXX", 1),
+            "ucrt64 binding dropped": self.windows.replace(" " + bash + " -C scratch/offline-init.cmake",
+                                                          " -C scratch/offline-init.cmake", 1),
         }
         cases["native smoke binding dropped"] = self.workflows["native-smoke.yml"].replace(" " + native, "", 1)
         for label, mutated in cases.items():
