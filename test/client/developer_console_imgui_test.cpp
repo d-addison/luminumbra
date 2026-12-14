@@ -284,7 +284,7 @@ TEST_F(UiFixture, ShellListsCompleteInventoryAndDoesNotPollHiddenAdaptersEveryFr
     ASSERT_NE(shell, nullptr);
     EXPECT_TRUE(shell->Active);
     EXPECT_TRUE(console.HasInteraction());
-    EXPECT_EQ(console.Widgets().List().size(), 16u);
+    EXPECT_EQ(console.Widgets().List().size(), 21u);
     const auto hiddenQueries = queries["world.generation"];
     const auto unavailableQueries = queries["perf.gpu"];
     context.NextFrame();

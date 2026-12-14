@@ -18,6 +18,9 @@ import tempfile
 from typing import Mapping, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
+# Resolve sibling tooling from this trusted script directory even under python -I.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 
 GATE_IDS = (
     "required-ci-strict-promotion",
@@ -156,6 +159,10 @@ RESULT_URL = re.compile(
 
 class GateError(ValueError):
     """A missing, malformed, or unsatisfied publication prerequisite."""
+
+
+class WaitingForCI(GateError):
+    """All non-CI prerequisites passed; required CI has not finished yet."""
 
 
 def require(condition: bool, message: str) -> None:
@@ -1765,19 +1772,26 @@ def validate_check_runs(pages: object, contexts: tuple[tuple[str, int | None], .
                 if context not in latest or run_id > latest[context]["id"]:
                     latest[context] = run
     require(count == total, "incomplete check-run pagination")
+    waiting = []
     for context in contexts:
         name, app_id = context
         run = latest.get(context)
         status = latest_statuses.get(name)
-        # A status creator is a user, not an authenticated GitHub App binding.
-        # Pinned requirements therefore need a matching check run as well.
-        require(run is not None or (app_id is None and status is not None),
-                f"missing required check or status: {context}")
-        require(status is None or status["state"] == "success",
+        # Hard failures win over missing or pending requirements, regardless of order.
+        require(status is None or status["state"] in ("success", "pending"),
                 f"latest required commit status is not SUCCESS: {context}")
-        require(run is None or (run["status"] == "completed"
-                                and run.get("conclusion") == "success"),
+        pending_run = (run is not None and run["status"] in ("queued", "in_progress")
+                       and run.get("conclusion") is None)
+        require(run is None or pending_run or (run["status"] == "completed"
+                                               and run.get("conclusion") == "success"),
                 f"latest required check is not completed SUCCESS: {context}")
+        # Status creators do not prove an App binding: pinned contexts need a run.
+        if run is None and (app_id is not None or status is None):
+            waiting.append(f"missing required check or status: {context}")
+        elif pending_run or (status is not None and status["state"] == "pending"):
+            waiting.append(f"required check or status is pending: {context}")
+    if waiting:
+        raise WaitingForCI(f"waiting for CI on {commit.lower()}: " + "; ".join(waiting))
 
 
 def git(root: Path, *arguments: str) -> bytes:
@@ -1834,6 +1848,29 @@ def git_record_bytes(root: Path, commit: str, version: str) -> bytes:
     size = int(git(root, "cat-file", "-s", blob))
     require(size <= RECORD_LIMIT, "gate record exceeds size limit")
     return git(root, "cat-file", "blob", blob)
+
+
+def validate_committed_notes(root: Path, version: str, commit: str) -> None:
+    """Validate the committed regular file, never an untracked checkout substitute."""
+    from release_notes import BODY_LIMIT, validate_body
+
+    path = f"docs/release-notes-v{version}.md"
+    entry = git(root, "ls-tree", "-z", commit, "--", path)
+    require(entry.endswith(b"\0") and entry.count(b"\0") == 1,
+            f"missing release notes: add {path} to the qualified commit before cutting the tag")
+    metadata, name = entry[:-1].split(b"\t", 1)
+    fields = metadata.split()
+    require(len(fields) == 3 and fields[0] in (b"100644", b"100755")
+            and fields[1] == b"blob" and name == path.encode(),
+            f"{path} must be a regular committed file")
+    blob = fields[2].decode("ascii")
+    # UTF-8 uses at most four bytes per character; bound the read before decoding.
+    require(int(git(root, "cat-file", "-s", blob)) <= 4 * BODY_LIMIT,
+            f"{path}: release notes body exceeds maximum {BODY_LIMIT} characters")
+    try:
+        validate_body(git(root, "cat-file", "blob", blob))
+    except ValueError as error:
+        raise GateError(f"{path}: {error}") from error
 
 
 def validate_git_record(root: Path, version: str, commit: str) -> str:
@@ -1988,6 +2025,8 @@ def main(argv: list[str] | None = None, runner: object | None = None) -> int:
     parser.add_argument("--checks", default="-", help="check-run HTTP header/JSON page stream file or stdin")
     parser.add_argument("--statuses", required=True,
                         help="commit-status HTTP header/JSON page stream file")
+    parser.add_argument("--waiting-exit-code", type=int, choices=(1, 3), default=1,
+                        help="use 3 to distinguish pending CI from other refusals")
     parser.add_argument("--verdicts",
                         help="directory of passing native verdicts and required smoke.json")
     args = parser.parse_args(argv)
@@ -1997,6 +2036,7 @@ def main(argv: list[str] | None = None, runner: object | None = None) -> int:
         require(args.branch != "-", "branch must be a file; stdin is reserved for check runs")
         require(args.statuses != "-", "statuses must be a file; stdin is reserved for check runs")
         qualified = validate_git_record(args.repo_root, args.version, args.tag_commit)
+        validate_committed_notes(args.repo_root, args.version, args.tag_commit)
         verdict_files = read_verdict_directory(args.verdicts)
         validate_verdict_files(verdict_files, args.version, (qualified, args.tag_commit), require_smoke=True)
         # Verify provenance for the very bytes just validated; never re-read the directory.
@@ -2012,7 +2052,7 @@ def main(argv: list[str] | None = None, runner: object | None = None) -> int:
                                                args.tag_commit, args.repository, args.repository_id))
     except (GateError, OSError, ValueError) as error:
         print(f"release gates: FAIL: {error}", file=sys.stderr)
-        return 1
+        return args.waiting_exit_code if isinstance(error, WaitingForCI) else 1
     print("release gates: PASS")
     return 0
 

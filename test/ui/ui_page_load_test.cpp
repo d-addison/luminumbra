@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <future>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -159,6 +160,8 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
         {"photo_mode.rml", "photo_mode", true},
         {"pause.rml", "pause", true},
         {"gallery.rml", "gallery", true},
+        {"codex.rml", "codex", false},
+        {"window.rml", "window", false},
     };
 
     int documents_loaded = 0;
@@ -357,6 +360,122 @@ TEST(UiPageLoadTest, CreationCanScrollToItsActionAtSmallWindowSizes) {
         EXPECT_GT(create->GetClientWidth(), 100.0f);
         auto* name = doc->GetElementById("world_name");
         EXPECT_GT(name->GetClientWidth(), 200.0f);
+    }
+    ui.Shutdown();
+}
+
+TEST(UiPageLoadTest, NestedBackAndEscapeRestorePauseFocus) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ui.Init(context.window(), nullptr);
+    for (const auto& [button, page] :
+         {std::pair{"settings_btn", "settings"}, std::pair{"gallery_btn", "gallery"}}) {
+        ui.RequestLoadDocument("pause.rml");
+        ui.Update();
+        auto* pause = ui.GetContext()->GetDocument("pause");
+        ASSERT_NE(pause, nullptr);
+        pause->GetElementById(button)->Click();
+        ui.Update();
+        auto* child = ui.GetContext()->GetDocument(page);
+        ASSERT_NE(child, nullptr);
+        if (std::string(page) == "settings")
+            child->GetElementById("back_btn")->Click();
+        else
+            ui.KeyCallback(context.window(), GLFW_KEY_ESCAPE, 0, GLFW_PRESS, 0);
+        ui.Update();
+        pause = ui.GetContext()->GetDocument("pause");
+        EXPECT_NE(pause, nullptr);
+        if (pause) {
+            EXPECT_EQ(ui.GetContext()->GetFocusElement(), pause->GetElementById(button));
+        }
+    }
+    ui.Shutdown();
+}
+
+TEST(UiPageLoadTest, DefaultsRevertAndApplyAdvanceCheckpoint) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ui.Init(context.window(), nullptr);
+    float fov = 83;
+    bool save = false;
+    Luminumbra::Client::SettingsBridge bridge;
+    bridge.GetFov = [&] {
+        return fov;
+    };
+    bridge.SetFov = [&](float next) {
+        fov = next;
+    };
+    bridge.Save = [&] {
+        return save;
+    };
+    ui.SetSettingsBridge(std::move(bridge));
+    ui.RequestLoadDocument("settings.rml");
+    ui.Update();
+    auto* doc = ui.GetContext()->GetDocument("settings");
+    ASSERT_NE(doc, nullptr);
+    auto* defaults = doc->GetElementById("settings_defaults");
+    auto* revert = doc->GetElementById("settings_revert");
+    ASSERT_TRUE(defaults && revert);
+    defaults->Click();
+    EXPECT_EQ(fov, 45);
+    doc->GetElementById("apply_settings_btn")->Click();
+    revert->Click();
+    EXPECT_EQ(fov, 83);
+    defaults->Click();
+    save = true;
+    doc->GetElementById("apply_settings_btn")->Click();
+    fov = 90;
+    revert->Click();
+    EXPECT_EQ(fov, 45);
+    ui.Shutdown();
+}
+
+TEST(UiPageLoadTest, EveryControlAndHostedElementRegistered) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ui.Init(context.window(), nullptr);
+    for (const std::string id : {"settings", "hud"}) {
+        ui.RequestLoadDocument(id + ".rml");
+        ui.Update();
+        auto* doc = ui.GetContext()->GetDocument(id);
+        const auto* def = ui.Screens().Find(id + ".rml");
+        ASSERT_TRUE(doc && def);
+        std::set<std::string> known(def->elements.begin(), def->elements.end());
+        EXPECT_EQ(known.size(), def->elements.size());
+        for (const auto& p : def->parameters) {
+            EXPECT_TRUE(known.insert(p.id).second);
+            known.insert("tab_" + p.page);
+        }
+        for (const auto& name : known) {
+            EXPECT_NE(doc->GetElementById(name), nullptr) << name;
+            if (id == "hud") {
+                EXPECT_NE(ui.HostedElement(name), nullptr) << name;
+            }
+        }
+        EXPECT_EQ(ui.HostedElement("unknown"), nullptr);
+        if (id == "settings") {
+            std::set<std::string> seen;
+            for (auto tag : {"button", "input", "select"}) {
+                Rml::ElementList controls;
+                doc->GetElementsByTagName(controls, tag);
+                for (auto* control : controls) {
+                    const auto& name = control->GetId();
+                    EXPECT_TRUE(known.contains(name)) << name;
+                    EXPECT_TRUE(seen.insert(name).second) << name;
+                }
+            }
+            Rml::ElementList bindings;
+            doc->GetElementsByClassName(bindings, "keybind-rebind");
+            for (auto* row : bindings)
+                EXPECT_TRUE(
+                    known.contains("kb_" + row->GetAttribute<Rml::String>("data-action", "")));
+        }
     }
     ui.Shutdown();
 }
