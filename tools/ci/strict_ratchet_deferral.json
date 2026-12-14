@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "selection": "b6e5ab0ac48861e2e84e0cb1c6f8bf44ca983832511d59a1014c1125028bb044",
-  "reason": "The authority rules revision bump in SystemConfig.h reaches every client unit that includes it, so CI selects 162 compiler-unit pairs, past the 40-pair limit. A full local run against devel with no pair limit and a longer budget analyzed 150 of them (the local compile databases lack the CI-only units) and found 0 new diagnostics beyond the 15 baselined ones. Remove this file once this change has landed."
+  "selection": "c0619907c7095b343bd2002edc820abf9cf82665a697b19eb15153f7fac0758c",
+  "reason": "The authority rules revision bump in SystemConfig.h reaches every client unit that includes it, so CI selects 168 compiler-unit pairs, past the 40-pair limit. A full local strict_ratchet.py run against the devel baseline, in a freshly configured worktree with CI's fast GCC and Clang build configuration and no pair limit, analyzed every selected entry (156 unique compiler units) and found no new diagnostics beyond the 15 baselined ones. Remove this file once this change has landed."
 }
