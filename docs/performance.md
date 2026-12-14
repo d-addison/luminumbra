@@ -167,7 +167,7 @@ done
 The counts use the client's 12 ms slow-frame threshold across all loop frames,
 including warmup. A slow frame containing first use can have other causes.
 The base build may only print the cache summary. See the
-[frame attribution columns](render-benchmark.md#continuous-cpu-attribution-issue-387).
+frame attribution columns under "Continuous CPU attribution" in the [render benchmark guide](render-benchmark.md).
 
 ### Cold, warm and corrupt identity
 
