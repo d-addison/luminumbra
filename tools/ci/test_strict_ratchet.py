@@ -570,6 +570,92 @@ class RunTests(unittest.TestCase):
         self.changed = {self.header}
         return self.real_selection(consumers)
 
+    def slow_header_run(self, scan_seconds, *extra, job_left=600):
+        """Run real selection and budget checks with two scans and 12s compile batches."""
+        now = 1000.0
+        scans = []
+
+        def parallel(function, items, jobs):
+            nonlocal now
+            results = []
+            scanning = isinstance(items[0][1], dict) if items else False
+            for index, item in enumerate(items, 1):
+                results.append(function(item))
+                if not scanning and (index % jobs == 0 or index == len(items)):
+                    now += 12
+            if scanning:
+                scans.append(len(items))
+                now += scan_seconds / 2
+            return results
+
+        self.compiled.clear()
+        self.write_baseline(Counter())
+        elapsed = sr.JOB_TIMEOUT_SECONDS - sr.JOB_RESERVE_SECONDS - job_left
+        with mock.patch.object(sr.time, "monotonic", side_effect=lambda: now), \
+                mock.patch.object(sr.time, "time", return_value=1000 + elapsed), \
+                mock.patch.object(sr.CT, "parallel", side_effect=parallel):
+            result = self.run_with(self.oversized(), "--jobs", "2", "--time-budget-seconds", "600",
+                                   "--job-started-epoch", "1000", *extra)
+        self.assertEqual(scans, [len(self.entries[label]) for label in sr.COMPILERS])
+        return result
+
+    def test_slow_header_scans_leave_a_deterministic_sample_instead_of_timing_out(self):
+        summary = self.root / "summary.md"
+        code, out, err = self.slow_header_run(400, "--summary-file", str(summary))
+        self.assertEqual(code, sr.EXIT_DEFERRED, err.splitlines()[-1])
+        count = len(self.compiled)
+        self.assertEqual(count, 26)  # 13 complete 15-second batches at two jobs.
+        self.assertEqual(self.compiled[:2], [f"clang++:{TU}", f"g++:{TU}"])
+        selected = len(self.oversized_pairs())
+        self.assertIn(f"the remaining {selected - count} were NOT analyzed", err)
+        self.assertNotIn("strict ratchet ok", out)
+        report = summary.read_text(encoding="utf-8")
+        self.assertIn(f"selected_pairs {selected}", report)
+        self.assertIn("sample_seconds_left 200", report)
+        self.assertIn(f"analyzed {count}", report)
+        self.assertIn("status: deferred", report)
+        # The job deadline can shorten the step even if the scans are faster.
+        first = self.compiled.copy()
+        self.assertEqual(self.slow_header_run(100, job_left=300)[0], sr.EXIT_DEFERRED)
+        self.assertEqual(self.compiled, first)
+        # A matching schema 1 still needs the whole planned sample to pass.
+        self.write_override(selection=re.search(r'"selection": "([0-9a-f]{64})"', err)[1])
+        self.assertEqual(self.slow_header_run(400)[0], 0)
+        self.assertEqual(self.compiled, first)
+
+    def test_no_time_for_one_sample_pair_fails_even_with_matching_override(self):
+        self.write_baseline(Counter())
+        self.write_override(selection=self.fingerprint())
+        summary = self.root / "summary.md"
+        code, out, err = self.slow_header_run(595, "--summary-file", str(summary))
+        self.assertEqual(code, 5, err.splitlines()[-1])
+        self.assertEqual(self.compiled, [])
+        self.assertIn("insufficient time for even one", err)
+        self.assertNotIn("strict ratchet ok", out)
+        self.assertIn("status: insufficient_sample_budget", summary.read_text(encoding="utf-8"))
+
+    def test_slow_header_scans_do_not_mask_a_sample_violation(self):
+        self.violation()
+        code, _, err = self.slow_header_run(400)
+        self.assertEqual(code, sr.EXIT_VIOLATION, err.splitlines()[-1])
+        self.assertIn(f"{TU} [clang] {TU} -Wshadow", err)
+
+    def test_slow_header_scans_only_bound_the_unreviewed_sample(self):
+        self.oversized()
+        reviewed = [line for line in self.oversized_pairs() if line.startswith("gcc ")]
+        self.write_reviewed(reviewed)
+        code, _, err = self.slow_header_run(400)
+        self.assertEqual(code, sr.EXIT_DEFERRED, err.splitlines()[-1])
+        self.assertIn("41 unreviewed", err)
+        self.assertTrue(0 < len(self.compiled) < sr.DEFAULT_MAX_PAIRS)
+        self.assertTrue(all(unit.startswith("clang++:") for unit in self.compiled))
+        # At the cap all remaining pairs are required. A partial run cannot pass.
+        self.write_reviewed(sorted([*reviewed, f"clang {TU}"]))
+        self.assertEqual(self.slow_header_run(400)[0], sr.EXIT_BUDGET)
+        self.write_reviewed(self.oversized_pairs())
+        self.assertEqual(self.slow_header_run(595)[0], 0)
+        self.assertEqual(self.compiled, [])
+
     def test_oversized_header_selection_fails_instead_of_passing_silently(self):
         self.write_baseline(Counter())
         code, out, err = self.run_with(self.oversized())
@@ -889,6 +975,90 @@ class RunTests(unittest.TestCase):
         return [mock.patch.object(sr.CT, "select", REAL_SELECT),
                 mock.patch.object(sr.CT, "dependencies", side_effect=dependencies),
                 mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True))]
+
+    def fast_scans(self, patches):
+        """Run the fast-checks producer, deferring replay after the real selector."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        scans = Path(temporary.name) / "scans.json"
+        output = scans.with_name("output")
+        self.write_baseline(Counter())
+        (self.root / ".clang-tidy").touch()
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/tidy.sh").touch()
+        log = io.StringIO()
+        with contextlib.ExitStack() as stack, contextlib.redirect_stderr(log), contextlib.redirect_stdout(log), \
+                mock.patch.object(sr.CT.subprocess, "check_output", return_value=b""), \
+                mock.patch.object(sr.CT, "ci_cache_key", return_value="fake"), \
+                mock.patch.object(sr.CT, "CI_REPLAY_VARIANT_BUDGET", 1):
+            for patch in patches:
+                stack.enter_context(patch)
+            code = sr.CT.main(["ci", "--root", str(self.root), "--build-dir", "build/gcc",
+                               "--clang-build-dir", "build/clang", "--scan-file", str(scans),
+                               "--output", str(output)])
+        self.assertEqual(code, 0, log.getvalue())
+        digest = hashlib.sha256(scans.read_bytes()).hexdigest()
+        self.assertEqual(output.read_text(encoding="utf-8").strip(), f"scan_sha256={digest}")
+        return ["--scan-file", str(scans), "--scan-sha256", digest]
+
+    def reuse_fast_scans(self, patches):
+        options = self.fast_scans(patches)
+        with mock.patch.object(sr.CT, "dependencies", side_effect=AssertionError("unexpected rescan")), \
+                mock.patch.object(sr.CT, "select", REAL_SELECT), \
+                mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True)):
+            return self.main("--committed-only", *options, tu=None)
+
+    def test_fast_scans_preserve_the_full_sample_and_fingerprint(self):
+        code, _, err = self.reuse_fast_scans(self.oversized())
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+        self.assertEqual(len(self.compiled), sr.DEFAULT_MAX_PAIRS)
+        fingerprint = hashlib.sha256("\n".join(self.oversized_pairs()).encode()).hexdigest()
+        self.assertIn(fingerprint, err)
+        self.assertIn("reusing", err)
+
+    def test_fast_scans_preserve_compiler_specific_consumers_after_sorting(self):
+        self.changed = {self.header}
+        patches = self.per_compiler_dependencies({"gcc": {self.tu}, "clang": {self.other}})
+        code, _, err = self.reuse_fast_scans(patches)
+        self.assertEqual(code, 0, err)
+        self.assertCountEqual(self.compiled, [f"clang++:{OTHER}", f"g++:{TU}"])
+
+    def test_unusable_fast_scans_rescan_both_databases_and_find_new_consumers(self):
+        self.changed = {self.header}
+        options = self.fast_scans(self.real_selection({self.tu}))
+        scans = Path(options[1])
+        self.output[OTHER] = gcc_line(str(self.header), 12, "shadow")
+
+        def expect_rescan(reason, *flags, digest=options[-1]):
+            with self.subTest(reason=reason), mock.patch.object(sr.CT, "select", REAL_SELECT), \
+                    mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True)), \
+                    mock.patch.object(sr.CT, "dependencies",
+                                      side_effect=lambda e: {e["file"], self.header}) as scan:
+                self.compiled.clear()
+                code, _, err = self.main(*flags, *options[:-1], digest, tu=None)
+                self.assertEqual(scan.call_count, 4, err)
+                self.assertEqual(len(self.compiled), 4)
+                self.assertEqual(code, sr.EXIT_VIOLATION, err)
+                self.assertIn(f"{OTHER} [clang]", err)
+
+        expect_rescan("local edit")
+        expect_rescan("missing step output", "--committed-only", digest="")
+        expect_rescan("wrong digest", "--committed-only", digest="0" * 64)
+        entry = self.entries["clang"][0]
+        with mock.patch.dict(entry, arguments=[*entry["arguments"], "-DOTHER"]):
+            expect_rescan("changed command", "--committed-only")
+        generated = self.root / "build/new.h"
+        generated.touch()
+        expect_rescan("new generated file", "--committed-only")
+        generated.unlink()
+        data = json.loads(scans.read_bytes())
+        data["scans"]["clang"].pop()
+        scans.write_text(json.dumps(data), encoding="utf-8")
+        expect_rescan("missing variant", "--committed-only", digest=hashlib.sha256(scans.read_bytes()).hexdigest())
+        scans.write_bytes(b"truncated")
+        expect_rescan("corrupt file", "--committed-only")
+        scans.unlink()
+        expect_rescan("missing file", "--committed-only")
 
     def test_a_clang_only_consumer_of_a_changed_header_is_kept(self):
         self.write_baseline(Counter())
