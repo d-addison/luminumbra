@@ -597,7 +597,9 @@ class FarBudgetTests(unittest.TestCase):
             cell = next(c for c in cells if c['world'] == world['id'] and c['workload'] == 'traversal')
             result = budget.evaluate(data, matrix, cell, world, script)
             self.assertEqual(result['state'], 'complete')
-            self.assertFalse(budget.render_budget.verdict_passes(result['verdict']))
+            self.assertEqual(result['verdict']['schema'], budget.HEADLESS_TIMING)
+            with self.assertRaisesRegex(ValueError, 'gl_renderer'):
+                budget.render_budget.verdict_passes(result['verdict'])
             self.assertEqual(result['metrics']['phases']['measured']['frames'], 1800)
             if kind == 'edit':
                 settled = next(c for c in cells if c['world'] == 'edited' and c['workload'] == 'settled')
