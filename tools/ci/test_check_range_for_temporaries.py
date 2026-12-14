@@ -25,6 +25,46 @@ def body(header):
 
 
 class FlaggedTests(unittest.TestCase):
+    def test_reference_preserving_conditionals_and_commas_are_flagged(self):
+        for expression in (
+            "flag ? std::move(named) : std::move(Json::parse(t))",
+            "flag ? std::move(Json::parse(t)) : std::move(named)",
+            "(side_effect(), std::move(Json::parse(t)))",
+            "(flag ? std::move(named) : (side_effect(), std::move(Json::parse(t))))",
+            "flag ? std::move(named) : other ? std::move(named) : std::move(Json::parse(t))",
+            "flag ? ::std::forward<Json>(named) : ::std::forward<Json>(Json::parse(t))",
+            "flag ? std::forward<decltype(named)>(named) : std::forward<decltype(named)>(Json::parse(t))",
+            "(first(), second(), std::move(Json::parse(t)))",
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(lines_of(body(f"for (auto&& x : {expression})")), [2])
+        for expression in (
+            "(std::move(Json::parse(t)), named)",
+            "flag ? std::move(Json::parse(t)) : static_cast<const Json&>(named)",
+            "flag ? static_cast<Json&&>(Json::parse(t)) : std::move(named)",
+            "(side_effect(), Json::parse(t))",
+            "flag ? named : other ? named : std::move(Json::parse(t))",
+            "flag ? std::move(named) :",
+            "(side_effect(),)",
+            "std::forward<Json&>>((Json::parse(t)))",
+        ):
+            with self.subTest(quiet=expression):
+                self.assertEqual(lines_of(body(f"for (auto&& x : {expression})")), [])
+
+    def test_reinterpret_reference_casts_do_not_extend_xvalue_lifetimes(self):
+        for operand in ("static_cast<Json&&>(Json::parse(t))", "std::move(Json::parse(t))"):
+            with self.subTest(operand=operand):
+                self.assertEqual(lines_of(body(
+                    f"for (auto&& x : reinterpret_cast<const Json&&>({operand}))")), [2])
+
+    def test_whitespace_splices_leave_msvc_active_loops_visible(self):
+        for trailing in (" ", "\t", "\f", "\v"):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(trailing=trailing, newline=newline):
+                    self.assertEqual(lines_of(
+                        f'// example \\{trailing}{newline}'
+                        f'for (auto&& x : Json::parse(t).at("x")) {{}}{newline}'), [2])
+
     def test_the_1817_pre_fix_lines_are_flagged(self):
         for header in (
             'for (const auto& check : Json::parse(report.json).at("checks")) {',
@@ -247,7 +287,7 @@ class QuietTests(unittest.TestCase):
                 self.assertEqual(lines_of(body(f"for (auto& check : {expression})")), [])
 
     def test_reference_casts_of_a_bare_parse_result_stay_quiet(self):
-        # Reference casts preserve lifetime extension; reference-returning calls do not.
+        # Only static_cast and const_cast preserve lifetime extension.
         for expression in (
             "static_cast<Json&>(Json::parse(text))",
             "static_cast<Json&&>(Json::parse(text))",
@@ -262,7 +302,8 @@ class QuietTests(unittest.TestCase):
             "((static_cast<const Json&>((Json::parse(text)))))",
         ):
             with self.subTest(expression=expression):
-                self.assertEqual(lines_of(body(f"for (auto&& check : {expression})")), [])
+                expected = [2] if expression.startswith("reinterpret_cast") else []
+                self.assertEqual(lines_of(body(f"for (auto&& check : {expression})")), expected)
 
     def test_wrapping_a_bare_parse_result_is_quiet_when_it_is_not_the_whole_range(self):
         # named is a Json lvalue, so either conditional branch order yields an owning prvalue.
@@ -322,7 +363,8 @@ class QuietTests(unittest.TestCase):
                     "    for (auto& check : named) {}\n"
                     "}\n"
                 )
-                self.assertEqual(lines_of(source), [])
+                ending = splice.removesuffix("\n").removesuffix("\r")
+                self.assertEqual(lines_of(source), [3] if ending[-1].isspace() else [])
 
     def test_an_unspliced_backslash_does_not_extend_a_line_comment(self):
         source = (
@@ -333,8 +375,8 @@ class QuietTests(unittest.TestCase):
         )
         self.assertEqual(lines_of(source), [3])
 
-    def test_compiler_accepted_splices_with_trailing_whitespace_hide_the_loop(self):
-        # GCC and Clang also splice when horizontal whitespace follows the backslash.
+    def test_nonportable_splices_with_trailing_whitespace_leave_the_loop_visible(self):
+        # MSVC does not splice when horizontal whitespace follows the backslash.
         for trailing in (" ", "   ", "\t", " \t ", "\f", "\v"):
             for newline in ("\n", "\r\n"):
                 with self.subTest(trailing=trailing, newline=newline):
@@ -344,7 +386,7 @@ class QuietTests(unittest.TestCase):
                         f'    for (auto& check : Json::parse(text).at("a")) {{}}{newline}'
                         f"}}{newline}"
                     )
-                    self.assertEqual(lines_of(source), [])
+                    self.assertEqual(lines_of(source), [3])
 
     def test_consecutive_standard_and_whitespace_splices_keep_real_line_numbers(self):
         source = (
@@ -356,7 +398,7 @@ class QuietTests(unittest.TestCase):
             '    for (auto& check : Json::parse(text).at("seen")) {}\n'
             "}\n"
         )
-        self.assertEqual(lines_of(source), [6])
+        self.assertEqual(lines_of(source), [5, 6])
 
     def test_whitespace_followed_by_a_nonblank_does_not_splice_a_comment(self):
         for ending in ("\\ x", "\\\tx", "\\ \tx", "\\ ", "\\\t"):

@@ -13,6 +13,9 @@ import unittest
 from unittest import mock
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 FIXTURE = runpy.run_path(str(Path(__file__).with_name('test_diagnostic_capture.py')))
 checker, Bundle = FIXTURE['checker'], FIXTURE['Bundle']
 KINDS = tuple(checker.CHECK_CHANNELS) + ('weather',)
@@ -174,7 +177,7 @@ class CaptureChecks(unittest.TestCase):
         output = self.root / 'worst.svg'
         result = subprocess.run([sys.executable, '-I', '-B', str(MONTAGE), '--diagnostics',
                                  str(self.bundle.path(checker.SUFFIX)), '--rois', str(self.config),
-                                 '--output', str(output)], capture_output=True, text=True, timeout=20)
+                                 '--output', str(output)], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
         document = ET.fromstring(output.read_text(encoding='utf-8'))
         labels = ''.join(document.itertext())

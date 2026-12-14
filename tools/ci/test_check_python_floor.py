@@ -177,6 +177,79 @@ class MethodTests(unittest.TestCase):
                 self.assertEqual(scan(source), [])
 
 
+# The child launch from the command cancellation test before the 3.10 floor job
+# caught it: on 3.10 str(signal.SIGTERM) is "Signals.SIGTERM", which the child's
+# int(sys.argv[4]) refuses, so every subtest failed before printing "ready".
+PRE_FIX_SIGNAL_ARGV = """
+import signal
+import subprocess
+import sys
+
+
+def launch(script, root, mode):
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        subprocess.Popen([sys.executable, str(script), str(root), mode, str(signum)])
+"""
+
+POST_FIX_SIGNAL_ARGV = PRE_FIX_SIGNAL_ARGV.replace("str(signum)", "str(int(signum))")
+
+
+class SignalEnumStringTests(unittest.TestCase):
+    def test_pre_fix_signal_argv_is_flagged(self):
+        findings = scan(PRE_FIX_SIGNAL_ARGV)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("case.py:9:", findings[0])
+        self.assertIn("signal enum member", findings[0])
+        self.assertIn("int(signum)", findings[0])
+
+    def test_post_fix_signal_argv_is_quiet(self):
+        self.assertEqual(scan(POST_FIX_SIGNAL_ARGV), [])
+
+    def test_visible_signal_members_in_string_conversions(self):
+        flagged = (
+            "import signal\nstr(signal.SIGTERM)\n",
+            "import signal as s\nstr(s.SIGINT)\n",
+            "from signal import SIGTERM\nstr(SIGTERM)\n",
+            "import signal\nstr(signal.SIG_DFL)\n",
+            "import signal\nsig = signal.SIGTERM\nstr(sig)\n",
+            "import signal\nfirst = signal.SIGTERM\nsecond = first\nstr(second)\n",
+            "import signal\nfor sig in [signal.SIGTERM, signal.SIGHUP]:\n    str(sig)\n",
+            "import signal\n[str(s) for s in (signal.SIGTERM, signal.SIGINT)]\n",
+            "import signal\nf'{signal.SIGTERM!s}'\n",
+            "import signal\n'{!s}'.format(signal.SIGTERM)\n",
+            "import signal\n'%s' % signal.SIGTERM\n",
+            "import signal\n'%s %s' % ('x', signal.SIGTERM)\n",
+        )
+        for source in flagged:
+            with self.subTest(source=source):
+                self.assertEqual(len(scan(source)), 1, scan(source))
+
+    def test_numeric_and_named_forms_and_unknown_values_are_quiet(self):
+        quiet = (
+            "import signal\nstr(int(signal.SIGTERM))\n",
+            "import signal\nstr(signal.SIGTERM.value)\n",
+            "import signal\nstr(signal.SIGTERM.name)\n",
+            # format() already uses the integer on 3.10.
+            "import signal\nf'{signal.SIGTERM}'\n",
+            "import signal\n'{}'.format(signal.SIGTERM)\n",
+            "import signal\n'%d' % signal.SIGTERM\n",
+            "import signal\nf'{signal.SIGTERM!r}'\n",
+            # Not visibly a member: no data flow beyond literal bindings.
+            "def f(signum):\n    return str(signum)\n",
+            "import signal\nfor sig in (signal.SIGTERM, 9):\n    str(sig)\n",
+            "import signal\nstr(signal.Signals)\n",
+            "import signal\nstr(signal.signal)\n",
+            "SIGTERM = 15\nstr(SIGTERM)\n",
+        )
+        for source in quiet:
+            with self.subTest(source=source):
+                self.assertEqual(scan(source), [])
+
+    def test_version_guard_quiets_and_a_higher_floor_retires_the_rule(self):
+        guarded = "import signal, sys\nif sys.version_info >= (3, 11):\n    str(signal.SIGTERM)\n"
+        self.assertEqual(scan(guarded), [])
+        self.assertEqual(scan(PRE_FIX_SIGNAL_ARGV, (3, 11)), [])
+
 class SyntaxTests(unittest.TestCase):
     def test_syntax_newer_than_the_floor_is_flagged_and_cannot_be_guarded(self):
         cases = {
@@ -402,6 +475,172 @@ class RegistrationTests(unittest.TestCase):
         spec.loader.exec_module(ci_paths)
         self.assertIn("tools/ci/test_check_python_floor.py", ci_paths.PYTHON_TESTS)
         self.assertIn("tools/ci/check_python_floor.py", ci_paths.PYTHON_MODULES)
+
+"""Deterministic Python floor syntax, API and guard regressions."""
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SPEC = importlib.util.spec_from_file_location("python_floor", Path(__file__).with_name("check_python_floor.py"))
+floor = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(floor)
+
+
+class PythonFloorTests(unittest.TestCase):
+    def test_explicit_apis_and_aliases_are_refused(self):
+        required = {"sys.flags.safe_path", "tomllib", "ExceptionGroup", "typing.Self",
+                    "datetime.UTC", "hashlib.file_digest", "asyncio.TaskGroup",
+                    "enum.StrEnum", "contextlib.chdir"}
+        self.assertTrue(required <= floor.APIS.keys())
+        for api in floor.APIS:
+            module, _, member = api.partition(".")
+            source = f"import {module}\n{api}\n" if member else f"import {api}\n"
+            with self.subTest(api=api):
+                self.assertTrue(floor.findings(source))
+        for source in ("import sys as s\ns.flags.safe_path\n",
+                       "from typing import Self as S\nvalue: S\n",
+                       "from asyncio import TaskGroup\nTaskGroup()\n",
+                       "ExceptionGroup('errors', [])\n"):
+            self.assertTrue(floor.findings(source), source)
+
+    def test_guards_are_specific_and_only_protect_their_body(self):
+        guards = (
+            "sys.version_info >= (3, 11)",
+            "sys.version_info[:2] > (3, 10)",
+            "(3, 11) <= sys.version_info",
+            "hasattr(sys.flags, 'safe_path')",
+            "getattr(sys.flags, 'safe_path', False)",
+        )
+        for guard in guards:
+            with self.subTest(guard=guard):
+                self.assertEqual(floor.findings(f"import sys\nif {guard}:\n    sys.flags.safe_path\n"), [])
+                self.assertTrue(floor.findings(f"import sys\nif {guard}:\n    pass\nsys.flags.safe_path\n"))
+                self.assertTrue(floor.findings(f"import sys\nif {guard}:\n    pass\nelse:\n    sys.flags.safe_path\n"))
+        for guard in ("hasattr(sys, 'other')", "sys.version_info >= (3, 9)",
+                      "hasattr(sys.flags, 'safe_path') or unknown", "unknown"):
+            self.assertTrue(floor.findings(f"import sys\nif {guard}:\n    sys.flags.safe_path\n"))
+        self.assertEqual(floor.findings("import sys\nif sys.version_info < (3, 11):\n    pass\nelse:\n    sys.flags.safe_path\n"), [])
+        self.assertEqual(floor.findings("import sys\ngetattr(sys.flags, 'safe_path', False)\n"), [])
+        self.assertTrue(floor.findings("import sys\ngetattr(sys.flags, 'safe_path')\n"))
+
+    def test_exception_guards_only_cover_the_try_body(self):
+        for exception in ("AttributeError", "(ImportError, AttributeError)"):
+            self.assertEqual(floor.findings(f"import sys\ntry:\n    sys.flags.safe_path\nexcept {exception}:\n    pass\n"), [])
+        self.assertEqual(floor.findings("try:\n    import tomllib\nexcept ImportError:\n    pass\n"), [])
+        for source in ("try:\n    import tomllib\nexcept ValueError:\n    pass\n",
+                       "import sys\ntry:\n    pass\nexcept AttributeError:\n    sys.flags.safe_path\n",
+                       "import sys\ntry:\n    pass\nexcept AttributeError:\n    pass\nelse:\n    sys.flags.safe_path\n"):
+            self.assertTrue(floor.findings(source))
+
+    def test_unittest_skip_guards(self):
+        for decorator in ("unittest.skipUnless(hasattr(sys.flags, 'safe_path'), 'requires API')",
+                          "unittest.skipIf(sys.version_info < (3, 11), 'requires API')"):
+            source = f"import sys, unittest\n@{decorator}\ndef test_feature():\n    return sys.flags.safe_path\n"
+            self.assertEqual(floor.findings(source), [])
+            self.assertTrue(floor.findings(source + "sys.flags.safe_path\n"))
+        self.assertTrue(floor.findings("import sys, unittest\n@unittest.skipIf(False, '')\ndef test_feature():\n    return sys.flags.safe_path\n"))
+
+    def test_guards_do_not_protect_deferred_execution_or_class_initialization(self):
+        for source in (
+                "import sys\ntry:\n    def later():\n        return sys.flags.safe_path\nexcept AttributeError:\n    pass\nlater()\n",
+                "import sys, unittest\n@unittest.skipUnless(hasattr(sys.flags, 'safe_path'), '')\n"
+                "class TestFeature(unittest.TestCase):\n    value = sys.flags.safe_path\n",
+                "import sys, unittest\n@unittest.skipUnless(hasattr(sys.flags, 'safe_path'), '')\n"
+                "class TestFeature(unittest.TestCase):\n    def test_feature(self, value=sys.flags.safe_path):\n        pass\n"):
+            self.assertTrue(floor.findings(source), source)
+        self.assertEqual(floor.findings(
+            "import sys, unittest\n@unittest.skipUnless(hasattr(sys.flags, 'safe_path'), '')\n"
+            "class TestFeature(unittest.TestCase):\n    def test_feature(self):\n        return sys.flags.safe_path\n"), [])
+
+    def test_imports_in_other_scopes_cannot_hide_or_rebind_apis(self):
+        for source in (
+                "import sys as s\ndef helper():\n    import unrelated as s\ns.flags.safe_path\n",
+                "from typing import Self as S\ndef helper():\n    from unrelated import S\nvalue: S\n"):
+            self.assertTrue(floor.findings(source), source)
+        self.assertEqual(floor.findings("import sys\ndef helper():\n    import unrelated as sys\n"
+                                        "    return sys.flags.safe_path\n"), [])
+
+    def test_builtin_absence_and_guarded_module_fallback(self):
+        self.assertTrue(floor.findings("try:\n    ExceptionGroup('x', [])\nexcept AttributeError:\n    pass\n"))
+        self.assertTrue(floor.findings("import builtins\nbuiltins.ExceptionGroup('x', [])\n"))
+        for expression in ("builtins.ExceptionGroup", "getattr(builtins, 'ExceptionGroup')"):
+            with self.subTest(expression=expression):
+                self.assertEqual(floor.findings("import builtins\ntry:\n    " + expression +
+                                                "\nexcept AttributeError:\n    pass\n"), [])
+                self.assertTrue(floor.findings("import builtins\ntry:\n    " + expression +
+                                               "\nexcept NameError:\n    pass\n"))
+        self.assertEqual(floor.findings("try:\n    ExceptionGroup('x', [])\nexcept NameError:\n    pass\n"), [])
+        self.assertEqual(floor.findings("import builtins\nif hasattr(builtins, 'ExceptionGroup'):\n"
+                                        "    ExceptionGroup('x', [])\n"), [])
+        self.assertEqual(floor.findings("try:\n    import tomllib\nexcept ImportError:\n"
+                                        "    import fallback_toml as tomllib\ntomllib.loads('')\n"), [])
+
+    def test_floor_configuration_and_cli_refuse_invalid_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "cmake").mkdir()
+            path = root / "cmake/jolt_startup.cmake"
+            for text in ("", "find_package(Python3 3.10 REQUIRED)\n" * 2):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "expected one Python floor"):
+                    floor.python_floor(root)
+            path.write_text("find_package(Python3 3.10 REQUIRED)\n", encoding="utf-8")
+            self.assertEqual(floor.python_floor(root), (3, 10))
+            fixture = root / "fixture.py"
+            for payload in (None, b"\xff", b"if partial:"):
+                if payload is not None:
+                    fixture.write_bytes(payload)
+                result = subprocess.run([sys.executable, "-I", "-B", str(Path(floor.__file__)), str(fixture)],
+                                        capture_output=True, text=True, encoding="utf-8", check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Python floor", result.stdout + result.stderr)
+
+    def test_version_guard_must_exclude_every_floor_patch(self):
+        for guard in ("sys.version_info > (3, 10, 1)",
+                      "sys.version_info == (3, 10, 5, 'final', 0)",
+                      "sys.version_info[2] == 12", "sys.version_info >= [3, 11]"):
+            with self.subTest(guard=guard):
+                self.assertTrue(floor.findings(f"import sys\nif {guard}:\n    sys.flags.safe_path\n"))
+        self.assertEqual(floor.findings("import sys\nif sys.version_info >= (3, 11, 0):\n"
+                                        "    sys.flags.safe_path\n"), [])
+
+    def test_deferred_expression_errors_escape_an_enclosing_try(self):
+        for expression in ("lambda: sys.flags.safe_path", "(sys.flags.safe_path for item in [1])"):
+            with self.subTest(expression=expression):
+                self.assertTrue(floor.findings("import sys\ntry:\n    later = " + expression +
+                                               "\nexcept AttributeError:\n    pass\n"))
+        self.assertEqual(floor.findings("import sys\ntry:\n    later = (item for item in sys.flags.safe_path)\n"
+                                        "except AttributeError:\n    pass\n"), [])
+
+    def test_syntax_is_parsed_at_floor_even_inside_a_guard(self):
+        for source in ("try:\n    pass\nexcept* ValueError:\n    pass\n",
+                       "type Alias = int\n"):
+            self.assertTrue(floor.findings(source))
+        self.assertEqual(floor.findings("match value:\n    case 1: pass\n"), [])
+
+    def test_local_names_strings_and_comments_are_quiet(self):
+        self.assertEqual(floor.findings("# sys.flags.safe_path\ntext = 'typing.Self'\n"
+                                        "def file_digest(): pass\nfile_digest()\n"), [])
+
+    def test_repository_and_floor_source_of_truth(self):
+        self.assertEqual(floor.python_floor(), (3, 10))
+        self.assertEqual(floor.scan(floor.ROOT)[0], [])
+        result = subprocess.run([sys.executable, "-I", "-B", str(Path(floor.__file__)), "--print-floor"],
+                                capture_output=True, text=True, encoding="utf-8", check=False)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "3.10"))
+
+    def test_cli_refuses_unguarded_read_and_accepts_getattr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.py"
+            for source, expected in (("import sys\nsys.flags.safe_path\n", 1),
+                                     ("import sys\ngetattr(sys.flags, 'safe_path', False)\n", 0)):
+                path.write_text(source, encoding="utf-8")
+                result = subprocess.run([sys.executable, "-I", "-B", str(Path(floor.__file__)), str(path)],
+                                        capture_output=True, text=True, encoding="utf-8", check=False)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

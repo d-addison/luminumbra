@@ -13,6 +13,9 @@ import unittest
 
 from test_client import client_module, running, state, wait_for, wire
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 class OwnedProcessCompletion(unittest.TestCase):
     def test_job_drain_precedes_handle_release_including_failure_paths(self):
@@ -183,13 +186,13 @@ time.sleep(60)
                 pids = json.loads(receipt.read_text(encoding="utf-8"))
                 self.assertTrue(all(running(pid) for pid in pids.values()))
                 owner.kill()  # No cleanup callback: only the OS-owned job remains.
-                owner.wait(timeout=3)
-                wait_for(lambda: all(not running(pid) for pid in pids.values()), timeout=3)
+                owner.wait(timeout=HANG_GUARD_SECONDS)
+                wait_for(lambda: all(not running(pid) for pid in pids.values()), timeout=HANG_GUARD_SECONDS)
             finally:
                 try:
                     if owner.poll() is None:
                         owner.kill()
-                    owner.wait(timeout=3)
+                    owner.wait(timeout=HANG_GUARD_SECONDS)
                 finally:
                     owner._handle.Close()
 

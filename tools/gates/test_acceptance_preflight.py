@@ -9,6 +9,10 @@ import subprocess
 import tempfile
 import unittest
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 GATES = Path(__file__).resolve().parent
 SHELL = shutil.which("pwsh") or shutil.which("powershell")
@@ -24,8 +28,7 @@ class AcceptancePreflightTests(unittest.TestCase):
     def run_script(self, script, *args):
         return subprocess.run(
             [SHELL, "-NoProfile", "-NonInteractive", "-File", str(script), *map(str, args)],
-            capture_output=True, text=True, timeout=30,
-        )
+            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
 
     def run_orchestrator(self, out, *args):
         # No executable exists: stale output must be refused before client

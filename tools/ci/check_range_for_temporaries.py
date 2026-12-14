@@ -25,8 +25,8 @@ inspected: even .get<T>() that copies is flagged.
 A bare parse result that a reference-returning wrapper alone forms the range
 expression of is flagged too, such as std::move(Json::parse(text)): the wrapper's
 reference is what the loop binds, so the parse temporary is not lifetime-extended.
-The wrappers are move, as_const and forward<...>. Reference casts preserve lifetime
-extension of the bare temporary, so cast-only ranges stay quiet. ref and cref return
+The wrappers are move, as_const and forward<...>. static_cast and const_cast preserve
+lifetime extension of the bare temporary; reinterpret_cast does not. ref and cref return
 a reference_wrapper value and a cast to a non-reference type returns a prvalue, so
 those stay quiet, as does iterating the bare result directly or inside grouping
 parentheses only.
@@ -35,9 +35,9 @@ Bind the temporary to a local, or append the marker named by EXEMPT in a comment
 on the for header or the line above it for a deliberate exception.
 
 Comments and string, character and raw-string literals are ignored. A line comment
-continues across a backslash followed by a newline (CRLF included), including
-intervening horizontal whitespace as accepted by GCC and Clang. Headers that span
-several lines and C++20 range-for init-statements are handled.
+continues across a backslash immediately followed by a newline (CRLF included).
+Intervening whitespace is not a portable splice: MSVC compiles the following line.
+Headers that span several lines and C++20 range-for init-statements are handled.
 
 Exit status: 0 clean, 1 findings, 2 unreadable input.
 """
@@ -65,14 +65,13 @@ REFERENCE_WRAPPER = re.compile(
 # Wrappers that return a reference the range-for would bind in place of the
 # parse temporary. ref and cref return a reference_wrapper value instead, which
 # is not a reference to the temporary, so a bare parse result inside them stays quiet.
-# Reference casts also stay quiet: they preserve the temporary's lifetime extension.
-BARE_RESULT_WRAPPERS = {"move", "as_const", "forward"}
+# reinterpret_cast is transparent to references but does not extend lifetimes.
+BARE_RESULT_WRAPPERS = {"move", "as_const", "forward", "reinterpret_cast"}
 # Comments and literals are blanked before analysis. Numbers are consumed as a
 # unit so a digit separator (1'000) is never read as a character literal.
-# Mask splices with intervening horizontal whitespace too: GCC and Clang accept
-# them, so the next physical line remains part of the comment on those compilers.
+# Only mask splices shared by all supported compilers, including MSVC.
 LEXEMES = re.compile(
-    r"(?P<comment>//(?:\\[ \t\f\v]*\r?\n|[^\n\\]|\\)*|/\*.*?(?:\*/|\Z))"
+    r"(?P<comment>//(?:\\\r?\n|[^\n\\]|\\)*|/\*.*?(?:\*/|\Z))"
     r'|(?P<raw>(?<![\w$])(?:u8|u|U|L)?R"(?P<delim>[^\s()\\"]{0,16})\(.*?\)(?P=delim)")'
     r"|(?P<number>(?<![\w$])\d(?:[\w.]|'(?=\w)|(?<=[eEpP])[+-])*)"
     r'|(?P<string>"(?:\\.|[^"\\\n])*")'
@@ -249,7 +248,110 @@ def closes_the_expression(expression: str, start: int, groupings: int) -> bool:
     return not rest.strip()
 
 
+def value_parts(expression: str) -> list[tuple[int, str]]:
+    """Value operands of grouping, comma and conditional expressions, with offsets.
+
+    Calls, lists, subscripts and template arguments are opaque here. An empty
+    list denotes a leaf, including partial syntax that this lexical scan cannot split.
+    """
+    start = len(expression) - len(expression.lstrip())
+    end = len(expression.rstrip())
+    while start < end and expression[start] == "(" and matching_close(expression, start) == end - 1:
+        start += 1
+        end -= 1
+        while start < end and expression[start].isspace():
+            start += 1
+        while end > start and expression[end - 1].isspace():
+            end -= 1
+    question = -1
+    colon = -1
+    nesting = 0
+    comma = -1
+    index = start
+    while index < end:
+        char = expression[index]
+        if char in OPENERS:
+            close = matching_close(expression, index)
+            if close < 0:
+                return []
+            index = close + 1
+            continue
+        if char == "<" and re.search(r"\b(?:forward|static_cast|const_cast|reinterpret_cast)\s*$",
+                                      expression[start:index]):
+            depth = 1
+            index += 1
+            while index < end and depth:
+                depth += (expression[index] == "<") - (expression[index] == ">")
+                index += 1
+            if depth:
+                return []
+            continue
+        if char == "?":
+            if question < 0:
+                question = index
+            nesting += 1
+        elif char == ":" and expression[index - 1:index] != ":" and expression[index + 1:index + 2] != ":":
+            nesting -= 1
+            if nesting == 0 and colon < 0:
+                colon = index
+        elif char == "," and nesting == 0:
+            comma = index
+        index += 1
+    if comma >= 0:
+        return [(comma + 1, expression[comma + 1:end])]
+    if question >= 0 and colon > question:
+        return [(question + 1, expression[question + 1:colon]), (colon + 1, expression[colon + 1:end])]
+    if start or end < len(expression):
+        return [(start, expression[start:end])] if start < end else []
+    return []
+
+
+def reference_kind(expression: str) -> str | None:
+    """Known value category of reference wrappers/casts; unknown operands may copy."""
+    pending = [expression]
+    kinds = set()
+    while pending:
+        operand = pending.pop()
+        parts = value_parts(operand)
+        if parts:
+            pending.extend(part for _, part in parts)
+            continue
+        # Parentheses inside a template argument (decltype, for example) are
+        # not the wrapper's argument list.
+        opening = next((match.start() for match in re.finditer(r"\(", operand)
+                        if reference_wrapper(operand[:match.start()].rstrip(), whole_expression=True)), -1)
+        if opening < 0 or matching_close(operand, opening) != len(operand) - 1:
+            return None
+        before = operand[:opening].rstrip()
+        wrapper = reference_wrapper(before, whole_expression=True)
+        if wrapper in {None, "ref", "cref"}:
+            return None
+        if wrapper == "move":
+            kinds.add("xvalue")
+        elif wrapper == "as_const":
+            kinds.add("lvalue")
+        else:
+            target = before[before.find("<") + 1:before.rfind(">")].rstrip()
+            kinds.add("xvalue" if target.endswith("&&") or not target.endswith("&") else "lvalue")
+    return next(iter(kinds)) if len(kinds) == 1 else None
+
+
 def temporaries_in(expression: str) -> list[tuple[int, str]]:
+    """Scan value operands, preserving reference-valued conditionals and comma RHSs."""
+    pending = [(0, expression)]
+    found = []
+    while pending:
+        offset, operand = pending.pop()
+        parts = value_parts(operand)
+        left_kind = reference_kind(parts[0][1]) if len(parts) == 2 else None
+        if parts and (len(parts) == 1 or (left_kind is not None and left_kind == reference_kind(parts[1][1]))):
+            pending.extend((offset + start, part) for start, part in parts)
+        else:
+            found.extend((offset + start, callee) for start, callee in simple_temporaries_in(operand))
+    return sorted(found)
+
+
+def simple_temporaries_in(expression: str) -> list[tuple[int, str]]:
     """Return (offset, callee) for each parse-like temporary that dies before the loop body.
 
     That is a parse call the expression chains a member onto, or one that a

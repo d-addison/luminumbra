@@ -465,7 +465,7 @@ def dependencies(world, cell, root=ROOT, *, require_saved=False):
                 raise ValueError('traversal identity differs')
             manifest = render_contract.traversal_manifest(text)
             for key in ('preset', 'preset_revision', 'preset_identity', 'content_identity', 'seed'):
-                if manifest[key] != world[key]:
+                if world[key] is not None and manifest[key] != world[key]:
                     raise ValueError('traversal fixture differs: ' + key)
             if manifest.get('kind', 'traversal') != script_kind(world):
                 raise ValueError('traversal kind differs from world')

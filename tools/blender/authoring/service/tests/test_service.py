@@ -31,6 +31,9 @@ from package import build as package_build
 sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 def glb(document=None):
     document = document or {"asset": {"version": "2.0"}, "scenes": [{"nodes": []}]}
@@ -109,7 +112,7 @@ class Locking(unittest.TestCase):
             except Exception as error:
                 errors.append(error)
         thread = threading.Thread(target=close, daemon=True)
-        self.addCleanup(thread.join, 5)
+        self.addCleanup(thread.join, HANG_GUARD_SECONDS)
         thread.start()
         thread.join(timeout=HANG_GUARD_SECONDS)
         self.assertFalse(thread.is_alive())
@@ -305,7 +308,7 @@ lock.close()
 """
         command = [sys.executable, "-I", "-B", "-c", script,
                    str(Path(__file__).resolve().parents[1]), str(self.project)]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 2, result.stderr)
         legacy_script = """
 import ctypes
@@ -333,19 +336,19 @@ kernel.CloseHandle(handle)
 sys.exit(2 if error == 183 else 0)
 """
         legacy_command = [sys.executable, "-I", "-B", "-c", legacy_script, command[-2], command[-1]]
-        result = subprocess.run(legacy_command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(legacy_command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 2, result.stderr)
         lock.close()
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stderr)
-        result = subprocess.run(legacy_command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(legacy_command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stderr)
         # Hold the exact older service mutex and probe from a new process.
         marker = locking_module.WindowsMigrationLock(self.project)
         handle = marker.kernel.CreateMutexW(None, True, marker.name)
         self.assertTrue(handle)
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
             self.assertEqual(result.returncode, 2, result.stderr)
         finally:
             marker.kernel.ReleaseMutex.argtypes = [locking_module.wintypes.HANDLE]
@@ -368,7 +371,7 @@ os._exit(7)
 """
         result = subprocess.run([sys.executable, "-I", "-B", "-c", script,
                                  str(Path(__file__).resolve().parents[1]), str(self.project)],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 7, result.stderr)
         self.open(WindowsFileLock(self.project))
 
@@ -824,13 +827,13 @@ class Project(unittest.TestCase):
         probe = self.root / "junction-probe"
         if os.name == "nt":
             result = subprocess.run(["cmd", "/c", "mklink", "/J", str(probe), str(target)],
-                                    capture_output=True, timeout=10)
+                                    capture_output=True, timeout=HANG_GUARD_SECONDS)
             if result.returncode == 0:
                 probe.rmdir()
 
                 def junction(link, destination):
                     result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(destination)],
-                                            capture_output=True, timeout=10)
+                                            capture_output=True, timeout=HANG_GUARD_SECONDS)
                     self.assertEqual(result.returncode, 0, result.stderr)
 
                 self.assert_cleanup_link_refusal("job", junction)
@@ -1777,7 +1780,7 @@ class Project(unittest.TestCase):
         env.pop("PYTHONPATH", None)
         command = [sys.executable, str(archive), "--project", str(self.project), "--toolchain", str(self.toolchain)]
         result = subprocess.run(command + ["capabilities"], cwd=self.root, env=env,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stderr)
         capabilities = json.loads(result.stdout)["result"]
         self.assertTrue(capabilities["engine_compilation"])
@@ -1788,13 +1791,13 @@ class Project(unittest.TestCase):
                 document["settings"] = settings
             atomic_json(self.project / "asset.json", document)
             result = subprocess.run(command + ["validate", "asset.json"], cwd=self.root, env=env,
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
             with self.subTest(settings=settings):
                 self.assertEqual(result.returncode, 1 if settings == {"max_tris": True} else 0, result.stderr)
                 if result.returncode:
                     self.assertEqual(json.loads(result.stdout)["findings"][0]["rule_id"], "settings.invalid")
         result = subprocess.run(command + ["validate", "missing.json"], cwd=self.root, env=env,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(json.loads(result.stdout)["ok"])
 
@@ -1810,7 +1813,7 @@ class Project(unittest.TestCase):
                    "--toolchain", str(self.toolchain), "serve"]
         result = subprocess.run(command, input="\n".join(json.dumps(r) for r in requests) + "\n",
                                 env={**os.environ, "LUMINUMBRA_AUTHOR_TOKEN": token},
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=HANG_GUARD_SECONDS)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual([r["ok"] for r in rows], [False, True, False])
@@ -2018,7 +2021,7 @@ class Supervisor(unittest.TestCase):
             fixture = ("from pathlib import Path; Path(" + repr(str(ready)) + ").touch(); " + script)
             # Trigger TimeoutExpired only after the real compiler has entered
             # the fixture. Startup throughput cannot consume a 100 ms budget.
-            bootstrap = """import subprocess,sys,time
+            bootstrap = f"""import subprocess,sys,time
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from luminumbra_author import process
@@ -2026,7 +2029,7 @@ original = subprocess.Popen
 class Child(original):
     def wait(self, timeout=None):
         if sys.argv[4] == 'expire' and timeout == .1:
-            until = time.monotonic()+5
+            until = time.monotonic()+{HANG_GUARD_SECONDS}
             while not Path(sys.argv[3]).exists():
                 if time.monotonic() >= until:
                     raise AssertionError('Compiler readiness was not observed')
@@ -2048,7 +2051,7 @@ process.supervise([sys.executable,'-I','-B','-c',sys.argv[5]],sys.argv[2],float(
                         self.assertLess(time.monotonic(), until, "Compiler did not enter fixture")
                         time.sleep(.005)
                     child.stdin.close()
-                child.wait(timeout=10)
+                child.wait(timeout=HANG_GUARD_SECONDS)
                 self.assertEqual(child.returncode, 0, child.stderr.read().decode())
                 return read_json(output)
             finally:
@@ -2063,10 +2066,10 @@ process.supervise([sys.executable,'-I','-B','-c',sys.argv[5]],sys.argv[2],float(
                     finally:
                         if child.poll() is None:
                             try:
-                                child.wait(timeout=10)
+                                child.wait(timeout=HANG_GUARD_SECONDS)
                             except subprocess.TimeoutExpired:
                                 child.kill()
-                                child.wait(timeout=10)
+                                child.wait(timeout=HANG_GUARD_SECONDS)
 
     def test_logs_are_drained_and_bounded(self):
         result = self.run_child("print('x' * 200000)")

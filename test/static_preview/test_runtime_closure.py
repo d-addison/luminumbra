@@ -7,7 +7,11 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import installed_viewport as probe
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
 
 
 class RuntimeClosureTests(unittest.TestCase):
@@ -95,7 +99,7 @@ class RuntimeClosureTests(unittest.TestCase):
     def test_windows_snapshot_enumerates_only_owned_live_child(self):
         child = subprocess.Popen([sys.executable, '-c',
                                   'import sys,time; print("ready",flush=True); time.sleep(20)'],
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
         try:
             # A separate reader avoids a blocking readiness read on a failed child.
             import queue
@@ -103,7 +107,7 @@ class RuntimeClosureTests(unittest.TestCase):
             ready = queue.Queue(maxsize=1)
             reader = threading.Thread(target=lambda: ready.put(child.stdout.readline()), daemon=True)
             reader.start()
-            self.assertEqual(ready.get(timeout=5), 'ready\n')
+            self.assertEqual(ready.get(timeout=HANG_GUARD_SECONDS), 'ready\n')
             modules = probe.windows_loaded_modules(child)
             actual = modules[Path(sys.executable).name.casefold()]
             self.assertEqual(len(actual), 1)
@@ -113,7 +117,7 @@ class RuntimeClosureTests(unittest.TestCase):
         finally:
             if child.poll() is None:
                 child.kill()
-            child.wait(timeout=5)
+            child.wait(timeout=HANG_GUARD_SECONDS)
             child.stdout.close()
         with self.assertRaisesRegex(probe.wire.Refusal, 'live owned Windows host'):
             probe.windows_loaded_modules(child)

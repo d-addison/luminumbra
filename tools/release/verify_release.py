@@ -35,6 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # directory is appended, not prepended, so it can never shadow a standard module.
 sys.path.append(str(SCRIPT_DIR))
 import validate_release_gates as gates  # noqa: E402
+import validate_sbom as sbom  # noqa: E402
 SIGNER_WORKFLOW = ".github/workflows/release.yml"
 SLSA_PREDICATE = "https://slsa.dev/provenance/v1"
 SPDX_PREDICATE = "https://spdx.dev/Document/v2.3"
@@ -446,7 +447,7 @@ def asset_names(version: str) -> Tuple[str, str]:
 
 def cmd_validate_binary_sbom(python: str, spdx: Path, package: Path,
                              package_name: str, version: str) -> List[str]:
-    return [python, str(SCRIPT_DIR / "validate_sbom.py"), str(spdx), "--package", str(package),
+    return [python, str(SCRIPT_DIR / "validate_sbom.py"), str(spdx), "--binary", "--package", str(package),
             "--package-name", package_name, "--package-version", version]
 
 
@@ -505,7 +506,8 @@ def plan_commands(args: argparse.Namespace) -> List[List[str]]:
 
 def check_sbom_attestation(checks: List[Check], runner: Runner, repo: str, tag: str,
                            expected: str, subject: Path, spdx_path: Path,
-                           attest_check: str, predicate_check: str) -> None:
+                           attest_check: str, predicate_check: str,
+                           subject_digest: Optional[str] = None) -> None:
     """Verify a package's SPDX SBOM attestation and compare its predicate with the sidecar.
 
     The attestation must come from this repository's release workflow at the expected
@@ -517,13 +519,18 @@ def check_sbom_attestation(checks: List[Check], runner: Runner, repo: str, tag: 
         ok, results, detail = attestation_results(runner, argv)
         signer_ok = ok and all(signer_matches(r, repo, tag) for r in results)
         commit_ok = ok and all(commit_pinned(r, expected) for r in results)
-        add_check(checks, attest_check, ok and signer_ok and commit_ok,
+        binding_ok = ok and all(sbom_statement_matches(statement_of(r), subject_digest) for r in results)
+        add_check(checks, attest_check, ok and signer_ok and commit_ok and binding_ok,
                   detail or f"{len(results)} SBOM attestation(s); signer identity "
                   f"{'matches' if signer_ok else 'does NOT match'} "
                   f"{expected_signer(repo, tag)}; source digest "
-                  f"{'pinned' if commit_ok else 'NOT pinned'} to {expected}")
+                  f"{'pinned' if commit_ok else 'NOT pinned'} to {expected}; "
+                  f"SPDX predicate type/package digest {'matches' if binding_ok else 'does NOT match'}")
         try:
-            local_spdx = json.loads(spdx_path.read_text(encoding="utf-8"))
+            if subject_digest is None:
+                local_spdx = json.loads(spdx_path.read_text(encoding="utf-8"))
+            else:
+                _, local_spdx = sbom.read_binary_sbom(spdx_path)
         except ValueError:
             local_spdx = None
         predicates = [statement_of(r).get("predicate") for r in results] if ok else []
@@ -533,6 +540,17 @@ def check_sbom_attestation(checks: List[Check], runner: Runner, repo: str, tag: 
                   if pred_ok else "attested SBOM predicate differs from downloaded SPDX or was unavailable")
     except Exception as exc:
         record_failure(checks, [attest_check, predicate_check], exc)
+
+
+def sbom_statement_matches(statement: dict, digest: Optional[str]) -> bool:
+    if statement.get("predicateType") != SPDX_PREDICATE:
+        return False
+    if digest is None:
+        return True
+    subjects = statement.get("subject")
+    return isinstance(subjects, list) and bool(subjects) and all(
+        isinstance(subject, dict) and isinstance(subject.get("digest"), dict)
+        and subject["digest"].get("sha256") == digest for subject in subjects)
 
 
 def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], Dict[str, dict]]:
@@ -787,7 +805,7 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
             continue
         if present[spdx_name]:
             check_sbom_attestation(checks, runner, repo, tag, expected, paths[package_name],
-                                   paths[spdx_name], sbom_check, sbom_predicate_check)
+                                   paths[spdx_name], sbom_check, sbom_predicate_check, digests[package_name])
         else:
             add_check(checks, sbom_check, False, f"{spdx_name} not downloaded")
             add_check(checks, sbom_predicate_check, False, f"{spdx_name} not downloaded")

@@ -12,10 +12,16 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+namespace Luminumbra::Rendering::Detail {
+using TemporalPublicationProbe = void (*)(bool recording_failure);
+TemporalPublicationProbe& PublicationProbe();
+} // namespace Luminumbra::Rendering::Detail
 
 namespace {
 using namespace Luminumbra::Rendering;
@@ -136,6 +142,46 @@ void ReachFilePublication(TemporalAuditSequence& sequence,
         }
     }
     FAIL() << "file-backed sequence did not reach publication";
+}
+
+TEST(TemporalAuditSequence, PublicationAllocationFailureHasNonallocatingStickyRefusal) {
+    const auto plan = Plan();
+    CompletionDirectory directory;
+    const auto target = directory.path / "sequence.json";
+    TemporalAuditSequence ready(plan, FileBudget(plan));
+    ReachFilePublication(ready, plan, directory.path);
+    for (const bool fail_detail : {false, true}) {
+        auto sequence = ready;
+        struct RestoreProbe {
+            Detail::TemporalPublicationProbe previous = Detail::PublicationProbe();
+            ~RestoreProbe() {
+                Detail::PublicationProbe() = previous;
+            }
+        };
+        bool published = true;
+        {
+            const RestoreProbe restore;
+            Detail::PublicationProbe() = fail_detail ? +[](bool) { throw std::bad_alloc(); }
+                                                    : +[](bool recording_failure) {
+                                                          if (!recording_failure) {
+                                                              throw std::bad_alloc();
+                                                          }
+                                                      };
+            EXPECT_NO_THROW(published = sequence.publishCompletionManifest(target));
+        }
+        EXPECT_FALSE(published);
+        if (fail_detail) {
+            EXPECT_EQ(sequence.refusal(), "publish failed");
+            sequence.refuse();
+            EXPECT_EQ(sequence.refusal(), "publish failed");
+        } else {
+            EXPECT_TRUE(sequence.refusal().starts_with("sequence manifest publication failed: "));
+        }
+        EXPECT_FALSE(sequence.complete());
+        EXPECT_TRUE(sequence.completionManifest().empty());
+        EXPECT_FALSE(std::filesystem::exists(target));
+        EXPECT_FALSE(std::filesystem::exists(directory.path / "sequence.json.tmp"));
+    }
 }
 
 TEST(TemporalAuditSequence, ExactEndpointsBurstsAndHoldsWithoutExtraFrameDeltaTicks) {

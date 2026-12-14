@@ -58,6 +58,22 @@ private:
     const std::optional<std::string> previous_;
 };
 
+TEST(RenderBenchmarkOverrides, JobThrottleEnvironmentValueIsRecordedVerbatim) {
+    for (const char* value : {"0", "1", "invalid"}) {
+        const ScopedEnv environment("LUMINUMBRA_JOB_THROTTLE", value);
+        const auto overrides = Luminumbra::Client::Measurement::render_overrides(0, nullptr);
+        ASSERT_TRUE(overrides.contains("env:LUMINUMBRA_JOB_THROTTLE"));
+        EXPECT_EQ(overrides.at("env:LUMINUMBRA_JOB_THROTTLE"), value);
+        const nlohmann::json report = {{"settings", {{"render_overrides", overrides}}}};
+        const auto decoded = nlohmann::json::parse(report.dump());
+        EXPECT_EQ(decoded.at("settings").at("render_overrides").at("env:LUMINUMBRA_JOB_THROTTLE"),
+                  value);
+    }
+    const ScopedEnv absent("LUMINUMBRA_JOB_THROTTLE", nullptr);
+    EXPECT_FALSE(Luminumbra::Client::Measurement::render_overrides(0, nullptr)
+                     .contains("env:LUMINUMBRA_JOB_THROTTLE"));
+}
+
 template<std::size_t Count>
 auto Arguments(std::array<std::string, Count>& text) {
     std::array<char*, Count> arguments{};

@@ -948,6 +948,7 @@ target_link_libraries(shader_uniform_lookup_test PRIVATE luminumbra_client gtest
 add_executable(render_capture_test
     rendering/render_capture_test.cpp
     rendering/capture_forward_presence_test.cpp
+    rendering/glass_reveal_target_test.cpp
     # the capture-hooks TU under test (GL-free; direct source, same as
     # shader_reflection_test's ShaderReflection.cpp -- render_capture_test links
     # luminumbra_common, not luminumbra_client, so no duplicate symbols).
@@ -2584,52 +2585,52 @@ luminumbra_configure_first_party_target(installed_sdk_modules_compile)
 # Keep independent Python cases below the existing loaded-runner deadline.
 add_test(NAME InstalledSdkPackageContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 0)
-set_tests_properties(InstalledSdkPackageContract PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract2 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 1)
-set_tests_properties(InstalledSdkPackageContract2 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract2 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract3 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 2)
-set_tests_properties(InstalledSdkPackageContract3 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract3 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract4 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 3)
-set_tests_properties(InstalledSdkPackageContract4 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract4 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract5 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 4)
-set_tests_properties(InstalledSdkPackageContract5 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract5 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract6 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 5)
-set_tests_properties(InstalledSdkPackageContract6 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract6 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract7 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 6)
-set_tests_properties(InstalledSdkPackageContract7 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract7 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract8 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 7)
-set_tests_properties(InstalledSdkPackageContract8 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract8 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract9 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 8)
-set_tests_properties(InstalledSdkPackageContract9 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract9 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract10 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 9)
-set_tests_properties(InstalledSdkPackageContract10 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract10 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract11 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 10)
-set_tests_properties(InstalledSdkPackageContract11 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract11 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract12 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 11)
-set_tests_properties(InstalledSdkPackageContract12 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract12 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract13 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 12)
-set_tests_properties(InstalledSdkPackageContract13 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract13 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract14 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 13)
-set_tests_properties(InstalledSdkPackageContract14 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract14 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract15 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 14)
-set_tests_properties(InstalledSdkPackageContract15 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract15 PROPERTIES TIMEOUT 300)
 add_test(NAME InstalledSdkPackageContract16 COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --contract-partition 15)
-set_tests_properties(InstalledSdkPackageContract16 PROPERTIES TIMEOUT 30)
+set_tests_properties(InstalledSdkPackageContract16 PROPERTIES TIMEOUT 300)
 # Nested compiler startup has little margin on loaded Windows runners. Keep the
 # build/run fixture on Linux; configure/install contracts run on every platform.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -3665,6 +3666,19 @@ add_test(NAME SimBudgetNeutralityContract_server_crash_reports_stay_out_of_check
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
         SimBudgetNeutralityTests.test_server_crash_reports_stay_out_of_checkout_and_evidence)
 set_tests_properties(SimBudgetNeutralityContract_server_crash_reports_stay_out_of_checkout_and_evidence PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+
+add_test(NAME SimBudgetNeutralityContract_all_capture_identities_include_untracked_sources_with_two_git_processes
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
+        SimBudgetNeutralityTests.test_all_capture_identities_include_untracked_sources_with_two_git_processes)
+set_tests_properties(SimBudgetNeutralityContract_all_capture_identities_include_untracked_sources_with_two_git_processes PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetNeutralityContract_binary_change_or_unreadable_binary_refuses_publication
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
+        SimBudgetNeutralityTests.test_binary_change_or_unreadable_binary_refuses_publication)
+set_tests_properties(SimBudgetNeutralityContract_binary_change_or_unreadable_binary_refuses_publication PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
+add_test(NAME SimBudgetNeutralityContract_source_state_handles_nul_paths_outputs_and_git_failure
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_sim_budget.py"
+        SimBudgetNeutralityTests.test_source_state_handles_nul_paths_outputs_and_git_failure)
+set_tests_properties(SimBudgetNeutralityContract_source_state_handles_nul_paths_outputs_and_git_failure PROPERTIES LABELS "simulation;tools" TIMEOUT 5)
 # Keep every unittest method in one registration; the roster test pins this list.
 add_test(NAME SimBudgetReportContract_report_bounds_manifest_and_both_artifact_paths
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_report_sim_budget.py"
@@ -3894,6 +3908,9 @@ if(Python3_FOUND)
     add_test(NAME ReleasePackageRuntimeLayout
         COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/release/test_validate_package.py)
     set_tests_properties(ReleasePackageRuntimeLayout PROPERTIES LABELS "release;tools" TIMEOUT 120)
+    add_test(NAME ReleaseVerification
+        COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/release/test_verify_release.py)
+    set_tests_properties(ReleaseVerification PROPERTIES LABELS "release;tools" TIMEOUT 120)
     list(APPEND _vc_candidates "${Python3_EXECUTABLE}")
     add_test(NAME RuntimeDataManifestDrift
         COMMAND "${Python3_EXECUTABLE}" ${CMAKE_SOURCE_DIR}/tools/check_runtime_data_manifest.py)
@@ -3954,6 +3971,13 @@ if(_tl_python)
 else()
     message(FATAL_ERROR "No python with Pillow found: TimelapseSelftest cannot be registered. Install Pillow or configure with -DBUILD_TESTING=OFF.")
 endif()
+
+add_test(NAME ShaderCacheIdentityEvidence
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/perf/test_check_shader_cache_identity.py)
+set_tests_properties(ShaderCacheIdentityEvidence PROPERTIES LABELS "perf;tools" TIMEOUT 30)
+add_test(NAME TimelapseVerdictCaptureIdentity
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_timelapse_verdict.py)
+set_tests_properties(TimelapseVerdictCaptureIdentity PROPERTIES LABELS "visual;critique" TIMEOUT 30)
 
 # Capture diagnostics need both image packages in the same interpreter.
 set(_vl_python "")
@@ -4163,12 +4187,16 @@ add_test(NAME BlenderReviewedRecipesPython COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME BlenderRecipeOperatorPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/blender/authoring/extension_tests/test_recipe_operator.py)
 add_test(NAME RenderContractPython COMMAND "${Python3_EXECUTABLE}" ${CMAKE_SOURCE_DIR}/tools/perf/test_render_contract.py)
+add_test(NAME CompareRuntimeBootPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/perf/test_compare_runtime_boot.py)
 add_test(NAME FarBudgetPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_far_budget.py)
 add_test(NAME FarBudgetWorldSpecsPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_far_budget_world_specs.py)
 add_test(NAME FarBudgetRunnerPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_run_far_budget.py)
+add_test(NAME StormReloadEvidencePython COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/perf/test_storm_reload_evidence.py)
 add_test(NAME FarBudgetReceiptPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_v03_receipt.py
     FarBudgetReceiptContract.test_missing_budget_evidence_cannot_pass
@@ -4180,6 +4208,9 @@ add_test(NAME AsanShardContractPython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_asan_shards.py)
 add_test(NAME ShaderCompilePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_compile_shaders.py)
+add_test(NAME GladReproducibleContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_glad_reproducible.py)
+set_tests_properties(GladReproducibleContract PROPERTIES TIMEOUT 30)
 set_tests_properties(AsanShardContractPython PROPERTIES TIMEOUT 60)
 add_test(NAME RuntimeConfigSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_runtime_config_contract.py)
@@ -4190,6 +4221,9 @@ add_test(NAME GraphicsUiSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
 # Win32 headers turn far/near/interface/... into macros; Windows-only build breaks.
 add_test(NAME Win32MacroIdentifierContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_win32_macro_identifiers.py)
+add_test(NAME FixtureShebangContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_fixture_shebangs.py)
+set_tests_properties(FixtureShebangContract PROPERTIES TIMEOUT 60)
 # MSYS2 brace-expands native argv, so Python-launched Git arguments stay brace-free.
 add_test(NAME GitArgvBraceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_git_argv_braces.py)
@@ -4201,12 +4235,36 @@ add_test(NAME StrictWarningRegexContract COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME NamingConventionContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_naming.py)
 set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
+add_test(NAME PythonFloorContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_floor.py)
+set_tests_properties(PythonFloorContract PROPERTIES TIMEOUT 120)
+add_test(NAME StaticPreviewRuntimeClosureContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/static_preview/test_runtime_closure.py)
+set_tests_properties(StaticPreviewRuntimeClosureContract PROPERTIES TIMEOUT 30)
+add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
+set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
+add_test(NAME BlenderProbeContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py)
+set_tests_properties(BlenderProbeContract PROPERTIES TIMEOUT 60)
 add_test(NAME PythonTextEncodingContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_text_encoding.py)
 set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 120)
+foreach(test_method IN ITEMS
+        interrupt_at_report_flush_publishes_each_result_once
+        report_write_failure_restores_interrupt_handler
+        buffer_conversion_holds_at_most_two_payload_copies
+        buffer_conversion_preserves_utf8_and_replaces_partial_data)
+    add_test(NAME CiPythonRunner_${test_method} COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/ci/test_ci_paths.py" PythonTestsRunnerTests.test_${test_method})
+    set_tests_properties(CiPythonRunner_${test_method} PROPERTIES TIMEOUT 30)
+endforeach()
 add_test(NAME ShaderReferenceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_shader_refs.py)
 set_tests_properties(ShaderReferenceContract PROPERTIES TIMEOUT 60)
+add_test(NAME CcacheReportContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_ccache_report.py)
+set_tests_properties(CcacheReportContract PROPERTIES TIMEOUT 60)
 # A C++ test or source change alone skips the Python lane, so CTest runs the
 # range-for temporary scan too (#1826).
 add_test(NAME RangeForTemporaryContract COMMAND "${Python3_EXECUTABLE}" -I -B

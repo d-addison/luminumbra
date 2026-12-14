@@ -22,15 +22,20 @@ import subprocess
 import sys
 from typing import Iterable, Mapping
 
-# Counters that ccache lists under "Uncacheable calls". Each one is a compile
-# that ran in full and stored nothing.
+# Classifications derived from ccache 4.9.1's --show-log-stats -vv output and
+# --print-stats IDs (see https://ccache.dev/manual/4.9.1.html#_cache_statistics).
+# Also include unsupported_source_encoding from ccache 4.14.1 (issue #2012):
+# https://github.com/ccache/ccache/blob/v4.14.1/src/ccache/core/statistics.cpp
+# Errors count toward total calls, but are not "Uncacheable calls".
 UNCACHEABLE_REASONS = {
     "autoconf_test": "Autoconf compile/link",
     "bad_compiler_arguments": "Bad compiler arguments",
     "called_for_link": "Called for linking",
     "called_for_preprocessing": "Called for preprocessing",
     "compile_failed": "Compilation failed",
-    "compiler_check_failed": "Compiler check failed",
+    "compiler_produced_empty_output": "Compiler produced empty output",
+    "compiler_produced_no_output": "Compiler output file missing",
+    "compiler_produced_stdout": "Compiler produced stdout",
     "could_not_use_modules": "Could not use modules",
     "could_not_use_precompiled_header": "Could not use precompiled header",
     "disabled": "Disabled",
@@ -38,10 +43,22 @@ UNCACHEABLE_REASONS = {
     "no_input_file": "No input file",
     "output_to_stdout": "Output to stdout",
     "preprocessor_error": "Preprocessing failed",
+    "recache": "Forced recache",
     "unsupported_code_directive": "Unsupported code directive",
     "unsupported_compiler_option": "Unsupported compiler option",
     "unsupported_environment_variable": "Unsupported environment variable",
+    "unsupported_source_encoding": "Unsupported source encoding",
     "unsupported_source_language": "Unsupported source language",
+}
+ERROR_REASONS = {
+    "bad_input_file": "Could not read or parse input file",
+    "bad_output_file": "Could not write to output file",
+    "compiler_check_failed": "Compiler check failed",
+    "could_not_find_compiler": "Could not find compiler",
+    "error_hashing_extra_file": "Error hashing extra file",
+    "internal_error": "Internal error",
+    "missing_cache_file": "Missing cache file",
+    "modified_input_file": "Input file modified during compilation",
 }
 # The two reasons issue 671 set out to remove; they are always named in the
 # report, even at zero, so a regression is visible without reading the table.
@@ -50,9 +67,10 @@ HIT_COUNTERS = ("direct_cache_hit", "preprocessed_cache_hit")
 MISS_COUNTERS = ("cache_miss",)
 OBJECT_SUFFIXES = (".obj", ".o")
 
-_LOG_LINE = re.compile(r"^\[[^\]\s]+\s+(\d+)\]\s+(.*)$")
+_LOG_LINE = re.compile(r"^\[[^\]\s]+\s+(\d+)\s*\]\s+(.*)$")
 _UNSUPPORTED_OPTION = re.compile(r"^Compiler option (.+) is unsupported(?:\s|$)")
 _INPUT_FILE = re.compile(r"^Detected input file: (.+)$")
+_STARTED = re.compile(r"^=== CCACHE .+ STARTED ={3,}$")
 
 
 def parse_print_stats(text: str) -> dict[str, int]:
@@ -73,26 +91,32 @@ def summarize(counters: Mapping[str, int]) -> dict:
     hits = sum(counters.get(name, 0) for name in HIT_COUNTERS)
     misses = sum(counters.get(name, 0) for name in MISS_COUNTERS)
     reasons = {name: counters.get(name, 0) for name in UNCACHEABLE_REASONS}
+    error_reasons = {name: counters.get(name, 0) for name in ERROR_REASONS}
     uncacheable = sum(reasons.values())
-    total = hits + misses + uncacheable
+    errors = sum(error_reasons.values())
+    total = hits + misses + uncacheable + errors
     return {
         "hits": hits,
         "misses": misses,
         "cacheable": hits + misses,
         "uncacheable": uncacheable,
+        "errors": errors,
         "total": total,
         "uncacheable_percent": (100.0 * uncacheable / total) if total else 0.0,
         "reasons": reasons,
+        "error_reasons": error_reasons,
     }
 
 
 def parse_log(lines: Iterable[str]) -> dict:
     """Attribute unsupported options and PCH failures to the input file.
 
-    ccache logs the input file first and the verdict later, tagged by process
-    id, so concurrent compiles are separated by that id.
+    Events can precede the source. Keep a source slot per invocation and resolve
+    events after reading it; a start marker separates invocations reusing a PID.
     """
-    inputs: dict[str, str] = {}
+    # Each shared slot holds exactly one source, even when many events refer to it.
+    inputs: dict[str, list[str]] = {}
+    events: list[tuple[str | None, list[str]]] = []
     options: dict[str, list[str]] = {}
     pch_inputs: list[str] = []
     for line in lines:
@@ -100,16 +124,24 @@ def parse_log(lines: Iterable[str]) -> dict:
         if not match:
             continue
         pid, message = match.groups()
+        if _STARTED.match(message):
+            inputs[pid] = ["?"]
+            continue
         found = _INPUT_FILE.match(message)
         if found:
-            inputs[pid] = found.group(1)
+            inputs.setdefault(pid, ["?"])[0] = found.group(1)
             continue
         found = _UNSUPPORTED_OPTION.match(message)
         if found:
-            options.setdefault(found.group(1), []).append(inputs.get(pid, "?"))
+            events.append((found.group(1), inputs.setdefault(pid, ["?"])))
             continue
         if message == "Result: could_not_use_precompiled_header":
-            pch_inputs.append(inputs.get(pid, "?"))
+            events.append((None, inputs.setdefault(pid, ["?"])))
+    for option, source in events:
+        if option is None:
+            pch_inputs.append(source[0])
+        else:
+            options.setdefault(option, []).append(source[0])
     return {"unsupported_options": options, "pch_inputs": pch_inputs}
 
 
@@ -118,11 +150,11 @@ def render_markdown(label: str, summary: Mapping, log: Mapping | None, max_perce
     out = [f"### Compiler cache: {label}", ""]
     total = summary["total"]
     if total == 0:
-        out.append("No cacheable or uncacheable compiler calls were recorded.")
+        out.append("No cacheable, uncacheable or error compiler calls were recorded.")
         out.append("")
         return "\n".join(out)
     out.append(f"- Hits: {summary['hits']}, misses: {summary['misses']}, "
-               f"uncacheable: {summary['uncacheable']} of {total} calls")
+               f"uncacheable: {summary['uncacheable']}, errors: {summary['errors']} of {total} calls")
     out.append(f"- Uncacheable share: {summary['uncacheable_percent']:.2f}% "
                f"(acceptance: below {max_percent:g}%)")
     out.append("")
@@ -132,6 +164,12 @@ def render_markdown(label: str, summary: Mapping, log: Mapping | None, max_perce
         if count or name in WATCHED_REASONS:
             out.append(f"| {UNCACHEABLE_REASONS[name]} (`{name}`) | {count} |")
     out.append("")
+    if summary["errors"]:
+        out.extend(["| Error reason | Calls |", "| --- | ---: |"])
+        for name, count in summary["error_reasons"].items():
+            if count:
+                out.append(f"| {ERROR_REASONS[name]} (`{name}`) | {count} |")
+        out.append("")
     if log is not None:
         options = log["unsupported_options"]
         if options:
@@ -151,7 +189,8 @@ def render_markdown(label: str, summary: Mapping, log: Mapping | None, max_perce
 def _read_stats(args: argparse.Namespace) -> str:
     if args.stats_file:
         return Path(args.stats_file).read_text(encoding="utf-8")
-    result = subprocess.run([args.ccache, "--print-stats"], capture_output=True, text=True, check=False)
+    result = subprocess.run([args.ccache, "--print-stats"], capture_output=True, text=True,
+                            encoding="utf-8", check=False)
     if result.returncode != 0:
         raise SystemExit(f"{args.ccache} --print-stats failed: {result.stderr.strip()}")
     return result.stdout
