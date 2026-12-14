@@ -109,6 +109,10 @@ class SelectionError(ValueError):
     pass
 
 
+class StaleCompileDatabase(SelectionError):
+    """CMake must regenerate the build before either selector can use it."""
+
+
 class BudgetExceeded(SelectionError):
     """The `ci` command ran out of its own wall-clock budget."""
 
@@ -267,7 +271,47 @@ def changed_paths(root: Path, base_ref: str, worktree=True, include_untracked=Tr
     return paths
 
 
+def ninja_needs_cmake(build_dir: Path) -> bool | None:
+    """Ask Ninja about its actual configure inputs without running any build rules."""
+    env = diagnostic_environment()
+    env["NINJA_STATUS"] = ""
+    try:
+        result = run_bounded(["ninja", "-n", "build.ninja"], build_dir, env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # CONFIGURE_DEPENDS globs (including static preview in CI) always schedule
+    # verification. A dry run cannot see that its stamp would stay unchanged,
+    # so it prints "Re-running CMake" even in a freshly configured directory.
+    if result.returncode or "Re-checking globbed directories" in result.stdout:
+        return None
+    if "Re-running CMake" in result.stdout:
+        return True
+    if "ninja: no work to do." in result.stdout:
+        return False
+    return None
+
+
+def check_database_freshness(root: Path, build_dir: Path) -> None:
+    manifest = build_dir / "build.ninja"
+    if not manifest.is_file():
+        return  # Standalone compile databases have no Ninja regeneration rule or timestamp.
+    stale = ninja_needs_cmake(build_dir)
+    if stale is None:
+        # When Ninja is unavailable or inconclusive, compare tracked CMake
+        # inputs only. CMake can leave an unchanged compile_commands.json
+        # untouched on reconfigure, so use the generated manifest's timestamp.
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "CMakeLists.txt", "*/CMakeLists.txt", "*.cmake"], cwd=root)
+        inputs = (root / os.fsdecode(name) for name in tracked.split(b"\0") if name)
+        configured = manifest.stat().st_mtime_ns
+        stale = any(path.stat().st_mtime_ns > configured for path in inputs if path.is_file())
+    if stale:
+        command = shlex.join(["cmake", "-S", str(root), "-B", str(build_dir)])
+        raise StaleCompileDatabase(f"stale compile database in {build_dir}, run {command}")
+
+
 def read_database(root: Path, build_dir: Path) -> list[dict]:
+    check_database_freshness(root, build_dir)
     data = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
     if not isinstance(data, list):
         raise SelectionError("compile database must be an array")
@@ -1557,6 +1601,13 @@ def _ci_checks(args, root: Path) -> int:
             changed.add(root / "CMakeLists.txt")
         report["selection_reason"] = reason
         report["changed_count"] = len(changed)
+        # Admit both databases before spending the scan budget on either one.
+        builds, databases = {}, {}
+        for label, directory in (("gcc", args.build_dir), ("clang", args.clang_build_dir)):
+            builds[label] = checked_resolve(root / directory)
+            databases[label] = read_database(root, builds[label])
+            if not databases[label]:
+                raise SelectionError(f"empty {label} first-party compile database")
         budget.log(f"{reason}; {len(changed)} changed paths"
                    + (": " + ", ".join(sorted(p.relative_to(root).as_posix() for p in changed)[:10])
                       if changed else "") + f"; time budget {budget.seconds:g}s")
@@ -1564,13 +1615,9 @@ def _ci_checks(args, root: Path) -> int:
                    "translation units; the selection below is the real one")
         tracked = [root / os.fsdecode(p) for p in subprocess.check_output(
             ["git", "ls-files", "-z"], cwd=root).split(b"\0") if p]
-        selections, databases = {}, {}
-        for label, directory in (("gcc", args.build_dir), ("clang", args.clang_build_dir)):
-            build = checked_resolve(root / directory)
-            entries = read_database(root, build)
-            if not entries:
-                raise SelectionError(f"empty {label} first-party compile database")
-            databases[label] = entries
+        selections = {}
+        for label, entries in databases.items():
+            build = builds[label]
             # Dependency scanning proves consumption of included sources as well
             # as standalone TUs. Its coverage refusal precedes expensive replay
             # and cannot be bypassed by the replay deferral budget.
@@ -1694,7 +1741,7 @@ def _ci_checks(args, root: Path) -> int:
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report["error"] = str(error)
         print(f"fast checks: {error}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(error, StaleCompileDatabase) else 1
     finally:
         report[phase] = round(time.monotonic() - started, 3)
         report["progress"] = budget.snapshot()
@@ -1806,7 +1853,7 @@ def main(argv=None) -> int:
         print(f"{args.command} seconds: {time.monotonic() - scan_done:.3f}")
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"changed translation units: {error}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(error, StaleCompileDatabase) else 1
     return 0
 
 
