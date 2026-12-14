@@ -13,16 +13,16 @@
 
             <!-- Main navigation -->
             <div id="nav">
-                <button id="new_world_btn" class="btn">
+                <button id="new_world_btn" data-screen="world_creation.rml" class="btn">
                     New World
                 </button>
-                <button id="load_world_btn" class="btn">
+                <button id="load_world_btn" data-screen="world_selection.rml" class="btn">
                     Continue
                 </button>
-                <button id="gallery_btn" class="btn">
+                <button id="gallery_btn" data-screen="gallery.rml" class="btn">
                     Gallery
                 </button>
-                <button id="settings_btn" class="btn">
+                <button id="settings_btn" data-screen="settings.rml" class="btn">
                     Settings
                 </button>
                 <button id="quit_btn" class="btn">

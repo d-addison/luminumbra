@@ -121,7 +121,7 @@ void DeveloperConsole::SetLayout(DeveloperPanelLayout layout) {
             SavePreferences();
     }
 }
-void DeveloperConsole::RestoreLayout(DeveloperPanelLayout layout) {
+void DeveloperConsole::RestoreLayout(const DeveloperPanelLayout& layout) {
     if (!ValidDeveloperPanelLayout(layout))
         return;
     m_layout = layout;

@@ -24,6 +24,12 @@ usual compiler and package-configuration tools. The Ubuntu build packages are in
 [`apt/build.txt`](../tools/ci/packages/apt/build.txt). [Daily Windows](windows-daily-runner.md) validates
 both Visual C++ and MSYS2 UCRT64 through `.github/workflows/windows-build.yml`.
 
+## C++ style
+
+Include public headers by their `luminumbra/...` path (for example,
+`#include "luminumbra/core/Types.h"`) and use quoted `./` or `../` paths only
+when they resolve from the including file's directory without an `-I` fallback.
+
 ## Presets
 
 | Preset | Use |

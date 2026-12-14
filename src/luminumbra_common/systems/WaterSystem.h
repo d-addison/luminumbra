@@ -301,6 +301,10 @@ public:
         m_boot_settle_mode = on;
     }
 
+    // Owner thread, immediately after the last fresh boot initialization pass.
+    // Only generated springs with no other forcing use the shorter settle budget.
+    [[nodiscard]] bool HasPerpetualBootRiver(const entt::registry& registry) const;
+
     // Owner-thread boot continuation immediately after update of this same chunk map.
     // Registry/residency must stay fixed until return.
     // Refusal changes nothing. Wall-clock timings retain only work actually executed.

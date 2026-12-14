@@ -291,7 +291,7 @@ first-party sources; dependency-only generation entries are outside selection.
 Other pass-through, unknown separate-value options and MSVC/clang-cl driver
 syntax are refused, including plugins, specs, tool wrappers, profile-data paths
 and response files.
-There is no cached dependency graph. Each invocation reports selected files,
+The selector scans dependencies afresh. Each invocation reports selected files,
 variant/scan counts, scope, selection time and check time. `included_sources`
 lists first-party source inputs without their own database entries that the
 ordinary or analyzer scans prove are consumed. No-native selections report
@@ -428,6 +428,14 @@ non-native by `tools/ci/ci_paths.py` qualify for an explicit
 CI infrastructure, generators and unknown files take the native path. Missing
 history and empty diffs require conservative full selection; manual runs use
 that path too. Routing does not fetch or change the existing lane classifier.
+
+After checkout, hosted Ubuntu workflows run `tools/ci/apt_install.sh` with
+the packages for each step. The helper logs and renames any apt source file
+that includes a non-Ubuntu repository. It keeps the Ubuntu archive, security
+updates and Azure mirror. Both the index refresh and package installation
+use three retries, 30-second HTTP and HTTPS timeouts and a five-minute
+limit per command. The fast job refreshes the index once for `glslang-tools`
+and reuses it for the optional dependencies.
 
 For native work the job installs Linux configuration dependencies plus GCC,
 Clang 18, clang-tidy 18 and ccache. It configures separate
@@ -645,8 +653,9 @@ diagnostic above its allowed count fails; fix it, do not baseline it. A fixed
 diagnostic leaves a stale entry that also fails until
 `python3 tools/ci/strict_ratchet.py --shrink-only` removes it. The command never
 adds an entry, and `--target REV` refuses a baseline that grew over `REV`. The
-fast-compile job runs it after the selected replay, inside a time budget; exceeding
-the budget exits 3 and fails.
+fast-compile job runs it after the selected replay. The 600-second step budget
+also respects the time left in the job after its reserve. Exhausting that budget
+during a scan or compile fails with exit 3.
 
 A header edit is analyzed through the units whose dependency scan includes it,
 even when `changed_tus.py` falls back to every unit because the configure
@@ -657,31 +666,117 @@ is not lost. A changed header template such as
 header generated from it (matched by directory and file name), and a diagnostic
 reported in that generated header is attributed to the template path.
 
-A selection above `--max-pairs` (default 40 compiler-unit pairs) cannot finish
-inside the CI step. The ratchet analyzes the first 40 pairs in path order, which
-samples both compilers, and then exits 4 with `strict ratchet deferred`: the
-remaining pairs were not analyzed, so the gate fails instead of passing. A
-violation in the analyzed subset still exits 1. Run `--all` or name units with
-`--tu` to check the whole change. A reviewed change may accept one deferral by
-committing `tools/ci/strict_ratchet_deferral.json` with the selection fingerprint
-the failure message prints and a reason:
+For header changes, fast-checks passes its raw, per-command dependencies to
+the committed-only ratchet through a temporary file on the same runner. The
+ratchet checks the SHA-256 from the preceding step, both ordered compile
+databases, the job and include environment, and the configured checkout's
+content digest. The digest includes generated and untracked files, so even
+a new header that shadows an existing include invalidates the scans. The
+ratchet repeats selection using these dependencies. The merged fast-checks
+file list cannot establish per-compiler consumers. Missing, incomplete or
+mismatched scans trigger fresh scans of both databases. Local runs scan
+afresh. Only the usual fast-checks evidence is uploaded.
+
+In committed-only CI runs, a `release/vX.Y.Z(-rc.N)` pull request to `main`,
+or a main push merging newly promoted devel ancestry, can reuse devel's ratchet.
+The checker finds a common ancestor with `origin/devel` and requires identical
+content and modes, except `VERSION` and `docs/release-gates/` metadata. It prints
+`promotion: units already ratcheted on devel` in the log and step summary and
+analyzes zero pairs. This also works when devel has advanced since the cut.
+Missing history, release-only code changes, ordinary PRs/pushes and local runs
+retain the normal selection and limit. Explicit `--all`/`--tu` runs still analyze
+units. No per-release override is needed.
+
+The ratchet checks every selected pair up to `--max-pairs` (default 40). Above
+that limit it samples the first pairs in path then compiler order, up to the
+same cap. It plans one pair per worker for each full 15 seconds left after
+selection. This allows 25% headroom over the estimated 12 seconds per pair.
+For example, 200 seconds left with two jobs permits a sample of 26 pairs.
+The summary records the full selection size, remaining time and sample size.
+
+If even one sample pair cannot fit, the ratchet fails with exit 5
+(`insufficient_sample_budget`) before compiling, even with a matching
+schema 1 override. A violation in any analyzed pair exits 1. A clean sample
+without an accepted override exits 4 with `strict ratchet deferred`.
+
+### Recording a strict diagnostics deferral
+
+Commit one `tools/ci/strict_ratchet_deferrals/<slug>.json` per PR. Choose an
+unused, descriptive slug such as `audio-header-rename` and keep it across merges
+from devel. Use 1–64 lowercase ASCII letters, digits and single hyphens. Start
+with a letter, end with a letter or digit and omit PR numbers. If another
+change has a similar name, add a distinctive suffix. Update only your own file.
+
+Local diff checks and CI validate every `*.json` directly in that directory and,
+during the transition, the legacy `tools/ci/strict_ratchet_deferral.json` if
+present. A malformed record fails the check with exit 2 and its filename,
+even if the record is unchanged or a different record matches.
+
+Both schemas and the legacy file apply only when the oversized diff under
+review adds or modifies the record. Local runs include staged, unstaged and
+untracked changes. CI uses only committed changes. Keep your record in the
+merge so the devel push sees it in the diff against the previous devel tip.
+Once landed, unchanged records are inert and may be pruned at any time.
+The log counts ignored records and names them when there are five or fewer.
+To test one file in isolation, pass `--deferral-override PATH` with its
+checkout-relative path. The same diff rule applies.
+
+**Schema 2** records the compiler-unit pairs checked locally. Run the full diff
+with both compile databases, setting `--max-pairs` to at least the **total**
+selection reported by the gate. This example checks an 82-pair diff.
+
+```bash
+python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
+  --clang-build-dir build/fast-clang --base-ref origin/devel --jobs 2 \
+  --max-pairs 82 \
+  --write-reviewed-override tools/ci/strict_ratchet_deferrals/audio-header-rename.json \
+  --reason "Reviewed both compilers after the shared header rename"
+```
+
+Alternatively, replace `--max-pairs 82` with `--all` to check the entire scope.
+The writer requires a non-empty reason. After a clean full run it creates the
+directory if needed and writes or replaces the named file. A partial run,
+`--tu`, `--seed` or `--shrink-only` cannot produce it.
+Commit the generated file for review. Its only keys are `schema`, `reviewed`
+and `reason`. The `reviewed` array contains sorted, unique fingerprint lines,
+each with `gcc` or `clang`, one space and a repository-relative POSIX path.
+
+For an oversized diff without an exact schema 1 match, CI combines the schema 2
+lists added or modified in that diff. Each compiler and path pair counts once,
+even if several records cover it.
+CI skips reviewed pairs still selected and logs the count outside the selection.
+If the reviews cover everything, CI analyzes zero pairs. Up to 40 remaining
+pairs are checked within the same time budget. If four pairs join 78 reviewed
+pairs, the gate reports
+`strict ratchet (schema 2): accepted reviewed override: 78 reviewed, 4 analyzed`
+on success. If more than 40 pairs remain, CI applies the bounded sample to
+those pairs and still defers. Extend the review by repeating the full local run
+for the new total.
+
+**Schema 1** accepts only the exact lowercase SHA-256 fingerprint printed on
+deferral. Save the following object in your own slug file. An exact match takes
+precedence over schema 2 so the entire original bounded sample must pass.
 
 ```json
 {"schema": 1, "selection": "<sha256 from the deferred message>", "reason": "<why>"}
 ```
 
-The override applies to that exact set of pairs only, so any later change to the
-selection invalidates it, and the run logs the reason when it applies. Remove the
-file once the change has landed.
+The step summary identifies the matching schema. The log names the accepted
+records and their reasons.
+
+### Running the ratchet locally
 
 Local runs also cover staged, unstaged and untracked changes, so the command
-checks an edit before it is committed; CI passes `--committed-only`. Run it
-locally with the same build directories:
+checks an edit before it is committed. CI passes `--committed-only`. Use the
+same build directories locally.
 
 ```bash
 python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
   --clang-build-dir build/fast-clang --base-ref origin/devel --jobs 2
 ```
+
+If either Ninja compile database is stale, `strict_ratchet.py` and `changed_tus.py`
+exit 2 before selection and print the CMake command to run for that directory.
 
 Pass `--tu PATH` to check named translation units instead of the diff. Seeding
 the whole scope (`--seed --all`) is a maintainer operation for a deliberate

@@ -1,0 +1,155 @@
+#pragma once
+#include "debug/DeveloperWidgetRegistry.h"
+
+namespace Luminumbra::Client::App {
+inline UI::Parameter Choice(std::string id,
+                            std::string label,
+                            std::string base,
+                            std::vector<std::string> choices,
+                            bool restart = false) {
+    return {std::move(id),
+            std::move(label),
+            std::move(base),
+            0,
+            1,
+            1,
+            "",
+            "",
+            restart,
+            std::move(choices)};
+}
+
+inline std::vector<UI::Parameter> SettingsParameters() {
+    std::vector<UI::Parameter> result;
+    const auto page = [&](const char* name, std::vector<UI::Parameter> parameters) {
+        for (auto& p : parameters) {
+            p.page = name;
+            result.push_back(std::move(p));
+        }
+    };
+    page("display",
+         {Choice("setting_window_mode",
+                 "Window mode",
+                 "borderless",
+                 {"windowed", "borderless", "fullscreen"},
+                 true),
+          Choice("setting_resolution",
+                 "Windowed resolution",
+                 "",
+                 {"", "1280x720", "1920x1080", "2560x1440", "3440x1440", "3840x1600", "3840x2160"},
+                 true),
+          {"setting_vsync", "Vertical sync", true},
+          Choice(
+              "setting_frame_cap", "Frame cap", "0", {"0", "30", "60", "120", "144", "165", "240"}),
+          {"setting_fov",
+           "Field of view",
+           45.0,
+           30,
+           110,
+           1,
+           "deg",
+           "Vertical camera field of view"}});
+    page("graphics",
+         {Choice("graphics_preset", "Base preset", "ultra", {"low", "medium", "high", "ultra"}),
+          {"graphics_render_scale", "Render scale", 1.0, 0.5, 1, 0.01, "x"},
+          {"graphics_grass_density", "Grass density", 1.6, 0.1, 2, 0.01, "x"},
+          {"graphics_grass_fade_start_m", "Grass fade start", 48.0, 0, 160, 1, "m"},
+          {"graphics_grass_fade_end_m", "Grass fade end", 92.0, 1, 160, 1, "m"},
+          {"graphics_far_terrain_radius_m", "Far terrain distance", 3000.0, 768, 3000, 1, "m"},
+          {"graphics_grass_enabled", "Grass", true},
+          {"graphics_terrain_near_refinement", "Near terrain refinement", false},
+          Choice(
+              "graphics_shadow_resolution", "Shadow resolution", "2048", {"1024", "1536", "2048"}),
+          Choice("graphics_volumetric_quality", "Froxel volumetrics", "1", {"0", "1"}),
+          Choice("graphics_ui_blur", "UI backdrop blur", "full", {"off", "half", "full"})});
+    page("audio",
+         {{"setting_audio_master", "Master volume", 1.0, 0, 1, 0.01},
+          {"setting_audio_music", "Music", 1.0, 0, 1, 0.01},
+          {"setting_audio_sfx", "Sound effects", 1.0, 0, 1, 0.01}});
+    page("controls", {{"setting_mouse_sensitivity", "Look sensitivity", 0.025, 0.01, 1, 0.005}});
+    page("accessibility",
+         {{"setting_ui_scale",
+           "Interface scale",
+           1.0,
+           0.5,
+           2.5,
+           0.05,
+           "x",
+           "Scale the interface and HUD"},
+          {"setting_text_scale",
+           "Text size",
+           1.0,
+           0.85,
+           1.5,
+           0.05,
+           "x",
+           "Adjust text independently of the interface"},
+          {"setting_high_contrast", "High contrast", false}});
+    return result;
+}
+
+inline void RegisterGameScreens(Debug::DeveloperWidgetRegistry& registry) {
+    auto add = [&](const char* path,
+                   const char* title,
+                   const char* focus,
+                   const char* back,
+                   std::vector<std::string> elements = {},
+                   std::vector<UI::Parameter> parameters = {}) {
+        Debug::WidgetDef screen;
+        screen.id = path;
+        screen.title = title;
+        screen.category = "Game";
+        screen.icon = ">";
+        screen.description = std::string("Open ") + title;
+        screen.presentation = Debug::Presentation::Screen;
+        screen.first_focus = focus;
+        screen.back = back;
+        screen.elements = std::move(elements);
+        screen.parameters = std::move(parameters);
+        registry.Register(std::move(screen));
+    };
+    add("main_menu.rml", "Main menu", "new_world_btn", "");
+    add("world_selection.rml", "Saved worlds", "new_world_btn", "main_menu.rml");
+    add("world_creation.rml", "Create world", "world_name", "main_menu.rml");
+    add("pause.rml", "Pause", "resume_btn", "");
+    add("settings.rml",
+        "Settings",
+        "tab_display",
+        "main_menu.rml",
+        {"perf_hud_toggle",
+         "open_developer_console",
+         "developer_help_btn",
+         "window_mode_prev",
+         "window_mode_next",
+         "vsync_toggle",
+         "graphics_reset",
+         "graphics_detect",
+         "graphics_retry_save",
+         "settings_defaults",
+         "settings_revert",
+         "apply_settings_btn",
+         "back_btn",
+         "kb_TogglePhotoMode",
+         "kb_Shutter",
+         "kb_MoveForward",
+         "kb_MoveBack",
+         "kb_Jump",
+         "kb_Sprint"},
+        SettingsParameters());
+    add("gallery.rml", "Photo gallery", "back_btn", "main_menu.rml");
+    add("hud.rml",
+        "Heads-up display",
+        "",
+        "",
+        {"tutorial_hint",
+         "obj_progress",
+         "obj_count",
+         "obj_title",
+         "farming_panel",
+         "farm_inv",
+         "farm_crop"});
+    add("photo_mode.rml", "Camera", "", "hud.rml");
+    add("codex.rml", "Codex", "", "hud.rml");
+    add("window.rml", "Content window", "", "main_menu.rml");
+}
+} // namespace Luminumbra::Client::App

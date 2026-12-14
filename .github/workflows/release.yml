@@ -125,11 +125,15 @@ jobs:
           # The owner reviews the gate record's evidence and publishes manually.
           # The automated cut publishes the finished draft from its own workflow.
           notes="docs/release-notes-${GITHUB_REF_NAME}.md"
-          if test -f "$notes"; then
-            gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --notes-file "$notes" --title "Luminumbra ${GITHUB_REF_NAME}"
-          else
-            gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --generate-notes --title "Luminumbra ${GITHUB_REF_NAME}"
+          if ! test -f "$notes"; then
+            # Legacy/manual tags may lack curated notes. Capture generated notes so
+            # the exact body is validated before any release creation request.
+            notes="${RUNNER_TEMP}/release-notes.md"
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$GITHUB_REF_NAME" --jq '.body' > "$notes"
           fi
+          python3 -I -B tools/release/release_notes.py "$notes"
+          gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --notes-file "$notes" --title "Luminumbra ${GITHUB_REF_NAME}"
 
   binary-linux:
     name: Dormant binary package / Linux

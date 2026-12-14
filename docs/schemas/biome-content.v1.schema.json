@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra biome content bindings",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kit_id", "surface", "scatter"],
+  "properties": {
+    "schema": {"const": "luminumbra.biome_content.v1"},
+    "kit_id": {"$ref": "#/$defs/id"},
+    "surface": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"type": "string", "pattern": "^[A-Z][a-zA-Z0-9_]{0,63}$"},
+      "additionalProperties": {"$ref": "#/$defs/id"}
+    },
+    "scatter": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"$ref": "#/$defs/id"}
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"}
+  }
+}
