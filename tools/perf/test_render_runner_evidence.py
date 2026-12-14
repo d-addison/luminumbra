@@ -318,6 +318,7 @@ class RenderRunnerEvidenceTests(unittest.TestCase):
     def run_child(self, command, **kwargs):
         self.calls.append((command, kwargs.copy()))
         self.assertIn('--hidden-window', command)
+        self.assertIn('--allow-software-renderer', command)
         self.assertEqual(command[command.index('--window-mode') + 1], 'windowed')
         self.assertEqual(kwargs['timeout'], 180)
         self.assertFalse(kwargs['check'])

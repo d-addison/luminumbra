@@ -513,7 +513,7 @@ public:
     // TAAU/backbuffer targets are untouched -- only the internal extent moved).
     void set_benchmark_gpu_queries(BenchmarkGpuQueries* queries);
     void set_gpu_stage_attribution(bool enabled);
-    void set_gpu_pass_timing(bool enabled);
+    void set_gpu_pass_timing(bool enabled, std::string_view renderer_report);
     // Call before any renders belonging to a presentation, and immediately before its swap.
     void begin_gpu_pass_timing_presentation();
     void discard_gpu_pass_timing_presentation();

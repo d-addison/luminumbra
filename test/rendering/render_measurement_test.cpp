@@ -2108,7 +2108,7 @@ TEST(GpuPassTiming, ResultFifoOverwritesOldestAndCountsLoss) {
 TEST(GpuPassTiming, RecorderDisabledCreatesNoFiles) {
     const Luminumbra::TestSupport::ScopedTempFile temporary("gpu_timing_disabled_", ".csv");
     const auto logs = temporary.Path().parent_path() / "logs";
-    GpuPassTimingRecorder recorder(false, logs);
+    GpuPassTimingRecorder recorder(false, logs, {});
     EXPECT_FALSE(recorder.active());
     EXPECT_TRUE(recorder.record(GpuPassTimingFrame{}));
     EXPECT_TRUE(recorder.finish());
@@ -2119,7 +2119,8 @@ TEST(GpuPassTiming, RecorderDisabledCreatesNoFiles) {
 TEST(GpuPassTiming, RecorderWritesRowsAndSummary) {
     const Luminumbra::TestSupport::ScopedTempFile temporary("gpu_timing_recorder_", ".csv");
     const auto logs = temporary.Path().parent_path() / "logs";
-    GpuPassTimingRecorder recorder(true, logs);
+    const std::string report = R"({"gl_renderer":{"software":true}})";
+    GpuPassTimingRecorder recorder(true, logs, report);
     ASSERT_TRUE(recorder.active());
     GpuPassTimingFrame frame;
     frame.frame = 1007;
@@ -2135,6 +2136,7 @@ TEST(GpuPassTiming, RecorderWritesRowsAndSummary) {
     write_gpu_pass_timing_csv_header(expected);
     write_gpu_pass_timing_csv_row(expected, frame);
     EXPECT_EQ(read_timing_file(logs / "gpu-pass-timing.csv"), expected.str());
+    EXPECT_EQ(read_timing_file(logs / "gpu-pass-timing.json"), report + "\n");
     const auto summary = read_timing_file(logs / "gpu-pass-timing-summary.csv");
     EXPECT_NE(summary.find("shadow,1,0,0,2.5000,2.5000\n"), std::string::npos);
     EXPECT_NE(summary.find("gbuffer,0,0,1,unavailable,unavailable\n"), std::string::npos);
@@ -2146,15 +2148,16 @@ TEST(GpuPassTiming, RecorderReportsOpenAndSummaryFailures) {
         std::ofstream blocker(temporary.Path());
         blocker << "block directory creation";
     }
-    GpuPassTimingRecorder failed(false, temporary.Path());
+    GpuPassTimingRecorder failed(false, temporary.Path(), {});
     EXPECT_TRUE(failed.finish());
-    GpuPassTimingRecorder blocked(true, temporary.Path());
+    GpuPassTimingRecorder blocked(true, temporary.Path(), {});
     EXPECT_FALSE(blocked.active());
     EXPECT_FALSE(blocked.record(GpuPassTimingFrame{}));
     EXPECT_FALSE(blocked.finish());
     EXPECT_FALSE(blocked.finish());
     const auto logs = temporary.Path().parent_path() / "logs";
-    GpuPassTimingRecorder recorder(true, logs);
+    const std::string report = R"({"gl_renderer":{"software":true}})";
+    GpuPassTimingRecorder recorder(true, logs, report);
     ASSERT_TRUE(recorder.active());
     EXPECT_TRUE(recorder.record(GpuPassTimingFrame{}));
     std::filesystem::create_directory(logs / "gpu-pass-timing-summary.csv");

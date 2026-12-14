@@ -2554,6 +2554,26 @@ int main(int argc, char* argv[]) {
                          gl_renderer.renderer,
                          gl_renderer.version,
                          gl_renderer.software);
+    const bool gpu_pass_timing_enabled = HasCommandLineFlag(argc, argv, "--gpu-pass-timing");
+    const bool frame_attribution_enabled =
+        frame_csv_enabled || HasCommandLineFlag(argc, argv, "--frame-attribution");
+    if (gl_renderer.software) {
+        const auto mode = scenario_config.software_renderer_refusal(
+            {.render_benchmark = !g_app.capture.render_benchmark_path.empty(),
+             .runtime_boot = runtime_boot_recorder.enabled(),
+             .gpu_pass_timing = gpu_pass_timing_enabled,
+             .profile_fly = g_app.capture.profile_fly_seconds > 0.0,
+             .frame_csv = frame_csv_enabled,
+             .frame_attribution = frame_attribution_enabled});
+        if (!mode.empty()) {
+            LUMINUMBRA_CORE_ERROR(
+                "SoftwareGlRendererRefused: {} requires a hardware GPU. Use a GPU-backed display "
+                "or --allow-software-renderer for diagnostics only.",
+                mode);
+            teardown_client(ignore_shutdown, [] {});
+            return 2;
+        }
+    }
     if (runtime_boot_recorder.enabled())
         runtime_boot_recorder.set_gl_renderer(gl_renderer.report());
 
@@ -2987,7 +3007,11 @@ int main(int argc, char* argv[]) {
                    ? 2
                    : -1;
     }
-    renderPipeline.set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"));
+    if (gpu_pass_timing_enabled) {
+        const nlohmann::json report = {{"schema", "luminumbra.gpu_pass_timing.v1"},
+                                       {"gl_renderer", gl_renderer.report()}};
+        renderPipeline.set_gpu_pass_timing(true, report.dump());
+    }
     // Startup re-reads LUMIN_RENDER_SCALE after the pinned override above, so restore native scale
     // before any capture frame renders.
     if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f) {
@@ -5108,8 +5132,6 @@ int main(int argc, char* argv[]) {
         }
         return WorldEntryResult::Complete;
     };
-    const bool frame_attribution_enabled =
-        frame_csv_enabled || HasCommandLineFlag(argc, argv, "--frame-attribution");
     renderPipeline.set_gpu_stage_attribution(frame_attribution_enabled ||
                                              !g_app.capture.render_benchmark_path.empty());
     Attribution::FrameRecorder frame_recorder(frame_csv_enabled, "logs");
