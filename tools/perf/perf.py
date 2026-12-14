@@ -372,12 +372,12 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
             f"far-ladder diagnostics requested but no Ladder effective mode in "
             f"{document.get('frames')} measured frames; effective_mode={{}}, refusal={{}}; "
             "binding outcome not recorded (far_world absent)")
-    if block is None and not ladder_baseline:
-        return  # Older diagnostic captures have no far-world evidence.
     if not isinstance(block, dict):
-        raise ValueError("Ladder baseline requires far-world frame evidence")
-    binding = block.get("diagnostics_binding")
-    if "diagnostics_binding" in block:
+        raise ValueError("render benchmark requires far-world frame evidence")
+    for name in ("diagnostics_binding", "session_binding"):
+        if name not in block:
+            continue
+        binding = block[name]
         keys = {"enabled", "attempted", "attached", "refused", "refusal", "error", "epoch"}
         if (not isinstance(binding, dict) or set(binding) != keys
                 or any(type(binding[key]) is not bool
@@ -389,7 +389,10 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
                 # only an attempted binding attaches or refuses.
                 or (binding["attempted"] and not binding["enabled"])
                 or ((binding["attached"] or binding["refused"]) and not binding["attempted"])):
-            raise ValueError("invalid far-world diagnostics binding outcome")
+            raise ValueError(f"invalid far-world {name.replace('_', ' ')} outcome")
+    if diagnostics and "session_binding" in block:
+        raise ValueError("diagnostics and production session bindings are mutually exclusive")
+    binding = recorded
     count, warmup = document.get("frames"), document.get("warmup_frames")
     if type(count) is not int or not 1 <= count <= 18000 or type(warmup) is not int or warmup < 0:
         raise ValueError("invalid far-world measured window")
@@ -402,7 +405,8 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
     reasons = {"None", "ImmutableAuthorityUnavailable", "MissingLimits", "BackendUnavailable",
                "AdmissionFailed", "InvalidRequests", "SpanRejected", "PreviewOverride",
                "OffscreenSuppressed", "SpanHistoryExhausted", "ShaderProgramUnavailable",
-               "InvalidCavePolicy", "CavePolicyMismatch", "WaterUnavailable", "WaterSpanRefused"}
+               "InvalidCavePolicy", "CavePolicyMismatch", "WaterUnavailable", "WaterSpanRefused",
+               "HostAttachFailed"}
     submission_reasons = {"None", "LiveOwnershipIncomplete", "LogicalStoreAdmission",
                           "BackendUnavailable", "DrawRejected", "IsolationSuppressed"}
     for index, row in enumerate(rows):
@@ -415,6 +419,8 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
             if not isinstance(value, str) or value not in allowed:
                 raise ValueError(f"invalid far-world {key}")
             summary[key][value] = summary[key].get(value, 0) + 1
+        if row["requested_mode"] != row["effective_mode"] and row["refusal"] == "None":
+            raise ValueError(f"far-world mode mismatch requires a refusal at frame {row['frame']}")
         if type(row.get("suppressed")) is not bool or type(row.get("coverage_settled")) is not bool:
             raise ValueError("invalid far-world suppression/coverage evidence")
         if row["submission_refusal"] != "None" and not row["suppressed"]:
@@ -1090,7 +1096,8 @@ def validate_command(args: argparse.Namespace) -> int:
         if args.ladder_baseline:
             document = json.loads(args.run.read_text(encoding="utf-8-sig"))
             if not isinstance(document, dict) or document.get("schema") not in (
-                    "luminumbra.render_benchmark.v2", "luminumbra.render_benchmark.v3"):
+                    "luminumbra.render_benchmark.v2", "luminumbra.render_benchmark.v3",
+                    "luminumbra.render_benchmark.v4"):
                 raise ValueError("Ladder baseline requires a render benchmark capture")
             validate_far_world_reporting(document, ladder_baseline=True)
         else:

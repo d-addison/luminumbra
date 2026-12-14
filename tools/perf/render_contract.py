@@ -550,11 +550,11 @@ def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=Non
         validate_recorded_preset(data)
     validate_far_budget(data, required=far_budget)
     validate_window_visibility(data)
+    perf.validate_far_world_reporting(data, ladder_baseline)
     if data['schema'] == WORKLOAD_SCHEMA:
         validate_workload(data, traversal_manifest(data['workload']['script']))
     if data.get('gpu_timers_supported') is not True:
         raise ValueError('GPU timers unavailable')
-    perf.validate_far_world_reporting(data, ladder_baseline)
     count = integer(data['frames'], 'frames', 1)
     warmup = integer(data['warmup_frames'], 'warmup_frames', 1)
     adapter = data['adapter']
@@ -841,8 +841,11 @@ def validate_workload(data, manifest):
                             row['water_upload_candidates'] == 0 and not row['foliage_pending'])
         if row['settled'] != expected_settled:
             raise ValueError('settled marker disagrees with observed work queues')
-        if row['far_requested'] not in ('legacy', 'ladder') or row['far_effective'] not in ('legacy', 'ladder'):
-            raise ValueError('invalid far mode observation')
+        selection = data['far_world']['frames'][tick - 1]
+        if (row.get('far_requested') != selection['requested_mode'] or
+                row.get('far_effective') != selection['effective_mode'] or
+                row.get('far_refusal') != selection['refusal']):
+            raise ValueError('far mode observation differs from measured frame')
         for key in ('cave_requested', 'cave_effective'):
             if row[key] is not None:
                 integer(row[key], key, 0, 1)
@@ -876,8 +879,9 @@ def validate_workload(data, manifest):
         if far[key] is not None:
             integer(far[key], key, 0, 1)
     for key, observation in (('requested', 'far_requested'), ('effective', 'far_effective'),
-                             ('cave_requested', 'cave_requested'), ('cave_effective', 'cave_effective')):
-        if far[key] != rows[-1][observation]:
+                             ('refusal', 'far_refusal'), ('cave_requested', 'cave_requested'),
+                             ('cave_effective', 'cave_effective')):
+        if key not in far or far[key] != rows[-1][observation]:
             raise ValueError('far mode settings differ from observed mode')
     if kind == 'cave' and underground == 0:
         raise ValueError('cave workload never entered underground')

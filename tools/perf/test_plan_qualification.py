@@ -27,6 +27,7 @@ import perf  # noqa: E402
 import render_contract as contract  # noqa: E402
 import render_runner_process as runner  # noqa: E402
 import validate_render_capture as capture  # noqa: E402
+from test_perf import far_capture  # noqa: E402
 from test_render_contract import artifact as synthetic_artifact  # noqa: E402
 
 ROOT = planner.ROOT
@@ -475,7 +476,7 @@ class CheckerEvidenceTests(MatrixTestBase):
         scale = 1.0 if profile == 'quality' else 0.67
         data.update(profile=dict(name=profile, render_scale=scale, width=width, height=height),
                     width=width, height=height, render_scale=scale, warmup_frames=warmup,
-                    frames=count,
+                    frames=count, far_world=far_capture(count, warmup)['far_world'],
                     internal_width=math.floor(contract.float32(width * contract.float32(scale)) + 0.5),
                     internal_height=math.floor(contract.float32(height * contract.float32(scale)) + 0.5))
         rows = data['frame_samples']

@@ -147,11 +147,14 @@ Legacy frame or a refused or suppressed submission.
 
 ## Far-mode reporting and Ladder baselines
 
-V2, v3 and v4 include `far_world.frames`, one row for every measured frame,
+V2, v3 and v4 require `far_world.frames`, one row for every measured frame,
 and `far_world.summary`. Warmup and the report/screenshot frame are excluded.
 Measured windows in all three schemas are bounded to 1..18000 frames; oversized
-requests fail before allocating sample storage. Rendering selection, authority
-binding, scheduling and submission are unchanged by this instrumentation (issue #392).
+requests fail before allocating sample storage. Each row must include both modes.
+When they differ, the validator requires a recognized refusal other than `None`.
+V4 also checks `far_requested`, `far_effective` and `far_refusal` on each workload
+observation against the corresponding frame. The final `settings.far_mode`
+must agree with the last observation.
 
 Each row records `frame`, `requested_mode`, `effective_mode` (`legacy` or
 `ladder`), `refusal` (the exact selection enum name), `submission_refusal` (the
@@ -192,7 +195,9 @@ suppression/refusal transitions log once per transition. Coverage settling alone
 does not generate a mode-transition log. SLOWFRAME lines include these far-mode
 fields and the settled flag.
 
-`far_world.diagnostics_binding` records diagnostics enablement, attempt, attachment,
+Ordinary Ladder runs record `far_world.session_binding` and leave diagnostics
+inactive. Calibration uses the same binding schema in `far_world.diagnostics_binding`.
+Each binding records enablement, attempt, attachment,
 refusal name/error and world epoch separately from per-frame selection refusal.
 With `--far-ladder-diagnostics` active, validation fails if no measured frame has
 effective Ladder, and includes the binding refusal or reports its absence; this
@@ -212,8 +217,8 @@ python3 tools/perf/perf.py validate capture.json --ladder-baseline
 ```
 
 The first command performs full v3 measurement validation plus the Ladder rule.
-The second checks only the measured far-mode evidence in either benchmark
-schema; it does not establish timer, adapter or performance validity. With the
+The second checks only the measured far-mode evidence in v2, v3 or v4.
+Validating timers, adapters and performance requires the full checker. With the
 full v2 checker, also supply its existing pose/TOD arguments. The Ladder rule
 rejects missing, malformed, noncontiguous or incomplete frame evidence,
 inconsistent summary counts, and any measured frame requesting/effectively using
@@ -223,8 +228,9 @@ far content identity. Session frames require a nonzero epoch, target serial
 and manifest fingerprint, matching serving and target serials and committed
 generations, a ready latest target and no source or capture error.
 Override declarations and a passing final report frame cannot waive these checks.
-Older captures without these additive fields remain diagnostic inputs when the
-Ladder-baseline rule is not requested; they cannot qualify as Ladder baselines.
+Captures without measured far-mode evidence fail validation, including
+diagnostic runs. An explained fallback is valid diagnostic evidence but
+cannot qualify a Ladder baseline.
 The existing registered FarWorldDiagnostics C++ cases cover transition decisions,
 coverage and serialization. The registered performance and render-contract Python
 suites cover refusal controls and repair of individual measured frames.
@@ -439,12 +445,8 @@ regions, drives their local anchor from the scripted camera, and records real
 scheduler transitions. Validation requires both departure from Active and
 reactivation, plus camera positions on different 512 m regions.
 
-**Cave workload status: awaiting activation.** This base refuses live Ladder activation without immutable committed authority
-and dirty parking. Consequently the cave script can collect traversal evidence,
-but cannot qualify its active cave policy on this base. The report preserves the
-requested Ladder/effective Legacy distinction and the checker fails that capture.
-Renderer activation must be supplied before an owner can obtain a qualifying cave
-capture; the workload does not bypass that ownership gate.
+The cave workload requires immutable session authority. A Legacy fallback
+preserves the requested mode and refusal in the report and fails the cave check.
 
 Save/load calls the normal world-state/metadata saves and shared world-load entry
 path. Entry completes its existing synchronous readiness work, restores the
@@ -513,7 +515,7 @@ additional required evidence is:
 |---|---|
 | `settings.gns_enabled` | Actual compiled GNS networking setting, including false on builds without GNS |
 | `settings.active_regions` | Effective enabled flag, uint64 work limit, hold ticks, reduced shift |
-| `settings.far_mode` | Requested/effective far mode and requested/effective cave policy at the measured window end; each frame also records these values |
+| `settings.far_mode` | Requested and effective far mode, selection refusal and cave policies at the end of the measured window |
 | `settings.graphics_preset` | Nonempty selected base preset name, with `graphics_preset_status: "named"`; null presets and `"not_exposed"` status cannot qualify v4 captures. The effective graphics block records its revision and saved/session overrides |
 | `settings.effective_render` | Effective dimensions, render scale, uncapped vsync, TAAU, SSAO/cloud/volumetric qualities, camera FOV, UI scale and window mode |
 | `settings.effective_render.systems` | Every `render.*` flag and resolved scalar/vector parameter, enumerated from the shared SystemConfig registry, including sky LUT and live weather; disabled entries retain their resolved inputs |
