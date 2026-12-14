@@ -1693,6 +1693,10 @@ void ExpectLegacyBootGoldensAndContinuation(
     EXPECT_EQ(
         Core::Fnv1a64(full_snapshot.data(), full_snapshot.size(), Core::kFnv1a64StandardBasis),
         kLegacyBootSnapshotFnv1a64);
+    if (!early_hash.capture.has_value() || !full_hash.capture.has_value()) {
+        ADD_FAILURE() << "both boot copies must produce an authority hash capture";
+        return;
+    }
     EXPECT_EQ(early_hash.capture->sub.water, kLegacyBootWaterHash);
     EXPECT_EQ(full_hash.capture->sub.water, kLegacyBootWaterHash);
     EXPECT_EQ(early_hash.capture->chunk, kLegacyBootChunkHash);
