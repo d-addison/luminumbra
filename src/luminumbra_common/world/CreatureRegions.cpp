@@ -147,8 +147,8 @@ void GameSession::AdvanceCreatureRegions() {
             continue;
         auto& coarse = m_registry.get<C::CreatureCoarseComponent>(entity);
         auto& position = m_registry.get<C::TransformComponent>(entity).position;
-        const bool near = record.visited && record.last_proximity == m_worldClock.tick();
-        if (near) {
+        const bool in_proximity = record.visited && record.last_proximity == m_worldClock.tick();
+        if (in_proximity) {
             coarse.tier = C::CreatureTier::Full;
         } else {
             if (coarse.tier == C::CreatureTier::Full)
