@@ -1,10 +1,10 @@
 {
   "name": "Default",
   "description": "Varied, DEM-grounded foothills with biomes, rivers, and hydraulic drainage relief",
-  "schema_rev": 8,
+  "schema_rev": 9,
   "generation_params": {
     "terrain": {
-      "surface_sampling_revision": 2,
+      "surface_sampling_revision": 3,
       "base_frequency": 0.01,
       "base_amplitude": 34.0,
       "octaves": 6,
@@ -12,6 +12,7 @@
       "lacunarity": 2.0,
       "height_offset": 5.0,
       "island_mask_enabled": true,
+      "island_mask_frequency": 0.008,
       "shaping": {
         "continentalness_frequency": 0.0012,
         "erosion_frequency": 0.0018,
@@ -95,7 +96,7 @@
       }
     },
     "biomes": {
-      "table": "common/biomes.json",
+      "table": "common/atlas_biomes.json",
       "temperature_frequency": 0.005,
       "humidity_frequency": 0.005,
       "relief_enabled": true,
@@ -105,7 +106,7 @@
       "caves_enabled": true,
       "cave_frequency": 0.02,
       "rivers_enabled": true,
-      "river_frequency": 0.0016,
+      "river_frequency": 0.0008,
       "river_depth": 4.0,
       "river_pv_min": -1.0,
       "river_pv_max": -0.84,

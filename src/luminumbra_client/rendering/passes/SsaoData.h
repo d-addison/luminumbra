@@ -6,7 +6,7 @@
 // stats), so the move is behavior-neutral. Self-contained per the verified-T02
 // lesson: an extracted struct header must carry its own includes + fwd-decls.
 
-#include "../../include/luminumbra/core/Types.h"
+#include "luminumbra/core/Types.h"
 
 #include <glad/glad.h>
 #include <glm/glm.hpp>

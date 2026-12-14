@@ -313,7 +313,9 @@ TEST(WorldSaveService, LongDirectoryPublicationRenameDiscoveryAndRollback) {
     // Inventory and journal iteration must compare the caller's unprefixed names.
     const auto world = directory / "world";
     const nlohmann::json metadata = {
-        {"container_version", WorldSaveService::kIndexedMetadataVersion}, {"snapshotFormat", 1}};
+        {"container_version", WorldSaveService::kIndexedMetadataVersion},
+        {"terrainGenerationRevision", 1},
+        {"snapshotFormat", 1}};
     ASSERT_TRUE(WorldSaveService::save_metadata(metadata.dump(), world, &errors))
         << (errors.empty() ? "" : errors.front());
     ASSERT_TRUE(WorldSaveService::validate_save(world, &errors))
@@ -848,6 +850,9 @@ TEST(WorldSaveService, StandaloneContainerReclaimsAdjacentStagingAndPreservesRec
 
 TEST(WorldSaveService, ContainerStagingKeepsUnrecognizedRegionSpellingAdjacent) {
     const TempSaveDir save_dir("unrecognized_staging");
+    // The noncanonical path below is a standalone write. Establish the
+    // world's generation before reading the record via its canonical path.
+    ASSERT_TRUE(WorldSaveService{}.save_world(WorldStreamingState{}, save_dir.path()));
     const auto canonical = WorldSaveService::region_file_path(save_dir.path(), 0, 0);
     const auto path = canonical.parent_path() / "." / canonical.filename();
     const WorldSaveService::ContainerRecord original{
@@ -1299,6 +1304,20 @@ TEST(WorldSaveService, StagingCleanupPreservesLinkedAndNonRegularOccupants) {
     EXPECT_FALSE(std::filesystem::exists(destination));
 }
 
+TEST(WorldSaveService, TerrainGenerationRevisionProtectsStandaloneLedger) {
+    const TempSaveDir save("ledger_terrain_revision");
+    Luminumbra::world::ActiveRegionLedger ledger;
+    ledger.set_local_anchor(Vec3(1, 2, 3));
+    const Luminumbra::world::WorldClock clock;
+    ASSERT_TRUE(WorldSaveService::save_active_regions(ledger, clock, save.path()));
+    ASSERT_TRUE(WorldSaveService::has_world_save(save.path()));
+    const auto manifest = WorldSaveService::world_manifest_path(save.path());
+    EXPECT_TRUE(std::filesystem::remove(manifest));
+    EXPECT_FALSE(WorldSaveService::validate_save(save.path()));
+    EXPECT_FALSE(WorldSaveService::save_active_regions(ledger, clock, save.path()));
+    EXPECT_FALSE(std::filesystem::exists(manifest));
+}
+
 TEST(WorldSaveService, EmptyLedgerAndMetadataSavesReclaimBeforeTheirWriteOrNoop) {
     const TempSaveDir save_dir("empty_ledger_cleanup");
     const auto ledger_staging = save_dir.path() / "active-regions.arl.tmp.abandoned";
@@ -1316,6 +1335,7 @@ TEST(WorldSaveService, EmptyLedgerAndMetadataSavesReclaimBeforeTheirWriteOrNoop)
     // Exercise cleanup with supported clock metadata; opaque legacy bytes have
     // a separate compatibility contract and do not test the clock writer.
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
                                {"extension", {{"unknown", "preserved"}}}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(WorldSaveService::write_file_durably(metadata_staging, "partial metadata"));
@@ -1872,7 +1892,8 @@ TEST(WorldSaveService, CreationLedgerStagingCleansFailuresAndJournalsPublication
         const Luminumbra::world::WorldClock clock;
         Luminumbra::world::ActiveRegionLedger ledger;
         ledger.set_local_anchor(Vec3(1, 2, 3));
-        nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+        nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                                   {"terrainGenerationRevision", 1}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(
             WorldSaveService::save_metadata(metadata.dump(), directory, nullptr, &artifacts));
@@ -2680,10 +2701,12 @@ TEST(WorldSaveService, ClockMetadataValidationPrecedesEveryWrite) {
     };
     std::vector<std::string> errors;
     EXPECT_FALSE(WorldSaveService::save_metadata(
-        R"({"container_version":2,"simulationTick":-1})", save_dir.path(), &errors));
+        R"({"container_version":2,"terrainGenerationRevision":1,"simulationTick":-1})",
+        save_dir.path(),
+        &errors));
     EXPECT_FALSE(std::filesystem::exists(metadata_path));
     EXPECT_FALSE(std::filesystem::exists(save_dir.path() / "chunks"));
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
     Luminumbra::world::WorldClock(123, {12000, 4}).write_metadata(metadata);
     // This fixture exercises indexed validation; clock metadata alone remains legacy.
     metadata["container_version"] = WorldSaveService::kIndexedMetadataVersion;
@@ -2695,7 +2718,8 @@ TEST(WorldSaveService, ClockMetadataValidationPrecedesEveryWrite) {
     ASSERT_TRUE(std::filesystem::exists(index_path));
     std::ifstream index_file(index_path, std::ios::binary);
     const std::string index_before(std::istreambuf_iterator<char>{index_file}, {});
-    EXPECT_FALSE(WorldSaveService::save_metadata(R"({"container_version":2})", save_dir.path()));
+    EXPECT_FALSE(WorldSaveService::save_metadata(
+        R"({"container_version":2,"terrainGenerationRevision":1})", save_dir.path()));
     EXPECT_EQ(read(), valid);
     metadata["calendar"]["daysPerYear"] = 0;
     EXPECT_FALSE(WorldSaveService::save_metadata(metadata.dump(), save_dir.path()));
@@ -2723,7 +2747,8 @@ TEST(WorldSaveService, ClockMetadataValidationPrecedesEveryWrite) {
 TEST(WorldSaveService, LegacyMetadataWriterPreservesOpaqueBytesAndMissingDirectoryFailure) {
     const TempSaveDir root("legacy_metadata");
     const auto missing = root.path() / "missing";
-    EXPECT_FALSE(WorldSaveService::save_metadata(R"({"container_version":2})", missing));
+    EXPECT_FALSE(WorldSaveService::save_metadata(
+        R"({"container_version":2,"terrainGenerationRevision":1})", missing));
     EXPECT_FALSE(std::filesystem::exists(missing));
     for (const std::string bytes : {"{}", "{", "[]", "null", "opaque legacy input"}) {
         SCOPED_TRACE(bytes);
@@ -2739,6 +2764,7 @@ TEST(WorldSaveService, LegacyMetadataWriterPreservesOpaqueBytesAndMissingDirecto
 TEST(WorldSaveService, DirectLegacySnapshotsKeepLargeMetadata) {
     const TempSaveDir destination("large_metadata");
     const nlohmann::json metadata = {{"container_version", 2},
+                                     {"terrainGenerationRevision", 1},
                                      {"extension", std::string(std::size_t{1024} * 1024u, 'x')}};
     const auto bytes = metadata.dump();
     ASSERT_TRUE(WorldSaveService::save_metadata(bytes, destination.path()));
@@ -2976,8 +3002,9 @@ TEST(WorldSaveService, WaterCursorMetadataChecksTypeAndNativeSizeBeforeConversio
     ASSERT_TRUE(read_cursor(cursor));
     EXPECT_EQ(cursor, 0u);
     for (const auto& bytes :
-         {std::string(R"({"container_version":2})"),
+         {std::string(R"({"container_version":2,"terrainGenerationRevision":1})"),
           nlohmann::json{{"container_version", 2},
+                         {"terrainGenerationRevision", 1},
                          {"waterSimCursor", std::numeric_limits<std::size_t>::max()}}
               .dump()}) {
         {
@@ -3048,7 +3075,7 @@ TEST(WorldSaveService, LedgerAdmissionStopsBeforeTheFileCapSoBothWritersStaySave
     EXPECT_TRUE(errors.empty());
     EXPECT_TRUE(std::filesystem::exists(WorldSaveService::active_regions_path(save_dir.path())));
 
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
     WorldClock{}.write_metadata(metadata);
     errors.clear();
     EXPECT_TRUE(WorldSaveService::save_metadata_and_active_regions(
@@ -3061,7 +3088,7 @@ TEST(WorldSaveService, BothCalendarKindsAreValidatedBeforeEveryWriter) {
     for (const auto& patch : Luminumbra::TestSupport::InvalidCalendarMetadata()) {
         SCOPED_TRACE(patch.dump());
         TempSaveDir save_dir("calendar_matrix");
-        auto metadata = nlohmann::json{{"container_version", 2}};
+        auto metadata = nlohmann::json{{"container_version", 2}, {"terrainGenerationRevision", 1}};
         metadata.update(patch);
         EXPECT_FALSE(WorldSaveService::save_metadata(metadata.dump(), save_dir.path()));
         EXPECT_FALSE(std::filesystem::exists(save_dir.path() / "world_info.json"));
@@ -3083,10 +3110,12 @@ TEST(WorldSaveService, BothCalendarKindsAreValidatedBeforeEveryWriter) {
             WorldSaveService::region_file_path(save_dir.path(), 0, 0), {}));
         EXPECT_FALSE(WorldSaveService::save_active_regions(
             ledger, Luminumbra::world::WorldClock{}, save_dir.path()));
-        EXPECT_FALSE(
-            WorldSaveService::save_metadata(R"({"container_version":2})", save_dir.path()));
+        EXPECT_FALSE(WorldSaveService::save_metadata(
+            R"({"container_version":2,"terrainGenerationRevision":1})", save_dir.path()));
         EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
-            R"({"container_version":2,"simulationTick":0})", ledger, save_dir.path()));
+            R"({"container_version":2,"terrainGenerationRevision":1,"simulationTick":0})",
+            ledger,
+            save_dir.path()));
         EXPECT_EQ(read(), before);
         EXPECT_FALSE(std::filesystem::exists(save_dir.path() / "chunks"));
     }
@@ -3096,7 +3125,7 @@ TEST(WorldSaveService, SupportedCalendarWritesNormalizeOnlyOnSuccessfulExplicitS
     for (const auto* key : {"calendar", "renderCalendar"}) {
         TempSaveDir save_dir("calendar_normalize");
         const auto path = save_dir.path() / "world_info.json";
-        auto metadata = nlohmann::json{{"container_version", 2}};
+        auto metadata = nlohmann::json{{"container_version", 2}, {"terrainGenerationRevision", 1}};
         metadata[key] = key == std::string("calendar")
                             ? nlohmann::json{{"dayLengthTicks", 36000}, {"daysPerYear", 3}}
                             : Luminumbra::TestSupport::DefaultCalendarMetadata();
@@ -3175,12 +3204,13 @@ TEST(WorldSaveService, UnindexedCorruptClockRefusesWithoutCreatingChunkDirectory
     const TempSaveDir save_dir("unindexed_corrupt_clock");
     {
         std::ofstream output(save_dir.path() / "world_info.json", std::ios::binary);
-        output << R"({"container_version":2,"simulationTick":-1})";
+        output << R"({"container_version":2,"terrainGenerationRevision":1,"simulationTick":-1})";
     }
     WorldStreamingState state;
     PopulateFixtureWorld(state);
     EXPECT_FALSE(WorldSaveService{}.save_world(state, save_dir.path()));
-    EXPECT_FALSE(WorldSaveService::save_metadata(R"({"container_version":2})", save_dir.path()));
+    EXPECT_FALSE(WorldSaveService::save_metadata(
+        R"({"container_version":2,"terrainGenerationRevision":1})", save_dir.path()));
     EXPECT_FALSE(std::filesystem::exists(save_dir.path() / "chunks"));
 }
 
@@ -3600,7 +3630,9 @@ TEST(WorldSaveService, SnapshotMarkerRequiresTheSupportedIntegerWithoutNarrowing
         SCOPED_TRACE(marker.dump());
         {
             std::ofstream output(save.path() / "world_info.json", std::ios::binary);
-            output << nlohmann::json{{"container_version", 2}, {"snapshotFormat", marker}};
+            output << nlohmann::json{{"container_version", 2},
+                                     {"terrainGenerationRevision", 1},
+                                     {"snapshotFormat", marker}};
             output.close();
             ASSERT_TRUE(output.good());
         }
@@ -3618,7 +3650,7 @@ TEST(WorldSaveService, SnapshotMarkerRequiresTheSupportedIntegerWithoutNarrowing
     }
     for (const bool indexed_marker : {false, true}) {
         {
-            nlohmann::json metadata = {{"container_version", 2}};
+            nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
             if (indexed_marker)
                 metadata["snapshotFormat"] = 1;
             std::ofstream output(save.path() / "world_info.json", std::ios::binary);
@@ -3809,7 +3841,7 @@ void ExpectGroundNotificationPayloadSave(const std::string& payload, bool reject
     std::uint64_t id = 0;
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
     ledger.mark_edited(GroundObjectStore::region_of(*store.find(id)), clock);
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     std::vector<std::string> errors;
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
@@ -3888,7 +3920,7 @@ void ExpectGroundNotificationSerializationRefusal(bool joined) {
     std::vector<std::string> errors;
     const WorldClock clock;
     ActiveRegionLedger ledger;
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
         metadata.dump(), ledger, save_dir.path(), &errors))
@@ -3932,7 +3964,7 @@ void ExpectCombinedGroundSaveRefusal(std::uint64_t spawn_tick,
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
     if (record_region)
         ledger.mark_edited(GroundObjectStore::region_of(*store.find(id)), clock);
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     std::vector<std::string> errors;
     EXPECT_FALSE(WorldSaveService::save_metadata_active_regions_and_ground_objects(
@@ -3976,6 +4008,7 @@ TEST(WorldSaveService, NeverWrittenGroundObjectsStayUnlistedAcrossEmptySaves) {
     const Luminumbra::world::WorldClock clock;
     Luminumbra::world::ActiveRegionLedger ledger;
     nlohmann::json metadata = {{"container_version", WorldSaveService::kIndexedMetadataVersion},
+                               {"terrainGenerationRevision", 1},
                                {"snapshotFormat", 1}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
@@ -4062,7 +4095,7 @@ TEST(WorldSaveService, GroundObjectsSaveLoadRoundTripAndEmptyStoreRemovesFile) {
         (void)id;
         ledger.mark_edited(GroundObjectStore::region_of(object), clock);
     }
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     {
         WorldSaveService::SaveFactsScope facts(save_dir.path());
@@ -4118,7 +4151,7 @@ TEST(WorldSaveService, GroundObjectsJoinedEmptySaveRemovesFileAndRetainsAbsentMe
     std::uint64_t id = 0;
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
     ledger.mark_edited(GroundObjectStore::region_of(*store.find(id)), clock);
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
         metadata.dump(), ledger, save_dir.path(), &errors))
@@ -4388,7 +4421,7 @@ void ExpectFieldRoundTrip() {
     Luminumbra::world::ActiveRegionLedger ledger;
     ledger.mark_edited({0, 0}, clock);
     ledger.mark_edited({1, 0}, clock);
-    nlohmann::json metadata = {{"container_version", 2}};
+    nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     std::vector<std::string> errors;
     {
@@ -4749,7 +4782,8 @@ void CheckJointEnergyLedgerAdmission(bool present,
     if (legacy_without_ages) {
         ledger.reset_energy_ages();
     }
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     const std::string record =
         legacy_without_ages ? "EFS1 2 3\nP 0 0 0:60000\n" : "EFS1 2 0\nP 0 0 0:60000\n";
@@ -4810,7 +4844,8 @@ void CheckCanonicalLegacyEnergyAdmission(bool with_ledger) {
     using namespace Luminumbra::world;
     const TempSaveDir save("canonical_legacy_energy");
     const WorldClock clock(31);
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(
         WorldSaveService::write_file_durably(save.path() / "world_info.json", metadata.dump()));
@@ -4869,7 +4904,8 @@ void CheckLegacyEnergyReaderPageLimit(std::size_t pages) {
     const TempSaveDir save("legacy_energy_reader_limit");
     const WorldClock clock(31);
     const ActiveRegionLedger ledger({}, clock);
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     // Write an unindexed, previously readable envelope directly: the writer has
     // a deliberately smaller page budget than the reader.
@@ -4949,6 +4985,25 @@ WorldPlantSnapshot(bool persistent, PlantAdmissionCase admission = PlantAdmissio
     return luminumbra::foliage::BuildPlantEntitySnapshot(plants, persistent);
 }
 
+TEST(WorldSaveService, TerrainGenerationRevisionProtectsFirstPlantOnlySnapshot) {
+    const TempSaveDir save("plant_only_terrain_revision");
+    const auto manifest = WorldSaveService::world_manifest_path(save.path());
+    const auto plants = WorldPlantSnapshot(false);
+    ASSERT_TRUE(WorldSaveService::save_plant_entities(plants, save.path()));
+    ASSERT_TRUE(WorldSaveService::has_world_save(save.path()));
+    EXPECT_TRUE(std::filesystem::exists(manifest));
+    std::filesystem::remove(manifest);
+    std::vector<std::string> errors;
+    EXPECT_FALSE(WorldSaveService::validate_save(save.path(), &errors));
+    EXPECT_FALSE(WorldSaveService::save_plant_entities(plants, save.path()));
+    EXPECT_FALSE(std::filesystem::exists(manifest));
+    ASSERT_FALSE(errors.empty());
+    EXPECT_NE(errors.front().find("Create a new world"), std::string::npos);
+}
+
+// Keep the eviction control away from spawn weather and water owners.
+constexpr Luminumbra::world::RegionKey kIdlePlantControl{100, 100};
+
 void WriteIndexedPlants(const std::filesystem::path& directory,
                         const Luminumbra::Ecs::EntityRegistrySnapshot& plants,
                         PlantAdmissionCase admission,
@@ -4961,7 +5016,7 @@ void WriteIndexedPlants(const std::filesystem::path& directory,
     if (admission != PlantAdmissionCase::Orphan) {
         if (idle_regions) {
             ledger.activate_owned({0, -1}, clock);
-            ledger.activate_owned({1, 0}, clock);
+            ledger.activate_owned(kIdlePlantControl, clock);
         } else {
             ledger.mark_edited({0, -1}, clock);
         }
@@ -4973,7 +5028,8 @@ void WriteIndexedPlants(const std::filesystem::path& directory,
             ASSERT_EQ(id, i + 1u);
         }
     }
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     WorldSaveService::SaveFactsScope facts(directory);
     P::SaveTransaction transaction(directory, tick, {}, &WorldSaveService::member_digest);
@@ -5155,7 +5211,7 @@ TEST_F(PersistentPlantSessionTest, LegacyRostersStillAppendAndMissingRosterPrese
 TEST_F(PersistentPlantSessionTest, IdlePlantOnlyOwnerSurvivesSchedulingAndRoundTrips) {
     namespace C = Luminumbra::Components;
     using namespace Luminumbra::world;
-    const RegionKey owner{0, -1}, unowned{1, 0};
+    const RegionKey owner{0, -1}, unowned = kIdlePlantControl;
     const auto input = root.path() / "idle";
     ASSERT_NO_FATAL_FAILURE(WriteIndexedPlants(input,
                                                WorldPlantSnapshot(true),
@@ -6020,6 +6076,9 @@ TEST(WorldSaveService, IndexedUpgradeRefusesUnloadedMalformedWaterWithoutChangin
                     100 + variant + (warm ? 5 : 0);
                 ASSERT_NO_FATAL_FAILURE(WriteWaterRecord(save.path(), bad, malformed.dump()));
                 const auto region = WorldSaveService::region_file_path(save.path(), 1, 0);
+                const auto manifest = WorldSaveService::world_manifest_path(save.path());
+                const auto manifest_before = ReadFileBytes(manifest);
+                ASSERT_FALSE(manifest_before.empty());
                 const auto before = ReadFileBytes(region);
                 std::vector<std::string> errors;
                 const WorldSaveService::WorldReadScope reads;
@@ -6043,9 +6102,10 @@ TEST(WorldSaveService, IndexedUpgradeRefusesUnloadedMalformedWaterWithoutChangin
                 EXPECT_NE(JoinErrors(errors).find("Saved water"), std::string::npos)
                     << JoinErrors(errors);
                 EXPECT_EQ(ReadFileBytes(region), before);
+                EXPECT_EQ(ReadFileBytes(manifest), manifest_before);
                 for (const auto& entry :
                      std::filesystem::recursive_directory_iterator(save.path())) {
-                    if (entry.is_regular_file()) {
+                    if (entry.is_regular_file() && entry.path() != manifest) {
                         EXPECT_EQ(entry.path(), region);
                     }
                 }
@@ -7382,7 +7442,7 @@ TEST(WorldSaveService, LedgerClockMismatchRefusesEmptyAndPopulatedSavesBeforeWri
         ActiveRegionLedger ledger({}, WorldClock(1));
         if (populated)
             ledger.mark_edited({0, 0}, WorldClock(1));
-        nlohmann::json metadata = {{"container_version", 2}};
+        nlohmann::json metadata = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
         WorldClock(1).write_metadata(metadata);
         const auto original_ledger = ledger.encode();
         // Exercise refusal before the no-file/empty-ledger shortcut as well.
@@ -7439,7 +7499,8 @@ TEST(WorldSaveService, WaterCursorValidationPrecedesMetadataAndLedgerReplacement
     using Luminumbra::world::ActiveRegionLedger;
     using Luminumbra::world::WorldClock;
     TempSaveDir destination("water_cursor_metadata");
-    nlohmann::json metadata = {{"container_version", 2}, {"waterSimCursor", 7u}};
+    nlohmann::json metadata = {
+        {"container_version", 2}, {"terrainGenerationRevision", 1}, {"waterSimCursor", 7u}};
     WorldClock(2).write_metadata(metadata);
     ActiveRegionLedger ledger({}, WorldClock(2));
     ledger.set_local_anchor({8, 0, 8});

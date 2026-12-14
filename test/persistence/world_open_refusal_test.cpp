@@ -284,7 +284,7 @@ protected:
         save = root / "worlds/saves/fixture";
         Write(
             save / "world_info.json",
-            R"({"container_version":2,"name":"Fixture","seed":"1337","worldType":"default","creationTime":1,"spawnPoint":{"x":8,"y":18,"z":8}})");
+            R"({"container_version":2,"terrainGenerationRevision":1,"name":"Fixture","seed":"1337","worldType":"default","creationTime":1,"spawnPoint":{"x":8,"y":18,"z":8}})");
         jobs.startup(1);
         WorldStreamingState state;
         auto chunk = state.get_or_create_chunk(IVec3(0, 0, 0));
@@ -695,6 +695,117 @@ TEST_F(WorldOpenRefusal, NumericAndEmptyNewSeedsKeepTheirExistingBehavior) {
         }
         ASSERT_TRUE(session.LoadWorld(metadata.worldId)) << session.GetWorldOpenError();
         EXPECT_EQ(static_cast<std::uint32_t>(session.GetWorldSystem()->get_seed()), expected);
+    }
+}
+
+TEST_F(WorldOpenRefusal, UnmarkedTerrainRefusedBeforeAnyChunkRead) {
+    const auto path = save / "world_info.json";
+    auto metadata = nlohmann::json::parse(Read(path));
+    metadata.erase("terrainGenerationRevision");
+    Write(path, metadata.dump());
+    ASSERT_TRUE(fs::exists(WorldSaveService::region_file_path(save, 0, 0)));
+    const auto before = DiskBytes(save);
+    const auto reads = WorldSaveService::region_read_count_for_testing();
+    const auto decodes = WorldSaveService::chunk_record_decode_count_for_testing();
+    const auto inspected = Persistence::InspectSavedWorld(root, "fixture");
+    EXPECT_NE(inspected.error.find("Create a new world"), std::string::npos);
+    GameSession session;
+    session.SetRootPath(RootString());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(false);
+    EXPECT_FALSE(session.LoadWorld("fixture"));
+    EXPECT_NE(session.GetWorldOpenError().find("Create a new world"), std::string::npos);
+    WorldStreamingState state;
+    std::vector<std::string> errors;
+    EXPECT_FALSE(WorldSaveService{}.load_world(state, save, errors));
+    EXPECT_TRUE(state.empty());
+    const auto chunk = WorldSaveService::read_chunk(save, {0, 0, 0}, false);
+    EXPECT_EQ(chunk.status, WorldSaveService::ChunkReadStatus::Error);
+    EXPECT_NE(chunk.error.find("Create a new world"), std::string::npos);
+    std::vector<std::shared_ptr<Chunk>> chunks;
+    EXPECT_FALSE(WorldSaveService::read_region_chunks(
+        WorldSaveService::region_file_path(save, 0, 0), chunks, &errors));
+    EXPECT_FALSE(WorldSaveService{}.save_world(state, save, &errors));
+    EXPECT_EQ(WorldSaveService::region_read_count_for_testing(), reads);
+    EXPECT_EQ(WorldSaveService::chunk_record_decode_count_for_testing(), decodes);
+    EXPECT_EQ(DiskBytes(save), before);
+}
+
+TEST_F(WorldOpenRefusal, TerrainGenerationRevisionRoundTripsIndexedAndUnindexed) {
+    for (const bool indexed : {false, true}) {
+        SCOPED_TRACE(indexed);
+        GameSession created;
+        created.SetRootPath(RootString());
+        created.SetJobSystem(&jobs);
+        created.SetActiveRegionsEnabled(indexed);
+        ASSERT_TRUE(created.CreateWorld("Terrain revision", "1337", "default"));
+        const auto directory = created.GetWorldSaveDir();
+        const auto path = directory / "world_info.json";
+        EXPECT_EQ(nlohmann::json::parse(Read(path)).value("terrainGenerationRevision", 0), 1);
+        ASSERT_TRUE(created.SaveWorld());
+        GameSession reopened;
+        reopened.SetRootPath(RootString());
+        reopened.SetJobSystem(&jobs);
+        reopened.SetActiveRegionsEnabled(indexed);
+        ASSERT_TRUE(reopened.LoadWorld(created.GetMetadata().worldId))
+            << reopened.GetWorldOpenError();
+        ASSERT_TRUE(reopened.SaveWorld());
+        auto metadata = nlohmann::json::parse(Read(path));
+        EXPECT_EQ(metadata.value("terrainGenerationRevision", 0), 1);
+        metadata.erase("terrainGenerationRevision");
+        Write(path, metadata.dump());
+        const auto inspected = Persistence::InspectSavedWorld(root, created.GetMetadata().worldId);
+        EXPECT_NE(inspected.error.find("Create a new world"), std::string::npos) << inspected.error;
+    }
+}
+
+TEST_F(WorldOpenRefusal, TerrainGenerationRevisionRejectsZeroMalformedAndFutureValues) {
+    const auto path = save / "world_info.json";
+    auto metadata = nlohmann::json::parse(Read(path));
+    for (const auto& value : nlohmann::json::array({0, -1, 1.0, true, "1", nullptr, 2})) {
+        SCOPED_TRACE(value.dump());
+        metadata["terrainGenerationRevision"] = value;
+        Write(path, metadata.dump());
+        std::vector<std::string> errors;
+        EXPECT_FALSE(WorldSaveService::validate_save(save, &errors));
+        EXPECT_FALSE(WorldSaveService::admit_metadata_bytes(metadata.dump()));
+        if (value == 0) {
+            ASSERT_FALSE(errors.empty());
+            EXPECT_NE(errors.front().find("Create a new world"), std::string::npos);
+        }
+    }
+}
+
+TEST_F(WorldOpenRefusal, TerrainGenerationRevisionGuardsStandaloneChunkSnapshots) {
+    const auto directory = root / "standalone";
+    WorldStreamingState original;
+    original.get_or_create_chunk({0, 0, 0});
+    ASSERT_TRUE(WorldSaveService{}.save_world(original, directory));
+    ASSERT_FALSE(fs::exists(directory / "world_info.json"));
+    const auto path = WorldSaveService::world_manifest_path(directory);
+    auto manifest = nlohmann::json::parse(Read(path));
+    EXPECT_EQ(manifest.value("terrainGenerationRevision", 0), 1);
+    WorldStreamingState loaded;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(WorldSaveService{}.load_world(loaded, directory, errors));
+    EXPECT_EQ(loaded.size(), 1u);
+    const auto reads = WorldSaveService::region_read_count_for_testing();
+    manifest.erase("terrainGenerationRevision");
+    Write(path, manifest.dump());
+    for (const bool remove_manifest : {false, true}) {
+        SCOPED_TRACE(remove_manifest);
+        if (remove_manifest) {
+            ASSERT_TRUE(fs::remove(path));
+        }
+        errors.clear();
+        EXPECT_FALSE(WorldSaveService{}.load_world(loaded, directory, errors));
+        const auto chunk = WorldSaveService::read_chunk(directory, {0, 0, 0}, false);
+        EXPECT_EQ(chunk.status, WorldSaveService::ChunkReadStatus::Error);
+        EXPECT_EQ(WorldSaveService::region_read_count_for_testing(), reads);
+        EXPECT_FALSE(errors.empty());
+        if (!errors.empty()) {
+            EXPECT_NE(errors.front().find("Create a new world"), std::string::npos);
+        }
     }
 }
 
@@ -2795,15 +2906,10 @@ void ExpectSameServerWaterHashes(const ServerWaterHashes& actual,
     ExpectSameServerSubHashes(actual.checkpoint_sub, actual.sub);
 }
 
-std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session,
-                                                const IVec3& coords = IVec3(0, 0, 0)) {
+void PopulateServerWater(GameSession& session, const std::shared_ptr<Chunk>& chunk) {
     const int resolution = session.GetWorldSystem()->debug_water_sim_resolution();
     const auto side = static_cast<std::size_t>(resolution);
     const auto cells = side * side;
-    auto chunk = std::make_shared<Chunk>(coords);
-    chunk->set_state(ChunkState::Idle);
-    chunk->sdf_data.assign(std::size_t{17} * 17 * 17, -4.0f);
-    chunk->mark_sdf_generated_current_params();
     chunk->current_water_resolution.store(resolution);
     chunk->water_depth_mm.assign(cells, 77);
     chunk->water_bed_mm.assign(cells, 0);
@@ -2813,6 +2919,15 @@ std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session,
     chunk->water_sim_terrain_height.assign(cells, 0.0f);
     chunk->water_rest_level.assign(cells, 0.077f);
     chunk->has_water_sim.store(true);
+}
+
+std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session,
+                                                const IVec3& coords = IVec3(0, 0, 0)) {
+    auto chunk = std::make_shared<Chunk>(coords);
+    chunk->set_state(ChunkState::Idle);
+    chunk->sdf_data.assign(std::size_t{17} * 17 * 17, -4.0f);
+    chunk->mark_sdf_generated_current_params();
+    PopulateServerWater(session, chunk);
     EXPECT_TRUE(session.GetWorldSystem()->adopt_streamed_chunk(chunk));
     return chunk;
 }
@@ -5226,7 +5341,8 @@ TEST_F(WorldOpenRefusal, DrySimulationSmokeBootStillDefersRefusalToCountedTicks)
     config.simulation_smoke = true;
     auto preset = nlohmann::json::parse(Read(root / "worlds/atlas/presets/default.json"));
     preset["generation_params"]["terrain"]["island_mask_enabled"] = false;
-    preset["generation_params"]["terrain"]["height_offset"] = 4096.0f;
+    // Isolate a dry plateau at the highest supported offset.
+    preset["generation_params"]["terrain"]["height_offset"] = 256.0f;
     preset["generation_params"]["features"]["lakes_enabled"] = false;
     preset["generation_params"]["features"]["rivers_enabled"] = false;
     config.preset_json_override = preset.dump();
@@ -5589,17 +5705,22 @@ TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotsRetainOwnersAndMetad
          {std::string("{}"),
           std::string("{\"seed\":\"1337\",\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":1337}"),
-          std::string("{\"container_version\":2,\"seed\":"),
+          std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,\"seed\":"),
           std::string("[]"),
-          std::string("{\"container_version\":2,\"seed\":\"\"}"),
-          std::string("{\"container_version\":2,\"seed\":1337}"),
-          std::string("{\"container_version\":2,\"seed\":\"1337\",\"resolvedSeed\":1337}"),
-          std::string("{\"container_version\":2,\"seed\":\"1337\",\"seedConversionVersion\":1}"),
-          std::string("{\"container_version\":2,\"seed\":\"1337\",\"seedConversionVersion\":2,"
+          std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,\"seed\":\"\"}"),
+          std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,\"seed\":1337}"),
+          std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,\"seed\":\"1337\","
                       "\"resolvedSeed\":1337}"),
-          std::string("{\"container_version\":2,\"seed\":\"1337\",\"seedConversionVersion\":1,"
+          std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,\"seed\":\"1337\","
+                      "\"seedConversionVersion\":1}"),
+          std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,\"seed\":\"1337\","
+                      "\"seedConversionVersion\":2,"
+                      "\"resolvedSeed\":1337}"),
+          std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,\"seed\":\"1337\","
+                      "\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":1338}"),
-          std::string("{\"container_version\":2,\"seed\":\"1337\",\"seedConversionVersion\":1,"
+          std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,\"seed\":\"1337\","
+                      "\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":4294967296}")}) {
         SCOPED_TRACE(invalid);
         Write(invalid_destination / "world_info.json", invalid);
@@ -5616,8 +5737,10 @@ TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotsRetainOwnersAndMetad
     // Existing destinations require a supported container version, including
     // keyless metadata. Equivalent seeds and unrelated extensions survive.
     for (const auto& compatible :
-         {nlohmann::json{{"container_version", WorldSaveService::kContainerVersion}},
+         {nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
+                         {"terrainGenerationRevision", 1}},
           nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
+                         {"terrainGenerationRevision", 1},
                          {"seed", "1337"},
                          {"seedConversionVersion", world::kSeedConversionVersion},
                          {"resolvedSeed", 1337u},
@@ -5986,6 +6109,11 @@ TEST_P(CompleteSaveFailure, SiblingWriterFailureKeepsMetadataAndDirtyChunksPendi
     auto* session = runner.Session();
     std::shared_ptr<Chunk> chunk;
     ASSERT_NO_FATAL_FAILURE(PreparePendingSnapshot(*session, chunk, true));
+    if (regions == 1 && save_path == 5) {
+        PopulateServerWater(*session, chunk);
+        chunk->set_water_authority();
+        ASSERT_TRUE(Persistence::HasValidWaterColumnState(*chunk));
+    }
     ASSERT_TRUE(session->SaveWorldState());
     const auto canonical = session->GetWorldSaveDir();
     if (regions == 2) {
@@ -6072,6 +6200,11 @@ TEST_F(WorldOpenRefusal, FailedScheduledAutosaveRetriesAfterFixedTickBackoff) {
     auto* session = runner.Session();
     std::shared_ptr<Chunk> chunk;
     ASSERT_NO_FATAL_FAILURE(PreparePendingSnapshot(*session, chunk, true));
+    // The synthetic edited origin can now be in the active water region.
+    // Give it a complete column so it is admissible on the first counted tick.
+    PopulateServerWater(*session, chunk);
+    chunk->set_water_authority();
+    ASSERT_TRUE(Persistence::HasValidWaterColumnState(*chunk));
     const auto save_dir = session->GetWorldSaveDir();
     const double dt = session->GetSimulationClock().fixed_dt();
     while ((session->GetSimulationTickCount() + 1) % kInterval != 0)
@@ -7644,6 +7777,7 @@ TEST_F(WorldOpenRefusal, RemovedScheduleRestoresLegacyAmbientHashesRegardlessOfH
 TEST_F(WorldOpenRefusal, ClockAmbientAnchorsRefuseOutOfDomainCoordinatesBeforeAdoption) {
     const auto input = root / "ambient-input";
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
                                {"seed", "1337"}};
     world::WorldClock(4).write_metadata(metadata);
     GameSession live;
@@ -7748,6 +7882,7 @@ TEST_F(WorldOpenRefusal, ScheduledCalendarRequiresNonzeroSimulationClockAtAdmiss
 TEST_F(WorldOpenRefusal, ScheduleAdmissionIsAtomicAcrossReadersAndWriters) {
     const auto script = ShortWeatherScript();
     const nlohmann::json valid = {{"container_version", P::kScheduledWeatherMetadataVersion},
+                                  {"terrainGenerationRevision", 1},
                                   {"weatherSchedule", script.canonical_bytes()},
                                   {"weatherScheduleTick", 4},
                                   {"weatherScheduleAnchor", {0.0f, 0.0f, 0.0f}}};
@@ -8100,6 +8235,7 @@ TEST_F(WorldOpenRefusal, ScheduleClockWithoutCalendarDoesNotRewindAnExistingLedg
     const auto input = root / "schedule-ledger";
     const auto script = ShortWeatherScript();
     const nlohmann::json metadata = {{"container_version", P::kScheduledWeatherMetadataVersion},
+                                     {"terrainGenerationRevision", 1},
                                      {"weatherSchedule", script.canonical_bytes()},
                                      {"weatherScheduleTick", 4},
                                      {"weatherScheduleAnchor", {0.0f, 0.0f, 0.0f}}};
@@ -8371,7 +8507,8 @@ TEST_F(WorldOpenRefusal, ScheduledMetadataRoundTripsBothClockBackendsAndLegacyBy
                       script.Sample(4).precip_intensity);
         }
     }
-    const std::string legacy = "{\"container_version\":2,\"extension\":\"retained\"}\n";
+    const std::string legacy =
+        "{\"container_version\":2,\"terrainGenerationRevision\":1,\"extension\":\"retained\"}\n";
     const auto output = root / "legacy-metadata";
     fs::create_directories(output);
     ASSERT_TRUE(WorldSaveService::save_metadata(legacy, output));
@@ -8383,6 +8520,7 @@ TEST_F(WorldOpenRefusal, ScheduledMetadataRoundTripsBothClockBackendsAndLegacyBy
     EXPECT_EQ(Read(obsolete_output / "world_info.json"), obsolete);
     const nlohmann::json indexed_metadata = {
         {"container_version", WorldSaveService::kIndexedMetadataVersion},
+        {"terrainGenerationRevision", 1},
         {"snapshotFormat", 1},
         {"extension", "retained"}};
     const auto indexed_bytes = indexed_metadata.dump(4) + "\n";

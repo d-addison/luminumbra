@@ -1243,8 +1243,11 @@ class FixtureHashTests(unittest.TestCase):
                     # Presets reference common data outside their hashed tree.
                     # Their identity must now bind those bytes too.
                     expected.update(b"\0fixture-dependencies:v1\0")
-                    entries = [("common/biomes.json", module.canonical_file_digest(
-                        checkout / "data/common/biomes.json"))]
+                    table = "common/atlas_biomes.json"
+                    for preset in root.glob("*.json"):
+                        params = json.loads(preset.read_text(encoding="utf-8-sig"))["generation_params"]
+                        self.assertEqual(params["biomes"]["table"], table, preset.name)
+                    entries = [(table, module.canonical_file_digest(checkout / "data" / table))]
                     expected.update(json.dumps(entries, ensure_ascii=True,
                                                separators=(",", ":")).encode("ascii"))
                 self.assertEqual(module.fixture_hash(checkout / relative, scope=scope,

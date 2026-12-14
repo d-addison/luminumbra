@@ -185,7 +185,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
                                           return_value=(subprocess.CompletedProcess([], 0), [], {})) as launch, \
                         contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(runner.main(args), 3)
-                self.assertEqual(launch.call_count, 8)
+                self.assertEqual(launch.call_count, 32)
                 for call in launch.call_args_list:
                     command = call.args[0]
                     self.assertEqual(command.count('--far-ladder-diagnostics'), int(calibration))
@@ -237,13 +237,7 @@ class FarBudgetRunnerTests(unittest.TestCase):
             with self.subTest(cell=cell['id']):
                 self.assertEqual(argv[argv.index('--render-benchmark-schema') + 1], 'v4' if is_scripted else 'v3')
             scripted += is_scripted
-        # Cave and edited traversals stay blocked until their dependencies clear.
-        for cell in budget.cells(matrix):
-            world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
-            text = budget.fixture_paths.decode_text(budget.read(budget.ROOT, world['script'], budget.MAX_SCRIPT_BYTES))
-            if cell['workload'] == 'traversal' and text.startswith('luminumbra.traversal.v2'):
-                with self.subTest(blocked=cell['id']):
-                    self.assertTrue(budget.dependencies(world, cell))
+        self.assertEqual(scripted, 8)
 
     def test_observation_admission_boundaries_and_overflow(self):
         frames = matrix_lib.benchmark_observation_frames
@@ -521,11 +515,12 @@ class FarBudgetRunnerTests(unittest.TestCase):
             local = copy.deepcopy(world)
             local['pose'] = dict(x=1.0, y=2.0, z=3.0, yaw=4.0, pitch=5.0)
             argv = runner.command(cell, local, matrix, 'client', 'capture', 'script')
+            scripted = cell['workload'] == 'traversal' or world['id'] == 'edited'
             for flag, expected in (('--capture-size', cell['display']), ('--perf-profile', cell['profile']),
-                                    ('--render-benchmark-schema', 'v4' if cell['workload'] == 'traversal' and world['id'] in ('cave-dense', 'edited') else 'v3'), ('--render-benchmark-warmup', '400'),
+                                    ('--render-benchmark-schema', 'v4' if scripted and world['id'] in ('cave-dense', 'edited') else 'v3'), ('--render-benchmark-warmup', '400'),
                                     ('--world-preset', world['preset'])):
                 self.assertEqual(argv[argv.index(flag) + 1], expected)
-            if cell['workload'] == 'traversal':
+            if scripted:
                 self.assertEqual(argv[argv.index('--traversal') + 1], 'script')
             else:
                 self.assertEqual(argv[argv.index('--cam-pos') + 1], '1.0,2.0,3.0')

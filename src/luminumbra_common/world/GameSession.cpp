@@ -17,6 +17,7 @@
 #include "MarchingCubes.h"
 #include "SurfaceWorkBudget.h"
 #include "TerrainCollision.h"
+#include "TerrainSpawn.h"
 #include "entt/entity/fwd.hpp"
 #include "entt/entt.hpp"
 #include "luminumbra/core/Types.h"
@@ -251,12 +252,14 @@ fs::path PresetPathFor(const std::string& root_path, const std::string& world_ty
 }
 
 // Clamp generation params to sane invariants BEFORE building the world system. The preset loader
-// only type-checks; a customized (or hand-edited) preset can still carry octaves=0, negative
-// amplitude, persistence outside (0,1], etc., which are degenerate/UB in the noise backend. This
-// runs on both the create and load paths so headless/server generation is protected too.
+// validates current worlds. Keep legacy save clamping intact since a customized (or hand-edited)
+// preset can still carry octaves=0, negative amplitude, persistence outside (0,1], etc., which are
+// degenerate/UB in the noise backend. This runs on both the create and load paths so
+// headless/server generation is protected too.
 void ClampTerrainParams(TerrainGenParams& p) {
     p.octaves = std::clamp(p.octaves, 1, 12);
-    p.persistence = std::clamp(p.persistence, 0.05f, 1.0f);
+    if (p.surface_sampling_revision < Luminumbra::Systems::kClimateTerrainRevision)
+        p.persistence = std::clamp(p.persistence, 0.05f, 1.0f);
     p.lacunarity = std::max(p.lacunarity, 1.0f);
     p.base_frequency = std::max(p.base_frequency, 1e-5f);
     p.base_amplitude = std::max(p.base_amplitude, 0.0f);
@@ -500,8 +503,7 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         stable = (count == last_count) ? stable + 1 : 0;
         last_count = count;
     }
-    // Wet/dry seams can perpetually wake neighbours. Keep the original bounded
-    // transient budget unless the complete boot state admits an exact continuation.
+    // Wet/dry seams can perpetually wake neighbours. Bound fresh boot work.
     // Loaded/continued water must not advance.
     int settle_iters = 0;
     if (!continuation && !water_loaded_from_save) {
@@ -530,17 +532,23 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
             if (uninited_now == 0)
                 break;
         }
-        // 2b: at most 240 full-set passes. Once all water and streaming state is
-        // fixed, continue non-timing observations exactly for the omitted suffix.
-        // The synchronous loop keeps anchors, registry and configuration unchanged.
+        // 2b: perpetual springs keep adding water after the generated basins have
+        // been seeded. Give them the full 120-pass sleep window plus 96 passes for
+        // spreading and seams. Keep the longer budget for other water schedules.
         constexpr int kPostInitSettleTicks = 240;
-        for (int i = 0; i < kPostInitSettleTicks; ++i) {
+        constexpr int kRiverPostInitSettleTicks = 216;
+        const bool river_boot = !regional_boot && uninited_now == 0 && m_waterSystem &&
+                                m_waterSystem->HasPerpetualBootRiver(m_registry);
+        const int post_init_ticks = river_boot ? kRiverPostInitSettleTicks : kPostInitSettleTicks;
+        // Exact sleeping continuation can only reproduce the remaining suffix
+        // of the selected budget. Live flow always executes the entire budget.
+        for (int i = 0; i < post_init_ticks; ++i) {
             ++settle_iters;
             if (stop.stop_requested())
                 return false;
             stream_once();
             settle_water();
-            const auto skipped = static_cast<std::uint64_t>(kPostInitSettleTicks - i - 1);
+            const auto skipped = static_cast<std::uint64_t>(post_init_ticks - i - 1);
             if (ws->TryCompleteBootWaterSettle(m_registry, settle_anchors, phys, skipped))
                 break;
         }
@@ -3361,6 +3369,13 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
     prepared->transient = options.transient_creation;
     if (stop.stop_requested())
         return prepared;
+    if (!prepared->transient) {
+        if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(
+                options.save_root / "worlds/saves")) {
+            prepared->error = error;
+            return prepared;
+        }
+    }
     if (name.size() > Persistence::SavedInputLimits::kWorldNameBytes ||
         seed.size() > Persistence::SavedInputLimits::kWorldSeedBytes) {
         prepared->error =
@@ -3462,6 +3477,18 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
 
     if (stop.stop_requested())
         return prepared;
+    // Locate dry ground before creating files or displacing the active session.
+    auto params = preset.params;
+    ClampTerrainParams(params);
+    Systems::SHIELD_WorldSystem sampler(
+        nullptr, nullptr, params, static_cast<int>(metadata.resolvedSeed));
+    const auto ground = World::TerrainSpawn(sampler);
+    if (params.surface_sampling_revision >= Systems::kClimateTerrainRevision &&
+        !World::ViableSpawn(sampler, ground.x, ground.z)) {
+        prepared->error = "No dry walkable spawn within 1024 metres.";
+        return prepared;
+    }
+    metadata.spawnPoint = Vec3(ground.x, ground.y + kSpawnEyeHeight, ground.z);
     prepared->metadata = std::move(metadata);
     prepared->preset = std::move(preset);
     prepared->preset_json = std::move(saved_preset_json);
@@ -3492,6 +3519,10 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     const bool transient = prepared.transient;
     const auto worldPath = prepared.options.save_root / "worlds/saves" / metadata.worldId;
     if (!transient) {
+        if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(worldPath)) {
+            m_worldOpenError = error;
+            return false;
+        }
         try {
             Persistence::PublicationFilesystem::create_directories(worldPath.parent_path());
             if (artifacts)
@@ -3584,13 +3615,7 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // sim.aether_state opted in (explicit OFF -> null -> byte-identical).
     InitializeEnergyFieldState();
 
-    // Calculate appropriate spawn point based on actual terrain height
-    const float spawn_x = 8.0f;
-    const float spawn_z = 8.0f;
-    float terrain_height = m_worldSystem->GetTerrainHeightAt(spawn_x, spawn_z);
-    LUMINUMBRA_CORE_INFO("Initial terrain height sampled at spawn: {}.", terrain_height);
-
-    m_metadata.spawnPoint = Vec3(spawn_x, terrain_height + kSpawnEyeHeight, spawn_z);
+    const float terrain_height = m_metadata.spawnPoint.y - kSpawnEyeHeight;
     m_ambientFieldAnchor = m_metadata.spawnPoint;
     if (m_activeRegionsEnabled)
         m_activeRegionLedger.try_set_local_anchor(m_metadata.spawnPoint);
@@ -3674,6 +3699,8 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
             worldId,
             stop,
             Persistence::SavedWorldValidation::DeferredToPreparation);
+        if (saved.pending_recovery && saved.error.empty())
+            saved.error = "World unavailable: snapshot recovery is pending.";
     }
     // Refusals ahead of preparation's validation still report saved-world damage first.
     const auto refuse_before_validation = [&](const std::string& message) {
@@ -5925,6 +5952,10 @@ bool GameSession::ReconcileWorldStateMetadataTo(const fs::path& save_dir,
         return false;
     if (bytes.empty())
         return true;
+    if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
+        LUMINUMBRA_CORE_ERROR("{}", error);
+        return false;
+    }
     // This session operation may create a new metadata-only destination.
     std::error_code directory_error;
     Persistence::PublicationFilesystem::create_directories(save_dir, directory_error);
@@ -6015,10 +6046,15 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
                                       Persistence::CreatedWorldArtifacts* artifacts,
                                       const std::string* owner_bytes) const {
     if (FoliageStep::PersistencePending(*this) || !IsSimulationTickBoundary() || save_dir.empty() ||
-        !ClockConfigurationCompatible(save_dir) ||
         ((m_transientWorld || m_metadata.worldId.empty()) &&
          (m_activeRegionsEnabled || !m_renderCalendar)) ||
-        !m_worldUsable || !SavedPresetCompatible(save_dir))
+        !m_worldUsable)
+        return false;
+    if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
+        LUMINUMBRA_CORE_ERROR("{}", error);
+        return false;
+    }
+    if (!ClockConfigurationCompatible(save_dir) || !SavedPresetCompatible(save_dir))
         return false;
     std::string bytes;
     if (!PrepareWorldMetadataTo(save_dir, true, bytes, owner_bytes))
@@ -6112,7 +6148,9 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
             return true;
         }
         if (missing)
-            metadata = {{"container_version", Persistence::WorldSaveService::kContainerVersion}};
+            metadata = {{"container_version", Persistence::WorldSaveService::kContainerVersion},
+                        {"terrainGenerationRevision",
+                         Persistence::WorldSaveService::kTerrainGenerationRevision}};
         metadata.erase("renderCalendar");
         if (transient_owners && m_renderCalendar) {
             metadata["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
@@ -6159,6 +6197,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     // Using nlohmann::json for robust saving
     nlohmann::json metadata_json = {
         {"container_version", Persistence::WorldSaveService::kContainerVersion},
+        {"terrainGenerationRevision", Persistence::WorldSaveService::kTerrainGenerationRevision},
         {"presetFormat", Persistence::kSavedPresetFormat},
         {"presetIdentity", Persistence::StableChecksum(m_savedPresetJson)},
         {"name", m_metadata.name},
@@ -6387,6 +6426,10 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                        bool write_metadata) {
     ResetSaveWork(report);
     if (!m_worldUsable || FoliageStep::PersistencePending(*this)) {
+        return false;
+    }
+    if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
+        LUMINUMBRA_CORE_ERROR("{}", error);
         return false;
     }
     // Drain before lending session state to the worker: a one-worker pool must

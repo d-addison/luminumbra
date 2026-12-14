@@ -370,8 +370,11 @@ inline nlohmann::json render_overrides(int argc, char** argv) {
     nlohmann::json result = nlohmann::json::object();
     // CLI options outside workload and window controls require an exact declaration.
     // Roots select file locations; --systems-config still requires a declaration.
-    const std::vector<std::string> flags = {
-        "--no-audio", "--auto-create-world", "--auto-enter-world", "--no-menu-backdrop"};
+    const std::vector<std::string> flags = {"--no-audio",
+                                            "--auto-create-world",
+                                            "--auto-enter-world",
+                                            "--no-menu-backdrop",
+                                            "--allow-software-renderer"};
     // Window visibility does not change benchmark pixels: --capture-size pins
     // and verifies the framebuffer independently. Like --window-mode below,
     // these controls belong to window metadata, not render overrides.

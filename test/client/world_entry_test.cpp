@@ -1297,6 +1297,7 @@ TEST_F(WorldEntryFilesystem, CancelRollsBackRealMetadataAndActiveRegionWriters) 
             EXPECT_TRUE(ledger.try_set_local_anchor(Luminumbra::Vec3(0.0f, 100.0f, 0.0f)));
             nlohmann::json metadata = {
                 {"container_version", Luminumbra::Persistence::WorldSaveService::kContainerVersion},
+                {"terrainGenerationRevision", 1},
                 {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
             clock.write_metadata(metadata);
             std::vector<std::string> errors;
@@ -1511,6 +1512,7 @@ TEST_F(WorldEntryFilesystem, FailedFinalLedgerReservationRollsBackEveryOwnedArti
     Luminumbra::world::ActiveRegionLedger ledger;
     ASSERT_TRUE(ledger.try_set_local_anchor(Luminumbra::Vec3(0.0f, 100.0f, 0.0f)));
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1},
                                {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
     clock.write_metadata(metadata);
     EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
@@ -1737,9 +1739,23 @@ TEST(WorldEntryWiring, CreateAndLoadCallbacksOnlyRecordRequests) {
     EXPECT_NE(source.find("RequestLoadDocument(\"main_menu.rml\");",
                           source.find("auto return_entry_to_menu")),
               std::string::npos);
+    // Continue opens the picker through the shared screen links. Only the
+    // picker's confirmation dispatches the selected ID to the host.
+    const auto menu = ReadSource("data/ui/main_menu.rml");
+    EXPECT_NE(menu.find(R"(<button id="load_world_btn" data-screen="world_selection.rml")"),
+              std::string::npos);
     const auto ui_source = ReadSource("src/luminumbra_client/ui/Rml_UIManager.cpp");
-    EXPECT_NE(ui_source.find("m_loadWorldCallback(m_selectedWorldId)"), std::string::npos);
-    EXPECT_NE(ui_source.find("GetElementById(\"load_world_btn\")"), std::string::npos);
+    const auto links = ui_source.find("document->GetElementsByTagName(links, \"button\")");
+    const auto target = ui_source.find("element->GetAttribute<Rml::String>(\"data-screen\"", links);
+    const auto click = ui_source.find("AddClickSoundListener(element,", target);
+    ASSERT_NE(ui_source.find("PushScreen(target, id);", click), std::string::npos);
+    const auto confirm = ui_source.find("GetElementById(\"load_selected_btn\")");
+    const auto listener = ui_source.find("AddClickSoundListener(load_button,", confirm);
+    const auto guard =
+        ui_source.find("m_loadWorldCallback && !m_selectedWorldId.empty()", listener);
+    const auto dispatch = ui_source.find("m_loadWorldCallback(m_selectedWorldId)");
+    ASSERT_NE(dispatch, std::string::npos);
+    EXPECT_LT(guard, dispatch);
 }
 TEST(WorldEntryWiring, CleanupDrainsReadersBeforeReleasingWorldAndSuppressesIncompleteSave) {
     const auto source = ReadSource("src/luminumbra_client/main_client.cpp");

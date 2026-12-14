@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 
 #include <nlohmann/json.hpp>
@@ -135,7 +137,7 @@ const std::vector<KnobNumericMap>& NumericMaps() {
          "float",
          {{0.0f, 0.1f}, {0.5f, 0.45f}, {1.0f, 0.95f}}},
 
-        // --- Feature density: cliff prominence + cave density. ---
+        // --- Feature density: cliff prominence and cave scale. ---
         {Knob::FeatureDensity,
          "features.cliff_step",
          "float",
@@ -338,22 +340,49 @@ bool ValidateKnobEndpoints(std::vector<std::string>& errors) {
 }
 
 nlohmann::json ApplyKnobLayer(const nlohmann::json& base, const KnobVector& knobs) {
+    for (std::size_t i = 0; i < knobs.size(); ++i) {
+        if (!std::isfinite(knobs[i]) || knobs[i] < 0 || knobs[i] > 1) {
+            throw std::invalid_argument(std::string("knob.") + KnobId(static_cast<Knob>(i)) +
+                                        " must be finite and in [0, 1]");
+        }
+    }
     nlohmann::json out = ResolveTerrainPresetDefaults(base);
     if (!out.contains("generation_params") || !out["generation_params"].is_object())
         out["generation_params"] = nlohmann::json::object();
 
     for (const KnobNumericMap& m : NumericMaps()) {
-        const float t = std::clamp(knobs[static_cast<std::size_t>(m.knob)], 0.0f, 1.0f);
-        const float v = EvalSpline(m.spline, t);
+        const float t = knobs[static_cast<std::size_t>(m.knob)];
+        // Interpolate each half of the response through the authored value.
+        // At neutral even omitted fields and the JSON number representation survive.
+        if (t == 0.5f)
+            continue;
         const auto jp = GenPtr(m.path);
+        const float mid = EvalSpline(m.spline, 0.5f);
+        const float authored =
+            out.contains(jp) && out.at(jp).is_number() ? out.at(jp).get<float>() : mid;
+        // A disabled cave field can use zero as a sentinel. Interpolating
+        // that value towards an active frequency crosses the invalid gap.
+        if (std::string_view(m.path) == "features.cave_frequency" && authored == 0.0f)
+            continue;
+        const float end = EvalSpline(m.spline, t < 0.5f ? 0.0f : 1.0f);
+        const float amount = (EvalSpline(m.spline, t) - mid) / (end - mid);
+        const float v = std::lerp(
+            authored, t < 0.5f ? std::min(authored, end) : std::max(authored, end), amount);
         if (std::string(m.type) == "int") {
             out[jp] = static_cast<long long>(std::lround(v));
         } else {
             out[jp] = v;
         }
     }
+    const float density = knobs[static_cast<std::size_t>(Knob::FeatureDensity)];
+    if (density != 0.5f) {
+        const auto key = GenPtr("features.surface_break_density");
+        const float baseDensity = out.contains(key) ? out.at(key).get<float>() : 0.0f;
+        out[key] =
+            std::lerp(baseDensity, density < 0.5f ? 0.0f : 1.0f, std::abs(2.0f * density - 1.0f));
+    }
     for (const KnobFlagMap& f : FlagMaps()) {
-        const float t = std::clamp(knobs[static_cast<std::size_t>(f.knob)], 0.0f, 1.0f);
+        const float t = knobs[static_cast<std::size_t>(f.knob)];
         const auto jp = GenPtr(f.path);
         if (t < f.off_below) {
             out[jp] = false;
