@@ -457,3 +457,15 @@ TEST_F(DeveloperPersistence, SaveFailureRetainsPreferencesAndSupportsRetry) {
                      .developer.PerfHudVisible());
 }
 } // namespace
+
+TEST_F(DeveloperPersistence, DockSideAndAccessibilitySurviveProfileRoundTrip) {
+    const auto cfg = SystemConfig::FromJsonString(
+        R"({"user":{"video":{"text_scale":1.25,"high_contrast":true},"developer":{"schema_version":1,"layouts":{"perf.gpu":{"x":0,"y":0,"width":320,"height":480,"open":true,"dock":"right"}}}}})");
+    const auto path = directory / "layout.json";
+    ASSERT_TRUE(cfg.SaveUserOverlay(path));
+    const auto saved = nlohmann::json::parse(std::ifstream(path));
+    EXPECT_EQ(saved["user"]["video"].value("text_scale", 0.0), 1.25);
+    EXPECT_TRUE(saved["user"]["video"].value("high_contrast", false));
+    EXPECT_EQ(saved["user"]["developer"]["layouts"]["perf.gpu"].value("dock", ""), "right");
+    EXPECT_EQ(cfg.ComputeConfigSubHash(), SystemConfig::Defaults().ComputeConfigSubHash());
+}
