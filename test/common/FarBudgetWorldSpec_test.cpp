@@ -272,11 +272,9 @@ TEST(FarBudgetWorldSpec, IdentitiesDeterminismEditsAndCameraClearance) {
                 << "actual preset_identity=" << first.benchmark_preset;
             EXPECT_FALSE(first.preset.empty());
             EXPECT_EQ(first.preset, second.preset);
-            // A blocked world may pin the documented placeholder "1" until its native
-            // ComputeTerrainParamsHash is verified; every other pin must match exactly.
-            const bool placeholder_content =
-                spec.at("blocked_by").is_string() && spec.at("content_identity") == "1";
-            if (!placeholder_content) {
+            if (spec.at("content_identity_placeholder").get<bool>()) {
+                EXPECT_TRUE(spec.at("blocked_by").is_string());
+            } else {
                 EXPECT_EQ(std::to_string(first.content),
                           spec.at("content_identity").get<std::string>())
                     << "actual ComputeTerrainParamsHash=" << first.content;

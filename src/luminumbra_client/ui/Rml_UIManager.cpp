@@ -184,9 +184,8 @@ static std::string ReadFormControlValue(Rml::Element* element, const std::string
     return element ? element->GetAttribute<Rml::String>("value", fallback) : fallback;
 }
 
-// Gather every.worldgen-param control in the create-world customize form into the override
-// list the host merges onto the base preset. Bool params read their toggle.on class; numeric
-// params read their form-control value.
+// Send all semantic knobs and only advanced controls changed since seeding.
+// An untouched slider would otherwise override the response to a moved knob.
 static std::vector<WorldGenParam> CollectWorldGenParams(Rml::ElementDocument* document) {
     std::vector<WorldGenParam> out;
     if (!document)
@@ -226,7 +225,8 @@ static std::vector<WorldGenParam> CollectWorldGenParams(Rml::ElementDocument* do
             if (p.value.empty())
                 continue;
         }
-        out.push_back(std::move(p));
+        if (p.value != el->GetAttribute<Rml::String>("data-seeded-value", ""))
+            out.push_back(std::move(p));
     }
     return out;
 }
@@ -1090,9 +1090,16 @@ void RmlUiManager::SeedWorldGenParams(Rml::ElementDocument* document,
         const std::string type = el->GetAttribute<Rml::String>("data-type", "float");
         if (path.empty())
             continue;
-        const std::string value = m_worldParamGetter(worldType, path);
+        auto read = [&]() -> std::string {
+            if (type == "bool")
+                return el->IsClassSet("on") ? "true" : "false";
+            return ReadFormControlValue(el, "");
+        };
+        if (!el->HasAttribute("data-initial-value"))
+            el->SetAttribute("data-initial-value", read());
+        std::string value = m_worldParamGetter(worldType, path);
         if (value.empty())
-            continue; // preset doesn't set this key -> keep the control's default
+            value = el->GetAttribute<Rml::String>("data-initial-value", "");
         if (type == "bool") {
             el->SetClass("on", value == "true" || value == "1");
         } else if (auto* fc = dynamic_cast<Rml::ElementFormControl*>(el)) {
@@ -1105,6 +1112,8 @@ void RmlUiManager::SeedWorldGenParams(Rml::ElementDocument* document,
                     vals[0]->SetInnerRML(value);
             }
         }
+        // Read back RmlUi's formatted value, including any slider rounding.
+        el->SetAttribute("data-seeded-value", read());
     }
 }
 

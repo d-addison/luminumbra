@@ -20,7 +20,7 @@ fallback, including when obsolete artifacts coexist with current region files.
 | Region container | `chunks/region/r.<rx>.<rz>.lmr`: `LMR1` magic, little-endian `u16` container version `2`, `u16` record count, record headers and LZ4 payloads |
 | World manifest | `chunks/region/world-manifest.json`: unindexed schema `luminumbra.persistence.world_manifest.v1`, indexed schema `luminumbra.persistence.world_manifest.v2`; both use `container: "LMR1"`, `container_version: 2` |
 | Far-LOD record payload | `FSD2` magic, payload version `3` inside the LMR1 container |
-| Terrain preset | New presets use integer `schema_rev: 8` with sampling revision `2`; revision `6` and omitted revisions retain historical missing-field semantics |
+| Terrain preset | New presets use integer `schema_rev: 9` with sampling revision `3`. Revision `6` and omitted revisions retain historical missing-field semantics |
 
 Manifest schemas v1 and v2 are distinct from LMR1 container v2, FSD2 payload
 v3, and project version 0.3.0. Lod-0 records retain the canonical
@@ -1092,39 +1092,253 @@ five minutes at the canonical 30 Hz clock, to avoid saving every second during
 normal play. Smoke fixtures explicitly use 30 ticks to exercise saves at ticks
 30/60/90; explicit zero suppresses autosaves, including recorder fixtures.
 
-Preset revisions 7 and 8 resolve omitted island masks, surface breaks, biomes,
-biome relief, cliffs, rivers, lakes, structures and hydraulic/thermal erosion on.
-The biome table is `common/biomes.json`; structures resolve under the data root.
-Revision 6 and unversioned presets retain their historical omitted-field choices.
-Explicit false and an empty biome table remain off. New saves embed resolved
-choices; neutral knobs and UI controls use the same versioned resolver. Existing
-saved presets are read without rewriting their choices.
+## Terrain presets and headless qualification
 
-Schema 8 gates `generation_params.terrain.surface_sampling_revision: 2`
-(issue #453). New worlds and the shipping catalog select revision 2, so activation
-height samples and vertex materials use the complete heightmap shaping sequence.
-Older readers reject schema 8. Explicit sampling revision 1 is preserved;
-historical presets without the selector keep revision 1 and their original
-identity bytes. Its canonical identity remains at schema 7. Erosion continues to
-bake its historical substrate, preserving generated terrain in existing worlds.
+Revisions 7 through 9 turn on omitted island masks, surface breaks, biomes,
+biome relief, cliffs, rivers, lakes, structures and hydraulic/thermal erosion.
+A missing table field resolves to the historical `common/biomes.json`. Shipping
+presets explicitly use `common/atlas_biomes.json`. Empty string disables biomes.
+An absent table file warns and selects legacy classification. A malformed file
+fails admission. Revision 6 and unversioned presets retain their historical
+defaults. Explicit switches take precedence.
 
-The ordinary hills world is `worlds/atlas/presets/default.json`: its island mask
-is now on, alongside its already-enabled terrain features. Amplified, archipelago,
-caverns, cave-dense, mountains and temperate forest also enable their shipping
-features.
-`flat_lands` keeps its minimal identity with explicit opt-outs and structures on.
-Vulkan RHI, Steam and GNS defaults remain unchanged, as do developer diagnostics.
+### Compatibility
 
-`cave_dense.json` follows the Caverns revision-7 migration: island mask, biome
-relief and cliffs are on, and hydraulic/thermal erosion uses four iterations
-instead of eight, matching the retuned Caverns terrain. Its denser cave tuning
-is preserved: cave threshold `0.54`, surface-break density `0.55`, maximum feature
-radius `52` m. Its canonical preset identity changes from `e70158a4777ee36b`
-(frozen revision 6) to `a9296ce03a5d9f33` (shipping revision 8). The frozen copy
-has SHA-256 `5eff891c8d9f654ada480abf27b9cf9781cc86798fec60844bf28b1a7a4ae5e0`;
-the shipping copy has SHA-256
-`416c5a8d847c31e240fe3d103ed73e769131e3488a9ef1096076f01235d67a18`.
-Existing saves without an embedded preset use the frozen copy. The game
-repository's cave-dense qualification fixture and identity sidecar must select
-the intended revision: retaining the old fixture matches the frozen bytes;
-using shipping revision 8 requires updating both the fixture and its pins.
+Schema 9 gates sampling revision 3. Creation selects 3 for an omitted selector.
+Saved historical omission still means 1 with canonical schema 7. Explicit 2 keeps
+schema 8, complete activation and material sampling, and the historical erosion
+substrate. Both earlier algorithms keep their old noise, material thresholds,
+dependency paths and cache keys. Never repoint the old biome file. Embedded saves
+retain their resolved choices. The revision-6 fallback and refusal rules above
+still apply. For example, the frozen cave-dense checksum is `e70158a4777ee36b`
+and the shipping checksum is `dd8b34e77fc8ee3d`. The new file has SHA-256
+`23b28d23e30b9aa20d9dca488ec08a1b2f628c0a8b7d592c802cb234e11cf798`.
+External qualification fixtures must select the intended revision explicitly.
+
+Revision 3 softens island shores, attenuates high amplitude at high frequency,
+and bakes erosion against the complete analytic surface. Climate changes
+landforms continuously. Cold uplands accentuate ridges, dry ground suppresses
+small detail and wet eroded lowlands settle into basins. Humidity breaks river
+courses at dry divides. Lakes stop lowering their water plane at sea level.
+The river band starts with a single bed at the valley fold. Moving its lower
+edge inward grows a second bank. Funnels are wide at the surface and even zero
+rounding can open a shaft. Sea level is 0 m. Dry lowlands use their own palettes.
+
+The atlas uses first matching row in file order. Climate intervals are increasing
+pairs in −1…1. Omitted dimensions cover the entire input. Alpine, desert,
+wetland and tundra come first, followed by badlands, highlands, woodland,
+strand and the plains fallback. Continentalness, erosion, peaks/valleys,
+temperature and humidity select the palette, vegetation and reverb. Continuous
+weights control height across row boundaries. Flat Lands keeps gentle relief,
+a dry surface and structures, with climate palettes enabled and relief shaping
+by biome disabled. Cave Dense retains its 0.54 threshold, 0.55 break density
+and 52 m maximum radius.
+
+### Settings contract
+
+`src/luminumbra_common/world/TerrainSettings.h` supplies inclusive loader bounds
+and response expectations. The advanced UI may expose narrower ranges.
+Names below are relative to `generation_params`. The first six rows belong to
+`knob_layer.knobs`. Move a knob through `ApplyKnobLayer` or `WriteKnobLayer`.
+A value of 0.5 preserves the authored control, including omitted fields.
+Advanced overrides win. The form sends only raw edits since seeding. A saved
+preset reuses its original baseline, so reopening cannot compound a response.
+Malformed UI knobs warn and finite outliers clamp with a warning. The engine
+rejects invalid direct vectors. A saved vector, baseline and override list describe
+the resolved raw controls for editing. Loading generation parameters never
+applies that vector a second time. Name, description and realism exemption
+are metadata. Schema selects compatibility and defaults.
+
+Switches gate their respective numeric fields. Erosion needs passes and a
+nonzero offset budget. Relief needs a biome table. Entrances require caves
+and surface breaks. A disabled cave field may use frequency zero. Each spline
+has 2–128 finite pairs, strictly increasing inputs in −1…1 after conversion to
+float, and outputs in the listed range. The river minimum must be strictly
+below its maximum. The feature radius must be smaller than the cell pitch.
+Other out-of-range inputs fail before a content identity is issued.
+
+The sweep varies one control over low, middle and high values, or both choices
+for a switch. It pools the three fixed seeds. Feature-specific fixtures keep
+dependent gates open and avoid saturation. Up and Down require ordered means
+within 0.00001 and a net change greater than 0.00001. Distribution requires
+a change in the sampled field at every step, with absolute differences summing
+to at least 0.00001. A field can move geographically with unchanged total area.
+Non-finite samples fail.
+
+| Metric | Measurement |
+| --- | --- |
+| Height | Surface elevation in metres |
+| Spread | Mean square height with zero offset and isolated relief |
+| Detail | Absolute one-metre second difference |
+| Mask | Island weight |
+| Erosion | Absolute displacement from the analytic surface |
+| Climate | Biome ID field |
+| Water | Water depth above the bed, zero on dry land |
+| River | Share of points with river influence |
+| Air, Cave | Air fraction and positive density 40 m below the surface |
+| Opening | Signed density at three depths below accepted mouths |
+| Radius, Sites | Mean break radius and accepted break count in a fixed area |
+| Structures | Number of scheduled structure sites |
+| Revision | Classified vertex material field |
+
+| Control | Kind | Range | Metric | Response |
+| --- | --- | --- | --- | --- |
+| `mountainousness` | Real | 0…1 | Height | Up |
+| `ruggedness` | Real | 0…1 | Detail | Up |
+| `wetness` | Real | 0…1 | Water | Up |
+| `erosion` | Real | 0…1 | Erosion | Up |
+| `climate` | Real | 0…1 | Climate | Distribution |
+| `feature_density` | Real | 0…1 | Sites | Up |
+| `terrain.surface_sampling_revision` | Integer | 1…3 | Revision | Distribution |
+| `terrain.base_frequency` | Real | 0.0001…0.05 | Height | Distribution |
+| `terrain.base_amplitude` | Real | 0…200 | Spread | Up |
+| `terrain.octaves` | Integer | 1…8 | Detail | Up |
+| `terrain.persistence` | Real | 0…1 | Detail | Up |
+| `terrain.lacunarity` | Real | 1…3 | Detail | Up |
+| `terrain.height_offset` | Real | -128…256 | Height | Up |
+| `terrain.island_mask_enabled` | Flag | false / true | Mask | Distribution |
+| `terrain.island_mask_frequency` | Real | 0.0001…0.02 | Mask | Distribution |
+| `terrain.shaping.continentalness_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.erosion_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.peaks_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.peaks_amplitude` | Real | 0…150 | Height | Up |
+| `terrain.shaping.domain_warp_amplitude` | Real | 0…60 | Height | Distribution |
+| `terrain.shaping.domain_warp_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.continental_spline` | Spline | -200…200 | Height | Up |
+| `terrain.shaping.erosion_spline` | Spline | 0…2 | Spread | Up |
+| `terrain.shaping.peaks_spline` | Spline | 0…1 | Height | Up |
+| `terrain.hydro.enabled` | Flag | false / true | Erosion | Up |
+| `terrain.hydro.iterations` | Integer | 0…32 | Erosion | Up |
+| `terrain.hydro.cell_size_m` | Real | 2…32 | Height | Distribution |
+| `terrain.hydro.talus_height` | Real | 0…16 | Erosion | Down |
+| `terrain.hydro.thermal_rate` | Real | 0…1 | Erosion | Up |
+| `terrain.hydro.rain_per_sweep` | Real | 0…0.1 | Height | Distribution |
+| `terrain.hydro.solubility` | Real | 0…1 | Height | Distribution |
+| `terrain.hydro.deposition` | Real | 0…1 | Height | Distribution |
+| `terrain.hydro.evaporation` | Real | 0…1 | Height | Distribution |
+| `terrain.hydro.sediment_capacity` | Real | 0…1 | Height | Distribution |
+| `terrain.hydro.max_offset` | Real | 0…32 | Erosion | Up |
+| `biomes.table` | Table | empty / data path | Climate | Distribution |
+| `biomes.temperature_frequency` | Real | 0.0001…0.02 | Climate | Distribution |
+| `biomes.humidity_frequency` | Real | 0.0001…0.02 | Climate | Distribution |
+| `biomes.relief_enabled` | Flag | false / true | Height | Distribution |
+| `biomes.relief_strength` | Real | 0…1 | Height | Distribution |
+| `features.caves_enabled` | Flag | false / true | Air | Up |
+| `features.cave_frequency` | Real | 0.001…0.1 | Cave | Distribution |
+| `features.cave_threshold` | Real | 0…1 | Air | Down |
+| `features.cave_carve_value` | Real | 0.01…16 | Cave | Up |
+| `features.spaghetti_frequency` | Real | 0.001…0.1 | Cave | Distribution |
+| `features.spaghetti_thickness` | Real | 0.0001…0.5 | Air | Up |
+| `features.worley_frequency` | Real | 0.001…0.1 | Cave | Distribution |
+| `features.worley_threshold` | Real | 0…1 | Air | Up |
+| `features.rivers_enabled` | Flag | false / true | River | Up |
+| `features.river_frequency` | Real | 0.0001…0.01 | River | Distribution |
+| `features.river_depth` | Real | 0…20 | Water | Up |
+| `features.river_pv_min` | Real | -1…1 | River | Down |
+| `features.river_pv_max` | Real | -1…1 | River | Up |
+| `features.river_max_carve` | Real | 0…60 | Height | Down |
+| `features.lakes_enabled` | Flag | false / true | Water | Up |
+| `features.lake_frequency` | Real | 0.0001…0.01 | Water | Distribution |
+| `features.lake_threshold` | Real | -1…1 | Water | Down |
+| `features.lake_depth` | Real | 0…20 | Height | Down |
+| `features.lake_max_carve` | Real | 0…60 | Height | Down |
+| `features.lake_bank_offset` | Real | 0…32 | Water | Down |
+| `features.cliffs_enabled` | Flag | false / true | Height | Distribution |
+| `features.cliff_frequency` | Real | 0.0001…0.01 | Height | Distribution |
+| `features.cliff_threshold` | Real | -1…1 | Height | Distribution |
+| `features.cliff_step` | Real | 1…32 | Height | Distribution |
+| `features.structures_enabled` | Flag | false / true | Structures | Up |
+| `features.surface_breaks_enabled` | Flag | false / true | Sites | Up |
+| `features.surface_break_density` | Real | 0…1 | Sites | Up |
+| `features.feature_cell_size` | Real | 16…512 | Sites | Down |
+| `features.max_feature_radius` | Real | 3…60 | Radius | Up |
+| `features.carve_smoothness` | Real | 0…8 | Opening | Up |
+| `features.entrance_min_cap` | Real | 0…18 | Opening | Down |
+
+### Probe, goldens and limits
+
+From a configured test build, substitute its directory for `build/wg`.
+
+```sh
+cmake --build build/wg -j4 --target terrain_report terrain_contract_test
+build/wg/bin/terrain_report build/wg/report.json worlds/atlas/presets build/wg/maps
+ctest --test-dir build/wg -R '^Terrain(Settings|SettingsCompleteness|Playability|Determinism)$' --output-on-failure
+```
+
+Only the output filename is required. Supplying a preset directory and map
+directory writes one PNG per preset and seed. Left to right, the panels show
+height with blue water, slope from green to red, and biome colours. The JSON
+includes the resolved dependency hash, native terrain identity, digest,
+spawn coordinates, regional statistics and statistics by biome.
+
+The seeds are 424242, 8675309 and 1337. The 97×97 grid spans −384…384 m
+on each horizontal axis at 8 m spacing. Slope uses the larger absolute drop
+on each axis across the two neighbouring 1 m faces. The arctangent of the
+gradient magnitude gives degrees. Reported p50, p90 and p99 use sorted samples
+at floor((n−1) × percentile). Steep means above Jolt's 50° player limit shared
+through `TerrainCollision.h`. Jaggedness is p95 of the greater absolute
+residual from the mean of opposite neighbours on each axis, in metres.
+Boundary sharpness is p95 absolute rise/run across adjacent differing IDs.
+These are sampled surface guards. Small openings and individual collision
+triangles can fall between grid points.
+
+Land is strictly above generated water. Connectivity is the largest four-way
+connected component of dry walkable samples divided by all land. Spawn uses
+a separate 5×5 metre-spaced footprint with walkable gradients, more than 0.25 m
+water clearance and solid density half a metre below the surface. Creation
+searches square rings at 16 m intervals around (8, 8) through 1024 m per axis
+and refuses creation if none works. Historical selectors keep their anchors.
+
+Every preset and seed requires viable spawn, at least eight biome IDs and
+at most 30% of total samples in any one biome. Every declared row must be
+reached across the atlas. On Default, averaging the three seeds, highlands
+must be over 2 m higher than wetlands and wetlands must have over five
+percentage points more water than deserts. Woodland and desert cover densities
+must differ by over 0.5, with distinct top materials. These checks catch
+climate labels that have lost their physical or visual differences.
+
+Limits below apply to each run. Mainland floors
+leave at least nine tenths of land in one travel network. Archipelago keeps
+open sea and separate islands. Higher allowances for mountainous and cave
+terrain preserve steep local features while limiting metre-scale noise.
+
+| Preset | Max steep | Max jaggedness (m) | Min connected | Land | Max boundary |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 2% | 0.23 | 90% | 80–98% | 0.50 |
+| Temperate Forest | 2% | 0.20 | 90% | 80–98% | 0.50 |
+| Flat Lands | 0.1% | 0.05 | 99% | 100% | 0.20 |
+| Archipelago | 2% | 0.18 | 30% | 10–30% | 0.50 |
+| Caverns and Cave Dense | 4% | 0.23 | 90% | 80–98% | 0.65 |
+| Mountains and Amplified | 6% | 0.32 | 90% | 80–98% | 0.65 |
+| Mountains Band Limited | 5% | 0.27 | 90% | 80–98% | 0.65 |
+
+The biome connectivity denominator is that biome's dry area. Mainland
+numerators count its members in the region's largest component. On islands,
+at least 10% of each biome's dry area must belong to one walkable component
+containing that biome. An entirely submerged biome has no dry connectivity
+requirement. Steepness and roughness cover all samples, including the bed.
+
+| Biome | Max steep | Max jaggedness (m) | Min mainland connected |
+| --- | ---: | ---: | ---: |
+| Alpine | 16% | 0.45 | 80% |
+| Highlands | 22% | 0.55 | 75% |
+| Badlands | 10% | 0.50 | 85% |
+| Woodland | 8% | 0.45 | 85% |
+| Desert, plains, strand, tundra and wetland | 6% | 0.33 | 85% |
+
+The 64-bit FNV-1a digest mixes exact float bits and integer IDs in fixed
+little-endian slots. Eight chunks include a contiguous square straddling the
+origin, underground and distant samples. The digest covers heightmaps, SDF,
+material bytes, point heights, biomes, water levels, surface materials,
+structure site seeds and assembled voxel hashes. Tests repeat fresh generators
+in forward and reverse order, then reverse with four workers. Slots always
+fold in coordinate order.
+
+After an intentional algorithm change, review the report, revision choice,
+historical digest, bounds and images first. Regenerate **only** the shipping
+digest file with this explicit command, inspect the diff and rerun the tests.
+CI never updates these pins.
+
+```sh
+python3 -B tools/worldgen_goldens.py build/wg/report.json
+```
