@@ -1,5 +1,0 @@
-{
-  "schema": 1,
-  "selection": "b36ac2704d2d63fcc91bab95d1ba22279c466b031084630407eecb1dc87a40b7",
-  "reason": "The engine shell changes shared client settings, widget and UI headers. The selection exceeds the 40-command CI limit. Six local strict_ratchet.py --tu batches checked all 210 selected commands across 88 files with GCC and Clang against the devel baseline. No new diagnostics were found. Remove this deferral after merge."
-}
