@@ -303,6 +303,10 @@ target_include_directories(server_smoke_artifact_test_support PRIVATE ../src)
 target_link_libraries(server_smoke_artifact_test_support PUBLIC luminumbra_common)
 luminumbra_configure_first_party_target(server_smoke_artifact_test_support)
 
+add_test(NAME PopulatedContinuationContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
+            "$<TARGET_FILE:luminumbra_server_app>")
+
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp)
 target_include_directories(creature_continuation_test PRIVATE ../src)
 target_compile_definitions(creature_continuation_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
