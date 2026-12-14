@@ -2910,7 +2910,8 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer
         std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);
     m_pass_timing_csv_failed = false;
     if (!m_pass_timing_recorder->active())
-        LUMINUMBRA_CORE_ERROR("Cannot open GPU pass timing or paired attribution artifacts in logs/");
+        LUMINUMBRA_CORE_ERROR(
+            "Cannot open GPU pass timing or paired attribution artifacts in logs/");
     if (!m_pass_timing->supported())
         LUMINUMBRA_CORE_WARN(
             "Per-pass GPU timing unavailable on this software or unsupported GL context");

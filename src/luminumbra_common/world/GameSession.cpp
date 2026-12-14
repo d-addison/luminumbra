@@ -2560,8 +2560,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 m_foliageStep->incomplete = true;
             }
             const FoliageStep::Guard foliage_guard{*this};
-            if (m_activeRegionsEnabled)
-                SyncCreatureRegions();
+            SyncCreatureRegionsWhen(m_activeRegionsEnabled);
             RunRegionScheduler(current_tick);
             if (m_regionFault)
                 return i + 1;
@@ -2570,9 +2569,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 if (m_regionFault)
                     return i + 1;
             }
-            const bool persistent_creatures = m_activeRegionsEnabled && !m_creatureOwners.empty();
-            if (persistent_creatures)
-                AdvanceCreatureRegions();
+            const bool persistent_creatures = AdvancePersistentCreatureRegions();
             const bool elapsed_consumers =
                 m_activeRegionsEnabled && m_authorityProfile.elapsed_consumers;
             if (elapsed_consumers) {
@@ -2783,7 +2780,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                         m_reproductionTuning,
                         m_speciesTable.get(),
                         creature_admission,
-                        persistent_creatures ? &m_activeRegionLedger : nullptr);
+                        CreatureRegionLedger(persistent_creatures));
                     if (repro.born > 0) {
                         LUMINUMBRA_CORE_INFO(
                             ": {} offspring born (sexual) at tick {}", repro.born, current_tick);
@@ -3272,8 +3269,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate));
             }
             m_regionalFieldView = nullptr;
-            if (persistent_creatures)
-                SyncCreatureRegions();
+            SyncCreatureRegionsWhen(persistent_creatures);
         } catch (const std::exception& error) {
             if (!m_activeRegionsEnabled)
                 throw;
@@ -6447,6 +6443,33 @@ bool GameSession::SaveWorldStateTo(const std::filesystem::path& save_dir,
         save_dir, report, full_snapshot, m_activeRegionsEnabled || full_snapshot);
 }
 
+bool GameSession::PrepareCreatureSave(const std::filesystem::path& save_dir,
+                                      const Ecs::EntityRegistrySnapshot& plants,
+                                      std::string& bytes,
+                                      bool& remove) {
+    try {
+        SyncCreatureRegionsWhen(m_activeRegionsEnabled);
+        if (m_activeRegionsEnabled && !m_creatureOwners.empty()) {
+            const auto snapshot = luminumbra::ai::BuildCreatureSnapshot(m_registry);
+            std::string error;
+            if (!AdmitSessionCreatures(snapshot, m_speciesTable.get(), error) ||
+                !luminumbra::ai::ValidateCreatureSnapshot(
+                    snapshot, m_activeRegionLedger, m_groundObjects, plants, error)) {
+                LUMINUMBRA_CORE_ERROR("World save refused: {}", error);
+                return false;
+            }
+            bytes = luminumbra::ai::SerializeCreatureSnapshot(snapshot);
+        } else if (m_activeRegionsEnabled) {
+            remove =
+                !Persistence::SavedInputFile(save_dir / luminumbra::ai::kCreaturePath).missing();
+        }
+    } catch (const std::exception& error) {
+        LUMINUMBRA_CORE_ERROR("Creature save refused: {}", error.what());
+        return false;
+    }
+    return true;
+}
+
 bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                        WorldStateSaveReport* report,
                                        bool full_snapshot,
@@ -6592,28 +6615,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
 
         std::string creature_bytes;
         bool remove_creatures = false;
-        try {
-            if (m_activeRegionsEnabled)
-                SyncCreatureRegions();
-            if (m_activeRegionsEnabled && !m_creatureOwners.empty()) {
-                const auto snapshot = luminumbra::ai::BuildCreatureSnapshot(m_registry);
-                std::string error;
-                if (!AdmitSessionCreatures(snapshot, m_speciesTable.get(), error) ||
-                    !luminumbra::ai::ValidateCreatureSnapshot(
-                        snapshot, m_activeRegionLedger, m_groundObjects, plant_snapshot, error)) {
-                    LUMINUMBRA_CORE_ERROR("World save refused: {}", error);
-                    return false;
-                }
-                creature_bytes = luminumbra::ai::SerializeCreatureSnapshot(snapshot);
-            } else if (m_activeRegionsEnabled) {
-                remove_creatures =
-                    !Persistence::SavedInputFile(save_dir / luminumbra::ai::kCreaturePath)
-                         .missing();
-            }
-        } catch (const std::exception& error) {
-            LUMINUMBRA_CORE_ERROR("Creature save refused: {}", error.what());
+        if (!PrepareCreatureSave(save_dir, plant_snapshot, creature_bytes, remove_creatures))
             return false;
-        }
 
         const auto acknowledge =
             Persistence::WorldSaveService::chunk_save_acknowledgement(state.snapshot_chunks());
