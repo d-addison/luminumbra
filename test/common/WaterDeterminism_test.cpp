@@ -75,13 +75,15 @@ using Luminumbra::world::GameSession;
 // within-run path stability still holds. The destructor removes the tree.
 class HeadlessRoot {
 public:
-    explicit HeadlessRoot(bool historical_physics_scenario = false) {
+    explicit HeadlessRoot(bool historical_physics_scenario = false,
+                          bool pre_revision_3_default = false) {
         root_ = Luminumbra::TestSupport::CreateUniqueTempDirectory(
             "luminumbra_water_determinism_test_");
         const fs::path src(LUMINUMBRA_SOURCE_ROOT);
         fs::create_directories(root_ / "worlds" / "atlas" / "presets");
         // The flow-scaling scenario also depends on the original river and climate inputs.
-        const auto preset_path = historical_physics_scenario
+        // Boot-settle goldens and budgets were measured on the pre-revision-3 default terrain.
+        const auto preset_path = historical_physics_scenario || pre_revision_3_default
                                      ? src / "test/fixtures/worldgen/default-rev8.json"
                                      : src / "worlds/atlas/presets/default.json";
         fs::copy_file(preset_path, root_ / "worlds/atlas/presets/default.json");
@@ -1562,7 +1564,8 @@ constexpr const char* kLegacyBootDiagnosticsJson =
 // Independent full preparation must produce the same water bytes and authority hashes.
 TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
     using namespace Luminumbra;
-    const HeadlessRoot root;
+    const HeadlessRoot root(/*historical_physics_scenario=*/false,
+                            /*pre_revision_3_default=*/true);
     std::ifstream systems_input(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/systems.json");
     if (!systems_input) {
         FAIL() << "Cannot read shipping system configuration";

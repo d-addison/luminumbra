@@ -290,7 +290,7 @@ TEST(HeightSamplingCompatibility, ErosionRetainsHistoricalSubstrate) {
                           Bits(analytic.GetTerrainHeightAt(wx, wz) + offset));
             }
         }
-    EXPECT_TRUE(nonzero);
+        EXPECT_TRUE(nonzero);
     }
 }
 
