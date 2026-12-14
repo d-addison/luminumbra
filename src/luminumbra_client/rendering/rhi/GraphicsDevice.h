@@ -2,7 +2,6 @@
 
 #include "../RenderResourceHandles.h"
 #include "RhiBackend.h"
-#include "gl/LegacyResources.h"
 
 #include <span>
 #include <string_view>
@@ -10,6 +9,7 @@
 
 namespace Luminumbra::Rendering {
 class Shader;
+class RenderResourceRegistry;
 
 namespace Rhi {
 
@@ -22,7 +22,7 @@ struct Capabilities {
 // Slots are dense, in the order declared by the pipeline layout.
 struct SampledTexture {
     std::string_view name;
-    Rendering::TextureHandle texture;
+    TextureHandle texture;
     ViewDimension dimension = ViewDimension::Image2D;
     bool allow_unbound = false;
 };
@@ -45,10 +45,11 @@ enum class BindingExit {
 // borrowed for one synchronous recording call, including the shared quad.
 struct FullscreenDraw {
     const Shader& shader;
-    FboHandle target;
+    const RenderResourceRegistry& resources;
+    TargetHandle target;
     u32 width;
     u32 height;
-    u32 quad;
+    GeometryHandle quad;
     Blend blend;
     BindingExit binding_exit;
     std::span<const SampledTexture> textures;

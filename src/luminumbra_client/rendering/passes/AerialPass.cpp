@@ -6,8 +6,6 @@
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 
-#include <cassert>
-
 #include <glm/gtc/matrix_transform.hpp>
 
 namespace Luminumbra::Rendering {
@@ -34,17 +32,18 @@ void AerialPass::reset_shader() {
     m_shader.reset();
 }
 
-void AerialPass::set_froxel_input(int volumetric_quality, u32 integrated_texture) {
+void AerialPass::set_froxel_input(int volumetric_quality, Rhi::TextureHandle integrated_texture) {
     m_volumetric_quality = volumetric_quality;
     m_froxel_integrated_texture = integrated_texture;
 }
 
 void AerialPass::execute(const RenderContext& ctx) {
     LUMIN_PROFILE_ZONE_N("GL AerialPass.execute");
-    if (!m_shader || !m_shader->IsValid() || !ctx.sky_lut_ready || !ctx.screen_quad_vao ||
-        !ctx.lit_scene.id) {
+    if (!m_shader || !m_shader->IsValid() || !ctx.registry || !ctx.sky_lut_ready)
         return;
-    }
+    const auto [scene, depth, quad] = ctx.fullscreen_inputs();
+    if (!quad || !scene.target || !depth)
+        return;
     const Camera& camera = *ctx.camera;
     const auto projection = ReversedZPerspective(glm::radians(camera.Zoom),
                                                  static_cast<float>(ctx.screen_width) /
@@ -52,15 +51,15 @@ void AerialPass::execute(const RenderContext& ctx) {
                                                  camera.GetNearPlane(),
                                                  camera.GetFarPlane());
     const float sun_up = glm::dot(ctx.sun.direction, glm::vec3(0.0f, -1.0f, 0.0f));
-    const bool froxel_on = m_volumetric_quality > 0 && m_froxel_integrated_texture != 0;
+    const bool froxel_on = m_volumetric_quality > 0 && m_froxel_integrated_texture;
     // The projection probe runs with unbound LUTs. The volume is unbound
     // explicitly in analytic mode, even after a frame with volumetrics.
     const Rhi::SampledTexture inputs[] = {
-        {"gDepth", ctx.gbuffer_depth},
-        {"u_skyViewLut", ctx.sky_view_lut, Rhi::ViewDimension::Image2D, true},
-        {"u_transmittanceLut", ctx.transmittance_lut, Rhi::ViewDimension::Image2D, true},
+        {"gDepth", depth},
+        {"u_skyViewLut", ctx.sky_view, Rhi::ViewDimension::Image2D, true},
+        {"u_transmittanceLut", ctx.transmittance, Rhi::ViewDimension::Image2D, true},
         {"u_froxelIntegrated",
-         adopt_texture(froxel_on ? m_froxel_integrated_texture : 0u),
+         froxel_on ? m_froxel_integrated_texture : Rhi::TextureHandle{},
          Rhi::ViewDimension::Volume3D,
          !froxel_on},
     };
@@ -80,18 +79,18 @@ void AerialPass::execute(const RenderContext& ctx) {
         {"u_atmosphereWarmth", ctx.atmosphere_warmth},
         {"u_volumetricMode", froxel_on ? 1 : 0},
     };
-    [[maybe_unused]] const bool submitted = Rhi::current_device().graphics().draw_fullscreen({
+    (void)Rhi::current_device().graphics().draw_fullscreen({
         .shader = *m_shader,
-        .target = adopt_fbo(ctx.lit_scene.id),
+        .resources = *ctx.registry,
+        .target = scene.target,
         .width = ctx.internal_w(),
         .height = ctx.internal_h(),
-        .quad = ctx.screen_quad_vao,
+        .quad = quad,
         .blend = Rhi::Blend::SourceAlpha,
         .binding_exit = Rhi::BindingExit::Keep,
         .textures = inputs,
         .parameters = parameters,
     });
-    assert(submitted);
 }
 
 } // namespace Luminumbra::Rendering

@@ -1,8 +1,6 @@
 #pragma once
 
 #include "RenderResourceHandles.h"
-#include "rhi/gl/LegacyResources.h"
-#include "rhi/gl/ResourceTable.h"
 
 #include <cstddef>
 #include <memory>
@@ -92,19 +90,6 @@ class RenderResourceRegistry {
     template<typename T>
     using ResourceMap = std::unordered_map<std::string, T, ResourceNameHash, std::equal_to<>>;
 
-    template<Rhi::ResourceKind K>
-    struct LegacyBinding : Rhi::Handle<K> {
-        u32 id;
-    };
-
-    template<Rhi::ResourceKind K>
-    LegacyBinding<K> legacy_binding(Rhi::Handle<K> handle) const {
-        const auto* slot = m_table->find(handle);
-        if (slot == nullptr)
-            slot = m_imports->find(handle);
-        return {handle, slot == nullptr ? 0u : slot->object};
-    }
-
 public:
     RenderResourceRegistry();
     ~RenderResourceRegistry();
@@ -169,34 +154,6 @@ public:
     Rhi::TextureHandle create_texture(std::string_view name, const TextureDesc& desc);
     Rhi::DepthHandle create_renderbuffer(std::string_view name, const RenderbufferDesc& desc);
     Rhi::TargetHandle create_fbo(std::string_view name, const FboDesc& desc);
-    // Keep native bindings available while the GL callers move to Resources.
-    auto create_texture(const char* name, const TextureDesc& desc) {
-        return legacy_binding(create_texture(std::string_view(name), desc));
-    }
-    auto create_renderbuffer(const char* name, const RenderbufferDesc& desc) {
-        return legacy_binding(create_renderbuffer(std::string_view(name), desc));
-    }
-    auto create_fbo(const char* name, const FboDesc& desc) {
-        return legacy_binding(create_fbo(std::string_view(name), desc));
-    }
-    auto texture(const char* name) const {
-        return legacy_binding(texture(std::string_view(name)));
-    }
-    auto fbo(const char* name) const {
-        return legacy_binding(fbo(std::string_view(name)));
-    }
-    auto renderbuffer(const char* name) const {
-        return legacy_binding(renderbuffer(std::string_view(name)));
-    }
-    TextureHandle adopt_texture(std::string_view name, u32 object) {
-        m_imports->borrow<Rhi::ResourceKind::Texture>(name, object);
-        return Rendering::adopt_texture(object);
-    }
-    FboHandle adopt_fbo(std::string_view name, u32 object) {
-        m_imports->borrow<Rhi::ResourceKind::Target>(name, object);
-        return Rendering::adopt_fbo(object);
-    }
-
     // Delete + recreate the named owned texture's storage at the new size
     // (same desc otherwise) and re-attach every owned FBO that references it.
     // Contents are NOT preserved (matches the pre-registry resize behavior).

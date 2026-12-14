@@ -67,6 +67,7 @@
 #include "rendering/PerfLeverEnvironment.h"
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
+#include "rendering/rhi/gl/Resources.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
 #include <array>
@@ -99,6 +100,7 @@
 #include "SkyAtmosphereLut.ipp"
 
 namespace Luminumbra::Rendering {
+using GlResources = Rhi::Gl::Resources;
 
 namespace {
 
@@ -269,7 +271,7 @@ public:
         desc.wrap_s = desc.wrap_t = desc.wrap_r = GL_CLAMP_TO_EDGE;
         desc.expected_layout = "sampled";
         desc.debug_label = "post_look_lut";
-        m_lut = registry.create_texture("post_look_lut", desc).id;
+        m_lut = GlResources::name(registry, registry.create_texture("post_look_lut", desc));
         if (!m_lut)
             throw std::runtime_error("Post LUT allocation failed");
         glTextureSubImage3D(m_lut, 0, 0, 0, 0, size, size, size, GL_RGBA, GL_FLOAT, texels.data());
@@ -1226,12 +1228,12 @@ RenderContext RenderPipeline::make_ssao_context(const Camera& camera) {
     ctx.registry = &m_render_registry;
     ctx.screen_quad_vao = m_screen_quad_vao;
     ctx.ssao_quality = m_ssao_quality;
-    ctx.gbuffer_position = m_render_registry.adopt_texture(
-        "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
-    ctx.gbuffer_normal =
-        m_render_registry.adopt_texture("gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.gbuffer_position = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
+    ctx.gbuffer_normal = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     return ctx;
 }
 
@@ -1252,10 +1254,14 @@ RenderContext RenderPipeline::make_debug_view_context(const Camera& camera) {
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     const GBuffer& gb = m_gbuffer_pass->gbuffer();
-    ctx.gbuffer_position = m_render_registry.adopt_texture("gbuffer_position", gb.position_texture);
-    ctx.gbuffer_normal = m_render_registry.adopt_texture("gbuffer_normal", gb.normal_texture);
-    ctx.gbuffer_albedo = m_render_registry.adopt_texture("gbuffer_albedo", gb.albedo_texture);
-    ctx.gbuffer_depth = m_render_registry.adopt_texture("gbuffer_depth", gb.depth_texture);
+    ctx.gbuffer_position =
+        GlResources::legacy_texture(m_render_registry, "gbuffer_position", gb.position_texture);
+    ctx.gbuffer_normal =
+        GlResources::legacy_texture(m_render_registry, "gbuffer_normal", gb.normal_texture);
+    ctx.gbuffer_albedo =
+        GlResources::legacy_texture(m_render_registry, "gbuffer_albedo", gb.albedo_texture);
+    ctx.gbuffer_depth =
+        GlResources::legacy_texture(m_render_registry, "gbuffer_depth", gb.depth_texture);
     return ctx;
 }
 
@@ -1274,10 +1280,10 @@ RenderContext RenderPipeline::make_ground_decal_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
-    ctx.gbuffer_position = m_render_registry.adopt_texture(
-        "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.gbuffer_position = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     return ctx;
 }
 
@@ -1313,10 +1319,9 @@ RenderContext RenderPipeline::make_particle_context(const Camera& camera) {
     ctx.sky_ambient_color = m_skyAmbientColor;
     ctx.time_seconds = m_wall_clock_time; // Per-frame snapshot used for shader sway.
     ctx.point_lights = &m_point_lights_this_frame;
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     return ctx;
 }
 
@@ -1343,8 +1348,7 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
         m_exposureOverride,
         MoonScaledAutoExposure(automatic, -m_sun.direction.y, m_moonIllumination, m_moonUpFactor));
     ctx.cloud_state = m_cloud_state;
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     return ctx;
 }
 
@@ -1363,8 +1367,8 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
                                    m_taau_jitter_ndc);
     ctx.render_view = m_authored_view.get();
     if (m_gbuffer_pass->gbuffer().authored_texture)
-        ctx.authored_surface = m_render_registry.adopt_texture(
-            "gbuffer_authored", m_gbuffer_pass->gbuffer().authored_texture);
+        ctx.authored_surface = GlResources::legacy_texture(
+            m_render_registry, "gbuffer_authored", m_gbuffer_pass->gbuffer().authored_texture);
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
@@ -1374,34 +1378,36 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.screen_quad_vao = m_screen_quad_vao;
 
     // Group B — G-buffer attachment handles (adopt-by-name; wrap-existing GL names).
-    ctx.gbuffer_position = m_render_registry.adopt_texture(
-        "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
-    ctx.gbuffer_normal =
-        m_render_registry.adopt_texture("gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
-    ctx.gbuffer_albedo =
-        m_render_registry.adopt_texture("gbuffer_albedo", m_gbuffer_pass->gbuffer().albedo_texture);
-    ctx.gbuffer_material = m_render_registry.adopt_texture(
-        "gbuffer_material", m_gbuffer_pass->gbuffer().material_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.gbuffer_position = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
+    ctx.gbuffer_normal = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
+    ctx.gbuffer_albedo = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_albedo", m_gbuffer_pass->gbuffer().albedo_texture);
+    ctx.gbuffer_material = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_material", m_gbuffer_pass->gbuffer().material_texture);
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
 
     // Group E — shadow / SSAO reads.
-    ctx.shadow_depth_array = m_render_registry.adopt_texture(
-        "shadow_depth_array", m_shadow_pass->shadow_map().depth_texture_array);
+    ctx.shadow_depth_array = GlResources::legacy_texture(
+        m_render_registry, "shadow_depth_array", m_shadow_pass->shadow_map().depth_texture_array);
     // the tinted-transmission cascade (registry-owned by
     // ShadowPass; init-cleared white so empty-glass frames multiply by exactly 1.0).
-    ctx.shadow_tint_array = m_render_registry.adopt_texture("shadow_tint_cascades",
-                                                            m_shadow_pass->tint_texture_array());
-    ctx.ssao_blur =
-        m_render_registry.adopt_texture("ssao_blur", m_ssao_pass->ssao().ssaoColorBufferBlur);
+    ctx.shadow_tint_array = GlResources::legacy_texture(
+        m_render_registry, "shadow_tint_cascades", m_shadow_pass->tint_texture_array());
+    ctx.ssao_blur = GlResources::legacy_texture(
+        m_render_registry, "ssao_blur", m_ssao_pass->ssao().ssaoColorBufferBlur);
 
     // Group F — terrain / material arrays.
     ctx.terrain_textures =
-        m_render_registry.adopt_texture("terrain_textures", m_terrainTextureArray);
-    ctx.material_lut = m_render_registry.adopt_texture("material_lut", m_materialLUT);
+        GlResources::legacy_texture(m_render_registry, "terrain_textures", m_terrainTextureArray);
+    ctx.material_lut =
+        GlResources::legacy_texture(m_render_registry, "material_lut", m_materialLUT);
 
     // Group G — aether field.
-    ctx.aether_field = m_render_registry.adopt_texture("aether_field", m_aetherFieldTexture);
+    ctx.aether_field =
+        GlResources::legacy_texture(m_render_registry, "aether_field", m_aetherFieldTexture);
     ctx.aether_active = m_aetherFieldActive;
     ctx.aether_polarity_active = m_aetherPolarityActive; //
     ctx.aether_extent = m_aetherFieldExtent;
@@ -1491,22 +1497,21 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     // Adopt the scattering LUTs only when ready -- exactly when the dome binds
     // them (the dome guards on ctx.sky_lut_ready; left as default {0} otherwise).
     if (m_sky_lut.ready()) {
-        ctx.sky_view_lut =
-            m_render_registry.adopt_texture("sky_view_lut", m_sky_lut.sky_view_texture());
-        ctx.transmittance_lut =
-            m_render_registry.adopt_texture("transmittance_lut", m_sky_lut.transmittance_texture());
+        ctx.sky_view_lut = GlResources::legacy_texture(
+            m_render_registry, "sky_view_lut", m_sky_lut.sky_view_texture());
+        ctx.transmittance_lut = GlResources::legacy_texture(
+            m_render_registry, "transmittance_lut", m_sky_lut.transmittance_texture());
     }
     // Weather-overlay reaches (also harmless for the dome path, which ignores them).
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
-    ctx.opaque_scene = m_render_registry.adopt_texture(
-        "opaque_scene", m_lighting_pass->lighting_fbo().opaque_color_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
-    ctx.gbuffer_position = m_render_registry.adopt_texture(
-        "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
-    ctx.gbuffer_normal =
-        m_render_registry.adopt_texture("gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
+    ctx.opaque_scene =
+        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_opaque_color"));
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.gbuffer_position = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_position", m_gbuffer_pass->gbuffer().position_texture);
+    ctx.gbuffer_normal = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_normal", m_gbuffer_pass->gbuffer().normal_texture);
     return ctx;
 }
 
@@ -1534,13 +1539,13 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
     ctx.screen_quad_vao = m_screen_quad_vao;
     ctx.time_seconds = m_wall_clock_time;
     ctx.sun = m_sun;
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
-    ctx.lit_scene_depth = RenderbufferHandle{m_lighting_pass->lighting_fbo().depth_texture};
-    ctx.opaque_scene = m_render_registry.adopt_texture(
-        "opaque_scene", m_lighting_pass->lighting_fbo().opaque_color_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
+    ctx.lit_scene_depth =
+        RenderbufferHandle{GlResources::depth_name(m_render_registry, "lighting_depth")};
+    ctx.opaque_scene =
+        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_opaque_color"));
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     return ctx;
 }
 
@@ -1560,13 +1565,13 @@ RenderContext RenderPipeline::make_glass_oit_context(const Camera& camera) {
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     ctx.screen_quad_vao = m_screen_quad_vao;
-    const FrameBufferObject& lighting_fbo = m_lighting_pass->lighting_fbo();
-    ctx.lit_scene = m_render_registry.adopt_fbo("lit_scene", lighting_fbo.fbo_id);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     ctx.opaque_scene =
-        m_render_registry.adopt_texture("opaque_scene", lighting_fbo.opaque_color_texture);
+        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_opaque_color"));
     // Registry-owned renderbuffer handle; the extracted body deliberately keeps
     // the existing attachment call byte-for-byte rather than changing GL behavior.
-    ctx.lit_scene_depth = RenderbufferHandle{lighting_fbo.depth_texture};
+    ctx.lit_scene_depth =
+        RenderbufferHandle{GlResources::depth_name(m_render_registry, "lighting_depth")};
     return ctx;
 }
 
@@ -1584,10 +1589,10 @@ RenderContext RenderPipeline::make_froxel_context(const Camera& camera) {
     ctx.sun = m_sun;
     ctx.sky_ambient_color = m_skyAmbientColor;
     const ShadowMap& shadow_map = m_shadow_pass->shadow_map();
-    ctx.shadow_depth_array =
-        m_render_registry.adopt_texture("shadow_depth_array", shadow_map.depth_texture_array);
-    ctx.shadow_tint_array = m_render_registry.adopt_texture("shadow_tint_cascades",
-                                                            m_shadow_pass->tint_texture_array());
+    ctx.shadow_depth_array = GlResources::legacy_texture(
+        m_render_registry, "shadow_depth_array", shadow_map.depth_texture_array);
+    ctx.shadow_tint_array = GlResources::legacy_texture(
+        m_render_registry, "shadow_tint_cascades", m_shadow_pass->tint_texture_array());
     if (shadow_map.cascade_splits.size() >= 5) {
         ctx.cascade_splits = glm::vec4(shadow_map.cascade_splits[1],
                                        shadow_map.cascade_splits[2],
@@ -1615,8 +1620,7 @@ RenderContext RenderPipeline::make_waterfall_context(const Camera& camera) {
     ctx.time_seconds = m_wall_clock_time;
     ctx.sun = m_sun;
     ctx.world_system = m_frame_prepared.world_system;
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
     return ctx;
 }
 
@@ -1626,8 +1630,8 @@ RenderContext RenderPipeline::make_luminance_meter_context() {
     RenderContext ctx;
     ctx.frozen_replay = m_far_world_paired;
     ctx.registry = &m_render_registry;
-    ctx.lit_scene_color = m_render_registry.adopt_texture(
-        "lit_scene_color", m_lighting_pass->lighting_fbo().color_texture);
+    ctx.lit_scene_color =
+        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_color"));
     return ctx;
 }
 
@@ -1656,15 +1660,16 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.skinned_normal_layer = m_skinnedNormalLayer;
     ctx.frustum_planes = frustum_planes;
     ctx.isolation = &m_isolation_config;
-    ctx.material_lut = m_render_registry.adopt_texture("material_lut", m_materialLUT);
-    ctx.terrain_textures =
-        m_render_registry.adopt_texture("terrain_texture_array", m_terrainTextureArray);
-    ctx.terrain_normals =
-        m_render_registry.adopt_texture("terrain_normal_array", m_terrainNormalArray);
-    ctx.terrain_roughness =
-        m_render_registry.adopt_texture("terrain_roughness_array", m_terrainRoughnessArray);
-    ctx.skinned_textures =
-        m_render_registry.adopt_texture("skinned_texture_array", m_skinnedTextureArray);
+    ctx.material_lut =
+        GlResources::legacy_texture(m_render_registry, "material_lut", m_materialLUT);
+    ctx.terrain_textures = GlResources::legacy_texture(
+        m_render_registry, "terrain_texture_array", m_terrainTextureArray);
+    ctx.terrain_normals = GlResources::legacy_texture(
+        m_render_registry, "terrain_normal_array", m_terrainNormalArray);
+    ctx.terrain_roughness = GlResources::legacy_texture(
+        m_render_registry, "terrain_roughness_array", m_terrainRoughnessArray);
+    ctx.skinned_textures = GlResources::legacy_texture(
+        m_render_registry, "skinned_texture_array", m_skinnedTextureArray);
     return ctx;
 }
 
@@ -4519,7 +4524,7 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     // do not overlap. Offered every frame because a resize recreates the texture.
     const bool reveal_reuses_ssao = m_transient_plan.donor_of("oit.reveal") == "ssao.raw";
     m_glass_oit_pass->set_borrowed_reveal_target(
-        reveal_reuses_ssao ? m_render_registry.texture("ssao_raw").id : 0u);
+        reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
 }
 
@@ -4568,9 +4573,9 @@ void RenderPipeline::execute_stage_god_rays_opaque_snapshot(const Camera& camera
     // Reuse the existing color snapshot without framebuffer feedback or an additional
     // allocation. Keep resolved water/glass color available as before on weather frames.
     // The source mask remains G-buffer depth: transparent depth is an approximation.
+    const auto& [scene, depth, quad] = ctx.fullscreen;
     if (ctx.sun_visible > 0.002f && m_god_rays_pass->shader() &&
-        m_god_rays_pass->shader()->IsValid() && ctx.screen_quad_vao && ctx.lit_scene.id &&
-        ctx.opaque_scene.id && ctx.gbuffer_depth.id) {
+        m_god_rays_pass->shader()->IsValid() && quad && scene.target && scene.opaque && depth) {
         m_lighting_pass->copy_lighting_color_to_opaque_texture(ctx);
     }
 }
@@ -4660,8 +4665,12 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
     if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial)) {
         RenderContext aerial_ctx = make_aerial_context(camera);
         if (!m_far_world_paired)
-            m_aerial_pass->set_froxel_input(m_volumetric_quality,
-                                            m_froxel_pass->integrated_texture());
+            m_aerial_pass->set_froxel_input(
+                m_volumetric_quality,
+                GlResources::import_texture(m_render_registry,
+                                            "froxel_integrated",
+                                            m_froxel_pass->integrated_texture(),
+                                            Rhi::ViewDimension::Volume3D));
         begin_gpu_pass_timer(GpuTimerPass::Aerial);
         m_aerial_pass->execute(aerial_ctx);
         end_gpu_pass_timer(GpuTimerPass::Aerial);
@@ -4812,8 +4821,7 @@ void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
         ctx.offscreen_w = m_offscreen_target_w;
         ctx.offscreen_h = m_offscreen_target_h;
         ctx.registry = &m_render_registry;
-        ctx.lit_scene =
-            m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+        ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
         ctx.screen_quad_vao = m_screen_quad_vao;
         m_post_pass->execute(
             ctx, m_lighting_pass->lighting_fbo().color_texture, m_post_lut_enabled);
@@ -5047,27 +5055,32 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             }
             // Publish cached handles before any pass can run. Noise/kernel and shaders
             // are independent of the extent and retain their exact previous contents.
-            gbuffer.fbo_id = m_render_registry.fbo("gbuffer_fbo").id;
-            gbuffer.position_texture = m_render_registry.texture("gbuffer_position").id;
-            gbuffer.normal_texture = m_render_registry.texture("gbuffer_normal").id;
-            gbuffer.albedo_texture = m_render_registry.texture("gbuffer_albedo").id;
-            gbuffer.material_texture = m_render_registry.texture("gbuffer_material").id;
-            gbuffer.motion_vector_texture = m_render_registry.texture("gbuffer_motion").id;
-            gbuffer.depth_texture = m_render_registry.texture("gbuffer_depth").id;
+            gbuffer.fbo_id = GlResources::target_name(m_render_registry, "gbuffer_fbo");
+            gbuffer.position_texture =
+                GlResources::texture_name(m_render_registry, "gbuffer_position");
+            gbuffer.normal_texture = GlResources::texture_name(m_render_registry, "gbuffer_normal");
+            gbuffer.albedo_texture = GlResources::texture_name(m_render_registry, "gbuffer_albedo");
+            gbuffer.material_texture =
+                GlResources::texture_name(m_render_registry, "gbuffer_material");
+            gbuffer.motion_vector_texture =
+                GlResources::texture_name(m_render_registry, "gbuffer_motion");
+            gbuffer.depth_texture = GlResources::texture_name(m_render_registry, "gbuffer_depth");
             if (gbuffer.authored_texture)
-                gbuffer.authored_texture = m_render_registry.texture("gbuffer_authored").id;
+                gbuffer.authored_texture =
+                    GlResources::texture_name(m_render_registry, "gbuffer_authored");
             auto& lighting = m_lighting_pass->lighting_fbo();
-            lighting.fbo_id = m_render_registry.fbo("lighting_fbo").id;
-            lighting.color_texture = m_render_registry.texture("lighting_color").id;
-            lighting.opaque_color_texture = m_render_registry.texture("lighting_opaque_color").id;
-            lighting.depth_texture = m_render_registry.renderbuffer("lighting_depth").id;
+            lighting.fbo_id = GlResources::target_name(m_render_registry, "lighting_fbo");
+            lighting.color_texture = GlResources::texture_name(m_render_registry, "lighting_color");
+            lighting.opaque_color_texture =
+                GlResources::texture_name(m_render_registry, "lighting_opaque_color");
+            lighting.depth_texture = GlResources::depth_name(m_render_registry, "lighting_depth");
             auto& ao = m_ssao_pass->ssao();
-            ao.fbo = m_render_registry.fbo("ssao_fbo").id;
-            ao.blurFBO = m_render_registry.fbo("ssao_blur_fbo").id;
-            ao.halfFBO = m_render_registry.fbo("ssao_half_fbo").id;
-            ao.ssaoColorBuffer = m_render_registry.texture("ssao_raw").id;
-            ao.ssaoColorBufferBlur = m_render_registry.texture("ssao_blur").id;
-            ao.halfTex = m_render_registry.texture("ssao_half").id;
+            ao.fbo = GlResources::target_name(m_render_registry, "ssao_fbo");
+            ao.blurFBO = GlResources::target_name(m_render_registry, "ssao_blur_fbo");
+            ao.halfFBO = GlResources::target_name(m_render_registry, "ssao_half_fbo");
+            ao.ssaoColorBuffer = GlResources::texture_name(m_render_registry, "ssao_raw");
+            ao.ssaoColorBufferBlur = GlResources::texture_name(m_render_registry, "ssao_blur");
+            ao.halfTex = GlResources::texture_name(m_render_registry, "ssao_half");
             ao.halfW = half_width;
             ao.halfH = half_height;
             if (shadow_changed)
@@ -5246,19 +5259,15 @@ RenderContext RenderPipeline::make_aerial_context(const Camera& camera) {
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
-    ctx.screen_quad_vao = m_screen_quad_vao;
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     ctx.sun = m_sun;
     ctx.sky_day_factor = m_skyDayFactor;
     ctx.underwater_factor = m_underwater_factor;
     ctx.sky_lut_ready = m_sky_lut.ready();
-    ctx.sky_view_lut =
-        m_render_registry.adopt_texture("sky_view_lut", m_sky_lut.sky_view_texture());
-    ctx.transmittance_lut =
-        m_render_registry.adopt_texture("transmittance_lut", m_sky_lut.transmittance_texture());
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
+    ctx.sky_view = GlResources::import_texture(
+        m_render_registry, "sky_view_lut", m_sky_lut.sky_view_texture());
+    ctx.transmittance = GlResources::import_texture(
+        m_render_registry, "transmittance_lut", m_sky_lut.transmittance_texture());
     //  controllable atmosphere: the data-driven aerial params, with the optional
     // LUMIN_ATMOS="density,maxDistance,inscatterStrength,warmth" tuning override parsed
     // ONCE (not per frame). Resolved at the call site per the Group I contract.
@@ -5295,19 +5304,13 @@ RenderContext RenderPipeline::make_aerial_context(const Camera& camera) {
 RenderContext RenderPipeline::make_god_rays_context(const Camera& camera) {
     RenderContext ctx;
     ctx.frozen_replay = m_far_world_paired;
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     ctx.camera = &camera;
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
     ctx.internal_width = m_internal_width; //
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
-    ctx.screen_quad_vao = m_screen_quad_vao;
-    ctx.lit_scene =
-        m_render_registry.adopt_fbo("lit_scene", m_lighting_pass->lighting_fbo().fbo_id);
-    ctx.opaque_scene = m_render_registry.adopt_texture(
-        "opaque_scene", m_lighting_pass->lighting_fbo().opaque_color_texture);
+    ctx.fullscreen = GlResources::fullscreen_inputs(m_render_registry, m_screen_quad_vao);
     // Group J: sun visibility + on-screen UV (crepuscular-ray origin). Zero when the
     // sun is below the horizon or off-screen -> execute_god_rays becomes a no-op.
     const glm::vec3 toSun = -m_sun.direction;
@@ -5429,6 +5432,7 @@ void RenderPipeline::init_screen_quad() {
         1.0f,  1.0f, 0.0f, 1.0f, 1.0f, 1.0f,  -1.0f, 0.0f, 1.0f, 0.0f,
     };
     glGenVertexArrays(1, &m_screen_quad_vao);
+    GlResources::import_geometry(m_render_registry, "screen_quad", m_screen_quad_vao);
     glGenBuffers(1, &m_screen_quad_vbo);
 
     glBindVertexArray(m_screen_quad_vao);
@@ -5493,13 +5497,13 @@ RenderContext RenderPipeline::make_taau_context() {
     ctx.internal_height = m_internal_height;
     ctx.registry = &m_render_registry;
     ctx.screen_quad_vao = m_screen_quad_vao;
-    const FrameBufferObject& lfbo = m_lighting_pass->lighting_fbo();
-    ctx.lit_scene_color = m_render_registry.adopt_texture("lit_scene_color", lfbo.color_texture);
-    ctx.lit_scene = m_render_registry.adopt_fbo("lit_scene", lfbo.fbo_id);
-    ctx.motion_vectors = m_render_registry.adopt_texture(
-        "motion_vectors", m_gbuffer_pass->gbuffer().motion_vector_texture);
-    ctx.gbuffer_depth =
-        m_render_registry.adopt_texture("gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
+    ctx.lit_scene_color =
+        adopt_texture(GlResources::texture_name(m_render_registry, "lighting_color"));
+    ctx.lit_scene = adopt_fbo(GlResources::target_name(m_render_registry, "lighting_fbo"));
+    ctx.motion_vectors = GlResources::legacy_texture(
+        m_render_registry, "motion_vectors", m_gbuffer_pass->gbuffer().motion_vector_texture);
+    ctx.gbuffer_depth = GlResources::legacy_texture(
+        m_render_registry, "gbuffer_depth", m_gbuffer_pass->gbuffer().depth_texture);
     return ctx;
 }
 
@@ -5636,6 +5640,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_gbuffer_pass->reset_shaders();
     m_lighting_pass->reset_shader();
     m_lighting_pass->destroy_environment_brdf(m_render_registry);
+    m_render_registry.reset();
     m_skybox_pass->reset_shader();
     if (m_particle_pass) {
         m_particle_pass->reset_shader();

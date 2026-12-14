@@ -1,4 +1,5 @@
 #include "../performance/shieldrt_gl_harness.h"
+#include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/AerialPass.h"
@@ -74,13 +75,18 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     glCreateVertexArrays(1, &quad);
     GLuint image = 0;
     glCreateTextures(GL_TEXTURE_2D, 1, &image);
-    const auto texture = adopt_texture(image);
+    RenderResourceRegistry registry;
+    using Rhi::Gl::Resources;
+    const auto texture = Resources::import_texture(registry, "source", image);
+    GLuint target = 0;
+    glCreateFramebuffers(1, &target);
     Rhi::SampledTexture inputs[] = {{"u_scene", texture}, {"u_sceneDepth", texture}};
     Rhi::FullscreenDraw draw{*rays.shader(),
-                             default_framebuffer(),
+                             registry,
+                             Resources::import_target(registry, "target", target),
                              width,
                              height,
-                             quad,
+                             Resources::import_geometry(registry, "quad", quad),
                              Rhi::Blend::Additive,
                              Rhi::BindingExit::Unbind,
                              inputs,
@@ -103,6 +109,24 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
         {"u_froxelIntegrated", {}, Rhi::ViewDimension::Volume3D, true}};
     draw.textures = other;
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
+    draw.textures = inputs;
+    inputs[1] = {"u_sceneDepth", texture};
+    RenderResourceRegistry foreign;
+    inputs[0].texture = Resources::import_texture(foreign, "source", image);
+    EXPECT_FALSE(encoder.draw_fullscreen(draw));
+    inputs[0].texture =
+        Resources::import_texture(registry, "volume", image, Rhi::ViewDimension::Volume3D);
+    EXPECT_FALSE(encoder.draw_fullscreen(draw));
+    inputs[0].texture = texture;
+    ASSERT_TRUE(registry.release(texture));
+    inputs[0].allow_unbound = inputs[1].allow_unbound = true;
+    EXPECT_FALSE(encoder.draw_fullscreen(draw));
+    inputs[0].texture = inputs[1].texture = Resources::import_texture(registry, "source", image);
+    ASSERT_TRUE(registry.release(draw.target));
+    EXPECT_FALSE(encoder.draw_fullscreen(draw));
+    draw.target = Resources::import_target(registry, "target", target);
+    ASSERT_TRUE(registry.release(draw.quad));
+    EXPECT_FALSE(encoder.draw_fullscreen(draw));
     GLint program = -1;
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);
     EXPECT_EQ(program, 0);
@@ -110,6 +134,8 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     glGetIntegerv(GL_VIEWPORT, viewport.data());
     EXPECT_EQ(viewport, (std::array<GLint, 4>{1, 2, 3, 4}));
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    registry.reset();
+    glDeleteFramebuffers(1, &target);
     glDeleteTextures(1, &image);
     glDeleteVertexArrays(1, &quad);
 }
@@ -155,12 +181,16 @@ TEST(RhiFullscreen, ActivePassesPreservePixelsStateAndBorrowedResources) {
     ctx.screen_height = height * 2;
     ctx.internal_width = width;
     ctx.internal_height = height;
-    ctx.screen_quad_vao = quad;
-    ctx.lit_scene = adopt_fbo(fbo);
-    ctx.gbuffer_depth = adopt_texture(depth);
-    ctx.opaque_scene = adopt_texture(scene);
-    ctx.sky_view_lut = adopt_texture(sky);
-    ctx.transmittance_lut = adopt_texture(scene);
+    RenderResourceRegistry registry;
+    ctx.registry = &registry;
+    using Rhi::Gl::Resources;
+    Resources::import_target(registry, "lighting_fbo", fbo);
+    Resources::import_texture(registry, "lighting_color", target);
+    Resources::import_texture(registry, "lighting_opaque_color", scene);
+    Resources::import_texture(registry, "gbuffer_depth", depth);
+    ctx.fullscreen = Resources::fullscreen_inputs(registry, quad);
+    ctx.sky_view = Resources::import_texture(registry, "sky_view_lut", sky);
+    ctx.transmittance = Resources::import_texture(registry, "transmittance_lut", scene);
     ctx.sun_uv_x = ctx.sun_uv_y = 0.5f;
 
     GodRaysPass rays;
@@ -205,7 +235,10 @@ TEST(RhiFullscreen, ActivePassesPreservePixelsStateAndBorrowedResources) {
     EXPECT_EQ(bound, 0);
     ctx.set_gbuffer_depth_contract(
         true, ReversedZPerspective(glm::radians(camera.Zoom), 2, 0.1f, 17408), {});
-    aerial.set_froxel_input(1, volume);
+    aerial.set_froxel_input(
+        1,
+        Resources::import_texture(
+            registry, "froxel_integrated", volume, Rhi::ViewDimension::Volume3D));
     glClearTexImage(target, 0, GL_RGBA, GL_FLOAT, nullptr);
     rays.execute(ctx);
     EXPECT_EQ(capture(target, "occluded"), Pixels{});
@@ -219,10 +252,21 @@ TEST(RhiFullscreen, ActivePassesPreservePixelsStateAndBorrowedResources) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 
     glUseProgram(0);
+    // A prepared pass must keep its captured generation, even if the
+    // replacement has exactly the same GL name and registry key.
+    ASSERT_TRUE(registry.release(ctx.fullscreen.scene.target));
+    ASSERT_TRUE(Resources::import_target(registry, "lighting_fbo", fbo));
+    glViewport(1, 2, 3, 4);
+    rays.execute(ctx);
+    aerial.execute(ctx);
+    std::array<GLint, 4> unchanged{};
+    glGetIntegerv(GL_VIEWPORT, unchanged.data());
+    EXPECT_EQ(unchanged, (std::array<GLint, 4>{1, 2, 3, 4}));
     rays.reset_shader();
     aerial.reset_shader();
     EXPECT_FALSE(glIsProgram(rays_program));
     EXPECT_FALSE(glIsProgram(aerial_program));
+    registry.reset();
     for (auto texture : textures)
         EXPECT_TRUE(glIsTexture(texture));
     EXPECT_TRUE(glIsFramebuffer(fbo));

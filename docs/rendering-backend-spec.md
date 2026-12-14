@@ -1,9 +1,10 @@
 # Production rendering backend proposal {#rendering-backend-proposal}
 
-**Decision pending owner review.** This is the rendering part of #72 and the first
-increment of #93. Only the study and first two passes are authorized here. OpenGL 4.5 core
-remains the shipping path. The Diligent wording in #1414 describes a possible
-implementation of its profiling requirements. It does not select a backend.
+**Owner decision.** Diligent over Vulkan is the first production backend
+planned behind Luminumbra's thin RHI. The owner approved continuing the GL-only
+migration for #93. Steps 1 and 2 are complete. OpenGL 4.5 core remains the
+shipping path. This plan covers the rendering work in #72 and the profiling
+requirements in #1414.
 
 ## Evidence and decision
 
@@ -23,12 +24,11 @@ RmlUi GL3 (273), Foliage (221), FarWorldReplayGl (208), DebugView (187), GBuffer
 (156), FarVolumeGlBackend (152), ImpostorBake (140) and Lighting (127). The
 migration must cover replay, diagnostics, previews and startup as well as passes.
 
-**Owner decision — which production backend should we implement first behind
-Luminumbra's thin RHI?** The choice sets the target for step 12's device and
-capability work after steps 10–11 and the #79 boundary review. GL stays the
-shipping default through qualification. Changing it is a later release decision.
+The choice sets the target for step 12's device and capability work after
+steps 10–11 and the #79 boundary review. GL stays the shipping default through
+qualification. Changing it is a later release decision.
 
-**Recommendation — start with Diligent over Vulkan on Windows and Linux.** The
+**Why Diligent over Vulkan on Windows and Linux?** The
 goals are power (access to modern GPU features and room to tune) and modularity
 (add or replace an implementation without rewriting passes). Both libraries
 expose the four features below. Diligent has the lowest expected cost to a
@@ -266,7 +266,18 @@ God Rays unbinds the snapshot and depth after drawing. Aerial leaves its
 bindings in place, explicitly binding an empty 3D slot in analytic mode. Both
 restore the prior depth and blend enables, leave the new blend factors and
 viewport, and finish on texture unit zero with the default framebuffer. The
-shader reference and shared quad ID are transitional imports for steps 2–3.
+shader reference remains transitional until step 3.
+
+Step 2 routes the lit target, color, opaque snapshot and shared depth through
+typed registry handles. The two fullscreen draws also use checked handles for
+the G-buffer depth, borrowed lookup tables, volume and quad. The GL adapter
+resolves device, slot, generation, kind and sampled dimension before issuing
+commands. A successful resize publishes new generations together. Allocation
+failure leaves the previous group live. On context reset the registry retires
+owned targets before their attachments and invalidates every handle. Borrowed
+objects stay with their owners and can be imported again with fresh handles.
+Direct GL passes still use the legacy bindings in `rhi/gl/LegacyResources.h`
+until their respective migration steps.
 
 1. **Device and queues.** Create on the window/render thread. Return either a
    live device and immutable capability snapshot or a classified failure. Expose
@@ -473,13 +484,15 @@ to the measured tree and lower it with removals. History checks use the last
 two revisions of the ceiling. Pass `--base-ref` with an integration revision
 that contains the baseline for a full branch comparison. Source archives can
 only check the shipped ceiling. Review indirection and third-party adapters
-separately. The two fullscreen passes remove 43 sites for a remaining **3,607**.
+separately. The two fullscreen passes removed 43 sites in step 1, leaving
+**3,607**. Moving the 41 registry storage calls into `rhi/gl/` in step 2
+leaves **3,566** across 58 files.
 
 Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Only row 1 is implemented here.
+repetitions can land separately. Rows 1 and 2 are implemented.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|

@@ -1,10 +1,22 @@
 #include "../GraphicsDevice.h"
-
 #include "../../AttributedGl.h"
+#include "../../RenderContext.h"
 #include "../../Shader.h"
+#include "Resources.h"
 
+#include <array>
 #include <limits>
 #include <type_traits>
+
+namespace Luminumbra::Rendering {
+Rhi::FullscreenInputs RenderContext::fullscreen_inputs() const {
+    // Legacy GL callers can still supply a standalone VAO. Production
+    // builders capture all three bindings before entering the pass.
+    if (!fullscreen.quad && screen_quad_vao && registry)
+        return Rhi::Gl::Resources::fullscreen_inputs(*registry, screen_quad_vao);
+    return fullscreen;
+}
+} // namespace Luminumbra::Rendering
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
@@ -17,9 +29,17 @@ GLenum texture_target(ViewDimension dimension) {
     return dimension == ViewDimension::Volume3D ? GL_TEXTURE_3D : GL_TEXTURE_2D;
 }
 
-bool valid_draw(const FullscreenDraw& draw) {
+struct ResolvedDraw {
+    GLuint target;
+    GLuint quad;
+    std::array<GLuint, kCapabilities.fragment_texture_slots> textures{};
+};
+
+bool resolve(const FullscreenDraw& draw, ResolvedDraw& resolved) {
+    resolved.target = Gl::Resources::name(draw.resources, draw.target);
+    resolved.quad = Gl::Resources::name(draw.resources, draw.quad);
     constexpr auto max_extent = static_cast<u32>(std::numeric_limits<GLsizei>::max());
-    if (!draw.shader.IsValid() || !draw.target || draw.quad == 0 || draw.width == 0 ||
+    if (!draw.shader.IsValid() || !resolved.target || !resolved.quad || draw.width == 0 ||
         draw.height == 0 || draw.width > max_extent || draw.height > max_extent ||
         draw.textures.size() > kCapabilities.fragment_texture_slots)
         return false;
@@ -30,6 +50,14 @@ bool valid_draw(const FullscreenDraw& draw) {
     for (std::size_t slot = 0; slot < draw.textures.size(); ++slot) {
         const auto& input = draw.textures[slot];
         const auto& expected = layout->samplers[slot];
+        if (input.dimension == ViewDimension::Array2D)
+            return false;
+        if (input.texture) {
+            resolved.textures[slot] =
+                Gl::Resources::sampled_name(draw.resources, input.texture, input.dimension);
+            if (!resolved.textures[slot])
+                return false;
+        }
         const GLenum type =
             input.dimension == ViewDimension::Volume3D ? GL_SAMPLER_3D : GL_SAMPLER_2D;
         if (input.name != expected.name || type != expected.type ||
@@ -70,10 +98,11 @@ public:
 
 private:
     bool draw_fullscreen(const FullscreenDraw& draw) override {
-        if (!valid_draw(draw))
+        ResolvedDraw resolved;
+        if (!resolve(draw, resolved))
             return false;
 
-        glBindFramebuffer(GL_FRAMEBUFFER, draw.target.id);
+        glBindFramebuffer(GL_FRAMEBUFFER, resolved.target);
         glViewport(0, 0, static_cast<GLsizei>(draw.width), static_cast<GLsizei>(draw.height));
         const GLboolean depth = glIsEnabled(GL_DEPTH_TEST);
         glDisable(GL_DEPTH_TEST);
@@ -88,12 +117,12 @@ private:
         for (std::size_t slot = 0; slot < draw.textures.size(); ++slot) {
             const auto& input = draw.textures[slot];
             glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(slot));
-            glBindTexture(texture_target(input.dimension), input.texture.id);
+            glBindTexture(texture_target(input.dimension), resolved.textures[slot]);
             draw.shader.setInt(input.name, static_cast<int>(slot));
         }
         for (const auto& parameter : draw.parameters)
             upload(draw.shader, parameter);
-        glBindVertexArray(draw.quad);
+        glBindVertexArray(resolved.quad);
         AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
         glBindVertexArray(0);
 

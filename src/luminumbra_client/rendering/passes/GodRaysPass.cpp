@@ -5,8 +5,6 @@
 #include "../PassShaderLayouts.h"
 #include "rendering/Shader.h"
 
-#include <cassert>
-
 namespace Luminumbra::Rendering {
 
 GodRaysPass::GodRaysPass() = default;
@@ -31,30 +29,30 @@ void GodRaysPass::reset_shader() {
 void GodRaysPass::execute(const RenderContext& ctx) {
     LUMIN_PROFILE_ZONE_N("GL GodRaysPass.execute");
     // Sample the separate opaque snapshot, never the active color attachment.
-    if (!m_shader || !m_shader->IsValid() || !ctx.screen_quad_vao || !ctx.lit_scene.id ||
-        !(ctx.sun_visible > 0.002f) || !ctx.opaque_scene || !ctx.gbuffer_depth) {
+    if (!m_shader || !m_shader->IsValid() || !ctx.registry || !(ctx.sun_visible > 0.002f))
         return;
-    }
+    const auto [scene, depth, quad] = ctx.fullscreen_inputs();
+    if (!quad || !scene.target || !depth || !scene.opaque)
+        return;
 
-    const Rhi::SampledTexture inputs[] = {{"u_scene", ctx.opaque_scene},
-                                          {"u_sceneDepth", ctx.gbuffer_depth}};
+    const Rhi::SampledTexture inputs[] = {{"u_scene", scene.opaque}, {"u_sceneDepth", depth}};
     const Rhi::Parameter parameters[] = {
         {"u_sunUV", Vec2(ctx.sun_uv_x, ctx.sun_uv_y)},
         {"u_sunVisible", ctx.sun_visible},
         {"u_strength", 0.85f},
     };
-    [[maybe_unused]] const bool submitted = Rhi::current_device().graphics().draw_fullscreen({
+    (void)Rhi::current_device().graphics().draw_fullscreen({
         .shader = *m_shader,
-        .target = adopt_fbo(ctx.lit_scene.id),
+        .resources = *ctx.registry,
+        .target = scene.target,
         .width = ctx.internal_w(),
         .height = ctx.internal_h(),
-        .quad = ctx.screen_quad_vao,
+        .quad = quad,
         .blend = Rhi::Blend::Additive,
         .binding_exit = Rhi::BindingExit::Unbind,
         .textures = inputs,
         .parameters = parameters,
     });
-    assert(submitted);
 }
 
 } // namespace Luminumbra::Rendering
