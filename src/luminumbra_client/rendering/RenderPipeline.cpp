@@ -2867,7 +2867,7 @@ void RenderPipeline::set_gpu_stage_attribution(bool enabled) {
     refresh_scatter_gpu_timers();
 }
 
-void RenderPipeline::set_gpu_pass_timing(bool enabled) {
+void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer_report) {
     if (!enabled) {
         finish_gpu_pass_timing();
         m_pass_timing_recorder.reset();
@@ -2883,10 +2883,10 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled) {
         std::make_unique<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>>();
     m_pass_timing->initialize(true);
     m_pass_timing_recorder =
-        std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs");
+        std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);
     m_pass_timing_csv_failed = false;
     if (!m_pass_timing_recorder->active())
-        LUMINUMBRA_CORE_ERROR("Cannot open logs/gpu-pass-timing.csv");
+        LUMINUMBRA_CORE_ERROR("Cannot open GPU pass timing artifacts in logs/");
     if (!m_pass_timing->supported())
         LUMINUMBRA_CORE_WARN("Per-pass GPU timing unavailable: GL timestamp queries are "
                              "unsupported on this context");

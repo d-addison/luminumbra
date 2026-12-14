@@ -895,6 +895,20 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.measurement = read(CLIENT / "app/RenderMeasurement.h")
         self.main = read(CLIENT / "main_client.cpp")
 
+    def test_software_renderer_refused_before_pipeline_startup(self):
+        log = "GL_VENDOR='{}' GL_RENDERER='{}' GL_VERSION='{}'"
+        self.assertEqual(self.main.count(log), 1)
+        steps = ["gladLoadGLLoader(", "DetectHardwareInfo(window)", log,
+                 "if (gl_renderer.software)", "renderPipeline.startup("]
+        positions = [self.main.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        guard = block(self.main, "if (gl_renderer.software)")
+        self.assertIn("scenario_config.software_renderer_refusal(", guard)
+        self.assertIn("SoftwareGlRendererRefused", guard)
+        self.assertIn("return 2;", guard)
+        self.assertIn('j["gl_renderer"] = gl_renderer.report()', self.main)
+        self.assertIn('runtime_boot_recorder.set_gl_renderer(gl_renderer.report())', self.main)
+
     def assert_bracket(self, body, stage, operation):
         begin = body.index(f"begin_gpu_pass_timer(GpuTimerPass::{stage})")
         end = body.index(f"end_gpu_pass_timer(GpuTimerPass::{stage})")
@@ -1157,8 +1171,12 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertGreaterEqual(checked, 3)
 
     def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
-        self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
-        self.assertLess(self.main.index('set_gpu_pass_timing(HasCommandLineFlag('),
+        self.assertIn('gpu_pass_timing_enabled = HasCommandLineFlag(argc, argv, "--gpu-pass-timing")',
+                      compact(self.main))
+        timing = block(self.main, 'if (gpu_pass_timing_enabled)')
+        self.assertIn('"gl_renderer", gl_renderer.report()', timing)
+        self.assertIn('set_gpu_pass_timing(true, report.dump())', timing)
+        self.assertLess(self.main.index('set_gpu_pass_timing(true,'),
                         self.main.index('glfwSwapBuffers(window)'))
         drain = block(self.pipeline, 'void RenderPipeline::drain_gpu_pass_timing()')
         self.assertIn('while (m_pass_timing->pop(frame))', drain)

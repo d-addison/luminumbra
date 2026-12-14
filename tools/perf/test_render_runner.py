@@ -344,7 +344,7 @@ class RenderRunnerTests(unittest.TestCase):
         artifact = self.root / (name + '.json')
         log = self.log_path(name)
         command = [str(OPTIONS.client), *([] if audio else ['--no-audio']), '--no-menu-backdrop',
-                   '--hidden-window', '--window-mode', 'windowed',
+                   '--hidden-window', '--window-mode', 'windowed', '--allow-software-renderer',
                    '--render-benchmark', str(artifact), '--render-benchmark-schema', schema,
                    '--capture-size', '160x90', '--perf-profile', 'quality',
                    '--render-benchmark-warmup', '2', *extra]
