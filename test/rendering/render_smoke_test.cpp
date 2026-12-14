@@ -8297,6 +8297,43 @@ void ExpectTilePoolPlanes(const std::vector<float>& pixels) {
         EXPECT_GT(count, 0u);
     }
 }
+
+void ExpectPersistentlyMappedRecordBindings() {
+    for (const GLuint binding : {5u, 6u}) {
+        GLint buffer = 0, mapped = 0, flags = 0;
+        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
+        ASSERT_GT(buffer, 0);
+        glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_MAPPED, &mapped);
+        glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_ACCESS_FLAGS, &flags);
+        EXPECT_EQ(mapped, GL_TRUE);
+        constexpr GLint required = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        EXPECT_EQ(flags & required, required);
+    }
+}
+
+void ExpectStagedIndirectCommand(const std::array<std::uint32_t, 5>& actual,
+                                 const FarVolumePoolSlot& slot,
+                                 std::int32_t index_count,
+                                 std::uint32_t record) {
+    const std::array<std::uint32_t, 5> expected{
+        static_cast<std::uint32_t>(index_count),
+        1,
+        static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
+        static_cast<std::uint32_t>(slot.base_vertex),
+        record};
+    EXPECT_EQ(actual, expected);
+}
+
+void ExpectRestoredRecordRange(GLint record_buffer, GLint64 start) {
+    GLint restored_buffer = -1;
+    GLint64 restored_start = 0, restored_size = 0;
+    glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, kFarDrawRecordBinding, &restored_buffer);
+    glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, kFarDrawRecordBinding, &restored_start);
+    glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, kFarDrawRecordBinding, &restored_size);
+    EXPECT_EQ(restored_buffer, record_buffer);
+    EXPECT_EQ(restored_start, start);
+    EXPECT_EQ(restored_size, static_cast<GLint64>(sizeof(FarDrawRecord)));
+}
 } // namespace
 
 TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
@@ -8348,16 +8385,7 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     EXPECT_EQ(integer_attribute, GL_TRUE);
     EXPECT_EQ(divisor, 1);
     ExpectFarDrawRecordStorage(record_buffer, instance_buffer);
-    for (const GLuint binding : {5u, 6u}) {
-        GLint buffer = 0, mapped = 0, flags = 0;
-        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
-        ASSERT_GT(buffer, 0);
-        glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_MAPPED, &mapped);
-        glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_ACCESS_FLAGS, &flags);
-        EXPECT_EQ(mapped, GL_TRUE);
-        constexpr GLint required = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-        EXPECT_EQ(flags & required, required);
-    }
+    ASSERT_NO_FATAL_FAILURE(ExpectPersistentlyMappedRecordBindings());
     std::array<FarDrawRecord, kFarDrawRecordCapacity> before{}, after{};
     std::array<std::array<std::uint32_t, 5>, kFarDrawRecordCapacity> commands_before{},
         commands_after{};
@@ -8400,17 +8428,8 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
                           commands_before.data() + 2,
                           (kFarDrawRecordCapacity - 2) * sizeof(commands_after[0])),
               0);
-    for (std::size_t i = 0; i < 2; ++i) {
-        const auto& slot = i == 0 ? first_slot : second_slot;
-        const auto count = i == 0 ? first_tile->index_count() : second_tile->index_count();
-        const std::array<std::uint32_t, 5> expected{
-            static_cast<std::uint32_t>(count),
-            1,
-            static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
-            static_cast<std::uint32_t>(slot.base_vertex),
-            static_cast<std::uint32_t>(i)};
-        EXPECT_EQ(commands_after[i], expected);
-    }
+    ExpectStagedIndirectCommand(commands_after[0], first_slot, first_tile->index_count(), 0);
+    ExpectStagedIndirectCommand(commands_after[1], second_slot, second_tile->index_count(), 1);
     // The remaining records were initialized by the full upload above. A short
     // upload must preserve every byte after the two newly staged records.
     EXPECT_EQ(std::memcmp(after.data() + 2,
@@ -8458,15 +8477,7 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     driver.UnbindLiveOwnership();
     EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
-    GLint64 restored_record_start = 0, restored_record_size = 0;
-    glGetIntegeri_v(
-        GL_SHADER_STORAGE_BUFFER_BINDING, kFarDrawRecordBinding, &restored_record_buffer);
-    glGetInteger64i_v(
-        GL_SHADER_STORAGE_BUFFER_START, kFarDrawRecordBinding, &restored_record_start);
-    glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, kFarDrawRecordBinding, &restored_record_size);
-    EXPECT_EQ(restored_record_buffer, record_buffer);
-    EXPECT_EQ(restored_record_start, probe.alignment());
-    EXPECT_EQ(restored_record_size, sizeof(FarDrawRecord));
+    ExpectRestoredRecordRange(record_buffer, static_cast<GLint64>(probe.alignment()));
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, kFarDrawRecordBinding, 0);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     ASSERT_TRUE(driver.BeginFarDrawRecords());
