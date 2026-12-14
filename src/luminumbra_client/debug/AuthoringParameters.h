@@ -27,6 +27,9 @@ public:
     }
     nlohmann::json Changes() const {
         nlohmann::json result = nlohmann::json::object();
+        const auto to_json = [](const auto& item) -> nlohmann::json {
+            return item;
+        };
         for (const auto& [path, value] : values) {
             if (value == baseline.at(path))
                 continue;
@@ -38,16 +41,12 @@ public:
                     const auto child = parent + "/" + std::to_string(i);
                     if (!values.contains(child))
                         break;
-                    std::visit(
-                        [&](const auto& component) {
-                            result[nlohmann::json::json_pointer(child)] = component;
-                        },
-                        values.at(child));
+                    result[nlohmann::json::json_pointer(child)] =
+                        std::visit(to_json, values.at(child));
                 }
-            } else
-                std::visit(
-                    [&](const auto& item) { result[nlohmann::json::json_pointer(path)] = item; },
-                    value);
+            } else {
+                result[nlohmann::json::json_pointer(path)] = std::visit(to_json, value);
+            }
         }
         return result;
     }

@@ -1562,6 +1562,7 @@ TEST(UiSmokeTest, AuthoredMenuInteractionsNavigateAndInvokeCallbacks) {
     Rml::ElementDocument* world_selection =
         FindDocumentByElementId(ui.GetContext(), "world_selection");
     ASSERT_NE(world_selection, nullptr);
+    EXPECT_FALSE(loaded_world_id.has_value());
     Rml::Element* first_world = FirstWorldListItem(world_selection);
     ASSERT_NE(first_world, nullptr);
     const std::string expected_world_id =
@@ -1569,6 +1570,7 @@ TEST(UiSmokeTest, AuthoredMenuInteractionsNavigateAndInvokeCallbacks) {
     ASSERT_FALSE(expected_world_id.empty());
     ClickAndUpdate(ui, first_world);
     ++navigation_clicks_checked;
+    EXPECT_FALSE(loaded_world_id.has_value());
     EXPECT_EQ(first_world->GetAttribute<Rml::String>("data-selected", ""), "true");
     Rml::Element* load_selected = world_selection->GetElementById("load_selected_btn");
     ASSERT_NE(load_selected, nullptr);

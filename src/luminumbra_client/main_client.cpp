@@ -295,6 +295,31 @@ static void DrainWorldDressing(Luminumbra::JobSystem& jobs,
     worldDressing.reset();
 }
 
+// The host owns the live snapshot separately from photo mode. The authoring
+// panel only supplies the current draft, even when the preview lasts many frames.
+struct AuthoringPreview {
+    PhotoWeatherOverride weather;
+    std::optional<float> time;
+
+    void Apply(Luminumbra::Rendering::RenderPipeline& pipeline,
+               const AuthoringTools::EnvironmentPreview& preview) {
+        if (preview.time_of_day) {
+            time = pipeline.get_time_of_day();
+            pipeline.set_time_of_day(*preview.time_of_day);
+        }
+        const auto mode = CyclePhotoWeather({}, preview.weather_index);
+        if (mode.weather_active)
+            weather.Apply(pipeline, mode.weather, preview.intensity);
+    }
+
+    void Restore(Luminumbra::Rendering::RenderPipeline& pipeline) {
+        weather.Restore(pipeline);
+        if (time)
+            pipeline.set_time_of_day(*time);
+        time.reset();
+    }
+};
+
 struct ClientRuntimeState {
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     std::unique_ptr<Luminumbra::Client::PlayerController> playerController;
@@ -4003,6 +4028,7 @@ int main(int argc, char* argv[]) {
         return Developer::Availability{available, available ? "" : "Requires a current player"};
     };
     AuthoringTools authoring(root_dir, g_systemConfig);
+    AuthoringPreview authoringPreview;
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                            authoring.Models();
                                        }};
@@ -5204,7 +5230,7 @@ int main(int argc, char* argv[]) {
             uiInputRouter, scenario_config.world_visual_sweep() || scenario_config.temporal_audit);
         LUMIN_PROFILE_FRAME_N("Client");
         // Release weather before any frame writer, including menu previews.
-        authoring.Restore(renderPipeline);
+        authoringPreview.Restore(renderPipeline);
         g_app.hud.photoWeather.Restore(renderPipeline);
         if (benchmark_v4 && Luminumbra::Filesystem::capture_content_paths().refused()) {
             LUMINUMBRA_CORE_ERROR("Benchmark content reference escapes inventoried trees");
@@ -6859,7 +6885,7 @@ int main(int argc, char* argv[]) {
                     if (!photo_capture_pinned && !g_app.hud.photoMode.active &&
                         DeveloperUiAllowed(g_app) &&
                         developerConsole.Widgets().Visible("render.environment"))
-                        authoring.Preview(renderPipeline);
+                        authoringPreview.Apply(renderPipeline, authoring.Preview());
                     UpdatePhotoEnvironment(
                         g_app, g_playerController.get(), renderPipeline, photo_capture_pinned);
                     // Time-lapse day drift: the live clock above rewrites time of day every
