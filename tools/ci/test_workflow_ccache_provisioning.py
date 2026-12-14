@@ -17,9 +17,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 LAUNCHER = re.compile(r"COMPILER_LAUNCHER=ccache\b")
 PROVIDES = re.compile(
     r"^\s*- name: Stage ccache$"            # Windows MSVC: verified archive put on GITHUB_PATH
-    r"|\bGet-Command ccache\b"               # guarded: launcher only when ccache resolves
-    r"|^\s*build-essential ccache\b"        # inline Ubuntu apt package list
-    r"|\bmingw-w64-ucrt-x86_64-ccache\b",   # inline MSYS2 UCRT64 package
+    r"|\bGet-Command ccache\b",               # guarded: launcher only when ccache resolves
     re.MULTILINE)
 
 

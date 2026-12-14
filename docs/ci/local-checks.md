@@ -20,7 +20,7 @@ untracked files are included by default. `--no-worktree` and
 
 Outside the sandbox, install GCC/G++, Clang/Clang++, clang-tidy (prefer version
 18), CMake, Ninja, ccache, Git, Python 3.10 or newer, and the Linux development
-packages used by `.github/workflows/ci.yml`: `build-essential`,
+packages in `tools/ci/packages/apt/build.txt`: `build-essential`,
 `extra-cmake-modules`, `libfreetype6-dev`, `libgl1-mesa-dev`, `libglu1-mesa-dev`,
 `libwayland-dev`, `libxkbcommon-dev`, `pkg-config`, `python3-numpy`,
 `python3-pil`, `wayland-protocols`, `xorg-dev`, `xauth`, and `xvfb`.
@@ -67,7 +67,7 @@ removed before Git runs. Top-level source `.git` directories cannot be symlinks.
 Internal metadata links are checked before Git runs; a linked config receives the same
 execution restrictions as an ordinary config.
 
-All 16 generic FetchContent dependencies must be present:
+The `core` profile covers these 16 FetchContent dependencies.
 
 ```text
 entt glm glfw glad nlohmann_json joltphysics freetype soil2
@@ -75,9 +75,13 @@ miniaudio meshoptimizer luau spdlog imgui_src stb
 googletest lz4_upstream
 ```
 
+The default `all` profile also includes DiligentCore, Tracy and
+GameNetworkingSockets. Use the same profile for snapshot, verify and stage.
+The snapshot carries a separate Git object pack for RmlUi, with a digest
+in the resolved lock.
+
 RmlUi is delivered separately by `cmake/rmlui_source.cmake`, using the pinned
-manifest and patch through `tools/ci/rmlui_source.py`. It is absent from the
-generic lock and stage; never supply `FETCHCONTENT_SOURCE_DIR_RMLUI` or a
+manifest and patch through `tools/ci/rmlui_source.py`. Never supply `FETCHCONTENT_SOURCE_DIR_RMLUI` or a
 dependency provider. Each build root needs its own owned source and valid ready
 receipt. A shared FetchContent base directory cannot supply that ownership.
 
@@ -93,8 +97,8 @@ fails explicitly when neither a database entry nor a configured translation
 unit's dependency closure consumes it. Sources included only by unconfigured
 translation units also fail.
 
-After the generic snapshot is verified, the owner runs this additional
-provisioning step **with network access, outside any sandbox**, from this clone:
+Once the snapshot is verified, the owner can provision both build roots
+offline using the cached RmlUi pack.
 
 ```bash
 set -euo pipefail
@@ -103,7 +107,7 @@ nice -n 10 python3 -I -B tools/ci/offline_deps.py prepare \
   --root "$PWD" --cache "$LUMINUMBRA_DEPS_CACHE"
 for build_root in scratch/local-gcc scratch/local-tidy; do
   nice -n 10 python3 -I -B tools/ci/rmlui_source.py init --root "$build_root"
-  nice -n 10 python3 -I -B tools/ci/rmlui_source.py download --root "$build_root"
+  nice -n 10 python3 -I -B tools/ci/rmlui_source.py download --root "$build_root" --pack "$LUMINUMBRA_DEPS_CACHE/rmlui.pack"
   nice -n 10 python3 -I -B tools/ci/rmlui_source.py verify --root "$build_root"
 done
 ```
@@ -437,9 +441,9 @@ compile and both tidy plans. Native database generation remains CI qualification
 Configuration generates engine/stb headers; the only build target is `glad`
 for its generated headers. It does not link engine/test targets or run CTest.
 
-The two configurations restore an exact `fast-deps-v1` source snapshot keyed by
-the vendor declarations, dependency lock template, verifier and Jolt overlay
-inputs. There is no prefix fallback. A miss fetches the 17 generic dependencies
+The two configurations restore an exact `sources-v1-Linux-core` snapshot keyed by
+the vendor declarations, dependency lock template, RmlUi manifest, verifier and
+Jolt overlay inputs. A miss fetches the 16 core dependencies and RmlUi pack
 once with `offline_deps.py snapshot`; the committed lock remains unchanged.
 The resolved lock travels with the cache. Each `stage --build-local` verifies
 declarations, resolved Git revisions, submodules and SHA-256 source digests,
@@ -448,8 +452,8 @@ tree, generated headers, Git administration for staged sources or compiler
 objects are restored. FetchContent builds remain local to each build root.
 `GLAD_REPRODUCIBLE=ON` uses the verified bundled registry and platform header
 instead of downloading `gl.xml`. RmlUi retains its fresh owned delivery and
-complete manifest/patch verification in each build root; it is excluded from
-this generic source cache. Fully disconnected mode is not enabled by this stage.
+complete manifest and patch verification in each build root using the staged
+pack. Fully disconnected mode is not enabled by this stage.
 
 Only main/devel pushes save the verified snapshot, before configure can modify
 any sources. The uncompressed bundle, including Git metadata and resolved lock,

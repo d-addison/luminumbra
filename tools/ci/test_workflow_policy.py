@@ -162,6 +162,122 @@ class WorkflowShellTests(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         self.assertIn("require a working jq executable", result.stderr)
 
+    def test_external_fetches_use_cached_dependencies(self):
+        violations = []
+        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            for name, job in jobs(path.read_text(encoding="utf-8")).items():
+                for reason in external_fetches(job):
+                    violations.append(f"{path.name}/{name} {reason}")
+        self.assertFalse(violations, "\n".join(violations))
+
+    def test_dependency_actions_pin_cache_operations(self):
+        for name in ("packages", "sources"):
+            action = (ROOT / "tools/ci" / name / "action.yml").read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"uses: (.+)$", action, re.M), [
+                f"actions/cache/{operation}@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0"
+                for operation in ("restore", "save")])
+            self.assertFalse(external_fetches(action))
+
+    def test_pacman_key_tracks_the_pinned_base_and_only_the_helper_installs(self):
+        import package_cache
+        for file, family in (("windows-build", "ucrt64"), ("ucrt-attribution", "attribution")):
+            workflow = (ROOT / f".github/workflows/{file}.yml").read_text(encoding="utf-8")
+            self.assertIn("uses: msys2/setup-msys2@" + package_cache.MSYS2_ACTION, workflow)
+            self.assertIn("msys-root: ${{ steps.msys.outputs.msys2-location }}", workflow)
+            self.assertLess(workflow.index("uses: msys2/setup-msys2@"), workflow.index(f"list: pacman/{family}.txt"))
+            if family == "attribution":
+                self.assertLess(workflow.index("uses: ./tools/ci/sources"),
+                                workflow.index("bash tools/ci/ucrt_attribution.sh --cached"))
+        fixture = "      - uses: msys2/setup-msys2@pin\n        with:\n          update: false\n"
+        self.assertFalse(external_fetches(fixture))
+        self.assertTrue(external_fetches(fixture.replace("false", "true")))
+        self.assertTrue(external_fetches(fixture + "          install: git\n"))
+
+    def test_package_cache_keys_and_lists_are_bound(self):
+        import package_cache
+        action = (ROOT / "tools/ci/packages/action.yml").read_text(encoding="utf-8")
+
+        def check(text):
+            self.assertNotIn("restore-keys:", text)
+            self.assertEqual(re.findall(r"^        key: (.+)$", text, re.M), ["${{ steps.plan.outputs.key }}"] * 2)
+            self.assertEqual(re.findall(r"^        path: (.+)$", text, re.M), ["${{ steps.plan.outputs.path }}"] * 2)
+            self.assertEqual(text.count("PACKAGES: ${{ inputs.list }}"), 2)
+            self.assertIn('plan "$PACKAGES"', text)
+            self.assertIn('install "$PACKAGES" --cache "$CACHE_PATH" --key "$CACHE_KEY" --hit "$HIT"', text)
+            self.assertIn("CACHE_KEY: ${{ steps.plan.outputs.key }}", text)
+            self.assertIn("CACHE_PATH: ${{ steps.plan.outputs.path }}", text)
+            self.assertIn("HIT: ${{ steps.restore.outputs.cache-hit }}", text)
+            self.assertIn("if: success() && steps.restore.outputs.cache-hit != 'true'", text)
+            self.assertNotIn("continue-on-error:", text)
+
+        check(action)
+        for token in ("key: ${{ steps.plan.outputs.key }}", 'plan "$PACKAGES"', 'install "$PACKAGES"',
+                      "HIT: ${{ steps.restore.outputs.cache-hit }}", "PACKAGES: ${{ inputs.list }}"):
+            with self.subTest(token=token), self.assertRaises(AssertionError):
+                check(action.replace(token, "unrelated", 1))
+        lists = set()
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            for job in jobs(workflow.read_text(encoding="utf-8")).values():
+                for step in re.split(r"(?=^      - )", job, flags=re.M)[1:]:
+                    if not re.search(r"uses: \./(?:head/)?tools/ci/packages$", step, re.M):
+                        continue
+                    self.assertIsNone(value(step, "continue-on-error", 8))
+                    name = value(step, "list", 10)
+                    self.assertRegex(name, r"^(?:apt|pip|pacman)/[a-z0-9-]+\.txt$")
+                    self.assertNotRegex(step, r"(?m)^          (?:key|path|restore-keys):")
+                    path = package_cache.LISTS / name
+                    lists.add(path)
+                    self.assertTrue(path.is_file(), name)
+                    if name.startswith("apt/"):
+                        bound = 5 if path.stem in {"docs", "format", "python"} else 10
+                        limit = value(step, "timeout-minutes", 8) or value(job, "timeout-minutes", 4)
+                        self.assertGreaterEqual(min(map(int, re.findall(r"\b[0-9]+\b", limit))), bound * 2 + 1)
+        self.assertEqual(lists, set(package_cache.LISTS.glob("*/*.txt")))
+        for path in lists:
+            if path.parent.name == "pip":
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    self.assertRegex(line, r"^[\w.-]+==[\d.]+(?: --hash=sha256:[a-f0-9]{64})+$")
+            else:
+                self.assertTrue(package_cache.package_names(path))
+        sbom = package_cache.LISTS / "pip/requirements-sbom.txt"
+        self.assertCountEqual([line.split()[0] for line in sbom.read_text(encoding="utf-8").splitlines()],
+                              [line for line in (ROOT / "tools/release/requirements-sbom.txt").read_text(
+                                  encoding="utf-8").splitlines() if "==" in line])
+
+    def test_engine_configures_consume_the_staged_sources(self):
+        action = (ROOT / "tools/ci/sources/action.yml").read_text(encoding="utf-8")
+        self.assertNotIn("restore-keys:", action)
+        self.assertIn("steps.sources.outputs.cache-primary-key", action)
+        self.assertIn('stage --build-local "${args[@]}"', action)
+        self.assertIn('if [[ "$HIT" != true ]]', action)
+        self.assertIn("${{ inputs.profile }}", action)
+        self.assertIn("tools/ci/deps-lock.json", action)
+        self.assertIn("bytes > 500000000", action)
+        self.assertIn("steps.stage.outputs.oversize != 'true'", action)
+        self.assertIn("steps.sources.outputs.cache-hit != 'true'", action)
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            for name, job in jobs(workflow.read_text(encoding="utf-8")).items():
+                for match in re.finditer(r"(?<![\w.])cmake (?:--preset |-S (?:\.|base|head) ).*", job):
+                    with self.subTest(workflow=workflow.name, job=name, command=match[0]):
+                        prefix = next((p + "/" for p in ("base", "head") if f"-S {p} " in match[0]), "")
+                        before = job[:match.start()]
+                        self.assertIn("-C " + prefix + "scratch/offline-init.cmake", match[0])
+                        self.assertIn("tools/ci/sources", before)
+                        if prefix:
+                            self.assertIn("checkout: " + prefix, before)
+                        elif name in ("gns-compile-probe", "diligent-rhi"):
+                            self.assertIn("profile: " + name.split("-")[0], before)
+
+    def test_direct_package_fetch_detector(self):
+        for command in ("sudo /usr/bin/apt-get -qq update", "apt install jq", "python3 -I -m pip install x",
+                        "pip3 --quiet download foo", "pacman --noconfirm -Syu", "pacman --sync jq",
+                        "pacman -U https://example.invalid/package",
+                        "git -c foo=bar clone repo", "echo hello && curl -fL URL", "wget URL",
+                        "python -m pip \\\n install x", "curl.exe URL"):
+            with self.subTest(command=command):
+                self.assertTrue(external_fetches("      - run: |\n" + textwrap.indent(command, "          ")))
+        self.assertFalse(external_fetches("      - run: pacman -Q\n      - run: |\n          # apt-get update\n"))
+
     def test_all_apt_calls_have_fetch_and_outer_deadlines(self):
         for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             with self.subTest(workflow=workflow.name):
@@ -848,6 +964,25 @@ def workflow_run_scripts(workflow):
             yield " ".join(body.splitlines()) if scalar.startswith(">") else body
         else:
             yield scalar[1:-1] if scalar.startswith(("'", '"')) else scalar
+
+
+def external_fetches(job):
+    """Inspect commands including unnamed steps, absolute paths and shell continuations."""
+    result = []
+    command = re.compile(
+        r"(?<![\w.-])(?:apt(?:-get)?\b|(?:curl|wget)(?:\.exe)?\b|"
+        r"pip(?:3(?:\.\d+)?)?(?:\.exe)?\b[^;&|\n]*\b(?:install|download|wheel)\b|"
+        r"pacman(?:\.exe)?\b[^;&|\n]*\s(?:-\w*[SU]\w*|--sync|--upgrade)\b|"
+        r"git(?:\.exe)?\b[^;&|\n]*\bclone\b)", re.I)
+    for script in workflow_run_scripts(job):
+        for line in re.sub(r"[\\`]\r?\n", " ", script).splitlines():
+            if not line.lstrip().startswith("#") and command.search(line):
+                result.append(line.strip())
+    for step in re.split(r"(?=^      - )", job, flags=re.MULTILINE)[1:]:
+        if "uses: msys2/setup-msys2@" in step and (
+                value(step, "update", 10) != "false" or re.search(r"^          (install|pacboy):", step, re.M)):
+            result.append("setup-msys2 performs live package installation")
+    return result
 
 
 def apt_command_violations(workflow):
@@ -5812,10 +5947,8 @@ class WorkflowTestingConfigurePolicyTests(unittest.TestCase):
                 if configure.search(block) is None or "-DBUILD_TESTING=OFF" in block:
                     continue
                 checked.append(f"{path.name}:{name}")
-                # Inline installs and package lists both count until every workflow uses lists.
-                lower = block.lower() + "\n" + "\n".join(
-                    (ROOT / "tools/ci/packages" / item).read_text(encoding="utf-8").lower()
-                    for item in re.findall(r"^          list: (\S+)$", block, re.M))
+                lower = "\n".join((ROOT / "tools/ci/packages" / item).read_text(encoding="utf-8").lower()
+                                  for item in re.findall(r"^          list: (\S+)$", block, re.M))
                 with self.subTest(job=checked[-1]):
                     self.assertIn("numpy", lower, "configure with BUILD_TESTING on needs NumPy, or pass -DBUILD_TESTING=OFF")
                     self.assertRegex(lower, r"pillow|python3-pil\b",
