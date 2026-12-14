@@ -22,37 +22,55 @@ runner snapshots traversal text before launch or inspection. Actual benchmark wo
 must match the fixture, and profile, dimensions, warmup and frame counts are checked.
 The complete matrix and its digest accompany the evidence index.
 
-Only the existing default surface traversal has native preset/content identity
-pins. Settled poses and the mountains/cave-dense native identities and traversals
-remain unavailable. The existing edit traversal records dig/fill actions; it does
-not prove a committed authority snapshot and all-tier bake. Until issue #132
-supplies that evidence contract, every edited cell remains incomplete. Bake-generation
-changes alone cannot qualify it. Missing inputs or dependencies produce incomplete
-cells; malformed, escaping or identity-mismatched inputs are refused. No missing
-measurement is represented by a measured zero.
+The v2 matrix requires a boolean `content_identity_placeholder` for every
+world. A verified terrain hash can be any canonical unsigned 64-bit decimal
+string, including `"0"` or `"1"`. A placeholder requires a `blocked_by` reason.
+Mountains and cave-dense have pinned poses and scripts but still use placeholder
+hashes. Verify each native hash, update the matrix, traversal header and digest
+together, and clear the marker and corresponding block before measuring those
+worlds. Only the default world is ready today. The existing edit traversal
+records dig/fill actions without proving a committed authority snapshot and
+all-tier bake. Until issue #132 supplies that evidence contract, every edited
+cell remains incomplete. Bake-generation changes alone cannot qualify it.
+Missing inputs or dependencies produce incomplete cells. The runner refuses
+malformed inputs, paths that escape the root and identity mismatches. Missing
+measurements never appear as measured zeros.
 
-## Running the harness
+## Running the harness {#running-the-harness}
 
-Run the planner/report mode without launching any client:
+Set `EVIDENCE` to a directory outside the checkout. Run the planner without
+launching a client.
 
 ```sh
-python3 -I -B tools/perf/run_far_budget.py --out-dir /evidence/far-plan
+python3 -B -I tools/perf/run_far_budget.py --out-dir "$EVIDENCE/far-plan"
 ```
 
-Use a new directory outside the source checkout. Existing directories are refused.
+Each invocation requires a new output directory.
 The command writes `review.md`, then `index.json` as the final publication marker.
 An incomplete evidence index, including invalid source cells, returns exit 3.
 Invalid invocation, matrix or fixture input and publication failures return exit 2;
 a completely measured passing matrix returns exit 0. Because dependencies
 remain unavailable, the committed matrix currently produces incomplete results.
 
-On the qualification host, the same tool can capture ready cells:
+On the qualification host, use separate output directories for calibration
+and production. Set `CLIENT` and `RUNTIME` to the executable and runtime root.
 
 ```sh
-python3 -I -B tools/perf/run_far_budget.py \
-  --client /runtime/luminumbra_client --runtime-root /runtime \
-  --build-manifest /evidence/performance-build.json --out-dir /evidence/far-capture
+python3 -B -I tools/perf/run_far_budget.py --calibration \
+  --client "$CLIENT" --runtime-root "$RUNTIME" \
+  --build-manifest "$EVIDENCE/performance-build.json" --out-dir "$EVIDENCE/far-calibration"
+
+python3 -B -I tools/perf/run_far_budget.py \
+  --client "$CLIENT" --runtime-root "$RUNTIME" \
+  --build-manifest "$EVIDENCE/performance-build.json" --out-dir "$EVIDENCE/far-production"
 ```
+
+Calibration requests session authority with `--far-ladder-diagnostics` and
+declares `"cli:--far-ladder-diagnostics":"true"`. Production omits both.
+The v2 evidence index and each cell carry `run_kind` set to `calibration`
+or `production`. Only production evidence can enter the acceptance receipt
+or serve as its approved baseline. A complete calibration measures the
+diagnostic path only. See the [binding requirements](@ref far-budget-calibration-and-production).
 
 The runner reuses render process custody, isolated settings, sanitized environment,
 explicit configuration override declarations, executable/build/configuration hashes,
@@ -61,11 +79,15 @@ pinned fixture documents must match before any capture starts. Blocked cells nev
 launch. Capture files, retained copies and receipts use the `cells/<cell-id>.json`,
 `cells/<cell-id>.artifact.json` and `cells/<cell-id>.process.json` names.
 
-Inspect that directory later, without launching anything:
+To inspect retained files without launching anything, select the same mode
+as the original run. The reader checks the recorded command and exact active
+and declared override maps against that mode.
 
 ```sh
-python3 -I -B tools/perf/run_far_budget.py \
-  --evidence-root /evidence/far-capture --out-dir /evidence/far-review
+python3 -B -I tools/perf/run_far_budget.py --calibration \
+  --evidence-root "$EVIDENCE/far-calibration" --out-dir "$EVIDENCE/calibration-review"
+python3 -B -I tools/perf/run_far_budget.py \
+  --evidence-root "$EVIDENCE/far-production" --out-dir "$EVIDENCE/production-review"
 ```
 
 Source paths in the index are relative to its recorded evidence root. Keep original

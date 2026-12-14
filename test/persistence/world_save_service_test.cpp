@@ -4872,6 +4872,9 @@ WorldPlantSnapshot(bool persistent, PlantAdmissionCase admission = PlantAdmissio
     return luminumbra::foliage::BuildPlantEntitySnapshot(plants, persistent);
 }
 
+// Keep the eviction control away from spawn weather and water owners.
+constexpr Luminumbra::world::RegionKey kIdlePlantControl{100, 100};
+
 void WriteIndexedPlants(const std::filesystem::path& directory,
                         const Luminumbra::Ecs::EntityRegistrySnapshot& plants,
                         PlantAdmissionCase admission,
@@ -4884,7 +4887,7 @@ void WriteIndexedPlants(const std::filesystem::path& directory,
     if (admission != PlantAdmissionCase::Orphan) {
         if (idle_regions) {
             ledger.activate_owned({0, -1}, clock);
-            ledger.activate_owned({1, 0}, clock);
+            ledger.activate_owned(kIdlePlantControl, clock);
         } else {
             ledger.mark_edited({0, -1}, clock);
         }
@@ -5078,7 +5081,7 @@ TEST_F(PersistentPlantSessionTest, LegacyRostersStillAppendAndMissingRosterPrese
 TEST_F(PersistentPlantSessionTest, IdlePlantOnlyOwnerSurvivesSchedulingAndRoundTrips) {
     namespace C = Luminumbra::Components;
     using namespace Luminumbra::world;
-    const RegionKey owner{0, -1}, unowned{1, 0};
+    const RegionKey owner{0, -1}, unowned = kIdlePlantControl;
     const auto input = root.path() / "idle";
     ASSERT_NO_FATAL_FAILURE(WriteIndexedPlants(input,
                                                WorldPlantSnapshot(true),

@@ -2410,7 +2410,7 @@ TEST(UiSmokeTest, SaveAndListUserPresetsAreFunctional) {
     struct Saved {
         std::string name;
         std::string base;
-        std::size_t count = 0;
+        std::vector<Luminumbra::Client::WorldGenParam> params;
     };
     std::optional<Saved> saved;
     ui.SetWorldPresetSaver([&](const std::string& name,
@@ -2418,7 +2418,7 @@ TEST(UiSmokeTest, SaveAndListUserPresetsAreFunctional) {
                                const std::vector<Luminumbra::Client::WorldGenParam>& p,
                                bool overwrite_confirmed) -> std::string {
         EXPECT_FALSE(overwrite_confirmed);
-        saved = Saved{name, base, p.size()};
+        saved = Saved{name, base, p};
         return "user_test_type";
     });
     ui.SetWorldPresetList([&]() -> std::vector<std::pair<std::string, std::string>> {
@@ -2438,6 +2438,16 @@ TEST(UiSmokeTest, SaveAndListUserPresetsAreFunctional) {
     EXPECT_EQ(user_chip->GetAttribute<Rml::String>("data-preset", ""), "user_my_canyon");
 
     // Save the current config under a name -> the saver receives name + base + the param set.
+    Rml::ElementList controls;
+    wc->GetElementsByClassName(controls, "worldgen-param");
+    ASSERT_GT(controls.size(), 20u);
+    for (auto* element : controls) {
+        if (element->GetAttribute<Rml::String>("data-path", "") == "terrain.base_amplitude") {
+            auto* slider = dynamic_cast<Rml::ElementFormControl*>(element);
+            ASSERT_NE(slider, nullptr);
+            slider->SetValue("123");
+        }
+    }
     SetControlValue(wc, "save_preset_name", "Test Type");
     ClickAndUpdate(ui, wc->GetElementById("save_preset_btn"));
     ASSERT_TRUE(saved.has_value());
@@ -2445,7 +2455,11 @@ TEST(UiSmokeTest, SaveAndListUserPresetsAreFunctional) {
         return;
     EXPECT_EQ(saved->name, "Test Type");
     EXPECT_EQ(saved->base, "default");
-    EXPECT_GT(saved->count, 20u) << "the full customize param set must be handed to the saver";
+    ASSERT_EQ(saved->params.size(), 7u);
+    for (std::size_t i = 0; i < 6u; ++i)
+        EXPECT_EQ(saved->params[i].type, "knob");
+    EXPECT_EQ(saved->params.back().path, "terrain.base_amplitude");
+    EXPECT_FLOAT_EQ(std::stof(saved->params.back().value), 123.f);
 
     // Selecting the injected user chip drives the hidden world_type to its id.
     ClickAndUpdate(ui, row->GetChild(0));
@@ -3450,8 +3464,38 @@ TEST(WorldgenOverrideTest, KnobsRejectInvalidNumbersAndRetainFiniteClamping) {
     }
 }
 
+TEST(WorldgenOverrideTest, ReopeningStoredKnobsDoesNotCompoundTheirEffects) {
+    using namespace Luminumbra::Client;
+    const auto base =
+        nlohmann::json::parse(ReadTextFile(SourceRoot() / "worlds/atlas/presets/default.json"));
+    const std::vector<WorldGenParam> knobs{{"knob.mountainousness", "0.75", "knob"}};
+    const auto first =
+        BuildKnobResolvedPreset(base, {knobs.front(), {"terrain.octaves", "7", "int"}});
+    const auto again = BuildKnobResolvedPreset(first.json, knobs);
+    EXPECT_EQ(first.json, again.json);
+    const auto moved =
+        BuildKnobResolvedPreset(first.json, {{"knob.mountainousness", "0.9", "knob"}});
+    const auto direct = BuildKnobResolvedPreset(
+        base, {{"knob.mountainousness", "0.9", "knob"}, {"terrain.octaves", "7", "int"}});
+    EXPECT_EQ(moved.json, direct.json);
+    const auto cleared = BuildKnobResolvedPreset(first.json, {{"terrain.octaves", "6", "int"}});
+    EXPECT_EQ(cleared.json, BuildKnobResolvedPreset(base, knobs).json);
+}
+
+TEST(WorldgenOverrideTest, InvalidToggleDoesNotSilentlyDisableFeatures) {
+    const nlohmann::json base = {{"schema_rev", 9},
+                                 {"generation_params",
+                                  {{"terrain", {{"surface_sampling_revision", 3}}},
+                                   {"features", {{"caves_enabled", true}}}}}};
+    const auto result = Luminumbra::Client::BuildCustomPreset(
+        base,
+        {{"features.caves_enabled", "invalid", "bool"}, {"biomes.enabled", "invalid", "bool"}});
+    EXPECT_EQ(result.skipped, 2);
+    EXPECT_FALSE(result.changed);
+}
+
 TEST(WorldgenOverrideTest, CustomizationKeepsExplicitSamplingAndItsSchemaGate) {
-    for (const int revision : {1, 2}) {
+    for (const int revision : {1, 2, 3}) {
         const nlohmann::json base = {{"schema_rev", 7},
                                      {"generation_params",
                                       {{"terrain", {{"surface_sampling_revision", revision}}},
@@ -3459,7 +3503,7 @@ TEST(WorldgenOverrideTest, CustomizationKeepsExplicitSamplingAndItsSchemaGate) {
         const auto custom = Luminumbra::Client::BuildCustomPreset(base, {});
         const auto knobs = Luminumbra::Client::BuildKnobResolvedPreset(base, {});
         for (const auto* preset : {&custom.json, &knobs.json}) {
-            EXPECT_EQ(preset->at("schema_rev"), revision == 1 ? 7 : 8);
+            EXPECT_EQ(preset->at("schema_rev"), revision + 6);
             EXPECT_EQ(preset->at("generation_params").at("terrain").at("surface_sampling_revision"),
                       revision);
         }
@@ -3603,6 +3647,12 @@ TEST(UiSmokeTest, SemanticKnobsSeedDriveCallbackAndPreview) {
     }
     EXPECT_TRUE(found_mtn) << "the moved knob must reach the create callback as knob.<id>";
     EXPECT_TRUE(found_wet) << "the seeded knob must travel too";
+    EXPECT_EQ(created_params->size(), 6u) << "Untouched sliders must not cancel knob responses";
+    const auto base =
+        nlohmann::json::parse(ReadTextFile(SourceRoot() / "worlds/atlas/presets/default.json"));
+    const auto resolved = Luminumbra::Client::BuildKnobResolvedPreset(base, *created_params);
+    EXPECT_EQ(resolved.override_count, 0);
+    EXPECT_GT(resolved.json["generation_params"]["terrain"]["base_amplitude"].get<float>(), 34.f);
 
     // The knob is also exposed in the live-preview state, so the host rebuilds the
     // diorama when it moves (this is what regenerates the preview).
