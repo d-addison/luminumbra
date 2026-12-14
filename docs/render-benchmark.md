@@ -271,9 +271,16 @@ precedes rendering. The four-arm flat-lands sweep remains unchanged.
 | `far_flat_records` | With `far_uniform_draws` off, restore the dependent fragment SSBO lookup. Uniform submission is a negative control. |
 | `far_pool_split` | Restore 64 MiB vertex and 32 MiB index storage. The new split is 40 and 56 MiB within the same 96 MiB store. Custom capacities and tier admission stay independent. |
 | `ladder_sky_skip` | Shade the full lighting quad when the ladder is active. |
+| `ssao_fast_filter` | Restore the full horizon math and original bilateral and box filters. |
 
 Far draw results track submitted indirect commands and indices. The draw
 path can consume a conservative visibility proof when the frame supplies one.
+
+The benchmark report supports six optional far render fields as a group.
+The group contains `cpu_far_session_ms`, `cpu_far_wait_ms`, `cpu_far_pump_ms`,
+`cpu_far_submit_ms`, `far_mdi_commands` and `far_mdi_indices`. The contract
+checks complete per-frame rows and their measured means when the group is
+present. The report can serialize the group before the live timing is wired.
 
 ### Ladder submission and pass checks
 
@@ -294,6 +301,12 @@ Lighting tests against the separate D32F depth copy when the sky composite
 will replace the clear background. Every positive reversed depth, including
 distant ladder geometry, still uses the original depth for reconstruction.
 Studio and contribution diagnostics remain excluded.
+
+Quality 3 already runs half-resolution GTAO. Out-of-radius samples have zero
+horizon influence. The bilateral pass reuses its validated center with unit
+weight. The full-resolution blur uses nine gathers to sum the same 25 nearest
+texels in the original order. The headless test compares R16F on both depth
+paths across qualities 0–3.
 
 ### Offline ladder comparison
 

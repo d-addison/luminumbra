@@ -16,8 +16,10 @@
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/FarWorldReplayGl.h"
+#include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_client/rendering/GBufferInstanceData.h"
 #include "luminumbra_client/rendering/Mesh.h"
+#include "luminumbra_client/rendering/PerfLeverProbe.h"
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/RenderPipeline.h"
 #include "luminumbra_client/rendering/RenderResourceRegistry.h"
@@ -2916,6 +2918,88 @@ TEST(PassContext, FoliageActualDrawFeedbackSurvivesReloadAndPreservesFrameIdenti
     pass.reset_shader();
     glDeleteFramebuffers(1, &target.fbo);
     glDeleteTextures(1, &target.tex);
+}
+
+TEST(PassContext, SsaoFastFilterPreservesDepthEdgesAndBoxBlur) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry resources;
+    SsaoPass pass;
+    pass.init_shaders(LUMINUMBRA_SOURCE_ROOT);
+    constexpr int w = 31, h = 17;
+    pass.init_ssao(resources, w, h);
+    ASSERT_TRUE(pass.ssao().gtaoShader && pass.ssao().upsampleShader && pass.ssao().blurShader);
+    GLuint quad = 0, buffer = 0;
+    constexpr std::array<float, 20> vertices{-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
+                                             -1, 1,  0, 0, 1, 1, 1,  0, 1, 1};
+    glGenVertexArrays(1, &quad);
+    glGenBuffers(1, &buffer);
+    glBindVertexArray(quad);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1,
+                          2,
+                          GL_FLOAT,
+                          GL_FALSE,
+                          5 * sizeof(float),
+                          reinterpret_cast<const void*>(3 * sizeof(float)));
+    std::vector<float> positions(w * h * 4), depths(w * h * 4);
+    for (std::size_t i = 0; i < w * h; ++i) {
+        positions[4 * i] = static_cast<float>(i % w) * .03f;
+        positions[4 * i + 1] = static_cast<float>(i / w) * .03f;
+        positions[4 * i + 2] = i % w < 15 ? -1.f : -1.4f;
+        depths[4 * i] = i % w < 3 ? 0.f : .1f;
+    }
+    Camera camera;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = w;
+    ctx.screen_height = h;
+    ctx.screen_quad_vao = quad;
+    ctx.gbuffer_position = TextureHandle{MakeFloatTexture(w, h, positions)};
+    ctx.gbuffer_depth = TextureHandle{MakeFloatTexture(w, h, depths)};
+    ctx.gbuffer_normal = TextureHandle{MakeFloatTexture(1, 1, {.5f, .5f, 0, 0})};
+    ctx.gbuffer_projection = camera.GetProjectionMatrix(w, h);
+    ctx.gbuffer_inverse_projection = glm::inverse(ctx.gbuffer_projection);
+    glViewport(0, 0, w, h);
+    glDisable(GL_DEPTH_TEST);
+    const auto draw = [&]() {
+        pass.execute_ssao(ctx);
+        pass.execute_blur(ctx);
+        std::array<float, w * h> image{};
+        glGetTextureImage(pass.ssao().ssaoColorBufferBlur,
+                          0,
+                          GL_RED,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(image)),
+                          image.data());
+        return image;
+    };
+    for (bool ladder : {false, true}) {
+        ctx.far_world_ladder = ladder;
+        for (int q = 0; q <= 3; ++q) {
+            ctx.ssao_quality = q;
+            const auto fast = draw();
+            const auto off = PerfLeverSwitches::Parse("ssao_fast_filter");
+            const PerfLeverProbe::Queries ids{};
+            PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+            EXPECT_EQ(fast, draw()) << q;
+            if (q == 3) {
+                EXPECT_NE(*std::min_element(fast.begin(), fast.end()),
+                          *std::max_element(fast.begin(), fast.end()));
+            }
+        }
+    }
+    for (GLuint texture : {ctx.gbuffer_position.id, ctx.gbuffer_normal.id, ctx.gbuffer_depth.id})
+        glDeleteTextures(1, &texture);
+    pass.destroy_ssao(resources);
+    glDeleteBuffers(1, &buffer);
+    glDeleteVertexArrays(1, &quad);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(PassContext, SsaoReinitializationKeepsExactlyTheOriginalKernelAndNoise) {
