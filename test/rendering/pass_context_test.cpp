@@ -85,6 +85,13 @@ using Luminumbra::Rendering::RenderContext;
 using Luminumbra::Rendering::ScentFieldRenderMirror;
 using Luminumbra::Rendering::TextureHandle;
 
+struct PresentationClockGuard {
+    Luminumbra::Client::PresentationClock saved = Luminumbra::Client::presentation_clock();
+    ~PresentationClockGuard() {
+        Luminumbra::Client::presentation_clock() = saved;
+    }
+};
+
 class HiddenGlContext {
 public:
     HiddenGlContext() {
@@ -3195,12 +3202,7 @@ TEST(PassContext, CloudScrollIsDownwindAndContinuousAcrossWindChanges) {
     }
     using namespace Luminumbra;
     using namespace Luminumbra::Rendering;
-    struct ClockGuard {
-        Client::PresentationClock saved = Client::presentation_clock();
-        ~ClockGuard() {
-            Client::presentation_clock() = saved;
-        }
-    } clock_guard;
+    PresentationClockGuard clock_guard;
     Client::presentation_clock().use_wall_clock();
     ScopedEnv pinned_scale("LUMIN_RENDER_SCALE", "1.0");
     RenderPipeline pipeline;
@@ -4315,6 +4317,82 @@ private:
     }
     PFNGLCREATEPROGRAMPROC create_program = glad_glCreateProgram;
 };
+
+TEST(PassContext, NoProgramCreationOnFirstActiveFrameAfterLoading) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+
+    // Match the benchmark clock so the sky publishes on the frame under test.
+    PresentationClockGuard clock_guard;
+    Client::presentation_clock().set_capture_tick(0, 30);
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    pipeline.set_volumetric_quality(1);
+    pipeline.set_sky_lut_gpu_enabled(false);
+    ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+    pipeline.set_far_lod_enabled(false);
+    pipeline.set_taau_enabled(false);
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    entt::registry registry;
+    Camera camera({0, 0, 2}, {0, 1, 0}, -90, 0);
+    LightningRenderState lightning;
+    lightning.active = true;
+    lightning.pulse_intensity = 1.0f;
+    lightning.flashes.entries[0] = {glm::vec2(0), 1.0f, true};
+    lightning.flashes.count = 1;
+    pipeline.set_lightning_state(lightning);
+    pipeline.set_glass_panes({GlassPaneItem{}});
+    pipeline.set_auto_exposure_metered(true);
+
+    // Direct entry and the menu can render before the staged world-entry hook.
+    // Drive the actual passes, with an independent count at the GL boundary.
+    ProgramCreations creations;
+    const auto render = [&] {
+        pipeline.render_frame(registry, world, camera, 0.0f);
+        EXPECT_TRUE(ShaderRosterTestPeer::glass(pipeline).has_targets());
+        EXPECT_TRUE(ShaderRosterTestPeer::lighting(pipeline).lightning_overlay_shader());
+        EXPECT_TRUE(pipeline.auto_exposure_metered());
+        EXPECT_EQ(pipeline.volumetric_quality(), 1);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    render();
+    EXPECT_EQ(creations.count, 0);
+
+    // Enable the GPU sky after startup and release both glass programs.
+    // Staged loading should build exactly those five, even on a quiet sky.
+    auto& glass = ShaderRosterTestPeer::glass(pipeline);
+    glass.destroy();
+    pipeline.set_sky_lut_gpu_enabled(true);
+    creations.count = 0;
+    pipeline.prewarm_lazy_programs();
+    EXPECT_EQ(creations.count, 5);
+    EXPECT_FALSE(glass.has_targets());
+    pipeline.prewarm_lazy_programs();
+    EXPECT_EQ(creations.count, 5);
+    const auto sun = pipeline.sky_lut().sky_view_sun_dir();
+    pipeline.set_time_of_day_hold(true);
+    pipeline.set_time_of_day(0.1f);
+    render();
+    EXPECT_NE(sun, pipeline.sky_lut().sky_view_sun_dir());
+    EXPECT_EQ(creations.count, 5);
+    EXPECT_EQ(pipeline.mid_frame_program_creations(), 0u);
+
+    // Positive control for the diagnostic. Deliberately omit the loading
+    // hook after destruction and check that only the two lazy loads count.
+    glass.destroy();
+    creations.count = 0;
+    render();
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_EQ(pipeline.mid_frame_program_creations(), 2u);
+    render();
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_EQ(pipeline.mid_frame_program_creations(), 2u);
+    pipeline.shutdown();
+}
 
 struct LuminancePrewarmScene {
     Luminumbra::Rendering::RenderResourceRegistry registry;

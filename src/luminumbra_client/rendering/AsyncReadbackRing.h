@@ -88,6 +88,17 @@ public:
     // receives the opaque tag submitted with that exact payload.
     bool consume(const void** out_ptr, std::size_t* out_bytes, std::uint64_t* out_tag = nullptr);
 
+    // Observe the most recently consumed payload without polling, waiting or
+    // advancing the ring. A stale result or a timed-out submission cannot match.
+    bool consumed(std::uint64_t tag, std::size_t bytes) const {
+        for (const auto& slot : m_slots) {
+            if (slot.completed && slot.seq == m_last_consumed_seq && slot.user_tag == tag &&
+                slot.payload_bytes == bytes)
+                return true;
+        }
+        return false;
+    }
+
     int depth() const {
         return m_num_slots;
     }

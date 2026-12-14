@@ -243,6 +243,9 @@ public:
 
     bool enabled() const;
     bool complete() const;
+    void set_gl_renderer(const nlohmann::json& renderer) {
+        m_gl_renderer = renderer;
+    }
 
     void record_frame(float delta_time,
                       const Luminumbra::Rendering::RenderPipeline& render_pipeline);
@@ -259,6 +262,7 @@ private:
 
     bool m_enabled = false;
     int m_target_frames = 300;
+    nlohmann::json m_gl_renderer;
     std::filesystem::path m_output_dir;
     std::chrono::steady_clock::time_point m_started_at{};
     std::vector<RuntimeBootFrameMetrics> m_frames;

@@ -1,10 +1,10 @@
 {
   "name": "Caverns",
   "description": "A pitted karst highland riddled with caves that open to the sky through sinkholes and cave-mouths — built to chase light shafts underground",
-  "schema_rev": 8,
+  "schema_rev": 9,
   "generation_params": {
     "terrain": {
-      "surface_sampling_revision": 2,
+      "surface_sampling_revision": 3,
       "base_frequency": 0.009,
       "base_amplitude": 58.0,
       "octaves": 6,
@@ -23,6 +23,7 @@
         "peaks_spline": [[-1.0, 0.0], [0.35, 0.1], [0.72, 0.5], [1.0, 1.0]]
       },
       "island_mask_enabled": true,
+      "island_mask_frequency": 0.006,
       "hydro": {
         "enabled": true,
         "iterations": 4,
@@ -36,7 +37,7 @@
       }
     },
     "biomes": {
-      "table": "common/biomes.json",
+      "table": "common/atlas_biomes.json",
       "temperature_frequency": 0.003,
       "humidity_frequency": 0.004,
       "relief_enabled": true
@@ -55,7 +56,7 @@
       "carve_smoothness": 2.2,
       "entrance_min_cap": 3.0,
       "rivers_enabled": true,
-      "river_frequency": 0.0016,
+      "river_frequency": 0.0008,
       "river_depth": 4.0,
       "river_pv_min": -1.0,
       "river_pv_max": -0.82,

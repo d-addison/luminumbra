@@ -10,7 +10,9 @@ and active rendering effects.
 ## Widgets and shortcuts
 
 The hub lists every module with a short description, resolved hotkeys and any
-unavailable-service reason. Search matches IDs, titles, categories and descriptions.
+unavailable-service reason. The palette matches IDs, titles, categories, descriptions, registered parameter
+names and command help without regard to case. Pick a command to fill the input,
+complete its arguments and press Enter. Pick a parameter to open its panel.
 Panel rows provide Toggle, Show and Hide. Each binding provides Rebind and Unbind;
 effect bindings also provide Run. Action-only modules explicitly have no panel.
 A window close button uses the same visibility operation as its row and commands. Interactive panels can remain open after the hub closes; passive
@@ -34,6 +36,11 @@ widgets draw independently and never take focus.
 | `ui.data_stream` | Off | Unbound | UI stream diagnostics |
 | `ui.debugger` | Off | Unbound | RmlUi debugger adapter |
 | `console.help` | Off | Unbound | Generated help |
+| `system.config` | Off | Unbound | Stage system flags and parameters, export changes |
+| `assets.models` | Off | Unbound | Static and skinned mesh inspection, pinned prefab preview |
+| `assets.materials` | Off | Unbound | Material and texture references |
+| `assets.animations` | Off | Unbound | Clip player, rig and sampled pose |
+| `render.environment` | Off | Unbound | Local solar time and weather overrides |
 
 Effect bindings belong to their module rows: `shader.reload`, `render.debug-cycle`,
 `render.wireframe-toggle`, `time.slower`, `time.faster` and `time.reset`. Showing or
@@ -46,6 +53,24 @@ changes and conflicts. Help also includes gameplay bindings and loading, photo,
 objectives and farming presentation controls. Availability snapshots refresh on
 opening the hub and world/menu transitions; **Refresh services** updates them
 explicitly without polling hidden services every frame.
+
+Use **Dock** inside an interactive module to attach it to the left, right or
+bottom edge. Panels sharing an edge tile in registry order. Select **floating**
+to move and resize again. The pinned ImGui build uses the application layout
+store. No ImGui ini file is needed.
+
+In generated forms, **Default** resets one field and **Undo edit** walks the
+last 128 changes in that module. System changes are staged. **Export changed
+values** writes `exports/systems-changes.json` next to the profile. Review
+and merge it into an appropriate developer configuration explicitly. Staging
+does not alter installed content or the live simulation. The environment panel
+previews light and weather only while visible.
+
+F7 reads installed presets. Change the signed seed, inspect a slice and filter
+the parameter list by path. After editing, **Regenerate preview** runs loader
+validation. The export records the base, seed and a JSON Patch relative to
+the resolved generation parameters in `exports/preset-changes.json`. Selecting
+another preset discards the current draft.
 
 The generation preview is allocated lazily when its contents first draw. Changing
 preview parameters, showing or hiding it only affects the preview. **Apply &
@@ -115,7 +140,7 @@ developer defaults become unbound with a reported reason.
 
 Visibility, bindings and interactive panel layouts live in schema 1 of the existing
 `user.developer` overlay. `layouts` records store `x`, `y`, `width`, `height` and
-`open` by module ID; the hub uses `console.toggle`. Absent layout records use the
+`open` by module ID, plus optional `dock` for attached panels. The hub uses `console.toggle`. Absent layout records use the
 panel defaults. In otherwise valid JSON, malformed layout records, including numeric
 overflow at any depth, are logged and ignored without discarding valid sibling settings.
 A wrong-type `layouts` container (including an array or scalar with overflowing numbers)
@@ -135,6 +160,9 @@ Debug modes, wireframe, time scale, shader watch/uniform state and preview
 parameters remain runtime-only. Developer preferences are excluded from the
 simulation configuration hash. Explicit time scaling and live regeneration are
 intentional runtime operations; simply displaying their controls performs neither.
+
+See [the container guide](engine-container.md) for screen and module recipes,
+the settings contract, ownership and the migration audit.
 
 ## Capture and widget registration
 

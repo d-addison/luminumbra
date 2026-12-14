@@ -9,10 +9,12 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/BackgroundWorldScanState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CrashHandler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HangWatchdog.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/AuthoringTools.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/DebugOverlays.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PhotoEnvironment.h
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputRouter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp

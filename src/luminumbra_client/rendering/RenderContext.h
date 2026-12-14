@@ -1,10 +1,10 @@
 #pragma once
 #include "RenderingDefaults.h"
 
-#include "../../include/luminumbra/core/Types.h"
 #include "RenderFrameTypes.h" // DirectionalLight/PointLight/WeatherType/Weather/Cloud/Lightning (by value/ptr)
 #include "RenderResourceHandles.h"
 #include "RenderResourceRegistry.h"
+#include "luminumbra/core/Types.h"
 
 #include <cstddef>
 #include <glm/glm.hpp>

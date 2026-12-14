@@ -31,7 +31,10 @@ void CheckRecordedCache(std::string_view state, std::string_view reason) {
             std::filesystem::remove_all(path, error);
         }
     } cleanup{directory};
-    const Luminumbra::Client::App::RuntimeBootMetricsRecorder recorder(true, 1, directory);
+    Luminumbra::Client::App::RuntimeBootMetricsRecorder recorder(true, 1, directory);
+    const nlohmann::json renderer = {
+        {"vendor", "Mesa"}, {"renderer", "llvmpipe"}, {"version", "4.5"}, {"software", true}};
+    recorder.set_gl_renderer(renderer);
     ASSERT_TRUE(recorder.enabled());
     ASSERT_TRUE(recorder.write_artifacts());
     const auto expected = nlohmann::json::parse(
@@ -39,7 +42,8 @@ void CheckRecordedCache(std::string_view state, std::string_view reason) {
     std::ifstream input(directory / "runtime_boot.json");
     ASSERT_TRUE(input.good());
     const auto artifact = nlohmann::json::parse(input);
-    ASSERT_EQ(artifact.at("schema"), "luminumbra.runtime_boot.v2");
+    ASSERT_EQ(artifact.at("schema"), "luminumbra.runtime_boot.v3");
+    EXPECT_EQ(artifact.at("gl_renderer"), renderer);
     ASSERT_TRUE(artifact.contains("shader_cache"));
     const auto& actual = artifact.at("shader_cache");
     ASSERT_EQ(actual.size(), expected.size());
