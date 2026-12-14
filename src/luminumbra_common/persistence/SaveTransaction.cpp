@@ -44,7 +44,10 @@ namespace Luminumbra::Persistence {
 namespace PublicationFilesystem {
 namespace {
 using SaveVolumeProbe = SaveVolume (*)(const fs::path&);
-std::atomic<SaveVolumeProbe> save_volume_probe_for_testing{nullptr};
+std::atomic<SaveVolumeProbe>& SaveVolumeProbeForTesting() {
+    static std::atomic<SaveVolumeProbe> probe{nullptr};
+    return probe;
+}
 
 SaveVolume ProbeSaveVolume(const fs::path& path) {
 #if defined(_WIN32)
@@ -107,11 +110,11 @@ SaveVolume ProbeSaveVolume(const fs::path& path) {
 } // namespace
 
 void set_save_volume_probe_for_testing(SaveVolume (*probe)(const fs::path&)) {
-    save_volume_probe_for_testing.store(probe, std::memory_order_release);
+    SaveVolumeProbeForTesting().store(probe, std::memory_order_release);
 }
 
 const char* SaveVolumeError(const fs::path& path) {
-    const auto probe = save_volume_probe_for_testing.load(std::memory_order_acquire);
+    const auto probe = SaveVolumeProbeForTesting().load(std::memory_order_acquire);
     switch (probe ? probe(path) : ProbeSaveVolume(path)) {
         case SaveVolume::Supported:
             return nullptr;
