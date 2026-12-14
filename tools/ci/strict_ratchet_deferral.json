@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "selection": "9f4e9c1a329eb3b791a182db4bab57b4a8bcfa75048e9d5dc2f15cff6933e658",
-  "reason": "This is the v0.3.3 integration batch: dozens of merged PRs touching shared client headers, so CI selects 790 compiler-unit pairs. A full local run against devel, with no pair limit and a longer budget, analyzed 788 of them (the local compile databases lack two CI-only units) and found three new diagnostics in FarVolumeUpload.cpp and RenderView.cpp. This change fixes them, a shrink-only run over the same selection dropped the entries the batch fixed, and both files rechecked clean with --tu. Remove this file once the batch has landed."
+  "selection": "84639fd56686b8ca51d345210f7474d69a43d1a504dcc70f726fc7c6bc1b6d3c",
+  "reason": "The perf lever timing change edits shared client scenario and rendering headers, so CI selects 156 compiler-unit pairs, above the 40-pair limit. A full local strict_ratchet.py run against the devel baseline, with CI's fast GCC and Clang build configuration and no pair limit, analyzed all 156 entries and found no new diagnostics (baseline 151 -> 151). Remove this file once the change lands."
 }
