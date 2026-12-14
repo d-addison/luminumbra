@@ -65,8 +65,9 @@ python3 -B -I tools/perf/run_far_budget.py \
   --build-manifest "$EVIDENCE/performance-build.json" --out-dir "$EVIDENCE/far-production"
 ```
 
-Calibration requests session authority with `--far-ladder-diagnostics` and
-declares `"cli:--far-ladder-diagnostics":"true"`. Production omits both.
+Calibration marks the session with `--far-ladder-diagnostics` and
+declares `"cli:--far-ladder-diagnostics":"true"`. Production omits both and records the saved-world binding in
+`far_world.session_binding`.
 The v2 evidence index and each cell carry `run_kind` set to `calibration`
 or `production`. Only production evidence can enter the acceptance receipt
 or serve as its approved baseline. A complete calibration measures the
