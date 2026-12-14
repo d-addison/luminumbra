@@ -109,8 +109,10 @@ Every observation retains all five tiers' sampled CPU/GPU/total/peak bytes,
 limits and admission refusals; wanted, covering, settled and queued counts;
 draws and indices; build attempts, dispatches, completions, upload attempts and
 successes, attempted/successful upload bytes, rejections and evictions. Memory
-fields retain the existing independently sampled semantics; their components
-need not sum at one instant. Serialization runs after measurement. Storage is
+fields are sampled independently. A worker may charge an allocation before
+recording its peak, so the budget reader preserves both values even when
+`peak_bytes` trails `total_bytes`. It still checks the recorded CPU/GPU
+breakdown and unsigned counter bounds. Serialization runs after measurement. Storage is
 bounded to 36000 fixed observations, checked before allocation. Overflow
 refuses evidence through `storage_complete=false` rather than overwriting rows.
 
@@ -132,6 +134,16 @@ present block is still validated, and honestly incomplete events remain visible.
 Cold-fill validation includes streaming work and does not relax the independent
 settled Ladder baseline checks. Native captures and measured budget proposals
 remain pending; this block sets no enforced residency or streaming limits.
+
+The [far-budget runner](@ref running-the-harness) defaults
+to production. Pass `--calibration` when capturing or inspecting session
+diagnostics. The runner adds `--far-ladder-diagnostics` and its exact string
+declaration, checks attachment and session freshness, and labels the index
+and every cell `run_kind: "calibration"`. Capture a separate production run
+without the switch. The production reader requires an inactive diagnostics
+binding and the systems configuration as the sole override. It rechecks
+the process command and both override maps. Neither run permits a measured
+Legacy frame or a refused or suppressed submission.
 
 ## Far-mode reporting and Ladder baselines
 
@@ -157,9 +169,10 @@ Each row's `settings` records resolved `gns_compiled` (standalone
 GameNetworkingSockets build availability, including both enabled and disabled
 builds), `water_cells_per_side` (actual water solver resolution), `active_regions`
 (the session value) and `grass_density_scale` (the foliage pass value, or `null`
-when absent). Row `content_identity` is the immutable far authority's decimal
-uint64 identity, with `"0"` meaning unavailable. `world_content_identity` records
-the loaded terrain/content hash; v3 additionally retains its existing workload
+when absent). Row `content_identity` is the immutable fixture's decimal
+uint64 identity. Session authority records `"0"` here and reports a separate
+`manifest_fingerprint`. The budget block fingerprints session tile content.
+`world_content_identity` records the loaded terrain hash. V3 also retains its workload
 preset revision, preset identity and world content identity. The summary contains
 count maps for `requested_mode`, `effective_mode`, `refusal`,
 `submission_refusal`, plus `suppressed_frames` and `unsettled_frames`. Each row
@@ -205,8 +218,11 @@ full v2 checker, also supply its existing pose/TOD arguments. The Ladder rule
 rejects missing, malformed, noncontiguous or incomplete frame evidence,
 inconsistent summary counts, and any measured frame requesting/effectively using
 Legacy, reporting a refusal, suppressed submission, unsettled far coverage or
-pending streaming work, or an unavailable (zero) far authority content identity.
-It cannot be waived by override declarations or by a passing final report frame.
+pending streaming work or missing authority. Fixture frames require a nonzero
+far content identity. Session frames require a nonzero epoch, target serial
+and manifest fingerprint, matching serving and target serials and committed
+generations, a ready latest target and no source or capture error.
+Override declarations and a passing final report frame cannot waive these checks.
 Older captures without these additive fields remain diagnostic inputs when the
 Ladder-baseline rule is not requested; they cannot qualify as Ladder baselines.
 The existing registered FarWorldDiagnostics C++ cases cover transition decisions,
@@ -283,7 +299,11 @@ argument, or `"true"` for a flag. Benchmark/workload, camera-pose, window-mode,
 auto-create/enter, load-world, no-audio and no-menu-backdrop options are not debug overrides.
 The renderer's environment knobs are recorded as `env:<name>` (including render
 scale, synchronous GL debug output (`LUMIN_GL_DEBUG`), atmosphere, moon, grading, cave AO, cloud/SSAO quality, tree impostors,
-scent decals, backend, visual sweep and job throttle). Runtime wireframe, debug
+scent decals, backend, visual sweep and job throttle). When set,
+`LUMIN_PERF_LEVERS_OFF` appears as `env:LUMIN_PERF_LEVERS_OFF` with the exact
+environment string, including token order. For example,
+`water_caustics_skip,static_prop_spatial` must appear unchanged in the
+declaration. Unset variables contribute no entry. Runtime wireframe, debug
 view and time scaling observed during measurement are also recorded. Any active
 entry lacking the same declared value invalidates the capture. Declarations
 cannot waive missing timers, a wrong GPU, a mismatched profile or workload.

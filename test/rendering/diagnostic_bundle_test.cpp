@@ -288,6 +288,17 @@ protected:
                                 .manifest_filename = "view.manifest.json"};
 };
 
+TEST(RenderBenchmarkOverrides, RecordsExactPerfLeverEnvironmentValue) {
+    using Luminumbra::Client::Measurement::render_overrides;
+    constexpr auto name = "LUMIN_PERF_LEVERS_OFF";
+    constexpr auto key = "env:LUMIN_PERF_LEVERS_OFF";
+    constexpr auto value = "water_caustics_skip,static_prop_spatial";
+    const ScopedEnv unset(name, nullptr);
+    EXPECT_FALSE(render_overrides(0, nullptr).contains(key));
+    const ScopedEnv disabled(name, value);
+    EXPECT_EQ(render_overrides(0, nullptr).at(key), value);
+}
+
 TEST(DiagnosticBundleOptions, ResolvesOptInAndCliPrecedence) {
     EXPECT_FALSE(Options({}).enabled);
     EXPECT_FALSE(Options({}, "0").enabled);

@@ -19,6 +19,7 @@ _CHILD_TIMEOUT = 12
 _CHILD_SCALE_VARIABLE = "LUMINUMBRA_TEST_TIMEOUT_SCALE"
 _CHILD_DEADLINE_CAP = 600
 _LOCAL_PARTITIONS = 64
+_PUBLIC_TREE_PARTITIONS = 8
 _PHASE_LIMIT = 768
 _phase_records = 0
 
@@ -6996,7 +6997,7 @@ class AcceptanceMatrixPublishabilityTests(_PhaseCase):
 
     def test_public_tree_partitions_cover_each_path_once(self) -> None:
         paths = repository_paths()
-        partitions = [paths[number::4] for number in range(4)]
+        partitions = [paths[number::_PUBLIC_TREE_PARTITIONS] for number in range(_PUBLIC_TREE_PARTITIONS)]
         self.assertTrue(all(partitions))
         self.assertEqual(sorted(path for partition in partitions for path in partition), list(paths))
         self.assertEqual(len(paths), len(set(paths)))
@@ -7004,9 +7005,9 @@ class AcceptanceMatrixPublishabilityTests(_PhaseCase):
 
 class AcceptanceMatrixPublicTreeTests(_PhaseCase):
     # The complete public tree is much broader than the matrix fixtures. Keep
-    # its four disjoint scans in separate CTest entries under the same timeout.
+    # its eight disjoint scans in separate CTest entries under the same timeout.
     def check_partition(self, number: int) -> None:
-        paths = repository_paths()[number::4]
+        paths = repository_paths()[number::_PUBLIC_TREE_PARTITIONS]
         self.assertTrue(paths)
         with mock.patch.object(PUBLIC_TREE, "tracked_paths", return_value=paths):
             self.assertEqual(PUBLIC_TREE.validate(MODULE.DEFAULT_ROOT), [])
@@ -7022,6 +7023,18 @@ class AcceptanceMatrixPublicTreeTests(_PhaseCase):
 
     def test_partition_3(self) -> None:
         self.check_partition(3)
+
+    def test_partition_4(self) -> None:
+        self.check_partition(4)
+
+    def test_partition_5(self) -> None:
+        self.check_partition(5)
+
+    def test_partition_6(self) -> None:
+        self.check_partition(6)
+
+    def test_partition_7(self) -> None:
+        self.check_partition(7)
 
 
 class PublicTreeScanTests(_PhaseCase):
@@ -7957,7 +7970,7 @@ g["_replace_outputs"]([(journal.parent / "output", "candidate\r\n")], journal=jo
 
 # Disjoint selections bound each native entry's filesystem fault sweeps.
 # Direct execution still discovers the complete module, including recovery and
-# all four public-tree partitions.
+# all eight public-tree partitions.
 # Each deletion still validates the complete production matrix. Spread the
 # 34 independent mutations over registered cases so one CTest entry does not
 # repeat the full validation 34 times on slow storage.
@@ -9521,9 +9534,9 @@ watchdog.join()
                           for case in (*_MATRIX_CLASSES, AcceptanceRecoveryTests, AcceptanceMatrixPublicTreeTests)
                           for name in loader.getTestCaseNames(case)
                           if name != "test_crash_fixture_matches_terminated_publication"})
-        self.assertEqual(len(original), 261)
+        self.assertEqual(len(original), 265)
         self.assertEqual(hashlib.sha256("\n".join(original).encode("utf-8")).hexdigest(),
-                         "985a8a6c042213d178d83f08053a65f17bf04773934931f9d721f2aa9f470c0a")
+                         "a82996290bd3c8712d8c25b905a93ce70955fe46be56b00a5751ecbb4cd91b8c")
         selected = [test.id() for number in range(_CONTRACT_PARTITIONS) for test in contract_suite(number)]
         known = {type(test).__name__ + "." + test._testMethodName for number in range(_CONTRACT_PARTITIONS)
                  for test in contract_suite(number)}
@@ -9536,7 +9549,7 @@ watchdog.join()
         partitions = []
         for name, command in blocks:
             if name.startswith("AcceptanceMatrixPublicTreeContract"):
-                selector = re.search(r'AcceptanceMatrixPublicTreeTests\.test_partition_[0-3]', command)
+                selector = re.search(r'AcceptanceMatrixPublicTreeTests\.test_partition_[0-7]', command)
                 self.assertIsNotNone(selector, name)
                 native.extend(test.id() for test in loader.loadTestsFromName(selector[0], sys.modules[__name__]))
             else:
@@ -9547,7 +9560,7 @@ watchdog.join()
                 native.extend(test.id() for test in contract_suite(number))
             self.assertRegex(cmake, rf'set_tests_properties\(\s*{name}\s+PROPERTIES LABELS "hygiene;tools" TIMEOUT 30\)'
                              if not name.startswith("AcceptanceMatrixPublicTreeContract") else
-                             r'AcceptanceMatrixPublicTreeContract4\s+PROPERTIES LABELS "hygiene;tools" TIMEOUT 30\)')
+                             r'AcceptanceMatrixPublicTreeContract8\s+PROPERTIES LABELS "hygiene;tools" TIMEOUT 30\)')
         selected.extend(test.id() for case in (AcceptanceMatrixPublicTreeTests,)
                         for test in loader.loadTestsFromTestCase(case))
         matrix = repository_matrix()

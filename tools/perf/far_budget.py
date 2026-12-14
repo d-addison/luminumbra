@@ -16,8 +16,10 @@ import validate_render_capture
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MATRIX = ROOT / 'tools/perf/qualification/far-budgets.json'
-SCHEMA = 'luminumbra.far_budget_matrix.v1'
-INDEX_SCHEMA = 'luminumbra.far_budget_evidence.v1'
+SCHEMA = 'luminumbra.far_budget_matrix.v2'
+INDEX_SCHEMA = 'luminumbra.far_budget_evidence.v2'
+DIAGNOSTICS_FLAG = '--far-ladder-diagnostics'
+DIAGNOSTICS_OVERRIDE = 'cli:' + DIAGNOSTICS_FLAG
 WORLDS = ('default', 'mountains', 'cave-dense', 'edited')
 PROFILES = ('quality', 'performance')
 DISPLAYS = ('3840x1600', '3440x1440')
@@ -60,6 +62,8 @@ def validate_index(index, matrix):
     """Reject omitted, duplicated, reordered or failed cells before reading sources."""
     if not isinstance(index, dict) or index.get('schema') != INDEX_SCHEMA:
         raise ValueError('missing or unsupported far budget evidence index')
+    if index.get('run_kind') != 'production':
+        raise ValueError('far budget qualification requires a separate production run')
     if (index.get('state') != 'complete' or type(index.get('group_count')) is not int or
             index['group_count'] != 16 or index.get('matrix') != matrix or
             index.get('matrix_sha256') != digest(canonical(matrix)) or
@@ -73,6 +77,8 @@ def validate_index(index, matrix):
         if (not isinstance(actual, dict) or any(actual.get(key) != value for key, value in cell.items()) or
                 actual.get('state') != 'complete' or actual.get('reasons') != []):
             raise ValueError('failed, incomplete or mismatched far budget cell: ' + cell['id'])
+        if actual.get('run_kind') != 'production':
+            raise ValueError('far budget cell requires production evidence: ' + cell['id'])
         verdict = actual.get('verdict')
         floor = verdict.get('floor') if isinstance(verdict, dict) else None
         if (not isinstance(floor, dict) or verdict.get('schema') != render_budget.VERDICT_SCHEMA or
@@ -151,25 +157,10 @@ def qualify_receipt(section, root, approval, revision):
                               ('systems_config_sha256', process['systems_config']['sha256'])):
             if observed != approval[key]:
                 raise ValueError('unapproved executable/configuration identity: ' + key)
-        receipt = decode(snapshots['receipt'])
-        work = source_root / 'work' / cell['id']
-        command = runner.command(cell, world, matrix, receipt['client_path'], selected['capture'],
-                                 work / 'workload.traversal' if cell['workload'] == 'traversal' else None)
-        command += qualification.runtime_options(receipt['systems_config']['path'],
-                                                  receipt['runtime_root'], receipt['save_root'])
-        command += ['--declare-render-overrides', str(work / 'render-overrides.json')]
-        if receipt['command'] != command:
-            raise ValueError('unapproved far budget capture command or override')
+        data = runner.checked_capture(source_root, matrix, cell, world, snapshots, calibration=False)
         reasons = dependencies(world, cell)
         if reasons:
             raise ValueError('far budget dependency unavailable: ' + '; '.join(reasons))
-        data = decode(snapshots['capture'])
-        if not isinstance(data, dict):
-            raise ValueError('far budget capture must be an object')
-        expected_overrides = {'cli:--systems-config': receipt['systems_config']['path']}
-        if data.get('debug_overrides') != {'active': expected_overrides,
-                                          'declared': expected_overrides}:
-            raise ValueError('unapproved far budget capture overrides')
         # Snapshot the verified traversal bytes for the path-based validator.
         # A single private, closed file of at most 64 KiB is live at a time;
         # Windows never reads an open NamedTemporaryFile or removes open files.
@@ -246,21 +237,25 @@ def validate_matrix(matrix):
         raise ValueError('matrix requires every world/profile/display group in canonical order')
     for world in worlds:
         exact(world, ('id', 'preset', 'preset_revision', 'preset_identity', 'content_identity',
-                      'seed', 'inputs', 'script', 'script_sha256', 'pose', 'recipe', 'blocked_by'), 'world')
+                      'content_identity_placeholder', 'seed', 'inputs', 'script', 'script_sha256',
+                      'pose', 'recipe', 'blocked_by'), 'world')
         if world['preset'] != {'cave-dense': 'cave_dense', 'edited': 'default'}.get(world['id'], world['id']):
             raise ValueError('world preset differs')
         if type(world['preset_revision']) is not int or world['preset_revision'] != 8:
             raise ValueError('world preset revision differs')
         render_contract.integer(world['seed'], 'seed', 0, 2**32 - 1)
         for key, pattern in (('preset_identity', '[0-9a-f]{16}'),
-                             ('content_identity', '(?:0|[1-9][0-9]{0,19})')):
+                             ('content_identity', '0|[1-9][0-9]{0,19}')):
             value = world[key]
             if value is not None and (not isinstance(value, str) or re.fullmatch(pattern, value) is None):
                 raise ValueError('invalid world ' + key)
         if world['content_identity'] is not None and int(world['content_identity']) > 2**64 - 1:
             raise ValueError('world content identity exceeds uint64')
-        # Placeholder status is explicit dependency metadata (blocked_by), or a
-        # missing identity (None). No numeric hash range is reserved for it.
+        # The traversal header always needs a decimal value. No uint64 is reserved.
+        if type(world['content_identity_placeholder']) is not bool:
+            raise ValueError('content identity placeholder marker must be boolean')
+        if world['content_identity_placeholder'] and world['blocked_by'] is None:
+            raise ValueError('placeholder world content identity requires a blocked_by reason')
         inputs = world['inputs']
         if not isinstance(inputs, dict) or not 1 <= len(inputs) <= 32:
             raise ValueError('missing or excessive fixture inputs')
@@ -433,7 +428,39 @@ def measurements(data):
     return dict(phases=phases, fills=fills, hitches=hitches, eviction_order=eviction_order(rows))
 
 
-def evaluate(data, matrix, cell, world, traversal=None):
+def validate_authority(data, *, calibration):
+    """Check the requested run against the validated override, binding and measured frames."""
+    far = data.get('far_world')
+    if not far or not far.get('frames'):
+        raise ValueError('missing far mode evidence')
+    binding = far.get('diagnostics_binding')
+    active = data['debug_overrides']['active']  # render_contract also checks the declaration.
+    if not binding:
+        raise ValueError('missing far ladder diagnostics binding')
+    if binding['refused'] or binding['refusal'] != 'None' or binding['error']:
+        raise ValueError(f"far ladder binding refused ({binding['refusal']}): {binding['error']}")
+    if calibration:
+        if (active.get(DIAGNOSTICS_OVERRIDE) != 'true' or not binding['attached'] or
+                not binding['epoch']):
+            raise ValueError('calibration requires attached far ladder diagnostics')
+    elif DIAGNOSTICS_OVERRIDE in active or binding['enabled'] or binding['epoch']:
+        raise ValueError('diagnostic evidence cannot qualify as a production run')
+
+    for row in far['frames']:
+        if (row['requested_mode'] != 'ladder' or row['effective_mode'] != 'ladder' or
+                row['refusal'] != 'None' or row['submission_refusal'] != 'None' or row['suppressed']):
+            raise ValueError('Legacy fallback or refused far submission cannot qualify')
+        if calibration:
+            if row.get('authority_kind') != 'session' or row['world_epoch'] != binding['epoch']:
+                raise ValueError('calibration requires session authority at the attached epoch')
+            # A traversal can include streaming work. Require fresh authority without
+            # applying the settled view's empty-queue rule to a moving camera.
+            perf._validate_far_authority(row, ladder_baseline=True)
+        elif int(row['content_identity']) == 0:
+            raise ValueError('production requires a nonzero far fixture identity')
+
+
+def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
     """Full render validity and floor, plus binding and far-mode checks."""
     if world['id'] == 'edited':
         raise ValueError('issue #132 commit/all-tier bake evidence contract unavailable')
@@ -459,22 +486,18 @@ def evaluate(data, matrix, cell, world, traversal=None):
             tod=0.04, fov=qualification.EXPECTED_FOV, qualified_renderer=matrix['renderer'],
             traversal=None, require_geometry=True, require_settled=True, require_camera_chunk=True,
             require_controller=False, require_distinct_controller=False, ladder_baseline=True))
-    far_rows = data.get('far_world', {}).get('frames')
-    if not far_rows:
-        raise ValueError('missing far mode evidence')
-    for row in far_rows:
-        if (row['requested_mode'] != 'ladder' or row['effective_mode'] != 'ladder' or
-                row['refusal'] != 'None' or row['submission_refusal'] != 'None' or row['suppressed'] or
-                int(row['content_identity']) == 0):
-            raise ValueError('Legacy fallback or refused far submission cannot qualify')
+    validate_authority(data, calibration=calibration)
     metrics = measurements(data)
     if metrics['phases']['cold_or_settling'] is None:
         raise ValueError('cold/settling phase is missing')
     for row in data['far_budget']['frames']:
+        if calibration and row['accepted'] and (
+                row['world_epoch'] != data['far_world']['diagnostics_binding']['epoch'] or
+                not row['target_serial']):
+            raise ValueError('accepted budget cohort lacks the attached session epoch or target')
         for tier in row['tiers']:
             memory = tier['memory']
-            # Used and peak pool counters are sampled independently; a worker can
-            # publish used bytes before its peak update reaches this observation.
+            # The pool peak can lag an independently sampled allocation.
             if memory['cpu_bytes'] + memory['gpu_bytes'] != memory['total_bytes']:
                 raise ValueError('tier memory components do not reconcile')
     floor = render_budget.evaluate(data)
@@ -486,8 +509,9 @@ def evaluate(data, matrix, cell, world, traversal=None):
 
 
 def review(index):
-    lines = ['# Far streaming measurements', '',
-             'Measurement evidence only. Native qualification, budget approval, merge and release remain pending.', '',
+    lines = [f"# Far streaming measurements ({index['run_kind']})", '',
+             index['scope'], '',
+             'Native qualification, budget approval, merge and release remain pending.', '',
              '| Cell | State | Source SHA-256 | p99 ms | Combined peak bytes | First fill ms |',
              '| --- | --- | --- | --- | --- | --- |']
     for cell in index['cells']:
