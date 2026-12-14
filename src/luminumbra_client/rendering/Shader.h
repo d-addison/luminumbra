@@ -8,7 +8,6 @@
 #include <string_view>
 #include <vector>
 
-#include "AttributedGl.h"
 #include "rhi/Program.h"
 
 namespace Luminumbra::Rendering {
@@ -33,14 +32,6 @@ inline constexpr std::size_t kComputeInfoLogBytes = 2047;
 // stores the binary. On failure `program` is empty and `failure` and `log` describe the stage;
 // the caller decides what to log. Must run on the GL context thread.
 ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source);
-
-// Transitional entry point for compute passes that still own a GL program.
-struct LegacyComputeProgramResult {
-    AttributedGl::Program program{};
-    ComputeProgramFailure failure = ComputeProgramFailure::None;
-    std::string log;
-};
-LegacyComputeProgramResult CreateLegacyCachedComputeProgram(std::string_view compute_source);
 
 class Shader {
 public:

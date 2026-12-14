@@ -81,7 +81,7 @@ def program_creation_sites(source):
     functions = cpp_functions(masked)
     pattern = re.compile(
         r"std\s*::\s*make_unique\s*<\s*(?:Rendering\s*::\s*)?(?:Shader|StaticDrawPass)\s*>\s*\("
-        r"|\b(?:CreateCachedComputeProgram|CreateLegacyCachedComputeProgram|create_compute_program|compile_compute|compile_compute_program)\s*\("
+        r"|\b(?:CreateCachedComputeProgram|create_compute_program|compile_compute|compile_compute_program)\s*\("
         r"|\bAttributedGl\s*::\s*CreateProgram\s*\(\s*glCreateProgram\b"
     )
     hits = list(pattern.finditer(masked))
@@ -1505,8 +1505,6 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
         ('rendering/rhi/gl/Program.cpp', 'Program::graphics'):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
-        ('rendering/rhi/gl/Program.cpp', 'CreateLegacyCachedComputeProgram'):
-            ("exempt", 'Temporary GL compute factory shared by both ownership paths.'),
         ('rendering/rhi/gl/Program.cpp', 'CreateCachedComputeProgram'):
             ("exempt", 'Compute program cache/factory internals; callers are classified separately.'),
         ('ui/RmlInterfaces.cpp', 'RmlRenderer::RmlRenderer'):
@@ -2215,9 +2213,8 @@ class FrameAttributionWiring(unittest.TestCase):
         upload = block(self.foliage, "bool FoliagePass::rebuild_instances_gpu(")
         dispatch = block(self.foliage, "void FoliagePass::dispatch_scatter()")
         for program in ("m_compute_prog", "m_prefix_prog"):
-            self.assertIn(f"AttributedGl::Program {program}{{}};", self.pass_header)
-            self.assertIn(f"AttributedGl::DeleteProgram(glDeleteProgram, {program})", destroy)
-            self.assertIn(f"{program} = {{}};", destroy)
+            self.assertIn(f"Rhi::Program {program}{{}};", self.pass_header)
+            self.assertIn(f"{program}.reset();", destroy)
         for cache, fields in (
             ("m_scatter_uniforms", ("chunk_count", "archetype_count", "total_weight",
                                      "max_candidates", "max_instances", "density_scale",
@@ -2227,10 +2224,14 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(f"{cache} = {{", init)
             self.assertIn(f"{cache} = {{}};", destroy)
             for field in fields:
-                self.assertIn(f".{field} = glGetUniformLocation(", init)
+                program = "m_compute_prog" if cache == "m_scatter_uniforms" else "m_prefix_prog"
+                self.assertIn(f".{field} = {program}.parameter_location(", init)
                 self.assertIn(f"{cache}.{field}", upload + dispatch)
         self.assertNotIn("glGetUniformLocation(", upload + dispatch)
-        self.assertEqual(dispatch.count("AttributedGl::UseProgram("), 4)
+        self.assertNotIn(".parameter_location(", upload + dispatch)
+        self.assertEqual(dispatch.count("m_compute_prog.use();"), 2)
+        self.assertEqual(dispatch.count("m_prefix_prog.use();"), 1)
+        self.assertEqual(dispatch.count("AttributedGl::UseProgram(glUseProgram, 0)"), 1)
         self.assertEqual(dispatch.count("AttributedGl::Submit("), 3)
         self.assertNotRegex(dispatch, r"\bgl(?:UseProgram|DispatchCompute)\s*\(")
         self.assertIn("m_uploaded_input_hash.reset();", destroy)
@@ -2322,14 +2323,13 @@ class FrameAttributionWiring(unittest.TestCase):
                             "AttributedGl::Program CompileBakeProgram("))
         # Every raw compute compile goes through one cached factory that owns the phase scope.
         compute_factory = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"),
-                                "LegacyComputeProgramResult CreateLegacyCachedComputeProgram(")
+                                "ComputeProgramResult CreateCachedComputeProgram(")
         self.assertIn("Phase::ShaderLoad", compute_factory)
-        for path, marker in (("rendering/SkyAtmosphereLut.ipp", "AttributedGl::Program compile_compute("),
+        for path, marker in (("rendering/SkyAtmosphereLut.ipp", "Rhi::Program compile_compute("),
                              ("rendering/passes/LuminanceMeterPass.cpp", "Rhi::Program create_compute_program("),
-                             ("rendering/passes/FoliagePass.cpp", "AttributedGl::Program compile_compute_program(")):
+                             ("rendering/passes/FoliagePass.cpp", "Rhi::Program compile_compute_program(")):
             wrapper = block(read(CLIENT / path), marker)
-            factory = "CreateCachedComputeProgram(" if "LuminanceMeterPass" in path else "CreateLegacyCachedComputeProgram("
-            self.assertIn(factory, wrapper)
+            self.assertIn("CreateCachedComputeProgram(", wrapper)
             self.assertNotIn("glCreateShader(", wrapper)
             self.assertNotIn("glCompileShader(", wrapper)
         legacy = read(CLIENT / "ui/RmlInterfaces.cpp")
@@ -2455,14 +2455,14 @@ class FrameAttributionWiring(unittest.TestCase):
         ):
             source = read(CLIENT / path)
             for member in members:
-                kind = "AttributedGl::Program" if path.startswith("ui/") or path.endswith("FoliagePass.h") else "Rhi::Program"
+                kind = "AttributedGl::Program" if path.startswith("ui/") else "Rhi::Program"
                 self.assertIn(f"{kind} {member}{{}};", source, path)
         storage = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"), "struct LinkedProgram")
         self.assertIn("AttributedGl::Program native{};", storage)
         self.assertIn("AttributedGl::DeleteProgram(glDeleteProgram, native)", storage)
         gl3 = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
         self.assertIn("EnumArray<Luminumbra::Rendering::AttributedGl::Program, ProgramId>", gl3)
-        self.assertIn("const AttributedGl::Program& prog",
+        self.assertIn("const Rhi::Program& prog",
                       read(CLIENT / "rendering/SkyAtmosphereLut.ipp"))
         # Helpers must not erase the retained bit by converting creation to GLuint.
         for path in CLIENT.rglob("*"):
@@ -3541,7 +3541,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo); "
                       'm_scatter_gpu_timers[1].end(); } { PassGl::ScopedDebugGroup group("foliage_emit"); '
                       "m_scatter_gpu_timers[2].begin(); "
-                      "Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog); "
+                      "m_compute_prog.use(); "
                       "glUniform1i(m_scatter_uniforms.emit, GL_TRUE);", dispatch)
 
     def test_csv_schema_preserves_existing_indices_and_appends_dirty_columns(self):

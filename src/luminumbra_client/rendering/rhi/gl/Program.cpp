@@ -376,16 +376,18 @@ std::string ReadInfoLog(GLuint object, bool program) {
 }
 } // namespace
 
-LegacyComputeProgramResult CreateLegacyCachedComputeProgram(std::string_view compute_source) {
+ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source) {
     const Luminumbra::Client::Attribution::PhaseScope shader_phase(
         Luminumbra::Client::Attribution::Phase::ShaderLoad);
-    LegacyComputeProgramResult result;
+    ComputeProgramResult result;
+    auto entry = std::make_unique<Rhi::LinkedProgram>();
     const auto cache = Rhi::Gl::PrepareBinaryCache(
         Rhi::Gl::BinaryCache::StageDomain::Compute, compute_source, {}, {});
     if (cache) {
-        result.program = LoadProgramBinary(*cache);
-        if (result.program != 0) {
-            PassGl::label_gl_object(GL_PROGRAM, result.program, "shader.compute");
+        entry->native = LoadProgramBinary(*cache);
+        if (entry->native != 0) {
+            PassGl::label_gl_object(GL_PROGRAM, entry->native, "shader.compute");
+            result.program = Rhi::registry().adopt(std::move(entry));
             return result;
         }
     }
@@ -412,7 +414,8 @@ LegacyComputeProgramResult CreateLegacyCachedComputeProgram(std::string_view com
         return result;
     }
 
-    auto program = AttributedGl::CreateProgram(glCreateProgram);
+    auto& program = entry->native;
+    program = AttributedGl::CreateProgram(glCreateProgram);
     if (!program) {
         glDeleteShader(shader);
         result.failure = ComputeProgramFailure::Link;
@@ -432,24 +435,14 @@ LegacyComputeProgramResult CreateLegacyCachedComputeProgram(std::string_view com
     if (!ok) {
         result.failure = ComputeProgramFailure::Link;
         result.log = ReadInfoLog(program, true);
-        AttributedGl::DeleteProgram(glDeleteProgram, program);
         return result;
     }
     if (cache) {
         StoreProgramBinary(*cache, program);
     }
     PassGl::label_gl_object(GL_PROGRAM, program, "shader.compute");
-    result.program = program;
+    result.program = Rhi::registry().adopt(std::move(entry));
     return result;
-}
-
-ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source) {
-    auto entry = std::make_unique<Rhi::LinkedProgram>();
-    auto result = CreateLegacyCachedComputeProgram(compute_source);
-    entry->native = result.program;
-    return {entry->native ? Rhi::registry().adopt(std::move(entry)) : Rhi::Program{},
-            result.failure,
-            std::move(result.log)};
 }
 
 } // namespace Luminumbra::Rendering
