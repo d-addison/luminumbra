@@ -66,7 +66,7 @@ def run_document(samples: list[float], key: str = "same") -> dict:
     return document
 
 
-def far_capture():
+def far_capture(count=4, warmup=2):
     rows = [dict(frame=frame, requested_mode="ladder", effective_mode="ladder", refusal="None",
                  submission_refusal="None", suppressed=False, coverage_settled=True,
                  content_identity="18446744073709551615",
@@ -74,8 +74,8 @@ def far_capture():
                                 generation_outstanding=False, meshing_outstanding=False),
                  settings=dict(gns_compiled=True, active_regions=True,
                                water_cells_per_side=16, grass_density_scale=1.6))
-            for frame in range(2, 6)]
-    data = dict(schema="luminumbra.render_benchmark.v3", frames=4, warmup_frames=2,
+            for frame in range(warmup, warmup + count)]
+    data = dict(schema="luminumbra.render_benchmark.v3", frames=count, warmup_frames=warmup,
                 far_world=dict(frames=rows))
     update_far_summary(data)
     return data
@@ -123,6 +123,26 @@ def default_binding():
 
 
 class FarModeReportingTest(unittest.TestCase):
+    def test_far_modes_and_mismatch_reason_required_for_all_captures(self):
+        for schema in ("v2", "v3", "v4"):
+            for missing in ("far_world", "requested_mode", "effective_mode", "refusal", "None"):
+                data = far_capture()
+                data["schema"] = "luminumbra.render_benchmark." + schema
+                row = data["far_world"]["frames"][1]
+                row["effective_mode"] = "legacy"
+                row["refusal"] = "ImmutableAuthorityUnavailable"
+                update_far_summary(data)
+                perf.validate_far_world_reporting(data)
+                if missing == "far_world":
+                    del data[missing]
+                elif missing == "None":
+                    row["refusal"] = "None"
+                    update_far_summary(data)
+                else:
+                    del row[missing]
+                with self.subTest(schema=schema, missing=missing), self.assertRaises(ValueError):
+                    perf.validate_far_world_reporting(data)
+
     def test_requested_diagnostics_never_ladder_names_binding_refusal(self):
         data = refused_diagnostics_capture()
         with self.assertRaisesRegex(ValueError, 'Source capture membership exceeds its limit') as raised:
@@ -278,7 +298,8 @@ class FarModeReportingTest(unittest.TestCase):
         controls = [dict(streaming=dict(generation_pending=1, meshing_pending=0, terrain_uploads_pending=0)),
                     dict(streaming=dict(generation_pending=0, meshing_pending=1, terrain_uploads_pending=0)),
                     dict(streaming=dict(generation_pending=0, meshing_pending=0, terrain_uploads_pending=1)),
-                    dict(effective_mode='legacy'), dict(requested_mode='legacy'),
+                    dict(effective_mode='legacy', refusal='HostAttachFailed'),
+                    dict(requested_mode='legacy', effective_mode='legacy'),
                     dict(refusal='ImmutableAuthorityUnavailable'), dict(suppressed=True),
                     dict(suppressed=True, submission_refusal='LiveOwnershipIncomplete'),
                     dict(suppressed=True, submission_refusal='LogicalStoreAdmission'),
@@ -333,7 +354,8 @@ class FarModeReportingTest(unittest.TestCase):
             mutation(data)
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 perf.validate_far_world_reporting(data, ladder_baseline=True)
-        perf.validate_far_world_reporting({'frames': 4})
+        with self.assertRaisesRegex(ValueError, 'requires far-world frame evidence'):
+            perf.validate_far_world_reporting({'frames': 4})
 
     def test_perf_ladder_cli_rejection_and_repair(self):
         with tempfile.TemporaryDirectory() as directory:

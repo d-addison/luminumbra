@@ -345,5 +345,117 @@
       "unavailable_count": 0
     }
   },
-  "gpu_timers_supported": true
+  "gpu_timers_supported": true,
+  "far_world": {
+    "frames": [
+      {
+        "frame": 2,
+        "requested_mode": "ladder",
+        "effective_mode": "ladder",
+        "refusal": "None",
+        "submission_refusal": "None",
+        "suppressed": false,
+        "coverage_settled": true,
+        "content_identity": "18446744073709551615",
+        "streaming": {
+          "generation_pending": 0,
+          "meshing_pending": 0,
+          "terrain_uploads_pending": 0,
+          "generation_outstanding": false,
+          "meshing_outstanding": false
+        },
+        "settings": {
+          "gns_compiled": true,
+          "active_regions": true,
+          "water_cells_per_side": 16,
+          "grass_density_scale": 1.6
+        }
+      },
+      {
+        "frame": 3,
+        "requested_mode": "ladder",
+        "effective_mode": "ladder",
+        "refusal": "None",
+        "submission_refusal": "None",
+        "suppressed": false,
+        "coverage_settled": true,
+        "content_identity": "18446744073709551615",
+        "streaming": {
+          "generation_pending": 0,
+          "meshing_pending": 0,
+          "terrain_uploads_pending": 0,
+          "generation_outstanding": false,
+          "meshing_outstanding": false
+        },
+        "settings": {
+          "gns_compiled": true,
+          "active_regions": true,
+          "water_cells_per_side": 16,
+          "grass_density_scale": 1.6
+        }
+      },
+      {
+        "frame": 4,
+        "requested_mode": "ladder",
+        "effective_mode": "ladder",
+        "refusal": "None",
+        "submission_refusal": "None",
+        "suppressed": false,
+        "coverage_settled": true,
+        "content_identity": "18446744073709551615",
+        "streaming": {
+          "generation_pending": 0,
+          "meshing_pending": 0,
+          "terrain_uploads_pending": 0,
+          "generation_outstanding": false,
+          "meshing_outstanding": false
+        },
+        "settings": {
+          "gns_compiled": true,
+          "active_regions": true,
+          "water_cells_per_side": 16,
+          "grass_density_scale": 1.6
+        }
+      },
+      {
+        "frame": 5,
+        "requested_mode": "ladder",
+        "effective_mode": "ladder",
+        "refusal": "None",
+        "submission_refusal": "None",
+        "suppressed": false,
+        "coverage_settled": true,
+        "content_identity": "18446744073709551615",
+        "streaming": {
+          "generation_pending": 0,
+          "meshing_pending": 0,
+          "terrain_uploads_pending": 0,
+          "generation_outstanding": false,
+          "meshing_outstanding": false
+        },
+        "settings": {
+          "gns_compiled": true,
+          "active_regions": true,
+          "water_cells_per_side": 16,
+          "grass_density_scale": 1.6
+        }
+      }
+    ],
+    "summary": {
+      "requested_mode": {
+        "ladder": 4
+      },
+      "effective_mode": {
+        "ladder": 4
+      },
+      "refusal": {
+        "None": 4
+      },
+      "submission_refusal": {
+        "None": 4
+      },
+      "suppressed_frames": 0,
+      "unsettled_frames": 0
+    }
+  }
 }

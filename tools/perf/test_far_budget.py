@@ -656,6 +656,27 @@ class FarBudgetTests(unittest.TestCase):
             world_edited = budget.load_matrix()['worlds'][-1]
             self.assertTrue(any('commit' in r for r in budget.dependencies(world_edited, cell)))
 
+    def test_production_accepts_only_current_bound_session_authority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, matrix, cell, world, script = synthetic_capture(Path(directory))
+            enable_calibration(data)
+            for overrides in data['debug_overrides'].values():
+                del overrides['cli:--far-ladder-diagnostics']
+            far = data['far_world']
+            far['session_binding'] = far['diagnostics_binding']
+            far['diagnostics_binding'] = default_binding()
+            self.assertEqual(budget.evaluate(data, matrix, cell, world, script)['state'], 'complete')
+            for mutate in (lambda d: d['far_world'].pop('session_binding'),
+                           lambda d: d['far_world']['session_binding'].update(attached=False),
+                           lambda d: d['far_world']['session_binding'].update(epoch=13),
+                           lambda d: d['far_world']['frames'][1].update(latest_target_ready=False),
+                           lambda d: d['far_world']['frames'][1].update(serving_serial=6),
+                           lambda d: d['far_budget']['frames'][0].update(world_epoch=13)):
+                broken = copy.deepcopy(data)
+                mutate(broken)
+                with self.assertRaises(ValueError):
+                    budget.evaluate(broken, matrix, cell, world, script)
+
     def test_production_rejects_diagnostics_even_with_valid_ladder_frames(self):
         with tempfile.TemporaryDirectory() as directory:
             data, matrix, cell, world, script = synthetic_capture(Path(directory))
