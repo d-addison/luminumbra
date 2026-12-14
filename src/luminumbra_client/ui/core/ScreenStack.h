@@ -28,6 +28,9 @@ public:
         entries.pop_back();
         return true;
     }
+    std::size_t Depth() const {
+        return entries.size();
+    }
     bool HasParent() const {
         return entries.size() > 1;
     }
