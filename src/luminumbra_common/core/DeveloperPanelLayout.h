@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <string>
 
 namespace luminumbra::core {
 // Client-only geometry and open state, stored solely in user.developer.layouts.
@@ -10,6 +11,7 @@ struct DeveloperPanelLayout {
     float width = 480;
     float height = 520;
     bool open = false;
+    std::string dock = {};
     bool operator==(const DeveloperPanelLayout&) const = default;
 };
 inline bool ValidDeveloperPanelLayout(const DeveloperPanelLayout& layout) {

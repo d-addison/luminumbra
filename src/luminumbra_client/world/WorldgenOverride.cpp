@@ -1,5 +1,6 @@
 #include "world/WorldgenOverride.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -14,6 +15,7 @@
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 
+#include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/persistence/SavedJsonAdmission.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/KnobLayer.h"
@@ -117,6 +119,12 @@ CustomPresetResult BuildCustomPreset(const nlohmann::json& base,
             continue;
         }
 
+        if ((p.type == "bool" || p.path == "biomes.enabled") && p.value != "true" &&
+            p.value != "false" && p.value != "0" && p.value != "1") {
+            LUMINUMBRA_CORE_WARN("Skipping {} because the value is not boolean", p.path);
+            ++result.skipped;
+            continue;
+        }
         // The whole biome system has no explicit flag — it is on iff biomes.table is set. Map the
         // "biomes" toggle to that: off clears the table, on restores it (default if the base had
         // none).
@@ -186,33 +194,53 @@ KnobPresetResult BuildKnobResolvedPreset(const nlohmann::json& base,
                                          const std::vector<WorldGenParam>& params) {
     using namespace Luminumbra::world;
     KnobPresetResult result;
-    const auto resolved_base = ResolveEffectivePreset(base, TerrainPresetUse::NewWorld);
-
-    // 1. Split knob entries from raw advanced-panel override entries.
+    const auto effective = ResolveEffectivePreset(base, TerrainPresetUse::NewWorld);
+    const auto layer = ReadKnobLayer(effective);
+    const bool reopening = layer.present && layer.baseline.contains("generation_params") &&
+                           layer.baseline.at("generation_params").is_object();
+    auto resolved_base = effective;
     KnobVector knobs = NeutralKnobVector();
     std::vector<WorldGenParam> raw;
-    raw.reserve(params.size());
-    bool knob_moved = false;
+    raw.reserve(params.size() + layer.overrides.size());
+    if (reopening) {
+        // Re-evaluate the edited vector once against its original authored controls.
+        resolved_base["generation_params"] = layer.baseline.at("generation_params");
+        knobs = layer.knobs;
+        for (const auto& saved : layer.overrides)
+            raw.push_back({saved.path, saved.value, saved.type});
+    }
+    bool edited = false;
     for (const WorldGenParam& p : params) {
         if (p.type == "knob" || p.path.rfind("knob.", 0) == 0) {
             const std::string id = (p.path.rfind("knob.", 0) == 0) ? p.path.substr(5) : p.path;
             Knob k;
-            if (!KnobFromId(id, k))
+            if (!KnobFromId(id, k)) {
+                LUMINUMBRA_CORE_WARN("Skipping unknown terrain knob {}", p.path);
                 continue;
+            }
             float v = 0.5f;
-            if (!ParseFloat(p.value, v))
+            if (!ParseFloat(p.value, v)) {
+                LUMINUMBRA_CORE_WARN("Skipping {} because it requires a finite number", p.path);
                 continue;
-            if (v < 0.0f)
-                v = 0.0f;
-            if (v > 1.0f)
-                v = 1.0f;
-            knobs[static_cast<std::size_t>(k)] = v;
+            }
+            if (v < 0.0f || v > 1.0f) {
+                LUMINUMBRA_CORE_WARN("Clamping {} value {} to [0, 1]", p.path, v);
+                v = std::clamp(v, 0.0f, 1.0f);
+            }
+            auto& previous = knobs[static_cast<std::size_t>(k)];
+            edited |= previous != v;
+            previous = v;
             ++result.knob_count;
-            if (std::fabs(v - 0.5f) > 1e-4f)
-                knob_moved = true;
         } else {
+            edited = true;
+            std::erase_if(raw, [&](const auto& old) { return old.path == p.path; });
             raw.push_back(p);
         }
+    }
+    if (reopening && !edited) {
+        result.json = effective;
+        result.override_count = static_cast<int>(raw.size());
+        return result;
     }
 
     // 2. Apply the knob layer over the baseline (curated preset snapshot).
@@ -247,7 +275,8 @@ KnobPresetResult BuildKnobResolvedPreset(const nlohmann::json& base,
     //    (knobs + baseline snapshot + override diff) for exact reopen.
     result.json = resolved_base;
     WriteKnobLayer(result.json, resolved_base, knobs, overrides);
-    result.changed = knob_moved || !overrides.empty();
+    result.changed =
+        reopening ? result.json != effective : knobs != NeutralKnobVector() || !overrides.empty();
     return result;
 }
 
