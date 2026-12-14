@@ -403,6 +403,7 @@ def eviction_order(rows):
 def measurements(data):
     if not isinstance(data.get('far_budget'), dict):
         raise ValueError('far budget evidence is missing')
+    perf.require_hardware_gl_renderer(data)
     render_contract.validate_far_budget(data)
     rows = data['far_budget']['frames']
     phases = {}

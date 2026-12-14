@@ -17,10 +17,24 @@ play allocates no measurement ring. No system configuration entry is added.
 World generation, hash order, saves, preset revision 6, LMR1 container v2, world
 manifest v1 and FSD2 payload v3 are unaffected.
 
+All three render benchmark formats record a top-level `gl_renderer` object.
+Its `vendor`, `renderer` and `version` strings come from the startup GL context.
+The `software` boolean records whether the driver identifies a software device.
+For v3 and v4 the strings must agree with `adapter`. Recapture older results
+without this evidence before validating timings.
+
 New options are:
 
 - `--render-benchmark-schema v2|v3|v4` selects the artifact format; absent means v2.
   Unknown versions are refused with exit 2 before world creation.
+- `--allow-software-renderer` lets a diagnostic run proceed after the client
+  detects a software renderer such as llvmpipe. By default the client reports
+  `SoftwareGlRendererRefused`, names the timing mode and exits 2 before warmup.
+  This applies to benchmarks, runtime boot metrics, GPU pass timing, frame
+  attribution, profile flights, performance scenarios and the foliage GPU
+  budget. The flag leaves `software` true on software devices. These results
+  cannot qualify as hardware timings. Gameplay and visual-only captures need
+  no flag.
 - `--capture-size WxH` requests an undecorated framebuffer of that pixel size,
   with framebuffer scaling disabled. Each dimension must be in 1..16384 and the
   actual framebuffer must match; otherwise exit 2. Absent preserves the legacy
@@ -40,7 +54,7 @@ New options are:
   not activate features: validation fails unless declarations equal observations.
 
 Capture size and profiles also work with explicitly selected v2. They are inert
-when absent. Other new options require a benchmark output path. V3 automatically
+when absent. Schema, traversal and override options require a benchmark output path. V3 automatically
 creates a fresh world unless `--load-world` is supplied, and refuses scenario
 commands. A loaded traversal world must match its script seed, preset and content identities before
 measurement starts; disagreement is refused with exit 2. V3 needs
@@ -663,7 +677,8 @@ Committed and generated evidence has these compatibility rules:
 
 - `tools/perf/fixtures/adapter-mismatch.v3.json` is a synthetic v3 artifact with
   an Intel renderer and otherwise valid measurement data. Against the qualified
-  RTX 5070 Ti it must fail; repairing only the renderer is a positive control.
+  RTX 5070 Ti it must fail. Updating the renderer in both `adapter` and
+  `gl_renderer` gives a positive control.
   It is not a native performance capture. Missing/corrupt fixture data fails tests.
 - `tools/perf/fixtures/distribution.txt` contains a sample count, that many
   numeric samples, then p50/p95/p99/max/MAD. Both C++ and Python tests consume this
@@ -681,7 +696,10 @@ Committed and generated evidence has these compatibility rules:
   and runs in the existing Python CI lane. Its test inputs never become runtime
   defaults.
 - `tools/perf/test_render_runner.py` launches the shipping client in isolated runtime
-  directories. `RenderTraversalIntegrated` compares two actual captures;
+  directories with `--allow-software-renderer` for CI. On software GL it checks
+  that the validator rejects the capture. It uses a synthetic adapter only in
+  memory to test the rest of the report, preserving the original file.
+  `RenderTraversalIntegrated` compares two actual captures.
   `RenderBenchmarkImplicitCreationFailure`, `RenderBenchmarkOverrideCollection`
   and `RenderTraversalEmbeddedPresetRefusal` exercise the real failure and collection
   paths. These cases run in the ordinary lanes and fail rather than skip when
@@ -1307,8 +1325,11 @@ the renderer brackets each pass with GL timestamp queries held in a four-frame r
 results back without waiting: a result is read only after the driver reports it available, and
 a frame whose results are still pending when its slot is reused is dropped, never waited on.
 
-The process writes two files to `logs/` in its working directory:
+The process writes three files to `logs/` in its working directory.
 
+- `gpu-pass-timing.json` records `gl_renderer` under schema
+  `luminumbra.gpu_pass_timing.v1` after both CSVs close successfully.
+  Keep it alongside the CSVs for validation.
 - `gpu-pass-timing.csv`: exactly one row per `glfwSwapBuffers` presentation, including boot
   capture and nested scenario capture presentations. `frame` is a process-local presentation
   counter starting at 1, independent of render calls and `frame-attribution.csv` (which counts

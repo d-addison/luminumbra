@@ -390,8 +390,6 @@ class CheckerArgparseTests(MatrixTestBase):
             return {'verdict': 'PASS'}
 
         with mock.patch.object(capture, 'validate', fake_validate), \
-                mock.patch.object(capture.render_budget, 'evaluate',
-                                  return_value={'floor': {'verdict': 'pass'}}), \
                 mock.patch.object(sys, 'argv', argv[1:]), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(capture.main(), 0)

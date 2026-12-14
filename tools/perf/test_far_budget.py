@@ -34,6 +34,7 @@ def receipt_evidence(root):
         world.update(script=template['script'], script_sha256=template['script_sha256'],
                      pose=dict(x=0, y=80, z=0, yaw=0, pitch=0))
     verdict = {'schema': budget.render_budget.VERDICT_SCHEMA,
+               'gl_renderer': controls.artifact()['gl_renderer'],
                'floor': {'verdict': 'pass', 'limit_ms': budget.render_budget.FLOOR_MS, 'p99_ms': 1}}
     checked = dict(metrics={}, verdict=verdict, state='complete', reasons=[])
     text = budget.fixture_paths.decode_text(budget.read(budget.ROOT, template['script'], budget.MAX_SCRIPT_BYTES))

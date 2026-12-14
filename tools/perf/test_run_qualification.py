@@ -73,10 +73,14 @@ payload = {'schema': 'luminumbra.render_benchmark.v3',
            'profile': {'name': value('--perf-profile')},
            'width': width, 'height': height,
            'warmup_frames': int(value('--render-benchmark-warmup')),
-           'adapter': {'vendor': 'NVIDIA Corporation',
-                       'renderer': ('Mesa llvmpipe' if mode == 'wrongadapter'
-                                    else 'NVIDIA GeForce RTX 5070 Ti'),
+           'adapter': {'vendor': 'NVIDIA Corporation', 'renderer': 'NVIDIA GeForce RTX 5070 Ti',
                        'version': '4.6'}}
+if mode == 'software':
+    payload['adapter'].update(vendor='Mesa', renderer='llvmpipe')
+elif mode == 'wrongadapter':
+    payload['adapter'].update(vendor='Intel', renderer='Intel Xe')
+if mode != 'missingrenderer':
+    payload['gl_renderer'] = dict(payload['adapter'], software=mode == 'software')
 if value('--render-benchmark-frames') is not None:
     payload['frames'] = int(value('--render-benchmark-frames'))
 if mode != 'nop99':
@@ -126,6 +130,7 @@ document = {
     'workload_kind': 'fixed_view' if frames is not None else 'traversal',
     'profile': data['profile']['name'],
     'adapter': dict(data['adapter']),
+    'gl_renderer': data.get('gl_renderer'),
     'frames': frames,
     'floor': {'limit_ms': 16.67, 'p99_ms': p99,
               'verdict': 'pass' if p99 <= 16.67 else 'fail'},
@@ -158,13 +163,14 @@ def adapter(renderer=RENDERER):
 
 
 def verdict(value='pass'):
-    return {'schema': VERDICT_SCHEMA, 'floor': {'verdict': value}}
+    return {'schema': VERDICT_SCHEMA, 'floor': {'verdict': value},
+            'gl_renderer': dict(adapter(), software=False)}
 
 
 def verdict_for(workload_kind, p99=12.0):
     """A complete checker verdict for a quality traversal capture with the given kind."""
     return {'schema': VERDICT_SCHEMA, 'workload_kind': workload_kind, 'profile': 'quality',
-                'adapter': adapter(), 'frames': None,
+                'adapter': adapter(), 'gl_renderer': dict(adapter(), software=False), 'frames': None,
                 'floor': {'limit_ms': rq.render_budget.FLOOR_MS, 'p99_ms': p99, 'verdict': 'pass'},
                 'target': {'limit_ms': 8.33}}
 
@@ -962,7 +968,7 @@ class ProcessFailureTests(RunnerTestBase):
         document = self.load_qualification()
         cell = self.cell_of(document, SURFACE_CELL)
         self.assertEqual(cell['state'], 'pass')
-        self.assertEqual(cell['adapter']['renderer'], 'Mesa llvmpipe')
+        self.assertEqual(cell['adapter']['renderer'], 'Intel Xe')
         self.assertFalse(document['adapter_matches_qualified'])
         self.assertFalse(document['render_floor_qualified'])
 
@@ -1207,6 +1213,15 @@ class VerdictReconciliationTests(RunnerTestBase):
                        'workload': {'kind': 'fixed_view'}}
         reason = rq.verdict_reason(verdict_document, capture, {'kind': 'traversal'})
         self.assertEqual(reason, 'verdict-does-not-match-capture: workload_kind')
+
+    def test_custom_checker_cannot_admit_invalid_renderer_evidence(self):
+        for mode, message in (('software', 'software'), ('missingrenderer', 'missing gl_renderer')):
+            with self.subTest(mode=mode):
+                code, _, _ = self.run_main(self.argv('--only', SURFACE_CELL), {'FAKE_CLIENT_MODE': mode})
+                self.assertEqual(code, 1)
+                cell = self.cell_of(self.load_qualification(), SURFACE_CELL)
+                self.assertEqual(cell['state'], 'invalid')
+                self.assertIn(message, cell['reason'])
 
     def test_reconciled_verdict_passes(self):
         code, _, _ = self.run_main(self.argv('--only', SURFACE_CELL))
@@ -2745,6 +2760,17 @@ class AggregateTests(unittest.TestCase):
             document = self.aggregate(results)
         self.assertFalse(document['adapter_identical'])
         self.assertFalse(document['render_floor_qualified'])
+
+    def test_timing_verdict_requires_hardware_evidence(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing), placeholder_bindings():
+                results = self.baseline()
+                evidence = results[4]['verdict']
+                if missing:
+                    del evidence['gl_renderer']
+                else:
+                    evidence['gl_renderer']['software'] = True
+                self.assertFalse(self.aggregate(results)['render_floor_qualified'])
 
     def test_one_cell_verdict_none_breaks_qualification(self):
         with placeholder_bindings():
