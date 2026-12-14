@@ -4728,7 +4728,8 @@ TEST(RegionalWaterCadence, ReopenPreservesCursorDebtAndSealedMass) {
         P::SaveTransaction transaction(save, 4, {}, &P::WorldSaveService::member_digest);
         ASSERT_TRUE(transaction.begin(&errors));
         ASSERT_TRUE(service.save_world(live, save, &errors));
-        nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+        nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                                   {"terrainGenerationRevision", 1}};
         WorldClock(4).write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, save, &errors));

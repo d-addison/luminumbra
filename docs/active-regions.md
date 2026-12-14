@@ -129,11 +129,12 @@ snapshot: with active regions enabled, the first save with dirty chunks writes a
 resident chunks, including clean chunks in other regions. The disabled path keeps
 the legacy existing-save query: a plant-only save makes later saves incremental.
 Indexed saves use one compound transaction across chunk, plant, energy, ledger and metadata writers, including flag-off sessions writing an already indexed destination.
-Ordinary unindexed flag-off saves retain their existing bytes and partial-progress failure behavior.
+Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress failure behavior.
 
 Indexed metadata uses `container_version: 3` and `snapshotFormat: 1`; every indexed save includes a `luminumbra.persistence.world_manifest.v2` manifest, even without chunks or metadata.
 Either envelope witness requires the snapshot index; malformed, unreadable, oversized or future control files refuse admission.
-Valid legacy metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.
+Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility).
+With this marker, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.
 LMR1 payload version 2 and the snapshot index schema remain unchanged; older readers refuse the new envelope.
 Previously stripped draft saves cannot be distinguished retroactively from valid legacy saves, and fingerprints do not authenticate history.
 
@@ -363,8 +364,9 @@ region calls or the save operation under test. The metadata byte-layout oracle r
 `DefaultOffKeepsLegacyMetadataBytesAndTickZeroLoad`; creation timestamps are
 observations rather than pinned fixture inputs. Missing or changed fixture bytes
 fail the exact-byte test; these fixtures are never installed as runtime data.
-The unchanged LMR1/manifest validators supply their corruption and future-version
-refusals.
+For both fixtures, the test inserts only the required
+`terrainGenerationRevision` field into the expected manifest bytes. The
+historical files remain unchanged. See [world format compatibility](engine-guide.md).
 
 `test/fixtures/active-regions/devel-off-plant-edit/` is a second exact-byte
 oracle captured from the same origin/devel commit in this worktree. A seed-1337
