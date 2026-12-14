@@ -794,16 +794,18 @@ TEST_F(WorldOpenRefusal, TerrainGenerationRevisionGuardsStandaloneChunkSnapshots
     Write(path, manifest.dump());
     for (const bool remove_manifest : {false, true}) {
         SCOPED_TRACE(remove_manifest);
-        if (remove_manifest)
+        if (remove_manifest) {
             ASSERT_TRUE(fs::remove(path));
+        }
         errors.clear();
         EXPECT_FALSE(WorldSaveService{}.load_world(loaded, directory, errors));
         const auto chunk = WorldSaveService::read_chunk(directory, {0, 0, 0}, false);
         EXPECT_EQ(chunk.status, WorldSaveService::ChunkReadStatus::Error);
         EXPECT_EQ(WorldSaveService::region_read_count_for_testing(), reads);
         EXPECT_FALSE(errors.empty());
-        if (!errors.empty())
+        if (!errors.empty()) {
             EXPECT_NE(errors.front().find("Create a new world"), std::string::npos);
+        }
     }
 }
 
