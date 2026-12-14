@@ -554,7 +554,9 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
     ASSERT_EQ(requested, FarWorldMode::Ladder);
     const auto caves = ResolveFarWorldCaveField(
         config.param(luminumbra::core::SysParam::FarWorldCaveField, kDefaultFarWorldCaveFieldCode));
-    ASSERT_TRUE(caves);
+    ASSERT_TRUE(caves.has_value());
+    if (!caves.has_value())
+        return;
     TestSupport::HeadlessRoot saved;
     Luminumbra::world::GameSession session;
     session.SetRootPath(saved.root_string());
