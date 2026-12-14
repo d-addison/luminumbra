@@ -1548,18 +1548,203 @@ TEST(WaterDeterminism, BootSessionSmallRadiusMatchesForcedFullPreparation) {
 
 // Boot settle budgets and goldens for issue #1592. The controlled-legacy fixture is the CI
 // server-smoke configuration: every optional system off, perpetual river sources, so the settle
-// never goes quiet and runs to its pass cap. The streaming cap bounds the world so the fixture
-// settles in seconds; the numbers below are the unmodified devel values at that cap.
+// never goes quiet and runs to its pass cap. With the streaming cap of six the original
+// 241 passes stepped 4,476,224 cells. The 107-awake ceiling is first met at pass 215.
 constexpr int kLegacyStreamingRadiusCap = 6;
-constexpr int kLegacyBootSettlePassBudget = 241;
+constexpr int kLegacyBootSettlePassBudget = 217;
 constexpr std::size_t kLegacyBootAwakeChunkBudget = 107;
-constexpr std::uint64_t kLegacyBootCellsSteppedBudget = 4476224;
+constexpr std::uint64_t kLegacyBootCellsSteppedBudget = 4135232;
 constexpr std::size_t kLegacyBootWaterChunks = 354;
-constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 3645728005710254336ULL;
-constexpr const char* kLegacyBootWaterHash = "7f574da9a8b95103|waterSimCursor:v1:aef6cab640fe21d6";
-constexpr const char* kLegacyBootChunkHash = "02320dd589c3a92a";
+constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 14492896678973665768ULL;
+constexpr const char* kLegacyBootWaterHash = "d24fa819f050211d|waterSimCursor:v1:aef6cab640fe21d6";
+constexpr const char* kLegacyBootChunkHash = "2fea7ed022600e64";
 constexpr const char* kLegacyBootDiagnosticsJson =
-    R"({"bookkeeping":[193,0,0,0,0,0,0,0,1,8,1],"budget":[4,32,0,0,320,8192,354,354,354,202,0,0,0,0,0,0,0,0,0,0,0,193,167,167,26,0,false,true],"index":[9516,514,14671,467,334,738,709],"telemetry":[354,354,3598,840,1,0,0,0,0,false,0,257],"water":[0,0,222,14208,14208,354,55608,48519,true,427,54,0,0,0,0],"work":[5987,11800,0,0,0,6071,40768,0,0,0,0,1]})";
+    R"({"bookkeeping":[0,0,181,0,0,0,0,0,1,8,1],"budget":[4,32,0,0,0,8192,354,354,354,202,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,false,false],"index":[8744,466,13706,467,334,738,709],"telemetry":[354,354,3264,788,1,0,0,0,0,false,0,233],"water":[0,0,222,14208,14208,354,55608,48453,true,416,54,0,0,0,0],"work":[5623,10860,0,0,0,6071,0,0,0,0,0,1]})";
+
+TEST(WaterDeterminism, BootDrySlopeRefreshesSurfaceAndRespondsToNewWater) {
+    BootSettleWorld fixture(1337);
+    fixture.water.SetHydrology(false, 0, 0);
+    auto& chunk = *fixture.chunk;
+    chunk.water_src_mm.assign(64, 0);
+    chunk.water_depth_mm.assign(64, 0);
+    chunk.water_bed_mm.front() = 99000;
+    chunk.max_water_delta_last_tick = 1.0f;
+    fixture.Step();
+    EXPECT_EQ(chunk.water_depth_mm, std::vector<std::int32_t>(64, 0));
+    EXPECT_EQ(chunk.water_edge_flux, std::vector<std::int32_t>(128, 0));
+    EXPECT_EQ(chunk.max_water_delta_last_tick, 0.0f);
+    EXPECT_EQ(chunk.ticks_below_threshold, 1);
+    ASSERT_EQ(chunk.water_level_data.size(), 64u);
+    EXPECT_EQ(chunk.water_level_data.front(), 99.0f);
+    EXPECT_EQ(chunk.water_level_data.back(), 100.0f);
+
+    chunk.water_src_mm.front() = 24;
+    fixture.Step();
+    EXPECT_EQ(chunk.water_depth_mm.front(), 24);
+    EXPECT_EQ(chunk.ticks_below_threshold, 0);
+    EXPECT_TRUE(fixture.water.dbg_mass_ok());
+}
+
+// An isolated lake has to finish redistributing its initial volume even while
+// a separate channel receives water every pass. A dry footprint, finite water,
+// rain or an explicit source must keep the original budget.
+TEST(WaterDeterminism, BootRiverBudgetRequiresSpringsAndLeavesClosedLakeSettled) {
+    using namespace Luminumbra;
+    BootSettleWorld fixture(1337);
+    const auto lake = TestSupport::SchedulerChunk(1, 8);
+    ASSERT_TRUE(fixture.world.adopt_streamed_chunk(lake));
+    fixture.water.SetHydrology(false, 0, 0);
+    fixture.Step();
+    EXPECT_FALSE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+    ASSERT_EQ(fixture.chunk->water_src_mm.size(), 64u);
+    fixture.chunk->water_src_mm.front() = 24;
+    for (int pass = 1; pass < kLegacyBootSettlePassBudget; ++pass) {
+        fixture.Step();
+        ASSERT_TRUE(fixture.water.dbg_mass_ok());
+    }
+    EXPECT_TRUE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+    const auto settled = lake->water_depth_mm;
+    std::int64_t total = 0;
+    for (const auto depth : settled)
+        total += depth;
+    EXPECT_EQ(total, 66000); // 64 x 1000 mm plus the fixture's 2000 mm pulse.
+    EXPECT_TRUE(lake->is_water_sleeping.load());
+    for (int pass = kLegacyBootSettlePassBudget; pass < 241; ++pass)
+        fixture.Step();
+    EXPECT_EQ(lake->water_depth_mm, settled);
+    fixture.water.SetHydrology(true, 0, 0);
+    EXPECT_FALSE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+    fixture.water.SetHydrology(false, 1, 0);
+    EXPECT_FALSE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+    fixture.water.SetHydrology(false, 0, 0);
+    fixture.Source(40.0f);
+    EXPECT_FALSE(fixture.water.HasPerpetualBootRiver(fixture.registry));
+}
+
+namespace {
+
+// Configures one boot-river preset session. Callers wrap it in ASSERT_NO_FATAL_FAILURE.
+void PrepareBootRiverSession(GameSession& session,
+                             const nlohmann::json& systems,
+                             bool regional,
+                             JobSystem& jobs,
+                             const HeadlessRoot& root) {
+    session.ApplySystemConfig(luminumbra::core::SystemConfig::FromJsonString(systems.dump()));
+    if (!regional) {
+        session.SetFiniteHydrologyEnabled(false);
+        session.SetEcologyTuning({});
+        session.SetWildlifeFoliageTuning({});
+        session.SetThirstTuning({});
+        session.SetScavengingTuning({});
+        session.SetForagingTuning({});
+        session.SetReproductionTuning({});
+        session.SetCircadianAmplitude(1.0f);
+        session.SetPlantMutationRate(0.05f);
+    }
+    session.SetJobSystem(&jobs);
+    session.SetRootPath(root.root_string());
+    if (!session.CreateWorld("BootRiverPreset", "1337", "default")) {
+        FAIL() << "Cannot create river preset world";
+    }
+    auto* world = session.GetWorldSystem();
+    world->debug_set_streaming_radius_cap(regional ? 1 : kLegacyStreamingRadiusCap);
+    if (!regional) {
+        world->SetWaterHydrology(false, 0, 0);
+    }
+    if (!world->EnsureSurfaceReadyNear(
+            session.GetMetadata().spawnPoint, session.GetPhysicsSystem(), 1, 1)) {
+        FAIL() << "Cannot prepare river preset surface";
+    }
+}
+
+void CaptureBootRiverState(GameSession& session,
+                           Luminumbra::WorldStreamingState& state,
+                           const char* label) {
+    for (const auto& chunk : session.GetWorldSystem()->snapshot_streamed_chunks()) {
+        if (!state.insert_chunk(chunk)) {
+            FAIL() << "Cannot capture " << label << " chunk";
+        }
+    }
+}
+
+// Pins the legacy revision goldens, then continues the early copy to the former 241-pass
+// cutoff. All previously wet spring cells must already carry water at boot, and each omitted
+// step must account for its exact integer discharge and sinks across chunk boundaries.
+void ExpectLegacyBootGoldensAndContinuation(
+    GameSession& early,
+    const GameSession::BootSettleStats& early_stats,
+    const GameSession::BootSettleStats& full_stats,
+    const Luminumbra::WorldStreamingState& early_state,
+    const Luminumbra::WorldStreamingState& full_state,
+    const std::string& snapshot,
+    const Luminumbra::Persistence::AuthorityCaptureResult& early_hash,
+    const Luminumbra::Persistence::AuthorityCaptureResult& full_hash,
+    const nlohmann::json& diagnostics) {
+    using namespace Luminumbra;
+    // Floors: the fixture must keep seeded rivers awake, or the budgets below prove nothing.
+    EXPECT_GT(early_stats.awake, 0u);
+    EXPECT_GT(early_stats.legacy_water_cells_stepped, 0u);
+    EXPECT_TRUE(early.GetWaterSystem()->dbg_mass_ok());
+    EXPECT_GT(early.GetWaterSystem()->dbg_seam_wet_pairs(), 0);
+    EXPECT_EQ(early_stats.iterations, kLegacyBootSettlePassBudget);
+    EXPECT_EQ(full_stats.iterations, kLegacyBootSettlePassBudget);
+    EXPECT_LE(early_stats.awake, kLegacyBootAwakeChunkBudget);
+    EXPECT_LE(early_stats.legacy_water_cells_stepped, kLegacyBootCellsSteppedBudget);
+    // Revision 16 goldens must hold across worker counts.
+    const auto full_snapshot =
+        Persistence::SerializeWorldStreamingStateSnapshotJson(full_state, true);
+    EXPECT_EQ(Core::Fnv1a64(snapshot.data(), snapshot.size(), Core::kFnv1a64StandardBasis),
+              kLegacyBootSnapshotFnv1a64);
+    EXPECT_EQ(
+        Core::Fnv1a64(full_snapshot.data(), full_snapshot.size(), Core::kFnv1a64StandardBasis),
+        kLegacyBootSnapshotFnv1a64);
+    if (!early_hash.capture.has_value() || !full_hash.capture.has_value()) {
+        ADD_FAILURE() << "both boot copies must produce an authority hash capture";
+        return;
+    }
+    EXPECT_EQ(early_hash.capture->sub.water, kLegacyBootWaterHash);
+    EXPECT_EQ(full_hash.capture->sub.water, kLegacyBootWaterHash);
+    EXPECT_EQ(early_hash.capture->chunk, kLegacyBootChunkHash);
+    EXPECT_EQ(full_hash.capture->chunk, kLegacyBootChunkHash);
+    EXPECT_EQ(diagnostics.dump(), kLegacyBootDiagnosticsJson);
+    EXPECT_EQ(early_stats.water_chunks, kLegacyBootWaterChunks);
+
+    auto* world = early.GetWorldSystem();
+    auto* water = early.GetWaterSystem();
+    world->SetWaterBootSettleMode(true);
+    std::int64_t net_input = 0;
+    for (int pass = kLegacyBootSettlePassBudget; pass < 241; ++pass) {
+        world->update(
+            early.GetRegistry(), early.GetMetadata().spawnPoint, early.GetPhysicsSystem());
+        world->wait_for_streaming_jobs();
+        EXPECT_TRUE(water->dbg_mass_ok());
+        net_input += water->dbg_last_source_mm() - water->dbg_last_sink_mm();
+    }
+    world->SetWaterBootSettleMode(false);
+    std::int64_t volume_change = 0;
+    std::size_t wet_sources = 0;
+    for (const auto& chunk : early_state.snapshot_chunks()) {
+        const auto boot = full_state.find_chunk(chunk->get_id());
+        ASSERT_NE(boot, nullptr);
+        ASSERT_EQ(chunk->water_depth_mm.size(), boot->water_depth_mm.size());
+        ASSERT_EQ(chunk->water_src_mm.size(), chunk->water_depth_mm.size());
+        for (std::size_t i = 0; i < chunk->water_depth_mm.size(); ++i) {
+            volume_change +=
+                static_cast<std::int64_t>(chunk->water_depth_mm[i]) - boot->water_depth_mm[i];
+            if (chunk->water_src_mm[i] > 0 && chunk->water_depth_mm[i] > 0) {
+                ++wet_sources;
+                EXPECT_GT(boot->water_depth_mm[i], 0);
+            }
+        }
+    }
+    EXPECT_EQ(wet_sources, 2186u);
+    EXPECT_EQ(volume_change, net_input);
+    const auto previous = Persistence::SerializeWorldStreamingStateSnapshotJson(early_state, true);
+    EXPECT_EQ(Core::Fnv1a64(previous.data(), previous.size(), Core::kFnv1a64StandardBasis),
+              3645728005710254336ULL);
+}
+
+} // namespace
 
 // Independent full preparation must produce the same water bytes and authority hashes.
 TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
@@ -1593,35 +1778,8 @@ TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
             }
         }
         GameSession early, full;
-        for (auto* session : {&early, &full}) {
-            session->ApplySystemConfig(
-                luminumbra::core::SystemConfig::FromJsonString(systems.dump()));
-            if (!regional) {
-                session->SetFiniteHydrologyEnabled(false);
-                session->SetEcologyTuning({});
-                session->SetWildlifeFoliageTuning({});
-                session->SetThirstTuning({});
-                session->SetScavengingTuning({});
-                session->SetForagingTuning({});
-                session->SetReproductionTuning({});
-                session->SetCircadianAmplitude(1.0f);
-                session->SetPlantMutationRate(0.05f);
-            }
-            session->SetJobSystem(session == &full ? &jobs_many : &jobs_one);
-            session->SetRootPath(root.root_string());
-            if (!session->CreateWorld("BootRiverPreset", "1337", "default")) {
-                FAIL() << "Cannot create river preset world";
-            }
-            auto* world = session->GetWorldSystem();
-            world->debug_set_streaming_radius_cap(regional ? 1 : kLegacyStreamingRadiusCap);
-            if (!regional) {
-                world->SetWaterHydrology(false, 0, 0);
-            }
-            if (!world->EnsureSurfaceReadyNear(
-                    session->GetMetadata().spawnPoint, session->GetPhysicsSystem(), 1, 1)) {
-                FAIL() << "Cannot prepare river preset surface";
-            }
-        }
+        ASSERT_NO_FATAL_FAILURE(PrepareBootRiverSession(early, systems, regional, jobs_one, root));
+        ASSERT_NO_FATAL_FAILURE(PrepareBootRiverSession(full, systems, regional, jobs_many, root));
         GameSession::BootSettleStats early_stats, full_stats;
         double early_settle_ms = 0.0;
         {
@@ -1646,16 +1804,8 @@ TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
         EXPECT_LE(early_stats.iterations, full_stats.iterations);
         EXPECT_LE(early_stats.legacy_water_cells_stepped, full_stats.legacy_water_cells_stepped);
         WorldStreamingState early_state, full_state;
-        for (const auto& chunk : early.GetWorldSystem()->snapshot_streamed_chunks()) {
-            if (!early_state.insert_chunk(chunk)) {
-                FAIL() << "Cannot capture river preset chunk";
-            }
-        }
-        for (const auto& chunk : full.GetWorldSystem()->snapshot_streamed_chunks()) {
-            if (!full_state.insert_chunk(chunk)) {
-                FAIL() << "Cannot capture river preset reference chunk";
-            }
-        }
+        ASSERT_NO_FATAL_FAILURE(CaptureBootRiverState(early, early_state, "river preset"));
+        ASSERT_NO_FATAL_FAILURE(CaptureBootRiverState(full, full_state, "river preset reference"));
         const auto snapshot =
             Persistence::SerializeWorldStreamingStateSnapshotJson(early_state, true);
         EXPECT_EQ(snapshot,
@@ -1675,39 +1825,15 @@ TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
         EXPECT_EQ(diagnostics,
                   BootSettleDiagnostics(*full.GetWorldSystem(), *full.GetWaterSystem()));
         if (!regional) {
-            // Floors: the fixture must keep seeded rivers awake, or the budgets below prove
-            // nothing.
-            EXPECT_GT(early_stats.awake, 0u);
-            EXPECT_GT(early_stats.legacy_water_cells_stepped, 0u);
-            std::size_t river_source_cells = 0;
-            for (const auto& chunk : early.GetWorldSystem()->snapshot_streamed_chunks()) {
-                river_source_cells += static_cast<std::size_t>(
-                    std::count_if(chunk->water_src_mm.begin(),
-                                  chunk->water_src_mm.end(),
-                                  [](std::int32_t source) { return source > 0; }));
-            }
-            EXPECT_GT(river_source_cells, 0u);
-            // Budgets are the unmodified devel values at the fixed streaming cap. They are
-            // ratchets: a change that steps more cells, wakes more chunks or needs more passes
-            // than devel did fails here instead of showing up as a CI smoke regression.
-            EXPECT_LE(early_stats.iterations, kLegacyBootSettlePassBudget);
-            EXPECT_LE(early_stats.awake, kLegacyBootAwakeChunkBudget);
-            EXPECT_LE(early_stats.legacy_water_cells_stepped, kLegacyBootCellsSteppedBudget);
-            // Goldens captured from unmodified devel. The settle is byte-identical for any
-            // worker count, so both sessions must reproduce them exactly.
-            const auto full_snapshot =
-                Persistence::SerializeWorldStreamingStateSnapshotJson(full_state, true);
-            EXPECT_EQ(Core::Fnv1a64(snapshot.data(), snapshot.size(), Core::kFnv1a64StandardBasis),
-                      kLegacyBootSnapshotFnv1a64);
-            EXPECT_EQ(Core::Fnv1a64(
-                          full_snapshot.data(), full_snapshot.size(), Core::kFnv1a64StandardBasis),
-                      kLegacyBootSnapshotFnv1a64);
-            EXPECT_EQ(early_hash.capture->sub.water, kLegacyBootWaterHash);
-            EXPECT_EQ(full_hash.capture->sub.water, kLegacyBootWaterHash);
-            EXPECT_EQ(early_hash.capture->chunk, kLegacyBootChunkHash);
-            EXPECT_EQ(full_hash.capture->chunk, kLegacyBootChunkHash);
-            EXPECT_EQ(diagnostics.dump(), kLegacyBootDiagnosticsJson);
-            EXPECT_EQ(early_stats.water_chunks, kLegacyBootWaterChunks);
+            ASSERT_NO_FATAL_FAILURE(ExpectLegacyBootGoldensAndContinuation(early,
+                                                                           early_stats,
+                                                                           full_stats,
+                                                                           early_state,
+                                                                           full_state,
+                                                                           snapshot,
+                                                                           early_hash,
+                                                                           full_hash,
+                                                                           diagnostics));
         } else {
             EXPECT_EQ(early_stats.legacy_water_cells_stepped, 0u);
         }
