@@ -93,6 +93,11 @@ bool KnownDeveloperWidget(const std::string& id) {
                                    "render.wireframe",
                                    "world.generation",
                                    "client.settings",
+                                   "assets.models",
+                                   "assets.materials",
+                                   "assets.animations",
+                                   "render.environment",
+                                   "system.config",
                                    "runtime.time",
                                    "runtime.time_indicator",
                                    "player.state",
@@ -322,11 +327,16 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
                         LUMINUMBRA_CORE_WARN("Ignoring malformed developer layout entry: {}", id);
                         continue;
                     }
-                    const DeveloperPanelLayout layout{static_cast<float>(x),
-                                                      static_cast<float>(y),
-                                                      static_cast<float>(width),
-                                                      static_cast<float>(height),
-                                                      record["open"].get<bool>()};
+                    DeveloperPanelLayout layout{static_cast<float>(x),
+                                                static_cast<float>(y),
+                                                static_cast<float>(width),
+                                                static_cast<float>(height),
+                                                record["open"].get<bool>()};
+                    if (record.contains("dock") && record["dock"].is_string()) {
+                        const auto side = record["dock"].get<std::string>();
+                        if (side == "left" || side == "right" || side == "bottom")
+                            layout.dock = side;
+                    }
                     if (!ValidDeveloperPanelLayout(layout)) {
                         LUMINUMBRA_CORE_WARN("Ignoring malformed developer layout entry: {}", id);
                         continue;
@@ -381,6 +391,11 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
         }
         if (v.contains("fov") && v["fov"].is_number())
             user.fov = v["fov"].get<float>();
+        if (v.contains("text_scale") && v["text_scale"].is_number())
+            user.text_scale =
+                static_cast<float>(std::clamp(v["text_scale"].get<double>(), 0.85, 1.5));
+        if (v.contains("high_contrast") && v["high_contrast"].is_boolean())
+            user.high_contrast = v["high_contrast"].get<bool>();
         if (v.contains("ui_scale") && v["ui_scale"].is_number())
             user.ui_scale = v["ui_scale"].get<float>();
         if (v.contains("mouse_sensitivity") && v["mouse_sensitivity"].is_number())
@@ -911,6 +926,8 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
         {"vsync", resolved.frame_pacing.vsync},
         {"frame_cap", resolved.frame_pacing.frame_cap},
         {"fov", m_user.fov},
+        {"text_scale", m_user.text_scale},
+        {"high_contrast", m_user.high_contrast},
         {"ui_scale", m_user.ui_scale},
         {"mouse_sensitivity", m_user.mouse_sensitivity},
     };
@@ -949,6 +966,8 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
                                         {"width", layout.width},
                                         {"height", layout.height},
                                         {"open", layout.open}};
+            if (!layout.dock.empty())
+                developer["layouts"][id]["dock"] = layout.dock;
             ++layout_count;
         }
         for (const auto& [id, binding] : m_user.developer.bindings) {

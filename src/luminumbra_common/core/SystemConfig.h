@@ -74,6 +74,8 @@ struct UserSettings {
     int frame_cap = 0;                      // 0 = unlimited; choices in kFrameCaps.
     float fov = 45.0f;
     float render_scale = 1.0f; // Compatibility mirror on load; graphics owns persistence.
+    float text_scale = 1.0f;
+    bool high_contrast = false;
     float ui_scale = 1.0f; // HUD/UI density-independent-pixel ratio (0.5..2.5); 1.0 = native px.
                            // Lets players scale the HUD up on big/4K/ultrawide displays.
     float mouse_sensitivity = 0.025f; // 25% of the prior 0.1 default (owner request 2026-06-18)

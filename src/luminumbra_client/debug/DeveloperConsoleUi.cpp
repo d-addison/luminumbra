@@ -1,6 +1,9 @@
 #include "debug/DeveloperConsole.h"
 #include "debug/widgets/DeveloperWidgetUi.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <imgui.h>
 
 namespace Luminumbra::Client::Debug {
@@ -24,18 +27,63 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                 SavePreferences();
             if (IsCapturing())
                 ImGui::Text("Binding %s: press a key (Escape cancels)", m_capture.c_str());
-            ImGui::InputText("Search widgets", m_search.data(), m_search.size());
+            ImGui::InputTextWithHint("Palette",
+                                     "Find modules, parameters or commands",
+                                     m_search.data(),
+                                     m_search.size());
+            const std::string search = m_search.data();
+            const auto matches = [&](const std::string& text) {
+                return search.empty() || std::search(text.begin(),
+                                                     text.end(),
+                                                     search.begin(),
+                                                     search.end(),
+                                                     [](unsigned char a, unsigned char b) {
+                                                         return std::tolower(a) == std::tolower(b);
+                                                     }) != text.end();
+            };
             if (ImGui::BeginChild("Inventory", ImVec2(0, 230), true)) {
+                if (!search.empty()) {
+                    for (const auto& command : m_commands.List()) {
+                        if (!matches(command.name + " " + command.description))
+                            continue;
+                        if (ImGui::Selectable(
+                                ("> " + command.name + "   " + command.description).c_str())) {
+                            std::snprintf(m_input.data(),
+                                          m_input.size(),
+                                          "%s%s",
+                                          command.name.c_str(),
+                                          command.arguments.empty() ? "" : " ");
+                            m_focusInput = true;
+                        }
+                    }
+                }
                 for (const auto& def : m_widgets.List()) {
-                    const std::string search = m_search.data();
-                    if (!search.empty() &&
-                        (def.id + def.title + def.category + def.description).find(search) ==
-                            std::string::npos)
+                    const bool module = matches(def.id + " " + def.title + " " + def.category +
+                                                " " + def.description);
+                    bool parameter = false;
+                    const auto* fields = !search.empty() && def.current_fields
+                                             ? def.current_fields()
+                                             : &def.parameters;
+                    if (!search.empty() && fields)
+                        for (const auto& p : *fields) {
+                            if (!matches(p.id + " " + p.label + " " + p.tooltip))
+                                continue;
+                            parameter = true;
+                            if (ImGui::Selectable(
+                                    (def.title + " / " + p.label + "##" + def.id + p.id).c_str())) {
+                                auto& filter = m_widgets.ParameterFilter(def.id);
+                                std::snprintf(filter.data(), filter.size(), "%s", p.id.c_str());
+                                m_widgets.SetVisible(def.id, true);
+                                ImGui::SetWindowFocus((def.title + "###" + def.id).c_str());
+                            }
+                        }
+                    if (!module && !parameter)
                         continue;
                     ImGui::PushID(def.id.c_str());
                     const auto& available = m_inventoryAvailability.at(def.id);
                     const bool action_only = def.presentation == Presentation::ActionOnly;
-                    ImGui::Text("%s / %s — %s",
+                    ImGui::Text("%s %s / %s - %s",
+                                def.icon.c_str(),
                                 def.category.c_str(),
                                 def.title.c_str(),
                                 action_only                 ? "action only"
@@ -61,8 +109,10 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                                     FormatKeyChord(m_bindings.Get(binding.id)).c_str());
                         if (!def.shortcuts.empty()) {
                             ImGui::SameLine();
+                            ImGui::BeginDisabled(!available.available);
                             if (ImGui::SmallButton("Run"))
                                 InvokeAction(binding.id);
+                            ImGui::EndDisabled();
                         }
                         ImGui::SameLine();
                         if (ImGui::SmallButton("Rebind"))
