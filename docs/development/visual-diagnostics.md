@@ -592,10 +592,11 @@ No forward, atmosphere, sky or shadow producer coverage is inferred here.
 ## C: Linux shader lane
 
 Add steps to the fast Linux lane on GitHub-hosted public-repository runners with
-zero extra billing. Install `glslang-tools` from apt. Compile on **every PR**,
-including documentation-only changes; this step must sit outside the native path
-gate. Do not add a required check, change rulesets, compiler/linker flags, build
-types or cache keys. Missing compiler or unclassified shader files fail the lane.
+zero extra billing. After checkout, run `tools/ci/apt_install.sh glslang-tools`.
+Compile on **every PR**, including documentation-only changes. Keep this step
+outside the native path gate. Do not add a required check or change rulesets,
+compiler/linker flags, build types or cache keys. Missing compiler or unclassified
+shader files fail the lane.
 
 Inventory every `res/shaders` file: `.vert`→vert, `.frag`→frag, `.geom`→geom,
 `.comp`→comp, `.tesc`→tesc, `.tese`→tese; `.glsl` fragments must be covered by
