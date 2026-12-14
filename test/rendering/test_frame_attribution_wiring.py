@@ -1499,7 +1499,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Static preview eagerly builds its program in its renderer constructor, outside the world frame loop.'),
         ('rendering/ImpostorBake.cpp', 'CompileBakeProgram'):
             ("exempt", 'Atlas bake helper for offline tooling and startup baking, outside the world frame loop.'),
-        ('rendering/Shader.cpp', 'LoadProgramBinary'):
+        ('rendering/rhi/gl/ProgramBinaryCache.cpp', 'LoadProgramBinary'):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
         ('rendering/Shader.cpp', 'Shader::buildProgram'):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
