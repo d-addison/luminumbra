@@ -3340,8 +3340,14 @@ void RenderPipeline::render_frame(entt::registry& registry,
     const auto purpose = m_offscreen_target_active ? FarWorldPurpose::OffscreenPreview
                          : m_far_world_preview     ? FarWorldPurpose::Preview
                                                    : FarWorldPurpose::World;
-    if (m_far_session && purpose == FarWorldPurpose::World)
+    double refresh_ms = 0.0;
+    if (m_far_session && purpose == FarWorldPurpose::World) {
+        const auto refresh_start = std::chrono::steady_clock::now();
         prepare_far_world_session(world_system, camera, presentation);
+        refresh_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                               refresh_start)
+                         .count();
+    }
     select_frame_far_world(
         FarWorldSubmissionOverride(
             ApplyLegacyFarWorldEnable(m_far_world->Selection(purpose), m_legacy_far_enabled),
@@ -3351,6 +3357,8 @@ void RenderPipeline::render_frame(entt::registry& registry,
     ++m_far_world_frame;
     prepare_frame(
         registry, world_system, camera, deltaTime, wireframe, presentation, sky_publication);
+    // prepare_frame resets the pass stats, including on upload-only frames.
+    m_last_render_pass_stats.cpu_far_refresh_ms = refresh_ms;
     if (!m_frame_prepared.valid)
         return;
     if (m_far_session && purpose == FarWorldPurpose::World)

@@ -57,6 +57,24 @@ struct FarWorldAuthorityState {
     std::size_t wanted_count = 0, pending_count = 0;
     bool overflow = false, all_dirty = false, index_failed = false;
     Producer::Counters counters;
+    Producer::CaptureReason pending_reason() const {
+        using Reason = Producer::CaptureReason;
+        if (overflow)
+            return Reason::Overflow;
+        if (all_dirty)
+            return Reason::AllDirty;
+        if (!pending_count)
+            return Reason::None;
+        switch (pending.front().kind) {
+            case FarWorldAuthorityChange::Terrain:
+                return Reason::Terrain;
+            case FarWorldAuthorityChange::Water:
+                return Reason::Water;
+            case FarWorldAuthorityChange::Membership:
+                return Reason::Membership;
+        }
+        return Reason::AllDirty;
+    }
 };
 namespace {
 FarVolumeMemoryLease AdmitProducerControl(const Producer::Limits& limits) {
@@ -327,6 +345,10 @@ void FarWorldAuthorityChanges::membership(const std::shared_ptr<Chunk>& chunk,
     const auto& coords = chunk->get_coords();
     const auto key = std::tuple(coords.x, coords.z, coords.y);
     auto member = state_->index.find(key);
+    // Keep every resident indexed and bound for future edits. Pure generation
+    // neither supplies nor masks an owner in copy_published(). A replacement
+    // can still remove authority, even when the incoming chunk is pristine.
+    bool authority_changed = chunk->has_simulation_authority();
     if (present) {
         chunk->bind_far_world_authority_changes(weak_from_this());
         if (member == state_->index.end()) {
@@ -344,6 +366,8 @@ void FarWorldAuthorityChanges::membership(const std::shared_ptr<Chunk>& chunk,
         if (destination == chunk) {
             return;
         }
+        if (destination && destination->has_simulation_authority())
+            authority_changed = true;
         const auto& other = parked ? member->second.live : member->second.parked;
         if (destination && destination != other) {
             destination->bind_far_world_authority_changes({});
@@ -365,7 +389,8 @@ void FarWorldAuthorityChanges::membership(const std::shared_ptr<Chunk>& chunk,
             state_->spare_nodes[state_->spare_count++] = state_->index.extract(member);
         }
     }
-    NotifyLocked(*state_, coords, FarWorldAuthorityChange::Membership);
+    if (authority_changed)
+        NotifyLocked(*state_, coords, FarWorldAuthorityChange::Membership);
 }
 void FarWorldAuthorityChanges::clear() {
     const std::lock_guard lock(state_->mutex);
@@ -451,8 +476,8 @@ struct FarWorldAuthorityProducer::Impl {
         std::copy_n(value.begin(), read_error_size, read_error.begin());
     }
     bool retired = false;
-    bool configured = false, source_ready = false, queued = false, paused = false,
-         requested = false;
+    CaptureReason queued = CaptureReason::None;
+    bool configured = false, source_ready = false, paused = false, requested = false;
 };
 FarWorldAuthorityProducer::FarWorldAuthorityProducer(const Limits& limits)
     : FarWorldAuthorityProducer(limits, AdmitProducerControl(limits)) {}
@@ -493,6 +518,7 @@ FarWorldAuthorityProducer::DirtyTiles FarWorldAuthorityProducer::tick() {
     auto& state = *impl_->state;
     const std::lock_guard lock(state.mutex);
     DirtyTiles dirty;
+    dirty.reason = state.pending_reason();
     dirty.overflow = state.overflow;
     if (state.overflow || state.all_dirty) {
         for (std::size_t slot = 0; slot < state.wanted_count; ++slot) {
@@ -672,7 +698,7 @@ bool FarWorldAuthorityProducer::admit_saved_source(const std::filesystem::path& 
     impl_->source_ready = true;
     if (impl_->requested) {
         cancel_capture();
-        impl_->queued = !partial;
+        impl_->queued = partial ? CaptureReason::None : CaptureReason::SavedSource;
     }
     if (partial) {
         impl_->error = Error::CommittedReadRefused;
@@ -737,17 +763,20 @@ bool FarWorldAuthorityProducer::request_capture(std::span<const Save::AuthorityW
         }
     }
     impl_->requested = true;
-    impl_->queued = true;
+    impl_->queued = CaptureReason::Request;
     return true;
 }
 
-bool FarWorldAuthorityProducer::needs_capture_boundary() const {
+FarWorldAuthorityProducer::CaptureReason
+FarWorldAuthorityProducer::capture_boundary_reason() const {
     if (!impl_->requested || !impl_->source_ready || impl_->paused || impl_->active) {
-        return false;
+        return CaptureReason::None;
     }
+    if (impl_->queued != CaptureReason::None)
+        return impl_->queued;
     const auto& state = *impl_->state;
     const std::lock_guard lock(state.mutex);
-    return impl_->queued || state.all_dirty || state.overflow || state.pending_count != 0;
+    return state.pending_reason();
 }
 
 FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble() {
@@ -884,7 +913,8 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget, bool
         return 0;
     }
     const auto dirty = tick();
-    impl_->queued = impl_->queued || dirty.tiles.any();
+    if (impl_->queued == CaptureReason::None && dirty.tiles.any())
+        impl_->queued = dirty.reason;
     if (impl_->active) {
         if (impl_->age >= impl_->capture_limits.deadline_frames) {
             cancel_capture();
@@ -900,13 +930,13 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget, bool
         if (impl_->paused) {
             return 0;
         }
-    } else if (impl_->paused || !impl_->queued || !impl_->source_ready) {
+    } else if (impl_->paused || impl_->queued == CaptureReason::None || !impl_->source_ready) {
         return 0;
     }
     std::uint64_t work = 0;
     try {
         if (!impl_->active) {
-            impl_->queued = false;
+            impl_->queued = CaptureReason::None;
             impl_->progress = {};
             const auto& clock = impl_->capture_limits.clock;
             const auto start = clock.now(clock.context);
@@ -1016,7 +1046,7 @@ void FarWorldAuthorityProducer::fence_source_reads(bool paused) {
 void FarWorldAuthorityProducer::invalidate_source() {
     cancel_capture();
     impl_->source_ready = false;
-    impl_->queued = !impl_->retired;
+    impl_->queued = impl_->retired ? CaptureReason::None : CaptureReason::SavedSource;
     impl_->error = Error::AuthorityUnavailable;
 }
 void FarWorldAuthorityProducer::retire() {
@@ -1042,7 +1072,7 @@ bool FarWorldAuthorityProducer::refresh_saved_source(const std::filesystem::path
     invalidate_source();
     const bool admitted = admit_saved_source(root, impl_->capture_limits.read, error);
     if (admitted && partial) {
-        impl_->queued = false;
+        impl_->queued = CaptureReason::None;
         impl_->error = Error::CommittedReadRefused;
         impl_->set_read_error("source changed");
     }
@@ -1056,17 +1086,17 @@ const FarWorldAuthorityProducer::SourceCapture* FarWorldAuthorityProducer::captu
 }
 FarWorldAuthorityProducer::CaptureStatus FarWorldAuthorityProducer::capture_status() const {
     const auto serving = impl_->serving ? impl_->serving->serial : 0;
+    const bool queued = impl_->queued != CaptureReason::None;
     return {.error = impl_->error,
             .serving_serial = serving,
-            .target_serial =
-                impl_->queued && impl_->serial < std::numeric_limits<std::uint64_t>::max()
-                    ? impl_->serial + 1
-                    : impl_->serial,
+            .target_serial = queued && impl_->serial < std::numeric_limits<std::uint64_t>::max()
+                                 ? impl_->serial + 1
+                                 : impl_->serial,
             .active = impl_->active != nullptr,
-            .queued = impl_->queued,
+            .queued = queued,
             .paused = impl_->paused,
-            .latest_ready = serving != 0 && !impl_->active && !impl_->queued &&
-                            impl_->source_ready && impl_->error == Error::None};
+            .latest_ready = serving != 0 && !impl_->active && !queued && impl_->source_ready &&
+                            impl_->error == Error::None};
 }
 std::string_view FarWorldAuthorityProducer::capture_read_error() const {
     return {impl_->read_error.data(), impl_->read_error_size};

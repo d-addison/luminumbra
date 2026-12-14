@@ -366,11 +366,15 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
     EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
     SampleRing ring(2);
     capture_far_world_authority(ring.append(23).far_world, *output, false);
+    ring.at(23).cpu_far_refresh_ms = 4.5;
     output->refresh_work.reset();
     capture_far_world_authority(ring.append(24).far_world, *output, false);
     nlohmann::json report;
     add_far_world_reporting(report, ring);
+    add_distributions(report, ring);
     const auto parsed = nlohmann::json::parse(report.dump());
+    EXPECT_EQ(parsed.at("frame_samples").at(0).at("cpu_far_refresh_ms"), 4.5);
+    EXPECT_EQ(parsed.at("frame_samples").at(1).at("cpu_far_refresh_ms"), 0.0);
     const auto& row = parsed["far_world"]["frames"][0];
     EXPECT_EQ(row["authority_kind"], "session");
     EXPECT_EQ(row["content_identity"], "0");
