@@ -153,14 +153,22 @@ TEST_F(WorldContentKitTest, AcceptsProducerRelativeGlbPathsOnly) {
     };
     // A valid path passes every structural check; only the content pin, which covers
     // file names, differs from the shipped snapshot.
-    for (const auto* path : {"parts/tuft/1/default/lod1.glb", "parts/wheel/1.2.0/large-brushed/lod1.glb"}) {
+    for (const auto* path :
+         {"parts/tuft/1/default/lod1.glb", "parts/wheel/1.2.0/large-brushed/lod1.glb"}) {
         SCOPED_TRACE(path);
         keyFarMeshAs(path);
         Refuses("digest mismatch");
     }
-    for (const auto* path : {"../far.glb", "/far.glb", "parts//far.glb", "parts/../far.glb",
-                             "parts/./far.glb", "Parts/far.glb", "parts/far.GLB", "parts/1far.glb",
-                             "a/b/c/d/e/f/g/h/far.glb", "parts\\far.glb"}) {
+    for (const auto* path : {"../far.glb",
+                             "/far.glb",
+                             "parts//far.glb",
+                             "parts/../far.glb",
+                             "parts/./far.glb",
+                             "Parts/far.glb",
+                             "parts/far.GLB",
+                             "parts/1far.glb",
+                             "a/b/c/d/e/f/g/h/far.glb",
+                             "parts\\far.glb"}) {
         SCOPED_TRACE(path);
         keyFarMeshAs(path);
         Refuses("invalid GLB name");

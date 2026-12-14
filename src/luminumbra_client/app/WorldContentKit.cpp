@@ -6,8 +6,8 @@
 #include <initializer_list>
 #include <nlohmann/json.hpp>
 #include <set>
-#include <string_view>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace Luminumbra::Client::App {
