@@ -1726,6 +1726,11 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     const bool impostorsOn = input.tree_impostor_enabled;
     TreeLodConfig kTreeLodCfg; // data-driven defaults; render.tree_lod.* may override later.
     const auto& candidates = static_prop_candidates(ctx, input, cameraPos, frustum_planes);
+    if (auto* probe = PerfLeverProbe::current) {
+        probe->prop_population = m_staticPropCache.size();
+        probe->prop_candidates = candidates.size();
+        probe->prop_cells = m_staticPropWork.cells;
+    }
     for (auto& kv : m_visibleGroups) {
         kv.second.selection.Begin();
         kv.second.active = false;

@@ -168,6 +168,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "ui/pause.rml"
     "ui/photo_mode.rml"
     "ui/settings.rml"
+    "ui/themes.json"
     "ui/thumbs/thumb_0.tga"
     "ui/thumbs/thumb_1.tga"
     "ui/thumbs/thumb_2.tga"

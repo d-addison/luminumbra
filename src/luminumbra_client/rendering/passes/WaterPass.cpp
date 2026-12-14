@@ -196,6 +196,8 @@ void WaterPass::generate_caustics(const RenderContext& ctx) {
     glViewport(
         0, 0, static_cast<GLsizei>(ctx.internal_w()), static_cast<GLsizei>(ctx.internal_h()));
     m_caustics_valid = true;
+    if (auto* probe = PerfLeverProbe::current)
+        ++probe->caustics_draws;
 }
 
 WaterDrawStats WaterPass::execute(const RenderContext& ctx,
@@ -203,6 +205,7 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
                                   const Camera& camera,
                                   bool capture_visibility_requested) {
     LUMIN_PROFILE_ZONE_N("GL WaterPass.execute");
+    const PerfLeverProbe::Interval timing(PerfLeverProbe::Pass::Water);
     m_visibility_mask = {};
     WaterDrawStats stats;
     if ((!m_water_shader || !m_water_shader->IsValid()) && !GBufferDiagnosticCapture::Current()) {
