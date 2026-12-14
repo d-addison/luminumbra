@@ -1092,6 +1092,7 @@ class WorkflowAptPolicyTests(unittest.TestCase):
     def test_apt_update_timeout_stops_before_install_and_does_not_cache_success(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "sources.list").write_bytes(b"deb http://archive.ubuntu.com/ubuntu noble main\n")
             result = self.run_apt_helper(root, "apt_status=124 apt_install . cmake")
             self.assertEqual(result.returncode, 124, result.stderr)
             self.assertTrue(result.stdout.rstrip().endswith(" update"))
@@ -1099,8 +1100,55 @@ class WorkflowAptPolicyTests(unittest.TestCase):
             self.assertEqual(retry.returncode, 0, retry.stderr)
             self.assertTrue(retry.stdout.splitlines()[0].endswith(" update"))
 
+    def test_apt_helper_keeps_the_hosted_runner_mirror_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sources = root / "sources.list.d"
+            sources.mkdir()
+            (root / "apt-mirrors.txt").write_bytes(
+                b"# https://example.org/comment\n\n"
+                b"http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n"
+                b"https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
+                b"https://security.ubuntu.com/ubuntu/\tpriority:3")
+            ubuntu = sources / "ubuntu.sources"
+            content = (b"Types: deb\nURIs: mirror+file:./apt-mirrors.txt\n"
+                       b"Suites: noble noble-updates\nComponents: main\n")
+            ubuntu.write_bytes(content)
+            microsoft = sources / "microsoft-prod.list"
+            microsoft.write_bytes(b"deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n")
+
+            result = self.run_apt_helper(root, "apt_install . clang-format")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(ubuntu.exists(), result.stdout)
+            self.assertEqual(ubuntu.read_bytes(), content)
+            self.assertFalse(microsoft.exists())
+            self.assertTrue((sources / "microsoft-prod.list.disabled").is_file())
+            self.assertIn(" update\n", result.stdout)
+
+    def test_apt_helper_stops_before_update_when_the_only_archive_is_in_a_mixed_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sources.list.d").mkdir()
+            (root / "sources.list").write_bytes(b"# deb http://archive.ubuntu.com/ubuntu noble main\n")
+            (root / "sources.list.d/inactive.sources").write_bytes(
+                b"Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\nEnabled: no\n")
+            (root / "apt-mirrors.txt").write_bytes(
+                b"http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n"
+                b"https://archive.ubuntu.com.example.org/ubuntu/\tpriority:2\n")
+            (root / "sources.list.d/ubuntu.sources").write_bytes(
+                b"Types: deb\nURIs: https://security.ubuntu.com/ubuntu mirror+file:./apt-mirrors.txt\n")
+
+            result = self.run_apt_helper(root, "apt_install . clang-format")
+            self.assertTrue((root / "sources.list.d/ubuntu.sources.disabled").is_file())
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("No enabled Ubuntu apt source", result.stderr)
+            self.assertIn("ubuntu.sources", result.stderr)
+            self.assertNotIn("apt-get", result.stdout)
+            self.assertFalse((root / "luminumbra-apt-updated").exists())
+
     def test_apt_helper_filters_runner_sources_and_bounds_both_commands(self):
         keep = {
+            "empty-mirrors.txt": "# No mirrors\n\n",
             "sources.list": "deb http://archive.ubuntu.com/ubuntu noble main\n",
             "sources.list.d/ubuntu.sources": (
                 "# https://example.org/docs\nTypes: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\n"
@@ -1118,6 +1166,11 @@ class WorkflowAptPolicyTests(unittest.TestCase):
             "sources.list.d/other.list": "deb https://archive.ubuntu.com.example.org/ubuntu noble main\n",
             "sources.list.d/mixed.sources": (
                 "Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\n https://example.org/ubuntu.com\n"),
+            "sources.list.d/empty.sources": "Types: deb\nURIs: mirror+file:./empty-mirrors.txt\n",
+            "sources.list.d/missing.sources": "Types: deb\nURIs: mirror+file:./missing.txt\n",
+            "sources.list.d/remote.list": "deb mirror://archive.ubuntu.com/mirrors.txt noble main\n",
+            "sources.list.d/http.sources": "Types: deb\nURIs: mirror+http://archive.ubuntu.com/mirrors.txt\n",
+            "sources.list.d/https.sources": "Types: deb\nURIs: mirror+https://archive.ubuntu.com/mirrors.txt\n",
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
