@@ -916,9 +916,9 @@ jobs:
         # Changed client translation units, and every one that includes a changed
         # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
         # committed baseline does not allow. Nothing is compiled for a change that
-        # touches no client C++. A selection too large for the step analyzes a
-        # bounded subset and then fails as deferred, unless a committed override
-        # accepts that exact selection. The step has its own time budget inside the
+        # touches no client C++. Above the pair cap, schema 2 applies the cap to
+        # unreviewed pairs. Schema 1 accepts a deferral only for an exact selection
+        # after a bounded sample passes. The step has its own time budget inside the
         # job's. Proven release promotions reuse the identical devel content and
         # report "promotion: units already ratcheted on devel" instead.
         if: steps.route.outputs.native != 'false'
