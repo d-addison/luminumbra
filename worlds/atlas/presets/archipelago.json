@@ -1,18 +1,18 @@
 {
   "name": "Archipelago",
   "description": "Scattered islands across a deep ocean — rolling shores and walkable interiors, not spiky blades.",
-  "schema_rev": 8,
+  "schema_rev": 9,
   "generation_params": {
     "terrain": {
-      "surface_sampling_revision": 2,
+      "surface_sampling_revision": 3,
       "base_frequency": 0.008,
       "base_amplitude": 16.0,
       "octaves": 4,
       "persistence": 0.42,
       "lacunarity": 2.1,
-      "height_offset": -20.0,
+      "height_offset": -14.0,
       "island_mask_enabled": true,
-      "island_mask_frequency": 0.0032,
+      "island_mask_frequency": 0.004,
       "shaping": {
         "continentalness_frequency": 0.0011,
         "erosion_frequency": 0.0016,
@@ -39,13 +39,15 @@
     "biomes": {
       "temperature_frequency": 0.005,
       "humidity_frequency": 0.005,
-      "table": "common/biomes.json",
+      "table": "common/atlas_biomes.json",
       "relief_enabled": true
     },
     "features": {
       "caves_enabled": true,
       "cave_frequency": 0.03,
       "rivers_enabled": true,
+      "river_frequency": 0.0008,
+      "river_max_carve": 7.0,
       "lakes_enabled": true,
       "cliffs_enabled": true,
       "structures_enabled": true,

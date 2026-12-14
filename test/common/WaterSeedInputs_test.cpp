@@ -4870,6 +4870,9 @@ void TickUntilCrestHasLiveWater(world::GameSession& session,
 
 TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
     const TestSupport::HeadlessRoot root;
+    // The surveyed crest at these coordinates belongs to the revision 2 river field.
+    const auto preset = TestSupport::ReadClockTestFile(
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "test/fixtures/worldgen/default-rev8.json");
     const Vec3 crest(60.0f, 18.08f, -452.0f);
     // Repeat (2,0) in a fresh session to compare exact surfaces and grid membership.
     const std::array<std::array<int, 2>, 8> offsets{
@@ -4884,7 +4887,8 @@ TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
         world::GameSession session;
         session.SetJobSystem(&jobs);
         session.SetRootPath(root.root_string());
-        ASSERT_TRUE(session.CreateWorld("Water crest " + std::to_string(run), "424242", "default"));
+        ASSERT_TRUE(session.CreateWorld(
+            "Water crest " + std::to_string(run), "424242", "default", &preset));
         auto* ws = session.GetWorldSystem();
         ASSERT_NE(ws, nullptr);
         ws->debug_set_streaming_radius_cap(8);
@@ -4924,6 +4928,9 @@ TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
 
 TEST(WaterSeedInputs, WaterCrestChunkDistantFromEveryAnchorGetsLiveGrid) {
     const TestSupport::HeadlessRoot root;
+    // The surveyed crest at these coordinates belongs to the revision 2 river field.
+    const auto preset = TestSupport::ReadClockTestFile(
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "test/fixtures/worldgen/default-rev8.json");
     const Vec3 crest(60.0f, 18.08f, -452.0f);
     // Every anchor remains in crest owner (0,-1), including the negative X offset.
     // Repeat four chunks in fresh sessions to pin columns and live surface bits.
@@ -4939,8 +4946,8 @@ TEST(WaterSeedInputs, WaterCrestChunkDistantFromEveryAnchorGetsLiveGrid) {
         world::GameSession session;
         session.SetJobSystem(&jobs);
         session.SetRootPath(root.root_string());
-        ASSERT_TRUE(
-            session.CreateWorld("Distant water crest " + std::to_string(run), "424242", "default"));
+        ASSERT_TRUE(session.CreateWorld(
+            "Distant water crest " + std::to_string(run), "424242", "default", &preset));
         auto* ws = session.GetWorldSystem();
         ASSERT_NE(ws, nullptr);
         ws->debug_set_streaming_radius_cap(8);

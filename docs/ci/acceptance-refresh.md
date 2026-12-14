@@ -162,7 +162,7 @@ allowances. Child deadlines independently reserve at most 24 seconds per
 selection. Six seconds remain inside the unchanged 30-second timeout for imports
 and cleanup. Publication-boundary and native-creation sweeps are separate cases;
 partition placement balances the complete reservation rather than case counts.
-Four further selections retain the public-tree sweeps. Every CTest registration
+Eight further selections retain the public-tree sweeps. Every CTest registration
 keeps its `hygiene;tools` labels and 30-second timeout. Direct Python invocation
 and unittest discovery still run the complete suite. Registration and workflow
 policy checks pin exact coverage; hosted sharding consumes the registered names

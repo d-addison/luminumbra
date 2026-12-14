@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """CTest timeout headroom contracts, including captured Windows results."""
 
+import ast
 import contextlib
 import importlib.util
 import io
 import json
+import re
+import runpy
 from pathlib import Path
 import tempfile
 import unittest
@@ -26,6 +29,36 @@ def test_entry(name, timeout=None):
 
 
 class HeadroomTests(unittest.TestCase):
+    def test_public_tree_has_at_least_eight_registered_scans(self):
+        root = Path(__file__).resolve().parents[2]
+        cmake = (root / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        entries = re.findall(
+            r"NAME AcceptanceMatrixPublicTreeContract(\d+)\s+COMMAND(.*?)\)", cmake, re.S)
+        source = ast.parse((root / "tools/ci/test_check_acceptance_matrix.py").read_text(encoding="utf-8"))
+        counts = [ast.literal_eval(node.value) for node in source.body if isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id == "_PUBLIC_TREE_PARTITIONS"
+                          for target in node.targets)]
+        self.assertGreaterEqual(len(entries), 8)
+        self.assertEqual(counts, [len(entries)])
+        self.assertEqual([int(number) for number, _ in entries], list(range(1, len(entries) + 1)))
+        for number, command in entries:
+            self.assertIn(f"AcceptanceMatrixPublicTreeTests.test_partition_{int(number) - 1}", command)
+
+    def test_active_region_scan_filters_before_reading_and_fixtures_stay_small(self):
+        root = Path(__file__).resolve().parents[2]
+        contract = runpy.run_path(str(root / "tools/perf/test_active_region_scale.py"))
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="")) as launch:
+            contract["seam_candidates"](root, ("needle",))
+        command = launch.call_args.args[0]
+        paths = command[command.index("--") + 1:]
+        expected = {f":(glob){top}/**/*{suffix}" for top in ("src", "tools", "test")
+                    for suffix in (".h", ".hpp", ".cpp", ".cc", ".inl")}
+        self.assertEqual(set(paths), expected, "filter non-C++ files before git reads their contents")
+        rows = contract["runs"]()
+        self.assertLessEqual(len(rows), 4)
+        self.assertLessEqual(max(row["records"] for row in rows), 32)
+        self.assertLessEqual(contract["sample"]()["chunks_requested"], 4)
+
     def test_real_msvc_results_report_every_slow_test_and_timeout(self):
         # Captured CTest result fields, including the CI timestamp and CRLF.
         lines = [
