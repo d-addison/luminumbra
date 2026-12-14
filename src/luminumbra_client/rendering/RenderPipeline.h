@@ -1726,7 +1726,9 @@ private:
     // using values published by the Legacy branch rather than Ladder reading its counters.
     std::size_t m_legacy_far_resident_bytes = 0, m_legacy_far_vertex_arrays = 0;
     struct FarSessionState;
-    void prepare_far_world_session(Systems::SHIELD_WorldSystem& world_system, const Camera& camera);
+    void prepare_far_world_session(Systems::SHIELD_WorldSystem& world_system,
+                                   const Camera& camera,
+                                   UploadPresentation presentation);
     std::unique_ptr<FarWorldRenderer> m_far_world;
     std::unique_ptr<FarSessionState> m_far_session;
     FarLadderBindingReport m_far_ladder_binding;

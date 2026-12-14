@@ -1739,7 +1739,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("state.host.benchmark_warmup && state.host.benchmark_warmup()", prepare)
         self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup)", prepare)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
-        self.assertLess(frame.index("prepare_far_world_session(world_system, camera)"),
+        self.assertLess(frame.index("prepare_far_world_session(world_system, camera, presentation)"),
                         frame.index("select_frame_far_world("))
         self.assertLess(frame.index("select_frame_far_world("), frame.index("prepare_frame("))
         self.assertIn("purpose == FarWorldPurpose::World", frame)
@@ -1787,7 +1787,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("FarWorldSessionController", constructor)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
         self.assertRegex(frame, r"if \(m_far_session && purpose == FarWorldPurpose::World\)\s*"
-                         r"prepare_far_world_session\(world_system, camera\);")
+                         r"prepare_far_world_session\(world_system, camera, presentation\);")
         header = read(RENDERING / "RenderPipeline.h")
         self.assertIn("std::unique_ptr<FarSessionState> m_far_session;", header)
 

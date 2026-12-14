@@ -350,6 +350,7 @@ struct RenderPipeline::FarSessionState {
     std::unique_ptr<FarWorldSessionController> controller;
     std::vector<World::FarTileKey> wanted, previous;
     bool attempted = false, paused = false;
+    bool pumped_while_settling = false;
 };
 
 RenderPipeline::RenderPipeline()
@@ -1767,7 +1768,8 @@ void RenderPipeline::resume_far_world_readers() {
 }
 
 void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& world_system,
-                                               const Camera& camera) {
+                                               const Camera& camera,
+                                               UploadPresentation presentation) {
     if (!m_far_session || m_far_world_preview || m_offscreen_target_active || m_far_world_paired ||
         !m_far_world_submission ||
         m_far_world->Selection(FarWorldPurpose::World).requested != FarWorldMode::Ladder)
@@ -1829,6 +1831,13 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
         state.controller = std::move(controller);
         m_far_ladder_binding.attached = true;
     }
+    // Bind at the first safe boundary, but wait for the world camera before
+    // starting a capture. Upload retries share one pump with the frame they
+    // hold, even though each render call has a distinct diagnostic frame ID.
+    if (presentation == UploadPresentation::Loading ||
+        (presentation == UploadPresentation::Settled && state.pumped_while_settling))
+        return;
+
     // Preparation runs even while effective selection is still Legacy. Refresh
     // saved authority through the session, but delegate every capture pump to the
     // controller. Workers finish before any new source image copies live data.
@@ -1844,6 +1853,7 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
     }
     const bool warmup = state.host.benchmark_warmup && state.host.benchmark_warmup();
     state.controller->Pump(m_far_world_frame + 1, warmup);
+    state.pumped_while_settling = presentation == UploadPresentation::Settled;
 }
 
 void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {
@@ -1893,6 +1903,7 @@ void RenderPipeline::prepare_world_swap() {
         m_far_session->controller.reset();
         m_far_session->previous.clear();
         m_far_session->attempted = false;
+        m_far_session->pumped_while_settling = false;
         m_far_ladder_binding = {};
         m_far_ladder_binding.enabled = true;
         m_far_session->paused = false;
@@ -3301,7 +3312,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
                          : m_far_world_preview     ? FarWorldPurpose::Preview
                                                    : FarWorldPurpose::World;
     if (m_far_session && purpose == FarWorldPurpose::World)
-        prepare_far_world_session(world_system, camera);
+        prepare_far_world_session(world_system, camera, presentation);
     select_frame_far_world(
         FarWorldSubmissionOverride(
             ApplyLegacyFarWorldEnable(m_far_world->Selection(purpose), m_legacy_far_enabled),
@@ -3313,6 +3324,8 @@ void RenderPipeline::render_frame(entt::registry& registry,
         registry, world_system, camera, deltaTime, wireframe, presentation, sky_publication);
     if (!m_frame_prepared.valid)
         return;
+    if (m_far_session && purpose == FarWorldPurpose::World)
+        m_far_session->pumped_while_settling = false;
     // Retain the exact ON temporal inputs before the frame epilogue updates them.
     m_far_world_pair_prev_view_proj = m_prev_view_proj;
     m_far_world_pair_prev_time = m_prev_time;
