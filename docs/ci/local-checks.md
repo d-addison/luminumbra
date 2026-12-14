@@ -685,10 +685,23 @@ The summary records the full selection size, remaining time and sample size.
 If even one sample pair cannot fit, the ratchet fails with exit 5
 (`insufficient_sample_budget`) before compiling, even with a matching
 schema 1 override. A violation in any analyzed pair exits 1. A clean sample
-without an accepted override exits 4 with `strict ratchet deferred`. Only
-oversized diff selections consult the committed
-`tools/ci/strict_ratchet_deferral.json`. The log and step summary identify the
-matching schema.
+without an accepted override exits 4 with `strict ratchet deferred`.
+
+### Recording a strict diagnostics deferral
+
+Commit one `tools/ci/strict_ratchet_deferrals/<slug>.json` per PR. Choose an
+unused, descriptive slug such as `audio-header-rename` and keep it across merges
+from devel. Use 1–64 lowercase ASCII letters, digits and single hyphens. Start
+with a letter, end with a letter or digit and omit PR numbers. If another
+change has a similar name, add a distinctive suffix. Update only your own file.
+Keep it in the merge so the devel push can find the same review.
+
+Local diff checks and CI read every `*.json` directly in that directory and,
+during the transition, the legacy `tools/ci/strict_ratchet_deferral.json` if
+present. Existing PRs can keep their legacy file. A malformed record fails
+the check with exit 2 and its filename, even if a different record matches.
+Only oversized diffs can use a deferral. To test one file in isolation, pass
+`--deferral-override PATH` with its checkout-relative path.
 
 **Schema 2** records the compiler-unit pairs checked locally. Run the full diff
 with both compile databases, setting `--max-pairs` to at least the **total**
@@ -697,39 +710,48 @@ selection reported by the gate. This example checks an 82-pair diff.
 ```bash
 python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
   --clang-build-dir build/fast-clang --base-ref origin/devel --jobs 2 \
-  --max-pairs 82 --write-reviewed-override tools/ci/strict_ratchet_deferral.json \
+  --max-pairs 82 \
+  --write-reviewed-override tools/ci/strict_ratchet_deferrals/audio-header-rename.json \
   --reason "Reviewed both compilers after the shared header rename"
 ```
 
 Alternatively, replace `--max-pairs 82` with `--all` to check the entire scope.
-The writer requires a non-empty reason and replaces the file only after a clean
-full run. A partial run, `--tu`, `--seed` or `--shrink-only` cannot produce it.
+The writer requires a non-empty reason. After a clean full run it creates the
+directory if needed and writes or replaces the named file. A partial run,
+`--tu`, `--seed` or `--shrink-only` cannot produce it.
 Commit the generated file for review. Its only keys are `schema`, `reviewed`
 and `reason`. The `reviewed` array contains sorted, unique fingerprint lines,
 each with `gcc` or `clang`, one space and a repository-relative POSIX path.
 
-For an oversized diff, CI skips the reviewed pairs still selected and logs the
-count of reviewed pairs outside the selection. If the review covers everything,
-CI analyzes zero pairs. Up to 40 remaining pairs are checked within the same
-time budget. If four pairs join 78 reviewed pairs, the gate reports
+For an oversized diff without an exact schema 1 match, CI combines all schema 2
+lists. Each compiler and path pair counts once, even if several records cover it.
+CI skips reviewed pairs still selected and logs the count outside the selection.
+If the reviews cover everything, CI analyzes zero pairs. Up to 40 remaining
+pairs are checked within the same time budget. If four pairs join 78 reviewed
+pairs, the gate reports
 `strict ratchet (schema 2): accepted reviewed override: 78 reviewed, 4 analyzed`
 on success. If more than 40 pairs remain, CI applies the bounded sample to
 those pairs and still defers. Extend the review by repeating the full local run
 for the new total.
 
-**Schema 1** still accepts only the exact SHA-256 fingerprint printed on
-deferral. The entire nonempty sample must pass even when the fingerprint matches.
+**Schema 1** accepts only the exact lowercase SHA-256 fingerprint printed on
+deferral. Save the following object in your own slug file. An exact match takes
+precedence over schema 2 so the entire original bounded sample must pass.
 
 ```json
 {"schema": 1, "selection": "<sha256 from the deferred message>", "reason": "<why>"}
 ```
 
-Both schemas log the reason on acceptance. Remove the file once the change has
-landed.
+The step summary identifies the matching schema. The log names the accepted
+record or records and their reasons. After the devel push passes, remove
+obsolete records in a follow-up change. Schema 2 reviews keep applying to
+the same compiler and path on future oversized diffs while the file remains.
+
+### Running the ratchet locally
 
 Local runs also cover staged, unstaged and untracked changes, so the command
-checks an edit before it is committed; CI passes `--committed-only`. Run it
-locally with the same build directories:
+checks an edit before it is committed. CI passes `--committed-only`. Use the
+same build directories locally.
 
 ```bash
 python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \

@@ -1831,6 +1831,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         ratchet = native_steps["Ratchet strict diagnostics in the client libraries"]
         self.assertIn("CI_SCAN_SHA256: ${{ steps.fast-checks.outputs.scan_sha256 }}", ratchet)
         self.assertIn('--scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256"', ratchet)
+        self.assertIn("--deferral-override tools/ci/strict_ratchet_deferrals", ratchet)
         self.assertIn("--jobs 2 --time-budget-seconds 600", ratchet)
         self.assertIn('--job-started-epoch "$CI_JOB_STARTED_EPOCH"', ratchet)
         # The replay budget derives from the job's elapsed time, so the start is recorded
