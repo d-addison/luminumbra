@@ -16,6 +16,7 @@ fallback, including when obsolete artifacts coexist with current region files.
 |---|---|
 | World metadata | `world_info.json` declares `container_version: 2` for ordinary unindexed saves, or `container_version: 3` with `snapshotFormat: 1` for indexed saves; missing versions are obsolete |
 | Seed conversion | New worlds store `seedConversionVersion: 1` and uint32 `resolvedSeed`; both absent retains legacy conversion |
+| Terrain generation | `terrainGenerationRevision` must be the integer `1` in each world metadata file and region manifest |
 | Terrain mesher revision | New worlds store uint32 `terrainMesherRevision` (current: `kTerrainMesherRevision` in `MarchingCubes.h`); absent reads as 0 and means saved terrain meshes may predate the current mesher |
 | Region container | `chunks/region/r.<rx>.<rz>.lmr`: `LMR1` magic, little-endian `u16` container version `2`, `u16` record count, record headers and LZ4 payloads |
 | World manifest | `chunks/region/world-manifest.json`: unindexed schema `luminumbra.persistence.world_manifest.v1`, indexed schema `luminumbra.persistence.world_manifest.v2`; both use `container: "LMR1"`, `container_version: 2` |
@@ -26,6 +27,29 @@ Manifest schemas v1 and v2 are distinct from LMR1 container v2, FSD2 payload
 v3, and project version 0.3.0. Lod-0 records retain the canonical
 `world_state_snapshot.v1` in-memory serialization. This does not restore support
 for obsolete on-disk snapshots, their backups, LMR1 v1, or older far-LOD payloads.
+
+### Terrain generation compatibility
+
+Revision 1 records the corrected simplex noise arithmetic. Mixing previously
+generated chunks with new ones could create seams. Every platform, including
+GCC and Clang builds, refuses revision 0 and saves that omit the marker before
+reading any chunk. There is no migration. The diagnostic reads
+
+> This world predates the current terrain generation and cannot be opened. Create a new world; migration is not supported.
+
+`WorldSaveService::kTerrainGenerationRevision` applies to both indexed and
+unindexed saves. A new world can have only `world_info.json`. Standalone
+snapshots can begin with chunks, a plant roster or a region ledger and use
+`chunks/region/world-manifest.json` without world metadata. Each control
+file that exists must carry the current revision. Removing both controls
+from a populated snapshot also causes refusal. An unsupported higher integer
+signals a future format. A negative or non-integer value is corrupt.
+The LMR1 payload, simulation authority rules and world hash encoding are
+unchanged. Revision 1 also excludes worlds saved before the chunk-boundary
+meshing fix. Within admitted worlds, `terrainMesherRevision` independently
+controls whether saved meshes can be reused.
+
+### Terrain presets and metadata
 
 `generation_params.terrain.shaping.enabled` and
 `generation_params.features.cave_style` are retired selectors. Their **presence
@@ -49,8 +73,9 @@ of the canonical preset JSON (`nlohmann::json::parse(...).dump()`), independent 
 whitespace and distinct from the runtime identity that includes dependencies.
 A marked save refuses a missing embedded preset, a missing or mismatched identity,
 or an unsupported preset format; it never substitutes packaged content. Refusal
-does not modify files. Only legacy saves without the marker and embedded preset
-may fall back: the eight packaged names resolve to frozen revision-6 copies in
+does not modify files. A save with the current terrain generation revision may
+still lack both `presetFormat` and the embedded preset. In that case the eight
+packaged names resolve to frozen revision-6 copies in
 `worlds/atlas/presets-rev6/`, and other names retain their original atlas path.
 Any recorded legacy identity is still verified. Resaving an opened legacy world
 embeds its exact preset and records the marker and identity. This is preset

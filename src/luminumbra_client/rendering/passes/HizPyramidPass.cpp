@@ -65,6 +65,14 @@ bool HizPyramidPass::ensure_pyramid(std::uint32_t width, std::uint32_t height) {
                        GL_R32F,
                        static_cast<GLsizei>(width),
                        static_cast<GLsizei>(height));
+    // A new texture has zero immutable levels until storage succeeds. Query
+    // this object directly so unrelated GL errors cannot affect the decision.
+    GLint allocated_levels = 0;
+    glGetTextureParameteriv(texture, GL_TEXTURE_IMMUTABLE_LEVELS, &allocated_levels);
+    if (allocated_levels != static_cast<GLint>(levels)) {
+        glDeleteTextures(1, &texture);
+        return false;
+    }
     // Only texelFetch and image access read the pyramid; no filtering applies.
     glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
     glTextureParameteri(texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);

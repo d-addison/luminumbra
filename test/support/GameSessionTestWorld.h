@@ -118,6 +118,14 @@ inline entt::entity ClockTestPlant(entt::registry& registry, const Luminumbra::V
     return plant;
 }
 
+// Preserve the historical fixture bytes, including whitespace. The only change
+// to the expected region manifest is the required terrain generation marker.
+inline std::string ExpectedRegionMember(const fs::path& name, std::string bytes) {
+    if (name == "world-manifest.json" && bytes.ends_with("\n}\n"))
+        bytes.insert(bytes.size() - 3, ",\n    \"terrainGenerationRevision\": 1");
+    return bytes;
+}
+
 inline void AdoptRegionGoldenChunk(GameSession& session, int x) {
     auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(x, 0, 0));
     chunk->set_state(Luminumbra::ChunkState::Idle);

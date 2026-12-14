@@ -124,8 +124,10 @@ TEST(GameSessionHeadlessWorldTest, DisabledRegionsMatchDevelWorldHashAndExactSav
         if (!entry.is_regular_file())
             continue;
         ++files;
-        EXPECT_EQ(ReadClockTestFile(entry.path()),
-                  ReadClockTestFile(fixture / entry.path().filename()));
+        EXPECT_EQ(
+            ReadClockTestFile(entry.path()),
+            Luminumbra::TestSupport::ExpectedRegionMember(
+                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
     }
     EXPECT_EQ(files, 2u);
     EXPECT_FALSE(fs::exists(P::WorldSaveService::active_regions_path(save)));
@@ -194,8 +196,10 @@ TEST(GameSessionHeadlessWorldTest,
         if (!entry.is_regular_file())
             continue;
         ++files;
-        EXPECT_EQ(ReadClockTestFile(entry.path()),
-                  ReadClockTestFile(fixture / entry.path().filename()));
+        EXPECT_EQ(
+            ReadClockTestFile(entry.path()),
+            Luminumbra::TestSupport::ExpectedRegionMember(
+                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
     }
     EXPECT_EQ(files, 3u); // plant roster, dirty region and manifest; no clean region
 }
@@ -275,7 +279,8 @@ TEST(GameSessionHeadlessWorldTest, RegionalCadencePendingReplayRefusesSaveThenRe
             input, clock.tick(), {}, &P::WorldSaveService::member_digest);
         std::vector<std::string> errors;
         ASSERT_TRUE(transaction.begin(&errors));
-        nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+        nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                                   {"terrainGenerationRevision", 1}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_field_pages(fields, input, &errors));
         ASSERT_TRUE(P::WorldSaveService::save_plant_entities(plant_snapshot, input, &errors));

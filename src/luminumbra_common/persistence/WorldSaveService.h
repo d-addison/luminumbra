@@ -216,6 +216,8 @@ public:
     // LMR payload wire version; metadata envelopes have their own version boundary.
     static constexpr std::uint16_t kContainerVersion = 2;
     static constexpr std::uint16_t kIndexedMetadataVersion = 3;
+    // Revision 0 (absent) predates the portable simplex noise arithmetic.
+    static constexpr std::uint32_t kTerrainGenerationRevision = 1;
     struct SaveFormat {
         bool indexed = false;
         bool requires_index = false;
@@ -234,6 +236,11 @@ public:
     static constexpr const char* kObsoleteWorldMessage =
         "This world predates the v0.3.0 format and cannot be opened. Create a new world; migration "
         "is not supported.";
+
+    static constexpr const char* kObsoleteTerrainMessage =
+        "This world predates the current terrain generation and cannot be opened. Create a new "
+        "world; "
+        "migration is not supported.";
 
     // Location used only to recognize and refuse obsolete snapshots.
     static std::filesystem::path world_state_path(const std::filesystem::path& save_dir);
