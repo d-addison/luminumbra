@@ -1,6 +1,6 @@
 #pragma once
 
-#include "PerfLeverSwitches.h"
+#include "PerfLeverProbe.h"
 #include "luminumbra_common/core/Environment.h"
 
 namespace Luminumbra::Rendering {
@@ -9,7 +9,7 @@ namespace Luminumbra::Rendering {
 inline const PerfLeverSwitches& PerformanceLevers() {
     static const auto switches =
         PerfLeverSwitches::Parse(Core::ReadEnvironment("LUMIN_PERF_LEVERS_OFF"));
-    return switches;
+    return PerfLeverProbe::current ? PerfLeverProbe::current->switches : switches;
 }
 
 } // namespace Luminumbra::Rendering

@@ -52,6 +52,44 @@ TEST_F(DeveloperPersistence, DirectConstructionMatchesFactoryDefaultsAndInitiali
     }
 }
 
+TEST_F(DeveloperPersistence, ThemeRoundTripAndSchemaOneMigrationPreserveProfile) {
+    const auto path = directory / "settings.json";
+    auto original = SystemConfig::FromJsonString(
+        R"({"user":{"video":{"fov":71,"render_scale":0.75,"text_scale":1.25,"high_contrast":true},"audio":{"music":0.25},"controls":{"Jump":90}}})");
+    original.user().developer.widgets["perf.hud"] = false;
+    original.user().developer.bindings["console.toggle"] = {301, 2};
+    original.user().developer.layouts["system.config"] = {10, 20, 600, 500, true, "right"};
+    ASSERT_TRUE(original.SaveUserOverlay(path));
+    const auto read = [&] {
+        return nlohmann::json::parse(std::ifstream(path));
+    };
+    auto old = read();
+    old["settings_schema_version"] = 1;
+    auto& video = old["user"]["video"];
+    video.erase("theme_id");
+    video.erase("reduced_motion");
+    std::ofstream(path) << old;
+    auto migrated = SystemConfig::LoadFromFile(path);
+    EXPECT_EQ(migrated.settings_load_report().state,
+              luminumbra::core::SettingsLoadState::MigratedLegacy);
+    ASSERT_TRUE(migrated.SaveUserOverlay(path));
+    auto expected = old;
+    expected["settings_schema_version"] = 2;
+    expected["user"]["video"]["theme_id"] = "C";
+    expected["user"]["video"]["reduced_motion"] = false;
+    EXPECT_EQ(read(), expected);
+    for (const auto* theme : {"A", "B", "C"}) {
+        expected["user"]["video"]["theme_id"] = theme;
+        expected["user"]["video"]["reduced_motion"] = true;
+        std::ofstream(path) << expected;
+        auto selected = SystemConfig::LoadFromFile(path);
+        ASSERT_TRUE(selected.SaveUserOverlay(path));
+        auto reloaded = SystemConfig::LoadFromFile(path);
+        ASSERT_TRUE(reloaded.SaveUserOverlay(path));
+        EXPECT_EQ(read(), expected);
+    }
+}
+
 TEST_F(DeveloperPersistence, OldSettingsDefaultsAndFalseRoundTrip) {
     auto cfg = SystemConfig::FromJsonString(
         R"({"user":{"video":{"fov":70,"vsync":true},"audio":{"master":0.5},"controls":{"Jump":90}}})");

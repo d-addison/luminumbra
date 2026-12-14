@@ -49,6 +49,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "core/EngineVersion.h"
 #include "core/FrameLimiter.h"
 #include "core/GameState.h"
+#include "core/GlRendererInfo.h"
 #include "core/HardwareInfo.h"
 #include "core/IsolationConfig.h" // ScenarioHarness::ParseIsolationConfig (render-only layer isolation)
 #include "core/Log.h"
@@ -2545,6 +2546,15 @@ int main(int argc, char* argv[]) {
     }
 
     g_app.hardwareInfo = Luminumbra::Client::DetectHardwareInfo(window);
+    const auto& inputs = g_app.hardwareInfo->inputs;
+    const Luminumbra::Client::GlRendererInfo gl_renderer{
+        inputs.vendor, inputs.renderer, inputs.version};
+    LUMINUMBRA_CORE_INFO("GL_VENDOR='{}' GL_RENDERER='{}' GL_VERSION='{}' software={}",
+                         gl_renderer.vendor,
+                         gl_renderer.renderer,
+                         gl_renderer.version,
+                         gl_renderer.software);
+
     const bool graphics_first_launch =
         g_systemConfig.settings_load_report().needs_first_launch_detection;
     const bool graphics_detect_requested =
@@ -8385,6 +8395,7 @@ int main(int argc, char* argv[]) {
                 const double cpu = rb_cpu / n;
                 nlohmann::json j;
                 j["schema"] = "luminumbra.render_benchmark.v2";
+                j["gl_renderer"] = gl_renderer.report();
                 if (!terrain_coverage_dir.empty()) {
                     j["terrain_coverage"] = {
                         {"capture_directory", terrain_coverage_dir},
@@ -8621,14 +8632,9 @@ int main(int argc, char* argv[]) {
                         Measurement::graphics_configuration(graphics_state.Settings(),
                                                             resolved_graphics);
                     Measurement::add_distributions(j, *measured_samples);
-                    const auto gl_string = [](GLenum name) -> nlohmann::json {
-                        const auto* value = glGetString(name);
-                        return value ? nlohmann::json(reinterpret_cast<const char*>(value))
-                                     : nlohmann::json(nullptr);
-                    };
-                    j["adapter"] = {{"vendor", gl_string(GL_VENDOR)},
-                                    {"renderer", gl_string(GL_RENDERER)},
-                                    {"version", gl_string(GL_VERSION)}};
+                    j["adapter"] = {{"vendor", gl_renderer.vendor},
+                                    {"renderer", gl_renderer.renderer},
+                                    {"version", gl_renderer.version}};
                     j["profile"] = {{"name", perf_profile.empty() ? "legacy" : perf_profile},
                                     {"render_scale", renderPipeline.render_scale()},
                                     {"width", renderPipeline.screen_width()},

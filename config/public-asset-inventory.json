@@ -1142,6 +1142,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 959,
+      "license": "MIT",
+      "path": "data/ui/themes.json",
+      "sha256": "593794237bff2b2f0a81e7bfd45a667b64d999d678a8649cde695a4e9eb78ce0",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 506898,
       "license": "MIT",
       "path": "data/ui/thumbs/thumb_0.tga",
