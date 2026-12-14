@@ -1079,7 +1079,7 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 14;
         } else {
-            // Revision 15 predates region-bound creature populations.
+            // Revision 15 predates the new seeded-river boot budget.
             changed.header.system_config_identity = "342142f30fc7d753";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 15;

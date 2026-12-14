@@ -163,9 +163,18 @@ disease pressure while excluding the receiving entity itself. Existing soil grid
 regenerating toward baseline with no feeders; existing regional soil pages retain staged
 publication and rollback. The page file format is unchanged. Revision-14 enabled recordings
 (`458db7209241a996`) and off identities (`c9bde1ac55e9be1f`) are refused by admission.
-Revision 16 covers persistent creature ownership, regional travel and promotion,
-and the full persistent ecology projection. Revision 15 peers and replays
-(`342142f30fc7d753` enabled, `50ee4cebf51212de` disabled) refuse admission.
+
+Revision 16 (issue #1592) changes the fresh boot budget for generated rivers with
+perpetual springs. The shorter run changes the initial water depths, momentum
+and sleep counters. Both region modes share the authority revision.
+Revision-15 peers and replays with enabled identity `342142f30fc7d753` or off
+identity `50ee4cebf51212de` fail admission before advancement. The water schedule
+envelope still starts at revision 13. Validated saves retain their water and cursor,
+skip settling on load and resume under current rules.
+
+Revision 17 covers persistent creature ownership, regional travel and promotion,
+and the full persistent ecology projection. Revision-16 peers and replays
+(`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` disabled) refuse admission.
 Current enabled configurations retain the regional cadence suffix and identify as
 `2f9b14f07886cb10`; off configurations identify as `5fd11664db9fcaad`.
 Replay boot capture uses the same effective revision selector. Earlier enabled

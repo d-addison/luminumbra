@@ -239,6 +239,11 @@ class SystemConfigIdentityTest(unittest.TestCase):
             with self.subTest(previous=previous):
                 self.assertEqual(identity(document, authority_rules_revision=13), previous)
                 self.assertNotEqual(identity(document), previous)
+        for document, previous in ((SHIPPED, "342142f30fc7d753"),
+                                   (disabled, "50ee4cebf51212de")):
+            with self.subTest(previous=previous):
+                self.assertEqual(identity(document, authority_rules_revision=15), previous)
+                self.assertNotEqual(identity(document), previous)
         for document, previous in ((SHIPPED, "458db7209241a996"),
                                    (disabled, "c9bde1ac55e9be1f")):
             with self.subTest(previous=previous):
