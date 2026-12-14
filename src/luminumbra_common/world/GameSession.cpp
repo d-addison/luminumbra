@@ -6418,6 +6418,31 @@ private:
     Persistence::SaveWorkCounts m_before;
 };
 
+// Guards the creature member in the active save transaction when this save changes it.
+bool ProtectCreatureMember(const fs::path& save_dir,
+                           bool remove,
+                           const std::string& bytes,
+                           std::vector<std::string>* errors) {
+    if (!remove && bytes.empty())
+        return true;
+    auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+    return transaction && transaction->protect({luminumbra::ai::kCreaturePath}, errors);
+}
+
+// Removes or rewrites the creature member; a save does at most one of the two.
+bool PublishCreatureMember(const fs::path& save_dir,
+                           bool remove,
+                           const std::string& bytes,
+                           std::vector<std::string>* errors) {
+    if (remove)
+        return Persistence::WorldSaveService::remove_member(
+            save_dir, luminumbra::ai::kCreaturePath, errors);
+    if (bytes.empty())
+        return true;
+    return Persistence::WorldSaveService::write_member_bytes(
+        save_dir, luminumbra::ai::kCreaturePath, bytes, errors);
+}
+
 } // namespace
 
 bool GameSession::SaveWorldState(WorldStateSaveReport* report) {
@@ -6754,11 +6779,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                 transaction && !transaction->protect({"aether_state.efs"}, &errors))
                 return false;
         }
-        if (remove_creatures || !creature_bytes.empty()) {
-            auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
-            if (!transaction || !transaction->protect({luminumbra::ai::kCreaturePath}, &errors))
-                return false;
-        }
+        if (!ProtectCreatureMember(save_dir, remove_creatures, creature_bytes, &errors))
+            return false;
         bool ok = true;
         if (write_chunks)
             ok = prepared_chunks.publish(&errors);
@@ -6773,12 +6795,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         }
         if (ok)
             ok = prepared_plants.publish(save_dir, &errors);
-        if (ok && remove_creatures)
-            ok = Persistence::WorldSaveService::remove_member(
-                save_dir, luminumbra::ai::kCreaturePath, &errors);
-        if (ok && !creature_bytes.empty())
-            ok = Persistence::WorldSaveService::write_member_bytes(
-                save_dir, luminumbra::ai::kCreaturePath, creature_bytes, &errors);
+        if (ok)
+            ok = PublishCreatureMember(save_dir, remove_creatures, creature_bytes, &errors);
         if (ok && write_fields)
             ok = prepared_fields.publish(save_dir, &errors);
         if (ok && prepared_energy.state.has_value()) {
