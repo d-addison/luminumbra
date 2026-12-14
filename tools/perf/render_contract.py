@@ -546,6 +546,7 @@ def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=Non
              ladder_baseline=False, far_budget=False):
     if data.get('schema') not in SCHEMAS:
         raise ValueError('unsupported render measurement schema')
+    perf.require_hardware_gl_renderer(data)
     if data['schema'] == SCHEMA:
         validate_recorded_preset(data)
     validate_far_budget(data, required=far_budget)

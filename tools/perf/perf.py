@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from fixture_paths import read_text
+from gl_renderer import require_hardware_gl_renderer
 
 
 SCHEMA = "luminumbra.perf_run.v2"
@@ -238,6 +239,7 @@ def canonical_identity(document: dict[str, Any]) -> dict[str, Any]:
         "compiler": build["compiler"],
         "configuration": build["configuration"],
         "renderer": build["renderer"],
+        **({"gl_renderer": document["gl_renderer"]} if "gl_renderer" in document else {}),
         "platform": document["platform"],
         "sample_policy": document["sample_policy"],
         "metric_schema": document["metric_schema"],
@@ -355,6 +357,8 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
     """Validate measured-frame evidence; a Ladder label never waives missing coverage."""
     if not isinstance(document, dict):
         raise ValueError("far-world capture must be an object")
+    if ladder_baseline:
+        require_hardware_gl_renderer(document)
     overrides = document.get("debug_overrides")
     active = overrides.get("active") if isinstance(overrides, dict) else None
     block = document.get("far_world")
@@ -485,6 +489,17 @@ def validate_workload_evidence(
     raise ValueError(f"unsupported or missing workload evidence contract: {contract}")
 
 
+def needs_gl_renderer(layer: str, build: dict[str, Any]) -> bool:
+    # End-to-end runs can leave --renderer at its default even for the GL client.
+    binary = str(build.get("binary", "")).lower().removesuffix(".exe")
+    if binary in ("luminumbra_client_app", "luminumbra_client_qa_app"):
+        return True
+    renderer = build.get("renderer")
+    return renderer in ("opengl", "software-opengl") or (
+        renderer == "none" and layer in ("rendering-cpu", "rendering-gpu")
+    )
+
+
 def run_command(args: argparse.Namespace) -> int:
     command = list(args.command)
     if command and command[0] == "--":
@@ -566,6 +581,12 @@ def run_command(args: argparse.Namespace) -> int:
         write_json(args.output, result)
         return UNEVALUATED
 
+    gl_timing = needs_gl_renderer(args.layer, result["build"])
+    if args.renderer == "software-opengl":
+        raise ValueError("software GL renderer cannot provide hardware timings")
+    if gl_timing and args.evidence is None:
+        raise ValueError("native GL timings require --evidence with gl_renderer")
+
     samples: list[float] = []
     evidence_samples: dict[str, list[float]] = {name: [] for name in evidence_metrics}
     for iteration in range(args.warmup + args.samples):
@@ -591,6 +612,17 @@ def run_command(args: argparse.Namespace) -> int:
             ]
             write_json(args.output, result)
             return 1
+        if gl_timing:
+            try:
+                evidence = json.loads(read_text(args.evidence.parent, args.evidence))
+                device = require_hardware_gl_renderer(evidence)
+                if result.setdefault("gl_renderer", device) != device:
+                    raise ValueError("gl_renderer changed between timing samples")
+                result["comparability_key"] = stable_hash(canonical_identity(result))
+            except (OSError, ValueError) as exc:
+                result["reasons"] = [str(exc)]
+                write_json(args.output, result)
+                return 1
         if args.evidence_contract:
             try:
                 validate_workload_evidence(args.evidence_contract, args.evidence, parameters)
@@ -647,6 +679,14 @@ def validate_run(document: Any) -> list[str]:
         or not workload.get("fixture_hash")
     ):
         errors.append("workload identity is missing")
+    if isinstance(build, dict) and isinstance(workload, dict):
+        if build.get("renderer") == "software-opengl":
+            errors.append("software GL renderer cannot provide hardware timings")
+        elif "gl_renderer" in document or needs_gl_renderer(workload.get("layer"), build):
+            try:
+                require_hardware_gl_renderer(document)
+            except ValueError as exc:
+                errors.append(str(exc))
     compiler = build.get("compiler") if isinstance(build, dict) else None
     configuration = build.get("configuration") if isinstance(build, dict) else None
     if (

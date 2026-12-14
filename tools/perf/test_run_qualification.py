@@ -2114,6 +2114,7 @@ class RealCheckerTests(RunnerTestBase):
         """
         data = json.loads(FIXTURE_PATH.read_text(encoding='utf-8'))
         data['adapter']['renderer'] = RENDERER
+        data['gl_renderer']['renderer'] = RENDERER
         display = next(item for item in matrix['displays'] if item['id'] == '3840x1600')
         data.update(width=display['width'], height=display['height'],
                     internal_width=display['width'], internal_height=display['height'])
