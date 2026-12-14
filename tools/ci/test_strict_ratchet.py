@@ -25,6 +25,7 @@ sr = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sr)
 
 REAL_SELECT = sr.CT.select  # RunTests replaces select; the selection tests restore the real one.
+REAL_READ_DATABASE = sr.CT.read_database
 TU = "src/luminumbra_client/audio/Player.cpp"
 HEADER = "src/luminumbra_client/audio/Player.h"
 OTHER = "src/luminumbra_client/rendering/Draw.cpp"
@@ -337,6 +338,29 @@ class RunTests(unittest.TestCase):
 
     def violation(self, path=TU, option="shadow"):
         self.output[TU] = "\n".join([gcc_line(str(self.root / path), 12, option)])
+
+    def test_stale_second_database_stops_before_selection_and_fingerprinting(self):
+        self.write_baseline(Counter())
+        self.changed = {self.tu, self.other}
+        for label, entries in self.entries.items():
+            build = self.root / "build" / label
+            (build / "build.ninja").touch()
+            (build / "compile_commands.json").write_text(json.dumps(entries, default=str), encoding="utf-8")
+        fresh = subprocess.CompletedProcess([], 0, "ninja: no work to do.\n", "")
+        stale = subprocess.CompletedProcess([], 0, "[0/1] Re-running CMake...\n", "")
+        with mock.patch.object(sr.CT, "read_database", REAL_READ_DATABASE), \
+                mock.patch.object(sr.CT, "run_bounded", side_effect=[fresh, stale, fresh, fresh]):
+            code, out, err = self.main("--max-pairs", "1", tu=None)
+            self.assertEqual(code, 2, err)
+            self.assertEqual(len(err.splitlines()), 1)
+            self.assertIn("stale", err)
+            self.assertIn("build/clang", err.replace("\\", "/"))
+            self.assertIn("cmake -S", err)
+            self.assertEqual((out, self.compiled, self.changed_calls), ("", [], []))
+            code, out, err = self.main("--all")
+            self.assertEqual(code, 0, err)
+            self.assertIn("4 compiler-unit pairs analyzed", out)
+            self.assertNotIn("ninja", err)
 
     def test_synthetic_new_violation_is_red(self):
         self.write_baseline(Counter())

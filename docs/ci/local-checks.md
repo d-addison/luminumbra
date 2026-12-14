@@ -689,6 +689,9 @@ python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
   --clang-build-dir build/fast-clang --base-ref origin/devel --jobs 2
 ```
 
+If either Ninja compile database is stale, `strict_ratchet.py` and `changed_tus.py`
+exit 2 before selection and print the CMake command to run for that directory.
+
 Pass `--tu PATH` to check named translation units instead of the diff. Seeding
 the whole scope (`--seed --all`) is a maintainer operation for a deliberate
 baseline reset and takes about an hour at two jobs.
