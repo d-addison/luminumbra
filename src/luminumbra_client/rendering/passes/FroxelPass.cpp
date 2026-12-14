@@ -1,5 +1,4 @@
 #include "FroxelPass.h"
-#include "../FarWorldReplay.h"
 #include "core/Profiler.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "rendering/AttributedGl.h"
@@ -20,23 +19,19 @@
 namespace Luminumbra::Rendering {
 
 // Shared with the pipeline's luminance-meter compute stage.
-AttributedGl::Program create_compute_program(const char* compute_source);
+Rhi::Program create_compute_program(const char* compute_source);
 
 namespace {
 
 // One initialization owns exactly two programs and two fixed-grid volumes.
 // Unwind and every refusal release only resources created by this attempt.
 struct PendingFroxelResources {
-    AttributedGl::Program inject{};
-    AttributedGl::Program integrate{};
+    Rhi::Program inject{};
+    Rhi::Program integrate{};
     GLuint scatter = 0;
     GLuint integrated = 0;
 
     ~PendingFroxelResources() {
-        if (inject)
-            AttributedGl::DeleteProgram(glDeleteProgram, inject);
-        if (integrate)
-            AttributedGl::DeleteProgram(glDeleteProgram, integrate);
         if (scatter)
             glDeleteTextures(1, &scatter);
         if (integrated)
@@ -44,9 +39,8 @@ struct PendingFroxelResources {
     }
 };
 
-bool ValidateLayout(GLuint program, const ExpectedLayout& expected) {
-    const ValidationResult result =
-        ValidateReflectedLayout(ReflectProgramLayout(program), expected);
+bool ValidateLayout(const Rhi::Program& program, const ExpectedLayout& expected) {
+    const ValidationResult result = ValidateReflectedLayout(program.reflected(), expected);
     if (!result.ok) {
         LUMINUMBRA_CORE_ERROR("[shader-reflect] {} -- {}", expected.pass_name, result.diagnostic);
     } else if (result.had_warning) {
@@ -58,27 +52,27 @@ bool ValidateLayout(GLuint program, const ExpectedLayout& expected) {
 } // namespace
 
 // Program creation is the only link path; destroy resets these locations.
-void FroxelPass::InjectUniforms::Cache(u32 program) noexcept {
-    shadow_cascades = glGetUniformLocation(program, "u_shadowCascades");
-    shadow_tint_cascades = glGetUniformLocation(program, "u_shadowTintCascades");
-    shadow_tint_enabled = glGetUniformLocation(program, "u_shadowTintEnabled");
-    cascade_splits = glGetUniformLocation(program, "u_cascadeSplits");
-    inverse_view = glGetUniformLocation(program, "u_inverseView");
-    camera_pos = glGetUniformLocation(program, "u_cameraPos");
-    tan_half_fov_y = glGetUniformLocation(program, "u_tanHalfFovY");
-    aspect = glGetUniformLocation(program, "u_aspect");
-    sun_direction = glGetUniformLocation(program, "u_sunDirection");
-    sun_color = glGetUniformLocation(program, "u_sunColor");
-    ambient_color = glGetUniformLocation(program, "u_ambientColor");
-    base_density = glGetUniformLocation(program, "u_baseDensity");
-    base_height = glGetUniformLocation(program, "u_baseHeight");
-    density_falloff = glGetUniformLocation(program, "u_densityFalloff");
+void FroxelPass::InjectUniforms::Cache(const Rhi::Program& program) noexcept {
+    shadow_cascades = program.parameter_location("u_shadowCascades");
+    shadow_tint_cascades = program.parameter_location("u_shadowTintCascades");
+    shadow_tint_enabled = program.parameter_location("u_shadowTintEnabled");
+    cascade_splits = program.parameter_location("u_cascadeSplits");
+    inverse_view = program.parameter_location("u_inverseView");
+    camera_pos = program.parameter_location("u_cameraPos");
+    tan_half_fov_y = program.parameter_location("u_tanHalfFovY");
+    aspect = program.parameter_location("u_aspect");
+    sun_direction = program.parameter_location("u_sunDirection");
+    sun_color = program.parameter_location("u_sunColor");
+    ambient_color = program.parameter_location("u_ambientColor");
+    base_density = program.parameter_location("u_baseDensity");
+    base_height = program.parameter_location("u_baseHeight");
+    density_falloff = program.parameter_location("u_densityFalloff");
     constexpr std::array names{"u_lightSpaceMatrices[0]",
                                "u_lightSpaceMatrices[1]",
                                "u_lightSpaceMatrices[2]",
                                "u_lightSpaceMatrices[3]"};
     for (std::size_t i = 0; i < names.size(); ++i) {
-        light_space_matrices[i] = glGetUniformLocation(program, names[i]);
+        light_space_matrices[i] = program.parameter_location(names[i]);
     }
 }
 
@@ -96,7 +90,7 @@ bool FroxelPass::ensure_initialized(const RenderContext& ctx,
         m_initialization_state = InitializationState::Failed;
         PendingFroxelResources pending;
         // Lazy init: both kernels + both 3D volumes, together.
-        auto load_comp = [&](const char* rel) -> AttributedGl::Program {
+        auto load_comp = [&](const char* rel) -> Rhi::Program {
             Filesystem::ContentInput file(std::filesystem::path(root_path) / rel);
             if (!file) {
                 LUMINUMBRA_CORE_ERROR("froxel: missing {}", rel);
@@ -110,16 +104,16 @@ bool FroxelPass::ensure_initialized(const RenderContext& ctx,
         };
         pending.inject = load_comp("res/shaders/froxel_inject.comp");
         pending.integrate = load_comp("res/shaders/froxel_integrate.comp");
-        if (pending.inject == 0 || pending.integrate == 0) {
+        if (!pending.inject || !pending.integrate) {
             LUMINUMBRA_CORE_ERROR("froxel: kernel compile failed; volumetrics disabled");
             return false;
         }
-        PassGl::label_gl_object(GL_PROGRAM, pending.inject, "shader.froxel_inject");
-        PassGl::label_gl_object(GL_PROGRAM, pending.integrate, "shader.froxel_integrate");
+        pending.inject.label("shader.froxel_inject");
+        pending.integrate.label("shader.froxel_integrate");
         ExpectedLayout inject_layout;
         inject_layout.pass_name = "froxel_inject";
-        inject_layout.samplers = {{"u_shadowCascades", GL_SAMPLER_2D_ARRAY, -1},
-                                  {"u_shadowTintCascades", GL_SAMPLER_2D_ARRAY, -1}};
+        inject_layout.samplers = {{"u_shadowCascades", SamplerType::Sampler2DArray, -1},
+                                  {"u_shadowTintCascades", SamplerType::Sampler2DArray, -1}};
         if (!ValidateLayout(pending.inject, inject_layout))
             return false;
         auto make_volume = [](GLuint& t, const char* label) -> bool {
@@ -146,8 +140,8 @@ bool FroxelPass::ensure_initialized(const RenderContext& ctx,
             LUMINUMBRA_CORE_ERROR("froxel: volume allocation failed; volumetrics disabled");
             return false;
         }
-        m_inject_program = std::exchange(pending.inject, AttributedGl::Program{});
-        m_integrate_program = std::exchange(pending.integrate, AttributedGl::Program{});
+        m_inject_program = std::move(pending.inject);
+        m_integrate_program = std::move(pending.integrate);
         m_scatter_tex = std::exchange(pending.scatter, 0);
         m_integrated_tex = std::exchange(pending.integrated, 0);
         m_inject_uniforms.Cache(m_inject_program);
@@ -178,8 +172,7 @@ bool FroxelPass::execute_inject(const RenderContext& ctx, const std::filesystem:
         return false;
     }
 
-    PreserveReplayObject(ReplayObjectKind::Program, m_inject_program);
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_inject_program);
+    m_inject_program.use_for_replay();
     glBindImageTexture(0, m_scatter_tex, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D_ARRAY, ctx.shadow_depth_array.id);
@@ -231,8 +224,7 @@ void FroxelPass::execute_integrate(const RenderContext& ctx) {
     if (ctx.volumetric_quality <= 0 || m_initialization_state != InitializationState::Ready) {
         return;
     }
-    PreserveReplayObject(ReplayObjectKind::Program, m_integrate_program);
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_integrate_program);
+    m_integrate_program.use_for_replay();
     glBindImageTexture(0, m_scatter_tex, 0, GL_TRUE, 0, GL_READ_ONLY, GL_RGBA16F);
     glBindImageTexture(1, m_integrated_tex, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     Luminumbra::Rendering::AttributedGl::Submit(
@@ -243,14 +235,8 @@ void FroxelPass::execute_integrate(const RenderContext& ctx) {
 }
 
 void FroxelPass::destroy() {
-    if (m_inject_program) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_inject_program);
-        m_inject_program = {};
-    }
-    if (m_integrate_program) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_integrate_program);
-        m_integrate_program = {};
-    }
+    m_inject_program.reset();
+    m_integrate_program.reset();
     if (m_scatter_tex) {
         glDeleteTextures(1, &m_scatter_tex);
         m_scatter_tex = 0;

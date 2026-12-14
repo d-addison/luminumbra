@@ -98,9 +98,6 @@ bool operator==(SamplerType type, std::uint32_t legacy_type) {
     return type != SamplerType::Unknown && type == sampler_type(legacy_type);
 }
 
-ExpectedSampler::ExpectedSampler(std::string sampler_name, std::uint32_t native_type, int binding)
-    : ExpectedSampler(std::move(sampler_name), sampler_type(native_type), binding) {}
-
 namespace Rhi::Gl {
 ReflectedLayout ReflectProgramLayout(GLuint program) {
     ReflectedLayout layout;
@@ -237,10 +234,4 @@ ReflectedLayout ReflectProgramLayout(GLuint program) {
 }
 
 } // namespace Rhi::Gl
-
-// Forward GL queries for passes that still hold a native program.
-ReflectedLayout ReflectProgramLayout(unsigned int program) {
-    return Rhi::Gl::ReflectProgramLayout(program);
-}
-
 } // namespace Luminumbra::Rendering

@@ -1,9 +1,7 @@
 #pragma once
 
-#include <cstdint>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -82,18 +80,7 @@ struct ReflectedLayout {
     const ReflectedBlock* find_storage_block(std::string_view name) const;
 };
 
-// Forward GL queries until every caller holds an RHI program.
-ReflectedLayout ReflectProgramLayout(unsigned int program);
-
 struct ExpectedSampler {
-    ExpectedSampler() = default;
-    ExpectedSampler(std::string sampler_name, SamplerType sampler_type, int binding)
-        : name(std::move(sampler_name))
-        , type(sampler_type)
-        , unit(binding) {}
-    // Bridge pass declarations that still use native sampler constants.
-    ExpectedSampler(std::string sampler_name, std::uint32_t native_type, int binding);
-
     std::string name; // sampler the pass binds into
     SamplerType type = SamplerType::Unknown;
     int unit = -1; // <0 => don't check the unit; >=0 => require reflected unit == this

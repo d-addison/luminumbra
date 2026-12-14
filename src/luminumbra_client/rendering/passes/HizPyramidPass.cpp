@@ -21,7 +21,7 @@ constexpr const char* kShaderPath = "res/shaders/hiz_pyramid.comp";
 } // namespace
 
 bool HizPyramidPass::ensure_program(const std::filesystem::path& root_path) {
-    if (m_program != 0) {
+    if (m_program) {
         return true;
     }
     const Client::Attribution::PhaseScope shader_phase(Client::Attribution::Phase::ShaderLoad);
@@ -33,15 +33,15 @@ bool HizPyramidPass::ensure_program(const std::filesystem::path& root_path) {
     std::stringstream source;
     source << file.rdbuf();
     m_program = create_compute_program(source.str().c_str());
-    if (m_program == 0) {
+    if (!m_program) {
         LUMINUMBRA_CORE_ERROR("hiz_pyramid: compute compile failed; pass disabled for this frame");
         return false;
     }
-    PassGl::label_gl_object(GL_PROGRAM, m_program, "shader.hiz_pyramid");
-    m_uniforms.src_level = glGetUniformLocation(m_program, "u_src_level");
-    m_uniforms.src_size = glGetUniformLocation(m_program, "u_src_size");
-    m_uniforms.dst_size = glGetUniformLocation(m_program, "u_dst_size");
-    m_uniforms.copy = glGetUniformLocation(m_program, "u_copy");
+    m_program.label("shader.hiz_pyramid");
+    m_uniforms.src_level = m_program.parameter_location("u_src_level");
+    m_uniforms.src_size = m_program.parameter_location("u_src_size");
+    m_uniforms.dst_size = m_program.parameter_location("u_dst_size");
+    m_uniforms.copy = m_program.parameter_location("u_copy");
     return true;
 }
 
@@ -103,7 +103,7 @@ HizPyramidPass::Status HizPyramidPass::execute(const Input& input,
     if (timer != nullptr) {
         timer->begin();
     }
-    AttributedGl::UseProgram(glUseProgram, m_program);
+    m_program.use();
     for (std::uint32_t level = 0; level < m_level_count; ++level) {
         const Hiz::Extent destination = Hiz::LevelExtent(m_width, m_height, level);
         const bool copy = level == 0;
@@ -139,10 +139,7 @@ HizPyramidPass::Status HizPyramidPass::execute(const Input& input,
 }
 
 void HizPyramidPass::destroy() {
-    if (m_program) {
-        AttributedGl::DeleteProgram(glDeleteProgram, m_program);
-        m_program = {};
-    }
+    m_program.reset();
     if (m_pyramid != 0) {
         glDeleteTextures(1, &m_pyramid);
         m_pyramid = 0;

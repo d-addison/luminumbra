@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../AttributedGl.h"
 #include "../HizPyramidReference.h"
+#include "../rhi/Program.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -50,7 +50,7 @@ public:
     // the pass is disabled or the program cannot be built.
     bool prewarm(const std::filesystem::path& root_path);
     bool program_ready() const {
-        return m_program != 0;
+        return static_cast<bool>(m_program);
     }
 
     // Rebuilds the whole pyramid from the input depth. Leaves texture unit 0, image
@@ -86,7 +86,7 @@ private:
     bool ensure_pyramid(std::uint32_t width, std::uint32_t height);
 
     bool m_enabled = false;
-    AttributedGl::Program m_program{};
+    Rhi::Program m_program{};
     UniformLocations m_uniforms{};
     GLuint m_pyramid = 0;
     std::uint32_t m_width = 0;

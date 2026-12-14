@@ -95,7 +95,7 @@ def program_creation_sites(source):
         owner = next((entry for entry in functions if entry[1] <= hit.start() < entry[3]), None)
         if owner is None:
             # Forward declarations have no function body and do not create programs.
-            if (re.search(r"(?:AttributedGl::Program|ComputeProgramResult)\s+$", masked[:hit.start()]) and
+            if (re.search(r"(?:AttributedGl::Program|Rhi::Program|ComputeProgramResult)\s+$", masked[:hit.start()]) and
                     re.match(r"\([^;{}]*\)\s*;", masked[masked.index("(", hit.start()):])):
                 continue
             sites.append(("<global>", hit.start()))
@@ -2325,10 +2325,11 @@ class FrameAttributionWiring(unittest.TestCase):
                                 "LegacyComputeProgramResult CreateLegacyCachedComputeProgram(")
         self.assertIn("Phase::ShaderLoad", compute_factory)
         for path, marker in (("rendering/SkyAtmosphereLut.ipp", "AttributedGl::Program compile_compute("),
-                             ("rendering/passes/LuminanceMeterPass.cpp", "AttributedGl::Program create_compute_program("),
+                             ("rendering/passes/LuminanceMeterPass.cpp", "Rhi::Program create_compute_program("),
                              ("rendering/passes/FoliagePass.cpp", "AttributedGl::Program compile_compute_program(")):
             wrapper = block(read(CLIENT / path), marker)
-            self.assertIn("CreateLegacyCachedComputeProgram(", wrapper)
+            factory = "CreateCachedComputeProgram(" if "LuminanceMeterPass" in path else "CreateLegacyCachedComputeProgram("
+            self.assertIn(factory, wrapper)
             self.assertNotIn("glCreateShader(", wrapper)
             self.assertNotIn("glCompileShader(", wrapper)
         legacy = read(CLIENT / "ui/RmlInterfaces.cpp")
@@ -2443,6 +2444,7 @@ class FrameAttributionWiring(unittest.TestCase):
     def test_program_owners_retain_the_first_use_bit_on_every_backend(self):
         for path, members in (
             ("rendering/Shader.h", ("m_program",)),
+            ("rendering/passes/HizPyramidPass.h", ("m_program",)),
             ("rendering/passes/FoliagePass.h", ("m_compute_prog", "m_prefix_prog")),
             ("rendering/passes/FroxelPass.h", ("m_inject_program", "m_integrate_program")),
             ("rendering/passes/LuminanceMeterPass.h", ("m_reduce_program",)),
@@ -2453,7 +2455,7 @@ class FrameAttributionWiring(unittest.TestCase):
         ):
             source = read(CLIENT / path)
             for member in members:
-                kind = "Rhi::Program" if path == "rendering/Shader.h" else "AttributedGl::Program"
+                kind = "AttributedGl::Program" if path.startswith("ui/") or path.endswith("FoliagePass.h") else "Rhi::Program"
                 self.assertIn(f"{kind} {member}{{}};", source, path)
         storage = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"), "struct LinkedProgram")
         self.assertIn("AttributedGl::Program native{};", storage)
@@ -3239,7 +3241,7 @@ class FrameAttributionWiring(unittest.TestCase):
         inject = block(source, "bool FroxelPass::ensure_initialized(")
         self.assertIn("if (m_initialization_state == InitializationState::Uninitialized)", inject)
         attempt = block(inject, "if (m_initialization_state == InitializationState::Uninitialized)")
-        shader_guard = "if (pending.inject == 0 || pending.integrate == 0)"
+        shader_guard = "if (!pending.inject || !pending.integrate)"
         volume_guard = 'if (!make_volume(pending.scatter, "froxel.scatter")'
         self.assertIn("return false;", block(attempt, shader_guard))
         self.assertIn("return false;", block(attempt, volume_guard))
@@ -3247,18 +3249,20 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn('!make_volume(pending.integrated, "froxel.integrated")', attempt)
         self.assertIn("if (!ValidateLayout(pending.inject, inject_layout))", attempt)
         self.assertLess(attempt.index("if (!ValidateLayout("), attempt.index(volume_guard))
-        members = (("m_inject_program", "inject", "AttributedGl::Program{}"),
-                   ("m_integrate_program", "integrate", "AttributedGl::Program{}"),
+        members = (("m_inject_program", "inject", None),
+                   ("m_integrate_program", "integrate", None),
                    ("m_scatter_tex", "scatter", "0"), ("m_integrated_tex", "integrated", "0"))
         ready = attempt.index("m_initialization_state = InitializationState::Ready;")
         for member, pending, empty in members:
-            assignment = f"{member} = std::exchange(pending.{pending}, {empty});"
+            assignment = (f"{member} = std::exchange(pending.{pending}, {empty});" if empty
+                          else f"{member} = std::move(pending.{pending});")
             self.assertEqual(inject.count(member + " ="), 1)
             self.assertLess(attempt.index(volume_guard), attempt.index(assignment))
             self.assertLess(attempt.index(assignment), ready)
         cleanup = compact(block(source, "~PendingFroxelResources()"))
         for member in ("inject", "integrate"):
-            self.assertIn(f"if ({member}) AttributedGl::DeleteProgram(glDeleteProgram, {member});", cleanup)
+            self.assertIn(f"Rhi::Program {member}{{}};", block(source, "struct PendingFroxelResources"))
+            self.assertIn("reset();", block(read(CLIENT / "rendering/rhi/Program.h"), "~Program()"))
         for member in ("scatter", "integrated"):
             self.assertIn(f"if ({member}) glDeleteTextures(1, &{member});", cleanup)
         make_volume = compact(block(attempt, "auto make_volume ="))
@@ -3314,7 +3318,7 @@ class FrameAttributionWiring(unittest.TestCase):
         gate = "if (ctx.volumetric_quality <= 0) { return true; }"
         shared = "if (!ensure_initialized(ctx, root_path)) { return false; }"
         self.assertLess(inject.index(gate), inject.index(shared))
-        self.assertLess(inject.index(shared), inject.index("PreserveReplayObject(ReplayObjectKind::Program, m_inject_program);"))
+        self.assertLess(inject.index(shared), inject.index("m_inject_program.use_for_replay();"))
         self.assertNotIn("PendingFroxelResources", inject)
         # The pipeline entry point forwards the frozen-replay and quality inputs unchanged.
         pipeline = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),

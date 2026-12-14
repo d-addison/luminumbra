@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../AttributedGl.h"
 #include "../RenderContext.h"
+#include "../rhi/Program.h"
 
 #include <array>
 #include <filesystem>
@@ -16,7 +16,7 @@ namespace Luminumbra::Rendering {
 // camera, output extent, sun/ambient lighting, shadow depth/tint arrays,
 // cascade splits, and light-space matrices from ctx; integration reads quality.
 // The shader root is pass-specific configuration. Both 3D textures and both
-// programs remain pass-owned raw GL objects with the same lazy-init lifetime.
+// programs remain pass-owned with the same lazy-init lifetime.
 class FroxelPass {
 public:
     FroxelPass();
@@ -47,7 +47,7 @@ private:
         Failed
     };
     struct InjectUniforms {
-        void Cache(u32 program) noexcept;
+        void Cache(const Rhi::Program& program) noexcept;
         int shadow_cascades = -1;
         int shadow_tint_cascades = -1;
         int shadow_tint_enabled = -1;
@@ -66,8 +66,8 @@ private:
         std::array<int, 4> light_space_matrices{-1, -1, -1, -1};
     } m_inject_uniforms;
     InitializationState m_initialization_state = InitializationState::Uninitialized;
-    AttributedGl::Program m_inject_program{};
-    AttributedGl::Program m_integrate_program{};
+    Rhi::Program m_inject_program{};
+    Rhi::Program m_integrate_program{};
     u32 m_scatter_tex = 0;    // rgba16f 160x90x64: rgb in-scatter, a sigma
     u32 m_integrated_tex = 0; // rgba16f 160x90x64: rgb accumulated L, a T
 };
