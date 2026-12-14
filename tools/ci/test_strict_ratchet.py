@@ -560,7 +560,7 @@ class RunTests(unittest.TestCase):
     def promotion_history(self):
         def git(*args):
             return subprocess.run(["git", *args], cwd=self.root, check=True,
-                                  capture_output=True, text=True).stdout.strip()
+                                  capture_output=True, text=True, encoding="utf-8").stdout.strip()
         git("init", "--quiet", "-b", "main")
         git("config", "user.email", "test@example.invalid")
         git("config", "user.name", "Test")
@@ -588,7 +588,7 @@ class RunTests(unittest.TestCase):
                 code, out, err = self.run_with(patches, "--committed-only", "--summary-file", str(summary))
                 self.assertEqual(code, 0, err)
                 self.assertIn("promotion: units already ratcheted on devel", out)
-                self.assertIn("promotion: units already ratcheted on devel", summary.read_text())
+                self.assertIn("promotion: units already ratcheted on devel", summary.read_text(encoding="utf-8"))
                 self.assertEqual(self.compiled, [])
 
     def test_unproven_or_nonpromotion_context_keeps_the_limit(self):
