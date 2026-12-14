@@ -56,6 +56,7 @@ PYTHON_TESTS = (
     "tools/ci/test_git_argv_braces.py",
     "test/tools/test_strict_warning_regex_guard.py",
     "tools/ci/test_bare_bash_argv.py",
+    "tools/ci/test_undefined_names.py",
     "test/tools/check_audio_shutdown_contract.py",
     "test/tools/test_frame_audio_state_contract.py",
     "tools/ci/test_audio_propagation_metrics.py",
