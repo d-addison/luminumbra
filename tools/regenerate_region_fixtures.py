@@ -221,7 +221,9 @@ def artifacts(data: bytes) -> dict[str, bytes]:
                 document = parse_json(payload)
                 if name == MANIFEST:
                     require(document == {"container": "LMR1", "container_version": 2,
-                                         "schema": "luminumbra.persistence.world_manifest.v1"},
+                                         "terrainGenerationRevision": 1,
+                                         "schema": "luminumbra.persistence.world_manifest.v1"}
+                            and type(document["terrainGenerationRevision"]) is int,
                             "invalid world manifest")
                 elif name == PLANTS:
                     require(document.get("schema") in ("luminumbra.ecs.entity_snapshot.v1",

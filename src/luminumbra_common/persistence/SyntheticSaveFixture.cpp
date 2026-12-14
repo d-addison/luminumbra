@@ -214,6 +214,7 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
                         save_errors.empty() ? "cannot persist preset" : save_errors.front());
         const Json metadata = {
             {"container_version", WorldSaveService::kContainerVersion},
+            {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision},
             {"presetFormat", kSavedPresetFormat},
             {"presetIdentity", preset_identity},
             {"name", spec.world_name},

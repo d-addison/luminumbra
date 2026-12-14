@@ -6126,7 +6126,9 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
             return true;
         }
         if (missing)
-            metadata = {{"container_version", Persistence::WorldSaveService::kContainerVersion}};
+            metadata = {{"container_version", Persistence::WorldSaveService::kContainerVersion},
+                        {"terrainGenerationRevision",
+                         Persistence::WorldSaveService::kTerrainGenerationRevision}};
         metadata.erase("renderCalendar");
         if (transient_owners && m_renderCalendar) {
             metadata["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
@@ -6173,6 +6175,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     // Using nlohmann::json for robust saving
     nlohmann::json metadata_json = {
         {"container_version", Persistence::WorldSaveService::kContainerVersion},
+        {"terrainGenerationRevision", Persistence::WorldSaveService::kTerrainGenerationRevision},
         {"presetFormat", Persistence::kSavedPresetFormat},
         {"presetIdentity", Persistence::StableChecksum(m_savedPresetJson)},
         {"name", m_metadata.name},
