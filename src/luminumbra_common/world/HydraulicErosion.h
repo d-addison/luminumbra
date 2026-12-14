@@ -29,7 +29,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "../../include/luminumbra/core/Types.h"
+#include "luminumbra/core/Types.h"
 
 namespace Luminumbra::World {
 

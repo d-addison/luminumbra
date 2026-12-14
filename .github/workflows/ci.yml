@@ -894,9 +894,10 @@ jobs:
         # Changed client translation units, and every one that includes a changed
         # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
         # committed baseline does not allow. Nothing is compiled for a change that
-        # touches no client C++. Above the pair cap, schema 2 applies the cap to
-        # unreviewed pairs. Schema 1 accepts a deferral only for an exact selection
-        # after a bounded sample passes. Reuse this job's scans only for identical
+        # touches no client C++. Read per-PR records and the legacy file on both
+        # PRs and devel pushes. Above the cap an exact schema 1 match needs a
+        # passing bounded sample. Otherwise apply the cap to pairs outside the
+        # union of schema 2 reviews. Reuse this job's scans only for identical
         # inputs. Size the sample from the time left after selection. Exit 5 fails
         # the gate if even one sample pair cannot fit. An actual timeout exits 3.
         # Proven release promotions reuse the identical devel content and
@@ -908,6 +909,7 @@ jobs:
         run: |
           python3 -I -B tools/ci/strict_ratchet.py --base-ref "${CI_BASE_SHA:-HEAD}" \
             --target "${CI_BASE_SHA:-HEAD}" --committed-only \
+            --deferral-override tools/ci/strict_ratchet_deferrals \
             --gcc-build-dir build/fast-gcc --clang-build-dir build/fast-clang \
             --scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256" \
             --jobs 2 --time-budget-seconds 600 \
@@ -1060,6 +1062,8 @@ jobs:
           else
             python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
           fi
+      - name: Check quoted relative includes
+        run: python3 -I -B tools/ci/check_relative_includes.py --root .
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py
