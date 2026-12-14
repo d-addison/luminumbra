@@ -42,13 +42,13 @@ def luminance(rgb):
 
 
 def check_profile(path, report):
-    profile = json.loads(path.read_text()) if path.exists() else {}
+    profile = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     themes = profile.get("themes", {})
     if (profile.get("schema_version") != 1 or profile.get("theme_id") != "C"
             or set(themes) != set("ABC")):
         report("tokens", "expected schema 1, default C and A/B/C")
     for stylesheet in (ROOT / "data/ui").glob("*.rcss"):
-        css = stylesheet.read_text()
+        css = stylesheet.read_text(encoding="utf-8")
         for role in ROLES:
             css = re.sub(r"\$" + role + r"(?:[a-f0-9]{2})?\b", "", css)
         if "$" in css:
@@ -211,7 +211,7 @@ def check_layout(data, theme, report, matrix=False):
     for a, b in combinations(panels, 2):
         if overlaps(a["rect"], b["rect"]):
             report("overflow", f"overlapping panels {a['classes']} and {b['classes']}")
-    expected = (ROOT / "VERSION").read_text().strip()
+    expected = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     for node in nodes:
         if (node["tag"] == "#text" and re.fullmatch(r"v\d+\..+", node["text"])
                 and node["text"] != "v" + expected):
@@ -276,7 +276,7 @@ def main():
         if not layout.is_file():
             report("coverage", "missing layout")
         else:
-            data = json.loads(layout.read_text())
+            data = json.loads(layout.read_text(encoding="utf-8"))
             if ((data["width"], data["height"]) != size or data["screen"] != screen or
                     data.get("text_scale", 1) != scale):
                 report("coverage", "incorrect layout or scale")
@@ -285,7 +285,7 @@ def main():
     files = sorted(root.rglob("*.layout.json"))
     for path in files:
         current = str(path.relative_to(root))
-        check_layout(json.loads(path.read_text()), "C" if args.theme_c else path.parent.name,
+        check_layout(json.loads(path.read_text(encoding="utf-8")), "C" if args.theme_c else path.parent.name,
                      report, args.theme_c)
     for key, messages in sorted(errors.items()):
         print(f"FAIL {key} ({len(messages)})")
