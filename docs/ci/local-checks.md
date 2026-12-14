@@ -663,22 +663,48 @@ Missing history, release-only code changes, ordinary PRs/pushes and local runs
 retain the normal selection and limit. Explicit `--all`/`--tu` runs still analyze
 units. No per-release override is needed.
 
-A selection above `--max-pairs` (default 40 compiler-unit pairs) cannot finish
-inside the CI step. The ratchet analyzes the first 40 pairs in path order, which
-samples both compilers, and then exits 4 with `strict ratchet deferred`: the
-remaining pairs were not analyzed, so the gate fails instead of passing. A
-violation in the analyzed subset still exits 1. Run `--all` or name units with
-`--tu` to check the whole change. A reviewed change may accept one deferral by
-committing `tools/ci/strict_ratchet_deferral.json` with the selection fingerprint
-the failure message prints and a reason:
+The ratchet checks every selected pair up to `--max-pairs` (default 40). Above
+that limit, the default is to analyze the first 40 in path then compiler order
+and exit 4 with `strict ratchet deferred`. A violation in any analyzed pair
+still exits 1. Only oversized diff selections consult the committed
+`tools/ci/strict_ratchet_deferral.json`. The log and step summary identify the
+matching schema.
+
+**Schema 2** records the compiler-unit pairs checked locally. Run the full diff
+with both compile databases, setting `--max-pairs` to at least the **total**
+selection reported by the gate. This example checks an 82-pair diff.
+
+```bash
+python3 -B tools/ci/strict_ratchet.py --gcc-build-dir build/fast-gcc \
+  --clang-build-dir build/fast-clang --base-ref origin/devel --jobs 2 \
+  --max-pairs 82 --write-reviewed-override tools/ci/strict_ratchet_deferral.json \
+  --reason "Reviewed both compilers after the shared header rename"
+```
+
+Alternatively, replace `--max-pairs 82` with `--all` to check the entire scope.
+The writer requires a non-empty reason and replaces the file only after a clean
+full run. A partial run, `--tu`, `--seed` or `--shrink-only` cannot produce it.
+Commit the generated file for review. Its only keys are `schema`, `reviewed`
+and `reason`. The `reviewed` array contains sorted, unique fingerprint lines,
+each with `gcc` or `clang`, one space and a repository-relative POSIX path.
+
+For an oversized diff, CI skips the reviewed pairs still selected and logs the
+count of reviewed pairs outside the selection. If the review covers everything,
+CI analyzes zero pairs. Up to 40 remaining pairs are checked within the same
+time budget. If four pairs join 78 reviewed pairs, the gate reports
+`strict ratchet (schema 2): accepted reviewed override: 78 reviewed, 4 analyzed`
+on success. If more than 40 pairs remain, CI samples the first 40 of those and
+still defers. Extend the review by repeating the full local run for the new total.
+
+**Schema 1** still accepts only the exact SHA-256 fingerprint printed on
+deferral. The first 40 pairs must pass even when the fingerprint matches.
 
 ```json
 {"schema": 1, "selection": "<sha256 from the deferred message>", "reason": "<why>"}
 ```
 
-The override applies to that exact set of pairs only, so any later change to the
-selection invalidates it, and the run logs the reason when it applies. Remove the
-file once the change has landed.
+Both schemas log the reason on acceptance. Remove the file once the change has
+landed.
 
 Local runs also cover staged, unstaged and untracked changes, so the command
 checks an edit before it is committed; CI passes `--committed-only`. Run it
