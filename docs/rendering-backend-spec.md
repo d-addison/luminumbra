@@ -23,16 +23,47 @@ RmlUi GL3 (273), Foliage (221), FarWorldReplayGl (208), DebugView (187), GBuffer
 (156), FarVolumeGlBackend (152), ImpostorBake (140) and Lighting (127). The
 migration must cover replay, diagnostics, previews and startup as well as passes.
 
-**Recommendation for approval** — implement one native Vulkan 1.3 path for
-Windows and Linux, following the GL migration. Keep GL selectable and recoverable
-through qualification. One explicit API lets the same SPIR-V, resource states,
-presentation logic, traces and SDK adapters serve both native platforms. Direct
-command-buffer access matters for reconstruction and latency. The Diligent pilot
-saves some device work but leaves the bulk of this engine's migration intact.
-Native Vulkan puts allocation, synchronization, driver workarounds and recovery
-on this team and forgoes PIX GPU capture. If day-one PIX GPU evidence or a
-Windows-only integration is mandatory, revisit this choice before funding a
-second production implementation. No performance advantage has been measured.
+**Owner decision — which production backend should we implement first behind
+Luminumbra's thin RHI?** The choice sets the target for slice 12's device and
+capability work after slices 10–11 and the #79 boundary review. GL stays the
+shipping default through qualification. Changing it is a later release decision.
+
+**Recommendation — start with Diligent over Vulkan on Windows and Linux.** The
+goals are power (access to modern GPU features and room to tune) and modularity
+(add or replace an implementation without rewriting passes). Both libraries
+expose the four features below. Diligent has the lowest expected cost to a
+playable frame because it supplies device and swapchain factories and we
+already exercise its device creation in CI. We can reuse the command code
+for D3D12 later. Native Vulkan offers more direct control and a simpler
+MinGW dependency list, but no profile yet justifies building all the resource
+and synchronization machinery ourselves.
+
+### Decision table
+
+A **first playable frame** means a running scene with input, UI and presentation
+on the new path (slice 15). Every choice still pays for the same GL pass, shader,
+replay and UI migration. Costs below estimate **additional engineering** after
+that common work. Both library options start on Vulkan. The ceiling row describes
+what the team can tune. No comparative frame times or performance ceiling have
+been measured. Capture support follows the actual API and host, as detailed below.
+
+| Criterion | Diligent behind our RHI | NVRHI behind our RHI | Native Vulkan 1.3 | Native D3D12 + Vulkan |
+|---|---|---|---|---|
+| Engineering to first playable frame | Lowest expected. Extend the pilot and integrate bindings, window and recovery. | Medium. Reuse the library's command and resource code. Create devices and presentation ourselves. | High. Own allocation, descriptors, barriers, queues and presentation. | High for the first API, highest for both. Two shader targets and two implementations to validate. |
+| Long-term performance ceiling | Tune layouts and transitions within Diligent. Deeper changes may require native calls or a library change. | Own queue setup and choose manual barriers. Library controls command translation and uploads. | Direct control of allocation, scheduling and extensions on both OSes. | Same direct control plus separate tuning per API. Maintain both paths. |
+| Ray tracing and mesh shaders | Optional pipeline types for both | Ray tracing and meshlet pipelines | KHR ray tracing and EXT mesh shaders | DXR and mesh shader tiers on D3D12, Vulkan extensions on Vulkan |
+| Async compute and bindless | Multiple queue contexts and indexed resource arrays | Optional compute queue and bindless descriptor tables | Compute queues and descriptor indexing | D3D12 compute queue and descriptor heaps, plus the Vulkan path |
+| Debugging and GPU capture | RenderDoc and Nsight. PIX only with D3D12 enabled later. | RenderDoc and Nsight. PIX only on the D3D12 path. | RenderDoc and Nsight, no PIX GPU capture. | RenderDoc and Nsight on both, PIX on D3D12. |
+| Windows MinGW / MSYS2 risk | Medium for static Vulkan with existing workarounds. High for D3D12. | Elevated for Vulkan without a UCRT64 build here. High for D3D12. | Lower. UCRT64 packages headers and loader. | High. Also prove DirectX headers, linking, DXIL tools and deployment. |
+| Adding a second backend | Reuse pipeline and command code for D3D12. Add DXIL, window integration and qualification. | Reuse command and binding code for D3D12. Add device, DXGI, DXIL and qualification. | A second API needs a full adapter. Share passes, layouts and fixtures. | Both APIs funded up front. A third still needs an adapter. |
+
+NVRHI is attractive if we need to control native device and queue creation
+while sharing command code across APIs. If PIX GPU capture becomes essential,
+prioritize Windows D3D12 through the chosen library. Reserve a native Vulkan
+or D3D12 prototype for a required integration the library cannot support or a
+bottleneck isolated by repeated traces. Compare it on the same device with
+the same assets, quality, pass markers and [measurement protocol](render-benchmark.md)
+before funding a second implementation.
 
 ### Alternatives and support matrix
 
@@ -42,14 +73,68 @@ actual measurements each need separate verification.
 
 | Route | Windows | Linux native and Proton | Cost and risk for this engine |
 |---|---|---|---|
-| Complete [Diligent](https://github.com/DiligentGraphics/DiligentEngine) | Vulkan and potentially D3D12 behind the same resource and pipeline API | Native Vulkan. Exercise the Windows build separately under [Proton](https://github.com/ValveSoftware/Proton) | Reuse factory tests, PSOs, resource bindings and [state transitions](https://github.com/DiligentGraphics/DiligentCore/blob/master/Graphics/GraphicsEngine/interface/DeviceContext.h). Must still port every pass and window, reconcile state tracking after [native recording](https://github.com/DiligentGraphics/DiligentCore/blob/master/Graphics/GraphicsEngineVulkan/interface/DeviceContextVk.h), qualify the pin or review an upgrade, and solve existing MinGW/DXC and shared-library build constraints. Enabling two APIs still doubles driver-facing tests. |
+| [Diligent](https://github.com/DiligentGraphics/DiligentEngine) | Vulkan first. D3D12 is available upstream but disabled here. | Native Vulkan. Exercise the Windows build separately under [Proton](https://github.com/ValveSoftware/Proton). | Reuse factory tests and the library's [device and swapchain creation](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngineVulkan/interface/EngineFactoryVk.h), pipeline states, resource bindings and [state transitions](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngine/interface/DeviceContext.h). Verify the [pinned feature flags and queues](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngine/interface/GraphicsTypes.h), native interop, resize and recovery before relying on them. |
+| NVIDIA [NVRHI](https://github.com/NVIDIA-RTX/NVRHI/blob/648f745142a929a1a61c91799a3be1f6969bbcf8/README.md) | Vulkan 1.3 and D3D12. Older revisions included D3D11. | Native Vulkan. Qualify the Windows paths under Proton separately. | Reuse command lists, pipelines, uploads and validation. No GL backend or local pilot. Supply the native device, queues and [swapchain and image wrappers](https://github.com/NVIDIA-RTX/NVRHI/blob/648f745142a929a1a61c91799a3be1f6969bbcf8/doc/Tutorial.md) for each API. |
 | Native [Vulkan](https://docs.vulkan.org/guide/latest/versions.html) | GLFW surface and Vulkan WSI | Native X11/Wayland surfaces where available. Test Windows Vulkan through Wine/Proton separately | Share one renderer. Require dynamic rendering and synchronization2, check actual features and surface support. Own descriptor pools, pipeline cache compatibility, allocation, barriers and validation. Older devices can fall back to GL. |
 | Native D3D12 alone | DXGI, explicit command lists, descriptor heaps, [resource barriers](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12), DXIL and PIX | Keep GL for native Linux. [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) translates Windows D3D12 to Vulkan and has its own extension and driver floor | Strong Windows diagnostics. A Windows-only explicit backend splits the native baseline and adds translation-specific latency, shader and presentation qualification. |
 | D3D12 alongside Vulkan | DXGI path plus Vulkan path | Vulkan native, test both Windows APIs through Proton | Covers PIX and native Linux. Two explicit device, cache, shader, query, failure and SDK paths plus GL. Justify with an essential feature or measured gap first. |
 
-For #96 keep separate rows for each API and **NVIDIA, AMD and Intel**, split by
-Windows native, Linux native (record compositor/window system), and Windows build
-under Proton (record Proton and translation versions). For each record adapter,
+On MSYS2, UCRT64 packages the [Vulkan development tools](https://packages.msys2.org/groups/mingw-w64-ucrt-x86_64-vulkan-devel)
+and [DirectX headers](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-directx-headers).
+Production linking and packaging remain unproven. Our `cmake/diligent.cmake`
+forces MinGW detection under Ninja, avoids the ATL-dependent DXC path, adds
+a GCC include workaround and excludes shared targets with link failures.
+Start with the static Vulkan libraries and offline shaders. If the pin fails
+the UCRT64 or Linux GCC build, binding or capture checks, compare the cost of
+a reviewed upgrade with a native Vulkan adapter before porting more work.
+
+#### NVRHI integration and maintenance
+
+The revision reviewed for this study is [`648f745`](https://github.com/NVIDIA-RTX/NVRHI/commit/648f745142a929a1a61c91799a3be1f6969bbcf8).
+[Donut](https://github.com/NVIDIA-RTX/Donut) illustrates how a host framework
+provides window and device management. Here Luminumbra would do that work.
+
+- **Porting GL passes.** Replace GL programs, loose uniforms and implicit texture units
+  with pipeline layouts, buffers and binding sets. Port compute, indirect draws,
+  readback and embedded UI shaders too. The [programming guide](https://github.com/NVIDIA-RTX/NVRHI/blob/648f745142a929a1a61c91799a3be1f6969bbcf8/doc/ProgrammingGuide.md)
+  covers ray tracing and meshlet pipelines, compute queues and bindless layouts.
+  Bindless tables leave resource lifetime, transitions and safe descriptor
+  updates to the application.
+- **State and escape hatches.** Automatic barriers operate within a command
+  list. Supply entry and exit states across lists or use `keepInitialState`
+  for a known round trip. Manual mode requires explicit states and
+  `commitBarriers()`. A private adapter can borrow native handles with
+  `getNativeObject()`. Reconcile resource states and call
+  [`clearState()`](https://github.com/NVIDIA-RTX/NVRHI/blob/648f745142a929a1a61c91799a3be1f6969bbcf8/include/nvrhi/nvrhi.h)
+  before resuming NVRHI recording. Clearing bindings alone cannot repair a
+  missing barrier.
+- **Shaders.** NVRHI accepts compiled binaries. [ShaderMake](https://github.com/NVIDIA-RTX/ShaderMake)
+  can drive DXC over HLSL variants to SPIR-V for Vulkan and DXIL for D3D12.
+  Match its register shifts to NVRHI's Vulkan binding offsets. First try the
+  existing slice 11 GLSL-to-SPIR-V plan with separate texture and sampler
+  bindings. Verify reflected layouts and rendered output before budgeting
+  an HLSL conversion. ShaderMake is optional.
+- **Build.** Upstream lists C++17 and GCC 8, and its [CI workflow](https://github.com/NVIDIA-RTX/NVRHI/blob/648f745142a929a1a61c91799a3be1f6969bbcf8/.github/workflows/build.yml)
+  builds on Ubuntu and Windows. Linux GCC has upstream support. The Windows
+  job does not exercise MSYS2 MinGW. Prove a static Vulkan-only build with
+  `NVRHI_WITH_DX12=OFF` on UCRT64/Ninja and Linux GCC through link and first
+  draw. Check D3D12 separately against the documented Windows SDK requirement
+  (10.0.22621.0 or newer) and the offline DXC toolchain.
+- **Upkeep.** The [MIT license](https://github.com/NVIDIA-RTX/NVRHI/blob/648f745142a929a1a61c91799a3be1f6969bbcf8/LICENSE.txt)
+  requires retaining the copyright and permission notice. Review dependencies
+  separately. Updates arrive as commits, including a [June interface bump](https://github.com/NVIDIA-RTX/NVRHI/commit/c1d3f40a589b980322195a051130f005d83d4143),
+  [October changes](https://github.com/NVIDIA-RTX/NVRHI/commit/2e21b39c1eddd9661cf6728b165c132412708869)
+  and [D3D11 removal on November 12, 2026](https://github.com/NVIDIA-RTX/NVRHI/commit/c045162c06c48f44fb9dcaf031cce888d109415d).
+  There were [no published GitHub releases](https://github.com/NVIDIA-RTX/NVRHI/releases)
+  at review. Pin a commit, review API and ABI changes and rebuild consumers
+  together. D3D11 would require maintaining an older revision.
+
+#### Hardware and feature qualification
+
+For #96 keep separate rows for each implementation and API on **NVIDIA, AMD
+and Intel**, split by Windows native, Linux native (record compositor/window
+system), and Windows build under Proton (record Proton and translation
+versions). For each record adapter,
 driver, feature bits, memory budget/peak, resolution, quality, frame and present
 mode, scene/seed, UI, resize and recovery results, capture IDs, CPU/GPU p50 and
 p99, drops and VRAM pressure. Include integrated as well as discrete adapters.
@@ -57,9 +142,22 @@ Currently these hardware rows are **unqualified**. Set tiers only after measurin
 native, uninjected runs. Software raster, translated and tool-injected results have
 separate labels. A vendor name never enables an optional feature.
 
-For the proposed Vulkan baseline query and enable
+For Vulkan check [ray tracing](https://docs.vulkan.org/guide/latest/extensions/ray_tracing.html),
+[mesh shaders](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_mesh_shader.html),
+[descriptor indexing](https://docs.vulkan.org/guide/latest/extensions/VK_EXT_descriptor_indexing.html)
+and [queue families](https://docs.vulkan.org/guide/latest/queues.html) independently.
+Vulkan 1.3 alone guarantees neither the full set nor concurrent execution.
+For D3D12 check [DXR](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_feature_data_d3d12_options5)
+and [mesh shader](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_feature_data_d3d12_options7)
+tiers, [descriptor ranges](https://learn.microsoft.com/en-us/windows/win32/direct3d12/resource-binding-in-hlsl)
+and [compute queue synchronization](https://learn.microsoft.com/en-us/windows/win32/direct3d12/multi-engine).
+Measure actual overlap before moving work off the graphics queue.
+
+For native Vulkan 1.3 query and enable
 [dynamic rendering and synchronization2](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceVulkan13Features.html).
-Check [multiDrawIndirect and drawIndirectFirstInstance](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html)
+Library adapters must provide equivalent rendering and hazard handling through
+their supported API. On all Vulkan paths check
+[multiDrawIndirect and drawIndirectFirstInstance](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html)
 and the draw count limit before batching terrain. Split oversized batches.
 Where possible use equivalent individual draws on devices without batching.
 Foliage vertex evidence uses GL transform feedback today. Probe
@@ -106,6 +204,56 @@ server consume no graphics headers, native pointers or GPU-derived decisions.
 `RenderContext` and `RenderResourceHandles.h` remain the typed pass boundary.
 The following is the target contract. The first two passes need an immediate fullscreen
 draw, borrowed resources, binding validation and its capabilities.
+
+### Pluggable backend architecture
+
+**Select once at startup.** Today the unused [`LUMIN_RHI` helper](engine-guide.md)
+recognizes `gl`/`opengl` and `vk`/`vulkan` case-insensitively. Unset, empty and
+unknown values resolve to GL. In slice 15, read the request before creating the
+window. Keep those aliases and map `vulkan` to the build's chosen Vulkan
+implementation. When multiple adapters are built, extend the parser with
+explicit choices such as `diligent-vulkan`, `nvrhi-vulkan`, `native-vulkan`
+and `native-d3d12`. These names are proposals. Log the request, effective
+implementation, API and any reason for fallback. If the requested adapter was
+omitted from the build or fails to initialize, use the single GL retry below.
+Switching by request requires a restart.
+
+**Use one interface.** A client-private factory table maps a choice to one
+compiled adapter and its window requirements. Only the selected adapter owns
+the active device, queues, resource table, caches and presentation. Include
+the implementation and its version in cache keys and benchmark records so
+two Vulkan adapters cannot be confused. Passes submit the same typed
+resources, layouts and intended reads and writes through
+`Device` and `CommandEncoder`. For example, the same God Rays draw becomes
+a Diligent pipeline and resource binding on a device context, an NVRHI
+pipeline and binding set on a command list, or a Vulkan pipeline and descriptor
+sets on a native command buffer. Each implementation translates hazards once.
+When the library tracks transitions, the adapter supplies boundary states and
+queue dependencies and avoids issuing duplicate barriers.
+
+**Negotiate per device.** Check surface support, formats, limits and required
+raster, compute and copy operations. For Diligent compare advertised adapter
+features with those enabled on the created device. For NVRHI check the native
+device and queues we supply, then call `queryFeatureSupport` on the wrapper.
+Native Vulkan queries physical device features and queue families before
+enabling the requested subset. D3D12 checks feature tiers. Reject a missing
+requirement with a reason. Publish optional capabilities only where the
+device, adapter and shaders all support them. The renderer can fall back to
+raster, indexed draws, bounded bindings or one queue when ray tracing, mesh
+shaders, bindless or async compute are unavailable. Passes use capabilities
+for these choices. Reserve backend identity for diagnostics.
+
+**Keep native calls private.** Only the backend and its SDK or capture bridges
+may touch native objects under the bounded borrowing rules above. For example,
+obtain a [Diligent Vulkan command buffer](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngineVulkan/interface/DeviceContextVk.h)
+for each call, invalidate changed bindings with `InvalidateState()` and rebind
+before resuming. Return resources in agreed states or update the tracker.
+Keep library headers and object types, native handles, driver heap indices,
+API state enums and backend switches out of passes, UI and shared engine
+code. To add a backend, implement the contract in a private adapter,
+register its factory and run the same fixtures against the unchanged passes.
+
+### Device and command contract
 
 `rhi/GraphicsDevice.h` exposes the first subset. On the context thread,
 `current_device().graphics().draw_fullscreen(...)` consumes both spans before
@@ -166,10 +314,11 @@ shader reference and shared quad ID are transitional imports for slices 2–3.
    readback and present. Map to precise GL memory barriers/fences, Vulkan
    synchronization2 or D3D12 transitions/UAV barriers. Require release/acquire
    plus queue waits on ownership changes. Never sample a live writable target.
-6. **Presentation and failure.** Use [GLFW surfaces](https://www.glfw.org/docs/latest/vulkan_guide.html)
-   and query [WSI](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html)
-   formats, color spaces, present support and modes. Match the current swap
-   interval where possible. Bound frames in flight, wait for image acquisition,
+6. **Presentation and failure.** For Vulkan use [GLFW surfaces](https://www.glfw.org/docs/latest/vulkan_guide.html)
+   or the library's window bridge and query [WSI](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html)
+   formats, color spaces, present support and modes. Check the equivalent DXGI
+   settings on D3D12. Match the current swap interval where possible.
+   Bound frames in flight, wait for image acquisition,
    signal render completion before present and recycle present semaphores only
    after consumption. Skip zero extent, rebuild on out-of-date, schedule refresh
    on suboptimal and reconstruct a lost surface. Device loss stops submissions,
@@ -203,8 +352,11 @@ queue valid bits, availability and [debug-utils labels](https://docs.vulkan.org/
 For D3D12 resolve timestamp heaps to readback memory, wait for completion before
 CPU access and convert with [per-queue frequency](https://learn.microsoft.com/en-us/windows/win32/direct3d12/timing).
 Use [PIX events](https://learn.microsoft.com/en-us/windows/pix/winpixeventruntime/winpixeventruntime-overview)
-and object names. Diligent would use [timestamp/duration queries](https://github.com/DiligentGraphics/DiligentCore/blob/master/Graphics/GraphicsEngine/interface/Query.h)
-and context debug groups. Verify actual capture visibility. Never subtract
+and object names. Diligent would use [timestamp/duration queries](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngine/interface/Query.h)
+and context debug groups. For NVRHI use command list markers and
+[timer queries](https://github.com/NVIDIA-RTX/NVRHI/blob/648f745142a929a1a61c91799a3be1f6969bbcf8/doc/ProgrammingGuide.md).
+Poll before reading since `getTimerQueryTime()` can block, then reset before
+reuse. Verify actual capture visibility. Never subtract
 timestamps across queues. Add the selected API recipe with the first measured
 frame, including marker inspection and unsupported capture tests.
 
@@ -235,7 +387,7 @@ useful comparison evidence only.
    Compile migrated variants with `-V --target-env vulkan1.3`, run
    `spirv-val --target-env vulkan1.3`, and keep GL validation in desktop mode.
    Do not require GL SPIR-V ingestion on 4.5.
-3. Define explicit locations and set/binding pairs. Set 0 holds frame/view
+3. Define explicit locations and logical set/binding pairs. Set 0 holds frame/view
    data, 1 pass inputs and outputs, 2 material textures and samplers, 3 draw
    data. Use a shared manifest for explicit GL binding remaps and Vulkan
    declarations. For God Rays reserve set 1 bindings 0 and 1 for scene and
@@ -251,7 +403,7 @@ useful comparison evidence only.
    size, set, binding, block size, offsets, strides and outputs with
    `PassShaderLayouts`, host ABI and linked GL reflection. Require active
    coverage or an explicit optional declaration. Add negative mutations for
-   dimension, binding and padding. For D3D12 additionally translate to HLSL,
+   dimension, binding and padding. For a D3D12 adapter additionally translate to HLSL,
    remap registers/spaces and samplers, compile and validate DXIL with
    [DXC](https://github.com/microsoft/DirectXShaderCompiler) and compare
    reflection before adoption. Budget for translation exceptions.
@@ -260,6 +412,15 @@ useful comparison evidence only.
    replace only whole validated pipelines at a frame boundary. Preserve the
    last good generation on bad edits. Test cold, warm, corrupt and changed
    include cases separately from `ProgramBinaryCache`.
+
+Slice 11 keeps the same GL and Vulkan artifacts for all choices. Validate the
+chosen adapter's physical bindings against the logical manifest in slices 12–13.
+Diligent accepts [SPIR-V bytecode](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngine/interface/Shader.h)
+and can [remap bindings at pipeline creation](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngineVulkan/src/PipelineStateVkImpl.cpp).
+Check the resulting signature. For NVRHI check register offsets and sampler
+separation. For native Vulkan use the declared sets directly. Only a D3D12
+target needs the DXIL step. Keep all remaps private to the adapter and shader
+tools so one pass layout drives every path.
 
 Keep RmlUi's `RenderInterface` callbacks, input plumbing and ownership. In
 `ui/gl3/RmlUi_Renderer_GL3.cpp` preserve upstream notices while moving geometry,
@@ -339,9 +500,20 @@ repetitions can land separately. Only row 1 is implemented here.
 | 15 | 14 | **Yes** | Swapchain, resize, device loss, UI restore and selector in that order | Inject failures and verify single GL retry, composed scene/UI trace and no SDK dependency. |
 | 16 | 15 | **Yes** | Qualification fixtures, capability settings and optional adapters individually | #96 hardware matrix and owner release decision before changing default. #97 and #99 require separate SDK review. |
 
-Before registry work, authorize the next GL-only scope, confirm whether zero
-legacy calls should gate the first new device, and identify the native
-evidence hosts and GL support horizon. The backend choice can remain open
-through shader migration. Before device implementation decide the API, minimum device floor,
-whether PIX GPU capture is mandatory, the required OS and SDK combinations,
-and who maintains fallback and hardware qualification.
+### How the choice changes the slices
+
+**Slices 1–11 stay common.** Finish the GL work in 1–10, including the zero
+raw-call gate, then the shared shader inventory and validation in 11.
+The table below shows what changes in slices 12–16. The dependencies and
+acceptance criteria above still apply.
+
+| First implementation | 12–13 — device and first measured draw | 14–15 — commands and playable frame | 16 — qualification |
+|---|---|---|---|
+| Diligent over Vulkan | Prove the static build, retain the device and context, check shader remaps, queries and debug groups. | Map layouts to resource signatures, use context transitions and integrate the Vulkan swapchain factory, recovery and selection. | Qualify the pinned library on Vulkan. Adding D3D12 later needs its own build, DXIL and API checks. |
+| NVRHI over Vulkan | Pin NVRHI, create the native device and queues, wrap them, verify bindings, timers and markers. | Map binding sets and per-list states, create the swapchain and wrap its images, synchronize present and restore after loss. | Qualify the library and host integration together, including lifetime and queue validation. |
+| Native Vulkan 1.3 | Create the device, validation, query pools, labels and first SPIR-V pipeline directly. | Implement allocation, descriptors, synchronization2, recording, WSI and recovery. | Qualify Vulkan across both OSes and inspect native traces. |
+| Native D3D12 + Vulkan | Run 12–13 per API. Add DXIL reflection, root signatures, timestamp heaps and PIX events for D3D12. | Run 14–15 per API. Add D3D12 heaps, barriers, fences, DXGI and device removal handling alongside Vulkan. | Run both matrices, including separate Windows and Proton evidence and D3D12 PIX capture. |
+
+For a later implementation repeat 12–16 behind the same contract, reusing the
+pass fixtures and extending slice 11's tooling only for new shader targets.
+Choosing the first implementation leaves SDK adoption and GL retirement open.
