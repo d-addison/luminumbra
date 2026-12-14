@@ -107,6 +107,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GBufferTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/static_preview/RenderView.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderReflection.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ShaderReflection.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PassShaderLayouts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WorldLoadingVisualizer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/AerialPass.cpp

@@ -1190,6 +1190,7 @@ add_executable(shader_reflection_test
     rendering/shader_reflection_test.cpp
     ../src/luminumbra_common/core/FilesystemPath.cpp
 ../src/luminumbra_client/rendering/ShaderReflection.cpp
+../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp
 ../src/luminumbra_client/rendering/PassShaderLayouts.cpp
 )
 
@@ -1233,6 +1234,7 @@ set(_pilot_reflect_dir "${CMAKE_BINARY_DIR}/pilot_shaders")
 add_executable(pilot_shader_reflection_test EXCLUDE_FROM_ALL
     rendering/pilot_shader_reflection_test.cpp
 ../src/luminumbra_client/rendering/ShaderReflection.cpp
+../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp
 ../src/luminumbra_client/rendering/ShaderReflectionSpirv.cpp
 ../src/luminumbra_client/rendering/PassShaderLayouts.cpp
 )
