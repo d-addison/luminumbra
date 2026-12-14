@@ -2,7 +2,7 @@
 
 **Owner decision.** Diligent over Vulkan is the first production backend
 planned behind Luminumbra's thin RHI. The owner approved continuing the GL-only
-migration for #93. Steps 1 and 2 are complete. OpenGL 4.5 core remains the
+migration for #93. Steps 1–3 are complete. OpenGL 4.5 core remains the
 shipping path. This plan covers the rendering work in #72 and the profiling
 requirements in #1414.
 
@@ -265,8 +265,7 @@ owns the reloadable shader and borrows the target, textures and shared quad.
 God Rays unbinds the snapshot and depth after drawing. Aerial leaves its
 bindings in place, explicitly binding an empty 3D slot in analytic mode. Both
 restore the prior depth and blend enables, leave the new blend factors and
-viewport, and finish on texture unit zero with the default framebuffer. The
-shader reference remains transitional until step 3.
+viewport, and finish on texture unit zero with the default framebuffer.
 
 Step 2 routes the lit target, color, opaque snapshot and shared depth through
 typed registry handles. The two fullscreen draws also use checked handles for
@@ -278,6 +277,22 @@ owned targets before their attachments and invalidates every handle. Borrowed
 objects stay with their owners and can be imported again with fresh handles.
 Direct GL passes still use the legacy bindings in `rhi/gl/LegacyResources.h`
 until their respective migration steps.
+
+Step 3 gives each graphics or compute program a move-only `Rhi::Program`
+owner. The fullscreen commands borrow a `ProgramHandle`. The immediate GL
+adapter checks its device, slot, kind and generation before changing state.
+It keeps the native program, first-use state, uniform locations, reflection
+and declared layout together. A successful reload retires the old handle.
+A failed compile, link or layout check leaves the live generation intact.
+Both source links and binary hits go through the same layout checks. The GL
+cache rejects damaged or incompatible entries and retries from source.
+The key, file format and cache counters are unchanged.
+
+Pass declarations and reflection share engine sampler types. The GL adapter
+translates native types and performs the driver queries. Unmigrated direct
+bindings can still borrow names through `Shader::Id()` and use compute
+parameter locations. These are temporary until the corresponding pass moves
+to the encoder. Shader compilation still uses the existing runtime sources.
 
 1. **Device and queues.** Create on the window/render thread. Return either a
    live device and immutable capability snapshot or a classified failure. Expose
@@ -486,13 +501,14 @@ that contains the baseline for a full branch comparison. Source archives can
 only check the shipped ceiling. Review indirection and third-party adapters
 separately. The two fullscreen passes removed 43 sites in step 1, leaving
 **3,607**. Moving the 41 registry storage calls into `rhi/gl/` in step 2
-leaves **3,566** across 58 files.
+left **3,566** across 58 files. Step 3 removes 142 more sites from the
+census, leaving **3,424** across 56 files.
 
 Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Rows 1 and 2 are implemented.
+repetitions can land separately. Rows 1–3 are implemented.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|

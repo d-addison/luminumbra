@@ -12423,6 +12423,191 @@ TEST(RenderSmokeTest, ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabl
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RenderSmokeTest, EveryRegisteredLayoutRejectsLinkedMutationAndKeepsProgram) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    ReloadShaderSources sources(true);
+    ASSERT_FALSE(AllPassShaderLayouts().empty());
+    for (const auto& entry : AllPassShaderLayouts()) {
+        SCOPED_TRACE(entry.layout_name);
+        const auto vertex = sources.directory / entry.vert;
+        const auto fragment = sources.directory / entry.frag;
+        const auto original = ReadTextFile(fragment);
+        Shader shader(vertex.string().c_str(), fragment.string().c_str());
+        ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+        ASSERT_TRUE(shader.ValidateLayout(entry.expected));
+        ASSERT_FALSE(entry.expected.samplers.empty());
+        const auto& sampler = entry.expected.samplers.front();
+        const auto handle = shader.handle();
+        const auto generation = shader.ProgramGeneration();
+        const auto id = shader.Id();
+
+        // Keep the vertex stage and change the active resource's dimension.
+        // A compile/link failure must not count as a layout rejection.
+        ASSERT_TRUE(WriteLayoutShader(
+            fragment, LayoutFragment(sampler.name, sampler.type == SamplerType::Sampler2D)));
+        EXPECT_FALSE(shader.Reload());
+        EXPECT_NE(shader.Diagnostic().find("TYPE mismatch"), std::string::npos)
+            << shader.Diagnostic();
+        EXPECT_EQ(shader.handle(), handle);
+        EXPECT_EQ(shader.ProgramGeneration(), generation);
+        EXPECT_EQ(shader.Id(), id);
+        ASSERT_NE(shader.DeclaredLayout(), nullptr);
+        EXPECT_TRUE(ValidateReflectedLayout(shader.Reflected(), entry.expected).ok);
+        shader.use();
+        GLint current = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+        EXPECT_EQ(static_cast<GLuint>(current), id);
+        glUseProgram(0);
+
+        ASSERT_TRUE(WriteLayoutShader(fragment, original));
+        ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
+        EXPECT_NE(shader.handle(), handle);
+        EXPECT_EQ(shader.ProgramGeneration(), generation + 1);
+        EXPECT_EQ(Rhi::declared_layout(handle), nullptr);
+        EXPECT_FALSE(glIsProgram(id));
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+}
+
+TEST(RenderSmokeTest, FailedCompileAndLinkPreserveGenerationAndUniformState) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    ProgramCacheTest::ScopedDirectory sources;
+    const auto vertex = sources.path / "reload_layout.vert";
+    const auto fragment = sources.path / "reload_layout.frag";
+    ASSERT_TRUE(WriteLayoutShader(vertex, kLayoutVertex));
+    const auto good = LayoutFragment("u_probe", false);
+    ASSERT_TRUE(WriteLayoutShader(fragment, good));
+    Shader shader(vertex.string().c_str(), fragment.string().c_str());
+    ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+    const auto handle = shader.handle();
+    const auto generation = shader.ProgramGeneration();
+    const auto id = shader.Id();
+    shader.use();
+    shader.setInt("u_probe", 3);
+    for (const auto* bad : {"#version 450 core\nvoid main() { undeclared = 1; }\n",
+                            "#version 450 core\nvoid missing(); void main() { missing(); }\n"}) {
+        SCOPED_TRACE(bad);
+        ASSERT_TRUE(WriteLayoutShader(fragment, bad));
+        {
+            const ComputeProgramCacheTest::ScopedExpectedShaderErrors errors;
+            EXPECT_FALSE(shader.Reload());
+        }
+        EXPECT_FALSE(shader.Diagnostic().empty());
+        EXPECT_EQ(shader.handle(), handle);
+        EXPECT_EQ(shader.ProgramGeneration(), generation);
+        ASSERT_EQ(shader.Id(), id);
+        ASSERT_TRUE(shader.IsValid());
+        EXPECT_EQ(ReadIntUniform(id, "u_probe"), 3);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    glUseProgram(0);
+    ASSERT_TRUE(WriteLayoutShader(fragment, good));
+    ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
+    EXPECT_EQ(shader.ProgramGeneration(), generation + 1);
+    EXPECT_NE(shader.handle(), handle);
+    EXPECT_TRUE(shader.Diagnostic().empty());
+    EXPECT_FALSE(glIsProgram(id));
+}
+
+TEST(RenderSmokeTest, ColdAndWarmCacheFailuresCannotReplaceLiveProgram) {
+    namespace Test = ProgramCacheTest;
+    namespace Cache = Luminumbra::Rendering::ProgramBinaryCache;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Test::ScopedDirectory sources;
+    Test::ScopedDirectory cache;
+    Test::ScopedCacheEnvironment environment("1", cache.path.string());
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
+    if (count == 0)
+        GTEST_SKIP() << "driver has no program binary format";
+    ASSERT_GT(count, 0);
+    ASSERT_LE(count, 64);
+    std::vector<GLint> formats(static_cast<std::size_t>(count));
+    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
+    const Cache::DriverIdentity driver{
+        .vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
+        .renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+        .version = reinterpret_cast<const char*>(glGetString(GL_VERSION)),
+        .binary_formats = {formats.begin(), formats.end()}};
+
+    const auto vertex = sources.path / "reload_layout.vert";
+    const auto fragment = sources.path / "reload_layout.frag";
+    const auto good = LayoutFragment("u_probe", false);
+    ASSERT_TRUE(WriteLayoutShader(vertex, kLayoutVertex));
+    ASSERT_TRUE(WriteLayoutShader(fragment, good));
+    Test::TakeCounters();
+    Shader shader(vertex.string().c_str(), fragment.string().c_str());
+    ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+    const ExpectedLayout expected{"cache", {{"u_probe", SamplerType::Sampler2D, -1}}, {}, {}};
+    ASSERT_TRUE(shader.ValidateLayout(expected));
+    EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 1, .stores = 1}));
+    const auto key = Cache::DeriveKey(kLayoutVertex, good, {}, driver);
+    const auto bytes = Test::ReadBytes(Cache::EntryPath(cache.path, key));
+    Cache::DecodedEntry decoded;
+    ASSERT_EQ(Cache::DecodeEntry(bytes, key, driver.binary_formats, decoded),
+              Cache::DecodeStatus::Ok);
+    const auto handle = shader.handle();
+    const auto id = shader.Id();
+    const auto generation = shader.ProgramGeneration();
+    auto expect_kept = [&] {
+        EXPECT_EQ(shader.handle(), handle);
+        EXPECT_EQ(shader.ProgramGeneration(), generation);
+        ASSERT_EQ(shader.Id(), id);
+        ASSERT_TRUE(shader.IsValid());
+        EXPECT_TRUE(ValidateReflectedLayout(shader.Reflected(), expected).ok);
+        EXPECT_NE(shader.DeclaredLayout(), nullptr);
+        shader.use();
+        shader.setInt("u_probe", 5);
+        EXPECT_EQ(ReadIntUniform(id, "u_probe"), 5);
+        glUseProgram(0);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+
+    // Both fresh linking and a genuine driver binary hit must validate the candidate.
+    ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe", true)));
+    for (bool warm : {false, true}) {
+        SCOPED_TRACE(warm);
+        EXPECT_FALSE(shader.Reload());
+        EXPECT_NE(shader.Diagnostic().find("TYPE mismatch"), std::string::npos);
+        EXPECT_EQ(Test::TakeCounters(),
+                  warm ? Test::CounterDelta{.hits = 1}
+                       : (Test::CounterDelta{.misses = 1, .stores = 1}));
+        expect_kept();
+    }
+
+    // Put a working binary under a bad edit's key. Accepting its foreign key
+    // or ignoring its damaged checksum would incorrectly mask the compile error.
+    constexpr std::string_view broken = "#version 450 core\nvoid main() { undeclared = 1; }\n";
+    ASSERT_TRUE(WriteLayoutShader(fragment, broken));
+    const auto bad_key = Cache::DeriveKey(kLayoutVertex, broken, {}, driver);
+    for (bool corrupt : {false, true}) {
+        SCOPED_TRACE(corrupt);
+        auto image = bytes;
+        if (corrupt) {
+            image = Cache::EncodeEntry(bad_key, decoded.binary_format, decoded.payload);
+            image[Cache::kEntryHeaderBytes - 1] ^= 1;
+        }
+        ASSERT_TRUE(Cache::WriteEntryAtomically(cache.path, bad_key, image));
+        {
+            const ComputeProgramCacheTest::ScopedExpectedShaderErrors errors;
+            EXPECT_FALSE(shader.Reload());
+        }
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1}));
+        EXPECT_FALSE(fs::exists(Cache::EntryPath(cache.path, bad_key)));
+        EXPECT_EQ(Test::ReadBytes(Cache::EntryPath(cache.path, key)), bytes);
+        expect_kept();
+    }
+    ASSERT_TRUE(WriteLayoutShader(fragment, good));
+    ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
+    EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+    EXPECT_NE(shader.handle(), handle);
+    EXPECT_EQ(shader.ProgramGeneration(), generation + 1);
+    EXPECT_FALSE(glIsProgram(id));
+}
+
 TEST(RenderSmokeTest, UnterminatedBlockCommentRefusesCompilationAndRollsBackReload) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
