@@ -250,14 +250,15 @@ public:
                                   const std::array<std::uint64_t, 3>& control,
                                   std::array<std::array<std::uint64_t, 8>, 3>& versions,
                                   std::vector<std::string>* errors);
-    // A writer may supply a digest of its admitted output, bound to the installed native
-    // version. Commit reuses it only for the standard member validator and an unchanged file.
-    // A version whose timestamps are not safely older than the moment of recording (the coarse
-    // timestamp clock cannot tell a later same-tick write apart) is not remembered, so commit
-    // re-reads and re-hashes that file.
+    // Capture before validating or writing the bytes. Recent file stamps alone
+    // cannot distinguish a same-tick overwrite. A writer that bound its exact
+    // output across publication can also supply its observation revision.
+    static std::int64_t written_digest_validation_start();
     void remember_written_digest(const std::filesystem::path& destination,
                                  const MemberDigest& digest,
-                                 const std::array<std::uint64_t, 8>& version);
+                                 const std::array<std::uint64_t, 8>& version,
+                                 std::int64_t validation_started,
+                                 std::optional<std::uint64_t> publication_revision = std::nullopt);
     // Commits: validates every protected member, publishes the new
     // index (durable commit point), then deletes the journal. Failure before the commit point rolls
     // back.
@@ -356,6 +357,7 @@ private:
     struct WrittenDigest {
         MemberDigest digest;
         std::array<std::uint64_t, 8> version;
+        std::optional<std::uint64_t> publication_revision;
     };
     std::unordered_map<std::string, WrittenDigest> m_written_digests;
     std::vector<std::function<void()>> m_committed_actions;

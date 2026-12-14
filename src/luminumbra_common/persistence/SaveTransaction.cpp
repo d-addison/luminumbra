@@ -41,6 +41,93 @@ namespace fs = std::filesystem;
 
 namespace Luminumbra::Persistence {
 
+namespace PublicationFilesystem {
+namespace {
+using SaveVolumeProbe = SaveVolume (*)(const fs::path&);
+std::atomic<SaveVolumeProbe> save_volume_probe_for_testing{nullptr};
+
+SaveVolume ProbeSaveVolume(const fs::path& path) {
+#if defined(_WIN32)
+    std::error_code error;
+    auto directory = Filesystem::AbsolutePath(path, error);
+    if (error)
+        return SaveVolume::Unknown;
+    directory = Filesystem::LexicallyNormalPath(directory);
+    // Opening the nearest existing directory follows volume mount points and
+    // junctions. Drive letters alone do not identify the save volume.
+    while (!directory.empty()) {
+        const auto native = Filesystem::NativeFilePath(directory, error);
+        if (error)
+            return SaveVolume::Unknown;
+        const Luminumbra::Persistence::Detail::WindowsPublicationHandle handle(
+            ::CreateFileW(native.c_str(),
+                          FILE_READ_ATTRIBUTES,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          nullptr,
+                          OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS,
+                          nullptr));
+        if (handle.get() != INVALID_HANDLE_VALUE) {
+            std::array<wchar_t, 64> name{};
+            if (!::GetVolumeInformationByHandleW(handle.get(),
+                                                 nullptr,
+                                                 0,
+                                                 nullptr,
+                                                 nullptr,
+                                                 nullptr,
+                                                 name.data(),
+                                                 static_cast<DWORD>(name.size())))
+                return SaveVolume::Unknown;
+            const std::wstring_view filesystem(name.data());
+            if (filesystem == L"ReFS")
+                return SaveVolume::ReFS;
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!::GetFileInformationByHandle(handle.get(), &info) ||
+                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                return SaveVolume::Unknown;
+            // Windows directory barriers are supplied by the bound-file and
+            // receipt protocol. Only local NTFS can qualify those receipts.
+            if (filesystem == L"NTFS" && detail::VolumeIdentityFromHandle(handle.get()).known())
+                return SaveVolume::Supported;
+            return SaveVolume::Unsupported;
+        }
+        const DWORD failure = ::GetLastError();
+        const auto parent = directory.parent_path();
+        if ((failure != ERROR_FILE_NOT_FOUND && failure != ERROR_PATH_NOT_FOUND) ||
+            parent == directory)
+            break;
+        directory = parent;
+    }
+    return SaveVolume::Unknown;
+#else
+    (void)path;
+    return SaveVolume::Supported;
+#endif
+}
+} // namespace
+
+void set_save_volume_probe_for_testing(SaveVolume (*probe)(const fs::path&)) {
+    save_volume_probe_for_testing.store(probe, std::memory_order_release);
+}
+
+const char* SaveVolumeError(const fs::path& path) {
+    const auto probe = save_volume_probe_for_testing.load(std::memory_order_acquire);
+    switch (probe ? probe(path) : ProbeSaveVolume(path)) {
+        case SaveVolume::Supported:
+            return nullptr;
+        case SaveVolume::ReFS:
+            return "Save root refused: ReFS (Dev Drive) cannot provide qualified snapshot journal "
+                   "barriers. Use a local NTFS save root.";
+        case SaveVolume::Unsupported:
+            return "Save root refused: Windows snapshot publishing requires a local NTFS volume.";
+        case SaveVolume::Unknown:
+            return "Save root refused: could not verify the Windows save volume. Use an accessible "
+                   "local NTFS save root.";
+    }
+    return "Save root refused: unknown save volume capability.";
+}
+} // namespace PublicationFilesystem
+
 class TransactionOwnership {
 public:
     explicit TransactionOwnership(const fs::path& save_dir)
@@ -63,11 +150,9 @@ constexpr bool kNeedsFileReceipts = true;
 constexpr bool kNeedsFileReceipts = false;
 #endif
 
-// File timestamps come from a coarse kernel clock: two writes inside one tick can leave
-// identical change times. A digest recorded for a file whose stamp is not older than this
-// window (or lies in the future) cannot be bound to the file by its version, because a later
-// same-size write with a restored mtime could keep the version unchanged. Such digests are
-// never kept; commit re-reads the file instead. Wider than any supported timestamp granularity.
+// File stamps within this window of validation (or in the future) cannot
+// distinguish a same-size overwrite with restored mtime. Writer-owned output
+// has additional evidence from the write handle and the publication itself.
 constexpr std::int64_t kWrittenDigestRacyWindowNs = 2'000'000'000;
 
 std::atomic<std::int64_t>& WrittenDigestClockOffsetNs() {
@@ -3223,6 +3308,10 @@ RecoveryOutcome recover_pending_journal(const fs::path& save_dir,
         return RecoveryOutcome::Failed;
     };
     try {
+        if (const char* error = PublicationFilesystem::SaveVolumeError(save_dir)) {
+            AddError(errors, error);
+            return fail();
+        }
         bool admission_blocked = false;
         if (!RecoverReceiptCarriers(save_dir, errors, admission_blocked)) {
             AddError(errors, "snapshot receipt recovery refused");
@@ -3554,35 +3643,26 @@ bool SaveTransaction::begin(std::vector<std::string>* errors) {
         m_state = State::Open;
         std::error_code ec;
         PublicationFilesystem::create_directories(m_save_dir, ec);
-        if (!ec) {
-            PublicationFilesystem::create_directory(journal_directory(m_save_dir), ec);
-            if (!ec)
-                report_snapshot_step("crash-journal-created", journal_directory(m_save_dir));
-        }
-        if (!ec) {
-            PublicationFilesystem::create_directory(journal_directory(m_save_dir) / "undo", ec);
-            if (!ec)
-                report_snapshot_step("crash-undo-created", journal_directory(m_save_dir) / "undo");
-        }
-        if (ec) {
+        const auto create_bound_directory =
+            [&](const fs::path& path, ArtifactIdentity& identity, const char* event) {
+                bool missing = false;
+                if (!PublicationFilesystem::create_directory(path, ec) ||
+                    !WorldSaveService::artifact_identity(path, identity, missing, true) || missing)
+                    return false;
+                report_snapshot_step(event, path);
+                return true;
+            };
+        const auto journal = journal_directory(m_save_dir);
+        if (ec || !create_bound_directory(journal, m_journal_identity, "crash-journal-created") ||
+            !create_bound_directory(
+                journal / "undo", m_undo_directory_identity, "crash-undo-created")) {
             AddError(errors,
-                     "cannot create snapshot journal: " +
+                     "cannot create and bind snapshot journal: " +
                          Filesystem::GenericUtf8PathString(m_save_dir));
             abort(errors);
             return false;
         }
-        bool missing = false;
-        if (!WorldSaveService::artifact_identity(
-                journal_directory(m_save_dir), m_journal_identity, missing, true) ||
-            missing ||
-            !WorldSaveService::artifact_identity(
-                journal_directory(m_save_dir) / "undo", m_undo_directory_identity, missing, true) ||
-            missing) {
-            AddError(errors, "cannot bind snapshot journal directories");
-            abort(errors);
-            return false;
-        }
-        if (!WorldSaveService::durable_flush_directory(journal_directory(m_save_dir), errors)) {
+        if (!WorldSaveService::durable_flush_directory(journal, errors)) {
             abort(errors);
             return false;
         }
@@ -3643,6 +3723,7 @@ bool SaveTransaction::record_publication(const fs::path& destination,
     auto* entry = &transaction->m_entries[position->second];
     if (!check_publication_target(destination, errors))
         return false;
+    transaction->m_written_digests.erase(relative);
     // Failed retries must preserve the installed stamp even when its native identity was reused.
     ArtifactIdentity installed{};
     bool missing = false;
@@ -4417,27 +4498,34 @@ void SaveTransaction::defer_until_commit(std::function<void()> action) {
 }
 
 namespace detail {
-// Test seam (declared only in the test support header): shifts the clock that dates a
-// recorded digest, so racy and settled files are reproduced on any filesystem.
+// Test seam (declared only in the test support header): shift the validation clock.
 void set_written_digest_clock_offset_for_testing(std::int64_t nanoseconds) {
     WrittenDigestClockOffsetNs().store(nanoseconds, std::memory_order_release);
 }
 } // namespace detail
 
+std::int64_t SaveTransaction::written_digest_validation_start() {
+    return WrittenDigestNowNs();
+}
+
 void SaveTransaction::remember_written_digest(const fs::path& destination,
                                               const MemberDigest& digest,
-                                              const std::array<std::uint64_t, 8>& version) {
+                                              const std::array<std::uint64_t, 8>& version,
+                                              std::int64_t validation_started,
+                                              std::optional<std::uint64_t> publication_revision) {
     if (m_state != State::Open || m_digest_fn != &WorldSaveService::member_digest)
         return;
     std::string relative;
     if (!RelativePublicationPath(m_save_dir, destination, relative) ||
         !m_protected.contains(relative))
         return;
-    // A newer write supersedes any earlier record, trusted or not.
-    if (WrittenDigestIsRacy(version, WrittenDigestNowNs()))
+    if (WrittenDigestIsRacy(version, validation_started) &&
+        publication_revision != snapshot_observation_revision()) {
         m_written_digests.erase(relative);
-    else
-        m_written_digests.insert_or_assign(relative, WrittenDigest{digest, version});
+        return;
+    }
+    m_written_digests.insert_or_assign(relative,
+                                       WrittenDigest{digest, version, publication_revision});
 }
 
 bool SaveTransaction::commit(std::vector<std::string>* errors) {
@@ -4454,7 +4542,9 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
 
         auto digest_member = [this, errors](const std::string& rel, MemberDigest& digest) {
             const auto written = m_written_digests.find(rel);
-            if (written != m_written_digests.end()) {
+            if (written != m_written_digests.end() &&
+                (!written->second.publication_revision ||
+                 written->second.publication_revision == snapshot_observation_revision())) {
                 const SavedInputFile input(m_save_dir / rel);
                 SavedInputFile::Version version{};
                 if (input.version(version) && version == written->second.version) {
@@ -4729,6 +4819,31 @@ void SaveTransaction::abort(std::vector<std::string>* errors) {
         }
         if (!m_ownership)
             m_ownership = std::make_unique<TransactionOwnership>(m_save_dir);
+        const auto journal = journal_directory(m_save_dir);
+        if (m_entries.empty() && m_journal_identity != ArtifactIdentity{} &&
+            SavedInputFile(journal / "txn.json").missing()) {
+            // No control stream or member mutation is visible. Remove only
+            // empty containers created and bound by this writer.
+            const BoundPublicationStage undo_slot{.directory = journal,
+                                                  .name = "undo",
+                                                  .directory_identity = m_journal_identity,
+                                                  .report = &report_snapshot_step};
+            if ((m_undo_directory_identity != ArtifactIdentity{} &&
+                 !WorldSaveService::remove_owned_entry(
+                     journal / "undo", m_undo_directory_identity, errors, true, &undo_slot)) ||
+                !WorldSaveService::remove_owned_entry(journal, m_journal_identity, errors, true))
+                throw std::runtime_error("cannot discard unpublished snapshot journal");
+            if (m_artifacts && m_previous.generation == 0) {
+                const auto error = m_artifacts->rollback();
+                if (!error.empty())
+                    throw std::runtime_error(error);
+            }
+            m_state = State::RolledBack;
+            m_committed_actions.clear();
+            m_ownership.reset();
+            release_registration();
+            return;
+        }
         JournalDocument document;
         {
             const SavedInputFile input(journal_directory(m_save_dir) / "txn.json");

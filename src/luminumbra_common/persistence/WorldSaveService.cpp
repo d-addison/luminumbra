@@ -2079,6 +2079,15 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         }
     }
 
+    bool stable_write_time = false;
+    if (written_version) {
+        // Win32 can defer automatic last-write updates until the write handle
+        // closes. Set the completed write time while the staging file is still
+        // exclusive so that its version can be verified again after close.
+        FILETIME write_time{};
+        ::GetSystemTimeAsFileTime(&write_time);
+        stable_write_time = ::SetFileTime(file, nullptr, nullptr, &write_time) != 0;
+    }
     if (!Detail::FlushSavedFile(file)) {
         const DWORD error = ::GetLastError();
         ::CloseHandle(file);
@@ -2089,6 +2098,8 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
                      WindowsErrorMessage(error));
         return false;
     }
+    if (stable_write_time && !SavedInputFile::native_version(file, *written_version))
+        *written_version = {};
     if (identity) {
         BY_HANDLE_FILE_INFORMATION info{};
         if (!::GetFileInformationByHandle(file, &info) ||
@@ -2496,6 +2507,7 @@ WorldSaveService::SaveFactsScope*& ActiveFacts() {
 struct WrittenRegionDigest {
     MemberDigest digest;
     SavedInputFile::Version version{};
+    std::int64_t validation_started = 0;
     std::uint64_t observation_revision = 0;
 };
 
@@ -2610,7 +2622,11 @@ bool ReplaceMember(const std::filesystem::path& temp,
             std::equal(version.begin(), version.begin() + 6, written->version.begin())) {
             const auto root = destination.parent_path().parent_path().parent_path();
             if (auto* transaction = SaveTransaction::active_for(root))
-                transaction->remember_written_digest(destination, written->digest, version);
+                transaction->remember_written_digest(destination,
+                                                     written->digest,
+                                                     version,
+                                                     written->validation_started,
+                                                     written->observation_revision);
         }
     }
     report_snapshot_step("after-replace", destination);
@@ -3431,6 +3447,10 @@ bool WriteRegionFile(const std::filesystem::path& path,
     std::string admission_error;
     const auto root = path.parent_path().parent_path().parent_path();
     const auto* active = SaveTransaction::active_for(root);
+    if (active) {
+        written.validation_started = SaveTransaction::written_digest_validation_start();
+        written.observation_revision = snapshot_observation_revision();
+    }
     const bool admitted =
         active && DigestRegionRecords(path, records, written.digest, admission_error);
     std::filesystem::path temp_path;
@@ -3441,8 +3461,6 @@ bool WriteRegionFile(const std::filesystem::path& path,
         else
             ReclaimAbandonedStaging(staging);
     }
-    if (admitted)
-        written.observation_revision = snapshot_observation_revision();
     if (!WriteDurableRegionTemp(staging,
                                 bytes,
                                 temp_path,
@@ -4655,6 +4673,11 @@ public:
         if (SaveTransaction* active = SaveTransaction::active_for(save_dir)) {
             m_engaged = true;
             m_ok = active->protect(relative_paths, errors);
+            return;
+        }
+        if (const char* error = PublicationFilesystem::SaveVolumeError(save_dir)) {
+            m_ok = false;
+            AddError(errors, error);
             return;
         }
         WorldSaveService::SaveFormat format;
