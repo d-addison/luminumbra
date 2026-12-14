@@ -36,58 +36,34 @@
                     <span class="readout-label">shutter</span>
                     <span class="readout-value" id="ro_shutter">1/125</span>
                 </div>
-                <div class="readout-cell">
+                <div class="readout-cell sensitivity">
                     <span class="readout-label">iso</span>
                     <span class="readout-value" id="ro_iso">ISO 100</span>
                 </div>
-                <div class="readout-cell">
+                <div class="readout-cell exposure">
                     <span class="readout-label">exposure</span>
                     <span class="readout-value" id="ro_ev">+0.0 EV ok</span>
                 </div>
                 <div class="readout-cell">
-                    <span class="readout-label">light (k/l)</span>
+                    <span class="readout-label">Light</span>
                     <span class="readout-value" id="ro_tod">day</span>
                 </div>
                 <div class="readout-cell">
-                    <span class="readout-label">weather (t)</span>
+                    <span class="readout-label">Weather</span>
                     <span class="readout-value" id="ro_weather">live</span>
                 </div>
-                <div class="readout-cell">
-                    <span class="readout-label">focal</span>
-                    <span class="readout-value">35mm</span>
-                </div>
-                <div class="readout-cell">
-                    <span class="readout-label">white bal</span>
-                    <span class="readout-value">5600k</span>
-                </div>
-                <div class="readout-cell">
-                    <span class="readout-label">format</span>
-                    <span class="readout-value">raw</span>
-                </div>
             </div>
-
-            <!-- Shutter minimized — reference has no prominent shutter button. -->
-            <div class="shutter">
-                <div class="shutter-ring"></div>
-                <span class="shutter-hint">space</span>
-            </div>
+            <div class="shutter"><img class="icon" src="glyph-camera"/>Enter</div>
         </div>
 
         <!-- Post-capture star verdict — hidden until a frame is taken. -->
         <div id="verdict-panel" class="verdict-panel hidden">
-            <h2 class="verdict-heading" id="verdict_heading">captured</h2>
+            <h2 class="verdict-heading" id="verdict_heading">Captured</h2>
             <div class="verdict-stars" id="verdict_stars">
-                <span class="verdict-star verdict-star-on">★</span>
-                <span class="verdict-star verdict-star-on">★</span>
-                <span class="verdict-star verdict-star-on">★</span>
-                <span class="verdict-star">★</span>
-                <span class="verdict-star">★</span>
+                <img class="rating earned" src="glyph-star"/><img class="rating earned" src="glyph-star"/><img class="rating earned" src="glyph-star"/><img class="rating" src="glyph-star"/><img class="rating" src="glyph-star"/>
             </div>
             <p class="verdict-note" id="verdict_note">balanced light · subject on the third</p>
-            <div class="verdict-actions">
-                <button id="verdict_keep_btn" class="btn">Keep</button>
-                <button id="verdict_retake_btn" class="btn">Retake</button>
-            </div>
+            <p class="hints">Enter · Take another photograph</p>
         </div>
     </body>
 </rml>

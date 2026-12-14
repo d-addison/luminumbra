@@ -1051,10 +1051,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 967,
+      "bytes": 1289,
       "license": "MIT",
       "path": "data/ui/codex.rml",
-      "sha256": "804c0c6f0e5623a9bf1183b397d8aa959b9b3e82ce100c005df4688c21fd8e01",
+      "sha256": "5b668cafca8a0b15e0e9bf8a50e4eda920b53a51813fe0b998127a8284e1b8a8",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1086,10 +1086,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 2311,
+      "bytes": 2228,
       "license": "MIT",
       "path": "data/ui/gallery.rml",
-      "sha256": "04da371f8d6ce86ebae9598caa17ed5cb10a3942025236577e3f9277c1345ef8",
+      "sha256": "8248ce48b97f1b49cbca5d2767e23541209ea68b3300b34a5a3aa0309214821a",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1128,10 +1128,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 4359,
+      "bytes": 3409,
       "license": "MIT",
       "path": "data/ui/photo_mode.rml",
-      "sha256": "a95a6b77336eec961b8dd29061341ad4a9f54027182e9906e5ca3325696c8e98",
+      "sha256": "cd1ced620b251bf91dbe5535b5cdd8e7d860401e240d864b3cb260bcf87df7db",
       "source": "Luminumbra first-party runtime data"
     },
     {
