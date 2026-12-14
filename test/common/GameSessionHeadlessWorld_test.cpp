@@ -2033,8 +2033,9 @@ TEST_P(SavedWorldPresetTest, UnmarkedLegacySaveUsesFrozenPresetAndEmbedsItOnResa
                   historical);
     const auto save = Root().path() / "worlds/saves/legacy";
     fs::create_directories(save);
-    WriteSavedPresetTestJson(save / "world_info.json",
-                             {{"container_version", 2}, {"worldType", "default"}});
+    WriteSavedPresetTestJson(
+        save / "world_info.json",
+        {{"container_version", 2}, {"terrainGenerationRevision", 1}, {"worldType", "default"}});
     const auto before = SavedPresetTestDiskBytes(Root().path());
     const auto inspected = P::InspectSavedWorld(Root().path(), "legacy");
     ASSERT_TRUE(inspected.error.empty()) << inspected.error;
@@ -2923,11 +2924,24 @@ void CommitImportedClockMetadata(const fs::path& save, const std::string& bytes)
 // Pin the regional schedule independently of the production constants.
 constexpr std::uint64_t kRegionalStormSpawnEpochTicks = 81000;
 
+template<typename Session>
+concept HasPublicStormClockMutator = requires(Session& session) {
+    session.PrimeRegionalStormEpochForScenario(RegionKey{}, std::uint64_t{});
+};
+
+// Fixture-only mutation, outside the production interface. Preserve all other
+// persisted state while placing the owner's weather clock just before an epoch.
+bool TryPrimeRegionalStormEpoch(GameSession& session, RegionKey owner, std::uint64_t epoch) {
+    constexpr auto period = FieldPageState::kStormSpawnEpochTicks;
+    if (epoch == 0 || epoch > (WorldClock::kTickLimit - 1) / period) {
+        return false;
+    }
+    return const_cast<FieldPageState&>(session.GetFieldPages())
+        .set_weather_age(owner, epoch * period - 1);
+}
+
 void PrimeRegionalStormEpoch(GameSession& session, RegionKey owner, std::uint64_t epoch) {
-    // Test-only fixture mutation, matching the field replacement fixtures below.
-    // Set the owner clock without changing the session clock, ambient anchor or scent state.
-    ASSERT_TRUE(const_cast<FieldPageState&>(session.GetFieldPages())
-                    .set_weather_age(owner, epoch * kRegionalStormSpawnEpochTicks - 1));
+    ASSERT_TRUE(TryPrimeRegionalStormEpoch(session, owner, epoch));
 }
 
 void ExpectGameHourStormBirth(const GameSession& session) {
@@ -4276,6 +4290,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
     // Clock keys remain absent; the preset marker and identity apply to every new world.
     const nlohmann::json legacy = {
         {"container_version", 2},
+        {"terrainGenerationRevision", 1},
         {"presetFormat", 1},
         {"presetIdentity",
          P::StableChecksum(
@@ -10189,7 +10204,8 @@ void WriteSessionFieldInput(const GameSession& session,
     fs::create_directories(directory);
     auto ledger = session.GetActiveRegionLedger();
     ledger.mark_edited(kFieldOwner, session.GetWorldClock());
-    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     session.GetWorldClock().write_metadata(metadata);
     // Field pages are indexed-envelope members, so the fixture is committed through a transaction.
     P::WorldSaveService::SaveFactsScope facts(directory);
@@ -10586,7 +10602,8 @@ void LoadScheduledFieldFixture(GameSession& session,
     ASSERT_TRUE(session.CreateWorld("Scheduled fields", "1337", "default"));
     const auto input = root.path() / "scheduled-field-input";
     fs::create_directories(input);
-    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     WorldClock(ledger.tick()).write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(input);
@@ -12999,6 +13016,48 @@ TEST(GameSessionHeadlessWorldTest, RegionalStormStrikeOpportunitiesAreLifetimeIn
     }
 }
 
+TEST(GameSessionHeadlessWorldTest, TestOnlyStormClockPrimingReachesOwnersSpawnEpoch) {
+    static_assert(!HasPublicStormClockMutator<GameSession>);
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    const RegionKey owner{0, 0};
+    FieldPageState fields;
+    ASSERT_TRUE(fields.activate_region(owner, 1337, 0));
+    const auto ledger = ScheduledFieldLedger(1114, {{owner, RegionState::Active}});
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    const auto before = session.GetFieldPages();
+    const auto anchor = session.GetAmbientFieldAnchor();
+    const auto tick = session.GetSimulationTickCount();
+    constexpr auto max_epoch =
+        (Luminumbra::world::WorldClock::kTickLimit - 1) / kRegionalStormSpawnEpochTicks;
+    for (const auto epoch :
+         {std::uint64_t{0}, max_epoch + 1, std::numeric_limits<std::uint64_t>::max()}) {
+        EXPECT_FALSE(TryPrimeRegionalStormEpoch(session, owner, epoch));
+        EXPECT_EQ(session.GetFieldPages().serialize(), before.serialize());
+    }
+    EXPECT_FALSE(TryPrimeRegionalStormEpoch(session, {32768, 0}, 17));
+    EXPECT_EQ(session.GetFieldPages().serialize(), before.serialize());
+    ASSERT_TRUE(TryPrimeRegionalStormEpoch(session, owner, max_epoch));
+    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner),
+              max_epoch * kRegionalStormSpawnEpochTicks - 1);
+    ASSERT_TRUE(TryPrimeRegionalStormEpoch(session, owner, 17));
+    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner),
+              17 * kRegionalStormSpawnEpochTicks - 1);
+    EXPECT_EQ(session.GetSimulationTickCount(), tick);
+    EXPECT_EQ(session.GetAmbientFieldAnchor(), anchor);
+    EXPECT_EQ(session.GetFieldPages().storms(), before.storms());
+    EXPECT_EQ(session.GetFieldPages().strikes(), before.strikes());
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner),
+              17 * kRegionalStormSpawnEpochTicks);
+    ASSERT_EQ(session.GetFieldPages().storms().size(), 1u);
+    EXPECT_EQ(session.GetFieldPages().storms().front().spawn_tick, tick + 1);
+    EXPECT_EQ(session.GetFieldPages().storms().front().active_age, 0u);
+    EXPECT_EQ(session.GetFieldPages().storms().front().seed_salt, 4098372690u);
+}
+
 TEST(GameSessionHeadlessWorldTest, RegionalStormStrikeCadenceAndKeyScaleWithLifetime) {
     const HeadlessRoot root;
     JobSystem jobs;
@@ -14656,7 +14715,8 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
     const auto ledger = ScheduledFieldLedger(31, owners);
     const auto input = root.path() / "legacy-energy-capacity";
     fs::create_directories(input);
-    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     WorldClock(31).write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::write_file_durably(input / "world_info.json", metadata.dump()));
@@ -19275,7 +19335,8 @@ void CheckPlantOnlyHistoryLoad(
     }
     const auto input = root.path() / "plant-only-history";
     fs::create_directories(input);
-    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, persistent);
     if (!persistent) {
@@ -21639,8 +21700,10 @@ TEST(GameSessionHeadlessWorldTest, DormantHostProfileMatchesDevelWorldHashAndExa
         if (!entry.is_regular_file())
             continue;
         ++files;
-        EXPECT_EQ(ReadClockTestFile(entry.path()),
-                  ReadClockTestFile(fixture / entry.path().filename()));
+        EXPECT_EQ(
+            ReadClockTestFile(entry.path()),
+            Luminumbra::TestSupport::ExpectedRegionMember(
+                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
     }
     EXPECT_EQ(files, 2u);
     EXPECT_FALSE(fs::exists(P::WorldSaveService::active_regions_path(save)));
@@ -21652,8 +21715,10 @@ TEST(GameSessionHeadlessWorldTest, DormantHostProfileMatchesDevelWorldHashAndExa
             continue;
         }
         ++profile_files;
-        EXPECT_EQ(ReadClockTestFile(entry.path()),
-                  ReadClockTestFile(fixture / entry.path().filename()));
+        EXPECT_EQ(
+            ReadClockTestFile(entry.path()),
+            Luminumbra::TestSupport::ExpectedRegionMember(
+                entry.path().filename(), ReadClockTestFile(fixture / entry.path().filename())));
     }
     EXPECT_EQ(profile_files, 2u);
 }

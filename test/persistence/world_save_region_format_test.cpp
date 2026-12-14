@@ -40,6 +40,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -1039,10 +1040,10 @@ TEST(WorldSaveRegionFormat, EmptySdfBandChunksRoundTrip) {
 TEST(WorldSaveRegionFormat, CorruptRegionFileReportsErrors) {
     TempSaveDir save_dir("corrupt");
     WorldSaveService service;
+    ASSERT_TRUE(service.save_world(WorldStreamingState{}, save_dir.path));
 
     const std::filesystem::path region_path =
         WorldSaveService::region_file_path(save_dir.path, 0, 0);
-    std::filesystem::create_directories(region_path.parent_path());
     {
         std::ofstream output(region_path, std::ios::binary | std::ios::trunc);
         output << "this is not an LMR1 container";
@@ -1051,13 +1052,15 @@ TEST(WorldSaveRegionFormat, CorruptRegionFileReportsErrors) {
     WorldStreamingState state;
     std::vector<std::string> errors;
     EXPECT_FALSE(service.load_world(state, save_dir.path, errors));
-    EXPECT_FALSE(errors.empty());
+    ASSERT_FALSE(errors.empty());
+    EXPECT_TRUE(errors.front().starts_with("region file is missing the LMR1 magic"))
+        << errors.front();
 }
 
 TEST(WorldSaveRegionFormat, MaximalCompressedSizeIsRefusedAsTruncated) {
     TempSaveDir save_dir("payload_bounds");
     const auto path = WorldSaveService::region_file_path(save_dir.path, 0, 0);
-    std::filesystem::create_directories(path.parent_path());
+    ASSERT_TRUE(WorldSaveService{}.save_world(WorldStreamingState{}, save_dir.path));
 
     // Oversized declarations fail admission before any payload allocation.
     // An admitted declaration still reaches the truncated-file diagnostic.
@@ -1268,7 +1271,9 @@ TEST(WorldSaveRegionFormat, FutureMetadataRefusesBeforeReadingRegion) {
     chunk->heightmap_data = {3.0f};
     chunk->mark_voxel_data_dirty();
     ASSERT_TRUE(WorldSaveService::save_metadata(
-        nlohmann::json{{"container_version", WorldSaveService::kContainerVersion}}.dump(),
+        nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
+                       {"terrainGenerationRevision", 1}}
+            .dump(),
         save.path));
     {
         P::SaveTransaction baseline(save.path, 1, {}, &WorldSaveService::member_digest);
@@ -1717,7 +1722,7 @@ TEST(WorldSaveRegionFormat, MetadataByteAndTextCompatibilityBoundariesPreserveEx
         output << bytes;
         return output.good();
     };
-    const std::string base = R"({"container_version":2})";
+    const std::string base = R"({"container_version":2,"terrainGenerationRevision":1})";
     std::string exact = base;
     exact.resize(SavedInputLimits::kMetadataBytes, ' ');
     ASSERT_TRUE(WorldSaveService::save_metadata(exact, directory.path));
@@ -1738,7 +1743,9 @@ TEST(WorldSaveRegionFormat, MetadataByteAndTextCompatibilityBoundariesPreserveEx
     for (const auto* key : {"name", "seed"}) {
         const auto maximum = std::string_view(key) == "name" ? SavedInputLimits::kWorldNameBytes
                                                              : SavedInputLimits::kWorldSeedBytes;
-        nlohmann::json metadata = {{"container_version", 2}, {key, std::string(maximum, 'x')}};
+        nlohmann::json metadata = {{"container_version", 2},
+                                   {"terrainGenerationRevision", 1},
+                                   {key, std::string(maximum, 'x')}};
         ASSERT_TRUE(WorldSaveService::save_metadata(metadata.dump(), directory.path));
         EXPECT_TRUE(WorldSaveService::read_clock_metadata(directory.path, clock, required));
         const auto accepted = ReadFileBytes(path);
@@ -1760,7 +1767,7 @@ TEST(WorldSaveRegionFormat, NormalizedMetadataLimitIsAdmittedBeforeEitherPairedW
         TempSaveDir directory("normalized_metadata_limits");
         ActiveRegionLedger installed_ledger({}, WorldClock(100, WorldCalendar::Legacy()));
         ASSERT_TRUE(installed_ledger.try_set_local_anchor(Vec3{}));
-        nlohmann::json installed = {{"container_version", 2}};
+        nlohmann::json installed = {{"container_version", 2}, {"terrainGenerationRevision", 1}};
         WorldClock(100, WorldCalendar::Legacy()).write_metadata(installed);
         ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
             installed.dump(), installed_ledger, directory.path));
@@ -1772,8 +1779,10 @@ TEST(WorldSaveRegionFormat, NormalizedMetadataLimitIsAdmittedBeforeEitherPairedW
         ASSERT_TRUE(ledger.try_set_local_anchor(Vec3{}));
         const auto before_live = ledger.encode();
 
-        nlohmann::json candidate = {
-            {"container_version", 2}, {"calendar", installed.at("calendar")}, {"extension", ""}};
+        nlohmann::json candidate = {{"container_version", 2},
+                                    {"terrainGenerationRevision", 1},
+                                    {"calendar", installed.at("calendar")},
+                                    {"extension", ""}};
         auto normalized = candidate;
         WorldClock(0, WorldCalendar::Legacy()).write_metadata(normalized);
         const auto base_bytes = normalized.dump(4).size() + 1;
@@ -1882,7 +1891,8 @@ TEST(WorldSaveRegionFormat, CancellationAtEachSavedPayloadOpenDiscardsStagedAuth
     // Empty anchorless ledgers intentionally have no file. Persist authority so
     // cancellation actually fires at this payload's open rather than a clean miss.
     ledger.set_local_anchor(Vec3(1, 2, 3));
-    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                               {"terrainGenerationRevision", 1}};
     clock.write_metadata(metadata);
     ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
         metadata.dump(), ledger, directory.path));
@@ -1925,7 +1935,7 @@ TEST(WorldSaveRegionFormat, CancellationAtEachSavedPayloadOpenDiscardsStagedAuth
 TEST(WorldSaveRegionFormat, CancellationAtMetadataCloseWithoutPayloadsIsNotACleanMiss) {
     TempSaveDir directory("metadata_close_cancellation");
     const auto path = directory.path / "world_info.json";
-    const std::string metadata = R"({"container_version":2})";
+    const std::string metadata = R"({"container_version":2,"terrainGenerationRevision":1})";
     ASSERT_TRUE(WorldSaveService::write_file_durably(path, metadata));
     CancelSavedRead cancellation(path, true);
     WorldStreamingState loaded;
@@ -2425,9 +2435,11 @@ TEST(WorldSaveRegionFormat, SavedJsonDepthBoundaryCoversMetadataManifestAndPrese
     for (const bool over : {false, true}) {
         const auto depth = SavedInputLimits::kJsonNestingDepth - 1 + (over ? 1u : 0u);
         const auto extension = nested(depth);
-        const auto metadata = R"({"container_version":2,"extension":)" + extension + "}";
+        const auto metadata =
+            R"({"container_version":2,"terrainGenerationRevision":1,"extension":)" + extension +
+            "}";
         const auto manifest =
-            R"({"schema":"luminumbra.persistence.world_manifest.v1","container":"LMR1","container_version":2,"extension":)" +
+            R"({"schema":"luminumbra.persistence.world_manifest.v1","container":"LMR1","container_version":2,"terrainGenerationRevision":1,"extension":)" +
             extension + "}";
         for (const auto& name : {"world_info.json", "manifest.json", "preset.json"}) {
             const auto path = directory.path / name;
@@ -3467,8 +3479,13 @@ TEST(WorldSaveRegionFormat, LoadThenSaveRewritesNoUnchangedRecord) {
 // A same-tick overwrite that restores size and mtime leaves the file version equal to the one
 // recorded with the digest. Recording a wrong digest against the file's current version is that
 // state on every host, with no dependence on the timestamp granularity of the filesystem.
-TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAtCommit) {
+TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAfterValidationDelay) {
     namespace P = Luminumbra::Persistence;
+    struct ResetClock {
+        ~ResetClock() {
+            P::detail::set_written_digest_clock_offset_for_testing(0);
+        }
+    } reset_clock;
     TempSaveDir save("racy_written_digest");
     WorldStreamingState state;
     state.get_or_create_chunk({0, 0, 0})->sdf_data.assign(17 * 17 * 17, -2.125f);
@@ -3477,6 +3494,7 @@ TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAtCommit) {
     ASSERT_TRUE(transaction.begin(nullptr));
     ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
     const auto region = WorldSaveService::region_file_path(save.path, 0, 0);
+    const auto validation_started = P::SaveTransaction::written_digest_validation_start();
     P::SavedInputFile::Version version{};
     bool missing = false;
     ASSERT_TRUE(WorldSaveService::artifact_version(region, version, missing));
@@ -3485,7 +3503,10 @@ TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAtCommit) {
     stale.present = true;
     stale.bytes = 1;
     stale.fnv64 = 0x1234;
-    transaction.remember_written_digest(region, stale, version);
+    // The saving thread resumes after the two-second window. Its original
+    // observation is still racy, even though the unchanged stamp now looks old.
+    P::detail::set_written_digest_clock_offset_for_testing(3'600'000'000'000);
+    transaction.remember_written_digest(region, stale, version, validation_started);
 
     const auto reads = WorldSaveService::region_read_count_for_testing();
     std::vector<std::string> errors;
@@ -3506,6 +3527,62 @@ TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAtCommit) {
     EXPECT_EQ(member->bytes, actual.bytes);
     EXPECT_EQ(member->fnv64, actual.fnv64);
     EXPECT_NE(member->fnv64, stale.fnv64);
+}
+
+TEST(WorldSaveRegionFormat, PausedWrittenDigestValidationCannotSettleAStaleDigest) {
+    namespace P = Luminumbra::Persistence;
+    struct ResetClock {
+        ~ResetClock() {
+            P::detail::set_written_digest_clock_offset_for_testing(0);
+        }
+    } reset_clock;
+    constexpr std::int64_t kClockShift = 3'600'000'000'000;
+    // The first case models a pause; the second prevents a backward clock adjustment
+    // from making fresh output appear older than the captured validation start.
+    for (const auto& [start_offset, recorded_offset] :
+         {std::pair{-kClockShift, kClockShift}, std::pair{kClockShift, -kClockShift}}) {
+        SCOPED_TRACE(start_offset);
+        P::detail::set_written_digest_clock_offset_for_testing(start_offset);
+        TempSaveDir save("paused_written_digest");
+        WorldStreamingState state;
+        state.get_or_create_chunk({0, 0, 0})->sdf_data.assign(17 * 17 * 17, -2.125f);
+        WorldSaveService::SaveFactsScope facts(save.path);
+        P::SaveTransaction transaction(save.path, 1, {}, &WorldSaveService::member_digest);
+        const auto validation_started = P::SaveTransaction::written_digest_validation_start();
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
+        const auto region = WorldSaveService::region_file_path(save.path, 0, 0);
+        P::SavedInputFile::Version version{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_version(region, version, missing));
+        ASSERT_FALSE(missing);
+        P::MemberDigest actual;
+        std::string error;
+        ASSERT_TRUE(
+            WorldSaveService::member_digest(save.path, "chunks/region/r.0.0.lmr", actual, error))
+            << error;
+        auto stale = actual;
+        stale.fnv64 ^= 1;
+        // Model a same-size overwrite that restores mtime inside the same timestamp tick:
+        // the supplied digest is stale, but the complete native version still matches.
+        // Shift only the digest clock after validation, without sleeping or depending on
+        // filesystem granularity. Neither a pause nor a rollback may make the version trusted.
+        P::detail::set_written_digest_clock_offset_for_testing(recorded_offset);
+        transaction.remember_written_digest(region, stale, version, validation_started);
+        const auto reads = WorldSaveService::region_read_count_for_testing();
+        std::vector<std::string> errors;
+        ASSERT_TRUE(transaction.commit(&errors)) << ::testing::PrintToString(errors);
+        EXPECT_GT(WorldSaveService::region_read_count_for_testing(), reads);
+        P::SnapshotIndex index;
+        ASSERT_TRUE(P::read_snapshot_index(save.path, index, nullptr));
+        const auto member =
+            std::find_if(index.members.begin(), index.members.end(), [](const auto& value) {
+                return value.path == "chunks/region/r.0.0.lmr";
+            });
+        ASSERT_NE(member, index.members.end());
+        EXPECT_EQ(member->bytes, actual.bytes);
+        EXPECT_EQ(member->fnv64, actual.fnv64);
+    }
 }
 
 // Blocks until a file created now carries a later change time than the reference, so a write

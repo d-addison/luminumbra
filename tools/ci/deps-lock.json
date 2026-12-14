@@ -124,6 +124,27 @@
       "commit": null,
       "sha256": null,
       "submodules": null
+    },
+    "diligentcore": {
+      "repository": "https://github.com/DiligentGraphics/DiligentCore.git",
+      "revision": "b036337d68be2353c9950a85929acf796b9a6d50",
+      "commit": null,
+      "sha256": null,
+      "submodules": null
+    },
+    "tracy": {
+      "repository": "https://github.com/wolfpld/tracy.git",
+      "revision": "05cceee0df3b8d7c6fa87e9638af311dbabc63cb",
+      "commit": null,
+      "sha256": null,
+      "submodules": null
+    },
+    "gamenetworkingsockets": {
+      "repository": "https://github.com/ValveSoftware/GameNetworkingSockets.git",
+      "revision": "2cb93a06350bb065db53abdb0d87cf297e0bfd34",
+      "commit": null,
+      "sha256": null,
+      "submodules": null
     }
   }
 }

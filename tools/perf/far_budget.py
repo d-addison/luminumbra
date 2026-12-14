@@ -34,6 +34,9 @@ MAX_SCRIPT_BYTES = 64 * 1024
 # one cell at a time under the existing capture bound, never accumulated.
 MAX_INDEX_BYTES = 16 * 1024 * 1024
 APPROVAL_SCHEMA = 'luminumbra.far_budget_approval.v1'
+LIMITS_SCHEMA = 'luminumbra.far_budget_limits.v1'
+HEADLESS_TIMING = 'luminumbra.far_budget_headless_timing.v1'
+STREAMING = {'builds': 'build_attempts', 'uploads': 'upload_attempts', 'upload_bytes': 'upload_bytes'}
 APPROVAL_HASHES = ('matrix_sha256', 'baseline_sha256', 'limits_sha256',
                    'client_sha256', 'build_manifest_sha256', 'systems_config_sha256')
 
@@ -50,20 +53,111 @@ def validate_approval(approval, revision):
     if (not isinstance(revision, str) or re.fullmatch('[0-9a-f]{40}', revision) is None or
             approval['revision'] != revision):
         raise ValueError('budget approval revision differs from expected candidate')
-    profile = approval['profile_id']
-    if (not isinstance(profile, str) or re.fullmatch('[a-z0-9][a-z0-9._-]{0,127}', profile) is None or
-            profile in ('legacy', 'development', 'unavailable')):
-        raise ValueError('approved budget profile identity unavailable')
+    validate_profile(approval['profile_id'])
     for key in APPROVAL_HASHES:
         sha(approval[key], 'budget approval ' + key)
 
 
-def validate_index(index, matrix):
+def validate_profile(profile):
+    if (not isinstance(profile, str) or re.fullmatch('[a-z0-9][a-z0-9._-]{0,127}', profile) is None or
+            profile in ('legacy', 'development', 'unavailable')):
+        raise ValueError('approved budget profile identity unavailable')
+
+
+def reviewed_limits(payload, approval, revision, matrix):
+    """Only an independently pinned, reviewed production file may supply ceilings."""
+    validate_approval(approval, revision)
+    if approval['limits_sha256'] != digest(payload):
+        raise ValueError('reviewed limits identity mismatch')
+    limits = decode(payload)
+    exact(limits, ('schema', 'status', 'run_kind', 'profile_id', 'baseline_sha256',
+                   'matrix_sha256', 'tiers', 'global_caps'), 'far budget limits')
+    if (limits['schema'] != LIMITS_SCHEMA or limits['status'] != 'reviewed' or
+            limits['run_kind'] != 'production'):
+        raise ValueError('enforcement requires reviewed production limits')
+    for key in ('profile_id', 'baseline_sha256', 'matrix_sha256'):
+        if limits[key] != approval[key]:
+            raise ValueError('reviewed limits differ from approval: ' + key)
+    if limits['matrix_sha256'] != digest(canonical(matrix)):
+        raise ValueError('reviewed limits require the approved matrix')
+    tiers = limits['tiers']
+    if not isinstance(tiers, list) or len(tiers) != 5:
+        raise ValueError('limits require V1 through V5')
+    for tier, caps in enumerate([limits['global_caps'], *tiers]):
+        fields = ('resident_bytes', *STREAMING)
+        exact(caps, ('tier', *fields) if tier else fields, 'far budget caps')
+        if tier:
+            render_contract.integer(caps['tier'], 'tier', tier, tier)
+        for key in fields:
+            render_contract.integer(caps[key], key, 0, 2**64 - 1)
+    return limits
+
+
+def observations(index):
+    """Use the same phase, tier and frame-aggregate counters in both directions."""
+    for cell in index['cells']:
+        phases = cell['metrics']['phases']
+        for name in ('cold_or_settling', 'measured'):
+            phase = phases[name]
+            if not phase or len(phase['tiers']) != 5:
+                raise ValueError('missing budget phase or tiers: ' + cell['id'])
+            for tier, sample in enumerate([phase, *phase['tiers']]):
+                if tier:
+                    render_contract.integer(sample['tier'], 'tier', tier, tier)
+                    memory = sample['memory_peaks']
+                    resident = max(memory['total_bytes'], memory['peak_bytes'])
+                else:
+                    # Simultaneous sums, never the sum of independent peaks.
+                    resident = phase['combined_resident_peak_bytes']
+                yield cell['id'], name, tier, dict(resident_bytes=resident, **{
+                    key: sample['work'][counter]['max'] for key, counter in STREAMING.items()})
+
+
+def observed_maxima(index):
+    maxima = [{} for _ in range(6)]
+    for _, _, tier, observed in observations(index):
+        for key, value in observed.items():
+            maxima[tier][key] = max(maxima[tier].get(key, 0), value)
+    return maxima
+
+
+def propose_limits(index, baseline_sha256, profile):
+    """One conservative profile across all worlds, displays and render profiles."""
+    validate_profile(profile)
+    maxima = observed_maxima(index)
+    return dict(schema=LIMITS_SCHEMA, status='proposed', run_kind=index['run_kind'],
+                matrix_sha256=index['matrix_sha256'], baseline_sha256=baseline_sha256,
+                profile_id=profile, global_caps=maxima[0],
+                tiers=[dict(tier=i, **maxima[i]) for i in range(1, 6)])
+
+
+def enforce(index, matrix, root, payload, approval, revision, *, acceptance=False):
+    """Bind independent approval and replay source measurements before comparison."""
+    validate_index(index, matrix, allow_headless=not acceptance)
+    limits = reviewed_limits(payload, approval, revision, matrix)
+    verify_sources(index, matrix, root, approval=approval, require_saved=acceptance)
+    return _overages(index, limits)
+
+
+def _overages(index, limits):
+    caps = [limits['global_caps'], *limits['tiers']]
+    failures = []
+    for cell, phase, tier, observed in observations(index):
+        for key, value in observed.items():
+            allowed = caps[tier][key]
+            if value > allowed:
+                label = f'V{tier}' if tier else 'global'
+                failures.append(f'{cell} {phase} {label} {key}: {value} > {allowed}')
+    return failures
+
+
+def validate_index(index, matrix, *, calibration=False, allow_headless=False):
     """Reject omitted, duplicated, reordered or failed cells before reading sources."""
     if not isinstance(index, dict) or index.get('schema') != INDEX_SCHEMA:
         raise ValueError('missing or unsupported far budget evidence index')
-    if index.get('run_kind') != 'production':
-        raise ValueError('far budget qualification requires a separate production run')
+    kind = 'calibration' if calibration else 'production'
+    if index.get('run_kind') != kind:
+        raise ValueError('far budget requires a separate ' + kind + ' run')
     if (index.get('state') != 'complete' or type(index.get('group_count')) is not int or
             index['group_count'] != 16 or index.get('matrix') != matrix or
             index.get('matrix_sha256') != digest(canonical(matrix)) or
@@ -77,15 +171,20 @@ def validate_index(index, matrix):
         if (not isinstance(actual, dict) or any(actual.get(key) != value for key, value in cell.items()) or
                 actual.get('state') != 'complete' or actual.get('reasons') != []):
             raise ValueError('failed, incomplete or mismatched far budget cell: ' + cell['id'])
-        if actual.get('run_kind') != 'production':
-            raise ValueError('far budget cell requires production evidence: ' + cell['id'])
+        if actual.get('run_kind') != kind:
+            raise ValueError(f"far budget cell requires {kind} evidence: {cell['id']}")
         verdict = actual.get('verdict')
         floor = verdict.get('floor') if isinstance(verdict, dict) else None
-        if (not isinstance(floor, dict) or verdict.get('schema') != render_budget.VERDICT_SCHEMA or
+        if (not isinstance(floor, dict) or
                 floor.get('limit_ms') != render_budget.FLOOR_MS or
                 type(floor.get('p99_ms')) not in (int, float) or
-                not 0 <= floor['p99_ms'] <= render_budget.FLOOR_MS or
-                not render_budget.verdict_passes(verdict)):
+                not 0 <= floor['p99_ms'] <= render_budget.FLOOR_MS):
+            raise ValueError('far budget timing check failed: ' + cell['id'])
+        if (allow_headless and verdict.get('schema') == HEADLESS_TIMING and
+                floor.get('verdict') == 'unqualified' and uses_script(cell) and
+                cell['world'] in ('cave-dense', 'edited')):
+            continue
+        if verdict.get('schema') != render_budget.VERDICT_SCHEMA or not render_budget.verdict_passes(verdict):
             raise ValueError('far budget timing check failed: ' + cell['id'])
 
 
@@ -96,9 +195,6 @@ def qualify_receipt(section, root, approval, revision):
     approval. No budget numbers are selected here. Missing dependency contracts
     (including committed edits/all-tier bake) retain the measurement refusals.
     """
-    # Local import shares the runner's custody checks without changing its CLI.
-    import run_far_budget as runner
-
     validate_approval(approval, revision)
     matrix = load_matrix()
     if approval['matrix_sha256'] != digest(canonical(matrix)):
@@ -113,7 +209,17 @@ def qualify_receipt(section, root, approval, revision):
         raise ValueError('approved baseline identity mismatch')
     validate_index(decode(baseline), matrix)
     index = decode(read(root, section.get('evidence'), MAX_INDEX_BYTES))
-    validate_index(index, matrix)
+    payload = read(root, section.get('limits'), MAX_MATRIX_BYTES)
+    violations = enforce(index, matrix, root, payload, approval, revision, acceptance=True)
+    if violations:
+        raise ValueError('far budget exceeded: ' + violations[0])
+
+
+def verify_sources(index, matrix, root, *, approval=None, require_saved=False):
+    """Replay each validated index cell against its retained bytes and native receipt."""
+    import run_far_budget as runner
+
+    calibration = index['run_kind'] == 'calibration'
     # The reporter records an absolute original source root. It may name only a
     # subtree of the receipt evidence root; never follow it to arbitrary storage.
     source_reference = index.get('evidence_root')
@@ -155,16 +261,16 @@ def qualify_receipt(section, root, approval, revision):
         for key, observed in (('client_sha256', process['client']['sha256']),
                               ('build_manifest_sha256', process['client']['build_manifest_sha256']),
                               ('systems_config_sha256', process['systems_config']['sha256'])):
-            if observed != approval[key]:
+            if approval is not None and observed != approval[key]:
                 raise ValueError('unapproved executable/configuration identity: ' + key)
-        data = runner.checked_capture(source_root, matrix, cell, world, snapshots, calibration=False)
-        reasons = dependencies(world, cell)
+        data = runner.checked_capture(source_root, matrix, cell, world, snapshots, calibration=calibration)
+        reasons = dependencies(world, cell, require_saved=require_saved)
         if reasons:
             raise ValueError('far budget dependency unavailable: ' + '; '.join(reasons))
         # Snapshot the verified traversal bytes for the path-based validator.
         # A single private, closed file of at most 64 KiB is live at a time;
         # Windows never reads an open NamedTemporaryFile or removes open files.
-        if cell['workload'] == 'traversal':
+        if uses_script(cell):
             text = fixture_paths.decode_text(read(ROOT, world['script'], MAX_SCRIPT_BYTES))
             workload = data.get('workload')
             if (digest(text.encode('utf-8')) != world['script_sha256'] or
@@ -173,10 +279,10 @@ def qualify_receipt(section, root, approval, revision):
             with tempfile.TemporaryDirectory(prefix='far-budget-traversal-') as directory:
                 traversal = Path(directory) / 'workload.traversal'
                 traversal.write_bytes(text.encode('utf-8'))
-                checked = evaluate(data, matrix, cell, world, traversal)
+                checked = evaluate(data, matrix, cell, world, traversal, calibration=calibration)
         else:
-            checked = evaluate(data, matrix, cell, world)
-        if checked['state'] != 'complete' or any(actual.get(key) != value for key, value in checked.items()):
+            checked = evaluate(data, matrix, cell, world, calibration=calibration)
+        if checked['state'] != 'complete' or any(canonical(actual.get(key)) != canonical(value) for key, value in checked.items()):
             raise ValueError('far budget timing/coverage evidence failed or summary differs: ' + cell['id'])
 
 
@@ -322,7 +428,12 @@ def fixture_identity(world):
     return digest(canonical(world))
 
 
-def dependencies(world, cell, root=ROOT):
+def uses_script(cell):
+    # A fixed view in fresh storage would measure pristine terrain for edited.
+    return cell['workload'] == 'traversal' or cell['world'] == 'edited'
+
+
+def dependencies(world, cell, root=ROOT, *, require_saved=False):
     """Missing pins are incomplete; present but invalid/escaping inputs are refused."""
     reasons = []
     for reference, expected in sorted(world['inputs'].items()):
@@ -340,9 +451,9 @@ def dependencies(world, cell, root=ROOT):
     if cell['workload'] == 'settled':
         if world['pose'] is None:
             reasons.append('settled pose unavailable')
-    if (cell['workload'] == 'traversal' or world['id'] == 'edited') and world['script'] is None:
+    if uses_script(cell) and world['script'] is None:
         reasons.append('traversal unavailable')
-    elif cell['workload'] == 'traversal' or world['id'] == 'edited':
+    elif uses_script(cell):
         try:
             payload = read(root, world['script'], MAX_SCRIPT_BYTES)
         except FileNotFoundError:
@@ -354,18 +465,28 @@ def dependencies(world, cell, root=ROOT):
                 raise ValueError('traversal identity differs')
             manifest = render_contract.traversal_manifest(text)
             for key in ('preset', 'preset_revision', 'preset_identity', 'content_identity', 'seed'):
-                if manifest[key] != world[key]:
+                if world[key] is not None and manifest[key] != world[key]:
                     raise ValueError('traversal fixture differs: ' + key)
+            if manifest.get('kind', 'traversal') != script_kind(world):
+                raise ValueError('traversal kind differs from world')
             if world['id'] == 'edited':
-                actions = [dict(op=action['name'], **dict(zip(('x', 'y', 'z'), action['position'])),
-                                radius=action['radius']) for action in manifest.get('actions', [])]
-                if manifest.get('kind') != 'edit' or actions != world['recipe']['edits']:
-                    raise ValueError('traversal actions differ from ordered recipe')
+                check_recipe(world, manifest)
     # The current traversal reports dig/fill, not a committed authority snapshot.
     # Do not infer an issue #132 commit from a bake-generation counter alone.
-    if world['id'] == 'edited':
+    if require_saved and world['id'] == 'edited':
         reasons.append('issue #132 commit/all-tier bake evidence contract unavailable')
     return list(dict.fromkeys(reasons))
+
+
+def script_kind(world):
+    return {'edited': 'edit', 'cave-dense': 'cave'}.get(world['id'], 'traversal')
+
+
+def check_recipe(world, manifest):
+    actions = [dict(op=a['name'], **dict(zip(('x', 'y', 'z'), a['position'])), radius=a['radius'])
+               for a in manifest['actions']]
+    if actions != world['recipe']['edits']:
+        raise ValueError('traversal actions differ from ordered recipe')
 
 
 def distribution(values, unit):
@@ -400,15 +521,19 @@ def eviction_order(rows):
                                        if any(t['work']['evicted'] > 0 for t in row['tiers'][:4])), None))
 
 
-def measurements(data):
+def measurements(data, *, settled_start=None):
     if not isinstance(data.get('far_budget'), dict):
         raise ValueError('far budget evidence is missing')
     render_contract.validate_far_budget(data)
     rows = data['far_budget']['frames']
-    phases = {}
-    for phase in ('cold_or_settling', 'measured'):
-        selected = [row for row in rows if row['phase'] == phase]
-        phases[phase] = summarize_rows(selected) if selected else None
+    grouped = {'cold_or_settling': [], 'measured': []}
+    for row in rows:
+        phase = row['phase']
+        # Retain the whole scripted setup when measuring the final held window.
+        if settled_start is not None and phase == 'measured' and row['timing_frame'] < settled_start:
+            phase = 'cold_or_settling'
+        grouped[phase].append(row)
+    phases = {name: summarize_rows(group) if group else None for name, group in grouped.items()}
     # Timing results can arrive later. Only timing_frame identifies the originating
     # sample; render_frame or list position must never substitute for this key.
     timings = {row['frame']: row for row in data['frame_samples']}
@@ -460,10 +585,42 @@ def validate_authority(data, *, calibration):
             raise ValueError('production requires a nonzero far fixture identity')
 
 
+def validate_edits(data, matrix, cell, world):
+    """V4 validation has already checked every edit tick, success and modified chunk count."""
+    workload = data['workload']
+    manifest = render_contract.traversal_manifest(workload['script'])
+    check_recipe(world, manifest)
+    last_edit = workload['actions'][-1]['tick']
+    rows = data['far_budget']['frames']
+    if not any(row['timing_frame'] is not None and
+               row['timing_frame'] >= matrix['warmup_frames'] + last_edit and
+               row['current_coverage'] for row in rows):
+        raise ValueError('no all-tier coverage after live edits')
+    if cell['workload'] != 'settled':
+        return None
+    count = matrix['measured_frames']
+    if data['frames'] - last_edit < count:
+        raise ValueError('edited settled window must follow the final edit')
+    pose = world['pose']
+    first = data['frame_samples'][-count]['frame']
+    for camera, observation, far in zip(workload['camera_samples'][-count:],
+                                         workload['observations'][-count:],
+                                         data['far_world']['frames'][-count:]):
+        if (camera['position'] + [camera['yaw'], camera['pitch']] !=
+                [pose[k] for k in ('x', 'y', 'z', 'yaw', 'pitch')] or
+                not observation['settled'] or not far['coverage_settled'] or
+                any(far['streaming'].values())):
+            raise ValueError('edited settled camera or queues differ')
+    tail = [row for row in rows if row['timing_frame'] is not None and row['timing_frame'] >= first]
+    if len({row['timing_frame'] for row in tail}) != count or not all(row['current_coverage'] for row in tail):
+        raise ValueError('edited settled window lacks all-tier coverage')
+    return first
+
+
 def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
     """Full render validity and floor, plus binding and far-mode checks."""
-    if world['id'] == 'edited':
-        raise ValueError('issue #132 commit/all-tier bake evidence contract unavailable')
+    if world['id'] != cell['world']:
+        raise ValueError('capture world differs from cell')
     width, height = map(int, cell['display'].split('x'))
     if (data['profile']['name'] != cell['profile'] or data['width'] != width or data['height'] != height or
             data['warmup_frames'] != matrix['warmup_frames']):
@@ -471,13 +628,13 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
     expected = {key: world[key] for key in ('preset', 'preset_revision', 'preset_identity', 'content_identity', 'seed')}
     if any(value is None for value in expected.values()):
         raise ValueError('capture cannot bind unavailable native fixture identities')
-    expected['kind'] = ('fixed_view' if cell['workload'] == 'settled' else
-                        render_contract.traversal_manifest(data['workload']['script']).get('kind', 'traversal'))
-    if cell['workload'] == 'settled' and data['frames'] != matrix['measured_frames']:
+    fixed = not uses_script(cell)
+    expected['kind'] = 'fixed_view' if fixed else script_kind(world)
+    if fixed and data['frames'] != matrix['measured_frames']:
         raise ValueError('settled frame count differs')
     render_contract.validate(data, matrix['renderer'], traversal=traversal, workload=expected,
-                             ladder_baseline=cell['workload'] == 'settled')
-    if cell['workload'] == 'settled':
+                             ladder_baseline=fixed, far_observation=True)
+    if fixed:
         pose = world['pose']
         if pose is None:
             raise ValueError('settled pose unavailable')
@@ -487,9 +644,20 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
             traversal=None, require_geometry=True, require_settled=True, require_camera_chunk=True,
             require_controller=False, require_distinct_controller=False, ladder_baseline=True))
     validate_authority(data, calibration=calibration)
-    metrics = measurements(data)
+    settled_start = None
+    if world['id'] == 'edited':
+        if not isinstance(data.get('far_budget'), dict):
+            raise ValueError('far budget evidence is missing')
+        settled_start = validate_edits(data, matrix, cell, world)
+    metrics = measurements(data, settled_start=settled_start)
+    if world['id'] == 'edited':
+        actions = data['workload']['actions']
+        metrics['edits'] = dict(scope='live', actions=len(actions), last_tick=actions[-1]['tick'],
+                                settled_start_frame=settled_start)
     if metrics['phases']['cold_or_settling'] is None:
         raise ValueError('cold/settling phase is missing')
+    if metrics['phases']['measured'] is None:
+        raise ValueError('measured phase is missing')
     for row in data['far_budget']['frames']:
         if calibration and row['accepted'] and (
                 row['world_epoch'] != data['far_world']['diagnostics_binding']['epoch'] or
@@ -500,10 +668,25 @@ def evaluate(data, matrix, cell, world, traversal=None, *, calibration=False):
             # The pool peak can lag an independently sampled allocation.
             if memory['cpu_bytes'] + memory['gpu_bytes'] != memory['total_bytes']:
                 raise ValueError('tier memory components do not reconcile')
-    floor = render_budget.evaluate(data)
+    if settled_start is not None:
+        samples = data['frame_samples'][-matrix['measured_frames']:]
+        wall = distribution([row['frame_wall_ms'] for row in samples], 'ms')
+        wall['unavailable_count'] = 0
+        data = dict(data, frames=len(samples), distribution={'frame_wall_ms': wall})
+    if (data['schema'] == render_contract.WORKLOAD_SCHEMA and
+            data['settings']['effective_render']['window_mode'] == 'headless'):
+        # Preserve the p99 guard for far measurements without issuing a native
+        # render verdict. The acceptance reader rejects this distinct schema.
+        p99 = data['distribution']['frame_wall_ms']['p99']
+        floor = dict(schema=HEADLESS_TIMING, frames=data['frames'],
+                     floor=dict(limit_ms=render_budget.FLOOR_MS, p99_ms=p99, verdict='unqualified'))
+        passed = p99 <= render_budget.FLOOR_MS
+    else:
+        floor = render_budget.evaluate(data)
+        passed = render_budget.verdict_passes(floor)
     incomplete = any(fill['status'] != 'complete' for fill in metrics['fills'])
     return dict(metrics=metrics, verdict=floor,
-                state=('fail' if not render_budget.verdict_passes(floor) else
+                state=('fail' if not passed else
                        'incomplete' if incomplete else 'complete'),
                 reasons=['incomplete or timed out fill'] if incomplete else [])
 
@@ -522,5 +705,16 @@ def review(index):
         verdict = cell.get('verdict')
         p99 = None if verdict is None else verdict['floor']['p99_ms']
         lines.append(f"| {cell['id']} | {cell['state']} | {cell.get('capture_sha256') or 'unavailable'} | {p99 if p99 is not None else 'unavailable'} | {peak if peak is not None else 'unavailable'} | {first if first is not None else 'unavailable'} |")
-    lines += ['', 'Candidate per-tier ceilings, global caps and separately measured reserve: unavailable; owner review required.', '']
+    lines += ['', 'Edits use live terrain. Headless v4 timing cannot qualify the native render floor.', '']
+    if index['state'] == 'complete':
+        lines += ['## Observed maxima across both phases', '',
+                  '| Tier | Resident bytes | Build attempts | Upload attempts | Attempted upload bytes |',
+                  '| --- | ---: | ---: | ---: | ---: |']
+        for tier, caps in enumerate(observed_maxima(index)):
+            label = f'V{tier}' if tier else 'Global'
+            lines.append(f"| {label} | {caps['resident_bytes']} | {caps['builds']} | "
+                         f"{caps['uploads']} | {caps['upload_bytes']} |")
+        lines += ['', 'Run `propose` to prepare limits for owner review. Measure any reserve separately.', '']
+    else:
+        lines += ['A proposal requires a complete measurement matrix.', '']
     return '\n'.join(lines).encode('utf-8')

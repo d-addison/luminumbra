@@ -57,8 +57,9 @@ applied in command order. Python files are scanned inside their string literals
 PowerShell versus POSIX syntax decides how arguments are formed. A .ps1 file,
 or a markdown fence tagged powershell/pwsh/ps1, is PowerShell; a .sh file or a
 fence tagged sh/bash/shell/zsh is POSIX; anything else is PowerShell only when
-the command itself starts in PowerShell syntax (the & call operator or a PS
-prompt at its start, or Start-Process at command position). In PowerShell a
+the command itself starts in PowerShell syntax (a typed or untyped $variable
+assignment, the & call operator or a PS prompt at its start, or Start-Process at
+command position). In PowerShell a
 native command receives an unquoted comma as literal text, so out.json,--hidden-window
 is ONE argument; commas separate elements only inside @( ) and ( ) groups and
 in the argument list of a cmdlet such as Start-Process. In POSIX an unquoted
@@ -99,6 +100,8 @@ PY_STRING = re.compile(r"""(?P<quote>['"])(?P<body>(?:\\.|(?!(?P=quote)).)*)(?P=
 # PowerShell is recognised from command-position syntax only, never from text inside an argument.
 POWERSHELL_PROMPT = re.compile(r"\s*(?:PS[^>\n]*>|&(?=[\s'\"$.(]))", re.IGNORECASE)
 POWERSHELL_COMMAND = re.compile(r"\s*(?:Start-Process|saps)(?=\s)", re.IGNORECASE)
+POWERSHELL_ASSIGNMENT = re.compile(
+    r"\s*(?:\[(?:[^\[\]\n]|\[[^\[\]\n]*\])+\]\s*)*\$\{?(\w+)\}?\s*=(?!=)")
 POWERSHELL_FENCES = {"powershell", "pwsh", "ps1", "ps", "psh"}
 POSIX_FENCES = {"sh", "bash", "shell", "zsh"}
 REDIRECTION = re.compile(r">>|>\||>&|>|<<<|<<|<&|<>|<")
@@ -143,7 +146,7 @@ WRAPPER_VALUE_OPTIONS = {
 WRAPPER_POSITIONALS = {"timeout": 1, "taskset": 1, "flock": 1}
 # Wrappers whose options are parsed here; ssh, su and the like carry a command string that _payloads reads.
 OPTION_PARSED_WRAPPERS = set(WRAPPER_VALUE_OPTIONS) | {"nohup", "command", "setsid", "unbuffer", "arch"}
-LEADING_KEYWORDS = {"!", "{", "then", "do", "else"}
+LEADING_KEYWORDS = {"!", "{", "then", "do", "else", "if", "elif", "while", "until"}
 # Programs whose arguments are text, never a command line to run.
 TEXT_PROGRAMS = {"echo", "printf", "print", "write-host", "write-output", "cat", "type"}
 ASSIGNMENT_WORD = re.compile(r"[A-Za-z_]\w*=")
@@ -601,6 +604,7 @@ def _starts_in_powershell(command: str) -> bool:
     if POWERSHELL_PROMPT.match(command) is not None:
         return True
     return any(POWERSHELL_COMMAND.match(command, position) is not None
+               or POWERSHELL_ASSIGNMENT.match(command, position) is not None
                for position in _unquoted_command_positions(command))
 
 
@@ -1074,7 +1078,7 @@ def _apply_assignments(command: Command, variables: set[str]) -> None:
     """Track or forget the variables this command assigns."""
     assignments: list[tuple[str, str]] = []
     if command.shell == "powershell":
-        match = re.match(r"\$\{?(\w+)\}?\s*=(?!=)", command.masked)
+        match = POWERSHELL_ASSIGNMENT.match(command.masked)
         if match:
             assignments.append((match.group(1), command.masked[match.end():]))
     else:
@@ -1091,7 +1095,7 @@ def _apply_assignments(command: Command, variables: set[str]) -> None:
             elif word.text in DECLARATION_PROGRAMS:
                 declaration = True
             else:
-                break  # Words after the command name are ordinary arguments.
+                return  # Prefix assignments belong to this command's environment, not the parent shell.
     for name, value in assignments:
         if BINARY_PATTERN.search(value) is not None:
             variables.add(name)

@@ -17,13 +17,7 @@ point 900 64 120 -48 -247 -53
 point 1350 -24 120 -16 -339 -50
 point 1360 -23 120 -15 -341 -50
 point 1800 -23 120 -15 -341 -50
-actions 34
-action 40 dig 8 64 8 5
-action 80 dig 8 56 8 5
-action 120 dig 8 48 8 5
-action 160 dig 8 40 8 5
-action 200 dig 8 32 8 5
-action 240 dig 8 24 8 5
+actions 28
 action 280 dig 8 16 8 5
 action 320 dig 8 8 8 5
 action 360 dig 8 0 8 5

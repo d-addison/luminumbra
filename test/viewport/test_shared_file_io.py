@@ -22,6 +22,9 @@ AUTHORING = ROOT / 'tools/blender/authoring'
 sys.path.insert(0, str(AUTHORING / 'service'))
 from luminumbra_author import contracts, file_io, meshgen_jobs
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 def load(path, name):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -401,7 +404,7 @@ class SharedFileIOTests(unittest.TestCase):
         fixture.wait(client.poll)
         with (fixture.broker_root / 'file_io.py').open('ab') as stream:
             stream.write(b'\n# changed pinned helper\n')
-        self.assertTrue(client.close(wait=True, timeout=5))
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS))
         self.assertEqual(client.status['state'], 'failed')
         self.assertIn('broker/interpreter changed', client.status['error'])
         self.assertEqual(client.session_receipt()['status'], 'failed')
@@ -434,7 +437,7 @@ class SharedFileIOTests(unittest.TestCase):
                 'atomic_json(sys.argv[2],json.loads(sys.argv[3]));print("published",flush=True)')
         with generation.open_record_reader(path) as held:
             result = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(archive), str(path), json.dumps(desired)],
-                                    cwd=self.root, capture_output=True, text=True, timeout=5)
+                                    cwd=self.root, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, 'published\n')
             self.assertEqual(held.read(), previous)

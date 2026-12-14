@@ -147,7 +147,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/WeatherRenderBridge.h" // Live weather bridge.
 #include "rendering/WorldLoadingVisualizer.h"
 #include "rendering/passes/DebugViewPass.h"
-#include "rendering/passes/ParticlePass.h"     //  EmitterDescriptor + accessor type
+#include "rendering/passes/ParticlePass.h" //  EmitterDescriptor + accessor type
+#include "rendering/passes/PassGlHelpers.h"
 #include "rendering/passes/PlantProcgenPass.h" //  render-only procedural plant bake (flag-gated)
 #include "rendering/passes/WaterPass.h"
 #include "ui/GraphicsSettingsState.h"
@@ -5295,6 +5296,8 @@ int main(int argc, char* argv[]) {
                     Luminumbra::Persistence::SavedWorldValidation::Catalog);
                 if (!saved.error.empty())
                     throw std::runtime_error(saved.error);
+                if (saved.pending_recovery)
+                    throw std::runtime_error("World unavailable: snapshot recovery is pending.");
                 const auto preset = nlohmann::json::parse(saved.preset_json);
                 const auto* world = gameSession->GetWorldSystem();
                 benchmark_world_identity = {
@@ -7670,7 +7673,7 @@ int main(int argc, char* argv[]) {
         const double ui_phases_before = Attribution::phase_total_ms();
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
         {
-            Luminumbra::Rendering::GlDebug::GlDebugGroup ui_group("UI");
+            Luminumbra::Rendering::PassGl::ScopedDebugGroup ui_group("UI");
             if (currentState == GameState::IN_GAME && g_uiManager) {
                 g_uiManager->Render();
             }
@@ -7811,6 +7814,9 @@ int main(int argc, char* argv[]) {
             glfwSwapInterval(swap_interval);
             applied_swap_interval = swap_interval;
         }
+        // Boot and nested swaps have no corresponding frame-attribution.csv row.
+        if (Luminumbra::Rendering::PassGl::group_timing().owner && frame_recorder.active())
+            Luminumbra::Rendering::PassGl::group_timing().attribution_frame = attribution_frame + 1;
         renderPipeline.end_gpu_pass_timing_presentation();
         if (g_rb_active)
             g_rb_before_swap = std::chrono::steady_clock::now();
@@ -8872,6 +8878,8 @@ int main(int argc, char* argv[]) {
             !runtime_state_recorder.write_shutdown_progress(shutdown_milestones)) {
             LUMINUMBRA_CORE_ERROR("Shutdown progress record after '{}' was not written completely",
                                   milestone);
+            if (exit_code == 0)
+                exit_code = 1;
         }
     };
     if (incremental_shutdown_record) {
@@ -8879,6 +8887,8 @@ int main(int argc, char* argv[]) {
         // in the first stage cannot leave a previous run's completed record in place.
         if (!runtime_state_recorder.write_shutdown_progress(shutdown_milestones)) {
             LUMINUMBRA_CORE_ERROR("Initial shutdown progress record was not written completely");
+            if (exit_code == 0)
+                exit_code = 1;
         }
     }
 
@@ -8963,9 +8973,11 @@ int main(int argc, char* argv[]) {
         if (!runtime_state_recorder.write_shutdown(shutdown_milestones, shutdown_job_stats)) {
             LUMINUMBRA_CORE_ERROR("Final shutdown record was not written completely; this run's "
                                   "shutdown is not recorded as complete");
-            // Do not let a run whose final shutdown record is missing or truncated pass as a
+            // Normal play writes under the runtime root, which a packaged install may keep
+            // read-only, so the failure is only logged there. With the hang watchdog's
+            // evidence record armed, a missing or truncated final record must not pass as a
             // clean shutdown: reuse the generic failure code when nothing worse is set.
-            if (exit_code == 0)
+            if (incremental_shutdown_record && exit_code == 0)
                 exit_code = 1;
         }
         if (hang_watchdog) {

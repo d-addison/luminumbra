@@ -9,9 +9,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import CMAKE_CONFIGURE_GUARD_SECONDS
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -219,7 +223,7 @@ luminumbra_configure_first_party_target(warning_checked_test)
 ''')
             result = subprocess.run([cmake, '-G', 'Ninja', '-DCMAKE_MAKE_PROGRAM=' + ninja.as_posix(),
                                      '-S', str(root), '-B', str(root / 'build')],
-                                    capture_output=True, text=True, check=False,
+                                    capture_output=True, text=True, encoding="utf-8", check=False,
                                     timeout=child_timeout(CONFIGURE_TIMEOUT_S))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             commands = json.loads((root / 'build/compile_commands.json').read_text(encoding='utf-8'))

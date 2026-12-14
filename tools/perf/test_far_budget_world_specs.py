@@ -143,44 +143,29 @@ class WorldSpecs(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'traversal fixture'):
                     budget.dependencies(changed, cell)
 
-    def test_plan_readiness_split_and_edited_refusal(self):
+    def test_plan_stages_every_script_without_inventing_measurements(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
             out = Path(directory) / 'plan'
             self.assertEqual(runner.main(['--out-dir', str(out)]), 3)
             index = json.loads((out / 'index.json').read_bytes())
-            ready, blocked = [], []
             for cell in index['cells']:
                 world = next(w for w in index['matrix']['worlds'] if w['id'] == cell['world'])
-                reasons = budget.dependencies(world, cell)
-                (blocked if reasons else ready).append(cell)
+                self.assertEqual(budget.dependencies(world, cell), [], cell['id'])
                 self.assertEqual(cell['state'], 'incomplete')
                 self.assertNotIn('metrics', cell)
-                # A world is offered exactly when the matrix leaves it unblocked.
-                self.assertEqual(bool(reasons), world['blocked_by'] is not None)
-                if reasons:
-                    self.assertIn(world['blocked_by'], reasons)
-                if world['id'] == 'edited':
-                    self.assertTrue(all('issue #132' in reason for reason in reasons))
-                    with self.assertRaisesRegex(ValueError, 'issue #132'):
-                        budget.evaluate({}, index['matrix'], cell, world)
-            worlds = index['matrix']['worlds']
-            per_world = len(index['cells']) // len(worlds)
-            open_worlds = {w['id'] for w in worlds if w['blocked_by'] is None}
-            self.assertEqual(len(ready), per_world * len(open_worlds))
-            self.assertEqual(len(blocked), per_world * (len(worlds) - len(open_worlds)))
-            self.assertEqual({c['world'] for c in ready}, open_worlds)
-            self.assertIn('default', open_worlds)
-            self.assertNotIn('edited', open_worlds)
+                if cell['workload'] == 'traversal' or cell['world'] == 'edited':
+                    script = out / 'work' / cell['id'] / 'workload.traversal'
+                    self.assertEqual(budget.digest(script.read_bytes()), world['script_sha256'])
 
     def test_edit_grammar_accepts_sequences_and_refuses_invalid_actions(self):
         world = budget.load_matrix()['worlds'][3]
         text = (budget.ROOT / world['script']).read_text(encoding='utf-8')
         self.assertEqual(len(render_contract.traversal_manifest(text)['actions']), len(world['recipe']['edits']))
-        for candidate in (text.replace('action 40 dig', 'action 0 dig'),
-                          text.replace('action 40 dig', 'action 40 save'),
-                          text.replace('actions 34', 'actions 0'),
-                          text.replace('action 80 dig', 'action 40 dig'),
-                          text.replace('8 64 8 5', '8 64 8 17')):
+        for candidate in (text.replace('action 280 dig', 'action 0 dig'),
+                          text.replace('action 280 dig', 'action 280 save'),
+                          text.replace('actions 28', 'actions 0'),
+                          text.replace('action 320 dig', 'action 280 dig'),
+                          text.replace('8 16 8 5', '8 16 8 17')):
             with self.subTest(candidate=candidate[-80:]), self.assertRaises(ValueError):
                 render_contract.traversal_manifest(candidate)
 

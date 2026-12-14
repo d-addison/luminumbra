@@ -1059,7 +1059,8 @@ TEST(RegionConsumerGate, FrozenRegionDigestIncludesExactWaterDebtAndEmptyDebtKee
             (void)ledger.schedule(clock, std::nullopt, pressure);
         }
         ASSERT_EQ(ledger.records().at(owner).state, W::RegionState::Reduced);
-        nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion}};
+        nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion},
+                                {"terrainGenerationRevision", 1}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, directory));
@@ -1249,7 +1250,8 @@ bool OpenLedger(W::GameSession& session,
         return false;
     }
     std::filesystem::create_directories(directory);
-    nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion}};
+    nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion},
+                            {"terrainGenerationRevision", 1}};
     W::WorldClock{}.write_metadata(metadata);
     return P::WorldSaveService::save_metadata_and_active_regions(
                metadata.dump(), ledger, directory) &&

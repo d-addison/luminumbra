@@ -165,27 +165,23 @@ def listed(root: Path) -> tuple[list[str], list[str], set[str]]:
     output = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root)
-    files, errors, unreadable = [], [], set()
+    files, errors = [], []
+    unreadable: set[str] = set()
     for relative in sorted({os.fsdecode(raw) for raw in output.split(b"\0") if raw}):
         if "/" in relative and relative.split("/", 1)[0] not in ROOTS:
             continue
-        path = None
+        path = root / relative
         try:
             path = contained_path(root, relative)
-            if path.is_file():
+            # Path.is_file() suppresses some stat failures (all on Python 3.14).
+            if stat.S_ISREG(path.stat().st_mode):
                 files.append(relative)
         except OutsideRepositoryError as error:
             errors.append(str(error))
         except OSError as error:
             # The allowlist itself is read, and any failure reported, by load_allowlist.
-            if error.errno in IGNORED_ERRNOS or relative == ALLOWLIST:
+            if relative == ALLOWLIST or ignored_path_error(path, error):
                 continue
-            try:
-                # Windows refuses to stat a directory with PermissionError; still not a file.
-                if path is not None and path.is_dir():
-                    continue
-            except OSError:
-                pass
             errors.append(str(ReadFailureError(relative, error)))
             unreadable.add(relative)
         except RuntimeError:
@@ -224,13 +220,27 @@ def is_symlink_loop(path: Path) -> bool:
     return False
 
 
+def ignored_path_error(path: Path, error: OSError) -> bool:
+    """Classify a failed lookup/open without letting a failed probe hide its error."""
+    if error.errno in IGNORED_ERRNOS:
+        return True
+    if error.errno == errno.EINVAL and is_symlink_loop(path):
+        return True
+    # Windows refuses to open a directory with PermissionError. This metadata
+    # probe only classifies the failed operation; it never authorizes a read.
+    try:
+        return path.is_dir()
+    except (OSError, RuntimeError):
+        return False
+
+
 def read_text(root: Path, relative: str) -> str | None:
     """Return the file's text, or None for content that is ignored on purpose.
 
     Raises ReadFailureError when the file exists but the operating system refused or
     failed the read, and OutsideRepositoryError when the path leaves the checkout.
     """
-    path = None
+    path = root / relative
     try:
         path = contained_path(root, relative)
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
@@ -245,10 +255,7 @@ def read_text(root: Path, relative: str) -> str | None:
     except RuntimeError:
         return None  # symlink loops on Python versions that raise instead of resolving
     except OSError as error:
-        if error.errno == errno.EINVAL and is_symlink_loop(root / relative):
-            return None
-        # Windows refuses to open a directory with PermissionError; that is still not a file.
-        if error.errno in IGNORED_ERRNOS or (path is not None and path.is_dir()):
+        if ignored_path_error(path, error):
             return None
         raise ReadFailureError(relative, error) from error
     if len(data) > MAX_INPUT or b"\0" in data:

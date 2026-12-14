@@ -28,6 +28,9 @@ import qualification_matrix as matrix_lib
 import run_qualification as rq
 import validate_render_capture as capture_checker
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 MATRIX_PATH = planner.DEFAULT_MATRIX
 FIXTURE_PATH = Path(__file__).resolve().parent / 'fixtures' / 'adapter-mismatch.v3.json'
 RENDERER = 'NVIDIA GeForce RTX 5070 Ti'
@@ -69,7 +72,17 @@ if mode == 'copyfixture':
     artifact.write_bytes(Path(os.environ['FAKE_CLIENT_FIXTURE']).read_bytes())
     sys.exit(0)
 width, height = (int(part) for part in value('--capture-size').split('x'))
+overlay = (Path(os.environ['APPDATA']) / 'Luminumbra' if os.name == 'nt'
+           else Path(os.environ['XDG_CONFIG_HOME']) / 'luminumbra') / 'settings.json'
+settings = json.loads(overlay.read_text(encoding='utf-8'))
+assert settings['settings_schema_version'] == 2
+graphics = settings['user']['graphics']
+scale = 1.0 if value('--perf-profile') == 'quality' else 0.67
+resolved = dict(base_preset=graphics['base_preset'], preset_revision=graphics['preset_revision'],
+                saved_overrides=graphics['overrides'], session_overrides={'render_scale': scale})
 payload = {'schema': 'luminumbra.render_benchmark.v3',
+           'settings': dict(graphics_preset=graphics['base_preset'], graphics_preset_status='named',
+                            effective_render={'graphics': resolved}),
            'profile': {'name': value('--perf-profile')},
            'width': width, 'height': height,
            'warmup_frames': int(value('--render-benchmark-warmup')),
@@ -80,7 +93,8 @@ payload = {'schema': 'luminumbra.render_benchmark.v3',
 if value('--render-benchmark-frames') is not None:
     payload['frames'] = int(value('--render-benchmark-frames'))
 if mode != 'nop99':
-    payload['distribution'] = {'frame_wall_ms': {'p50': 8.0, 'p99': 12.0,
+    p99 = 17.0 if os.environ.get('FAKE_CHECKER_EXIT') == '4' else 12.0
+    payload['distribution'] = {'frame_wall_ms': {'p50': 8.0, 'p99': p99,
                                                  'sample_count': 240,
                                                  'unavailable_count': 0}}
 if mode == 'wrongprofile':
@@ -121,6 +135,8 @@ path = Path(argv[argv.index('--verdict-out') + 1])
 data = json.loads(Path(argv[0]).read_text(encoding='utf-8'))
 frames = data.get('frames')
 p99 = data.get('distribution', {}).get('frame_wall_ms', {}).get('p99', 0.0)
+preset = argv[argv.index('--graphics-preset') + 1]
+fps, limit = (60, 16.67) if preset == 'low' else (120, 8.33)
 document = {
     'schema': 'luminumbra.render_verdict.v1',
     'workload_kind': 'fixed_view' if frames is not None else 'traversal',
@@ -129,8 +145,11 @@ document = {
     'frames': frames,
     'floor': {'limit_ms': 16.67, 'p99_ms': p99,
               'verdict': 'pass' if p99 <= 16.67 else 'fail'},
-    'target': {'target_ms': 8.33},
+    'target': dict(graphics_preset=preset, target_fps=fps, limit_ms=limit,
+                   p50_ms=8.0, p50_met=True, p99_ms=p99, p99_met=p99 <= limit),
 }
+if tamper == 'target':
+    document['target']['p99_met'] = not document['target']['p99_met']
 if code != 0 or mode == 'disagree':
     document['floor']['verdict'] = 'fail'
 if tamper == 'profile':
@@ -211,7 +230,7 @@ def passing_results(matrix, renderer=RENDERER):
         if cell['kind'] == 'traversal':
             script = cell['script'] or placeholder_script(cell['workload'])
         results.append({
-            'id': cell['id'], 'workload': cell['workload'], 'kind': cell['kind'],
+            **matrix_lib.cell_metadata(cell),
             'warmup_frames': cell['warmup_frames'], 'measured_frames': cell['measured_frames'],
             'script': script, 'state': 'pass', 'reason': None, 'adapter': adapter(renderer),
             'artifact': f"cells/{cell['id']}.json", 'verdict': verdict(), 'checker_canonical': True,
@@ -467,7 +486,7 @@ class FixtureReuseTests(unittest.TestCase):
             result = rq.subprocess.run(
                 [sys.executable, str(second.fake_client)], cwd=second.tmp,
                 env={'FAKE_CLIENT_MODE': 'exit3'}, stdout=io.BytesIO(),
-                stderr=subprocess.STDOUT, timeout=10, check=False)
+                stderr=subprocess.STDOUT, timeout=HANG_GUARD_SECONDS, check=False)
         self.assertEqual(result.returncode, 3)
         spawn.assert_not_called()
         original = second.matrix_path.read_bytes()
@@ -476,6 +495,22 @@ class FixtureReuseTests(unittest.TestCase):
 
 
 class DryRunTests(RunnerTestBase):
+    def test_preset_dry_run_binds_refresh_and_leaves_settings_untouched(self):
+        with mock.patch.object(rq.runner, 'run_process') as launch:
+            code, _, err = self.run_main(self.argv(
+                '--dry-run', '--preset', 'low', '--declare-refresh', '3440x1440=144'))
+        self.assertEqual(code, 0, err)
+        launch.assert_not_called()
+        self.assertFalse((self.out / 'settings').exists())
+        plan = rq.read_json_object(self.out / planner.PLAN_NAME)
+        settings = self.out / 'settings'
+        self.assertEqual(plan['settings_environment'], rq.isolated_environment(self.out, {}))
+        folder = 'Luminumbra' if os.name == 'nt' else 'luminumbra'
+        self.assertEqual(Path(plan['settings_overlay_path']), settings / folder / 'settings.json')
+        for cell in plan['cells']:
+            self.assertEqual(cell['graphics_preset'], 'low')
+            self.assertEqual(cell['refresh_hz'], 144 if cell['display'] == '3440x1440' else 143)
+
     def test_dry_run_writes_plan_and_launches_nothing(self):
         code, out, _ = self.run_main(self.argv('--dry-run'))
         self.assertEqual(code, 0)
@@ -968,6 +1003,30 @@ class ProcessFailureTests(RunnerTestBase):
 
 
 class CaptureBindingTests(RunnerTestBase):
+    def test_preset_capture_must_match_named_revision_and_only_profile_override(self):
+        cell = next(cell for cell in matrix_lib.cells(matrix_lib.load_matrix(MATRIX_PATH))
+                    if cell['id'] == SURFACE_CELL)
+        graphics = dict(base_preset='high', preset_revision=4, saved_overrides={},
+                        session_overrides={'render_scale': 1.0})
+        data = dict(width=3840, height=1600, warmup_frames=400, profile={'name': 'quality'},
+                    settings=dict(graphics_preset='high', graphics_preset_status='named',
+                                  effective_render={'graphics': graphics}))
+        self.assertIsNone(rq.binding_mismatch(cell, data))
+        for change in (lambda d: d.pop('settings'),
+                       lambda d: d['settings'].update(graphics_preset_status='detected'),
+                       lambda d: d['settings'].update(graphics_preset='ultra'),
+                       lambda d: d['settings']['effective_render']['graphics'].update(base_preset='low'),
+                       lambda d: d['settings']['effective_render']['graphics'].update(preset_revision=3),
+                       lambda d: d['settings']['effective_render']['graphics'].update(
+                           saved_overrides={'render_scale': 1.0}),
+                       lambda d: d['settings']['effective_render']['graphics'].update(
+                           session_overrides={'render_scale': 0.67}),
+                       lambda d: d['settings']['effective_render']['graphics'].update(
+                           session_overrides={'render_scale': True})):
+            changed = copy.deepcopy(data)
+            change(changed)
+            self.assertEqual(rq.binding_mismatch(cell, changed), 'graphics_preset')
+
     def test_wrong_profile_is_refused(self):
         self.run_main(self.argv('--only', SURFACE_CELL),
                       env={'FAKE_CLIENT_MODE': 'wrongprofile'})
@@ -1164,6 +1223,21 @@ class ArtifactHandlingTests(RunnerTestBase):
 
 
 class VerdictReconciliationTests(RunnerTestBase):
+    def test_target_must_match_selected_preset_and_measured_p99(self):
+        for code in ('0', '4'):
+            with self.subTest(code=code):
+                self.assert_invalid({'FAKE_CHECKER_TAMPER': 'target', 'FAKE_CHECKER_EXIT': code},
+                                    'verdict-does-not-match-capture: target')
+
+    def test_preset_targets_are_inclusive_for_both_profiles(self):
+        for profile in ('quality', 'performance'):
+            for preset, fps, limit in (('high', 120, 8.33), ('ultra', 120, 8.33), ('low', 60, 16.67)):
+                with self.subTest(profile=profile, preset=preset):
+                    for p99 in (limit, limit + 0.01):
+                        target = rq.render_budget.target_block(profile, 7.0, p99, preset)
+                        self.assertEqual((target['target_fps'], target['limit_ms']), (fps, limit))
+                        self.assertIs(target['p99_met'], p99 == limit)
+
     def assert_invalid(self, env, reason, cell_id=SURFACE_CELL):
         code, _, _ = self.run_main(self.argv('--only', cell_id), env=env)
         self.assertEqual(code, 1)
@@ -1275,13 +1349,32 @@ class CheckCommandTests(unittest.TestCase):
 
 
 class SettingsResetTests(RunnerTestBase):
+    def test_runner_applies_each_preset_without_changing_profile_or_world(self):
+        for preset, fps in (('ultra', 120), ('low', 60), ('high', 120)):
+            with self.subTest(preset=preset):
+                cell_id = 'surface-flight.performance.3440x1440'
+                code, _, err = self.run_main(self.argv('--only', cell_id, '--preset', preset,
+                                                       '--declare-refresh', '3440x1440=144'))
+                self.assertEqual(code, 0, err)
+                result = self.cell_of(self.load_qualification(), cell_id)
+                self.assertEqual((result['graphics_preset'], result['profile'], result['display'],
+                                  result['refresh_hz'], result['target_fps']),
+                                 (preset, 'performance', '3440x1440', 144, fps))
+                self.assertEqual(result['verdict']['target']['p99_met'], preset == 'low')
+                data = rq.read_json_object(self.out / result['artifact'])
+                self.assertEqual(data['settings']['graphics_preset'], preset)
+                self.assertEqual(result['traversal']['sha256'],
+                                 rq.BOUND_TRAVERSAL_SHA256['surface-flight'])
+
     def test_overlay_from_earlier_run_is_removed(self):
         overlay = self.out / 'settings' / 'overlay.cfg'
         overlay.parent.mkdir(parents=True)
         overlay.write_text('stale', encoding='utf-8')
         self.assertEqual(self.run_main(self.argv('--only', SURFACE_CELL))[0], 0)
         self.assertFalse(overlay.exists())
-        self.assertEqual(list((self.out / 'settings').iterdir()), [])
+        overlays = list((self.out / 'settings').rglob('settings.json'))
+        self.assertEqual(len(overlays), 1)
+        self.assertEqual(rq.read_json_object(overlays[0]), matrix_lib.settings_overlay('high'))
 
 
 class DirectoryLockTests(RunnerTestBase):
@@ -2113,6 +2206,10 @@ class RealCheckerTests(RunnerTestBase):
         The fixture is synthetic and is never native performance evidence.
         """
         data = json.loads(FIXTURE_PATH.read_text(encoding='utf-8'))
+        data['settings'].update(graphics_preset='high', graphics_preset_status='named')
+        data['settings']['effective_render']['graphics'] = dict(
+            base_preset='high', preset_revision=4, saved_overrides={},
+            session_overrides={'render_scale': 1.0})
         data['adapter']['renderer'] = RENDERER
         display = next(item for item in matrix['displays'] if item['id'] == '3840x1600')
         data.update(width=display['width'], height=display['height'],
@@ -2159,7 +2256,11 @@ class RealCheckerTests(RunnerTestBase):
         cell = self.cell_of(document, cell_id)
         self.assertEqual(cell['state'], 'pass')
         self.assertTrue(cell['checker_canonical'])
-        expected = rq.render_budget.evaluate(json.loads(fixture.read_text(encoding='utf-8')))
+        capture = json.loads(fixture.read_text(encoding='utf-8'))
+        self.assertEqual(cell['distribution'], capture['distribution'])
+        self.assertEqual(cell['verdict']['frames'], len(capture['frame_samples']))
+        expected = rq.render_budget.evaluate(capture, graphics_preset='high')
+        self.assertFalse(expected['target']['p99_met'])
         self.assertEqual(cell['verdict'], expected)
         self.assertEqual(rq.read_json_object(self.out / 'cells' / f'{cell_id}.verdict.json'),
                          expected)
@@ -2180,6 +2281,7 @@ class RealCheckerTests(RunnerTestBase):
 
     def test_real_checker_refuses_bound_adapter_mismatch_fixture(self):
         data = json.loads(FIXTURE_PATH.read_text(encoding='utf-8'))
+        data['settings'] = rq.read_json_object(self.positive_fixture)['settings']
         data.update(width=3840, height=1600, warmup_frames=400)
         bound = self.tmp / 'bound-fixture.json'
         bound.write_text(json.dumps(data), encoding='utf-8')
@@ -2618,6 +2720,18 @@ class BuildManifestTests(RealCheckerTests):
 
 
 class AggregateTests(unittest.TestCase):
+    def test_combining_preset_runs_never_qualifies(self):
+        with placeholder_bindings():
+            results = self.baseline()
+            results[0].update(graphics_preset='low', target_fps=60, target_ms=16.67)
+            self.assertFalse(self.aggregate(results)['render_floor_qualified'])
+
+    def test_inconsistent_preset_target_never_qualifies(self):
+        with placeholder_bindings():
+            results = self.baseline()
+            results[0]['target_ms'] = 16.67
+            self.assertFalse(self.aggregate(results)['render_floor_qualified'])
+
     def test_unconfirmed_pose_cannot_qualify_even_with_passing_results(self):
         with placeholder_bindings():
             baseline = self.baseline()

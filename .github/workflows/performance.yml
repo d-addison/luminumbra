@@ -337,10 +337,21 @@ jobs:
         with:
           ref: ${{ steps.comparison-base.outputs.sha }}
           path: base
+      # The dependency helper is CI infrastructure, so it comes from the
+      # revision this workflow runs at. A candidate branch older than the
+      # helper must still install the same packages as its base.
+      - name: Check out dependency helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: ci-tools
+          sparse-checkout: tools/ci/apt_install.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Install build dependencies
         timeout-minutes: 25
         run: |
-          head/tools/ci/apt_install.sh \
+          ci-tools/tools/ci/apt_install.sh \
             build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
             libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
             ninja-build pkg-config python3-numpy python3-pil wayland-protocols xorg-dev

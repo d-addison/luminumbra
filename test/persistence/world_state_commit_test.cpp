@@ -75,7 +75,8 @@ protected:
         ASSERT_TRUE(fields.activate_region({0, 0}, 1234, 0));
         auto ledger = session.GetActiveRegionLedger();
         ledger.mark_edited({0, 0}, session.GetWorldClock());
-        nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion}};
+        nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
+                                   {"terrainGenerationRevision", 1}};
         session.GetWorldClock().write_metadata(metadata);
         {
             WorldSaveService::SaveFactsScope facts(input);

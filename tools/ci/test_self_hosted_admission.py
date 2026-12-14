@@ -346,7 +346,11 @@ class AdmissionTests(unittest.TestCase):
             original_stat = os.fstat
 
             def host_stat(descriptor):
+                # Present the real interpreter path as a protected root install.
+                # Tool caches (such as a setup-python floor) are job-owned and may be
+                # group-writable; the ownership and mode refusals have their own tests.
                 fields = list(original_stat(descriptor))
+                fields[0] = int(fields[0]) & ~0o6022
                 fields[4] = 0
                 return os.stat_result(fields)
 

@@ -182,12 +182,13 @@ def _vector_close(left, right, tolerance):
     return len(left) == len(right) and all(_close(a, b, tolerance) for a, b in zip(left, right))
 
 
-def _probes_close(left, right, tolerances):
+def _probes_close(left, right, tolerances, exact):
     if len(left) != len(right):
         return False
     for probe, other in zip(left, right):
         weather, other_weather = probe["weather"], other["weather"]
-        if (probe["position"] != other["position"] or
+        if (not _vector_close(probe["position"], other["position"],
+                              0 if exact else tolerances["position"]) or
                 not _vector_close(probe["wind"], other["wind"], tolerances["wind"]) or
                 weather["category"] != other_weather["category"] or
                 not _vector_close(weather["wind"], other_weather["wind"], tolerances["wind"]) or
@@ -198,7 +199,14 @@ def _probes_close(left, right, tolerances):
     return True
 
 
-def _storm_close(left, right, tolerances):
+def _float_close(left, right, tolerance, exact):
+    consistent = all(struct.unpack("<f", struct.pack("<I", item["bits"]))[0] ==
+                     item["value"] for item in (left, right))
+    return (consistent and (not exact or left["bits"] == right["bits"]) and
+            _close(left["value"], right["value"], tolerance))
+
+
+def _storm_close(left, right, tolerances, exact):
     for key in STORM_KEYS:
         if key not in FLOAT_FIELDS:
             if left[key] != right[key]:
@@ -206,16 +214,27 @@ def _storm_close(left, right, tolerances):
         else:
             tolerance = tolerances["intensity" if key == "intensity" else
                                    "velocity" if key.startswith("velocity") else "position"]
-            consistent = all(struct.unpack("<f", struct.pack("<I", item[key]["bits"]))[0] ==
-                             item[key]["value"] for item in (left, right))
-            if (not consistent or left[key]["bits"] != right[key]["bits"] or
-                    not _close(left[key]["value"], right[key]["value"], tolerance)):
+            if not _float_close(left[key], right[key], tolerance, exact):
                 return False
     return True
 
 
-def compare_snapshots(expected, actual, tolerances):
-    """Same-tick checks, with names matching CompareStormReloadSnapshots."""
+def _strikes_close(left, right, tolerances, exact):
+    if len(left) != len(right):
+        return False
+    for strike, other in zip(left, right):
+        for key in STRIKE_KEYS:
+            if key in ("world_x", "world_z", "magnitude"):
+                tolerance = tolerances["intensity" if key == "magnitude" else "position"]
+                if not _float_close(strike[key], other[key], tolerance, exact):
+                    return False
+            elif strike[key] != other[key]:
+                return False
+    return True
+
+
+def compare_snapshots(expected, actual, tolerances, *, exact=True):
+    """Keep stored bits/probe positions exact at load; tolerate continuation drift."""
     failures = []
     def check(matches, name):
         if not matches:
@@ -233,16 +252,16 @@ def compare_snapshots(expected, actual, tolerances):
             age_reset = other["active_age"] < storm["active_age"]
             reseeded |= identity_changed
             reset |= age_reset
-            changed |= not identity_changed and not age_reset and not _storm_close(storm, other, tolerances)
+            changed |= not identity_changed and not age_reset and not _storm_close(storm, other, tolerances, exact)
         check(not reseeded, "storm_reseeded")
         check(not reset, "storm_reset")
         check(not changed, "storm_state_changed")
-    check(expected["strikes"] == actual["strikes"], "strike_changed")
+    check(_strikes_close(expected["strikes"], actual["strikes"], tolerances, exact), "strike_changed")
     check(all(expected[k] == actual[k] for k in ("page_count", "fields_digest", "owner_digests")),
           "page_digest_changed")
     for key in sorted(SUBHASH_KEYS):
         check(expected["subhashes"][key] == actual["subhashes"][key], "subhash_changed:" + key)
-    check(_probes_close(expected["probes"], actual["probes"], tolerances), "probe_changed")
+    check(_probes_close(expected["probes"], actual["probes"], tolerances, exact), "probe_changed")
     return failures
 
 
@@ -293,7 +312,7 @@ def validate(save_artifact, load_artifact, tolerances=None) -> list[str]:
     reload_failures = compare_snapshots(saved, loaded, bounds)
     failures.extend(reload_failures)
     ticks = save_artifact["resume_ticks"]
-    if (compare_snapshots(control, resumed, bounds) or
+    if (compare_snapshots(control, resumed, bounds, exact=False) or
             not _resumed(saved, control, ticks, bounds) or
             (not reload_failures and not _resumed(loaded, resumed, ticks, bounds))):
         failures.append("resume_diverged")
