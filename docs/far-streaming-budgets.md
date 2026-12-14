@@ -26,7 +26,7 @@ The v2 matrix requires a boolean `content_identity_placeholder` for every
 world. A verified terrain hash can be any canonical unsigned 64-bit decimal
 string, including `"0"` or `"1"`. A placeholder requires a `blocked_by` reason.
 All four worlds have verified native identities and pinned scripts. See
-[fixture provenance](../tools/perf/fixtures/far-worlds.md) for the seed,
+the fixture provenance in `tools/perf/fixtures/far-worlds.md` for the seed,
 camera checks and edit recipe. Both edited workloads apply all 28 live edits
 and require current all-tier coverage after the last edit. The settled run
 keeps the scripted setup in the cold/settling phase and measures the final
@@ -98,7 +98,7 @@ with portable containment checks. Source captures, retained copies and receipts
 are hashed from the bytes read for that inspection. Script clients are usable as
 synthetic controls but cannot provide native build evidence.
 
-## Proposing and enforcing limits
+## Proposing and enforcing limits {#proposing-and-enforcing-limits}
 
 Both offline modes replay every retained source, check the capture command
 and compare the recalculated summaries to the index. Use `--index` to select
