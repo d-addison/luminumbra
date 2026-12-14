@@ -494,6 +494,10 @@ void StepChunkWaterFixed(Chunk& c,
     // At the Medium default these are the exact historical integers -> byte-identical.
     const std::int32_t min_flow_mm = MinFlowForResolution(res);
     auto compute_edge = [&](std::size_t i, std::size_t j, std::size_t eidx) {
+        // Two dry cells at rest have no donor. Any tentative slope flow
+        // would clamp back to zero before transfer.
+        if ((depth[i] | depth[j] | flux[eidx]) == 0)
+            return;
         const std::int64_t dSurf = surf[i] - surf[j];
         const auto k_accel = KAccelForEdge(res, surf[i], bed[i], surf[j], bed[j]);
         std::int64_t q =
@@ -1399,6 +1403,26 @@ void WaterSystem::inject_water_sources(entt::registry& registry, bool determinis
     }
 }
 
+bool WaterSystem::HasPerpetualBootRiver(const entt::registry& registry) const {
+    if (!m_boot_settle_mode || m_boot_paused || m_regional_scheduling || !m_active_chunks ||
+        m_finite_hydrology || m_rain_mm_per_tick > 0 || m_evap_mm_per_tick > 0 ||
+        (m_weather_rain && m_weather_rain_scale_mm > 0) ||
+        !registry.view<const Components::FlowingWaterSourceComponent>().empty())
+        return false;
+
+    // The uncapped init pass has built the fixed-point source masks. A preset
+    // can enable rivers without a single channel in the resident footprint.
+    for (const auto& [id, chunk] : *m_active_chunks) {
+        (void)id;
+        if (chunk && chunk->has_water_sim.load(std::memory_order_acquire) &&
+            std::any_of(chunk->water_src_mm.begin(),
+                        chunk->water_src_mm.end(),
+                        [](std::int32_t rate) { return rate > 0; }))
+            return true;
+    }
+    return false;
+}
+
 bool WaterSystem::TryContinueSleepingBootPasses(
     entt::registry& registry,
     const std::unordered_map<ChunkID, std::shared_ptr<Chunk>>& chunks,
@@ -1482,6 +1506,41 @@ bool WaterSystem::TryContinueSleepingBootPasses(
 
 namespace {
 
+WaterKernels::Result StepLegacyInterior(Chunk& chunk,
+                                        SHIELD_WorldSystem& shield,
+                                        const WaterKernels::InteriorInputs& inputs,
+                                        bool boot_settle) {
+    // Dry land stays in the boot window until its sleep counter matures.
+    // Every tentative outflow there clamps to zero. Require a complete cached
+    // spring mask and no momentum so the full step still handles first use,
+    // repairs and dirty marks. Seams can deliver water later in this pass.
+    const auto zero = [](std::int32_t value) {
+        return value == 0;
+    };
+    const auto& depth = chunk.water_depth_mm;
+    const auto& flux = chunk.water_edge_flux;
+    const auto& springs = chunk.water_src_mm;
+    const auto& bed = chunk.water_bed_mm;
+    if (boot_settle && !inputs.finite_hydrology && !inputs.weather_rain && inputs.rain_mm == 0 &&
+        HasCompleteIntegerWaterGrid(chunk, GetWaterResolution(chunk)) &&
+        springs.size() == depth.size() && flux.size() == 2 * depth.size() &&
+        std::all_of(depth.begin(), depth.end(), zero) &&
+        std::all_of(springs.begin(), springs.end(), zero) &&
+        std::all_of(flux.begin(), flux.end(), zero) &&
+        std::all_of(bed.begin(), bed.end(), [](std::int32_t mm) { return mm >= 0; })) {
+        if (chunk.water_level_data.size() == bed.size()) {
+            std::transform(
+                bed.begin(), bed.end(), chunk.water_level_data.begin(), [](std::int32_t mm) {
+                    return static_cast<float>(mm) / static_cast<float>(MM_PER_M);
+                });
+        }
+        chunk.max_water_delta_last_tick = 0.0f;
+        return {.applied = true, .cells_visited = depth.size()};
+    }
+    return WaterKernels::StepInterior(
+        chunk, shield, inputs, WaterKernels::OverflowPolicy::Saturate);
+}
+
 // Interior kernels of one update() window, spread over the job system. Each kernel reads and
 // writes only its own chunk (plus thread-local scratch), so chunks are independent. Everything
 // shared and order-sensitive (dirty-mark queues, mesh invalidations, mass totals) stays in
@@ -1497,6 +1556,7 @@ struct ParallelInteriorStep {
     std::vector<std::uint8_t> marks;
     SHIELD_WorldSystem* shield = nullptr;
     WaterKernels::InteriorInputs inputs;
+    bool boot_settle = false;
     std::atomic<std::size_t> next{0};
     std::atomic<int> in_flight{0};
     std::atomic<bool> closed{false};
@@ -1526,8 +1586,7 @@ struct ParallelInteriorStep {
                 return;
             try {
                 MarkScope scope;
-                results[i] = WaterKernels::StepInterior(
-                    *chunks[i], *shield, inputs, WaterKernels::OverflowPolicy::Saturate);
+                results[i] = StepLegacyInterior(*chunks[i], *shield, inputs, boot_settle);
                 marks[i] = static_cast<std::uint8_t>(std::min(scope.count, 255));
             } catch (...) {
                 fail(std::current_exception());
@@ -1915,6 +1974,7 @@ void WaterSystem::update(entt::registry& registry,
             parallel->marks.assign(chunks_to_sim.size(), 0);
             parallel->shield = m_shield_system;
             parallel->inputs = interior_inputs;
+            parallel->boot_settle = m_boot_settle_mode;
             const std::size_t job_count =
                 std::min(workers,
                          (chunks_to_sim.size() + kParallelInteriorChunksPerJob - 1) /
@@ -1944,8 +2004,8 @@ void WaterSystem::update(entt::registry& registry,
             for (int mark = 0; mark < parallel->marks[window_index]; ++mark)
                 MarkRuntimeWaterMutation(*chunk);
         } else {
-            result = WaterKernels::StepInterior(
-                *chunk, *m_shield_system, interior_inputs, WaterKernels::OverflowPolicy::Saturate);
+            result =
+                StepLegacyInterior(*chunk, *m_shield_system, interior_inputs, m_boot_settle_mode);
         }
         ++window_index;
         src_mm += result.source_mm;

@@ -136,25 +136,33 @@ jobs:
                   if gh api --include --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/main?per_page=100" > "${RUNNER_TEMP}/release-rules.json" &&
                      gh api "repos/${GITHUB_REPOSITORY}/branches/main" > "${RUNNER_TEMP}/release-branch.json" &&
                      gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/statuses?per_page=100" > "${RUNNER_TEMP}/release-statuses.json" &&
-                     gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/check-runs?filter=all&per_page=100" |
-                       python3 -I -B tools/release/validate_release_gates.py \
+                     gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/check-runs?filter=all&per_page=100" > "${RUNNER_TEMP}/release-checks.json"; then
+                    if python3 -I -B tools/release/validate_release_gates.py \
+                         --checks "${RUNNER_TEMP}/release-checks.json" \
                          --repo-root "$tree" \
                          --repository "$GITHUB_REPOSITORY" \
                          --repository-id "$RELEASE_REPOSITORY_ID" \
-                         --version "$candidate" --tag-commit "$head" \
+                         --version "$candidate" --tag-commit "$head" --waiting-exit-code 3 \
                          --verdicts "$tree/docs/release-gates/verdicts/v${candidate}" \
                          --rules "${RUNNER_TEMP}/release-rules.json" \
                          --branch "${RUNNER_TEMP}/release-branch.json" \
                          --statuses "${RUNNER_TEMP}/release-statuses.json" > "${RUNNER_TEMP}/release-gates-$branch.log" 2>&1; then
-                    release_gate=pass
-                    # Native evidence labels the same validator run (it validates the
-                    # verdicts): it can pass only when that run succeeded and the record and
-                    # verdict files exist. A failed run leaves native_gate=fail.
-                    if git cat-file -e "$head:docs/release-gates/v${candidate}.json" &&
-                       git ls-tree --name-only "$head" "docs/release-gates/verdicts/v${candidate}/" | grep -q .; then
-                      native_gate=pass
+                      release_gate=pass
+                      # Native evidence labels the same validator run (it validates the
+                      # verdicts): it can pass only when that run succeeded and the record and
+                      # verdict files exist. A failed run leaves native_gate=fail.
+                      if git cat-file -e "$head:docs/release-gates/v${candidate}.json" &&
+                         git ls-tree --name-only "$head" "docs/release-gates/verdicts/v${candidate}/" | grep -q .; then
+                        native_gate=pass
+                      fi
+                    else
+                      gate_status=$?
+                      if test "$gate_status" = 3; then release_gate=waiting; fi
                     fi
+                  else
+                    echo "Could not capture required CI inputs for $head."
                   fi
+                  tail -n 30 "${RUNNER_TEMP}/release-gates-$branch.log" 2>/dev/null || true
                   cat "${RUNNER_TEMP}/release-gates-$branch.log" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
                 fi
               else
@@ -198,9 +206,10 @@ jobs:
             python3 -I -B tools/release/release_cut.py decide --branch "$branch" --head "$head" \
               --version-file version.txt --milestones milestones.json --gates gates.json --tags tags.txt \
               --main-version-file main-version.txt --branches branches.txt --open-prs open-prs.json \
-              --devel-version-file devel-version.txt \
+              --devel-version-file devel-version.txt --promotion-repo-root "$GITHUB_WORKSPACE" \
               --releases releases.json --resumable-branches resumable.txt --devel-in-main "$devel_in_main" > decision.json
             action=$(jq -r '.action' decision.json)
+            echo "$branch: action=$action reason=$(jq -r '.reason' decision.json)"
             # Consider a ready devel action before retrying an unpublished main cut.
             # One deferred decision bounds the priority: persistent build failures
             # cannot keep every later devel promotion behind RESUME-CUT forever.

@@ -1186,6 +1186,8 @@ TEST(TwilightScene, MoonlitSurfaceHasNavigableLumaAndMoonlessFloor) {
     EXPECT_LE(SceneLuminance(full), 0.06f);
     EXPECT_GE(DisplayGreySurfaceLuma(full), 35.0f);
     EXPECT_LE(DisplayGreySurfaceLuma(full), 60.0f);
+    const glm::vec3 dayCard = ExposedGreySurface(24.0f, 0.0f, -1.0f) * 0.4f;
+    EXPECT_LE(DisplayGreySurfaceLuma(full), 0.5f * DisplayGreySurfaceLuma(dayCard));
     EXPECT_GE(SceneLuminance(moonless), 0.002f);
     EXPECT_GE(DisplayGreySurfaceLuma(moonless), 6.0f);
     EXPECT_LT(SceneLuminance(moonless), SceneLuminance(full));
@@ -1193,7 +1195,13 @@ TEST(TwilightScene, MoonlitSurfaceHasNavigableLumaAndMoonlessFloor) {
     // The shipped full-moon cast-shadow floor is 0.25. A 12% receiver must
     // remain navigable there as well as under the unobstructed lunar key.
     const glm::vec3 shaded = ExposedGreySurface(-30.0f, 1.0f, 1.0f, 0.25f) * 0.4f;
-    EXPECT_GE(DisplayGreySurfaceLuma(shaded), 44.0f);
+    // Half the daylight response is 45.6. A shadow floor of 44 on this card
+    // would leave less than 4% contrast. Require a 5-15% drop, keep the soil
+    // floor and check 44 on a shaded 18% grey card.
+    EXPECT_GE(DisplayGreySurfaceLuma(shaded), 35.0f);
+    EXPECT_GE(DisplayGreySurfaceLuma(shaded), 0.85f * DisplayGreySurfaceLuma(full));
+    EXPECT_LE(DisplayGreySurfaceLuma(shaded), 0.95f * DisplayGreySurfaceLuma(full));
+    EXPECT_GE(DisplayGreySurfaceLuma(shaded * 1.5f), 44.0f);
     EXPECT_LT(SceneLuminance(shaded), SceneLuminance(full));
 }
 
@@ -1207,7 +1215,7 @@ TEST(TwilightScene, MoonlitDarkSoilStaysReadableThroughAstronomicalTwilight) {
                 SCOPED_TRACE(::testing::Message() << sun << ' ' << phase << ' ' << moonUp);
                 const auto soil = ExposedGreySurface(sun, phase, moonUp, 0.25f) * 0.4f;
                 EXPECT_GE(DisplayGreySurfaceLuma(soil), 35.0f);
-                EXPECT_LE(DisplayGreySurfaceLuma(soil), 60.0f);
+                EXPECT_LE(DisplayGreySurfaceLuma(soil), 40.0f);
             }
         }
     }
@@ -1359,11 +1367,11 @@ TEST(ExposureModel, AutomaticNightAdaptationCannotRestoreDaylight) {
     }
 }
 
-TEST(ExposureModel, SkyAdaptationFollowsTwilightAndLeavesAstronomicalNightUnchanged) {
+TEST(ExposureModel, UniformSkyGainFollowsTwilightAndLeavesTheNightHorizonUnchanged) {
     namespace R = Luminumbra::Rendering;
     EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(0.0f), 1.0f);
     EXPECT_FLOAT_EQ(R::NightSkyRadianceGain(1.0f), 3.0f);
-    // Issue #2199: below -18 degrees the dome keeps its floor whatever the moon does; a
+    // Issue #2199: below -18 degrees the horizon keeps its floor whatever the moon does. A
     // moon-driven gain opened a seam between the horizon sky and distant moonlit land.
     for (const float degrees : {-18.5f, -19.2f, -40.0f, -59.1f, -90.0f}) {
         EXPECT_FLOAT_EQ(
@@ -1380,7 +1388,7 @@ TEST(ExposureModel, SkyAdaptationFollowsTwilightAndLeavesAstronomicalNightUnchan
         EXPECT_LE(gain, 3.0f);
         previous = gain;
     }
-    // Absolute starlight is unchanged by the increased full-moon ambient gain.
+    // Absolute starlight is independent of the full-moon ambient gain.
     const auto moonless = R::NightAmbientColor(0.0f, 1.0f);
     const auto original = glm::vec3(0.008f, 0.010f, 0.015f) * (3.0f * glm::pi<float>() * 0.12f);
     EXPECT_NEAR(moonless.r, original.r, 1e-8f);

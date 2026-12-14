@@ -3458,7 +3458,8 @@ class _GitFixture:
                            GIT_COMMITTER_DATE="2000-01-01T00:00:00+00:00")
         fixture.trees = {}
         fixture.git("init", "-q", "--template=")
-        fixture.base_files = {"shipping.txt": ("100644", b"qualified content\n")}
+        fixture.base_files = {"shipping.txt": ("100644", b"qualified content\n"),
+                              f"docs/release-notes-v{VERSION}.md": ("100644", b"Release notes\n")}
         fixture.base = fixture.commit(fixture.base_files)
         fixture.tag = fixture.candidate(record(fixture.base))
         fixture.promote(fixture.tag)
@@ -3691,6 +3692,24 @@ class SmokeRecordTests(unittest.TestCase):
 
 
 class GitTests(_GitFixture, unittest.TestCase):
+    def test_notes_at_candidate_must_be_regular_bounded_utf8_for_rc_and_final(self):
+        for version in (VERSION, VERSION + "-rc.1"):
+            path = f"docs/release-notes-v{version}.md"
+            for entry in (None, ("120000", b"shipping.txt"), ("100644", b"x" * 125001),
+                          ("100644", b"\xff"), ("100644", b" \n"), ("100644", b"Ready\n")):
+                with self.subTest(version=version, entry=None if entry is None else (entry[0], len(entry[1]))):
+                    files = dict(self.base_files)
+                    files.pop(path, None)
+                    if entry is not None:
+                        files[path] = entry
+                    commit = self.commit(files)
+                    if entry == ("100644", b"Ready\n"):
+                        gate.validate_committed_notes(self.root, version, commit)
+                    else:
+                        with self.assertRaisesRegex(gate.GateError, re.escape(path)):
+                            gate.validate_committed_notes(self.root, version, commit)
+
+
     def test_version_verdicts_may_be_committed_alongside_gate_record(self):
         directory = f"docs/release-gates/verdicts/v{VERSION}"
         files = dict(self.base_files, **{
@@ -3958,6 +3977,61 @@ class GitTests(_GitFixture, unittest.TestCase):
 
 
 class CliTests(_GitFixture, unittest.TestCase):
+    def test_waiting_exit_code_only_after_all_other_gates_pass(self):
+        rules_path = self.root / "rules.json"
+        rules_path.write_bytes(rule_stream(rules("Linux", "Windows")))
+        args = ["--repo-root", str(self.root), "--branch", str(self.branch_path),
+                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID,
+                "--version", VERSION, "--tag-commit", self.tag,
+                "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
+                "--statuses", str(self.statuses_path), "--waiting-exit-code", "3"]
+        pending = run(head_sha=self.tag, status="in_progress", conclusion=None)
+        success = run(2, "Windows", head_sha=self.tag)
+        for runs, statuses, expected in (
+                ([pending, success], [], 3),
+                ([], [], 3),
+                ([dict(pending, status="queued"), success], [], 3),
+                ([run(head_sha=self.tag), success], [status(state="pending")], 3),
+                ([pending, dict(success, conclusion="failure")], [], 1),
+                ([dict(success, conclusion="failure"), pending], [], 1),
+                ([pending, success], [status(state="error")], 1),
+                ([dict(pending, status="unknown"), success], [], 1),
+                ([run(head_sha=self.tag), success], [], 0)):
+            with self.subTest(runs=runs, statuses=statuses):
+                self.statuses_path.write_bytes(rule_stream(statuses))
+                result = self.invoke_gate(args, input=rule_stream(*pages(*runs)))
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 3:
+                    self.assertIn(f"waiting for CI on {self.tag}".encode(), result.stderr)
+                else:
+                    self.assertNotIn(b"waiting for CI", result.stderr)
+        (self.verdicts_path / "smoke.json").unlink()
+        result = self.invoke_gate(args, input=rule_stream(*pages(pending, success)))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(b"waiting for CI", result.stderr)
+
+    def test_missing_committed_release_notes_blocks_cut_preflight(self):
+        rules_path = self.root / "rules.json"
+        rules_path.write_bytes(rule_stream(rules("Linux")))
+        args = ["--repo-root", str(self.root), "--branch", str(self.branch_path),
+                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID,
+                "--version", VERSION, "--tag-commit", self.tag,
+                "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
+                "--statuses", str(self.statuses_path)]
+        original = gate.git
+        notes = f"docs/release-notes-v{VERSION}.md"
+        # An untracked checkout copy must not substitute for a committed file.
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / notes).write_text("Uncommitted notes", encoding="utf-8")
+        def missing_notes(root, *arguments):
+            if arguments[0] == "ls-tree" and arguments[-1] == notes:
+                return b""
+            return original(root, *arguments)
+        with mock.patch.object(gate, "git", side_effect=missing_notes):
+            result = self.invoke_gate(args, input=rule_stream(*pages(run(head_sha=self.tag))))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(notes.encode(), result.stderr)
+
     def test_cli_success_and_refusals_are_read_only(self):
         rules_path, checks_path = self.root / "rules.json", self.root / "checks.json"
         rules_path.write_bytes(rule_stream(rules("Linux")))
@@ -4452,7 +4526,7 @@ class WiringTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         commands = [shlex.split(line.strip()) for line in workflow.splitlines()
                     if "gh release create " in line]
-        self.assertEqual(len(commands), 2)
+        self.assertEqual(len(commands), 1)
         for command in commands:
             with self.subTest(command=command):
                 self.assertEqual(command[:3], ["gh", "release", "create"])
@@ -4460,13 +4534,15 @@ class WiringTests(unittest.TestCase):
                 self.assertIn("--verify-tag", command)
                 self.assertNotIn("--draft=false", command)
         self.assertIn("--notes-file", commands[0])
-        self.assertIn("--generate-notes", commands[1])
+        self.assertNotIn("--generate-notes", commands[0])
+        self.assertLess(workflow.index('release_notes.py "$notes"'), workflow.index("gh release create "))
         self.assertNotRegex(workflow, r"--draft(?:=|\s+)false\b")
         self.assertNotRegex(workflow, r"--latest\b")
         self.assertNotRegex(workflow, r"gh\s+release\s+edit\b")
-        self.assertNotRegex(workflow, r"gh\s+api[^\n]*(?:/releases|draft.*false)")
+        self.assertNotRegex(workflow, r"gh\s+api[^\n]*draft.*false")
+        self.assertIn("/releases/generate-notes", workflow)
         release_commands = re.findall(r"gh\s+release\s+(\S+)", workflow)
-        self.assertEqual(release_commands, ["create", "create", "view", "upload"])
+        self.assertEqual(release_commands, ["create", "view", "upload"])
 
     def test_artifacts_and_attestations_support_draft_until_owner_publication(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")

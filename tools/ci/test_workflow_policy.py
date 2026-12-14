@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_shell as shell
 import base_match
 import ctest_shards as shards
+from check_workflow_trusted_checkout import load_yaml, workflow_files
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
 
@@ -161,34 +162,6 @@ class WorkflowShellTests(unittest.TestCase):
                                  capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(result.returncode, 127)
         self.assertIn("require a working jq executable", result.stderr)
-
-    def test_all_apt_calls_have_fetch_and_outer_deadlines(self):
-        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
-            with self.subTest(workflow=workflow.name):
-                self.assertEqual(apt_command_violations(workflow.read_text(encoding="utf-8")), [])
-
-    def test_apt_policy_refuses_each_missing_bound_and_separate_unbounded_commands(self):
-        command = ("sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
-                   "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y jq")
-        workflow = ("name: fixture\njobs:\n  fixture:\n    timeout-minutes: 20\n    steps:\n"
-                    "      - name: Install\n        timeout-minutes: 15\n        run: |\n          " + command + "\n")
-        self.assertEqual(apt_command_violations(workflow), [])
-        self.assertEqual(apt_command_violations(workflow.replace(command, "# apt-get install jq")), [])
-        unnamed = workflow.replace("      - name: Install\n        timeout-minutes: 15\n        run: |",
-                                   "      - run: |")
-        self.assertEqual(apt_command_violations(unnamed), [])
-        self.assertTrue(apt_command_violations(unnamed.replace(command, "sudo apt-get update")))
-        self.assertEqual(apt_command_violations(workflow.replace(" apt-get ", " /usr/bin/apt-get ")), [])
-        self.assertTrue(apt_command_violations(unnamed.replace(command, "sudo /usr/bin/apt-get install jq")))
-        changes = [("timeout --kill-after=30s 5m ", ""), ("--kill-after=30s ", ""),
-                   ("5m", "0m"), ("5m", "10m"), ("5m", "11m"), ("5m", "$BOUND"),
-                   ("timeout-minutes: 15", "timeout-minutes: 5"),
-                   ("-o Acquire::Retries=3 ", ""), ("-o Acquire::http::Timeout=30 ", ""),
-                   ("-o Acquire::https::Timeout=30 ", ""),
-                   ("install -y jq", "update; sudo apt-get install -y jq")]
-        for old, new in changes:
-            with self.subTest(mutation=old):
-                self.assertTrue(apt_command_violations(workflow.replace(old, new)))
 
     def test_both_windows_lanes_provision_jq_before_contracts(self):
         windows = jobs((ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"))
@@ -850,54 +823,36 @@ def workflow_run_scripts(workflow):
             yield scalar[1:-1] if scalar.startswith(("'", '"')) else scalar
 
 
-def apt_command_violations(workflow):
-    """Check each apt command independently within the existing YAML layout."""
-    violations = []
-    separators = ";&|()\n"
-    for job_id, job in jobs(workflow).items():
-        # Unnamed run/uses steps are valid YAML too. Do not let adding or
-        # removing a display name bypass the command policy.
-        for step in re.split(r"(?=^      - )", job, flags=re.MULTILINE)[1:]:
-            timeout = value(step, "timeout-minutes", 8) or value(job, "timeout-minutes", 4) or "360"
-            # Expressions in the current jobs select numeric minute limits.
-            limits = [int(number) for number in re.findall(r"\b[0-9]+\b", timeout)]
-            for script in workflow_run_scripts(step):
-                lexer = shlex.shlex(script.replace("\\\n", ""), posix=True, punctuation_chars=separators)
-                lexer.whitespace = " \t\r"
-                lexer.whitespace_split = True
-                command = []
-                for token in [*lexer, ";"]:
-                    if not all(char in separators for char in token):
-                        command.append(token)
-                        continue
-                    indices = [n for n, part in enumerate(command) if part.rsplit("/", 1)[-1] == "apt-get"]
-                    for index in indices:
-                        if "update" in command[index:] or "install" in command[index:]:
-                            prefix = command[:index]
-                            bounded = (len(prefix) == 4 and prefix[:3] == ["sudo", "timeout", "--kill-after=30s"]
-                                       and re.fullmatch(r"(?:[1-9]|10)m", prefix[3]) is not None)
-                            if not bounded or not limits or 2 * int(prefix[3][:-1]) + 1 > min(limits):
-                                violations.append(job_id + ": apt deadline missing or too close to step timeout")
-                            for option in ("Acquire::Retries=3", "Acquire::http::Timeout=30", "Acquire::https::Timeout=30"):
-                                if not any(command[n:n + 2] == ["-o", option] for n in range(index + 1, len(command))):
-                                    violations.append(job_id + ": apt missing " + option)
-                    command = []
-    return violations
-
-
-def xvfb_run_commands(script):
-    # Keep shell command boundaries so a later command's -s cannot satisfy an
-    # earlier invocation. Quoted server arguments remain one token.
+def shell_commands(script, executable):
+    # Keep shell command boundaries and treat quoted arguments as one token.
     lexer = shlex.shlex(script.replace("\\\n", ""), posix=True, punctuation_chars=";&|()\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     tokens = list(lexer)
     for index, token in enumerate(tokens):
-        if token.rsplit("/", 1)[-1] == "xvfb-run":
+        # sh -c '...' and bash -lc '...' carry a second script in one argument.
+        if index and executable in token and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", tokens[index - 1]):
+            yield from shell_commands(token, executable)
+        if token.rsplit("/", 1)[-1] == executable:
             end = index + 1
             while end < len(tokens) and not all(char in ";&|()\n" for char in tokens[end]):
                 end += 1
             yield tokens[index:end]
+
+
+def xvfb_run_commands(script):
+    return shell_commands(script, "xvfb-run")
+
+
+def direct_apt_commands(workflow):
+    for name, job in load_yaml(workflow)["jobs"].items():
+        for step in job.get("steps", []):
+            script = step.get("run", "")
+            if "apt-get" not in script:
+                continue
+            for command in shell_commands(script, "apt-get"):
+                if "update" in command or "install" in command:
+                    yield f"{name}: {' '.join(command)}"
 
 
 def xvfb_run_has_noreset(command):
@@ -1093,6 +1048,160 @@ class WorkflowExpressionPolicyTests(unittest.TestCase):
         self.assertEqual(status_function_violations("if: ${{ '}}' || cancelled() }}\n"), [])
         self.assertEqual(status_function_violations("name: ${{ github.workflow }}\n"), [])
         self.assertEqual(status_function_violations(""), [])
+
+
+class WorkflowAptPolicyTests(unittest.TestCase):
+    def test_workflows_use_apt_install_helper(self):
+        violations = [f"{path.name}: {command}" for path in workflow_files(ROOT)
+                      for command in direct_apt_commands(path.read_text(encoding="utf-8"))]
+        if violations:
+            self.fail("Use tools/ci/apt_install.sh for dependencies:\n" + "\n".join(violations))
+
+    def test_direct_apt_detector(self):
+        workflow = (
+            "jobs:\n  build:\n    steps:\n"
+            "      - name: apt-get update\n"
+            "        run: | # dependencies\n"
+            "          # apt-get install old\n"
+            "          tools/ci/apt_install.sh cmake && sudo apt-get update\n"
+            "          apt-get --version && echo install\n"
+            "          sudo bash -lc 'apt-get \\\n"
+            "            install ninja-build'\n"
+            "      - run: sudo timeout 5m /usr/bin/apt-get -o Acquire::Retries=3 install -y cmake\n"
+            "      - run: >-\n"
+            "          apt-get -q\n"
+            "          update\n"
+        )
+        self.assertEqual(list(direct_apt_commands(workflow)), [
+            "build: apt-get update", "build: apt-get install ninja-build",
+            "build: /usr/bin/apt-get -o Acquire::Retries=3 install -y cmake", "build: apt-get -q update",
+        ])
+
+    def run_apt_helper(self, root, script):
+        helper = (ROOT / "tools/ci/apt_install.sh").read_text(encoding="utf-8")
+        write_bash_script(root / "apt_install.sh", helper)
+        # Move fixture files for real. Record the bounded commands without running apt.
+        return run_bash_script(r"""
+            RUNNER_TEMP=$PWD
+            sudo() {
+                if [[ $1 == mv ]]; then
+                    command "$@"
+                else
+                    echo "$*"
+                    return "${apt_status:-0}"
+                fi
+            }
+            source ./apt_install.sh
+        """ + script, cwd=root, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS)
+
+    def test_apt_update_timeout_stops_before_install_and_does_not_cache_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sources.list").write_bytes(b"deb http://archive.ubuntu.com/ubuntu noble main\n")
+            result = self.run_apt_helper(root, "apt_status=124 apt_install . cmake")
+            self.assertEqual(result.returncode, 124, result.stderr)
+            self.assertTrue(result.stdout.rstrip().endswith(" update"))
+            retry = self.run_apt_helper(root, "apt_install . cmake")
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertTrue(retry.stdout.splitlines()[0].endswith(" update"))
+
+    def test_apt_helper_keeps_the_hosted_runner_mirror_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sources = root / "sources.list.d"
+            sources.mkdir()
+            (root / "apt-mirrors.txt").write_bytes(
+                b"# https://example.org/comment\n\n"
+                b"http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n"
+                b"https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
+                b"https://security.ubuntu.com/ubuntu/\tpriority:3")
+            ubuntu = sources / "ubuntu.sources"
+            content = (b"Types: deb\nURIs: mirror+file:./apt-mirrors.txt\n"
+                       b"Suites: noble noble-updates\nComponents: main\n")
+            ubuntu.write_bytes(content)
+            microsoft = sources / "microsoft-prod.list"
+            microsoft.write_bytes(b"deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n")
+
+            result = self.run_apt_helper(root, "apt_install . clang-format")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(ubuntu.exists(), result.stdout)
+            self.assertEqual(ubuntu.read_bytes(), content)
+            self.assertFalse(microsoft.exists())
+            self.assertTrue((sources / "microsoft-prod.list.disabled").is_file())
+            self.assertIn(" update\n", result.stdout)
+
+    def test_apt_helper_stops_before_update_when_the_only_archive_is_in_a_mixed_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sources.list.d").mkdir()
+            (root / "sources.list").write_bytes(b"# deb http://archive.ubuntu.com/ubuntu noble main\n")
+            (root / "sources.list.d/inactive.sources").write_bytes(
+                b"Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\nEnabled: no\n")
+            (root / "apt-mirrors.txt").write_bytes(
+                b"http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n"
+                b"https://archive.ubuntu.com.example.org/ubuntu/\tpriority:2\n")
+            (root / "sources.list.d/ubuntu.sources").write_bytes(
+                b"Types: deb\nURIs: https://security.ubuntu.com/ubuntu mirror+file:./apt-mirrors.txt\n")
+
+            result = self.run_apt_helper(root, "apt_install . clang-format")
+            self.assertTrue((root / "sources.list.d/ubuntu.sources.disabled").is_file())
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("No enabled Ubuntu apt source", result.stderr)
+            self.assertIn("ubuntu.sources", result.stderr)
+            self.assertNotIn("apt-get", result.stdout)
+            self.assertFalse((root / "luminumbra-apt-updated").exists())
+
+    def test_apt_helper_filters_runner_sources_and_bounds_both_commands(self):
+        keep = {
+            "empty-mirrors.txt": "# No mirrors\n\n",
+            "sources.list": "deb http://archive.ubuntu.com/ubuntu noble main\n",
+            "sources.list.d/ubuntu.sources": (
+                "# https://example.org/docs\nTypes: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\n"
+                "Suites: noble noble-updates\nComponents: main\n\nTypes: deb\n"
+                "URIs: https://security.ubuntu.com/ubuntu\nSuites: noble-security\nComponents: main\n"),
+            "sources.list.d/regional.list": (
+                "deb-src [arch=amd64 signed-by=/key] https://us.archive.ubuntu.com/ubuntu noble main\n"
+                "# deb https://example.org/ noble main\n"),
+            "sources.list.d/old.list.disabled": "deb https://example.org/ noble main\n",
+        }
+        disable = {
+            "sources.list.d/microsoft.list": (
+                "deb [arch=amd64 signed-by=/key] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"),
+            "sources.list.d/azure-cli.sources": "Types: deb\nURIs: https://packages.microsoft.com/repos/azure-cli/\n",
+            "sources.list.d/other.list": "deb https://archive.ubuntu.com.example.org/ubuntu noble main\n",
+            "sources.list.d/mixed.sources": (
+                "Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\n https://example.org/ubuntu.com\n"),
+            "sources.list.d/empty.sources": "Types: deb\nURIs: mirror+file:./empty-mirrors.txt\n",
+            "sources.list.d/missing.sources": "Types: deb\nURIs: mirror+file:./missing.txt\n",
+            "sources.list.d/remote.list": "deb mirror://archive.ubuntu.com/mirrors.txt noble main\n",
+            "sources.list.d/http.sources": "Types: deb\nURIs: mirror+http://archive.ubuntu.com/mirrors.txt\n",
+            "sources.list.d/https.sources": "Types: deb\nURIs: mirror+https://archive.ubuntu.com/mirrors.txt\n",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sources.list.d").mkdir()
+            for name, content in {**keep, **disable}.items():
+                (root / name).write_bytes(content.encode())
+            result = self.run_apt_helper(root, """
+                apt_install . glslang-tools
+                apt_install . build-essential ccache
+            """)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name, content in keep.items():
+                self.assertEqual((root / name).read_bytes(), content.encode())
+            for name, content in disable.items():
+                self.assertFalse((root / name).exists())
+                self.assertEqual((root / (name + ".disabled")).read_bytes(), content.encode())
+            lines = result.stdout.splitlines()
+            self.assertCountEqual(lines[:len(disable)], [
+                f"Disabled non-Ubuntu apt source ./{name}" for name in disable])
+            prefix = ("timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
+                      "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 ")
+            self.assertEqual(lines[len(disable):], [
+                prefix + "update",
+                prefix + "install -y --no-install-recommends glslang-tools",
+                prefix + "install -y --no-install-recommends build-essential ccache",
+            ])
 
 
 class WorkflowPolicyFixture:
@@ -1930,10 +2039,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         evidence = native_steps["Upload fast selection and replay evidence"]
         self.assertEqual(value(evidence, "if", 8), "always() && steps.route.outputs.native != 'false'")
         self.assertIn("uses: actions/upload-artifact@", evidence)
-        self.assertIn("path: build/fast-checks-evidence.json", evidence)
+        self.assertIn("path: ${{ runner.temp }}/fast-checks-evidence.json", evidence)
         self.assertIn("if-no-files-found: error", evidence)
-        self.assertIn("--evidence-file build/fast-checks-evidence.json",
-                      native_steps["Replay selected compiles and both tidy configurations"])
+        self.assertIn('--evidence-file "$RUNNER_TEMP/fast-checks-evidence.json"', replay)
+        self.assertEqual(value(replay, "id", 8), "fast-checks")
+        self.assertIn('--scan-file "$RUNNER_TEMP/fast-scans.json" --output "$GITHUB_OUTPUT"', replay)
+        ratchet = native_steps["Ratchet strict diagnostics in the client libraries"]
+        self.assertIn("CI_SCAN_SHA256: ${{ steps.fast-checks.outputs.scan_sha256 }}", ratchet)
+        self.assertIn('--scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256"', ratchet)
+        self.assertIn("--deferral-override tools/ci/strict_ratchet_deferrals", ratchet)
+        self.assertIn("--jobs 2 --time-budget-seconds 600", ratchet)
+        self.assertIn('--job-started-epoch "$CI_JOB_STARTED_EPOCH"', ratchet)
         # The replay budget derives from the job's elapsed time, so the start is recorded
         # before anything else runs and handed to the replay command.
         start = steps(fast)[0]
@@ -2233,8 +2349,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
             "tidy-shard": "4c6a12fe4f8c45849ee863403b1b9c7e145a95b22e017ec2c17284ea08e80813",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
-            # Includes the trusted-base Python text encoding baseline check.
-            "public-tree": "217730e75ffb0f05806fe537a32e2e63c19c0701b80a9ce22aa07e3da616fe89",
+            # Includes the trusted-base text encoding check and quoted relative include check.
+            "public-tree": "455fc69cc019efb9f3bc95dd54aaf9a3e1a80b0d4d5507b2333976b42348acb2",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -5283,6 +5399,18 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
 
 
 class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
+    def test_release_notes_body_is_validated_before_creation(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Create source-only GitHub release", 1)[1].split("\n  binary-linux:", 1)[0]
+        self.assertNotIn("--generate-notes", step)
+        self.assertIn("/releases/generate-notes", step)
+        self.assertIn('--notes-file "$notes"', step)
+        self.assertLess(step.index('python3 -I -B tools/release/release_notes.py "$notes"'),
+                        step.index("gh release create"))
+        import ci_paths
+        self.assertIn("tools/release/test_release_notes.py", ci_paths.PYTHON_TESTS)
+        self.assertIn("tools/release/release_notes.py", ci_paths.CI_ENTRYPOINTS)
+
     def test_binary_sbom_generation_binds_each_released_package(self):
         blocks = jobs((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
         for platform, package, version in (
@@ -5824,6 +5952,14 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.workflow = (ROOT / ".github/workflows/release-records.yml").read_text(encoding="utf-8")
         self.jobs = jobs(self.workflow)
 
+    def test_promotion_preflight_precedes_branch_publication(self):
+        workflow = jobs((ROOT / ".github/workflows/release-cut.yml").read_text())
+        self.assertIn('--promotion-repo-root "$GITHUB_WORKSPACE"', workflow["decide"])
+        self.assertIn("needs: decide", workflow["promote"])
+        fast = jobs((ROOT / ".github/workflows/ci.yml").read_text())["fast-compile"]
+        self.assertIn("fetch-depth: 0", fast)
+        self.assertIn("promotion: units already ratcheted on devel", fast)
+
     def test_every_job_that_launches_the_client_acquires_game_assets_first(self):
         # The client refuses to open a world without the acquired runtime asset pack, and
         # a clean self-hosted checkout has none: a job that launches it must acquire first.
@@ -6210,7 +6346,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "872a12525b87430e793317fc4c2282990d14e3ad9e358d957b84cc6c58dfd5a2")
+                         "7835fb23b0f78683b21e151d0d795e884077dfeeee86e2b31dda926c66fc1886")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -6538,6 +6674,14 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+
+    def test_decide_logs_each_branch_and_validator_tail(self):
+        shell = value(steps(jobs(self.workflow)["decide"])[1], "run", 8)
+        self.assertIn('echo "$branch: action=$action reason=$(jq -r \'.reason\' decision.json)"', shell)
+        self.assertIn('tail -n 30 "${RUNNER_TEMP}/release-gates-$branch.log"', shell)
+        self.assertIn("--waiting-exit-code 3", shell)
+        self.assertIn('if test "$gate_status" = 3; then release_gate=waiting; fi', shell)
+        self.assertLess(shell.index('echo "$branch: action='), shell.index("# Consider a ready devel"))
 
     def test_dry_run_checks_credentials_in_the_release_environment(self):
         blocks = jobs(self.workflow)
@@ -7840,6 +7984,7 @@ POLICY_CASE_PARTITIONS = {
     "WorkflowUcrtClassifierPolicyTests.test_windows_intentional_skip_gate_uses_real_workflow_inputs_and_refuses_uncertainty": "12",
 }
 POLICY_CLASS_PARTITIONS = {
+    "WorkflowAptPolicyTests": "0",
     "WorkflowNativeSmokePolicyTests": "0",
     "WorkflowCTestHeadroomPolicyTests": "0",
     "WorkflowPublishedReleasePolicyTests": "29",

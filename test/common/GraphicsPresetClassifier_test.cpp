@@ -42,6 +42,28 @@ GraphicsHardwareInputs ReferenceHardware() {
             .framebufferHeight = 1080};
 }
 
+TEST(GlRendererTest, RecognizesSoftwareDevicesIncludingZinkBackends) {
+    for (const auto* renderer : {"llvmpipe (LLVM 18.1, 256 bits)",
+                                 "SOFTpipe",
+                                 "Mesa swrast",
+                                 "Software Rasterizer",
+                                 "zink Vulkan 1.3 (llvmpipe (LLVM 17.0.6, 256 bits))",
+                                 "ZINK (Lavapipe)",
+                                 "ANGLE (Google, Vulkan 1.3 SwiftShader Device)"}) {
+        EXPECT_TRUE(IsSoftwareGlRenderer("Mesa", renderer)) << renderer;
+    }
+    EXPECT_TRUE(IsSoftwareGlRenderer("swrast", "Mesa"));
+}
+
+TEST(GlRendererTest, AllowsHardwareIncludingTranslationLayers) {
+    EXPECT_FALSE(IsSoftwareGlRenderer("Microsoft Corporation", "D3D12 (NVIDIA GeForce RTX 4070)"));
+    EXPECT_FALSE(
+        IsSoftwareGlRenderer("NVIDIA Corporation", "NVIDIA GeForce RTX 5070 Ti/PCIe/SSE2"));
+    EXPECT_FALSE(IsSoftwareGlRenderer("AMD", "AMD Radeon RX 6800 XT (radeonsi, LLVM 18.1.8)"));
+    EXPECT_FALSE(IsSoftwareGlRenderer("Intel", "Mesa Intel(R) Xe Graphics (TGL GT2)"));
+    EXPECT_FALSE(IsSoftwareGlRenderer("Mesa", "zink Vulkan 1.3 (AMD RADV NAVI21)"));
+}
+
 TEST(GraphicsPresetClassifierTest, EveryAllowlistedModelHasItsApprovedCeiling) {
     struct Case {
         std::string_view renderer;
