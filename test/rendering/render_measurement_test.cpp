@@ -960,7 +960,7 @@ void pass_timing_overhead() {
         auto state = std::make_shared<FakeTimestampState>();
         GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
         ring.initialize(enabled);
-        GpuPassTimingRecorder recorder(enabled, temp.Path().parent_path() / "logs");
+        GpuPassTimingRecorder recorder(enabled, temp.Path().parent_path() / "logs", {});
         std::vector<double> us;
         us.reserve(frames);
         GpuPassTimingFrame row;
@@ -2067,7 +2067,7 @@ TEST(GpuPassTiming, PairedAttributionCoversScatterWithoutChangingLegacyColumns) 
     ASSERT_TRUE(ring.pop(frame));
     const Luminumbra::TestSupport::ScopedTempFile temp("gpu_scatter_", ".csv");
     const auto logs = temp.Path().parent_path() / "logs";
-    GpuPassTimingRecorder recorder(true, logs);
+    GpuPassTimingRecorder recorder(true, logs, {});
     ASSERT_TRUE(recorder.record(frame));
     ASSERT_TRUE(recorder.finish());
     const auto paired = read_timing_file(logs / "pass-attribution.csv");
