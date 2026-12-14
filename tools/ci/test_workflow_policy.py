@@ -1823,10 +1823,17 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         evidence = native_steps["Upload fast selection and replay evidence"]
         self.assertEqual(value(evidence, "if", 8), "always() && steps.route.outputs.native != 'false'")
         self.assertIn("uses: actions/upload-artifact@", evidence)
-        self.assertIn("path: build/fast-checks-evidence.json", evidence)
+        self.assertIn("path: ${{ runner.temp }}/fast-checks-evidence.json", evidence)
         self.assertIn("if-no-files-found: error", evidence)
-        self.assertIn("--evidence-file build/fast-checks-evidence.json",
-                      native_steps["Replay selected compiles and both tidy configurations"])
+        self.assertIn('--evidence-file "$RUNNER_TEMP/fast-checks-evidence.json"', replay)
+        self.assertEqual(value(replay, "id", 8), "fast-checks")
+        self.assertIn('--scan-file "$RUNNER_TEMP/fast-scans.json" --output "$GITHUB_OUTPUT"', replay)
+        ratchet = native_steps["Ratchet strict diagnostics in the client libraries"]
+        self.assertIn("CI_SCAN_SHA256: ${{ steps.fast-checks.outputs.scan_sha256 }}", ratchet)
+        self.assertIn('--scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256"', ratchet)
+        self.assertIn("--deferral-override tools/ci/strict_ratchet_deferrals", ratchet)
+        self.assertIn("--jobs 2 --time-budget-seconds 600", ratchet)
+        self.assertIn('--job-started-epoch "$CI_JOB_STARTED_EPOCH"', ratchet)
         # The replay budget derives from the job's elapsed time, so the start is recorded
         # before anything else runs and handed to the replay command.
         start = steps(fast)[0]
@@ -2125,8 +2132,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "lint": "dd5aa1be75b2a7139dc2fc676293422207c80c6b031b5df0d21e60dc615faa32",
             "tidy-shard": "46faf8410f18629a107172a8dcc148e88f7df8b693541835fccfe53c3c34307a",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
-            # Includes the trusted-base Python text encoding baseline check.
-            "public-tree": "217730e75ffb0f05806fe537a32e2e63c19c0701b80a9ce22aa07e3da616fe89",
+            # Includes the trusted-base text encoding check and quoted relative include check.
+            "public-tree": "455fc69cc019efb9f3bc95dd54aaf9a3e1a80b0d4d5507b2333976b42348acb2",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))

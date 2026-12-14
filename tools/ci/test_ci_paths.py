@@ -47,6 +47,20 @@ def run_block(workflow: str, step: str) -> str:
 
 
 class PathGateTests(unittest.TestCase):
+    def test_relative_include_check_is_registered_and_routed(self):
+        suite = "tools/ci/test_check_relative_includes.py"
+        checker = "tools/ci/check_relative_includes.py"
+        self.assertEqual(gate.python_test_commands(ROOT).count((suite,)), 1)
+        self.assertIn(checker, gate.PYTHON_MODULES)
+        for path in (suite, checker):
+            self.assertTrue(gate.needs_python(path))
+            self.assertTrue(gate.needs_cpp(path))
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME RelativeIncludeContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
+                      '    ${CMAKE_SOURCE_DIR}/' + suite + ')', cmake)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn(f"run: python3 -I -B {checker} --root .", workflow)
+
     def test_python_text_encoding_ratchet_is_registered_and_routed(self):
         suite = "tools/ci/test_check_python_text_encoding.py"
         self.assertEqual(gate.PYTHON_TESTS.count(suite), 1)
