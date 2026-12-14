@@ -17,6 +17,10 @@ import re
 import stat
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_paths import read_text
+from gl_renderer import require_hardware_gl_renderer
+
 SCHEMA = 'luminumbra.gpu_pass_timing_verdict.v1'
 PASS_NAMES = (
     'shadow', 'gbuffer', 'ssao', 'ssao_blur', 'lighting', 'water',
@@ -151,17 +155,33 @@ def check_raw(path):
             for name in PASS_NAMES if numeric[name] and not positive[name]]
 
 
+def read_renderer(csv_path):
+    path = csv_path.with_name('gpu-pass-timing.json')
+    try:
+        evidence = json.loads(read_text(path.parent, path, limit=32 * 1024))
+        renderer = require_hardware_gl_renderer(evidence)
+        if evidence.get('schema') != 'luminumbra.gpu_pass_timing.v1':
+            raise ValueError('unsupported GPU pass timing schema')
+        return renderer
+    except (OSError, ValueError, RecursionError) as error:
+        raise InputError(f'cannot validate gl_renderer in {path.name}: {error}') from error
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('summary_csv', type=Path)
     parser.add_argument('--timing-csv', type=Path)
     args = parser.parse_args(argv)
     try:
+        renderer = read_renderer(args.summary_csv)
         measured, findings = check_summary(args.summary_csv)
         if args.timing_csv is not None:
+            if args.timing_csv.parent != args.summary_csv.parent and read_renderer(args.timing_csv) != renderer:
+                raise InputError('GPU timing CSV gl_renderer differs from summary')
             findings.extend(check_raw(args.timing_csv))
         verdict = 'fail' if findings else ('pass' if measured else 'unevaluated')
-        result = dict(schema=SCHEMA, verdict=verdict, measured_passes=measured, findings=findings)
+        result = dict(schema=SCHEMA, verdict=verdict, gl_renderer=renderer,
+                      measured_passes=measured, findings=findings)
     except InputError as error:
         result = dict(schema=SCHEMA, verdict='invalid', findings=[], error=str(error))
     print(json.dumps(result, allow_nan=False))
