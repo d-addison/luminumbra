@@ -918,7 +918,7 @@ void MeasureMockup(Rml::Element& element,
                                               [&](const auto& pair) { return pair.second == rgb; });
         };
         bool skin = themed(style.background_color()) ||
-                    (style.border_bottom_width() && themed(style.border_bottom_color()));
+                    (style.border_bottom_width() > 0.f && themed(style.border_bottom_color()));
         const auto part = [&](const char* part_name) {
             const auto* parent = &element;
             if (std::string_view(part_name) == "sliderprogress") {
@@ -932,7 +932,8 @@ void MeasureMockup(Rml::Element& element,
                 if (child->GetTagName() == part_name) {
                     const auto& values = child->GetComputedValues();
                     return themed(values.background_color()) ||
-                           (values.border_bottom_width() && themed(values.border_bottom_color()));
+                           (values.border_bottom_width() > 0.f &&
+                            themed(values.border_bottom_color()));
                 }
             }
             return false;
