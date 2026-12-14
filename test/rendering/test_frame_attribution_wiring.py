@@ -980,7 +980,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assert_bracket(skybox, "Skybox", "m_skybox_pass->execute(")
         reduced = block(skybox, "if (m_cloud_quality > 0")
         legacy = block(skybox, "else")
-        self.assert_bracket(reduced, "CloudDome", "m_skybox_pass->execute(")
+        self.assert_bracket(reduced, "CloudDome", "m_skybox_pass->execute_dome(")
         self.assert_bracket(legacy, "CloudDome", "m_skybox_pass->execute(")
         self.assert_bracket(reduced, "CloudComposite", "Submit(glDrawArrays")
         self.assertNotIn("GpuTimerPass::CloudComposite", legacy)
@@ -1148,6 +1148,21 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn('glFinish', source)
             self.assertNotIn('glClientWaitSync', source)
 
+
+    def test_gpu_timer_poll_only_checks_last_timestamp_before_result(self):
+        collect = block(self.pipeline, 'void RenderPipeline::collect_gpu_pass_timers()')
+        self.assertIn('PerfLever::GpuTimerPoll', collect)
+        fallback = block(collect, 'if (!single_poll)')
+        self.assertIn('read_slot.begin_queries[pass], GL_QUERY_RESULT_AVAILABLE', compact(fallback))
+        fast = collect.replace(fallback, '')
+        self.assertEqual(fast.count('GL_QUERY_RESULT_AVAILABLE'), 1)
+        self.assertIn('read_slot.end_queries[pass], GL_QUERY_RESULT_AVAILABLE', compact(fast))
+        self.assertLess(fast.index('end_available != GL_TRUE'), fast.index('glGetQueryObjectui64v'))
+        self.assertIn('continue;', block(fast, 'if (begin_available != GL_TRUE'))
+        swap = self.main.split('g_rb_before_swap = std::chrono::steady_clock::now();', 1)[1].split(
+            'const auto benchmark_present_end', 1)[0]
+        self.assertIn("glfwSwapBuffers(window)", swap)
+        self.assertNotRegex(swap, r'gl(Finish|Flush|ReadPixels|GetQuery|ClientWait)')
 
     def test_gpu_pass_timers_reject_non_advancing_timestamps(self):
         init = block(self.pipeline, 'void RenderPipeline::init_gpu_pass_timers()')
@@ -7445,7 +7460,9 @@ class PassCallerStateContract(unittest.TestCase):
                 self.assertIn("caller.", execute)
                 stage = compact(block(pipeline, f"void RenderPipeline::execute_stage_{stage_name}("))
                 self.assertIn(value, stage)
-                self.assertEqual(stage.count(call), 2 if name == "Skybox" else 1)
+                self.assertEqual(stage.count(call), 1)
+                if name == "Skybox":
+                    self.assertIn("execute_dome(skybox_ctx, camera, caller,", stage)
                 self.assertNotIn("execute_external(", stage)
                 external = compact(block(source, f"{name}Pass::execute_external("))
                 self.assertIn("CallerState::QueryExternal()", external)
@@ -7565,7 +7582,7 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertIn("m_shadow_pass->set_tree_casters_enabled("
                       "TreeCastersForPreset(resolved.base_preset))", settings)
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
-        self.assertIn("set_tree_caster_frame(camera.Position, m_wall_clock_time)", stage)
+        self.assertRegex(compact(stage), r"set_tree_caster_frame\( ?camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions\(\).empty\(\)\)")
         context = block(pipeline, "RenderContext RenderPipeline::make_gbuffer_context(")
         self.assertIn("ctx.time_seconds = m_wall_clock_time", context)
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")

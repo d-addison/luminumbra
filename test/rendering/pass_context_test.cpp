@@ -363,6 +363,37 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
             }
         }
     }
+    ctx.frozen_replay = false;
+    const auto dome = [&](bool expect_hit) {
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        glDisable(GL_DEPTH_TEST);
+        const auto draws = sky_draws;
+        EXPECT_EQ(skybox.execute_dome(ctx, camera, {.cull_enabled = GL_TRUE}, target.tex),
+                  expect_hit);
+        EXPECT_EQ(sky_draws, draws + (expect_hit ? 0U : 1U));
+        return ReadTarget(target);
+    };
+    const auto original = dome(false);
+    ctx.time_seconds += 1.f;
+    EXPECT_EQ(original, dome(true));
+    ctx.cloud_state.scroll_offset.x += .01f;
+    dome(false);
+    camera.Zoom += 1.f;
+    dome(false);
+    ctx.sky_day_factor = 0.f;
+    dome(false);
+    ctx.time_seconds += 1.f;
+    const auto night = dome(false);
+    EXPECT_EQ(night, dome(true));
+    skybox.invalidate_dome();
+    EXPECT_EQ(night, dome(false));
+    {
+        const auto off = PerfLeverSwitches::Parse("cloud_reuse");
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+        EXPECT_EQ(night, dome(false));
+        EXPECT_EQ(night, dome(false));
+    }
     // Existing early validation remains a refusal before any GL state mutation.
     ctx.render_view = nullptr;
     ctx.camera = nullptr;
@@ -1427,6 +1458,82 @@ TEST(PassContext, ShadowCascadesDiscardPreviousFrameDepth) {
         }
     }
     pass.destroy_shadow_map(registry);
+}
+
+TEST(PassContext, ShadowReuseInvalidatesMovedCastersLightCameraAndIndividualLayers) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    RenderResourceRegistry registry;
+    ShadowPass pass;
+    pass.shadow_map().resolution = 8;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(pass.init_shadow_map(registry));
+    ShadowPassInput input;
+    input.terrain_revision = 1;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
+    // A triangle covering the atlas, translated with the same instance
+    // origin attribute used by the live chunk caster shader.
+    constexpr std::array<float, 9> triangle{-2, -2, 0, 6, -2, 0, -2, 6, 0};
+    GLuint vao = 0, vertices = 0;
+    glCreateVertexArrays(1, &vao);
+    glCreateBuffers(1, &vertices);
+    glNamedBufferStorage(vertices, sizeof(triangle), triangle.data(), 0);
+    glVertexArrayVertexBuffer(vao, 0, vertices, 0, 3 * sizeof(float));
+    glVertexArrayAttribFormat(vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glEnableVertexArrayAttrib(vao, 0);
+    int draws = 0;
+    float caster_depth = .25f;
+    input.submit_terrain = [&](const glm::vec4*) {
+        glBindVertexArray(vao);
+        glVertexAttrib3f(3, 0, 0, 2 * caster_depth - 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        ++draws;
+        return TerrainSubmitStats{};
+    };
+    const auto run = [&](int count) {
+        draws = 0;
+        ++input.frame_index;
+        pass.execute_external({}, input);
+        EXPECT_EQ(draws, count);
+        std::array<float, 8 * 8 * ShadowMap::CASCADE_COUNT> image{};
+        glGetTextureImage(pass.shadow_map().depth_texture_array,
+                          0,
+                          GL_DEPTH_COMPONENT,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(image)),
+                          image.data());
+        for (auto depth : image)
+            EXPECT_FLOAT_EQ(depth, caster_depth);
+    };
+    run(4);
+    run(0);
+    input.light_space_matrices[2][3].x = .01f;
+    run(1);
+    caster_depth = .75f;
+    ++*input.terrain_revision;
+    run(4);
+    run(0);
+    input.light_direction.x += .001f;
+    run(4);
+    input.camera_position.z += .01f;
+    run(4);
+    run(0);
+    input.force_full_refresh = true;
+    run(4);
+    input.force_full_refresh = false;
+    run(4);
+    run(0);
+    const auto off = PerfLeverSwitches::Parse("shadow_reuse");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+    run(4);
+    run(4);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vertices);
+    pass.destroy_shadow_map(registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(PassContext, ShadowTreeCasterPresetGate) {
@@ -3282,6 +3389,59 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         cleanup.target = {};
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GpuTimerPollHalvesAvailabilityCallsWithoutReadingPendingQueries) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+    pipeline.set_far_lod_enabled(false);
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    entt::registry registry;
+    Camera camera({8, 80, 8}, {0, 1, 0}, -90, 0);
+    const auto render = [&] {
+        pipeline.render_frame(registry, world, camera, 0.f);
+    };
+    // Prime the same set of passes on two consecutive slots.
+    render();
+    render();
+    static unsigned polls;
+    struct Pending {
+        PFNGLGETQUERYOBJECTIVPROC get = glGetQueryObjectiv;
+        PFNGLGETQUERYOBJECTUI64VPROC result = glGetQueryObjectui64v;
+        static void GLAPIENTRY Unavailable(GLuint, GLenum mode, GLint* value) {
+            EXPECT_EQ(mode, GLenum{GL_QUERY_RESULT_AVAILABLE});
+            *value = GL_FALSE;
+            ++polls;
+        }
+        static void GLAPIENTRY Read(GLuint, GLenum, GLuint64* value) {
+            ADD_FAILURE() << "read pending GPU query";
+            *value = 0;
+        }
+        Pending() {
+            glGetQueryObjectiv = Unavailable;
+            glGetQueryObjectui64v = Read;
+        }
+        ~Pending() {
+            glGetQueryObjectiv = get;
+            glGetQueryObjectui64v = result;
+        }
+    } pending;
+    polls = 0;
+    render();
+    const unsigned single = polls;
+    ASSERT_GT(single, 0u);
+    const auto off = PerfLeverSwitches::Parse("gpu_timer_poll");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe switch_off(off, ids, [](std::uint32_t) {});
+    polls = 0;
+    render();
+    EXPECT_EQ(polls, 2 * single);
 }
 
 TEST(PassContext, CloudScrollIsDownwindAndContinuousAcrossWindChanges) {

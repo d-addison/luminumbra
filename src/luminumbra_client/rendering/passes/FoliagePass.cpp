@@ -62,6 +62,7 @@ void GpuPassTimer::begin() const {
         benchmark->begin_pass(pass);
     }
     if (begin_query != 0) {
+        *issued = false;
         glQueryCounter(begin_query, GL_TIMESTAMP);
     }
 }

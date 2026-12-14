@@ -292,8 +292,11 @@ precedes rendering. The four-arm flat-lands sweep remains unchanged.
 | `far_flat_records` | With `far_uniform_draws` off, restore the dependent fragment SSBO lookup. Uniform submission is a negative control. |
 | `far_pool_split` | Restore 64 MiB vertex and 32 MiB index storage. The new split is 40 and 56 MiB within the same 96 MiB store. Custom capacities and tier admission stay independent. |
 | `far_visibility` | Submit every serving tile, including those outside the view or completely masked by settled children. |
+| `shadow_reuse` | Restore the original cascade schedule without checking for identical opaque caster and transform inputs. |
 | `ladder_sky_skip` | Shade the full lighting quad when the ladder is active. |
+| `cloud_reuse` | Redraw the reduced dome on every frame. |
 | `ssao_fast_filter` | Restore the full horizon math and original bilateral and box filters. |
+| `gpu_timer_poll` | Poll both legacy pass timestamp endpoints before reading results. |
 
 The session still prepares saved sources only at a tick boundary with publication
 fenced. The default drain runs immediately before copying published chunks,
@@ -332,10 +335,22 @@ fully resident 128×128 quad sheet per wanted key. Its XML properties report
 the two index totals, independent of worker scheduling. They are synthetic
 work counts. Use `far_budget` for the actual streamed workload.
 
+A cascade may retain its depth only on consecutive frames with identical
+light-space transform, camera, light, raster culling, terrain revision, shader
+and resize generation. Uploads, removals and culling hierarchy changes
+invalidate the revision. Animated tree layers, glass, explicit amortisation
+schedules, forced captures and frozen replay keep their own refresh rules.
+Far tiles remain outside the shadow caster set.
+
 Lighting tests against the separate D32F depth copy when the sky composite
 will replace the clear background. Every positive reversed depth, including
 distant ladder geometry, still uses the original depth for reconstruction.
-Studio and contribution diagnostics remain excluded.
+Studio and contribution diagnostics remain excluded. The reduced dome can
+be reused only with identical shader inputs and valid retained storage.
+Translation is absent from the sky transform. Daylight disables both animated
+night terms. Wind scroll, weather, orientation, projection, sky LUT updates,
+shader changes and night animation invalidate reuse. Full-resolution skies
+and the depth-tested composite still run normally.
 
 Quality 3 already runs half-resolution GTAO. Out-of-radius samples have zero
 horizon influence. The bilateral pass reuses its validated center with unit
@@ -343,11 +358,80 @@ weight. The full-resolution blur uses nine gathers to sum the same 25 nearest
 texels in the original order. The headless test compares R16F on both depth
 paths across qualities 0–3.
 
-### Offline ladder comparison
+### Present and native confirmation
 
-Use `python3 -B tools/perf/report_perf_levers.py --ladder RUNS` to compare
-matched captures containing the full set of ladder arms. Query the mirrored
-arm order with `--ladder-order`.
+The supplied base runs averaged 9.49 and 9.34 ms in present. On 1,474 and
+1,448 of their 1,800 frames CPU submit was shorter than GPU frame time.
+Their median present times on those frames were 9.60 and 9.45 ms. The
+corresponding MDI medians were 10.84 and 10.72 ms. Swap is measured around
+`glfwSwapBuffers` with interval zero. There is no unconditional finish,
+flush or screenshot in that interval. The legacy ring now tests the later
+timestamp of each issued pair before consuming either endpoint, following the
+[same-type query ordering rule](https://registry.khronos.org/OpenGL/specs/gl/glspec46.core.pdf#page=72).
+The separate benchmark ring can still wait before reusing a pending slot
+at frame start. Its final drain is outside measurement.
+
+For a driver trace, align the CPU swap interval with GPU command execution,
+pending presents, compositor scheduling and display retirement in Nsight
+Systems and GPUView. Check whether queued work drains during swap, how many
+presents are pending, and whether vendor frame limiting or the desktop
+compositor holds an idle GPU. Inspect timestamp retrieval at slot reuse,
+buffer uploads, sync waits and readbacks on the submitting thread. Compare
+frame wall as well as present so a shifted stall is visible. Preserve the
+captured driver settings and frame pacing. The query lever isolates polling
+overhead and makes no assumption about the driver's wait reason.
+
+### Mirrored ladder sweep
+
+Use one native Release build and a quiet Windows RTX host. Keep the original
+Ultra revision 1 settings, scale 1, grass density 2, grass fade 159–160 m
+and near refinement enabled. Run from the repository root in PowerShell.
+The order starts with every lever enabled, then disables one lever per arm.
+Additional MDI arms isolate mapping, record lookup and pool split. The
+second half reverses the entire first half.
+
+```powershell
+$exe = ".\build\release\bin\luminumbra_client_app.exe"
+$root = Join-Path $PWD ("runs\mdi-audit-" + (Get-Date -Format yyyyMMdd-HHmmss))
+$order = python3 -B tools/perf/report_perf_levers.py --ladder-order | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw "Missing sweep order" }
+$previous = $env:LUMIN_PERF_LEVERS_OFF
+try {
+    for ($i = 0; $i -lt $order.Count; $i++) {
+        $off = $order[$i]
+        $dir = Join-Path $root ("{0:D2}-arm" -f $i)
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $overrides = @{"cli:--far-ladder-diagnostics" = "true"}
+        Remove-Item Env:LUMIN_PERF_LEVERS_OFF -ErrorAction SilentlyContinue
+        if ($off) {
+            $env:LUMIN_PERF_LEVERS_OFF = $off
+            $overrides["env:LUMIN_PERF_LEVERS_OFF"] = $off
+        }
+        $decl = Join-Path $dir "ladder-overrides.json"
+        [IO.File]::WriteAllText($decl, ($overrides | ConvertTo-Json -Compress),
+                                [Text.UTF8Encoding]::new($false))
+        & $exe --no-audio --hidden-window --render-benchmark (Join-Path $dir "far-mdi.json") `
+            --render-benchmark-schema v3 --capture-size 3840x1600 --perf-profile quality `
+            --render-benchmark-warmup 400 --traversal tools/perf/fixtures/surface-flight.traversal `
+            --far-ladder-diagnostics --declare-render-overrides $decl *> (Join-Path $dir "client.log")
+        if ($LASTEXITCODE -ne 0) { throw "Capture failed for arm $i" }
+    }
+} finally {
+    $env:LUMIN_PERF_LEVERS_OFF = $previous
+}
+python3 -B tools/perf/report_perf_levers.py --ladder $root
+```
+
+Report both half deltas and the full-window mean, p50, p95 and p99 for
+session, wait, pump, far submit, CPU submit, present, frame wall, GPU frame,
+G-buffer, shadow, lighting, depth blit, cloud dome and composite, SSAO and blur.
+Check simulation and streaming averages, effective mode, settlement, serials,
+refusals, tier draws, indices, uploads and MDI commands and indices. The
+reporter joins the measured timing frames, checks camera and override
+identity and includes a second comparison for ticks with matching serials,
+settlement, tier draws, indices and upload counts. A null matched delta means
+no matched ticks. Visibility deliberately changes submitted work, so retain
+the complete 1,800-tick comparison. Positive off-minus-on means savings.
 
 ## Artifact v3
 

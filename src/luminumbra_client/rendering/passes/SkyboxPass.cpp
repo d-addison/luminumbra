@@ -2,6 +2,7 @@
 #include "../DiagnosticDrawTable.h"
 #include "../ExposureModel.h"
 #include "../GBufferTargets.h"
+#include "../PerfLeverEnvironment.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
 
@@ -36,6 +37,7 @@ SkyboxPass::SkyboxPass() = default;
 SkyboxPass::~SkyboxPass() = default;
 
 void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
+    invalidate_dome();
     // the atmospheric skybox (scattering, clouds, stars, aurora)
     // supersedes the original flat-gradient sky shader. It honors the same
     // uniform interface (u_sunDirection/u_moonDirection/u_sunIntensity/u_time)
@@ -225,6 +227,56 @@ void SkyboxPass::execute_external(const RenderContext& ctx,
                                   bool draw_weather_overlay) {
     LUMIN_PROFILE_ZONE_N("GL SkyboxPass.execute_external");
     return execute(ctx, camera, draw_weather_overlay, CallerState::QueryExternal());
+}
+
+bool SkyboxPass::execute_dome(const RenderContext& ctx,
+                              const Camera& camera,
+                              const CallerState& caller,
+                              GLuint target) {
+    if (!target || !m_skybox_shader || !m_skybox_shader->IsValid() ||
+        !PerformanceLevers().Enabled(PerfLever::CloudReuse) || ctx.frozen_replay) {
+        invalidate_dome();
+        execute(ctx, camera, false, caller);
+        return false;
+    }
+    // Translation drops out of the cube transform. Only stars and aurora use
+    // time, and both exit before reading it in full daylight.
+    const auto weather =
+        ResolveWeatherOverlayState(*ctx.weather_state, ctx.weather_type, ctx.weather_intensity);
+    const auto& cloud = ctx.cloud_state;
+    const bool daylight = ctx.sky_day_factor >= 1.f && ctx.sun.direction.y <= 0.f;
+    const DomeKey key{m_skybox_shader->ProgramGeneration(),
+                      target,
+                      glm::mat3(camera.GetViewMatrix()),
+                      camera.Zoom,
+                      camera.GetNearPlane(),
+                      camera.GetFarPlane(),
+                      static_cast<int>(ctx.screen_width),
+                      static_cast<int>(ctx.screen_height),
+                      static_cast<int>(ctx.isolation->backdrop),
+                      ctx.sun.direction,
+                      ctx.moon_direction,
+                      ctx.sun.intensity,
+                      ctx.moon_illumination,
+                      ctx.sky_day_factor,
+                      daylight ? 0.f : ctx.time_seconds,
+                      glm::clamp(ResolveWeatherOvercast(weather), 0.f, 1.f),
+                      ctx.sky_lut_ready,
+                      ctx.sky_view_lut.id,
+                      ctx.transmittance_lut.id,
+                      cloud.scroll_offset,
+                      cloud.coverage_amount,
+                      cloud.biome_variation,
+                      cloud.plane_height,
+                      cloud.shadow_strength};
+    if (m_dome == key) {
+        glDepthFunc(GL_GREATER);
+        return true;
+    }
+    invalidate_dome();
+    execute(ctx, camera, false, caller);
+    m_dome = key;
+    return false;
 }
 
 void SkyboxPass::execute(const RenderContext& ctx,

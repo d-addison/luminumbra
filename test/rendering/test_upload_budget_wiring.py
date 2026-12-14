@@ -1721,6 +1721,24 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("centerPosition", read(shaders / "ssao_bilateral_upsample.frag").split("u_fastFilter")[-1])
         self.assertIn("textureGather(", read(shaders / "ssao_blur.frag"))
 
+    def test_cloud_reuse_requires_owned_dome_and_fresh_luts(self):
+        sky = read(RENDERING / "passes/SkyboxPass.cpp")
+        self.assertIn("PerfLever::CloudReuse", sky)
+        stage = body(self.pipeline, "void RenderPipeline::execute_stage_skybox(")
+        self.assertLess(stage.index("execute_dome("), stage.index("GpuTimerPass::CloudComposite"))
+        self.assertIn("invalidate_dome()", body(self.pipeline, "void RenderPipeline::destroy_halfres_cloud("))
+        for event in ("m_sky_lut.initialize(", "if (refreshed) {"):
+            self.assertIn("invalidate_dome()", self.pipeline.split(event, 1)[1][:200])
+
+    def test_shadow_reuse_accounts_for_membership_geometry_and_retirement(self):
+        shadow = read(RENDERING / "passes/ShadowPass.cpp")
+        self.assertIn("PerfLever::ShadowReuse", shadow)
+        self.assertIn("shadow_input.terrain_revision = m_shadow_terrain_revision", self.pipeline)
+        for change in ("m_hierarchicalCuller.BuildHierarchy(", "render_data.mesh_version = payload.mesh_version",
+                       "m_chunk_geometry_pool.free(", "m_chunk_geometry_pool.clear()"):
+            index = self.pipeline.index(change)
+            self.assertIn("++m_shadow_terrain_revision", self.pipeline[index:index + 180])
+
     def test_far_visibility_precedes_staging_and_tracks_actual_submissions(self):
         gbuffer = read(RENDERING / "passes/GBufferPass.cpp")
         self.assertIn("PerfLever::FarVisibility", gbuffer)

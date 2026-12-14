@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 namespace Luminumbra::Rendering {
 
@@ -44,6 +45,16 @@ public:
                  const Camera& camera,
                  bool draw_weather_overlay,
                  const CallerState& caller);
+    // Only the pipeline-owned reduced-resolution texture persists across frames.
+    // Returns true when the composite can use the previous dome.
+    bool execute_dome(const RenderContext& ctx,
+                      const Camera& camera,
+                      const CallerState& caller,
+                      GLuint target);
+    void invalidate_dome() {
+        m_dome.reset();
+    }
+
     void execute_external(const RenderContext& ctx,
                           const Camera& camera,
                           bool draw_weather_overlay = true);
@@ -71,6 +82,21 @@ private:
                                  const Camera& camera,
                                  const glm::mat4& projection);
 
+    struct DomeKey {
+        std::uint64_t program;
+        GLuint texture;
+        glm::mat3 view;
+        float zoom, near_plane, far_plane;
+        int width, height, backdrop;
+        glm::vec3 sun, moon;
+        float intensity, illumination, day, animation_time, storm;
+        bool lut_ready;
+        GLuint sky_lut, transmittance;
+        glm::vec2 scroll;
+        float coverage, variation, plane_height, shadow;
+        bool operator==(const DomeKey&) const = default;
+    };
+    std::optional<DomeKey> m_dome;
     std::unique_ptr<Shader> m_skybox_shader;
     std::unique_ptr<Shader> m_weather_shader;
     u32 m_skybox_vao = 0;

@@ -1,5 +1,6 @@
 #include "ShadowPass.h"
 #include "../FarWorldReplay.h"
+#include "../PerfLeverEnvironment.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
 
@@ -43,6 +44,7 @@ ShadowPass::ShadowPass() = default;
 ShadowPass::~ShadowPass() = default;
 
 void ShadowPass::init_shader(const std::filesystem::path& root_path) {
+    m_schedule.invalidate();
     m_tint_locations.Reset();
     m_shadow_shader =
         std::make_unique<Shader>((root_path / "res/shaders/shadow_map.vert").string().c_str(),
@@ -285,13 +287,43 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
 
     // Cascades the schedule skips keep their depth layer and the light-space matrix they
     // were rendered with; the lighting pass reads these matrices, so they stay paired.
-    const ShadowCascadeSchedule::Mask render_cascade =
-        m_schedule.plan({.frame_index = input.frame_index,
-                         .camera_position = input.camera_position,
-                         .camera_forward = input.camera_forward,
-                         .light_direction = input.light_direction,
-                         .resize_generation = input.resize_generation,
-                         .force_full_refresh = input.force_full_refresh});
+    const bool consecutive = m_last_frame && input.frame_index == *m_last_frame + 1;
+    if (!consecutive || m_schedule.refresh_pending())
+        for (auto& layer : m_layers)
+            layer.reset();
+    m_last_frame.reset(); // Exceptions must invalidate every partially updated layer.
+    auto render_cascade = m_schedule.plan({.frame_index = input.frame_index,
+                                           .camera_position = input.camera_position,
+                                           .camera_forward = input.camera_forward,
+                                           .light_direction = input.light_direction,
+                                           .resize_generation = input.resize_generation,
+                                           .force_full_refresh = input.force_full_refresh});
+    // Only reuse opaque terrain whose complete revision the caller owns.
+    // Animated foliage and glass may change without a terrain upload. Preserve
+    // explicit interval scheduling, capture refreshes and frozen replay.
+    const bool cacheable =
+        PerformanceLevers().Enabled(PerfLever::ShadowReuse) && input.terrain_revision &&
+        !ctx.frozen_replay && !input.force_full_refresh && !m_schedule.amortised() &&
+        (!input.glass_items || input.glass_items->empty()) && m_shadow_shader->IsValid();
+    for (std::size_t layer = 0; layer < m_layers.size(); ++layer) {
+        auto& saved = m_layers[layer];
+        if (!cacheable || (m_tree_casters_enabled && m_has_trees && m_tree_caster_draw &&
+                           layer < static_cast<std::size_t>(kTreeCasterCascades))) {
+            saved.reset();
+            continue;
+        }
+        const Layer key{*input.terrain_revision,
+                        input.resize_generation,
+                        m_shadow_shader->ProgramGeneration(),
+                        light_space_matrices[layer],
+                        input.camera_position,
+                        input.camera_forward,
+                        input.light_direction,
+                        caller.cull_enabled};
+        if (saved && *saved == key)
+            render_cascade[layer] = false;
+        saved = key;
+    }
     ShadowCascadeSchedule::MergeMatrices(
         m_shadow_map.light_space_matrices, light_space_matrices, render_cascade);
     glViewport(0,
@@ -417,6 +449,7 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    m_last_frame = input.frame_index;
     return cascade_stats;
 }
 
