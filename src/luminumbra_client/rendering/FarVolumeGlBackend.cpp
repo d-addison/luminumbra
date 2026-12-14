@@ -10,8 +10,10 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <string>
@@ -53,10 +55,80 @@ bool PoolFunctionsLoaded() noexcept {
            glVertexArrayAttribBinding && glEnableVertexArrayAttrib && glBindBufferRange &&
            glDrawElementsBaseVertex;
 }
+
+// Only standalone draws outside a renderer-owned pass have to discover and
+// restore arbitrary caller bindings. Both storage layouts share this snapshot.
+struct StandaloneTileBindings {
+    struct Binding {
+        GLint buffer = 0;
+        GLint64 start = 0, size = 0;
+    };
+    GLint generic = 0;
+    std::array<Binding, 2> saved{};
+
+    StandaloneTileBindings() noexcept {
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
+        for (GLuint i = 0; i < saved.size(); ++i) {
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 5 + i, &saved[i].buffer);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, 5 + i, &saved[i].start);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 5 + i, &saved[i].size);
+        }
+    }
+
+    void Restore() const noexcept {
+        for (GLuint i = 0; i < saved.size(); ++i) {
+            if (saved[i].buffer && saved[i].size > 0)
+                glBindBufferRange(GL_SHADER_STORAGE_BUFFER,
+                                  5 + i,
+                                  static_cast<GLuint>(saved[i].buffer),
+                                  static_cast<GLintptr>(saved[i].start),
+                                  static_cast<GLsizeiptr>(saved[i].size));
+            else
+                glBindBufferBase(
+                    GL_SHADER_STORAGE_BUFFER, 5 + i, static_cast<GLuint>(saved[i].buffer));
+        }
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic));
+    }
+};
 } // namespace
 
 struct FarVolumeGlDriver::TilePool {
     GLuint vertex_buffer = 0, index_buffer = 0, vao = 0;
+    // A released tile may still be in flight. Only CPU-write virgin bytes.
+    // On reuse, GL orders SubData against prior draws without a client wait,
+    // fence per tile, or a deferred release queue. Each store tracks its own end.
+    struct GeometryStore {
+        std::byte* mapped = nullptr;
+        std::uint64_t written_end = 0;
+
+        bool Create(GLuint buffer, std::uint64_t bytes) noexcept {
+            const auto size = static_cast<GLsizeiptr>(bytes);
+            constexpr GLbitfield flags =
+                GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            const bool persistent = glMapNamedBufferRange && glUnmapNamedBuffer;
+            glNamedBufferStorage(
+                buffer, size, nullptr, GL_DYNAMIC_STORAGE_BIT | (persistent ? flags : 0u));
+            GLint64 actual = 0;
+            glGetNamedBufferParameteri64v(buffer, GL_BUFFER_SIZE, &actual);
+            if (actual != size)
+                return false;
+            if (persistent)
+                mapped = static_cast<std::byte*>(glMapNamedBufferRange(buffer, 0, size, flags));
+            return !persistent || mapped;
+        }
+
+        void Upload(GLuint buffer, FarTileRange range, const void* data) noexcept {
+            if (mapped && range.offset >= written_end) {
+                std::memcpy(mapped + range.offset, data, static_cast<std::size_t>(range.bytes));
+            } else {
+                glNamedBufferSubData(buffer,
+                                     static_cast<GLintptr>(range.offset),
+                                     static_cast<GLsizeiptr>(range.bytes),
+                                     data);
+            }
+            written_end = std::max(written_end, range.offset + range.bytes);
+        }
+    } vertex_store, index_store;
     // OpenGL's tightly packed 20-byte DrawElementsIndirectCommand layout.
     struct DrawElementsIndirectCommand {
         std::uint32_t count = 0, instance_count = 1, first_index = 0;
@@ -102,6 +174,10 @@ struct FarVolumeGlDriver::TilePool {
         DeleteRecordObjects();
         if (vao)
             glDeleteVertexArrays(1, &vao);
+        if (vertex_store.mapped)
+            glUnmapNamedBuffer(vertex_buffer);
+        if (index_store.mapped)
+            glUnmapNamedBuffer(index_buffer);
         if (vertex_buffer)
             glDeleteBuffers(1, &vertex_buffer);
         if (index_buffer)
@@ -160,19 +236,8 @@ bool FarVolumeGlDriver::CreatePool() noexcept {
         GL_BUFFER, created->index_buffer, "far_volume_gl_backend.created.index_buffer");
     if (HasError() || !created->vertex_buffer || !created->index_buffer)
         return refuse();
-    glNamedBufferStorage(created->vertex_buffer,
-                         static_cast<GLsizeiptr>(vertex_capacity),
-                         nullptr,
-                         GL_DYNAMIC_STORAGE_BIT);
-    glNamedBufferStorage(created->index_buffer,
-                         static_cast<GLsizeiptr>(index_capacity),
-                         nullptr,
-                         GL_DYNAMIC_STORAGE_BIT);
-    GLint64 vertex_size = 0, index_size = 0;
-    glGetNamedBufferParameteri64v(created->vertex_buffer, GL_BUFFER_SIZE, &vertex_size);
-    glGetNamedBufferParameteri64v(created->index_buffer, GL_BUFFER_SIZE, &index_size);
-    if (HasError() || vertex_size != static_cast<GLint64>(vertex_capacity) ||
-        index_size != static_cast<GLint64>(index_capacity))
+    if (!created->vertex_store.Create(created->vertex_buffer, vertex_capacity) ||
+        !created->index_store.Create(created->index_buffer, index_capacity) || HasError())
         return refuse();
     glCreateVertexArrays(1, &created->vao);
     Luminumbra::Rendering::PassGl::label_gl_object(
@@ -210,8 +275,9 @@ bool FarVolumeGlDriver::CreatePool() noexcept {
 void FarVolumeGlDriver::CreateFarDrawRecords(TilePool& created) noexcept {
     // Failure disables only this optional route; ordinary pooled draws survive.
     if (!pool_config_.allow_base_instance || !glDrawElementsInstancedBaseVertexBaseInstance ||
-        !glVertexAttribIPointer || !glVertexAttribDivisor || !glBindBufferBase ||
-        !glMultiDrawElementsIndirect) {
+        !glVertexArrayBindingDivisor || !glBindBufferBase || !glMultiDrawElementsIndirect ||
+        (!GLAD_GL_VERSION_4_3 &&
+         glfwExtensionSupported("GL_ARB_multi_draw_indirect") != GLFW_TRUE)) {
         return;
     }
     static_assert(kFarDrawRecordCapacity <= std::numeric_limits<std::uint32_t>::max());
@@ -261,21 +327,13 @@ void FarVolumeGlDriver::CreateFarDrawRecords(TilePool& created) noexcept {
         refuse();
         return;
     }
-    GLint saved_vao = 0, saved_array = 0;
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &saved_vao);
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &saved_array);
-    if (HasError()) {
-        refuse();
-        return;
-    }
-    glBindVertexArray(created.vao);
-    glBindBuffer(GL_ARRAY_BUFFER, created.instance_index_buffer);
-    glVertexAttribIPointer(
-        kFarDrawRecordAttribute, 1, GL_UNSIGNED_INT, sizeof(std::uint32_t), nullptr);
-    glVertexAttribDivisor(kFarDrawRecordAttribute, 1);
-    glEnableVertexAttribArray(kFarDrawRecordAttribute);
-    glBindVertexArray(static_cast<GLuint>(saved_vao));
-    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(saved_array));
+    constexpr GLuint binding = 1;
+    glVertexArrayVertexBuffer(
+        created.vao, binding, created.instance_index_buffer, 0, sizeof(std::uint32_t));
+    glVertexArrayAttribIFormat(created.vao, kFarDrawRecordAttribute, 1, GL_UNSIGNED_INT, 0);
+    glVertexArrayAttribBinding(created.vao, kFarDrawRecordAttribute, binding);
+    glVertexArrayBindingDivisor(created.vao, binding, 1);
+    glEnableVertexArrayAttrib(created.vao, kFarDrawRecordAttribute);
     if (HasError()) {
         refuse();
     }
@@ -418,16 +476,6 @@ bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
         record.index_base != slot.index_offset / sizeof(std::uint32_t)) {
         return false;
     }
-    // Refuse before drawing when the error flag is set. With no draw issued since the last
-    // read, only this tile is refused. After a draw the flag may belong to that draw, so it
-    // is also counted for pass invalidation. Other draw-time errors belong to the pass drain.
-    const bool after_draw = std::exchange(draw_since_error_read_, false);
-    if (HasError()) {
-        if (after_draw) {
-            ++drained_errors_;
-        }
-        return false;
-    }
     AttributedGl::Submit(
         glDrawElementsInstancedBaseVertexBaseInstance,
         static_cast<GLenum>(GL_TRIANGLES),
@@ -464,14 +512,8 @@ bool FarVolumeGlDriver::AcquirePooledTile(const void* vertices,
         pool_->indices.Release(index_range);
         return false;
     }
-    glNamedBufferSubData(pool_->vertex_buffer,
-                         static_cast<GLintptr>(vertex_range.offset),
-                         static_cast<GLsizeiptr>(vertex_bytes),
-                         vertices);
-    glNamedBufferSubData(pool_->index_buffer,
-                         static_cast<GLintptr>(index_range.offset),
-                         static_cast<GLsizeiptr>(index_bytes),
-                         indices);
+    pool_->vertex_store.Upload(pool_->vertex_buffer, vertex_range, vertices);
+    pool_->index_store.Upload(pool_->index_buffer, index_range, indices);
     if (HasError()) {
         pool_->vertices.Release(vertex_range);
         pool_->indices.Release(index_range);
@@ -656,6 +698,11 @@ void FarVolumeGlDriver::UnbindLiveOwnership() noexcept {
     for (unsigned drained = 0; drained < kMaxDrainedGlErrors && HasError(); ++drained) {
         ++drained_errors_;
     }
+    if (drained_errors_) {
+        if (auto* capture = GBufferDiagnosticCapture::Current();
+            capture && capture->deferred_attached())
+            capture->abort();
+    }
 }
 std::uint32_t FarVolumeGlDriver::TakeDrainedErrorCount() noexcept {
     return std::exchange(drained_errors_, 0);
@@ -748,8 +795,10 @@ void FarVolumeGlDriver::SetAttribute(FarVolumeVertexAttribute attribute,
 void FarVolumeGlDriver::EnableAttribute(FarVolumeVertexAttribute attribute) noexcept {
     glEnableVertexAttribArray(static_cast<GLuint>(attribute));
 }
-FarWorldDiagnosticDraw::FarWorldDiagnosticDraw(GBufferDiagnosticCapture* capture) noexcept
+FarWorldDiagnosticDraw::FarWorldDiagnosticDraw(GBufferDiagnosticCapture* capture,
+                                               const Shader* variant) noexcept
     : capture_(capture)
+    , variant_(variant)
     , previous_(ActiveDiagnosticDraw()) {
     ActiveDiagnosticDraw() = this;
 }
@@ -800,16 +849,20 @@ bool FarWorldDiagnosticDraw::Write(std::int32_t index_count) noexcept {
                                      std::to_string(identity.span_generation) + "/" +
                                      std::to_string(command.diagnostic_span[0]) + "/" +
                                      std::to_string(command.diagnostic_span[1]);
-        capture->write_current({.mesh_path = {},
-                                .shader_variant = "g_buffer_ladder_far",
-                                .chunk = command.origin_chunk,
-                                .lod = identity.key.tier,
-                                .ownership = DiagnosticOwnership::LadderFar,
-                                .pass = DiagnosticPass::GBuffer,
-                                .provenance = command.diagnostic_water_indices == 0
-                                                  ? DiagnosticProvenance::Sdf
-                                                  : DiagnosticProvenance::Unknown,
-                                .generated_mesh = mesh_key});
+        const DiagnosticSubmission submission{.mesh_path = {},
+                                              .shader_variant = "g_buffer_ladder_far",
+                                              .chunk = command.origin_chunk,
+                                              .lod = identity.key.tier,
+                                              .ownership = DiagnosticOwnership::LadderFar,
+                                              .pass = DiagnosticPass::GBuffer,
+                                              .provenance = command.diagnostic_water_indices == 0
+                                                                ? DiagnosticProvenance::Sdf
+                                                                : DiagnosticProvenance::Unknown,
+                                              .generated_mesh = mesh_key};
+        if (draw->variant_)
+            capture->write(*draw->variant_, submission);
+        else
+            capture->write_current(submission);
         return true;
     } catch (...) {
         capture->abort();
@@ -840,18 +893,6 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
     glBindVertexArray(vao);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, vbo);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo);
-    // Refuse before drawing when the error flag is set. With no draw issued since the last
-    // read, the flag can only come from this tile's uniform prepare or the bindings above, so
-    // only this tile is refused. After a draw it may belong to that draw, so it is also counted
-    // for pass invalidation. Other draw-time errors are counted by the end-of-pass drain.
-    // The bindings are restored once by UnbindLiveOwnership.
-    const bool after_draw = std::exchange(draw_since_error_read_, false);
-    if (HasError()) {
-        if (after_draw) {
-            ++drained_errors_;
-        }
-        return false;
-    }
     bool success = true;
     if (diagnostic.capture) {
         success = FarWorldDiagnosticDraw::Write(index_count);
@@ -860,7 +901,6 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
         // Per-tile-buffer draws own their buffers with zero offsets and base vertex.
         // Pooled tiles use DrawOwnedPooledTile/DrawPooledTile with an index byte
         // offset and base vertex; SSBO ranges preserve tile-local addressing.
-        // Update reconstruction in g_buffer.frag if multi-draw or instancing is added.
         Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
                                                     static_cast<GLenum>(GL_TRIANGLES),
                                                     static_cast<GLsizei>(index_count),
@@ -888,20 +928,10 @@ bool FarVolumeGlDriver::DrawIndexed(std::int32_t index_count) noexcept {
     // The fragment shader checks exact constant axes using the source triangle.
     // Alias this VAO's stores at SSBO bindings 5/6 for this draw only. Preserve
     // indexed ranges and the generic binding independently, as for ownership.
-    GLint vertex_buffer = 0, index_buffer = 0, generic = 0;
+    GLint vertex_buffer = 0, index_buffer = 0;
     glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &vertex_buffer);
     glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &index_buffer);
-    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
-    struct Binding {
-        GLint buffer = 0;
-        GLint64 start = 0, size = 0;
-    };
-    std::array<Binding, 2> saved{};
-    for (GLuint i = 0; i < saved.size(); ++i) {
-        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 5 + i, &saved[i].buffer);
-        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, 5 + i, &saved[i].start);
-        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 5 + i, &saved[i].size);
-    }
+    const StandaloneTileBindings bindings;
     if (HasError() || !vertex_buffer || !index_buffer)
         return false;
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, static_cast<GLuint>(vertex_buffer));
@@ -914,7 +944,6 @@ bool FarVolumeGlDriver::DrawIndexed(std::int32_t index_count) noexcept {
         // Per-tile-buffer draws own their buffers with zero offsets and base vertex.
         // Pooled tiles use DrawOwnedPooledTile/DrawPooledTile with an index byte
         // offset and base vertex; SSBO ranges preserve tile-local addressing.
-        // Update reconstruction in g_buffer.frag if multi-draw or instancing is added.
         Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
                                                     static_cast<GLenum>(GL_TRIANGLES),
                                                     static_cast<GLsizei>(index_count),
@@ -922,17 +951,7 @@ bool FarVolumeGlDriver::DrawIndexed(std::int32_t index_count) noexcept {
                                                     nullptr);
         success = !HasError();
     }
-    for (GLuint i = 0; i < saved.size(); ++i) {
-        if (saved[i].buffer && saved[i].size > 0)
-            glBindBufferRange(GL_SHADER_STORAGE_BUFFER,
-                              5 + i,
-                              static_cast<GLuint>(saved[i].buffer),
-                              static_cast<GLintptr>(saved[i].start),
-                              static_cast<GLsizeiptr>(saved[i].size));
-        else
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5 + i, static_cast<GLuint>(saved[i].buffer));
-    }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic));
+    bindings.Restore();
     const bool restored = !HasError();
     diagnostic.submitted = success && restored;
     return diagnostic.submitted;
@@ -963,14 +982,6 @@ bool FarVolumeGlDriver::DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
                       pool_->index_buffer,
                       static_cast<GLintptr>(slot.index_offset),
                       static_cast<GLsizeiptr>(slot.index_bytes));
-    // As in DrawOwnedTile: after a draw, a flag read here may belong to that draw.
-    const bool after_draw = std::exchange(draw_since_error_read_, false);
-    if (HasError()) {
-        if (after_draw) {
-            ++drained_errors_;
-        }
-        return false;
-    }
     bool success = true;
     if (diagnostic.capture) {
         success = FarWorldDiagnosticDraw::Write(index_count);
@@ -1006,19 +1017,9 @@ bool FarVolumeGlDriver::DrawPooledTile(const FarVolumePoolSlot& slot,
         return false;
     if (HasError())
         return false;
-    GLint saved_vao = 0, generic = 0;
+    GLint saved_vao = 0;
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &saved_vao);
-    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
-    struct Binding {
-        GLint buffer = 0;
-        GLint64 start = 0, size = 0;
-    };
-    std::array<Binding, 2> saved{};
-    for (GLuint i = 0; i < saved.size(); ++i) {
-        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 5 + i, &saved[i].buffer);
-        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, 5 + i, &saved[i].start);
-        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 5 + i, &saved[i].size);
-    }
+    const StandaloneTileBindings bindings;
     if (HasError())
         return false;
     glBindVertexArray(pool_->vao);
@@ -1046,17 +1047,7 @@ bool FarVolumeGlDriver::DrawPooledTile(const FarVolumePoolSlot& slot,
             static_cast<GLint>(slot.base_vertex));
         success = !HasError();
     }
-    for (GLuint i = 0; i < saved.size(); ++i) {
-        if (saved[i].buffer && saved[i].size > 0)
-            glBindBufferRange(GL_SHADER_STORAGE_BUFFER,
-                              5 + i,
-                              static_cast<GLuint>(saved[i].buffer),
-                              static_cast<GLintptr>(saved[i].start),
-                              static_cast<GLsizeiptr>(saved[i].size));
-        else
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5 + i, static_cast<GLuint>(saved[i].buffer));
-    }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic));
+    bindings.Restore();
     glBindVertexArray(static_cast<GLuint>(saved_vao));
     const bool restored = !HasError();
     diagnostic.submitted = success && restored;
