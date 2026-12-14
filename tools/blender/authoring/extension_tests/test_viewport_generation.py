@@ -355,6 +355,7 @@ class GenerationMetadata(unittest.TestCase):
         path.unlink(); os.mkfifo(path)
         # A blocking open of the FIFO never returns, so run the read on a thread
         # and fail (rather than hang) if it has not refused within the guard.
+        started = time.process_time()
         outcome = []
         def attempt():
             try: self.read()
@@ -363,6 +364,7 @@ class GenerationMetadata(unittest.TestCase):
         worker.start(); worker.join(HANG_GUARD_SECONDS)
         self.assertFalse(worker.is_alive(), 'reading the FIFO blocked')
         self.assertEqual(len(outcome), 1)
+        self.assertLess(time.process_time() - started, .5)
 
     def test_invalid_constructor_identifiers_do_not_start_threads(self):
         with mock.patch.object(v.threading.Thread, 'start') as start:
@@ -399,9 +401,11 @@ class GenerationMetadata(unittest.TestCase):
             reader = self.reader()
             try:
                 self.assertTrue(entered.wait(HANG_GUARD_SECONDS))
-                reader.close()
-                # close() returned while the metadata read was still blocked, so
-                # it did not wait for the read; its own join is the bounded one.
+                started = time.process_time()
+                with mock.patch.object(reader._thread, 'join', wraps=reader._thread.join) as join:
+                    reader.close()
+                join.assert_called_once_with(.25)
+                self.assertLess(time.process_time() - started, .6)
                 self.assertFalse(returned.is_set())
                 self.assertLessEqual(v.CLOSE_SECONDS, .5)
                 self.assertEqual(reader.status()['state'], 'closed')

@@ -30,7 +30,7 @@ def run(archive, toolchain, output, fixtures, exporter_id, exporter_sha256):
 
     def invoke(arguments, expected_success=True):
         start = time.monotonic()
-        result = subprocess.run(command + arguments, cwd=output, capture_output=True, text=True, timeout=180)
+        result = subprocess.run(command + arguments, cwd=output, capture_output=True, text=True, encoding="utf-8", errors="strict", timeout=180)
         value = json.loads(result.stdout)
         if (result.returncode == 0) != expected_success:
             raise RuntimeError(f"Unexpected exit {result.returncode}: {result.stdout}\n{result.stderr}")

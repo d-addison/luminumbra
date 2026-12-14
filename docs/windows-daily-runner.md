@@ -4,8 +4,13 @@
 two CTest shards per toolchain and their inventory aggregates on the user's
 Windows machine. Its one daily cron is 10:17 UTC (05:17 US Eastern standard time,
 06:17 daylight time). GitHub schedules load the workflow file from the default branch, where this
-workflow must also be present. Each scheduled run resolves `devel` once and tests
-that immutable SHA in every job, regardless of the repository default branch.
+workflow must also be present. Each scheduled self-hosted build resolves `devel`
+once and tests that immutable SHA throughout its jobs. An independent hosted
+`windows-2025` MSVC lane also resolves `devel`, configures and compiles the full
+Release build, including test targets, without running CTest. Its job summary
+records the MSVC tools version, compiler file version and tested commit. Manual
+and labeled pull request runs use the same candidate selection as the self-hosted
+lanes; all actions remain pinned to full commit SHAs.
 Normal CI retains its cheap hosted Windows runner, asset and Python checks.
 
 The repository runner needs labels `[self-hosted, windows, x64, lum-windows]`.
@@ -55,5 +60,12 @@ jobs. A later passing run comments and closes it. The report uses only the
 workflow token through `gh`, and only for runs of `devel` or `main`: a manual
 dispatch from any other branch builds and reports in its own run but never writes
 the issue. PR proof runs do not update the issue. Red Windows
-proof gates the **v0.3.1 tag**, not landings, and never freezes `devel`. This change
-uses the user's runner and adds no paid or larger GitHub runner.
+proof does not freeze `devel` landings. Release-cut promotion requires successful
+self-hosted MSVC and UCRT64 builds of the candidate or a devel ancestor within
+three days, tolerating two missed daily runs. It also requires a successful hosted
+compile at the exact candidate commit. Main release cuts require that exact hosted
+proof too; dispatch the daily workflow at the main candidate when collecting its
+release qualification. Evidence uses the actual tested SHA in artifact names,
+current run attempts and green jobs on the expected runners. Missing, failed,
+stale, partial or unreadable evidence refuses promotion or cutting. Only the
+existing self-hosted lanes run native tests; the hosted lane only compiles.

@@ -16,6 +16,9 @@ import types
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 ROOT = Path(__file__).resolve().parents[2]
 AUTHORING = ROOT / 'tools/blender/authoring'
 PACKAGE = types.ModuleType('viewport_client_contract')
@@ -40,7 +43,7 @@ def state(revision=1):
             'far_plane': 100., 'view': view, 'projection': MATRIX.copy(), 'locals': []}
 
 
-def wait_for(function, timeout=5, diagnostics=None):
+def wait_for(function, timeout=HANG_GUARD_SECONDS, diagnostics=None):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         result = function()
@@ -282,7 +285,7 @@ except BaseException as error:
         # Cleanup is registered before the worker can launch a broker. Every
         # client gets its own finalizer even when another client's close fails.
         self.cleaning_up = True
-        self.assertTrue(client.close(wait=True, timeout=8), self.diagnostics())
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS), self.diagnostics())
 
     def client(self, mode='echo', **options):
         arguments = dict(startup_timeout=2, frame_timeout=2, shutdown_timeout=.5, max_restarts=0)
@@ -329,7 +332,7 @@ except BaseException as error:
             values.append(evidence)
         return values
 
-    def wait(self, function, timeout=5):
+    def wait(self, function, timeout=HANG_GUARD_SECONDS):
         client = getattr(function, '__self__', None)
         if isinstance(client, ViewportClient) and function.__name__ == 'poll':
             # Give each observable protocol phase its own unchanged deadlock
@@ -372,7 +375,7 @@ except BaseException as error:
         root, pid = Path(client.status['session_directory']), client.status['broker_pid']
         if os.name != 'nt':
             self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
-        self.assertTrue(client.close(wait=True, timeout=5))
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS))
         self.assertFalse(root.exists())
         self.assertFalse(running(pid))
         self.assertEqual(client.status['state'], 'closed')
@@ -406,16 +409,16 @@ except BaseException as error:
                 self.wait(lambda: wire.read_readiness(root / 'broker-ready.json', child['session'],
                           pid=child['pid'], broker_pid=client.status['broker_pid']))
                 client.submit(state())
-                self.assertTrue(entered.wait(3))
+                self.assertTrue(entered.wait(HANG_GUARD_SECONDS))
                 worker = threading.Thread(target=callbacks, args=(client,), daemon=True)
                 worker.start()
-                self.assertTrue(callbacks_done.wait(3), 'Callbacks waited for held frame validation')
+                self.assertTrue(callbacks_done.wait(HANG_GUARD_SECONDS), 'Callbacks waited for held frame validation')
                 self.assertFalse(release.is_set())
                 self.assertFalse(errors, errors)
             finally:
                 release.set()
                 if worker is not None:
-                    worker.join(3)
+                    worker.join(HANG_GUARD_SECONDS)
                     self.assertFalse(worker.is_alive())
             header, payload = self.wait(client.poll)
             self.assertEqual(header['state']['camera_revision'], 51)
@@ -432,7 +435,7 @@ except BaseException as error:
                 self.wait(lambda: starts.exists() and clock.sampled_by_client()
                           and len(json.loads(wire.read_record_file(starts, 4096))) == attempt)
                 clock.advance(.31)
-            self.wait(lambda: client.status['state'] == 'failed', timeout=4)
+            self.wait(lambda: client.status['state'] == 'failed', timeout=HANG_GUARD_SECONDS)
             rows = json.loads(wire.read_record_file(starts, 4096))
             self.assertEqual(len(rows), 2)
             self.assertEqual(len({row['session'] for row in rows}), 2)
@@ -484,7 +487,7 @@ except BaseException as error:
                     clock.advance(.04, broker=False)
                     self.wait(lambda: stopped.is_set() or clock.sampled_by_client())
                 clock.advance(.01, broker=False)
-                self.assertTrue(stopped.wait(1.5), self.diagnostics())
+                self.assertTrue(stopped.wait(HANG_GUARD_SECONDS), self.diagnostics())
                 self.assertTrue(stopped.is_set(), self.diagnostics())
                 # First prove the client expires independently of the broker.
                 # Then let the broker finish and retain its own startup refusal.
@@ -578,7 +581,7 @@ except BaseException as error:
         root = Path(client.status['session_directory'])
         broker_pid = client.status['broker_pid']
         self.assertEqual(client.status['state'], 'starting')
-        self.assertTrue(client.close(wait=True, timeout=5), self.diagnostics())
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS), self.diagnostics())
         # Closing a Windows job requests descendant termination asynchronously.
         self.wait(lambda: not running(child['pid']) and not running(child['descendant']))
         self.assertFalse(running(child['pid']))
@@ -712,7 +715,7 @@ except BaseException as error:
         client = self.client('stop-hang', shutdown_timeout=.15)
         client.submit(state())
         self.wait(client.poll)
-        self.assertTrue(client.close(wait=True, timeout=4))
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS))
         self.assertTrue((self.project / ('stop-received-' + client.status['session'])).exists())
         self.assertEqual(client.status['state'], 'failed')
         self.assertIn('shutdown', client.status['error'])
@@ -735,7 +738,7 @@ except BaseException as error:
         client.submit(state())
         self.wait(client.poll)
         self.module.write_bytes(b'changed installed module')
-        self.assertTrue(client.close(wait=True, timeout=5))
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS))
         self.assertEqual(client.status['state'], 'failed')
         self.assertIn('SDK file changed', client.status['error'])
 
@@ -760,7 +763,7 @@ except BaseException as error:
         second_frame, _ = self.wait(second.poll)
         self.assertNotEqual(first_frame['session'], second_frame['session'])
         self.assertNotEqual(first.status['session_directory'], second.status['session_directory'])
-        self.assertTrue(first.close(wait=True, timeout=5))
+        self.assertTrue(first.close(wait=True, timeout=HANG_GUARD_SECONDS))
         second.submit(state(3))
         header, _ = self.wait(second.poll)
         self.assertEqual(header['state']['camera_revision'], 3)
@@ -877,7 +880,7 @@ except BaseException as error:
         client.submit(state())
         self.wait(client.poll)
         root = Path(client.status['session_directory'])
-        self.assertTrue(client.close(wait=True, timeout=5))
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS))
         self.assertFalse(root.exists())
         value = client.session_receipt()
         self.assertEqual(value['status'], 'complete')
@@ -891,7 +894,7 @@ except BaseException as error:
         client = self.client('failure-receipt')
         client.submit(state())
         self.wait(client.poll)
-        self.assertTrue(client.close(wait=True, timeout=5))
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS))
         value = client.session_receipt()
         self.assertEqual(value['status'], 'failed')
         self.assertIsNone(value['receipt'])
@@ -902,7 +905,7 @@ except BaseException as error:
         client = self.client('large-receipt')
         client.submit(state())
         self.wait(client.poll)
-        self.assertTrue(client.close(wait=True, timeout=5))
+        self.assertTrue(client.close(wait=True, timeout=HANG_GUARD_SECONDS))
         self.assertEqual(client.session_receipt()['status'], 'failed')
         self.assertIn('Host receipt size/file', client.status['error'])
 

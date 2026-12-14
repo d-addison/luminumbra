@@ -28,6 +28,9 @@ import qualification_matrix as matrix_lib
 import run_qualification as rq
 import validate_render_capture as capture_checker
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 MATRIX_PATH = planner.DEFAULT_MATRIX
 FIXTURE_PATH = Path(__file__).resolve().parent / 'fixtures' / 'adapter-mismatch.v3.json'
 RENDERER = 'NVIDIA GeForce RTX 5070 Ti'
@@ -467,7 +470,7 @@ class FixtureReuseTests(unittest.TestCase):
             result = rq.subprocess.run(
                 [sys.executable, str(second.fake_client)], cwd=second.tmp,
                 env={'FAKE_CLIENT_MODE': 'exit3'}, stdout=io.BytesIO(),
-                stderr=subprocess.STDOUT, timeout=10, check=False)
+                stderr=subprocess.STDOUT, timeout=HANG_GUARD_SECONDS, check=False)
         self.assertEqual(result.returncode, 3)
         spawn.assert_not_called()
         original = second.matrix_path.read_bytes()

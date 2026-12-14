@@ -354,7 +354,7 @@ def dependencies(world, cell, root=ROOT):
                 raise ValueError('traversal identity differs')
             manifest = render_contract.traversal_manifest(text)
             for key in ('preset', 'preset_revision', 'preset_identity', 'content_identity', 'seed'):
-                if manifest[key] != world[key]:
+                if world[key] is not None and manifest[key] != world[key]:
                     raise ValueError('traversal fixture differs: ' + key)
             if world['id'] == 'edited':
                 actions = [dict(op=action['name'], **dict(zip(('x', 'y', 'z'), action['position'])),
