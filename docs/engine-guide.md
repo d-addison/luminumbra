@@ -28,7 +28,7 @@ v3, and project version 0.3.0. Lod-0 records retain the canonical
 `world_state_snapshot.v1` in-memory serialization. This does not restore support
 for obsolete on-disk snapshots, their backups, LMR1 v1, or older far-LOD payloads.
 
-### Terrain generation compatibility
+### Terrain generation compatibility {#terrain-generation-compatibility}
 
 Revision 1 records the corrected simplex noise arithmetic. Mixing previously
 generated chunks with new ones could create seams. Every platform, including

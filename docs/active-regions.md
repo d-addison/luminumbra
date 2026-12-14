@@ -124,7 +124,7 @@ Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress f
 
 Indexed metadata uses `container_version: 3` and `snapshotFormat: 1`; every indexed save includes a `luminumbra.persistence.world_manifest.v2` manifest, even without chunks or metadata.
 Either envelope witness requires the snapshot index; malformed, unreadable, oversized or future control files refuse admission.
-Both indexed and unindexed saves require [terrain generation revision 1](engine-guide.md#terrain-generation-compatibility).
+Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility).
 With this marker, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.
 LMR1 payload version 2 and the snapshot index schema remain unchanged; older readers refuse the new envelope.
 Previously stripped draft saves cannot be distinguished retroactively from valid legacy saves, and fingerprints do not authenticate history.
