@@ -122,7 +122,7 @@ struct WorkloadObservation {
     bool paused = false;
     std::array<int, 2> region{};
     std::size_t transitions_begin = 0, transitions_end = 0;
-    std::string_view far_requested, far_effective;
+    std::string_view far_requested, far_effective, far_refusal = "None";
     std::optional<int> cave_requested, cave_effective;
     bool underground = false, camera_in_air = false;
     std::uint64_t foliage_build_generation = 0, terrain_uploads = 0, stream_queue_depth = 0;

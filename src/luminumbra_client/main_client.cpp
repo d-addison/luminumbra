@@ -2740,10 +2740,10 @@ int main(int argc, char* argv[]) {
     // systems.json defaults to Ladder; enabled:false explicitly requests Legacy.
     renderPipeline.set_far_world_mode(Luminumbra::Rendering::RequestedFarWorldMode(
         g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)));
-    // Diagnostics-only measurement opt-in; reuses the existing command-line
-    // flag parser and never adds a persisted setting or changes the default.
-    if (HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics") &&
-        g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)) {
+    // All Ladder worlds need immutable session authority. The flag marks calibration
+    // evidence, independently of the request and of successful attachment.
+    const bool far_ladder_diagnostics = HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics");
+    if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)) {
         const Luminumbra::Rendering::RenderPipeline::FarSessionHost far_session_host{
             .context = gameSession.get(),
             .ready =
@@ -2776,12 +2776,14 @@ int main(int argc, char* argv[]) {
                 [](void* context, bool paused) {
                     static_cast<Luminumbra::world::GameSession*>(context)
                         ->FenceFarWorldAuthorityReads(paused);
+                },
+            .benchmark_warmup =
+                [&g_app] {
+                    return !g_app.capture.render_benchmark_path.empty() &&
+                           g_app.benchmark.warmupFrames < g_app.capture.render_benchmark_warmup;
                 }};
-        renderPipeline.enable_far_ladder_diagnostics(jobSystem, far_session_host);
+        renderPipeline.enable_far_world_session(jobSystem, far_session_host);
     }
-    const bool far_ladder_diagnostics_suppressed =
-        HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics") &&
-        !g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder);
     std::optional<Luminumbra::Rendering::FarWorldReportingState> previous_far_report;
     const auto report_far_transition = [&] {
         using namespace Luminumbra::Rendering;
@@ -7972,7 +7974,7 @@ int main(int argc, char* argv[]) {
             }
             if (benchmark_v4 && measuring_v3) {
                 traversal_ticks = static_cast<std::uint64_t>(traversal_target_tick);
-                const auto selection = renderPipeline.far_world_selection();
+                const auto selection = renderPipeline.far_world_reporting_state().selection;
                 const auto cave = renderPipeline.far_world_renderer().CavePolicy(selection);
                 const auto* world = gameSession->GetWorldSystem();
                 const auto& uploads = renderPipeline.get_last_mesh_upload_stats();
@@ -8046,6 +8048,7 @@ int main(int argc, char* argv[]) {
                      .transitions_end = workload_transition_records.size(),
                      .far_requested = Luminumbra::Rendering::FarWorldModeName(selection.requested),
                      .far_effective = Luminumbra::Rendering::FarWorldModeName(selection.effective),
+                     .far_refusal = Luminumbra::Rendering::FarWorldRefusalName(selection.refusal),
                      .cave_requested = cave.requested
                                            ? std::optional<int>(static_cast<int>(*cave.requested))
                                            : std::nullopt,
@@ -8498,10 +8501,10 @@ int main(int argc, char* argv[]) {
                 j["bound"] = (cpu > gpu_sum * 1.1) ? "cpu" : "gpu_or_present";
                 Measurement::add_far_world_reporting(j, *measured_samples);
                 auto binding_report = renderPipeline.far_ladder_binding_report();
-                if (far_ladder_diagnostics_suppressed) {
+                if (far_ladder_diagnostics && !binding_report.enabled) {
                     binding_report.error = "systems.json render.far_world_ladder.enabled is false.";
                 }
-                Measurement::add_far_ladder_binding(j, binding_report);
+                Measurement::add_far_ladder_binding(j, binding_report, far_ladder_diagnostics);
                 Measurement::add_far_budget_reporting(
                     j, *budget_measurement, budget_storage_complete);
                 if (const auto* world = gameSession->GetWorldSystem())
@@ -8609,6 +8612,7 @@ int main(int argc, char* argv[]) {
                     j["settings"]["far_mode"] = {
                         {"requested", last_observation["far_requested"]},
                         {"effective", last_observation["far_effective"]},
+                        {"refusal", last_observation["far_refusal"]},
                         {"cave_requested", last_observation["cave_requested"]},
                         {"cave_effective", last_observation["cave_effective"]}};
                     j["settings"]["effective_render"].update(

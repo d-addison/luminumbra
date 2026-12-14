@@ -14,14 +14,21 @@
 namespace Luminumbra::Client::Measurement {
 
 inline void add_far_ladder_binding(nlohmann::json& report,
-                                   const Rendering::FarLadderBindingReport& binding) {
-    report["far_world"]["diagnostics_binding"] = {{"enabled", binding.enabled},
-                                                  {"attempted", binding.attempted},
-                                                  {"attached", binding.attached},
-                                                  {"refused", binding.refused},
-                                                  {"refusal", binding.refusal},
-                                                  {"error", binding.error},
-                                                  {"epoch", binding.epoch}};
+                                   const Rendering::FarLadderBindingReport& binding,
+                                   bool diagnostics) {
+    const auto encode = [](const Rendering::FarLadderBindingReport& value) {
+        return nlohmann::json{{"enabled", value.enabled},
+                              {"attempted", value.attempted},
+                              {"attached", value.attached},
+                              {"refused", value.refused},
+                              {"refusal", Rendering::FarWorldRefusalName(value.refusal)},
+                              {"error", value.error},
+                              {"epoch", value.epoch}};
+    };
+    auto& block = report["far_world"];
+    block["diagnostics_binding"] = diagnostics ? encode(binding) : encode({});
+    if (!diagnostics && binding.enabled)
+        block["session_binding"] = encode(binding);
 }
 
 inline nlohmann::json optional_value(const std::optional<double>& value) {
@@ -316,6 +323,7 @@ inline nlohmann::json workload_observation_json(const WorkloadObservation& recor
                              {"region", record.region},
                              {"far_requested", record.far_requested},
                              {"far_effective", record.far_effective},
+                             {"far_refusal", record.far_refusal},
                              {"underground", record.underground},
                              {"camera_in_air", record.camera_in_air},
                              {"foliage_build_generation", record.foliage_build_generation},
