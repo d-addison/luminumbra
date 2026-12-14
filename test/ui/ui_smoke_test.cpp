@@ -12,7 +12,11 @@
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Elements/ElementFormControl.h>
 
+#include "app/AuthoringTools.h"
+#include "core/SystemConfig.h"
+#include "debug/widgets/DeveloperWidgetUi.h"
 #include <algorithm>
+#include <backends/imgui_impl_opengl3.h>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -334,7 +338,7 @@ TEST_F(UserPresetPersistence, SourceRemovalFailureKeepsBothCompletePresets) {
 
 class HiddenGlContext {
 public:
-    HiddenGlContext() {
+    explicit HiddenGlContext(int width = 800, int height = 600) {
         if (!glfwInit()) {
             m_error = "glfwInit failed";
             return;
@@ -346,7 +350,7 @@ public:
         glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
         glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 
-        m_window = glfwCreateWindow(800, 600, "ui_smoke_test", nullptr, nullptr);
+        m_window = glfwCreateWindow(width, height, "ui_smoke_test", nullptr, nullptr);
         if (!m_window) {
             m_error = "glfwCreateWindow failed";
             return;
@@ -434,7 +438,7 @@ void WriteUiArtifact(const fs::path& path,
     output << "}\n";
 }
 
-bool CaptureUiPng(Luminumbra::Client::Rml_UIManager& ui,
+bool CaptureUiPng(const std::function<void()>& draw,
                   GLFWwindow* window,
                   const fs::path& output_path) {
     int width = 0;
@@ -447,7 +451,7 @@ bool CaptureUiPng(Luminumbra::Client::Rml_UIManager& ui,
     glViewport(0, 0, width, height);
     glClearColor(0.025f, 0.035f, 0.055f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-    ui.Render();
+    draw();
     glFinish();
 
     std::vector<unsigned char> pixels(static_cast<std::size_t>(width * height * 4));
@@ -617,14 +621,27 @@ TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
         {"main_menu", "main_menu.rml", "main_menu"},
         {"world_creation", "world_creation.rml", "world_creation"},
         {"world_selection", "world_selection.rml", "world_selection"},
+        {"settings_display", "settings.rml", "page_display"},
+        {"settings_graphics", "settings.rml", "page_graphics"},
+        {"settings_controls", "settings.rml", "page_controls"},
+        {"settings_audio", "settings.rml", "page_audio"},
+        {"settings_accessibility", "settings.rml", "page_accessibility"},
+        {"pause", "pause.rml", "pause"},
     };
     std::vector<std::pair<std::string, fs::path>> captures;
     for (const CaptureSpec& spec : specs) {
-        ASSERT_NE(LoadDocumentAndFind(ui, spec.document, spec.required_id), nullptr)
-            << spec.document;
+        auto* document = LoadDocumentAndFind(ui, spec.document, spec.required_id);
+        ASSERT_NE(document, nullptr) << spec.document;
+        const std::string view = spec.view;
+        if (view.starts_with("settings_")) {
+            auto* tab = document->GetElementById("tab_" + view.substr(9));
+            ASSERT_NE(tab, nullptr);
+            tab->Click();
+        }
         ui.Update();
         const fs::path output = capture_root / (std::string(spec.view) + ".png");
-        ASSERT_TRUE(CaptureUiPng(ui, context.window(), output)) << output.string();
+        ASSERT_TRUE(CaptureUiPng([&] { ui.Render(); }, context.window(), output))
+            << output.string();
         ASSERT_GT(fs::file_size(output), 128u);
         int width = 0, height = 0;
         glfwGetFramebufferSize(context.window(), &width, &height);
@@ -665,7 +682,7 @@ TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
 
 class ScopedLayoutImGuiContext {
 public:
-    ScopedLayoutImGuiContext()
+    explicit ScopedLayoutImGuiContext(bool backend = false)
         : m_previous(ImGui::GetCurrentContext())
         , m_context(ImGui::CreateContext()) {
         ImGui::SetCurrentContext(m_context);
@@ -675,6 +692,8 @@ public:
         io.DisplaySize = ImVec2(800, 600);
         io.DisplayFramebufferScale = ImVec2(2, 1.5f);
         io.DeltaTime = 1.0f / 60.0f;
+        if (backend)
+            return;
         unsigned char* pixels = nullptr;
         int width = 0, height = 0;
         io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
@@ -708,6 +727,78 @@ TEST(UiLayoutCollection, NullContextsAndInvalidFramebufferNeedNoGl) {
     EXPECT_THROW(
         CollectUiLayout(nullptr, nullptr, std::string(kUiLayoutMaxStringBytes + 1, 'x'), 800, 600),
         std::length_error);
+}
+
+TEST(UiSmokeTest, CapturesDeveloperContainerWithTiledModules) {
+    using namespace Luminumbra::Client;
+    HiddenGlContext gl(1280, 800);
+    if (!gl.ready())
+        GTEST_SKIP() << gl.error();
+    int width = 0, height = 0;
+    glfwGetFramebufferSize(gl.window(), &width, &height);
+    ScopedLayoutImGuiContext context(true);
+    auto& io = ImGui::GetIO();
+    io.DisplaySize = {static_cast<float>(width), static_cast<float>(height)};
+    io.DisplayFramebufferScale = {1, 1};
+    ASSERT_TRUE(ImGui_ImplOpenGL3_Init("#version 330"));
+    Debug::ApplyDeveloperTheme();
+    App::AuthoringTools host(SourceRoot(), luminumbra::core::SystemConfig::Defaults());
+    App::DeveloperWidgetServices services;
+    services["system.config"] = host.Systems();
+    services["render.environment"] = host.Environment({});
+    Debug::DeveloperConsole console;
+    const auto dir = Luminumbra::TestSupport::CreateUniqueTempDirectory("ui_developer_");
+    auto profile = luminumbra::core::SystemConfig::Defaults();
+    Debug::DeveloperHost adapter;
+    adapter.save = [&] {
+        for (auto id : {"system.config", "render.environment"}) {
+            if (const auto layout = console.Widgets().Layout(id))
+                profile.user().developer.layouts[id] = *layout;
+        }
+        return profile.SaveUserOverlay(dir / "profile.json");
+    };
+    console.Initialize(std::move(adapter), App::RegisterDeveloperWidgets(services));
+    console.SetOpen(true);
+    console.SetLayout({14, 14, io.DisplaySize.x * 0.59f, io.DisplaySize.y - 28, true});
+    for (auto id : {"system.config", "render.environment"}) {
+        EXPECT_TRUE(console.Widgets().SetVisible(id, true));
+        EXPECT_TRUE(console.Widgets().SetLayout(id, {0, 0, 320, 400, true, "right"}));
+    }
+    Debug::DeveloperFrameAdapter frame;
+    frame.draw = [&](const auto& def, const auto& contents) {
+        Debug::DrawDeveloperWidget(console.Widgets(), frame, def, contents);
+    };
+    for (int i = 0; i < 2; ++i) {
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui::NewFrame();
+        console.Draw(frame);
+        ImGui::Render();
+    }
+    const auto layout =
+        UI::CollectUiLayout(nullptr, ImGui::GetCurrentContext(), "developer", width, height);
+    std::vector<double> offsets;
+    for (const auto& window : layout.imgui_windows) {
+        if (window.title.find("###system.config") != std::string::npos ||
+            window.title.find("###render.environment") != std::string::npos) {
+            EXPECT_NEAR(window.rect.h, io.DisplaySize.y * 0.5f, 1);
+            EXPECT_NEAR(window.rect.x, io.DisplaySize.x * 0.62f, 1);
+            offsets.push_back(window.rect.y);
+        }
+    }
+    EXPECT_EQ(offsets.size(), 2u);
+    if (offsets.size() == 2) {
+        EXPECT_NEAR(std::abs(offsets[0] - offsets[1]), io.DisplaySize.y * 0.5f, 1);
+    }
+    const auto output = ArtifactRoot() / "screenshots" / "developer.png";
+    EXPECT_TRUE(CaptureUiPng(
+        [] { ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); }, gl.window(), output));
+    auto sidecar = output;
+    sidecar.replace_extension(".layout.json");
+    EXPECT_TRUE(Luminumbra::Rendering::WriteCaptureText(sidecar, UI::SerializeUiLayout(layout)));
+    console.Shutdown();
+    ImGui_ImplOpenGL3_Shutdown();
+    std::error_code error;
+    fs::remove_all(dir, error);
 }
 
 TEST(UiLayoutCollection, ImGuiWindowsUseDisplayOrderAndFramebufferScaleWithoutGl) {
@@ -1249,7 +1340,9 @@ TEST(UiSmokeTest, AuthoredRmlDocumentsLoadAndExposeRequiredElements) {
     EXPECT_TRUE(fs::exists(font)) << font.string();
 
     const std::string manager_source =
-        ReadTextFile(source_root / "src/luminumbra_client/ui/Rml_UIManager.cpp");
+        ReadTextFile(source_root / "src/luminumbra_client/ui/Rml_UIManager.cpp") +
+        ReadTextFile(source_root / "src/luminumbra_client/app/GameScreens.h") +
+        ReadTextFile(source_root / "data/ui/main_menu.rml");
     ASSERT_FALSE(manager_source.empty());
     const std::vector<std::string> required_navigation_edges = {
         "new_world_btn",
@@ -1469,6 +1562,7 @@ TEST(UiSmokeTest, AuthoredMenuInteractionsNavigateAndInvokeCallbacks) {
     Rml::ElementDocument* world_selection =
         FindDocumentByElementId(ui.GetContext(), "world_selection");
     ASSERT_NE(world_selection, nullptr);
+    EXPECT_FALSE(loaded_world_id.has_value());
     Rml::Element* first_world = FirstWorldListItem(world_selection);
     ASSERT_NE(first_world, nullptr);
     const std::string expected_world_id =
@@ -1476,6 +1570,7 @@ TEST(UiSmokeTest, AuthoredMenuInteractionsNavigateAndInvokeCallbacks) {
     ASSERT_FALSE(expected_world_id.empty());
     ClickAndUpdate(ui, first_world);
     ++navigation_clicks_checked;
+    EXPECT_FALSE(loaded_world_id.has_value());
     EXPECT_EQ(first_world->GetAttribute<Rml::String>("data-selected", ""), "true");
     Rml::Element* load_selected = world_selection->GetElementById("load_selected_btn");
     ASSERT_NE(load_selected, nullptr);
@@ -2674,6 +2769,10 @@ TEST_P(UiHotReloadTest, FailedReplacementRemainsUsableAndRepairReplacesOnce) {
         EXPECT_EQ(action, "resume");
         ++callbacks;
     });
+    Luminumbra::Client::Debug::WidgetDef screen;
+    screen.id = "reload.rml";
+    screen.presentation = Luminumbra::Client::Debug::Presentation::Screen;
+    ASSERT_TRUE(ui.Screens().Register(std::move(screen)));
     auto* original = LoadDocumentAndFind(ui, "reload.rml", "pause");
     ASSERT_NE(original, nullptr);
     original->SetAttribute("data-retained", "edited");

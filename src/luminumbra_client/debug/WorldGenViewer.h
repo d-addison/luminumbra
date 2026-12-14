@@ -1,6 +1,8 @@
 #pragma once
 
+#include "debug/AuthoringParameters.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include <array>
 #include <glad/glad.h>
 #include <memory>
 #include <string>
@@ -21,7 +23,10 @@ namespace Luminumbra::Client {
 
 class WorldGenViewer {
 public:
-    WorldGenViewer();
+    explicit WorldGenViewer(std::filesystem::path root);
+    const auto& Fields() const {
+        return m_draft.fields;
+    }
     ~WorldGenViewer();
 
     static const char* LayerArtifactSchema();
@@ -39,7 +44,8 @@ public:
 
     // Draw preview contents. A null live world disables the explicit application operation.
     void DrawContents(Systems::SHIELD_WorldSystem* main_world_system,
-                      Rendering::RenderPipeline& pipeline);
+                      Rendering::RenderPipeline& pipeline,
+                      std::array<char, 256>& filter);
 
 private:
     // Regenerates the preview texture based on current parameters.
@@ -58,6 +64,15 @@ private:
 
     // Generation parameters that can be modified in the UI.
     Systems::TerrainGenParams m_params;
+    void SelectPreset(const std::string& filename);
+    void Preview();
+    std::filesystem::path m_root;
+    std::vector<std::string> m_presets;
+    std::string m_filename, m_error, m_export;
+    nlohmann::json m_preset, m_original;
+    Debug::ParameterDraft m_draft;
+    UI::Edits m_history;
+    bool m_dirty = true;
     int m_seed = 1337;
     char m_seed_buf[128]; // Buffer for text input of seed
 
@@ -73,15 +88,10 @@ private:
     float m_zoom = 1.0f;
     float m_offsetX = 0.0f;
     float m_offsetZ = 0.0f;
-    bool m_showBaseTerrainLayer = true;
-    bool m_showIslandMaskLayer = true;
-    bool m_showCaveLayer = true;
-    bool m_showWaterLayer = true;
-    bool m_showTopologyDeltas = true;
-
+    int m_layer = 0;
     // OpenGL texture for display
     GLuint m_textureID = 0;
-    const int m_textureSize = 512;
+    const int m_textureSize = 192;
     std::vector<unsigned char> m_pixelBuffer;
 };
 
