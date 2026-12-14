@@ -202,6 +202,14 @@ FarFrozenCaptureError FarFrozenWorldSource::Step() {
             auto& hash = identity_;
             hash = 14695981039346656037ULL;
             MixScalar(hash, world_->get_seed());
+            // Match ComputeTerrainParamsHash before appending the separate render scope.
+            if (params.surface_sampling_revision >= Systems::kClimateTerrainRevision) {
+                MixScalar(hash, params.surface_sampling_revision);
+                if (params.biomes_enabled) {
+                    MixScalar(hash, params.temperature_frequency);
+                    MixScalar(hash, params.humidity_frequency);
+                }
+            }
             MixScalar(hash, params.base_frequency);
             MixScalar(hash, params.base_amplitude);
             MixScalar(hash, params.octaves);

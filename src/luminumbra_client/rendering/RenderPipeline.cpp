@@ -1,5 +1,4 @@
 #include "RenderPipeline.h"
-#include "../../include/luminumbra/core/Types.h"
 #include "CelestialBodyModel.h" //  Tier 1: the celestial-body seam
 #include "DiagnosticDrawTable.h"
 #include "DiagnosticReadback.h"
@@ -30,6 +29,7 @@
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
+#include "luminumbra/core/Types.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/LightingComponents.h"
@@ -502,6 +502,7 @@ bool RenderPipeline::startup(u32 screen_width,
     glClearDepth(0.0);
     glDepthFunc(GL_GREATER);
     m_started = false;
+    m_mid_frame_program_creations = 0;
     m_screen_width = screen_width;
     m_screen_height = screen_height;
     // render-scale knob. m_render_scale is seeded from resolved graphics before
@@ -606,7 +607,10 @@ bool RenderPipeline::startup(u32 screen_width,
         m_water_pass->init_water_fallback_textures(m_render_registry);
         init_gpu_pass_timers();
         init_mdi_buffers(); // terrain command/origin stream
-        init_sky_lut();     //  Hillaire 2020 scattering LUT precompute
+        // Menu/preview and direct world entry can render without PrepareHorizon.
+        // Compile the sky kernels outside the timed LUT precompute as well.
+        prewarm_lazy_programs();
+        init_sky_lut();
 
         m_gbuffer_pass->init_instanced_static_mesh(m_root_path);
         m_gbuffer_pass->init_skinned_mesh(m_root_path);
@@ -626,6 +630,10 @@ bool RenderPipeline::startup(u32 screen_width,
 }
 
 void RenderPipeline::shutdown() {
+    if (m_started) {
+        LUMINUMBRA_CORE_INFO("[shader-programs] summary mid_frame_creations={}",
+                             m_mid_frame_program_creations);
+    }
     end_diagnostic_capture();
     cleanup_gpu_resources();
 }
@@ -3272,6 +3280,16 @@ void RenderPipeline::render_frame(entt::registry& registry,
     if (!m_started) {
         return;
     }
+    // Include preparation (sky refresh) and dispatch, even on early return.
+    // Count at glCreateProgram so a binary hit cannot hide a first-frame load.
+    struct CountFramePrograms {
+        std::uint64_t& total;
+        const std::uint64_t before = AttributedGl::programs().creations();
+        ~CountFramePrograms() {
+            total += AttributedGl::programs().creations() - before;
+        }
+    } count_frame_programs{m_mid_frame_program_creations};
+
     //   (the  unlock): prepare once (ALL per-frame CPU mutation),
     // dispatch once (the pure GPU stage sequence over the prepared state), then the
     // per-frame epilogue. Byte-identical to the pre-split monolith by construction —
@@ -4530,27 +4548,50 @@ void RenderPipeline::execute_stage_froxel_inject(const Camera& camera) {
 }
 
 void RenderPipeline::prewarm_lazy_programs() {
-    // Froxel: the volumes are fixed-grid, so nothing here depends on per-frame data.
-    // A failed prewarm latches inside the pass; the first frame's execute_inject then
-    // reports the same failure and disables volumetrics exactly as before.
-    RenderContext froxel_ctx;
-    froxel_ctx.frozen_replay = m_far_world_paired;
-    froxel_ctx.volumetric_quality = m_volumetric_quality;
-    m_froxel_pass->prewarm(froxel_ctx, m_root_path);
+    RenderContext ctx;
+    ctx.frozen_replay = m_far_world_paired;
+    ctx.volumetric_quality = m_volumetric_quality;
+    if (ctx.frozen_replay)
+        return;
 
-    // Glass OIT and lightning overlay: shaders only. The OIT targets borrow the lighting
-    // depth and follow the internal size, so the first glass frame still creates them. A
-    // build that fails here leaves the same state the first use would, so the lazy path in
-    // each pass reports it exactly as before.
-    RenderContext program_ctx;
-    program_ctx.frozen_replay = m_far_world_paired;
-    m_glass_oit_pass->prewarm(program_ctx, m_root_path);
-    m_lighting_pass->prewarm_lightning_overlay(program_ctx);
-    // Build the meter program and SSBO regardless of m_auto_exposure_metered: the
-    // runtime overlay toggle would otherwise compile on a later switch-on. Failure
-    // leaves the first metered frame's lazy path to report it as before; the readback
-    // ring stays lazy.
-    m_luminance_meter_pass->prewarm(program_ctx, m_root_path);
+    // Group variants by the pass that owns their lifetime. Use the same builders
+    // as first use so defines, validation, feature gates and failure latches agree.
+    // Glass targets and the meter readback ring still wait for actual work.
+    struct VariantGroup {
+        const char* programs;
+        void (*prewarm)(RenderPipeline&, const RenderContext&);
+    };
+    static constexpr VariantGroup kShaderVariantManifest[] = {
+        {"sky_view,transmittance,multiscatter",
+         [](RenderPipeline& pipeline, const RenderContext&) {
+             pipeline.m_sky_lut.prewarm_gpu_compute();
+         }},
+        {"froxel_inject,froxel_integrate",
+         [](RenderPipeline& pipeline, const RenderContext& context) {
+             pipeline.m_froxel_pass->prewarm(context, pipeline.m_root_path);
+         }},
+        {"glass_oit,glass_oit_resolve",
+         [](RenderPipeline& pipeline, const RenderContext& context) {
+             pipeline.m_glass_oit_pass->prewarm(context, pipeline.m_root_path);
+         }},
+        {"lightning_overlay",
+         [](RenderPipeline& pipeline, const RenderContext& context) {
+             pipeline.m_lighting_pass->prewarm_lightning_overlay(context);
+         }},
+        {"luminance_reduce",
+         [](RenderPipeline& pipeline, const RenderContext& context) {
+             pipeline.m_luminance_meter_pass->prewarm(context, pipeline.m_root_path);
+         }},
+    };
+
+    for (const auto& group : kShaderVariantManifest) {
+        const auto before = AttributedGl::programs().creations();
+        group.prewarm(*this, ctx);
+        const auto created = AttributedGl::programs().creations() - before;
+        if (created != 0)
+            LUMINUMBRA_CORE_TRACE(
+                "[shader-programs] prewarm variants={} created={}", group.programs, created);
+    }
 }
 
 void RenderPipeline::execute_stage_froxel_integrate(const Camera& camera) {
@@ -5131,9 +5172,6 @@ void RenderPipeline::init_sky_lut() {
     // cost in render telemetry (budget ≤ 8.0 ms on release). Render-only.
     update_time_of_day(0.0f); // seed m_sun.direction for the initial sky-view
     const glm::vec3 toward_sun = -glm::normalize(m_sun.direction);
-    // compile the GPU compute programs OUTSIDE the timed precompute so the
-    // one-time driver shader-compile cost isn't charged to the budget (no-op when the knob is off).
-    m_sky_lut.prewarm_gpu_compute();
     double precompute_ms = 0.0;
     if (m_sky_lut.initialize(toward_sun, &precompute_ms)) {
         m_skyScatterAmbient = m_sky_lut.sky_ambient();
