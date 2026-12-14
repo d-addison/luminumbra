@@ -894,10 +894,22 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         boot = source.split("const bool wrote_metrics = runtime_boot_recorder.write_artifacts();", 1)[1]
         self.assertLess(boot.index("prepare_world_entry();"), boot.index("clear_world(nullptr)"))
         viewer = (ROOT / "src/luminumbra_client/debug/WorldGenViewer.cpp").read_text(encoding="utf-8")
-        application = viewer.split('if (ImGui::Button("Apply & Regenerate"))', 1)[1]
-        self.assertLess(application.index("pipeline.prepare_world_swap();"),
-                        application.index("main_world_system->set_params(m_params)"))
-        self.assertIn("worldGenViewer->DrawContents(liveWorld, renderPipeline);", source)
+        application = body(viewer, 'if (ImGui::Button("Apply & Regenerate"))')
+        live = body(application, "if (main_world_system)")
+        for change in ("set_params(m_params)", "set_seed(m_seed)", "regenerate_all_chunks(nullptr)"):
+            self.assertLess(live.index("pipeline.prepare_world_swap();"),
+                            live.index(f"main_world_system->{change}"))
+        widget = body(source, 'widgetServices["world.generation"] =')
+        self.assertIn(
+            "auto* liveWorld = worldAvailable().available && !scenario_config.active() && "
+            "DeveloperUiAllowed(g_app) ? gameSession->GetWorldSystem() : nullptr;",
+            " ".join(widget.split()),
+        )
+        self.assertIn(
+            'worldGenViewer->DrawContents(liveWorld,renderPipeline,'
+            'developerConsole.Widgets().ParameterFilter("world.generation"));',
+            re.sub(r"\s+", "", widget),
+        )
         scenario = (ROOT / "src/luminumbra_client/core/ScenarioRunnerDrive.cpp").read_text(encoding="utf-8")
         saving = body(scenario, "bool ScenarioRunnerImpl::drivePersistenceRoundtrip()")
         self.assertLess(saving.index("renderPipeline.prepare_world_swap();"),
