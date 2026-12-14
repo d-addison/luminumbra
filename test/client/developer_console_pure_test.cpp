@@ -66,7 +66,12 @@ TEST_F(ConsoleFixture, CompleteInventoryDefaultsBindingsAndUnavailableRows) {
                                        "world.creature_labels",
                                        "ui.data_stream",
                                        "ui.debugger",
-                                       "console.help"};
+                                       "console.help",
+                                       "assets.models",
+                                       "assets.animations",
+                                       "assets.materials",
+                                       "render.environment",
+                                       "system.config"};
     const auto& defs = console.Widgets().List();
     ASSERT_EQ(defs.size(), ids.size());
     for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -1254,7 +1259,7 @@ TEST(DeveloperWidgets, CompleteAdaptersShareRowsCommandsShortcutsAndCloseButtons
     frame.draw = [&](const WidgetDef&, const DrawFn& contents) {
         contents(frame);
     };
-    ASSERT_EQ(console.Widgets().List().size(), 16u);
+    ASSERT_EQ(console.Widgets().List().size(), 21u);
     console.Widgets().DrawVisible(frame, Presentation::PassiveOverlay);
     EXPECT_EQ(draws["perf.hud"], 1);
     EXPECT_EQ(draws["runtime.time_indicator"], 1);
@@ -1361,7 +1366,7 @@ TEST(DeveloperWidgets, MissingServicesStayListedAndResolveCurrentOwners) {
                                 }};
     DeveloperConsole console;
     console.Initialize({}, RegisterDeveloperWidgets(services));
-    EXPECT_EQ(console.Widgets().List().size(), 16u);
+    EXPECT_EQ(console.Widgets().List().size(), 21u);
     const auto* missing = console.Widgets().Find("perf.gpu");
     ASSERT_NE(missing, nullptr);
     EXPECT_FALSE(missing->available().available);

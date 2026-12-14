@@ -224,11 +224,12 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         }
     }
     if (route == KeyRoute::RmlUi) {
-        if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && app.hud.paused)
-            SetGamePaused(window, false);
-        else if (app.hud.codexOpen && playerController && action == GLFW_PRESS &&
-                 (key == playerController->key(Luminumbra::Client::InputAction::ToggleCodex) ||
-                  key == GLFW_KEY_ESCAPE)) {
+        if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && app.hud.paused) {
+            if (!uiManager || !uiManager->Back())
+                SetGamePaused(window, false);
+        } else if (app.hud.codexOpen && playerController && action == GLFW_PRESS &&
+                   (key == playerController->key(Luminumbra::Client::InputAction::ToggleCodex) ||
+                    key == GLFW_KEY_ESCAPE)) {
             // Closing a gameplay screen belongs to that UI, without releasing gameplay actions.
             CloseCodexScreen(app, uiManager);
         } else if (uiManager)
@@ -269,10 +270,10 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
                     playerController->ApplyKeyBindings(systemConfig);
                 if (console)
                     console->RefreshAvailability();
-                if (uiManager)
-                    uiManager->RefreshDeveloperSettings();
             }
         }
+        if (uiManager && app.hud.rebindCaptureAction < 0)
+            uiManager->RefreshDeveloperSettings();
         RefreshInputOwnership(window);
         return;
     }

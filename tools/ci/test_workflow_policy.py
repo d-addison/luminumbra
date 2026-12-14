@@ -5292,6 +5292,18 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
 
 
 class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
+    def test_release_notes_body_is_validated_before_creation(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Create source-only GitHub release", 1)[1].split("\n  binary-linux:", 1)[0]
+        self.assertNotIn("--generate-notes", step)
+        self.assertIn("/releases/generate-notes", step)
+        self.assertIn('--notes-file "$notes"', step)
+        self.assertLess(step.index('python3 -I -B tools/release/release_notes.py "$notes"'),
+                        step.index("gh release create"))
+        import ci_paths
+        self.assertIn("tools/release/test_release_notes.py", ci_paths.PYTHON_TESTS)
+        self.assertIn("tools/release/release_notes.py", ci_paths.CI_ENTRYPOINTS)
+
     def test_binary_sbom_generation_binds_each_released_package(self):
         blocks = jobs((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
         for platform, package, version in (

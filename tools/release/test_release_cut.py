@@ -19,6 +19,7 @@ from hang_guard import HANG_GUARD_SECONDS
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve().with_name("release_cut.py")
+sys.path.insert(0, str(ROOT / "tools" / "release"))
 sys.path.insert(0, str(ROOT / "tools" / "ci"))
 import ci_shell  # noqa: E402
 
@@ -95,6 +96,17 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual((decision.action, decision.tag, decision.sha), ("NOOP", "", ""))
         self.assertTrue(decision.reason)
         self.assertIn(reason.lower(), decision.reason.lower())
+
+    def test_in_progress_required_check_decides_waiting(self):
+        checks = [{"total_count": 1, "check_runs": [{
+            "id": 1, "name": "Linux", "head_sha": HEAD,
+            "status": "in_progress", "conclusion": None}]}]
+        with self.assertRaises(gate.GateError) as failure:
+            gate.validate_check_runs(checks, (("Linux", None),), HEAD, [])
+        self.assertIn(f"waiting for CI on {HEAD}", str(failure.exception))
+        values = main_inputs()
+        values["gates"]["results"] = {"release-gates": "waiting", "native-evidence": "fail"}
+        self.noop(values, f"waiting for CI on {HEAD}")
 
     def test_rc_and_final_are_cut_on_main(self):
         for version, action, tag in (("0.3.2-rc.1\r\n", "CUT-RC", "v0.3.2-rc.1"),

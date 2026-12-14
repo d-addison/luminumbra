@@ -3,6 +3,7 @@
 #include "debug/DeveloperConsole.h"
 
 namespace Luminumbra::Client::Debug {
+void ApplyDeveloperTheme();
 void PrepareDeveloperPanel(const std::optional<DeveloperPanelLayout>& layout,
                            float width,
                            float height);

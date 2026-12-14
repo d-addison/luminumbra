@@ -369,6 +369,8 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
     if gates["commit"].lower() != head_sha:
         return _noop("Gate results are stale: commit differs from head.")
     results = gates.get("results")
+    if branch == "main" and isinstance(results, dict) and results.get("release-gates") == "waiting":
+        return _noop(f"waiting for CI on {head_sha}")
     for name in (PROMOTE_GATES if branch == "devel" else REQUIRED_GATES):
         if not isinstance(results, dict) or results.get(name) != "pass":
             return _noop(f"Required gate {name} is missing or not pass.")

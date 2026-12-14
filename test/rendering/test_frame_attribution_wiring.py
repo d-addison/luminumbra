@@ -6232,7 +6232,12 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
         self.assertIn("EXPECT_GE(luma, 28);", native)
-        self.assertIn("EXPECT_LE(luma, .75f * day_luma);", native)
+        self.assertIn("EXPECT_LE(luma / day_luma, .50f)", native)
+
+    def test_skybox_receives_the_actual_moon_phase(self):
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        sky = block(pipeline, "RenderContext RenderPipeline::make_skybox_context(")
+        self.assertIn("ctx.moon_illumination = m_moonIllumination;", sky)
 
     def test_lunar_albedo_retains_material_chroma_in_both_shipping_paths(self):
         for path in ("lighting_pass.frag", "foliage.frag"):
