@@ -5834,6 +5834,14 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.workflow = (ROOT / ".github/workflows/release-records.yml").read_text(encoding="utf-8")
         self.jobs = jobs(self.workflow)
 
+    def test_promotion_preflight_precedes_branch_publication(self):
+        workflow = jobs((ROOT / ".github/workflows/release-cut.yml").read_text())
+        self.assertIn('--promotion-repo-root "$GITHUB_WORKSPACE"', workflow["decide"])
+        self.assertIn("needs: decide", workflow["promote"])
+        fast = jobs((ROOT / ".github/workflows/ci.yml").read_text())["fast-compile"]
+        self.assertIn("fetch-depth: 0", fast)
+        self.assertIn("promotion: units already ratcheted on devel", fast)
+
     def test_every_job_that_launches_the_client_acquires_game_assets_first(self):
         # The client refuses to open a world without the acquired runtime asset pack, and
         # a clean self-hosted checkout has none: a job that launches it must acquire first.
@@ -6219,7 +6227,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "872a12525b87430e793317fc4c2282990d14e3ad9e358d957b84cc6c58dfd5a2")
+                         "7835fb23b0f78683b21e151d0d795e884077dfeeee86e2b31dda926c66fc1886")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -6547,6 +6555,14 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+
+    def test_decide_logs_each_branch_and_validator_tail(self):
+        shell = value(steps(jobs(self.workflow)["decide"])[1], "run", 8)
+        self.assertIn('echo "$branch: action=$action reason=$(jq -r \'.reason\' decision.json)"', shell)
+        self.assertIn('tail -n 30 "${RUNNER_TEMP}/release-gates-$branch.log"', shell)
+        self.assertIn("--waiting-exit-code 3", shell)
+        self.assertIn('if test "$gate_status" = 3; then release_gate=waiting; fi', shell)
+        self.assertLess(shell.index('echo "$branch: action='), shell.index("# Consider a ready devel"))
 
     def test_dry_run_checks_credentials_in_the_release_environment(self):
         blocks = jobs(self.workflow)

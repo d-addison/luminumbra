@@ -38,6 +38,10 @@ the sha256 fingerprint the deferral message prints and a reason, applies to that
 exact selection only, and is logged by the run. Violations in the analyzed subset
 still fail.
 
+Committed-only release promotions whose content matches reachable devel history
+(except VERSION and release-gate records) reuse that ratchet and report
+"promotion: units already ratcheted on devel". Other events retain the pair cap.
+
 Exit status: 0 passed (or a deferral accepted by the committed override), 1 ratchet
 violation, 2 error, 3 time budget exhausted, 4 selection deferred.
 """
@@ -379,6 +383,51 @@ def header_consumers(args, root: Path, budget, label: str, entries: list[dict], 
     return consumers
 
 
+PROMOTION_MESSAGE = "promotion: units already ratcheted on devel"
+RELEASE_BRANCH = re.compile(r"release/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-rc\.[1-9]\d*)?")
+
+
+def promotion_base(root: Path, *, head="HEAD", event=None, base=None, branch=None, ref=None) -> str | None:
+    """Prove promotion content against a reachable devel commit, never a branch name alone.
+
+    VERSION and release-gate records are the only release-tooling differences.
+    Every other blob and mode (including compiler policy and baseline) must match.
+    Missing history or an unrecognized event keeps the ordinary bounded ratchet.
+    """
+    event = os.environ.get("GITHUB_EVENT_NAME", "") if event is None else event
+    base = os.environ.get("GITHUB_BASE_REF", "") if base is None else base
+    branch = os.environ.get("GITHUB_HEAD_REF", "") if branch is None else branch
+    ref = os.environ.get("GITHUB_REF", "") if ref is None else ref
+    if not ((event == "pull_request" and base == "main" and RELEASE_BRANCH.fullmatch(branch))
+            or (event == "push" and ref == "refs/heads/main")):
+        return None
+
+    def git(*arguments):
+        result = subprocess.run(["git", "--no-replace-objects", *arguments], cwd=root,
+                                capture_output=True, text=True, check=True)
+        return result.stdout.rstrip("\n")
+
+    try:
+        candidate = git("rev-parse", "--verify", head + "^{commit}")
+        devel = git("merge-base", candidate, "refs/remotes/origin/devel")
+        if event == "push":
+            parents = git("rev-list", "--parents", "-n", "1", candidate).split()[1:]
+            if len(parents) != 2:
+                return None
+            # A records merge or ordinary main change is not a fresh promotion.
+            if git("merge-base", parents[0], devel) == devel:
+                return None
+            if git("merge-base", parents[1], devel) != devel:
+                return None
+        changed = git("diff", "--name-only", "-z", devel, candidate, "--").split("\0")
+        if any(path and path != "VERSION" and not path.startswith("docs/release-gates/")
+               for path in changed):
+            return None
+        return devel
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> list[tuple[str, dict]]:
     """Return the (compiler, entry) pairs to analyze, ordered by compiler then path."""
     scoped = {label: sorted((e for e in entries if in_scope(e["file"].relative_to(root).as_posix())),
@@ -459,6 +508,13 @@ def run(args, root: Path) -> int:
             raise CT.BudgetExceeded("the job's own setup used the time left before its timeout")
         if not 1 <= args.jobs <= 4:
             raise RatchetError("--jobs must be between 1 and 4")
+        promotion = None
+        if args.committed_only and not (args.all or args.tu or args.seed or args.shrink_only):
+            promotion = promotion_base(root)
+        if promotion:
+            summary.update(status="passed", promotion=PROMOTION_MESSAGE, analyzed=0, devel=promotion)
+            print(f"strict ratchet: {PROMOTION_MESSAGE} ({promotion})")
+            return 0
         baseline_path = args.baseline
         if args.seed:
             if (root / baseline_path).exists():

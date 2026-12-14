@@ -90,6 +90,19 @@ def release_script(block):
     return block.split("        run: |\n", 1)[1]
 
 
+class PromotionRatchetPreflightTests(unittest.TestCase):
+    def test_promote_refuses_unproven_selection_before_publishing(self):
+        # Missing devel proof must never admit a potentially whole-release selection.
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, "-B", str(SCRIPT), "promotion-preflight",
+                                     "--repo-root", directory, "--branch", "release/v1.2.3-rc.1",
+                                     "--base", "main", "--candidate", "HEAD"],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("selection may defer", result.stderr)
+        self.assertIn("devel", result.stderr)
+
+
 class DecisionTests(unittest.TestCase):
     def noop(self, values, reason):
         decision = cut.decide(**values)
@@ -1308,6 +1321,58 @@ class CliTests(unittest.TestCase):
         self.files["VERSION"].unlink()
         self.assertEqual(self.candidate_cli("main").returncode, 1)
         self.assertEqual(self.run_cli("candidate", "--branch", "main", "--head", HEAD).returncode, 2)
+
+    def test_promote_refuses_a_previous_main_selection_that_would_defer(self):
+        def git(*arguments):
+            return subprocess.run(["git", *arguments], cwd=self.root, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        git("init", "--quiet", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        git("add", "VERSION")
+        git("commit", "--quiet", "-m", "base")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("checkout", "--quiet", "-b", "devel")
+        directory = self.root / "src/luminumbra_client/audio"
+        directory.mkdir(parents=True)
+        for index in range(41):
+            (directory / f"Unit{index}.cpp").write_text("// ratcheted\n", encoding="utf-8")
+        git("add", "src")
+        git("commit", "--quiet", "-m", "ratcheted release")
+        sha = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/devel", sha)
+        gates = inputs()["gates"]
+        gates["commit"] = sha
+        self.files["gates"].write_text(json.dumps(gates), encoding="utf-8")
+        main, branches, prs = (self.root / name for name in ("main-version", "branches", "prs"))
+        main.write_text("0.3.1\n", encoding="utf-8")
+        branches.write_text("", encoding="utf-8")
+        prs.write_text("[]", encoding="utf-8")
+        extra = ("--head", sha, "--main-version-file", str(main), "--branches", str(branches),
+                 "--open-prs", str(prs), "--devel-in-main", "false")
+        # Exercise the decision with the preflight wiring actually used by the
+        # workflow; the original workflow admits the oversized main-only merge.
+        workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        if '--promotion-repo-root "$GITHUB_WORKSPACE"' in workflow:
+            extra += ("--promotion-repo-root", str(self.root))
+        result = self.decide_cli(*extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["action"], "PROMOTE")
+        # Previous main has acquired 41 unratcheted units (82 pairs). The release
+        # merge would introduce them into the candidate and lose the zero-pair proof.
+        git("checkout", "--quiet", "main")
+        directory.mkdir(parents=True, exist_ok=True)
+        for index in range(41):
+            (directory / f"MainOnly{index}.cpp").write_text("// not on devel\n", encoding="utf-8")
+        git("add", "src")
+        git("commit", "--quiet", "-m", "main-only code")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        result = self.decide_cli(*extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        decision = json.loads(result.stdout)
+        self.assertEqual(decision["action"], "NOOP")
+        self.assertIn("selection may defer above 40 pairs", decision["reason"])
+        self.assertIn("through devel first", decision["reason"])
 
     def test_promotion_inputs_through_the_cli(self):
         self.files["tags"].write_text(f"{OTHER}\trefs/tags/v0.3.2-rc.1\n", encoding="utf-8")

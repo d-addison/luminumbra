@@ -1,5 +1,0 @@
-{
-  "schema": 1,
-  "selection": "2d632ac7e9896f363007c7e173ec3de8cd329ce9cdf593c775095d39c7d660d8",
-  "reason": "Shared header changes in v0.3.3 integration batch 2 select the full client scope, including the new glass reveal target test. Ten local --tu runs against the devel baseline covered all 303 translation units and reproduced this fingerprint from 396 GCC and 396 Clang commands. All 151 diagnostics matched the unchanged baseline. Remove this file once the batch lands."
-}
