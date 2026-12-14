@@ -1108,6 +1108,20 @@ class DeliveryRefusals(unittest.TestCase):
             with mock.patch.object(M, "REVISION", commit), mock.patch.object(M, "FILE_COUNT", 2):
                 yield source, spec, nested
 
+    def test_local_pack_supplies_a_fresh_checkout_without_fetch(self):
+        with self.small_git_source() as (source, spec, _), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            M.git(source, "pack-objects", "--all", str(root / "fixture"))
+            pack, = root.glob("*.pack")
+            spec.delivery = {}
+            workspace = M.Workspace(root / "build", spec)
+            workspace.initialize()
+            with mock.patch.object(workspace, "publish") as publish, mock.patch.object(M, "git", wraps=M.git) as git:
+                workspace.download(pack)
+            publish.assert_called_once()
+            self.assertNotIn("fetch", [call.args[1] for call in git.call_args_list])
+            M.verify_git(workspace.stage, spec)
+
     def test_verification_combines_revision_and_index_queries(self):
         with self.small_git_source() as (source, spec, nested):
             with mock.patch.object(M, "git", wraps=M.git) as git:
