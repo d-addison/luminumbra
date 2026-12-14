@@ -179,6 +179,7 @@ private:
         std::optional<FarVolumeWantedRequest> history;
         World::FarVolumeRequest resolved, history_span;
         FarVolumeEligibility eligibility = FarVolumeEligibility::Wanted;
+        bool retried = false;
         std::uint64_t building_age_frames = 0;
         std::optional<FarVolumeBuildStatus> build_failure;
         std::optional<FarVolumeUploadError> upload_failure;
@@ -234,7 +235,8 @@ private:
     std::unique_ptr<Admission> admission_;
     FarHandoffAdmissionStatus admission_status_ = FarHandoffAdmissionStatus::Idle;
     FarHandoffTileObservation ObserveEntry(const Entry&) const;
-    void Reject(Entry&, FarVolumeFrameResult&);
+    struct Rejection;
+    void Reject(Entry&, FarVolumeFrameResult&, const Rejection&);
     World::FarVolumeTierMemory& memory_;
     World::FarVolumeMemoryLease control_;
     const std::thread::id owner_ = std::this_thread::get_id();

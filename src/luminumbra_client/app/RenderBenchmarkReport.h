@@ -126,8 +126,36 @@ inline void add_far_budget_reporting(nlohmann::json& report,
         }
         return "unknown";
     };
+    // Keep per-render deltas for consumers which sum their own windows.
+    // Include warmup in the capture totals even when all measured rows are idle.
+    using Work = Rendering::FarVolumeTierWork;
+    std::array<Work, World::kFarTierCount> capture{}, measured{};
+    const auto accumulate = [](Work& total, const Work& frame) {
+        total.build_attempts += frame.build_attempts;
+        total.dispatched += frame.dispatched;
+        total.completed += frame.completed;
+        total.upload_attempts += frame.upload_attempts;
+        total.uploaded += frame.uploaded;
+        total.upload_bytes += frame.upload_bytes;
+        total.successful_upload_bytes += frame.successful_upload_bytes;
+        total.rejected += frame.rejected;
+        total.evicted += frame.evicted;
+    };
+    const auto encode_work = [](const Work& work) {
+        return nlohmann::json{{"build_attempts", work.build_attempts},
+                              {"dispatched", work.dispatched},
+                              {"completed", work.completed},
+                              {"upload_attempts", work.upload_attempts},
+                              {"uploaded", work.uploaded},
+                              {"upload_bytes", work.upload_bytes},
+                              {"successful_upload_bytes", work.successful_upload_bytes},
+                              {"rejected", work.rejected},
+                              {"evicted", work.evicted}};
+    };
     nlohmann::json block = {{"schema", "luminumbra.far_budget.v1"},
                             {"origin", "before_first_advancement"},
+                            {"work_scope", "per_render_frame"},
+                            {"work_totals", nlohmann::json::array()},
                             {"origin_ms", 0},
                             {"deadline_ms", 90000},
                             {"storage_complete", storage_complete},
@@ -156,6 +184,9 @@ inline void add_far_budget_reporting(nlohmann::json& report,
             const auto& resident = tier.observation.resident;
             const auto& memory = resident.memory;
             const auto& work = tier.work;
+            accumulate(capture[i], work);
+            if (frame.timing_frame)
+                accumulate(measured[i], work);
             row["tiers"].push_back({{"tier", i + 1},
                                     {"current_coverage", tier.current_coverage},
                                     {"wanted", resident.wanted},
@@ -174,16 +205,7 @@ inline void add_far_budget_reporting(nlohmann::json& report,
                                       {"total_bytes", memory.bytes_total},
                                       {"peak_bytes", memory.peak_total},
                                       {"admission_refusals", memory.admission_refusals}}},
-                                    {"work",
-                                     {{"build_attempts", work.build_attempts},
-                                      {"dispatched", work.dispatched},
-                                      {"completed", work.completed},
-                                      {"upload_attempts", work.upload_attempts},
-                                      {"uploaded", work.uploaded},
-                                      {"upload_bytes", work.upload_bytes},
-                                      {"successful_upload_bytes", work.successful_upload_bytes},
-                                      {"rejected", work.rejected},
-                                      {"evicted", work.evicted}}}});
+                                    {"work", encode_work(work)}});
         }
         block["frames"].push_back(std::move(row));
         nlohmann::json fill = {{"event", frame.event},
@@ -203,6 +225,10 @@ inline void add_far_budget_reporting(nlohmann::json& report,
         else
             block["fills"].back() = std::move(fill);
     }
+    for (std::size_t i = 0; i < capture.size(); ++i)
+        block["work_totals"].push_back({{"tier", i + 1},
+                                        {"capture", encode_work(capture[i])},
+                                        {"measured", encode_work(measured[i])}});
     report["far_budget"] = std::move(block);
 }
 

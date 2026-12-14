@@ -612,14 +612,17 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
         EXPECT_GT(limits.rendering.budgets.bytes[tier],
                   2 * retained[tier] + limits.rendering.build_headroom_bytes);
     // The near tiles at (-1, -3) exercise dense cave geometry and the
-    // combined terrain/water index bound. Keep one real tile from every
-    // tier in the short run and the entire reference set on demand.
-    if (Core::ReadEnvironment("LUMINUMBRA_TEST_FULL_FAR_CAPTURE") != "1") {
+    // combined terrain/water index bound. Include the T2 tile that exhausted
+    // the native pool under overlap, and the entire reference set on demand.
+    const bool full = Core::ReadEnvironment("LUMINUMBRA_TEST_FULL_FAR_CAPTURE") == "1";
+    if (!full) {
         std::erase_if(wanted, [](const auto& key) {
+            if (key == FarTileKey{2, -3, -1})
+                return false;
             return key.tier == kFarTierCount ? key.tx != -2 || key.tz != -2
                                              : key.tx != -1 || key.tz != -3;
         });
-        ASSERT_EQ(wanted.size(), kFarTierCount);
+        ASSERT_EQ(wanted.size(), kFarTierCount + 1);
     }
     ASSERT_TRUE(controller.Request(wanted));
     bool used_warmup_slice = false;
@@ -645,9 +648,28 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
         << " wanted " << wanted.size() << " admission " << controller.work().admission_work;
     ASSERT_EQ(selected.refusal, FarWorldRefusal::None);
     // Drain the real builds, including every tier in the full preset run.
+    const auto pool = renderer.SessionMemoryPool(2);
+    ASSERT_TRUE(pool);
+    std::size_t dispatched = 0, completed = 0, rejected = 0, uploaded = 0;
     for (std::size_t pass = 0; pass <= wanted.size(); ++pass) {
+        // Model the last two V2 workers sharing scratch after 22 uploads.
+        // The isolated retry must still fit alongside all 23 native uploads.
+        FarVolumeMemoryLease overlap(*pool);
+        if (!full && pass >= 2) {
+            constexpr auto source_and_controls = 288'435'632u;
+            const auto available = pool->limit() - source_and_controls;
+            const auto scratch =
+                pass == 2 ? (available - 235'168'836u) / 2 : available - 245'802'336u;
+            ASSERT_GE(pool->limit() - pool->used(), scratch);
+            ASSERT_TRUE(overlap.TryCharge(pool->limit() - pool->used() - scratch));
+        }
         ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
         const auto& snapshot = renderer.Diagnostic();
+        const auto work = Client::Measurement::ProjectFarBudget(snapshot).tiers[1].work;
+        dispatched += work.dispatched;
+        completed += work.completed;
+        rejected += work.rejected;
+        uploaded += work.uploaded;
         for (std::size_t tier = 0; tier < snapshot.tiers.size(); ++tier)
             EXPECT_EQ(snapshot.tiers[tier].resident.request_rejected, 0u) << "T" << tier + 1;
         if (controller.Pump(frame, /*benchmark_warmup=*/true) == Controller::Phase::Complete)
@@ -657,9 +679,16 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
         jobs.shutdown();
         jobs.startup(2);
     }
+    if (!full) {
+        EXPECT_EQ(rejected, 1u);
+        EXPECT_EQ(dispatched, 3u);
+        EXPECT_EQ(completed, 3u);
+        EXPECT_EQ(uploaded, 2u);
+    }
     EXPECT_EQ(controller.phase(), Controller::Phase::Complete);
     EXPECT_TRUE(Client::Measurement::ProjectFarBudget(renderer.Diagnostic()).current_coverage);
     EXPECT_TRUE(renderer.Diagnostic().latest_target_ready);
+    EXPECT_NE(renderer.Diagnostic().manifest_fingerprint, 0u);
     EXPECT_TRUE(FarWorldReportState(renderer.Diagnostic()).coverage_settled);
     controller.Cancel();
 }
@@ -826,11 +855,16 @@ public:
     // A separate scoped attachment below owns the sink; this class only stores
     // a bounded terminal line and count, never the complete logging stream.
     std::string line;
-    unsigned receipts = 0;
+    unsigned receipts = 0, rejections = 0;
+    std::string rejection;
 
 private:
     void sink_it_(const spdlog::details::log_msg& message) override {
         const std::string_view text(message.payload.data(), message.payload.size());
+        if (text.starts_with("Far ladder request rejected") && text.size() <= 2048) {
+            rejection.assign(text);
+            ++rejections;
+        }
         if (text.starts_with("Far ladder diagnostics refresh:") && text.size() <= 2048) {
             line.assign(text);
             ++receipts;
@@ -839,15 +873,117 @@ private:
     void flush_() override {}
 };
 
+struct ReceiptCapture {
+    const std::shared_ptr<RefreshReceipt> sink = std::make_shared<RefreshReceipt>();
+    ReceiptCapture() {
+        Log::GetDispatcherSink()->Attach(sink);
+    }
+    ~ReceiptCapture() {
+        Log::GetDispatcherSink()->Detach(sink);
+    }
+};
+
+TEST_F(FarWorldSessionController, RejectedT2BuildRetriesAfterScratchPressureAndCompletesRefresh) {
+    using namespace Luminumbra::Client::Measurement;
+    ReceiptCapture capture;
+    const std::array<FarTileKey, 6> wanted{
+        {{1, 0, 0}, {2, 0, 0}, {2, -3, -1}, {3, 0, 0}, {4, 0, 0}, {5, 0, 0}}};
+    ASSERT_NO_FATAL_FAILURE(Admit(wanted));
+    const auto pool = renderer.SessionMemoryPool(2);
+    ASSERT_TRUE(pool);
+    const auto& snapshot = renderer.Diagnostic();
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+        jobs.shutdown();
+        jobs.startup(1);
+    }
+    // Hold the only worker until the nearer T2 result has uploaded and the
+    // last T2 request has passed the owner's headroom check. Reproduce another
+    // build consuming the tier pool before that worker's first allocation.
+    std::latch entered{1}, release{1};
+    jobs.dispatch([&] {
+        entered.count_down();
+        release.wait();
+    });
+    entered.wait();
+    AdvanceAndCapture();
+    FarVolumeMemoryLease scratch(*pool);
+    const bool charged = scratch.TryCharge(pool->limit() - pool->used());
+    release.count_down();
+    jobs.shutdown();
+    scratch.Reset();
+    ASSERT_TRUE(charged);
+    ASSERT_EQ(snapshot.tiers[1].resident.settled, 1u);
+    ASSERT_EQ(snapshot.upload.tiers[1].dispatched, 1u);
+    ASSERT_EQ(pool->refusals(), 1u);
+    jobs.startup(1);
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    ASSERT_EQ(snapshot.upload.tiers[1].rejected, 1u);
+    EXPECT_EQ(snapshot.serving_serial, snapshot.target_serial);
+    EXPECT_FALSE(snapshot.latest_target_ready);
+    EXPECT_EQ(snapshot.manifest_fingerprint, 0u);
+    EXPECT_TRUE(LadderBuildsPending(snapshot));
+    EXPECT_EQ(controller.Pump(frame), Controller::Phase::Waiting);
+    EXPECT_EQ(snapshot.upload.tiers[1].dispatched, 1u);
+    for (std::size_t i = 0; i < snapshot.tiers.size(); ++i)
+        EXPECT_EQ(snapshot.tiers[i].resident.settled, 1u);
+    jobs.shutdown();
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    EXPECT_EQ(controller.Pump(frame), Controller::Phase::Complete);
+    EXPECT_TRUE(snapshot.latest_target_ready);
+    EXPECT_NE(snapshot.manifest_fingerprint, 0u);
+    EXPECT_TRUE(FarWorldReportState(snapshot).coverage_settled);
+    EXPECT_TRUE(ProjectFarBudget(snapshot).current_coverage);
+    EXPECT_FALSE(LadderBuildsPending(snapshot));
+    EXPECT_EQ(snapshot.tiers[1].resident.settled, 2u);
+    EXPECT_EQ(snapshot.upload.tiers[1].uploaded, 1u);
+    controller.Cancel();
+    const auto& sink = *capture.sink;
+    EXPECT_EQ(sink.receipts, 1u);
+    EXPECT_NE(sink.line.find("outcome=Complete"), std::string::npos);
+    EXPECT_EQ(sink.rejections, 1u);
+    for (const auto* field : {"tier=2 ",
+                              "key=[2,-3,-1]",
+                              "requested_span=[-288,31]",
+                              "reason=PoolAdmission",
+                              "attempt=1 ",
+                              "requested_bytes=137288 ",
+                              "used_bytes=268435456 ",
+                              "limit_bytes=268435456 ",
+                              "retry=true"})
+        EXPECT_NE(sink.rejection.find(field), std::string::npos) << field << " " << sink.rejection;
+}
+
+TEST_F(FarWorldSessionController, PersistentT2RejectionStopsAfterOneRetryAndRefusesRefresh) {
+    ReceiptCapture capture;
+    const std::array<FarTileKey, 2> wanted{{{2, -3, -1}, {5, 0, 0}}};
+    ASSERT_NO_FATAL_FAILURE(Admit(wanted));
+    const auto pool = renderer.SessionMemoryPool(2);
+    ASSERT_TRUE(pool);
+    pool->RefuseAttemptsFrom(pool->attempts());
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+        EXPECT_EQ(renderer.LastFrame().tiers[1].dispatched, 1u);
+        jobs.shutdown();
+        jobs.startup(1);
+    }
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    EXPECT_EQ(renderer.LastFrame().tiers[1].rejected, 1u);
+    EXPECT_EQ(renderer.LastFrame().dispatched, 0u);
+    EXPECT_FALSE(renderer.Diagnostic().latest_target_ready);
+    EXPECT_FALSE(Client::Measurement::LadderBuildsPending(renderer.Diagnostic()));
+    EXPECT_EQ(controller.Pump(frame), Controller::Phase::Refused);
+    EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Refused);
+    EXPECT_EQ(capture.sink->rejections, 2u);
+    EXPECT_NE(capture.sink->rejection.find("attempt=2 "), std::string::npos);
+    EXPECT_NE(capture.sink->rejection.find("retry=false"), std::string::npos);
+    EXPECT_EQ(capture.sink->receipts, 1u);
+    EXPECT_NE(capture.sink->line.find("outcome=Refused"), std::string::npos);
+}
+
 TEST_F(FarWorldSessionController, DiagnosticsReceiptsCoverCompletionRefusalAndCancellation) {
-    const auto sink = std::make_shared<RefreshReceipt>();
-    Log::GetDispatcherSink()->Attach(sink);
-    struct Detach {
-        const std::shared_ptr<RefreshReceipt>& sink;
-        ~Detach() {
-            Log::GetDispatcherSink()->Detach(sink);
-        }
-    } detach{sink};
+    ReceiptCapture capture;
+    const auto& sink = capture.sink;
     ASSERT_NO_FATAL_FAILURE(ConfigureSource());
     ASSERT_NO_FATAL_FAILURE(Admit());
     EXPECT_EQ(sink->receipts, 0u);

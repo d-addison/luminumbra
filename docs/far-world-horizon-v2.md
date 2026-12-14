@@ -45,10 +45,12 @@ draw or `submission_refusal` alone leaves the selected mode intact.
 
 `DefaultPresetAdmitsLadderWithinQualificationWarmup` reads the default preset,
 seed, camera position and warmup from the far-budget matrix. The standard test
-checks full-set capacity and builds one tile per tier from the saved world.
-It drains the job system, uploads to a fake GPU backend and checks all-tier
-coverage. The extended release test exercises all 116 wanted tiles without
-a client.
+checks full-set capacity and builds one tile per tier plus V2 at `(-3, -1)`
+from the saved world. A temporary pool reservation simulates the last two V2
+workers sharing scratch after 22 uploads. The test requires one rejection
+and a successful retry within the space left after 23 uploads. It drains the
+job system, uploads to a fake GPU backend and checks all-tier coverage. The
+extended release test exercises all 116 wanted tiles without a client.
 
 ```sh
 cmake --build --preset release --target common_tests -j4
@@ -68,6 +70,36 @@ in tiers V1 through V5. The session limits allow serving and target sets to
 coexist during a refresh and reserve space for tile builds. These figures
 describe a headless CPU capture. Native GPU coverage and performance still
 require separate measurement.
+
+## Rejected session requests
+
+The scheduler checks for 64 MiB of free space before dispatch. Growing a
+buffer requires room for both buffers, sibling scratch and resident data.
+In the native capture the V2 pool peaked at 797,564,692 of 805,306,368 bytes.
+The headless overlap test reproduced a 29,360,128-byte vertex allocation
+with 787,995,898 bytes in use. The capture recorded only the peak and refusal
+count, so the worker's exact figures on that run are unknown.
+
+After a pool refusal or interrupted dispatch, the scheduler returns the tile
+to `Wanted` for one retry. It drains that tier's workers and retained results,
+then runs the retry alone through upload. Frame attempt and byte limits still
+apply. Benchmark warmup stays active while the retry is outstanding.
+
+Each rejection produces one `Far ladder request rejected` warning with the
+tier, key, publication serial, requested and resolved spans, reason, limits,
+attempt number and retry decision. For `PoolAdmission`, `requested_bytes`
+and `used_bytes` come from the failing worker's reservation check. An
+invalid request, a hard limit or an exhausted retry leaves the tile in
+`RequestRejected` and ends the refresh with `AdmissionFailed`. The failed
+tile cannot qualify as covering. A new publication can retry it.
+
+The refresh receipt reports `Complete` only after all target pairs cover
+with complete water. Cancelling a session while it waits for a tile records
+`Cancelled` even if the source and preparation stages finished successfully.
+The cold fill clock starts before preparation, independently of this receipt.
+When the first accepted publication advances the bake generation from zero,
+the measurement starts an `edit_bake` event. A successful bake leaves any
+earlier cold timeout in the report.
 
 ## Native diagnostics measurement
 
@@ -119,7 +151,9 @@ add these arguments to the otherwise identical capture commands:
 declared as `"cli:--systems-config":"legacy-systems.json"` (or the Ladder path).
 The Ladder declaration also includes `"cli:--far-ladder-diagnostics":"true"`.
 Use v3 for `--declare-render-overrides`, whose object must exactly match all
-observed render overrides. The Ladder run must show effective Ladder on settled
+observed render overrides. When supplying `--runtime-artifact-dir`, declare
+`cli:--runtime-artifact-dir` with the same argument in the override file.
+The Ladder run must show effective Ladder on settled
 measured frames; use `--ladder-baseline` to require every measured frame to meet
 the full Ladder coverage and authority checks. Keep profile, capture size,
 warmup and measured frame count identical within each reference pair.

@@ -134,6 +134,19 @@ breakdown and unsigned counter bounds. Serialization runs after measurement. Sto
 bounded to 36000 fixed observations, checked before allocation. Overflow
 refuses evidence through `storage_complete=false` rather than overwriting rows.
 
+The `work_scope` value `per_render_frame` identifies `frames[].tiers[].work`
+as the work of that render. A settled frame can have zero work even after a
+large fill. Each of the five entries in `work_totals` identifies its `tier`
+and sums the same nine counters in two windows. `capture` includes every
+recorded render from the armed origin, including loading and warmup.
+`measured` includes only renders with a `timing_frame`. Multiple renders
+joined to one timing frame each contribute once. The reader checks both
+totals against the rows. Older v1 captures omit both new fields.
+Completions include failed builds. A successful retry contributes another
+dispatch and completion, and the rejected attempt stays in `rejected`.
+The separate `far_world` tier field `request_rejected` counts tiles that
+remain in that state at the time of the observation.
+
 `fills` records the cold event separately from epoch, edit/bake, cohort and
 coverage-loss refill events. Each event retains its origin, explicit cohort
 acceptance, per-tier completion timestamps and all-tier completion, or an

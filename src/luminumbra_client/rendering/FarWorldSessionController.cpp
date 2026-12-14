@@ -536,6 +536,18 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
         const auto* diagnostic = renderer_.SessionDiagnostic();
         if (diagnostic && FarWorldHandoffTargetReady(*diagnostic))
             phase_ = Phase::Complete;
+        else if (diagnostic && diagnostic->captured && diagnostic->complete) {
+            // A transient rejection remains Wanted until its isolated retry.
+            // A terminal refusal cannot make progress on this publication.
+            for (std::size_t i = 0; i < diagnostic->tile_count; ++i) {
+                const auto& tile = diagnostic->tiles[i].observation;
+                if (tile.target &&
+                    tile.target_eligibility == FarVolumeEligibility::RequestRejected) {
+                    Refuse(FarWorldRefusal::AdmissionFailed);
+                    return phase_;
+                }
+            }
+        }
     }
     if (phase_ != Phase::Refused && state.deadline.expired()) {
         Refuse(FarWorldRefusal::AdmissionFailed, {Producer::Error::DeadlineExceeded});

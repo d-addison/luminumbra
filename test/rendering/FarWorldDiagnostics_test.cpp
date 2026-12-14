@@ -1090,6 +1090,53 @@ TEST(FarBudgetMeasurement, ColdFillIncludesWarmupAndRequiresCurrentCoverage) {
     EXPECT_FALSE(ProjectFarBudget(snapshot).accepted);
 }
 
+TEST(FarBudgetMeasurement, TierWorkTotalsIncludeWarmupAndSeparateMeasuredRenders) {
+    using namespace Luminumbra::Client::Measurement;
+    FarBudgetMeasurement measurement(4);
+    FarBudgetObservation observation;
+    auto& work = observation.tiers[1].work;
+    observation.render_frame = 1;
+    work = {.dispatched = 2, .build_attempts = 2};
+    ASSERT_TRUE(measurement.record(observation, 1, 1));
+    observation.render_frame = 2;
+    work = {.dispatched = 1,
+            .completed = 2,
+            .uploaded = 1,
+            .rejected = 1,
+            .build_attempts = 1,
+            .upload_attempts = 1,
+            .upload_bytes = 100,
+            .successful_upload_bytes = 100};
+    ASSERT_TRUE(measurement.record(observation, 2, 1));
+    observation.render_frame = 3;
+    work = {.completed = 1,
+            .uploaded = 1,
+            .upload_attempts = 1,
+            .upload_bytes = 50,
+            .successful_upload_bytes = 50};
+    ASSERT_TRUE(measurement.record(observation, 3, 1, 400));
+    observation.render_frame = 4;
+    work = {};
+    ASSERT_TRUE(measurement.record(observation, 4, 1, 401));
+    nlohmann::json report;
+    add_far_budget_reporting(report, measurement, true);
+    const auto& block = report.at("far_budget");
+    EXPECT_EQ(block.at("frames").back().at("tiers").at(1).at("work").at("uploaded"), 0);
+    ASSERT_TRUE(block.contains("work_scope"));
+    EXPECT_EQ(block.at("work_scope"), "per_render_frame");
+    const auto& totals = block.at("work_totals");
+    ASSERT_EQ(totals.size(), kFarTierCount);
+    EXPECT_EQ(totals.at(0).at("capture").at("dispatched"), 0);
+    EXPECT_EQ(totals.at(1).at("tier"), 2);
+    const auto& all = totals.at(1).at("capture");
+    EXPECT_EQ(all.at("dispatched"), 3);
+    EXPECT_EQ(all.at("completed"), 3);
+    EXPECT_EQ(all.at("uploaded"), 2);
+    EXPECT_EQ(all.at("rejected"), 1);
+    EXPECT_EQ(all.at("upload_bytes"), 150);
+    EXPECT_EQ(totals.at(1).at("measured"), block.at("frames").at(2).at("tiers").at(1).at("work"));
+}
+
 TEST(FarBudgetMeasurement, EpochChangeResetsFill) {
     using namespace Luminumbra::Client::Measurement;
     auto station = std::make_unique<Station>();

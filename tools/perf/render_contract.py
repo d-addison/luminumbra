@@ -393,6 +393,24 @@ def validate_far_budget(data, required=False):
         for value in completed:
             if value is not None:
                 number(value, 'budget tier completion')
+    work_keys = ('build_attempts', 'dispatched', 'completed', 'upload_attempts', 'uploaded',
+                 'upload_bytes', 'successful_upload_bytes', 'rejected', 'evicted')
+    totals = block.get('work_totals')
+    if 'work_scope' in block or 'work_totals' in block:
+        if (block.get('work_scope') != 'per_render_frame' or not isinstance(totals, list)
+                or len(totals) != 5):
+            raise ValueError('invalid far budget work scope or totals')
+        for index, total in enumerate(totals, 1):
+            if (not isinstance(total, dict) or type(total.get('tier')) is not int
+                    or total['tier'] != index):
+                raise ValueError('invalid far budget work tier')
+            for window in ('capture', 'measured'):
+                if not isinstance(total.get(window), dict):
+                    raise ValueError('missing far budget work window')
+                for key in work_keys:
+                    integer(total[window].get(key), 'far budget work ' + key, 0, 2**64 - 1)
+    capture = [dict.fromkeys(work_keys, 0) for _ in range(5)]
+    measured = [dict.fromkeys(work_keys, 0) for _ in range(5)]
     joined = set()
     previous_frame, previous_elapsed, previous_timing = 0, 0, -1
     binding = None
@@ -456,9 +474,12 @@ def validate_far_budget(data, required=False):
                 raise ValueError('missing far budget memory or work')
             for key in ('limit', 'cpu_bytes', 'gpu_bytes', 'total_bytes', 'peak_bytes', 'admission_refusals'):
                 integer(memory.get(key), 'budget memory ' + key, 0, 2**64 - 1)
-            for key in ('build_attempts', 'dispatched', 'completed', 'upload_attempts', 'uploaded',
-                        'upload_bytes', 'successful_upload_bytes', 'rejected', 'evicted'):
-                integer(work.get(key), 'budget work ' + key, 0, 2**64 - 1)
+            for key in work_keys:
+                value = integer(work.get(key), 'budget work ' + key, 0, 2**64 - 1)
+                if totals is not None:
+                    capture[index - 1][key] += value
+                    if timing is not None:
+                        measured[index - 1][key] += value
             if (work['dispatched'] > work['build_attempts'] or work['uploaded'] > work['upload_attempts'] or
                     work['successful_upload_bytes'] > work['upload_bytes']):
                 raise ValueError('far budget work successes exceed attempts')
@@ -498,6 +519,10 @@ def validate_far_budget(data, required=False):
             expected_fills.append(copy.deepcopy(state))
         else:
             expected_fills[-1] = copy.deepcopy(state)
+    if totals is not None:
+        for index, total in enumerate(totals):
+            if total['capture'] != capture[index] or total['measured'] != measured[index]:
+                raise ValueError('far budget work totals disagree with frame evidence')
     if joined != expected_ids:
         raise ValueError('missing far budget timing frames')
     if fills != expected_fills:
