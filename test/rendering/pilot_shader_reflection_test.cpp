@@ -1,7 +1,7 @@
 //   /   +: PilotShaderReflectionParity.
 //
 // For each pilot shader (ssao, debug_view), assert that THREE independent views of
-// its sampler interface agree on {name -> GL sampler type}:
+// its sampler interface agree on {name -> sampler type}:
 //   A = slangc -reflection-json of the single-source HLSL (build artifact)
 //   B = GL program introspection of the shipping GLSL (ReflectProgramLayout)
 //   C = the declared ExpectedLayout (PassShaderLayouts, the validation currency)
@@ -28,8 +28,8 @@
 #include <vector>
 
 #include "rendering/PassShaderLayouts.h"
-#include "rendering/ShaderReflection.h"
 #include "rendering/ShaderReflectionSpirv.h"
+#include "rendering/rhi/gl/ShaderReflection.h"
 
 using namespace Luminumbra::Rendering;
 
@@ -193,14 +193,14 @@ bool ReadShaderSource(const std::string& path, std::string& out, std::string& er
     return ReadShaderSource(std::filesystem::path(path), active, out, err);
 }
 
-std::map<std::string, GLenum> ReflectedSamplerMap(const std::vector<ReflectedSampler>& s) {
-    std::map<std::string, GLenum> m;
+std::map<std::string, SamplerType> ReflectedSamplerMap(const std::vector<ReflectedSampler>& s) {
+    std::map<std::string, SamplerType> m;
     for (const auto& x : s)
         m[x.name] = x.type;
     return m;
 }
-std::map<std::string, GLenum> ExpectedSamplerMap(const std::vector<ExpectedSampler>& s) {
-    std::map<std::string, GLenum> m;
+std::map<std::string, SamplerType> ExpectedSamplerMap(const std::vector<ExpectedSampler>& s) {
+    std::map<std::string, SamplerType> m;
     for (const auto& x : s)
         m[x.name] = x.type;
     return m;
@@ -230,7 +230,8 @@ void RunParity(HiddenGlContext* ctx, const char* pass_name, const char* json_bas
     // C: the declared ExpectedLayout (validation currency).
     const PassShaderLayout* entry = FindPassShaderLayout(pass_name);
     ASSERT_NE(entry, nullptr) << "no PassShaderLayout registered for '" << pass_name << "'";
-    const std::map<std::string, GLenum> expected = ExpectedSamplerMap(entry->expected.samplers);
+    const std::map<std::string, SamplerType> expected =
+        ExpectedSamplerMap(entry->expected.samplers);
     ASSERT_FALSE(expected.empty()) << "'" << pass_name << "' declares no samplers";
 
     // A: Slang reflection of the slangc-compiled HLSL (GL-free).
@@ -238,7 +239,7 @@ void RunParity(HiddenGlContext* ctx, const char* pass_name, const char* json_bas
     std::string json_text, err;
     ASSERT_TRUE(ReadTextFile(json_path, json_text, err)) << err;
     const ReflectedLayout slang = ReflectSlangReflectionJson(json_text);
-    const std::map<std::string, GLenum> slang_map = ReflectedSamplerMap(slang.samplers);
+    const std::map<std::string, SamplerType> slang_map = ReflectedSamplerMap(slang.samplers);
     ASSERT_FALSE(slang_map.empty())
         << "Slang reflection of " << json_basename << " produced no samplers (vacuous)";
 
@@ -254,9 +255,9 @@ void RunParity(HiddenGlContext* ctx, const char* pass_name, const char* json_bas
         std::string link_err;
         const GLuint prog = LinkProgram(vs.c_str(), fs.c_str(), link_err);
         ASSERT_NE(prog, 0u) << "GLSL link failed for '" << pass_name << "': " << link_err;
-        const ReflectedLayout gl = ReflectProgramLayout(prog);
+        const ReflectedLayout gl = Rhi::Gl::ReflectProgramLayout(prog);
         glDeleteProgram(prog);
-        const std::map<std::string, GLenum> gl_map = ReflectedSamplerMap(gl.samplers);
+        const std::map<std::string, SamplerType> gl_map = ReflectedSamplerMap(gl.samplers);
 
         EXPECT_EQ(gl_map, expected)
             << "GL-introspected layout != declared ExpectedLayout for '" << pass_name << "'";

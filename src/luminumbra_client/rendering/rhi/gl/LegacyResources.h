@@ -5,6 +5,10 @@
 // Transitional inputs for GL passes that still bind objects directly. These
 // never cross the command encoder boundary. Remove as those passes migrate.
 namespace Luminumbra::Rendering {
+// Direct GL diagnostics still compare reflected shapes with native type codes.
+enum class SamplerType;
+bool operator==(SamplerType type, u32 legacy_type);
+
 struct TextureHandle {
     u32 id = 0;
     explicit operator bool() const {

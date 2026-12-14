@@ -1,57 +1,105 @@
 #include "ShaderReflection.h"
+#include <cstdint>
 
 #include <array>
 #include <utility>
 
 namespace Luminumbra::Rendering {
-
-bool IsSamplerType(GLenum type) {
+namespace {
+SamplerType sampler_type(GLenum type) {
     switch (type) {
         case GL_SAMPLER_1D:
+            return SamplerType::Sampler1D;
         case GL_SAMPLER_2D:
+            return SamplerType::Sampler2D;
         case GL_SAMPLER_3D:
+            return SamplerType::Sampler3D;
         case GL_SAMPLER_CUBE:
+            return SamplerType::SamplerCube;
         case GL_SAMPLER_1D_SHADOW:
+            return SamplerType::Sampler1DShadow;
         case GL_SAMPLER_2D_SHADOW:
+            return SamplerType::Sampler2DShadow;
         case GL_SAMPLER_1D_ARRAY:
+            return SamplerType::Sampler1DArray;
         case GL_SAMPLER_2D_ARRAY:
+            return SamplerType::Sampler2DArray;
         case GL_SAMPLER_1D_ARRAY_SHADOW:
+            return SamplerType::Sampler1DArrayShadow;
         case GL_SAMPLER_2D_ARRAY_SHADOW:
+            return SamplerType::Sampler2DArrayShadow;
         case GL_SAMPLER_2D_MULTISAMPLE:
+            return SamplerType::Sampler2DMultisample;
         case GL_SAMPLER_2D_MULTISAMPLE_ARRAY:
+            return SamplerType::Sampler2DMultisampleArray;
         case GL_SAMPLER_CUBE_SHADOW:
+            return SamplerType::SamplerCubeShadow;
         case GL_SAMPLER_BUFFER:
+            return SamplerType::SamplerBuffer;
         case GL_SAMPLER_2D_RECT:
+            return SamplerType::Sampler2DRect;
         case GL_SAMPLER_2D_RECT_SHADOW:
+            return SamplerType::Sampler2DRectShadow;
         case GL_SAMPLER_CUBE_MAP_ARRAY:
+            return SamplerType::SamplerCubeArray;
         case GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW:
+            return SamplerType::SamplerCubeArrayShadow;
         case GL_INT_SAMPLER_1D:
+            return SamplerType::ISampler1D;
         case GL_INT_SAMPLER_2D:
+            return SamplerType::ISampler2D;
         case GL_INT_SAMPLER_3D:
+            return SamplerType::ISampler3D;
         case GL_INT_SAMPLER_CUBE:
+            return SamplerType::ISamplerCube;
         case GL_INT_SAMPLER_1D_ARRAY:
+            return SamplerType::ISampler1DArray;
         case GL_INT_SAMPLER_2D_ARRAY:
+            return SamplerType::ISampler2DArray;
         case GL_INT_SAMPLER_2D_MULTISAMPLE:
+            return SamplerType::ISampler2DMultisample;
         case GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
+            return SamplerType::ISampler2DMultisampleArray;
         case GL_INT_SAMPLER_BUFFER:
+            return SamplerType::ISamplerBuffer;
         case GL_INT_SAMPLER_2D_RECT:
+            return SamplerType::ISampler2DRect;
         case GL_INT_SAMPLER_CUBE_MAP_ARRAY:
+            return SamplerType::ISamplerCubeArray;
         case GL_UNSIGNED_INT_SAMPLER_1D:
+            return SamplerType::USampler1D;
         case GL_UNSIGNED_INT_SAMPLER_2D:
+            return SamplerType::USampler2D;
         case GL_UNSIGNED_INT_SAMPLER_3D:
+            return SamplerType::USampler3D;
         case GL_UNSIGNED_INT_SAMPLER_CUBE:
+            return SamplerType::USamplerCube;
         case GL_UNSIGNED_INT_SAMPLER_1D_ARRAY:
+            return SamplerType::USampler1DArray;
         case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY:
+            return SamplerType::USampler2DArray;
         case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE:
+            return SamplerType::USampler2DMultisample;
         case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
+            return SamplerType::USampler2DMultisampleArray;
         case GL_UNSIGNED_INT_SAMPLER_BUFFER:
+            return SamplerType::USamplerBuffer;
         case GL_UNSIGNED_INT_SAMPLER_2D_RECT:
+            return SamplerType::USampler2DRect;
         case GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY:
-            return true;
+            return SamplerType::USamplerCubeArray;
         default:
-            return false;
+            return SamplerType::Unknown;
     }
 }
+} // namespace
+
+bool operator==(SamplerType type, std::uint32_t legacy_type) {
+    return type != SamplerType::Unknown && type == sampler_type(legacy_type);
+}
+
+ExpectedSampler::ExpectedSampler(std::string sampler_name, std::uint32_t native_type, int binding)
+    : ExpectedSampler(std::move(sampler_name), sampler_type(native_type), binding) {}
 
 namespace Rhi::Gl {
 ReflectedLayout ReflectProgramLayout(GLuint program) {
@@ -75,8 +123,8 @@ ReflectedLayout ReflectProgramLayout(GLuint program) {
                                static_cast<GLsizei>(vals.size()),
                                nullptr,
                                vals.data());
-        const GLenum type = static_cast<GLenum>(vals[0]);
-        if (!IsSamplerType(type))
+        const auto type = sampler_type(static_cast<GLenum>(vals[0]));
+        if (type == SamplerType::Unknown)
             continue;
         const GLint location = vals[1];
         const GLint name_len = vals[2];
@@ -96,7 +144,6 @@ ReflectedLayout ReflectProgramLayout(GLuint program) {
         ReflectedSampler s;
         s.name = name;
         s.type = type;
-        s.location = location;
         s.unit = 0;
         if (location >= 0) {
             // Post-link the sampler holds its layout(binding=) default, else 0.

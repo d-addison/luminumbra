@@ -11226,7 +11226,7 @@ bool WritePassLayoutSources(const fs::path& root) {
     // ownership test, independent of the complexity of shipping shader assets.
     for (const auto& entry : AllPassShaderLayouts()) {
         if (entry.expected.samplers.empty() ||
-            entry.expected.samplers.front().type != GL_SAMPLER_2D ||
+            entry.expected.samplers.front().type != SamplerType::Sampler2D ||
             !WriteLayoutShader(root / entry.vert, kLayoutVertex) ||
             !WriteLayoutShader(root / entry.frag,
                                LayoutFragment(entry.expected.samplers.front().name, false)))
@@ -12465,7 +12465,7 @@ TEST(RenderSmokeTest, ReloadRejectedByLayoutStoresValidationDiagnosticAndSuccess
     Shader shader(vertex.string().c_str(), fragment.string().c_str());
     ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
     const ExpectedLayout expected{.pass_name = "reload_layout",
-                                  .samplers = {{"u_probe_sampler", GL_SAMPLER_2D, -1}},
+                                  .samplers = {{"u_probe_sampler", SamplerType::Sampler2D, -1}},
                                   .uniform_blocks = {},
                                   .storage_blocks = {}};
     ASSERT_TRUE(shader.ValidateLayout(expected));
@@ -12646,7 +12646,7 @@ TEST(RenderSmokeTest, GlassLayoutsRequireBothProgramsBeforeAccumulationAndResolv
         ASSERT_TRUE(WriteLayoutShader(root / resolve_fragment, LayoutFragment("u_accum", false)));
         ExpectedLayout expected;
         expected.pass_name = fail_accum ? "glass_oit" : "glass_oit_resolve";
-        expected.samplers = {{sampler, GL_SAMPLER_2D, -1}};
+        expected.samplers = {{sampler, SamplerType::Sampler2D, -1}};
         CheckLayoutInputs(
             root,
             fail_accum ? accum_vertex : resolve_vertex,

@@ -31,7 +31,7 @@
 #include <vector>
 
 #include "rendering/PassShaderLayouts.h" // /: the enumerable layout registry
-#include "rendering/ShaderReflection.h"
+#include "rendering/rhi/gl/ShaderReflection.h"
 
 using namespace Luminumbra::Rendering;
 
@@ -223,7 +223,7 @@ struct ReflectionFixture : public ::testing::Test {
         std::string err;
         program = LinkProgram(kVs, kFs, err);
         ASSERT_NE(program, 0u) << "test program failed to build: " << err;
-        layout = ReflectProgramLayout(program);
+        layout = Rhi::Gl::ReflectProgramLayout(program);
     }
     void TearDown() override {
         if (program)
@@ -234,12 +234,12 @@ struct ReflectionFixture : public ::testing::Test {
 TEST_F(ReflectionFixture, ReflectsSamplersWithTypeAndUnit) {
     const ReflectedSampler* color = layout.find_sampler("u_color");
     ASSERT_NE(color, nullptr);
-    EXPECT_EQ(color->type, static_cast<GLenum>(GL_SAMPLER_2D));
+    EXPECT_EQ(color->type, SamplerType::Sampler2D);
     EXPECT_EQ(color->unit, 3) << "layout(binding=3) default unit should reflect";
 
     const ReflectedSampler* layers = layout.find_sampler("u_layers");
     ASSERT_NE(layers, nullptr);
-    EXPECT_EQ(layers->type, static_cast<GLenum>(GL_SAMPLER_2D_ARRAY));
+    EXPECT_EQ(layers->type, SamplerType::Sampler2DArray);
     EXPECT_EQ(layers->unit, 0) << "no binding qualifier -> default unit 0";
 }
 
@@ -265,8 +265,8 @@ TEST_F(ReflectionFixture, CorrectExpectationValidatesClean) {
     ExpectedLayout exp;
     exp.pass_name = "test";
     exp.samplers = {
-        {"u_color", GL_SAMPLER_2D, 3}, // unit check exercised (binding=3)
-        {"u_layers", GL_SAMPLER_2D_ARRAY, -1},
+        {"u_color", SamplerType::Sampler2D, 3}, // unit check exercised (binding=3)
+        {"u_layers", SamplerType::Sampler2DArray, -1},
     };
     exp.uniform_blocks = {{"Params", 2}};
     const ValidationResult vr = ValidateReflectedLayout(layout, exp);
@@ -279,7 +279,7 @@ TEST_F(ReflectionFixture, TypeMismatchHardFails) {
     // exactly the "renders garbage" bug  catches at load.
     ExpectedLayout exp;
     exp.pass_name = "test";
-    exp.samplers = {{"u_color", GL_SAMPLER_2D_ARRAY, -1}};
+    exp.samplers = {{"u_color", SamplerType::Sampler2DArray, -1}};
     const ValidationResult vr = ValidateReflectedLayout(layout, exp);
     EXPECT_FALSE(vr.ok);
     EXPECT_NE(vr.diagnostic.find("TYPE mismatch"), std::string::npos);
@@ -288,7 +288,7 @@ TEST_F(ReflectionFixture, TypeMismatchHardFails) {
 TEST_F(ReflectionFixture, WrongUnitHardFails) {
     ExpectedLayout exp;
     exp.pass_name = "test";
-    exp.samplers = {{"u_color", GL_SAMPLER_2D, 5}}; // shader says binding=3
+    exp.samplers = {{"u_color", SamplerType::Sampler2D, 5}}; // shader says binding=3
     const ValidationResult vr = ValidateReflectedLayout(layout, exp);
     EXPECT_FALSE(vr.ok);
     EXPECT_NE(vr.diagnostic.find("UNIT mismatch"), std::string::npos);
@@ -307,7 +307,7 @@ TEST_F(ReflectionFixture, AbsentSamplerIsSoftWarningNotFailure) {
     // An expected-but-unused sampler is stripped by the linker -> warn, don't fail.
     ExpectedLayout exp;
     exp.pass_name = "test";
-    exp.samplers = {{"u_does_not_exist", GL_SAMPLER_2D, -1}};
+    exp.samplers = {{"u_does_not_exist", SamplerType::Sampler2D, -1}};
     const ValidationResult vr = ValidateReflectedLayout(layout, exp);
     EXPECT_TRUE(vr.ok) << "absence alone must not hard-fail";
     EXPECT_TRUE(vr.had_warning);
@@ -319,7 +319,7 @@ TEST_F(ReflectionFixture, AbsentSamplerIsSoftWarningNotFailure) {
 TEST_F(ReflectionFixture, RollbackPredicateRejectsBadCandidateLayout) {
     ExpectedLayout registered; // what the pass declared on first good load
     registered.pass_name = "test";
-    registered.samplers = {{"u_color", GL_SAMPLER_2D, -1}};
+    registered.samplers = {{"u_color", SamplerType::Sampler2D, -1}};
 
     // A recompiled program whose u_color became a 2D array fails the registered
     // expectation -> Reload keeps the previous program.
@@ -331,7 +331,7 @@ void main() { FragColor = texture(u_color, vec3(0.5)); }
 )";
     GLuint bad = LinkProgram(kVs, bad_fs, err);
     ASSERT_NE(bad, 0u) << err;
-    const ReflectedLayout bad_layout = ReflectProgramLayout(bad);
+    const ReflectedLayout bad_layout = Rhi::Gl::ReflectProgramLayout(bad);
     EXPECT_FALSE(ValidateReflectedLayout(bad_layout, registered).ok);
     // And the original good program still satisfies it.
     EXPECT_TRUE(ValidateReflectedLayout(layout, registered).ok);
@@ -379,7 +379,7 @@ TEST_P(PassLayoutValidation, RealShaderMatchesRegisteredLayoutNonVacuously) {
     ASSERT_NE(prog, 0u) << entry->layout_name << " (" << entry->frag
                         << ") failed to build: " << linkerr;
 
-    const ReflectedLayout reflected = ReflectProgramLayout(prog);
+    const ReflectedLayout reflected = Rhi::Gl::ReflectProgramLayout(prog);
     const ValidationResult vr = ValidateReflectedLayout(reflected, entry->expected);
 
     EXPECT_TRUE(vr.ok) << entry->layout_name << ": " << vr.diagnostic;
@@ -413,10 +413,10 @@ TEST_P(PassLayoutValidation, FarWorldDepthUniformsAndFloatDepthRemainActive) {
     ASSERT_TRUE(ReadShaderSource(root + "/" + entry->frag, fragment, error)) << error;
     const auto program = LinkProgram(vertex.c_str(), fragment.c_str(), error);
     ASSERT_NE(program, 0u) << error;
-    const auto layout = ReflectProgramLayout(program);
+    const auto layout = Rhi::Gl::ReflectProgramLayout(program);
     const auto* depth = layout.find_sampler(found->second);
     ASSERT_NE(depth, nullptr);
-    EXPECT_EQ(depth->type, static_cast<GLenum>(GL_SAMPLER_2D));
+    EXPECT_EQ(depth->type, SamplerType::Sampler2D);
     const char* inverse =
         GetParam() == "aerial_perspective" ? "u_inverseProjection" : "u_gbufferInverseProjection";
     EXPECT_GE(glGetUniformLocation(program, inverse), 0);
