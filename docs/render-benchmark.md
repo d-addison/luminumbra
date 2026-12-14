@@ -256,7 +256,26 @@ suites cover refusal controls and repair of individual measured frames.
 and `RenderBenchmarkIsolationSubmission` checks isolation reporting. The
 existing native runner cases require far-mode rows and the dynamic startup log.
 
-### Far submission controls
+### Far submission and CPU attribution
+
+Use `avg` for measured means and `frame_samples` in v3/v4 for individual
+ticks. Sum multiple render calls within a tick before averaging. Older
+captures may omit this entire group.
+
+| Field | Scope |
+|---|---|
+| `cpu_far_session_ms` | World session preparation before `cpu_prepare_ms`, including host refresh, wanted-set construction, worker wait and controller pump |
+| `cpu_far_wait_ms` | Streaming job drain inside that session |
+| `cpu_far_pump_ms` | Controller pump inside that session |
+| `cpu_far_submit_ms` | Ladder submission inside `cpu_gbuffer_ms`, including immediate fallbacks |
+| `far_mdi_commands` | Successfully submitted indirect draw commands |
+| `far_mdi_indices` | Indices in those commands |
+
+The adjacent prepare, shadow, G-buffer and post CPU timers span preparation
+through the render epilogue. Static prop work is already in G-buffer. Subtract
+the four phases and the session once from `render_frame_wall_ms` to inspect
+remaining overhead. Swap is outside `cpu_submit_ms`. GPU timestamps can
+overlap CPU work. Cloud dome and composite are children of skybox.
 
 The default far path submits per-tile uniforms and uses unmapped pooled
 geometry. Compare these switches in separate processes with the same
@@ -268,21 +287,25 @@ precedes rendering. The four-arm flat-lands sweep remains unchanged.
 | `far_uniform_draws` | Use multi-draw indirect for the eligible pooled prefix. Diagnostics and immediate fallbacks keep their original submission order. |
 | `far_unmapped_geometry` | Request persistent coherent geometry mapping where supported. |
 | `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. Use with `far_uniform_draws`. |
+| `far_copy_wait` | Restore the earlier pre-pump worker drain, including camera requests during planning or admission. |
+| `far_wait_prune` | With `far_copy_wait` also off, drain even on readiness-only pumps. |
 | `far_flat_records` | With `far_uniform_draws` off, restore the dependent fragment SSBO lookup. Uniform submission is a negative control. |
 | `far_pool_split` | Restore 64 MiB vertex and 32 MiB index storage. The new split is 40 and 56 MiB within the same 96 MiB store. Custom capacities and tier admission stay independent. |
 | `far_visibility` | Submit every serving tile, including those outside the view or completely masked by settled children. |
 | `ladder_sky_skip` | Shade the full lighting quad when the ladder is active. |
 | `ssao_fast_filter` | Restore the full horizon math and original bilateral and box filters. |
 
-The benchmark report supports six optional far render fields as a group.
-The group contains `cpu_far_session_ms`, `cpu_far_wait_ms`, `cpu_far_pump_ms`,
-`cpu_far_submit_ms`, `far_mdi_commands` and `far_mdi_indices`. The contract
-checks complete per-frame rows and their measured means when the group is
-present. The report can serialize the group before the live timing is wired.
+The session still prepares saved sources only at a tick boundary with publication
+fenced. The default drain runs immediately before copying published chunks,
+including when the controller starts a queued successor. Committed reads,
+frozen sampling and admission do not need this fence. Save and world retirement
+retain their independent drains. `cpu_far_pump_ms` excludes `cpu_far_wait_ms`
+even when the latter runs inside the pump.
 
-The authority producer can accept a callback immediately before copying a
-published chunk source. Existing callers retain their capture schedule. The frame
-also tracks terrain membership revisions for later cascade reuse.
+Compare both orders and check the actual indirect counts. Join measured
+`far_budget.frames[].timing_frame` to `frame_samples[].frame` for tier draws,
+indices, refusals and uploads. Report unsettled frames separately and check
+streaming and simulation time for work displaced by a shorter session wait.
 
 ### Ladder submission and pass checks
 

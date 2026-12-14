@@ -374,6 +374,11 @@ public:
         // CPU-submit-bound, so this localizes WHERE the CPU time goes — the GPU
         // pass-timer sum cannot. cpu_gbuffer includes chunks+props+farlod+foliage
         // geometry; cpu_static_prop is the static-mesh sub-cost within it.
+        double cpu_far_session_ms = 0.0; // before prepare_frame, including wait and pump
+        double cpu_far_wait_ms = 0.0;
+        double cpu_far_pump_ms = 0.0;
+        double cpu_far_submit_ms = 0.0; // inside G-buffer
+        std::size_t far_mdi_commands = 0, far_mdi_indices = 0;
         double cpu_prepare_ms = 0.0;     // snapshots + GPU resource mgmt + culling + farlod
         double cpu_shadow_ms = 0.0;      // shadow pass CPU submit
         double cpu_gbuffer_ms = 0.0;     // g-buffer pass CPU submit (chunks + props + geo)
@@ -1105,7 +1110,8 @@ public:
                        std::string&,
                        std::shared_ptr<World::FarWorldAuthorityProducer>&,
                        std::shared_ptr<const Systems::SHIELD_WorldSystem>&) = nullptr;
-        bool (*prepare)(void*) = nullptr;
+        // Refresh authority and report any required pre-copy worker drain.
+        bool (*prepare)(void*, bool& stream_wait_requested) = nullptr;
         void (*fence)(void*, bool) = nullptr;
         std::function<bool()> benchmark_warmup;
     };

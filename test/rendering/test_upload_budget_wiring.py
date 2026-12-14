@@ -1753,6 +1753,52 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("flat out", vertex)
         self.assertIn("PerfLever::FarPoolSplit", read(RENDERING / "FarVolumeGlBackend.cpp"))
 
+    def test_waiting_ladder_defers_only_worker_drain_until_source_can_advance(self):
+        session = read(ROOT / "src/luminumbra_common/world/GameSession.cpp")
+        boundary = body(session, "bool GameSession::PumpFarWorldAuthorityCapture(")
+        self.assertIn("if (prepare_only && stream_wait_requested)", boundary)
+        self.assertLess(boundary.index("refresh_saved_source("),
+                        boundary.index("*stream_wait_requested ="))
+        self.assertIn("needs_capture_boundary()", boundary)
+        self.assertIn("m_worldSystem->quiesce_streaming_jobs_for_save()", boundary)
+        prepare = compact(body(self.pipeline, "void RenderPipeline::prepare_far_world_session("))
+        self.assertIn("state.stream_wait.Take(state.controller->phase(),", prepare)
+        self.assertIn("PerfLever::FarWaitPrune", prepare)
+        self.assertIn("stream_wait_requested || wanted_changed", prepare)
+        self.assertEqual(prepare.count("quiesce_streaming_jobs_for_save()"), 1)
+        self.assertLess(prepare.index("state.host.prepare("), prepare.index("state.stream_wait.Take"))
+        self.assertIn("!copy_only && state.stream_wait.Take", prepare)
+        self.assertIn("PerfLever::FarCopyWait", prepare)
+        self.assertIn("if (copy_only) drain();", prepare)
+        producer = read(ROOT / "src/luminumbra_common/world/FarWorldAuthorityProducer.cpp")
+        self.assertRegex(compact(producer),
+                         r"if \(before_copy\) before_copy\(\); const auto error = copy_published\(")
+        self.assertLess(prepare.index("quiesce_streaming_jobs_for_save()"), prepare.index("->Pump("))
+        pump = body(read(RENDERING / "FarWorldSessionController.cpp"),
+                    "FarWorldSessionController::Phase FarWorldSessionController::Pump(")
+        self.assertRegex(compact(pump), r"pump_capture\(.*?, before_copy\)")
+        waiting = body(pump, "else if (phase_ == Phase::Waiting)")
+        self.assertIn("FarWorldHandoffTargetReady", waiting)
+        self.assertNotIn("pump_capture", waiting)
+        self.assertNotIn("Begin()", waiting)
+
+    def test_far_session_and_submission_measurements_survive_render_stats_reset(self):
+        frame = body(self.pipeline, "void RenderPipeline::render_frame(")
+        self.assertLess(frame.index("far_session_begin"), frame.index("prepare_far_world_session("))
+        self.assertLess(frame.index("prepare_far_world_session("), frame.index("far_session_end"))
+        self.assertLess(frame.index("far_session_end"), frame.index("prepare_frame("))
+        self.assertLess(frame.index("prepare_frame("), frame.index("cpu_far_session_ms"))
+        self.assertLess(frame.index("cpu_far_session_ms"), frame.index("if (!m_frame_prepared.valid)"))
+        submit = body(self.pipeline, "gbuffer_input.submit_ladder =")
+        self.assertLess(submit.index("steady_clock::now()"), submit.index("m_far_world->Submit("))
+        self.assertLess(submit.index("m_far_world->Submit("), submit.index("cpu_far_submit_ms"))
+        report = read(RENDERING.parent / "app/RenderBenchmarkReport.h")
+        for field in ("cpu_far_session_ms", "cpu_far_wait_ms", "cpu_far_pump_ms",
+                      "cpu_far_submit_ms", "far_mdi_commands", "far_mdi_indices"):
+            self.assertIn("s." + field, self.main)
+            self.assertIn('"' + field + '"', report)
+        self.assertNotIn("skybox/water/foliage/lighting/aerial submit", self.main)
+
     def test_normal_play_attaches_and_pumps_session_authority(self):
         enabled = "renderPipeline.enable_far_world_session(jobSystem, far_session_host);"
         self.assertEqual(self.main.count(enabled), 1)
@@ -1788,10 +1834,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("systems.json render.far_world_ladder.enabled is false.", self.main)
         self.assertLess(self.main.index("Measurement::add_far_world_reporting(j,"),
                         self.main.index("Measurement::add_far_ladder_binding("))
-        self.assertIn("state.host.prepare(state.host.context)", prepare)
+        self.assertIn("state.host.prepare(state.host.context, stream_wait_requested)", prepare)
         self.assertIn("state.controller->Request(state.wanted)", prepare)
         self.assertIn("state.host.benchmark_warmup && state.host.benchmark_warmup()", prepare)
-        self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup)", prepare)
+        self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup,", prepare)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
         self.assertLess(frame.index("prepare_far_world_session(world_system, camera, presentation)"),
                         frame.index("select_frame_far_world("))
@@ -1840,7 +1886,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("FarSessionState", constructor)
         self.assertNotIn("FarWorldSessionController", constructor)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
-        self.assertRegex(frame, r"if \(m_far_session && purpose == FarWorldPurpose::World\)\s*"
+        self.assertRegex(frame, r"if \(m_far_session && purpose == FarWorldPurpose::World\) \{\s*"
+                         r"m_far_session->wait_ms = m_far_session->pump_ms = 0;\s*"
                          r"prepare_far_world_session\(world_system, camera, presentation\);")
         header = read(RENDERING / "RenderPipeline.h")
         self.assertIn("std::unique_ptr<FarSessionState> m_far_session;", header)
@@ -1869,7 +1916,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (!prepare_only)", boundary)
         self.assertIn("return false;", body(boundary, "if (Persistence::SaveTransaction::active_for("))
         prepare = body(self.pipeline, "void RenderPipeline::prepare_far_world_session(")
-        self.assertRegex(prepare, r"if \(!state.host.prepare\(state.host.context\)\)\s*return;")
+        self.assertRegex(prepare, r"if \(!state.host.prepare\(state.host.context, stream_wait_requested\)\)\s*return;")
 
     def test_far_binding_preserves_world_entry_commit_order(self):
         source = (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")

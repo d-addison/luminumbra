@@ -3367,6 +3367,22 @@ void AdoptTerrainUploads(Luminumbra::Systems::SHIELD_WorldSystem& world, int chu
     }
 }
 
+TEST(PassContext, FarWorkerWaitCoalescesUntilTargetFinishesOrRefuses) {
+    using namespace Luminumbra::Rendering;
+    using Phase = FarWorldSessionController::Phase;
+    FarStreamWait wait;
+    for (const auto terminal : {Phase::Complete, Phase::Refused}) {
+        EXPECT_FALSE(wait.Take(Phase::Waiting, true, true));
+        EXPECT_FALSE(wait.Take(Phase::Waiting, true, true));
+        EXPECT_FALSE(wait.Take(Phase::Waiting, false, true));
+        EXPECT_TRUE(wait.Take(terminal, false, true));
+        EXPECT_FALSE(wait.Take(terminal, false, true));
+    }
+    EXPECT_TRUE(wait.Take(Phase::Waiting, true, false));
+    for (const auto phase : {Phase::Idle, Phase::Source, Phase::Planning, Phase::Admission})
+        EXPECT_TRUE(wait.Take(phase, true, true));
+}
+
 TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -3375,15 +3391,17 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
     using Producer = World::FarWorldAuthorityProducer;
     TestSupport::ScopedTempFile saved("far_warmup_", "");
     ASSERT_TRUE(Persistence::WorldSaveService{}.save_world(WorldStreamingState{}, saved.Path()));
-    const auto params = Luminumbra::Test::SyntheticTerrainParams();
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0;
+    params.height_offset = 8;
+    JobSystem jobs;
+    jobs.startup(1);
     Systems::WaterSystem water(nullptr, nullptr);
     struct Host {
         std::shared_ptr<Systems::SHIELD_WorldSystem> world;
         std::filesystem::path root;
-    } host{std::make_shared<Systems::SHIELD_WorldSystem>(nullptr, &water, params, 1337),
+    } host{std::make_shared<Systems::SHIELD_WorldSystem>(&jobs, &water, params, 1337),
            saved.Path()};
-    JobSystem jobs;
-    jobs.startup(1);
     bool warmup = true;
     int pumps = 0;
     RenderPipeline pipeline;
@@ -3406,7 +3424,7 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
                      World::FarVolumePoolAllocator<Producer>(config.source.memory), config.source);
                  return producer->admit_saved_source(source.root, config.capture.read, error);
              },
-         .prepare = [](void*) { return true; },
+         .prepare = [](void*, bool&) { return true; },
          .fence = [](void*, bool) {},
          .benchmark_warmup =
              [&] {
@@ -3428,11 +3446,27 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
         pipeline.render_frame(registry, *host.world, camera, 0, false, UploadPresentation::Settled);
         ASSERT_FALSE(pipeline.render_uploads_settled());
         EXPECT_EQ(pumps, 1);
+        const auto& stats = pipeline.get_last_render_pass_stats();
+        EXPECT_GE(stats.cpu_far_session_ms, stats.cpu_far_wait_ms + stats.cpu_far_pump_ms);
+        if (attempt) {
+            EXPECT_EQ(stats.cpu_far_wait_ms, 0);
+            EXPECT_EQ(stats.cpu_far_pump_ms, 0);
+        }
     }
+    // A real tick-keyed mesh batch remains outstanding until publication,
+    // regardless of worker speed. Moving the camera queues a successor while
+    // this frame only samples the already accepted source.
+    const Vec3 anchor(8.0f);
+    ASSERT_TRUE(host.world->PrepareTerrainVoxelEdit(anchor, 1.0f));
+    host.world->begin_tick(0);
+    host.world->update(registry, anchor, nullptr, false);
+    ASSERT_GT(host.world->get_streaming_telemetry_stats().meshing_batches, 0u);
+    camera.Position.x += 512.0f;
     warmup = false;
     pipeline.render_frame(registry, *host.world, camera, 1.0f / 30.0f);
     EXPECT_FALSE(pipeline.render_uploads_settled());
     EXPECT_EQ(pumps, 2);
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().cpu_far_wait_ms, 0.0);
     const auto& diagnostic = pipeline.far_world_diagnostic();
     const auto* refresh_work = diagnostic.refresh_work ? &*diagnostic.refresh_work : nullptr;
     ASSERT_NE(refresh_work, nullptr);
