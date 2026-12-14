@@ -86,6 +86,9 @@ $metrics = Get-Content -LiteralPath $jsonPath -Raw | ConvertFrom-Json
 if ($metrics.gl_renderer.software -isnot [bool]) {
     throw "Runtime boot metrics require gl_renderer with a boolean software field."
 }
+if ($metrics.gl_renderer.renderer.StartsWith('D3D12 (', [StringComparison]::Ordinal)) {
+    throw "Mesa D3D12 translation layer cannot provide hardware timings."
+}
 if ($metrics.gl_renderer.software) {
     throw "Software GL renderer cannot provide hardware timings."
 }
