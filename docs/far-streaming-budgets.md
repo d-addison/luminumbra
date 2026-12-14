@@ -131,7 +131,7 @@ cannot be enforced. For a reviewed production budget, retain the selected
 values in a separate file with `status` set to `reviewed`. The independent
 `luminumbra.far_budget_approval.v1` record must pin the exact bytes of that file,
 the candidate revision, matrix, profile, baseline, executable, build manifest
-and configuration. See [the receipt policy](v0.3-acceptance.md#v032-far-budget-receipt-policy).
+and configuration. See [the receipt policy](@ref v032-far-budget-receipt-policy).
 The runner never generates an approval.
 
 ```sh
