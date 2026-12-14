@@ -268,11 +268,18 @@ The four-arm flat-lands sweep remains unchanged.
 | `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. |
 | `far_pool_split` | Restore 64 MiB vertex and 32 MiB index storage. The new split is 40 and 56 MiB within the same 96 MiB store. Custom capacities and tier admission stay independent. |
 
+Far draw results track submitted indirect commands and indices. The draw
+path can consume a conservative visibility proof when the frame supplies one.
+
 ### Ladder submission and pass checks
 
 The pool reserves 96 MiB across vertex and index storage. Exhaustion preserves
 the ordered immediate fallback. Matching staged records and commands can
 reuse their existing uploads.
+
+The tile visibility proof conservatively checks decoded bounds against the
+zero-to-one frustum and keeps any tile with ambiguous child coverage.
+Submission diagnostics count the indices that were actually drawn.
 
 ### Offline ladder comparison
 

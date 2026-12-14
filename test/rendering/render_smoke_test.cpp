@@ -5,6 +5,7 @@
 #include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
+#include "luminumbra_client/app/RenderMeasurement.h"
 #include "luminumbra_client/app/RuntimeStateRecorder.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
@@ -20,6 +21,7 @@
 #include "luminumbra_client/rendering/EnvironmentBrdfLut.gen.h"
 #include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/FarLodSystem.h"
+#include "luminumbra_client/rendering/FarTileVisibility.h"
 #include "luminumbra_client/rendering/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/FarVolumeTilePool.h"
 #include "luminumbra_client/rendering/FarWorldDepthBias.h"
@@ -8336,6 +8338,70 @@ void ExpectRestoredRecordRange(GLint record_buffer, GLint64 start) {
     EXPECT_EQ(restored_size, static_cast<GLint64>(sizeof(FarDrawRecord)));
 }
 } // namespace
+
+TEST(RenderSmokeTest, FarVisibilitySurfaceFlight) {
+    using namespace Luminumbra;
+    std::ifstream file(SourceRoot() / "tools/perf/fixtures/surface-flight.traversal");
+    const auto path = Client::Measurement::Traversal::read(file);
+    std::uint64_t before = 0, after = 0;
+    std::vector<World::FarTileKey> wanted;
+    for (int tick = 1; tick <= path.expectedTicks; ++tick) {
+        const auto pose = path.sample(tick);
+        Camera camera({static_cast<float>(pose.position[0]),
+                       static_cast<float>(pose.position[1]),
+                       static_cast<float>(pose.position[2])},
+                      {0, 1, 0},
+                      static_cast<float>(pose.yaw),
+                      static_cast<float>(pose.pitch));
+        camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+        const FarTileVisibility view{ReversedZPerspective(glm::radians(camera.Zoom),
+                                                          3840.0f / 1600.0f,
+                                                          camera.GetNearPlane(),
+                                                          camera.GetFarPlane()),
+                                     glm::mat3(camera.GetViewMatrix())};
+        ASSERT_EQ(World::ComputeFarWantedSet(camera.Position.x, camera.Position.z, wanted),
+                  World::FarWantedError::None);
+        for (const auto& key : wanted) {
+            // Deterministic 128 by 128 quad sheet per resident key. This is
+            // submission work, independent of worker completion or host saves.
+            FarWorldDrawCommand draw;
+            const float edge = static_cast<float>(World::FarTileEdgeMeters(key.tier));
+            draw.tile_edge_meters = edge;
+            draw.index_count = 128 * 128 * 6;
+            draw.relative_origin = {static_cast<float>(key.tx) * edge - camera.Position.x,
+                                    -camera.Position.y,
+                                    static_cast<float>(key.tz) * edge - camera.Position.z};
+            before += static_cast<std::uint64_t>(draw.index_count);
+            if (!view.Culled(draw, FarVolumeRenderBounds{{0, 0, 0}, {edge, 0, edge}}))
+                after += static_cast<std::uint64_t>(draw.index_count);
+        }
+    }
+    EXPECT_GT(after, 0u);
+    EXPECT_LT(after, before);
+    RecordProperty("indices_before", std::to_string(before));
+    RecordProperty("indices_after", std::to_string(after));
+}
+
+TEST(RenderSmokeTest, FarVisibilityRequiresStrictChildAndFrustumProof) {
+    FarTileVisibility view{ReversedZPerspective(glm::radians(60.0f), 1, .1f, 16384), glm::mat3(1)};
+    FarWorldDrawCommand draw;
+    draw.tile_edge_meters = 1024;
+    draw.relative_origin = {-50, -20, -500};
+    const FarVolumeRenderBounds box{{10, 10, 10}, {90, 30, 90}};
+    EXPECT_FALSE(view.Culled(draw, box));
+    draw.arrival_eligible = true;
+    draw.child_local_y_spans.fill({0, 40});
+    EXPECT_TRUE(view.Culled(draw, box));
+    EXPECT_FALSE(view.Culled(draw, std::nullopt));
+    draw.child_local_y_spans[3][1] = 29;
+    EXPECT_FALSE(view.Culled(draw, box));
+    draw.relative_origin[2] = -20;
+    EXPECT_FALSE(view.Culled(draw, box));
+    draw.relative_origin[2] = 400;
+    EXPECT_TRUE(view.Culled(draw, box));
+    view.roots.Include({80, 0, 80});
+    EXPECT_FALSE(view.Culled(draw, box));
+}
 
 TEST(RenderSmokeTest, FarIndexCapacityGrowsWithinOriginalStore) {
     HiddenGlContext context;
