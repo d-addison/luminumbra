@@ -1,5 +1,4 @@
 #include "RenderPipeline.h"
-#include "../../include/luminumbra/core/Types.h"
 #include "CelestialBodyModel.h" //  Tier 1: the celestial-body seam
 #include "DiagnosticDrawTable.h"
 #include "DiagnosticReadback.h"
@@ -30,6 +29,7 @@
 #include "core/Log.h"
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
+#include "luminumbra/core/Types.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/LightingComponents.h"

@@ -8,10 +8,10 @@
 // sun, terrain arrays, gbuffer handles, frustum_planes, taau jitter, prev view-
 // proj, isolation) travels through RenderContext. These structs carry the rest.
 
-#include "../../include/luminumbra/core/Types.h" // u32
 #include "FarWorldSelection.h"
-#include "StaticModelTex.h" // namespace-scope StaticModelTex (the lookup return)
-#include "TerrainSubmit.h"  // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "StaticModelTex.h"        // namespace-scope StaticModelTex (the lookup return)
+#include "TerrainSubmit.h"         // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "luminumbra/core/Types.h" // u32
 
 #include <cstddef>     // std::size_t
 #include <cstdint>     // std::uint64_t

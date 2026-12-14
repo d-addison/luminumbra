@@ -11,7 +11,6 @@
 #include "luminumbra_common/world/WorldClock.h"
 #include <optional>
 
-#include "../../include/luminumbra/core/Types.h"
 #include "FarWorldRenderer.h"
 #include "FarWorldReplay.h"
 #include "FarWorldSessionLimits.h"
@@ -37,6 +36,7 @@
 #include "UploadBudget.h"
 #include "core/AssetManager.h"
 #include "core/IsolationConfig.h" // isolation/layer render mode (backdrop + spawn-suppression)
+#include "luminumbra/core/Types.h"
 #include "luminumbra_common/components/LightingComponents.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "passes/ChunkGeometryPool.h"
