@@ -3306,7 +3306,17 @@ class SkyLutContinuity(unittest.TestCase):
             values = {name: bool(mask & (1 << bit)) for bit, (name, _) in enumerate(fields)}
             self.assertEqual(eval(predicate, {"__builtins__": {}}, values), mask == 1, values)
 
-    def test_only_interactive_main_call_can_request_deferred_publication(self):
+    def test_lever_sweep_keeps_the_water_pass_live_with_a_fixed_dry_input(self):
+        pipeline = read(RENDERING / "RenderPipeline.cpp")
+        snapshot = compact(body(pipeline, "void RenderPipeline::execute_stage_opaque_snapshot("))
+        self.assertIn("m_frame_water_input.draw_items.clear(); if (!PerfLeverProbe::current && "
+                      "m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {",
+                      snapshot)
+        water = compact(body(pipeline, "void RenderPipeline::execute_stage_water("))
+        self.assertIn("m_water_pass->execute(", water)
+        self.assertNotIn("PerfLeverProbe::current", water)
+
+    def test_only_interactive_main_and_scoped_lever_timing_request_deferred_publication(self):
         main = read(ROOT / "src/luminumbra_client/main_client.cpp")
         policy_start = main.index("const auto sky_publication = SkyLut::select_publication(")
         policy_end = main.index("renderPipeline.render_frame(", policy_start)
@@ -3352,8 +3362,18 @@ class SkyLutContinuity(unittest.TestCase):
         header = read(RENDERING / "RenderPipeline.h")
         declaration = header.split("void render_frame(", 1)[1].split(";", 1)[0]
         self.assertIn("SkyAtmosphereLut::Publication::SameFrame", declaration)
-        # All sibling callers (menus, startup, scenarios, preview, survey, tests)
-        # omit the opt-in; newly added bypasses must be reviewed explicitly.
+        # The timing-only sweep is the sole QA caller. Its settling frames,
+        # pixel captures and every other sibling caller stay synchronous.
+        timing = "src/luminumbra_client/core/scenarios/PerfLeverTiming.cpp"
+        sweep = compact(read(ROOT / timing))
+        self.assertIn("const auto sky_publication = SkyAtmosphereLut::select_publication( "
+                      "{.interactive = PerfLeverProbe::current && "
+                      "PerformanceLevers().Enabled(PerfLever::SkyLutAsyncReadback)});", sweep)
+        self.assertIn("MeasurePerfLevers<GlBenchmarkTimestamps>", sweep)
+        runner = compact(read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp"))
+        self.assertIn("if (scenario_config.perf_lever_timing() && scenario_ready && "
+                      "!scenario_failed && !scenario_timed_run_complete) { runPerfLeverTiming();",
+                      runner)
         calls = []
         for directory in ("src", "test"):
             for path in (ROOT / directory).rglob("*.cpp"):
@@ -3365,7 +3385,7 @@ class SkyLutContinuity(unittest.TestCase):
                         # The seventh slot is the diagnostic capture policy.
                         self.assertLessEqual(len(arguments.split(",")), 7, str(path))
                     self.assertNotIn("Publication::Deferred", arguments)
-        self.assertEqual(calls, ["src/luminumbra_client/main_client.cpp"])
+        self.assertCountEqual(calls, ["src/luminumbra_client/main_client.cpp", timing])
         pipeline = read(RENDERING / "RenderPipeline.cpp")
         render = compact(body(pipeline, "void RenderPipeline::render_frame("))
         self.assertIn("presentation, sky_publication);", render)

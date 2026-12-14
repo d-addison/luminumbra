@@ -185,7 +185,30 @@ std::string ResolveRuntimeScenario(int argc, char* argv[]) {
 // Both startup paths must reject the matrix before creating a save root or world.
 void RefuseIncompatibleSweepProfile(int argc, char* argv[]) {
     const auto profile = ParseCaptureFeatureProfile(argc, argv);
-    if (ResolveRuntimeScenario(argc, argv) == "world_visual_sweep") {
+    const auto scenario = ResolveRuntimeScenario(argc, argv);
+    if (scenario == "perf_lever_timing") {
+        // The sweep owns world creation, camera, timing and termination.
+        for (const auto* option : {"--load-world",
+                                   "--world-preset",
+                                   "--preset-json",
+                                   "--systems-config",
+                                   "--timed-run",
+                                   "--isolation-layers",
+                                   "--debug-glass-pane",
+                                   "--frame-scan",
+                                   "--render-benchmark",
+                                   "--scene-config",
+                                   "--survey",
+                                   "--timelapse",
+                                   "--timelapse-frames",
+                                   "--runtime-boot-metrics",
+                                   "--gpu-pass-timing",
+                                   "--capture-feature-profile"}) {
+            if (HasCommandLineOption(argc, argv, option))
+                throw std::invalid_argument(std::string("perf_lever_timing refuses ") + option);
+        }
+    }
+    if (scenario == "world_visual_sweep") {
         const auto reason = Rendering::WorldSweepMatrixRefusal(
             profile == RuntimeScenarioConfig::FeatureProfile::AllFeatures);
         if (!reason.empty()) {
@@ -425,6 +448,10 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     config.persistence_session_dir =
         GetCommandLineOption(argc, argv, "--persistence-session-dir", "");
     config.world_preset = GetCommandLineOption(argc, argv, "--world-preset", "");
+    if (config.perf_lever_timing()) {
+        config.world_preset = "flat_lands";
+        config.no_ui = true;
+    }
     config.creature_archetype = GetCommandLineOption(argc, argv, "--creature-archetype", "");
 
     // resolve the skinned-mesh UV texture set data-drivenly.
@@ -483,7 +510,8 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
         config.lod_seam_arrival_smoke() || config.persistence_roundtrip_smoke() ||
         config.player_view_smoke() || config.farlod_horizon_smoke() ||
         config.skinned_mesh_visual_smoke() || config.creature_slice_smoke() ||
-        config.window_mode_stress_smoke() || config.world_visual_sweep() || config.temporal_audit) {
+        config.window_mode_stress_smoke() || config.world_visual_sweep() ||
+        config.perf_lever_timing() || config.temporal_audit) {
         config.auto_create_world = true;
         config.auto_enter_world = true;
     }
