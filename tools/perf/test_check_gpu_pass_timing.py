@@ -54,6 +54,9 @@ class GpuPassTimingCheckerTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.evidence = dict(schema='luminumbra.gpu_pass_timing.v1',
+                             gl_renderer=dict(vendor='Intel', renderer='Xe', version='4.5', software=False))
+        self.device = self.write('gpu-pass-timing.json', json.dumps(self.evidence))
 
     def write(self, name, text):
         path = self.root / name
@@ -88,6 +91,17 @@ class GpuPassTimingCheckerTest(unittest.TestCase):
         self.assertEqual(document['findings'][1:], [
             {'code': 'pass_zero_duration', 'pass': name}
             for name in checker.PASS_NAMES if name not in checker.UNCOVERED])
+
+    def test_requires_hardware_renderer_evidence(self):
+        self.evidence['gl_renderer']['software'] = True
+        self.device.write_text(json.dumps(self.evidence), encoding='utf-8')
+        code, report = self.verdict()
+        self.assertEqual(code, 2)
+        self.assertIn('software', report['error'])
+        self.device.unlink()
+        code, report = self.verdict()
+        self.assertEqual(code, 2)
+        self.assertIn('gl_renderer', report['error'])
 
     def test_valid_summary_is_quiet(self):
         code, document = self.verdict()
