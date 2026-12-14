@@ -68,7 +68,8 @@ inline std::vector<UI::Parameter> SettingsParameters() {
           {"setting_audio_sfx", "Sound effects", 1.0, 0, 1, 0.01}});
     page("controls", {{"setting_mouse_sensitivity", "Look sensitivity", 0.025, 0.01, 1, 0.005}});
     page("accessibility",
-         {{"setting_ui_scale",
+         {Choice("setting_theme_id", "Theme", "C", {"C", "A", "B"}),
+          {"setting_ui_scale",
            "Interface scale",
            1.0,
            0.5,
@@ -84,7 +85,8 @@ inline std::vector<UI::Parameter> SettingsParameters() {
            0.05,
            "x",
            "Adjust text independently of the interface"},
-          {"setting_high_contrast", "High contrast", false}});
+          {"setting_high_contrast", "High contrast", false},
+          {"setting_reduced_motion", "Reduce motion", false}});
     return result;
 }
 

@@ -27,12 +27,9 @@ void UIDataStream::DrawDebugContents() {
 
     // Performance bar
     float performance_ratio = m_stats.average_update_time_ms / 16.0f; // Target 16ms frame time
-    ImVec4 color = performance_ratio < 0.1f   ? ImVec4(0.0f, 1.0f, 0.0f, 1.0f)
-                   : performance_ratio < 0.3f ? ImVec4(1.0f, 1.0f, 0.0f, 1.0f)
-                                              : ImVec4(1.0f, 0.0f, 0.0f, 1.0f);
-
-    ImGui::ProgressBar(performance_ratio, ImVec2(-1, 0), nullptr);
-    ImGui::SameLine();
+    const auto& color = ImGui::GetStyleColorVec4(
+        performance_ratio < 0.1f ? ImGuiCol_PlotLines : ImGuiCol_PlotLinesHovered);
+    ImGui::ProgressBar(performance_ratio, ImVec2(-1, 0), "");
     ImGui::TextColored(color, "%.1f%% of frame budget", performance_ratio * 100.0f);
 
     ImGui::Spacing();
@@ -104,9 +101,9 @@ void UIDataStream::DrawDebugContents() {
             ImGui::TableNextColumn();
             bool has_changed = binding->HasChanged();
             if (has_changed) {
-                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f), "Yes");
+                ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_PlotLines), "Yes");
             } else {
-                ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f), "No");
+                ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "No");
             }
         }
 
@@ -133,7 +130,8 @@ void UIDataStream::DrawDebugContents() {
     // Batch mode indicator
     if (m_batch_mode) {
         ImGui::Separator();
-        ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.0f, 1.0f), "BATCH MODE ACTIVE");
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered),
+                           "BATCH MODE ACTIVE");
         ImGui::Text("Queued updates: %zu", m_batch_updates.size());
     }
 }

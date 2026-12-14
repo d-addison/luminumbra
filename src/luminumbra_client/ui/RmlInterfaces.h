@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Theme.h"
 #include "core/Log.h" // Your spdlog wrapper
 #include "rendering/AttributedGl.h"
 #include <RmlUi/Core.h>
@@ -21,6 +22,7 @@ public:
 class RmlFileInterface : public Rml::FileInterface {
 public:
     RmlFileInterface(const std::string& root_path);
+    UI::Theme theme;
     Rml::FileHandle Open(const Rml::String& path) override;
     void Close(Rml::FileHandle file) override;
     size_t Read(void* buffer, size_t size, Rml::FileHandle file) override;
