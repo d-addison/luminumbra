@@ -1,0 +1,76 @@
+#pragma once
+
+#include "../RenderResourceHandles.h"
+#include "../ShaderReflection.h"
+
+#include <glm/glm.hpp>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace Luminumbra::Rendering {
+class Shader;
+}
+
+namespace Luminumbra::Rendering::Rhi {
+
+// Move-only ownership of a device registry entry. Commands borrow the handle,
+// never the owner. Retirement invalidates all outstanding copies of the handle.
+class Program {
+public:
+    Program() = default;
+    ~Program() {
+        reset();
+    }
+    Program(const Program&) = delete;
+    Program& operator=(const Program&) = delete;
+    Program(Program&& other) noexcept
+        : m_handle(std::exchange(other.m_handle, {})) {}
+    Program& operator=(Program&& other) noexcept {
+        if (this != &other) {
+            reset();
+            m_handle = std::exchange(other.m_handle, {});
+        }
+        return *this;
+    }
+
+    void reset() noexcept;
+    explicit operator bool() const;
+    ProgramHandle handle() const {
+        return m_handle;
+    }
+    const ReflectedLayout& reflected() const;
+    void use() const;
+    void use_for_replay() const;
+    void label(const std::string& name) const;
+    // Legacy compute passes cache these indices until command migration.
+    int parameter_location(const char* name) const;
+
+private:
+    friend class ProgramRegistry;
+    friend class ::Luminumbra::Rendering::Shader;
+    // Publish only after Shader validates the linked layout.
+    void declare_layout(const ExpectedLayout& layout) const;
+    explicit Program(ProgramHandle handle)
+        : m_handle(handle) {}
+    ProgramHandle m_handle;
+};
+
+const ExpectedLayout* declared_layout(ProgramHandle program);
+void bind_program(ProgramHandle program, bool preserve_for_replay = false);
+
+// Transitional loose parameters until the per-program block migration.
+void set_uniform(ProgramHandle program, std::string_view name, bool value);
+void set_uniform(ProgramHandle program, std::string_view name, int value);
+void set_uniform(ProgramHandle program, std::string_view name, float value);
+void set_uniform(ProgramHandle program, std::string_view name, const glm::vec2& value);
+void set_uniform(ProgramHandle program, std::string_view name, float x, float y);
+void set_uniform(ProgramHandle program, std::string_view name, const glm::vec3& value);
+void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z);
+void set_uniform(ProgramHandle program, std::string_view name, const glm::vec4& value);
+void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z, float w);
+void set_uniform(ProgramHandle program, std::string_view name, const glm::mat2& mat);
+void set_uniform(ProgramHandle program, std::string_view name, const glm::mat3& mat);
+void set_uniform(ProgramHandle program, std::string_view name, const glm::mat4& mat);
+
+} // namespace Luminumbra::Rendering::Rhi

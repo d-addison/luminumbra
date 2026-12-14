@@ -32,6 +32,11 @@ public:
         return &slot;
     }
 
+    // Index backend metadata only after validating the handle with find().
+    std::size_t index(const Slot& slot) const {
+        return static_cast<std::size_t>(&slot - m_slots.data());
+    }
+
     template<ResourceKind K>
     Handle<K> insert(u32 object,
                      ViewDimension dimension = ViewDimension::Image2D,

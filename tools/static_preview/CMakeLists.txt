@@ -15,6 +15,7 @@ add_library(luminumbra_render_static SHARED
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/DiagnosticCapture.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/Shader.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/ShaderSource.cpp"
+    "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/Program.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/rhi/gl/ProgramBinaryCache.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/rendering/ProgramBinaryCache.cpp"
     "${STATIC_PREVIEW_ROOT}/src/luminumbra_client/app/FrameAttribution.cpp"

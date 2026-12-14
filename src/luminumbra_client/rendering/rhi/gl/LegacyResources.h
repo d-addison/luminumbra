@@ -1,6 +1,6 @@
 #pragma once
 
-#include "luminumbra/core/Types.h"
+#include "../../RenderResourceHandles.h"
 
 // Transitional inputs for GL passes that still bind objects directly. These
 // never cross the command encoder boundary. Remove as those passes migrate.
@@ -8,6 +8,10 @@ namespace Luminumbra::Rendering {
 // Direct GL diagnostics still compare reflected shapes with native type codes.
 enum class SamplerType;
 bool operator==(SamplerType type, u32 legacy_type);
+
+namespace Rhi::Gl {
+u32 program_name(ProgramHandle program);
+}
 
 struct TextureHandle {
     u32 id = 0;

@@ -2443,6 +2443,9 @@ class FrameAttributionWiring(unittest.TestCase):
             source = read(CLIENT / path)
             for member in members:
                 self.assertIn(f"AttributedGl::Program {member}{{}};", source, path)
+        storage = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"), "struct LinkedProgram")
+        self.assertIn("AttributedGl::Program native{};", storage)
+        self.assertIn("AttributedGl::DeleteProgram(glDeleteProgram, native)", storage)
         gl3 = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
         self.assertIn("EnumArray<Luminumbra::Rendering::AttributedGl::Program, ProgramId>", gl3)
         self.assertIn("const AttributedGl::Program& prog",
