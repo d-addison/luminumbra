@@ -1,13 +1,12 @@
 #include "../GraphicsDevice.h"
 #include "../../AttributedGl.h"
 #include "../../RenderContext.h"
-#include "../../Shader.h"
+#include "../Program.h"
 #include "Resources.h"
 
 #include <array>
 #include <glad/glad.h>
 #include <limits>
-#include <type_traits>
 
 namespace Luminumbra::Rendering {
 Rhi::FullscreenInputs RenderContext::fullscreen_inputs() const {
@@ -40,12 +39,12 @@ bool resolve(const FullscreenDraw& draw, ResolvedDraw& resolved) {
     resolved.target = Gl::Resources::name(draw.resources, draw.target);
     resolved.quad = Gl::Resources::name(draw.resources, draw.quad);
     constexpr auto max_extent = static_cast<u32>(std::numeric_limits<GLsizei>::max());
-    if (!draw.shader.IsValid() || !resolved.target || !resolved.quad || draw.width == 0 ||
-        draw.height == 0 || draw.width > max_extent || draw.height > max_extent ||
+    if (!resolved.target || !resolved.quad || draw.width == 0 || draw.height == 0 ||
+        draw.width > max_extent || draw.height > max_extent ||
         draw.textures.size() > kCapabilities.fragment_texture_slots)
         return false;
 
-    const auto* layout = draw.shader.DeclaredLayout();
+    const auto* layout = declared_layout(draw.program);
     if (!layout || layout->samplers.size() != draw.textures.size())
         return false;
     for (std::size_t slot = 0; slot < draw.textures.size(); ++slot) {
@@ -67,24 +66,6 @@ bool resolve(const FullscreenDraw& draw, ResolvedDraw& resolved) {
             return false;
     }
     return true;
-}
-
-void upload(const Shader& shader, const Parameter& parameter) {
-    std::visit(
-        [&](const auto& value) {
-            using T = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<T, int>)
-                shader.setInt(parameter.name, value);
-            else if constexpr (std::is_same_v<T, float>)
-                shader.setFloat(parameter.name, value);
-            else if constexpr (std::is_same_v<T, Vec2>)
-                shader.setVec2(parameter.name, value);
-            else if constexpr (std::is_same_v<T, Vec3>)
-                shader.setVec3(parameter.name, value);
-            else
-                shader.setMat4(parameter.name, value);
-        },
-        parameter.value);
 }
 
 class GlDevice final : public Device, private CommandEncoder {
@@ -114,15 +95,16 @@ private:
         else
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-        draw.shader.use();
+        bind_program(draw.program);
         for (std::size_t slot = 0; slot < draw.textures.size(); ++slot) {
             const auto& input = draw.textures[slot];
             glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(slot));
             glBindTexture(texture_target(input.dimension), resolved.textures[slot]);
-            draw.shader.setInt(input.name, static_cast<int>(slot));
+            set_uniform(draw.program, input.name, static_cast<int>(slot));
         }
         for (const auto& parameter : draw.parameters)
-            upload(draw.shader, parameter);
+            std::visit([&](const auto& value) { set_uniform(draw.program, parameter.name, value); },
+                       parameter.value);
         glBindVertexArray(resolved.quad);
         AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
         glBindVertexArray(0);

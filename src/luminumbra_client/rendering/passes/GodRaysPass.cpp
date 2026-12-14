@@ -42,7 +42,7 @@ void GodRaysPass::execute(const RenderContext& ctx) {
         {"u_strength", 0.85f},
     };
     (void)Rhi::current_device().graphics().draw_fullscreen({
-        .shader = *m_shader,
+        .program = m_shader->handle(),
         .resources = *ctx.registry,
         .target = scene.target,
         .width = ctx.internal_w(),

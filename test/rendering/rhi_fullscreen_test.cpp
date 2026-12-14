@@ -1,4 +1,5 @@
 #include "../performance/shieldrt_gl_harness.h"
+#include "luminumbra_client/rendering/rhi/gl/ResourceTable.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
@@ -81,7 +82,7 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     GLuint target = 0;
     glCreateFramebuffers(1, &target);
     Rhi::SampledTexture inputs[] = {{"u_scene", texture}, {"u_sceneDepth", texture}};
-    Rhi::FullscreenDraw draw{*rays.shader(),
+    Rhi::FullscreenDraw draw{rays.shader()->handle(),
                              registry,
                              Resources::import_target(registry, "target", target),
                              width,
@@ -93,6 +94,20 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
                              {}};
     auto& encoder = Rhi::current_device().graphics();
     glViewport(1, 2, 3, 4);
+    // Even a live name with the right layout cannot authorize another device.
+    Rhi::ResourceTable foreign_programs;
+    const auto saved = draw.program;
+    draw.program = foreign_programs.insert<Rhi::ResourceKind::Program>(rays.shader()->Id());
+    EXPECT_FALSE(encoder.draw_fullscreen(draw));
+    draw.program = {};
+    EXPECT_FALSE(encoder.draw_fullscreen(draw));
+    draw.program = saved;
+    // Retire and reuse the slot. An already prepared draw cannot follow a reload.
+    ASSERT_TRUE(rays.shader()->Reload());
+    ASSERT_TRUE(rays.shader()->Reload());
+    EXPECT_NE(draw.program, rays.shader()->handle());
+    EXPECT_FALSE(encoder.draw_fullscreen(draw));
+    draw.program = rays.shader()->handle();
     inputs[1].name = "u_scene";
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
     inputs[1] = {"u_sceneDepth", texture, Rhi::ViewDimension::Volume3D};

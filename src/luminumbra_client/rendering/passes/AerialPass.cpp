@@ -80,7 +80,7 @@ void AerialPass::execute(const RenderContext& ctx) {
         {"u_volumetricMode", froxel_on ? 1 : 0},
     };
     (void)Rhi::current_device().graphics().draw_fullscreen({
-        .shader = *m_shader,
+        .program = m_shader->handle(),
         .resources = *ctx.registry,
         .target = scene.target,
         .width = ctx.internal_w(),

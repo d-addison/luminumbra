@@ -8,7 +8,6 @@
 #include <variant>
 
 namespace Luminumbra::Rendering {
-class Shader;
 class RenderResourceRegistry;
 
 namespace Rhi {
@@ -41,10 +40,9 @@ enum class BindingExit {
     Unbind
 };
 
-// The current shader owner keeps reload and first-use tracking. All inputs are
-// borrowed for one synchronous recording call, including the shared quad.
+// Handles select a specific generation. Both spans are consumed synchronously.
 struct FullscreenDraw {
-    const Shader& shader;
+    ProgramHandle program;
     const RenderResourceRegistry& resources;
     TargetHandle target;
     u32 width;
