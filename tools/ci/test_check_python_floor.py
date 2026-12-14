@@ -177,6 +177,79 @@ class MethodTests(unittest.TestCase):
                 self.assertEqual(scan(source), [])
 
 
+# The child launch from the command cancellation test before the 3.10 floor job
+# caught it: on 3.10 str(signal.SIGTERM) is "Signals.SIGTERM", which the child's
+# int(sys.argv[4]) refuses, so every subtest failed before printing "ready".
+PRE_FIX_SIGNAL_ARGV = """
+import signal
+import subprocess
+import sys
+
+
+def launch(script, root, mode):
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        subprocess.Popen([sys.executable, str(script), str(root), mode, str(signum)])
+"""
+
+POST_FIX_SIGNAL_ARGV = PRE_FIX_SIGNAL_ARGV.replace("str(signum)", "str(int(signum))")
+
+
+class SignalEnumStringTests(unittest.TestCase):
+    def test_pre_fix_signal_argv_is_flagged(self):
+        findings = scan(PRE_FIX_SIGNAL_ARGV)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("case.py:9:", findings[0])
+        self.assertIn("signal enum member", findings[0])
+        self.assertIn("int(signum)", findings[0])
+
+    def test_post_fix_signal_argv_is_quiet(self):
+        self.assertEqual(scan(POST_FIX_SIGNAL_ARGV), [])
+
+    def test_visible_signal_members_in_string_conversions(self):
+        flagged = (
+            "import signal\nstr(signal.SIGTERM)\n",
+            "import signal as s\nstr(s.SIGINT)\n",
+            "from signal import SIGTERM\nstr(SIGTERM)\n",
+            "import signal\nstr(signal.SIG_DFL)\n",
+            "import signal\nsig = signal.SIGTERM\nstr(sig)\n",
+            "import signal\nfirst = signal.SIGTERM\nsecond = first\nstr(second)\n",
+            "import signal\nfor sig in [signal.SIGTERM, signal.SIGHUP]:\n    str(sig)\n",
+            "import signal\n[str(s) for s in (signal.SIGTERM, signal.SIGINT)]\n",
+            "import signal\nf'{signal.SIGTERM!s}'\n",
+            "import signal\n'{!s}'.format(signal.SIGTERM)\n",
+            "import signal\n'%s' % signal.SIGTERM\n",
+            "import signal\n'%s %s' % ('x', signal.SIGTERM)\n",
+        )
+        for source in flagged:
+            with self.subTest(source=source):
+                self.assertEqual(len(scan(source)), 1, scan(source))
+
+    def test_numeric_and_named_forms_and_unknown_values_are_quiet(self):
+        quiet = (
+            "import signal\nstr(int(signal.SIGTERM))\n",
+            "import signal\nstr(signal.SIGTERM.value)\n",
+            "import signal\nstr(signal.SIGTERM.name)\n",
+            # format() already uses the integer on 3.10.
+            "import signal\nf'{signal.SIGTERM}'\n",
+            "import signal\n'{}'.format(signal.SIGTERM)\n",
+            "import signal\n'%d' % signal.SIGTERM\n",
+            "import signal\nf'{signal.SIGTERM!r}'\n",
+            # Not visibly a member: no data flow beyond literal bindings.
+            "def f(signum):\n    return str(signum)\n",
+            "import signal\nfor sig in (signal.SIGTERM, 9):\n    str(sig)\n",
+            "import signal\nstr(signal.Signals)\n",
+            "import signal\nstr(signal.signal)\n",
+            "SIGTERM = 15\nstr(SIGTERM)\n",
+        )
+        for source in quiet:
+            with self.subTest(source=source):
+                self.assertEqual(scan(source), [])
+
+    def test_version_guard_quiets_and_a_higher_floor_retires_the_rule(self):
+        guarded = "import signal, sys\nif sys.version_info >= (3, 11):\n    str(signal.SIGTERM)\n"
+        self.assertEqual(scan(guarded), [])
+        self.assertEqual(scan(PRE_FIX_SIGNAL_ARGV, (3, 11)), [])
+
 class SyntaxTests(unittest.TestCase):
     def test_syntax_newer_than_the_floor_is_flagged_and_cannot_be_guarded(self):
         cases = {

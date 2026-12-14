@@ -21,7 +21,16 @@ What is detected (see API, BUILTINS, METHODS and the syntax checks):
     (a Path(...) call, a "/" join, a name assigned or annotated that way);
   - syntax: except*, "type X = ...", PEP 695 type parameters, and unpacking in
     subscripts or annotations. Syntax cannot be guarded: a floor interpreter
-    fails to parse the whole file, so these are always findings.
+    fails to parse the whole file, so these are always findings;
+  - str() of a signal enum member. signal.SIGTERM and friends are IntEnum
+    members, and before 3.11 str() gives "Signals.SIGTERM" rather than "15", so
+    a signal passed to a child as str(signum) arrives as text int() refuses.
+    Flagged: str(X), f"{X!s}", "{!s}".format(X) and "%s" % X (also inside a
+    tuple), where X is visibly a member: a signal.SIG* name (through imports),
+    a name assigned one, or a loop or comprehension variable over a literal
+    tuple or list made only of them. Plain f"{X}" and "{}".format(X) are quiet:
+    on 3.10 format() already uses the integer. int(X), X.value and X.name are
+    quiet, and so is the use under a 3.11 version guard.
 
 Accepted guards. A use is quiet when it sits inside any of:
   - "if sys.version_info >= (3, N)" (also "sys.version_info[:2]", "sys.hexversion",
@@ -166,6 +175,11 @@ SKIP_DECORATORS = {"skipUnless": True, "skipIf": False, "skipif": False}
 
 FLOOR_PATTERN = re.compile(r"Python (\d+)\.(\d+) or newer")
 
+# signal.SIGTERM, signal.SIG_DFL, signal.SIG_BLOCK: all IntEnum members whose
+# str() changed from "Signals.SIGTERM" to "15" in 3.11.
+SIGNAL_MEMBER = re.compile(r"signal\.SIG[A-Z0-9_]+")
+INT_ENUM_STR = (3, 11)
+
 
 def read_floor(root: Path) -> tuple[int, int]:
     text = (root / FLOOR_DOC).read_text(encoding="utf-8")
@@ -272,6 +286,7 @@ class Scanner(ast.NodeVisitor):
         self.aliases: dict[str, str] = {}
         self.bound: set[str] = set()
         self.path_names: set[str] = set()
+        self.signal_names: set[str] = set()
         self.future_annotations = False
         self.syntax_reported = False
         self.collect_module_facts(tree)
@@ -319,6 +334,41 @@ class Scanner(ast.NodeVisitor):
                     self.path_names.add(node.arg)
             if len(self.path_names) == before:
                 break
+        self.collect_signal_names(tree)
+
+    def collect_signal_names(self, tree: ast.Module) -> None:
+        """Names visibly bound to a signal enum member: assigned one, or a loop or
+        comprehension variable over a literal tuple or list made only of them."""
+        bindings: list[tuple[ast.AST, ast.AST, bool]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                bindings.extend((target, node.value, False) for target in node.targets)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                bindings.append((node.target, node.value, False))
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                bindings.append((node.target, node.iter, True))
+        for _ in range(4):
+            before = len(self.signal_names)
+            for target, value, loop in bindings:
+                if not isinstance(target, ast.Name):
+                    continue
+                if loop:
+                    members = (isinstance(value, (ast.Tuple, ast.List)) and value.elts
+                               and all(self.is_signal_member(item) for item in value.elts))
+                else:
+                    members = self.is_signal_member(value)
+                if members:
+                    self.signal_names.add(target.id)
+            if len(self.signal_names) == before:
+                break
+
+    def is_signal_member(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name) and node.id in self.signal_names:
+            return True
+        parts = dotted(node)
+        if parts is None or (len(parts) == 1 and parts[0] not in self.aliases):
+            return False
+        return SIGNAL_MEMBER.fullmatch(self.resolve(parts)) is not None
 
     def resolve(self, parts: list[str]) -> str:
         head = self.aliases.get(parts[0], parts[0])
@@ -370,9 +420,10 @@ class Scanner(ast.NodeVisitor):
                 return True
         return is_annotation and self.future_annotations
 
-    def report(self, node: ast.AST, what: str, version: tuple[int, ...], guard_hint: bool = True) -> None:
-        hint = ("guard it with sys.version_info, hasattr, try/except ImportError or skipUnless"
-                if guard_hint else "this syntax cannot be guarded; avoid it")
+    def report(self, node: ast.AST, what: str, version: tuple[int, ...], guard_hint: bool = True,
+               hint: str | None = None) -> None:
+        hint = hint or ("guard it with sys.version_info, hasattr, try/except ImportError or skipUnless"
+                        if guard_hint else "this syntax cannot be guarded; avoid it")
         self.findings.append((getattr(node, "lineno", 0),
                               f"{what} needs Python {version_text(version)}+, above the supported floor "
                               f"{version_text(self.floor)}; {hint}"))
@@ -582,6 +633,38 @@ class Scanner(ast.NodeVisitor):
             if self.receiver_matches(node.value, receiver) and not self.guarded(
                     version, ast.unparse(node.value), node.attr, is_annotation=self.in_annotation > 0):
                 self.report(node, f"`.{node.attr}`", version)
+        self.generic_visit(node)
+
+    def report_signal_str(self, node: ast.AST, what: str) -> None:
+        if self.required(INT_ENUM_STR) and not self.guarded(INT_ENUM_STR, None, None):
+            self.report(node, f"{what} of a signal enum member (\"Signals.SIGTERM\", not the number, "
+                              f"before 3.11)", INT_ENUM_STR,
+                        hint="pass int(signum), or signum.name for the name")
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        if (isinstance(func, ast.Name) and func.id == "str" and "str" not in self.bound
+                and len(node.args) == 1 and not node.keywords and self.is_signal_member(node.args[0])):
+            self.report_signal_str(node, "`str()`")
+        elif (isinstance(func, ast.Attribute) and func.attr == "format"
+                and isinstance(func.value, ast.Constant) and isinstance(func.value.value, str)
+                and "!s" in func.value.value
+                and any(self.is_signal_member(arg) for arg in
+                        [*node.args, *(keyword.value for keyword in node.keywords)])):
+            self.report_signal_str(node, "`\"{!s}\".format()`")
+        self.generic_visit(node)
+
+    def visit_FormattedValue(self, node: ast.FormattedValue) -> None:
+        if node.conversion == ord("s") and self.is_signal_member(node.value):
+            self.report_signal_str(node.value, "`f\"{x!s}\"`")
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if (isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant)
+                and isinstance(node.left.value, str) and "%s" in node.left.value):
+            values = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+            if any(self.is_signal_member(value) for value in values):
+                self.report_signal_str(node, "`\"%s\" %`")
         self.generic_visit(node)
 
     def receiver_matches(self, receiver: ast.AST, kind: str) -> bool:

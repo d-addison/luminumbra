@@ -3838,7 +3838,7 @@ class CommandCancellationContract(unittest.TestCase):
                         print('retired-and-restored', flush=True)
                         '''), encoding="utf-8")
                     process = subprocess.Popen([sys.executable, "-I", "-B", str(script),
-                                                str(MODULE_PATH.resolve()), str(root), mode, str(signum)],
+                                                str(MODULE_PATH.resolve()), str(root), mode, str(int(signum))],
                                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                     reader = None
                     try:
