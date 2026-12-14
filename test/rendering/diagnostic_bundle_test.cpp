@@ -666,10 +666,16 @@ TEST_F(DiagnosticBundleTest, RuntimeAdmissionKeepsExplicitScenarioPrecedence) {
                                             (directory / "must-not-exist").string()};
             auto arguments = Arguments(text);
             const auto argc = static_cast<int>(arguments.size());
-            const auto config =
-                Harness::ParseRuntimeScenarioConfig(argc, arguments.data(), directory);
-            EXPECT_EQ(config.scenario, scenario);
-            EXPECT_FALSE(config.world_visual_sweep());
+            if (std::string_view(scenario) == "unknown") {
+                EXPECT_THROW(
+                    (void)Harness::ParseRuntimeScenarioConfig(argc, arguments.data(), directory),
+                    std::invalid_argument);
+            } else {
+                const auto config =
+                    Harness::ParseRuntimeScenarioConfig(argc, arguments.data(), directory);
+                EXPECT_EQ(config.scenario, scenario);
+                EXPECT_FALSE(config.world_visual_sweep());
+            }
             EXPECT_THROW(Harness::ParseRuntimePathOptions(argc, arguments.data()),
                          std::invalid_argument);
             EXPECT_FALSE(std::filesystem::exists(directory / "must-not-exist"));

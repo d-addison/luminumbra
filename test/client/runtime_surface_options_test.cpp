@@ -73,14 +73,19 @@ TEST(RuntimeSurfaceOptionsTest, SoftwareRendererRefusesOnlyTimingModesUnlessExpl
     EXPECT_EQ(play.software_renderer_refusal({.frame_attribution = true}), "--frame-attribution");
     const auto visual = Parse({"client", "--scenario", "water_visual_smoke", "--timed-run", "30"});
     EXPECT_TRUE(visual.software_renderer_refusal({}).empty());
-    for (const auto* scenario : {"perf_lever_timing", "foliage_visual_smoke"}) {
-        const auto timing = Parse({"client", "--scenario", scenario});
-        EXPECT_EQ(timing.software_renderer_refusal({}), scenario);
-        const auto diagnostic =
-            Parse({"client", "--scenario", scenario, "--allow-software-renderer"});
-        EXPECT_TRUE(diagnostic.software_renderer_refusal({}).empty());
-        EXPECT_TRUE(diagnostic.software_renderer_refusal({.render_benchmark = true}).empty());
-    }
+    auto performance = play;
+    performance.scenario = "perf_example";
+    EXPECT_EQ(performance.software_renderer_refusal({}), performance.scenario);
+    performance.allow_software_renderer = true;
+    EXPECT_TRUE(performance.software_renderer_refusal({}).empty());
+    EXPECT_TRUE(performance.software_renderer_refusal({.render_benchmark = true}).empty());
+
+    const auto foliage = Parse({"client", "--scenario", "foliage_visual_smoke"});
+    EXPECT_EQ(foliage.software_renderer_refusal({}), foliage.scenario);
+    const auto diagnostic =
+        Parse({"client", "--scenario", "foliage_visual_smoke", "--allow-software-renderer"});
+    EXPECT_TRUE(diagnostic.software_renderer_refusal({}).empty());
+    EXPECT_TRUE(diagnostic.software_renderer_refusal({.render_benchmark = true}).empty());
 }
 
 TEST(RuntimeSurfaceOptionsTest, StrictFloatOperandsDistinguishAbsentValidAndInvalid) {
@@ -191,6 +196,44 @@ public:
     }
     fs::path path;
 };
+
+TEST(RuntimeSurfaceOptionsTest, RefusesUnknownScenarioByNameBeforeCreatingOutputs) {
+    const TemporaryDirectory temp;
+    const auto save_root = temp.path / "saves";
+    const auto artifact_dir = temp.path / "artifacts";
+    const std::string unknown = "world_visual_swep";
+    for (const std::vector<std::string>& arguments :
+         {std::vector<std::string>{"client", "--scenario", unknown},
+          std::vector<std::string>{"client", "--scenario=" + unknown}}) {
+        auto options = arguments;
+        options.insert(
+            options.end(),
+            {"--save-root", save_root.string(), "--runtime-artifact-dir", artifact_dir.string()});
+        EXPECT_THROW(
+            {
+                try {
+                    (void)ParsePaths(options);
+                } catch (const std::invalid_argument& error) {
+                    EXPECT_NE(std::string(error.what()).find(unknown), std::string::npos);
+                    throw;
+                }
+            },
+            std::invalid_argument);
+        EXPECT_FALSE(fs::exists(save_root));
+        EXPECT_FALSE(fs::exists(artifact_dir));
+    }
+}
+
+TEST(RuntimeSurfaceOptionsTest, StartupAdmitsEveryRegisteredScenarioName) {
+    namespace Harness = Luminumbra::Client::ScenarioHarness;
+    for (const auto scenario : Harness::ScenarioName::kKnownNames) {
+        SCOPED_TRACE(scenario);
+        std::array<std::string, 3> arguments{"client", "--scenario", std::string(scenario)};
+        std::array argv{arguments[0].data(), arguments[1].data(), arguments[2].data()};
+        EXPECT_EQ(Harness::ResolveRuntimeScenario(static_cast<int>(argv.size()), argv.data()),
+                  scenario);
+    }
+}
 
 TEST(StrictNumericParsing, RefusesMalformedAndOutOfRangeNumbersWithoutAssignment) {
     for (const std::string text : {"12abc",

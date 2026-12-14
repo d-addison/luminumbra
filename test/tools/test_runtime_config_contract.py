@@ -8,6 +8,40 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class ScenarioNameSourceContract(unittest.TestCase):
+    def test_dispatch_uses_registered_scenario_names(self):
+        client = ROOT / "src/luminumbra_client"
+        core = client / "core"
+        sources = [client / "main_client.cpp", ROOT / "src/startup/RuntimeEntry.cpp"]
+        sources.extend(core.glob("RuntimeScenario*.cpp"))
+        sources.extend(core.glob("RuntimeScenario*.h"))
+        sources.extend(core.glob("ScenarioRunner*.cpp"))
+        sources.extend(core.glob("ScenarioRunner*.h"))
+        sources.extend(path for path in (core / "scenarios").rglob("*")
+                       if path.suffix in {".cpp", ".h", ".hpp", ".inl"})
+        scenario = (r"\b(?:(?:\w+(?:\.|->))*scenario(?:_name)?\b"
+                    r"|ResolveRuntimeScenario\([^()]*\))")
+        comparison = r"\s*[!=]=\s*"
+        literal = r'"[^"\n]+"(?:sv|s)?'
+        raw_match = re.compile(rf'{scenario}{comparison}{literal}|{literal}{comparison}{scenario}'
+                               rf'|{scenario}\.compare\(\s*{literal}')
+        for path in sorted(sources):
+            with self.subTest(path=path.relative_to(ROOT)):
+                source = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/',
+                                lambda match: " " if match[0].startswith(("//", "/*")) else match[0],
+                                path.read_text(encoding="utf-8"), flags=re.DOTALL)
+                matches = raw_match.findall(source)
+                if matches:
+                    self.fail(f"Use registered scenario names in {matches}")
+
+    def test_shared_client_checks_scenario_name_before_creating_artifacts(self):
+        source = (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
+        main = cpp_block(compact_cpp(source), "intmain(")
+        admission = "ResolveRuntimeScenario(argc,argv)"
+        self.assertIn(admission, main)
+        self.assertLess(main.index(admission), main.index("CaptureVerdict::WriteJson("))
+
+
 def compact_cpp(source):
     source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
