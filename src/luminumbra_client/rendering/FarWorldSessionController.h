@@ -37,7 +37,7 @@ public:
     bool Request(std::span<const World::FarTileKey> keys);
     // At most one pump per increasing prepared-frame number. Source copy/read
     // remain synchronous bounded calls; their entire elapsed cost is measured.
-    Phase Pump(std::uint64_t frame);
+    Phase Pump(std::uint64_t frame, bool benchmark_warmup = false);
     void Cancel();
     Phase phase() const;
     const FarWorldRefreshWork& work() const;
