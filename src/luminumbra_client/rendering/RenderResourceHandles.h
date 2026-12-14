@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../include/luminumbra/core/Types.h"
+#include "luminumbra/core/Types.h"
 
 // typed render-resource handles.
 //
