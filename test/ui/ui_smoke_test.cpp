@@ -57,6 +57,7 @@
 #include "luminumbra_common/world/KnobLayer.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "rendering/Camera.h"
+#include "ui/PhotographicArt.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/UiLayout.h"
 #include "ui/components/common/Button.h"
@@ -2912,6 +2913,13 @@ TEST(WorldgenOverrideTest, MenuImageSourcesResolveToExistingTga) {
         ASSERT_FALSE(rml.empty()) << doc;
         for (std::sregex_iterator it(rml.begin(), rml.end(), img_regex), end; it != end; ++it) {
             const std::string src = (*it)[1].str();
+            if (src.starts_with("glyph-") || src.starts_with("film-")) {
+                using namespace Luminumbra::Client::UiTexture;
+                const auto image = Mask(src);
+                EXPECT_FALSE(image.pixels.empty()) << src;
+                EXPECT_EQ(image.pixels.size(), RgbaByteCount(image.width, image.height));
+                continue;
+            }
             const fs::path resolved = root / "data/ui" / src;
             EXPECT_TRUE(fs::exists(resolved)) << doc << " <img src> does not resolve: " << src;
             EXPECT_EQ(fs::path(src).extension(), ".tga") << "RmlUi images must be TGA: " << src;
