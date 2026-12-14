@@ -77,6 +77,7 @@ PYTHON_TESTS = (
     "tools/ci/test_ctest_headroom.py",
     "tools/ci/test_job_headroom.py",
     "tools/ci/test_workflow_policy.py",
+    "tools/ci/test_package_cache.py",
     "tools/ci/test_devel_issue_sync.py",
     "tools/ci/test_checklist_xref.py",
     "tools/ci/test_self_hosted_admission.py",
