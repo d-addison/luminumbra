@@ -91,6 +91,25 @@ target_compile_definitions(world_generation_test PRIVATE
     LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
 )
 
+add_library(terrain_analysis STATIC diagnostics/TerrainAnalysis.cpp)
+target_link_libraries(terrain_analysis PUBLIC luminumbra_common nlohmann_json)
+target_include_directories(terrain_analysis PUBLIC ../src ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(terrain_analysis PUBLIC LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(terrain_analysis)
+
+add_executable(terrain_report diagnostics/terrain_report.cpp)
+target_link_libraries(terrain_report PRIVATE terrain_analysis stb_headers)
+luminumbra_configure_first_party_target(terrain_report)
+
+add_executable(terrain_contract_test shield/terrain_contract_test.cpp shield/terrain_settings_test.cpp)
+target_link_libraries(terrain_contract_test PRIVATE terrain_analysis gtest_main)
+luminumbra_configure_first_party_target(terrain_contract_test)
+foreach(suite IN ITEMS TerrainSettings TerrainPlayability TerrainDeterminism)
+    add_test(NAME ${suite} COMMAND terrain_contract_test --gtest_filter=${suite}.*)
+endforeach()
+add_test(NAME TerrainSettingsCompleteness
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/test_terrain_settings.py")
+
 add_executable(preset_schema_rev_test shield/preset_schema_rev_test.cpp)
 target_include_directories(preset_schema_rev_test PRIVATE ../src)
 target_compile_definitions(preset_schema_rev_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
@@ -1481,6 +1500,7 @@ endif()
 # (hidden GL window), loads every shipped data/ui/*.rml and asserts a populated body.
 add_executable(ui_page_load_test
     ui/ui_page_load_test.cpp
+    ui/shell_test.cpp
 ../src/luminumbra_client/ui/core/UIComponent.cpp
 ../src/luminumbra_client/ui/core/UIStateManager.cpp
 )

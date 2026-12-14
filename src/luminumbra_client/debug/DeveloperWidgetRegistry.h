@@ -2,7 +2,9 @@
 
 #include "core/DeveloperBindingSetting.h"
 #include "core/DeveloperPanelLayout.h"
+#include "ui/core/Parameter.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -86,7 +88,8 @@ using DrawFn = std::function<void(DeveloperFrameAdapter&)>;
 enum class Presentation {
     ConsolePanel,
     PassiveOverlay,
-    ActionOnly
+    ActionOnly,
+    Screen
 };
 enum class FocusPolicy {
     Interactive,
@@ -108,10 +111,20 @@ struct WidgetDef {
     std::string description;
     // Effect bindings belong to this module; they do not toggle panel visibility.
     std::vector<BindingDef> shortcuts;
+    std::string icon = "*";
+    std::string service;
+    std::vector<UI::Parameter> parameters;
+    UI::ParameterAccess access;
+    // Optional search index for a service whose schema changes with the selected asset.
+    std::function<const std::vector<UI::Parameter>*()> current_fields = {};
+    // Screen presentation. IDs refer to the document, never to retained DOM pointers.
+    std::string first_focus;
+    std::string back;
+    std::vector<std::string> elements;
     std::vector<BindingDef> BindingDefinitions() const {
         if (!shortcuts.empty())
             return shortcuts;
-        if (presentation == Presentation::ActionOnly)
+        if (presentation == Presentation::ActionOnly || presentation == Presentation::Screen)
             return {};
         return {{id, default_binding}};
     }
@@ -140,9 +153,17 @@ public:
     void FocusInteraction(const std::string& id);
     std::uint64_t NextInteractionSequence();
     std::uint64_t TopInteractionSequence() const;
+    auto& ParameterFilter(const std::string& id) {
+        return m_filters[id];
+    }
+    UI::Edits& History(const std::string& id) {
+        return m_edits[id];
+    }
     std::function<void()> changed;
 
 private:
+    std::map<std::string, std::array<char, 256>> m_filters;
+    std::map<std::string, UI::Edits> m_edits;
     DeveloperBindings& m_bindings;
     std::vector<WidgetDef> m_definitions;
     std::map<std::string, bool> m_visible;

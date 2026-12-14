@@ -831,7 +831,7 @@ std::unique_ptr<JPH::CharacterVirtual> PrepareController(const JPH::Ref<JPH::Sha
     JPH::CharacterVirtualSettings settings;
     settings.mShape = shape;
     settings.mMass = 80.0f;
-    settings.mMaxSlopeAngle = glm::radians(50.0f);
+    settings.mMaxSlopeAngle = glm::radians(World::kPlayerMaxSlopeDegrees);
     settings.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -0.4f);
     return std::make_unique<JPH::CharacterVirtual>(
         &settings, JPH::RVec3(feet.x, feet.y, feet.z), JPH::Quat::sIdentity(), system);

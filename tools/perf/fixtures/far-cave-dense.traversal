@@ -5,8 +5,8 @@ tick_rate 30
 speed_mps 8
 seed 424242
 preset cave_dense
-preset_revision 8
-preset_identity a9296ce03a5d9f33
+preset_revision 9
+preset_identity dd8b34e77fc8ee3d
 content_identity 1
 expected_ticks 1800
 cold_cache true

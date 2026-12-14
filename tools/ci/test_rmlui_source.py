@@ -5,7 +5,8 @@ An offline author may supply a pristine archive extraction directly under TMPDIR
 with LUMINUMBRA_RMLUI_TEST_SOURCE. It is temporarily moved, never copied or used
 as a production source override. The caller must give each direct CLI process
 exclusive ownership of this input until it returns; the CTest resource lock only
-coordinates the registered CTest consumers. Otherwise the fixture downloads
+coordinates the registered CTest consumers. CTest can also provide its verified
+build root for a private copy. Standalone runs without either input download
 the exact pin.
 """
 from __future__ import annotations
@@ -456,10 +457,17 @@ class SourceFiles(unittest.TestCase):
                 os.rename(cls.input, cls.workspace.stage)
                 cls.borrowed.prepare_git(cls.workspace.stage)
             else:
-                cls.workspace.download()
-                M.git(cls.workspace.source, "apply", "--reverse", "--unidiff-zero", "-p1", "--", str(cls.spec.patch))
-                cls.workspace.receipt.unlink()
-                os.rename(cls.workspace.source, cls.workspace.stage)
+                if build_root := os.environ.get("LUMINUMBRA_RMLUI_TEST_BUILD_ROOT"):
+                    # Never patch or move the build input. A bad receipt or pin is
+                    # a hard failure, even when the upstream network is available.
+                    configured = M.Workspace(Path(build_root).absolute(), cls.spec)
+                    configured.verify()
+                    shutil.copytree(configured.source, cls.workspace.stage)
+                else:
+                    cls.workspace.download()
+                    cls.workspace.receipt.unlink()
+                    os.rename(cls.workspace.source, cls.workspace.stage)
+                M.git(cls.workspace.stage, "apply", "--reverse", "--unidiff-zero", "-p1", "--", str(cls.spec.patch))
             M.verify_git(cls.workspace.stage, cls.spec)
             cls.spec.verify_files(cls.workspace.stage, False)
         except BaseException:
@@ -4911,6 +4919,7 @@ class FixtureCleanupCustody(unittest.TestCase):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
                 environment = dict(os.environ)
                 environment.pop("LUMINUMBRA_RMLUI_TEST_SOURCE", None)
+                environment.pop("LUMINUMBRA_RMLUI_TEST_BUILD_ROOT", None)
                 with mock.patch.dict(os.environ, environment, clear=True), \
                         mock.patch.object(tempfile, "tempdir", directory), \
                         mock.patch.object(M.Workspace, "download", side_effect=error):
@@ -5077,6 +5086,21 @@ def command_partition(suite, partition):
 
 
 class FixtureWorkContracts(unittest.TestCase):
+    def test_configured_fixture_refuses_missing_receipt_without_download(self):
+        class Fixture(SourceFiles):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(strict=True) / "configured"
+            M.Workspace(root, specification()).initialize()
+            with mock.patch.dict(os.environ, LUMINUMBRA_RMLUI_TEST_SOURCE="",
+                                 LUMINUMBRA_RMLUI_TEST_BUILD_ROOT=str(root)), \
+                    mock.patch.object(M.Workspace, "download", side_effect=AssertionError("download")):
+                with self.assertRaises(FileNotFoundError) as missing:
+                    Fixture.setUpClass()
+                self.assertEqual(Path(missing.exception.filename), root / ".rmlui-ready.json")
+                self.assertFalse(Fixture.directory.exists())
+
     def test_single_class_runner_has_no_outer_acquisition(self):
         for failure in (None, KeyboardInterrupt(), RuntimeError("runner failed")):
             suite = unittest.TestSuite([SourceFiles("test_full_pin_publication_and_readonly_repeat")])
@@ -5185,6 +5209,51 @@ class SourceFixtureRunner(unittest.TextTestRunner):
                 return super().run(suite)
         finally:
             SourceFiles.tearDownClass.__func__(Fixture)
+
+
+class ShellDocuments(unittest.TestCase):
+    def test_pages_and_bindings(self):
+        ui = ROOT / "data/ui"
+        modules = ROOT / "src/luminumbra_client/app/GameScreens.h"
+        self.assertTrue(modules.is_file(), "Missing screen registry")
+        registrations = modules.read_text(encoding="utf-8")
+        for path in sorted(ui.glob("*.rml")):
+            markup = re.sub(r"<!--.*?-->", "", path.read_text(encoding="utf-8"), flags=re.S)
+            with self.subTest(path=path.name):
+                self.assertIn(f'"{path.name}"', registrations)
+                self.assertRegex(markup, rf'<body\b[^>]*id="{path.stem}"')
+                ids = re.findall(r'\sid="([^"]+)"', markup)
+                self.assertEqual(len(ids), len(set(ids)))
+                for sheet in re.findall(r'href="([^"]+\.rcss)"', markup):
+                    self.assertTrue((ui / sheet).is_file(), sheet)
+                for target in re.findall(r'\sfor="([^"]+)"', markup):
+                    self.assertIn(target, ids)
+                for target in re.findall(r'data-screen="([^"]+)"', markup):
+                    self.assertIn(f'"{target}"', registrations)
+                for action in re.findall(r'data-action="([^"]+)"', markup):
+                    self.assertIn(f"kb_{action}", ids)
+
+    def test_preview_uses_authored_seed(self):
+        client = ROOT / "src/luminumbra_client"
+        menu = (client / "app/MenuScreens.cpp").read_text(encoding="utf-8")
+        key, render = menu.split("void RenderMenuScreens(", 1)
+        self.assertRegex(key, r"pv\.seed\.empty\(\)\s*\?\s*4242\s*:")
+        self.assertRegex(key, r"ResolveWorldSeed\(\s*pv\.seed,\s*Luminumbra::world::kSeedConversionVersion")
+        self.assertRegex(key, r"sig\s*\+=.*seedVal")
+        self.assertIn("return {std::move(sig), seedVal};", key)
+        self.assertIn("const auto [sig, seedVal] = PreviewCandidateKey(pv);", render)
+        self.assertLess(render.index("if (sig != previewState.lastSig)"),
+                        render.index("set_candidate(resolved, data_root, seedVal)"))
+
+    def test_module_coverage(self):
+        client = ROOT / "src/luminumbra_client"
+        source = (client / "main_client.cpp").read_text(encoding="utf-8")
+        registry = (client / "debug/DeveloperWidgetRegistry.cpp").read_text(encoding="utf-8")
+        adapters = set(re.findall(r'widgetServices\["([^"]+)"\]', source))
+        builtins = set(re.findall(r'add\(\s*"([^"]+)"', registry))
+        self.assertIn("assets.animations", builtins)
+        self.assertEqual(adapters | {"shader.reload", "console.help"}, builtins)
+        self.assertNotIn("ImGui::Begin(", (client / "app/DebugOverlays.cpp").read_text(encoding="utf-8"))
 
 
 def run_tests():

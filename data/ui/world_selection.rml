@@ -17,7 +17,7 @@
                 <div id="world_list_items" class="cards-row"></div>
             </div>
             <button id="load_selected_btn" class="btn" disabled>Load selected world</button>
-            <button id="new_world_btn" class="btn btn-secondary">Create world</button>
+            <button id="new_world_btn" data-screen="world_creation.rml" class="btn btn-secondary">Create world</button>
             <span id="back_btn" class="back-link">&#8249; back</span>
         </div>
         <div id="notification" class="notification hidden">
