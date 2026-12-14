@@ -1,12 +1,16 @@
 #include "../fixtures/TerrainFixtureParams.h"
+#include "../support/GameSessionTestWorld.h"
 #include "../support/UniqueTempPath.h"
+#include "core/Environment.h"
 #include "core/JobSystem.h"
 #include "core/Log.h"
 #include "core/LogDispatcherSink.h"
+#include "core/SystemConfig.h"
 #include "luminumbra_client/rendering/FarWorldHandoffDiagnostics.h"
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "world/FarWorldCapturePlan.h"
 #include "world/WorldStreamingState.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -247,7 +251,7 @@ protected:
 };
 
 TEST_F(FarWorldSessionController, DiagnosticsDiscoveryUsesTransactionAcrossSixPristineTiles) {
-    limits = FarWorldDiagnosticsSessionLimits(limits.capture.clock.now, this);
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
     ASSERT_NO_FATAL_FAILURE(ConfigureSource());
     Plan plan(controller.SourceConfig().source.memory);
     const std::array<FarTileKey, 6> wanted{
@@ -282,7 +286,7 @@ TEST_F(FarWorldSessionController, DiagnosticsDiscoveryUsesTransactionAcrossSixPr
 }
 
 TEST_F(FarWorldSessionController, DiagnosticsDiscoveryRetainsTileAndTransactionCaps) {
-    limits = FarWorldDiagnosticsSessionLimits(limits.capture.clock.now, this);
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
     ASSERT_NO_FATAL_FAILURE(ConfigureSource());
     Plan plan(controller.SourceConfig().source.memory);
     const std::array<FarTileKey, 6> wanted{
@@ -346,7 +350,7 @@ TEST_F(FarWorldSessionController, DiagnosticsDiscoveryRetainsTileAndTransactionC
 }
 
 TEST_F(FarWorldSessionController, DiagnosticsDiscoveryChecksParentDeadlineAndEmptyWanted) {
-    limits = FarWorldDiagnosticsSessionLimits(limits.capture.clock.now, this);
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
     ASSERT_NO_FATAL_FAILURE(ConfigureSource());
     Plan plan(controller.SourceConfig().source.memory);
     ASSERT_EQ(plan.SetWanted(keys), Plan::Error::None);
@@ -378,7 +382,7 @@ TEST_F(FarWorldSessionController, DiagnosticsDiscoveryChecksParentDeadlineAndEmp
 }
 
 TEST_F(FarWorldSessionController, DiagnosticsIndexAdmitsStreamingMembershipWithinPoolBudget) {
-    auto profile = FarWorldDiagnosticsSessionLimits(limits.capture.clock.now, this);
+    auto profile = FarWorldSessionLimits(limits.capture.clock.now, this);
     ASSERT_TRUE(profile.Complete());
     const auto budget = profile.rendering.budgets.bytes.back();
     auto pool = std::make_shared<FarVolumeMemoryPool>(budget);
@@ -411,9 +415,9 @@ TEST_F(FarWorldSessionController, DiagnosticsIndexAdmitsStreamingMembershipWithi
 }
 
 TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
-    const auto profile = FarWorldDiagnosticsSessionLimits(limits.capture.clock.now, this);
+    const auto profile = FarWorldSessionLimits(limits.capture.clock.now, this);
     EXPECT_TRUE(profile.Complete());
-    EXPECT_FALSE(FarWorldDiagnosticsSessionLimits(nullptr).Complete());
+    EXPECT_FALSE(FarWorldSessionLimits(nullptr).Complete());
     const auto& read = profile.capture.read;
     for (const auto value : {std::uint64_t(profile.source.index_records),
                              profile.source.copy_bytes,
@@ -441,6 +445,7 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
                              profile.planning_operations,
                              profile.admission_operations,
                              profile.operations_per_pump,
+                             profile.warmup_operations_per_pump,
                              profile.refresh_ticks,
                              profile.ticks_per_second,
                              std::uint64_t(profile.refresh_frames)}) {
@@ -484,7 +489,9 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
     EXPECT_EQ(profile.sampling.deadline.now, nullptr);
     const auto rendering = FarWorldDevelopmentLimits();
     EXPECT_TRUE(profile.rendering.Complete());
-    EXPECT_EQ(profile.rendering.budgets.bytes, rendering.budgets.bytes);
+    // Session pools need room for serving/target overlap. Fixture-only
+    // limits have no frozen session sets.
+    constexpr std::array<std::uint64_t, kFarTierCount> session_mib{1152, 768, 512, 448, 512};
     EXPECT_EQ(profile.rendering.residency.entry_slots, rendering.residency.entry_slots);
     EXPECT_EQ(profile.rendering.frame.builds, rendering.frame.builds);
     EXPECT_EQ(profile.rendering.frame.uploads, rendering.frame.uploads);
@@ -499,7 +506,7 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
     for (std::size_t tier = 0; tier < kFarTierCount; ++tier) {
         const auto& actual = profile.rendering.residency.queues[tier];
         const auto& expected = rendering.residency.queues[tier];
-        finite(profile.rendering.budgets.bytes[tier], rendering.budgets.bytes[tier]);
+        finite(profile.rendering.budgets.bytes[tier], session_mib[tier] * 1024 * 1024);
         finite(profile.rendering.residency.entry_slots[tier],
                rendering.residency.entry_slots[tier]);
         finite(actual.descriptor_slots, expected.descriptor_slots);
@@ -528,6 +535,96 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
     controller.Cancel();
     EXPECT_EQ(controller.Configure(jobs, 1, policy, profile), FarWorldRefusal::None);
     EXPECT_TRUE(controller.SourceConfig().source.memory);
+}
+
+TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWarmup) {
+    const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::ifstream stream(source / "tools/perf/qualification/far-budgets.json");
+    const auto matrix = nlohmann::json::parse(stream);
+    const auto& worlds = matrix.at("worlds");
+    const auto found = std::find_if(worlds.begin(), worlds.end(), [](const auto& entry) {
+        return entry.at("id") == "default";
+    });
+    ASSERT_NE(found, worlds.end());
+    const auto& reference = *found;
+    ASSERT_EQ(reference.at("preset"), "default");
+    const auto config = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(source);
+    const auto requested =
+        RequestedFarWorldMode(config.enabled(luminumbra::core::SysKey::RenderFarWorldLadder));
+    ASSERT_EQ(requested, FarWorldMode::Ladder);
+    const auto caves = ResolveFarWorldCaveField(
+        config.param(luminumbra::core::SysParam::FarWorldCaveField, kDefaultFarWorldCaveFieldCode));
+    ASSERT_TRUE(caves);
+    TestSupport::HeadlessRoot saved;
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(saved.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Ladder", reference.at("seed").dump(), "default"));
+    const auto& system = *session.GetWorldSystem();
+    const int resolution = system.debug_water_sim_resolution();
+    const auto numeric = FarVolumeNumericProfile::RawFloat;
+    policy = {
+        WorldFarVolumeIdentity(system, *caves, numeric, resolution), *caves, numeric, resolution};
+    controller.Cancel();
+    renderer.SetRequested(requested);
+    renderer.SetRequestedCavePolicy(caves);
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
+    ASSERT_EQ(controller.Configure(jobs, 1, policy, limits), FarWorldRefusal::None);
+    std::string error;
+    ASSERT_TRUE(session.EnableFarWorldAuthorityProducer(controller.SourceConfig(), error)) << error;
+    const auto binding = session.AcquireFarWorldCaptureBinding();
+    ASSERT_TRUE(binding.current());
+    ASSERT_EQ(controller.Attach(binding.producer, binding.world), FarWorldRefusal::None);
+    std::vector<FarTileKey> wanted;
+    const auto& pose = reference.at("pose");
+    ASSERT_EQ(ComputeFarWantedSet(pose.at("x"), pose.at("z"), wanted), FarWantedError::None);
+    const auto warmup = matrix.at("warmup_frames").get<unsigned>();
+    // Check full-window capacity even in the short test. These operation
+    // counts come from the reference capture, independent of host speed.
+    ASSERT_LE(wanted.size(), limits.tiles);
+    constexpr std::uint64_t planning = 3'934'954, admission = 231'765'765;
+    const auto slice = limits.warmup_operations_per_pump;
+    ASSERT_NE(slice, 0u);
+    const auto pumps = 1 + (planning + slice - 1) / slice + (admission + slice - 1) / slice;
+    ASSERT_LT(pumps, warmup);
+    constexpr std::array<std::uint64_t, kFarTierCount> retained{
+        526'767'088, 291'730'032, 182'997'936, 130'279'344, 117'128'728};
+    for (std::size_t tier = 0; tier < retained.size(); ++tier)
+        EXPECT_GT(limits.rendering.budgets.bytes[tier],
+                  2 * retained[tier] + limits.rendering.build_headroom_bytes);
+    // A full capture samples hundreds of millions of values. Exercise a
+    // real fallback tile on every build and the entire set on demand.
+    if (Core::ReadEnvironment("LUMINUMBRA_TEST_FULL_FAR_CAPTURE") != "1") {
+        const auto fallback = std::find_if(wanted.begin(), wanted.end(), [](const auto& key) {
+            return key.tier == kFarTierCount;
+        });
+        ASSERT_NE(fallback, wanted.end());
+        wanted = {*fallback};
+    }
+    ASSERT_TRUE(controller.Request(wanted));
+    bool used_warmup_slice = false;
+    for (unsigned index = 0; index < warmup; ++index) {
+        ASSERT_TRUE(session.PumpFarWorldAuthorityCapture(true));
+        const auto before = controller.work().admission_work;
+        const auto phase = controller.Pump(++frame, /*benchmark_warmup=*/true);
+        const auto work = controller.work().admission_work - before;
+        EXPECT_LE(work, limits.warmup_operations_per_pump);
+        used_warmup_slice = used_warmup_slice || work > limits.operations_per_pump;
+        ASSERT_NE(phase, Controller::Phase::Refused)
+            << "frame " << frame << " source " << int(controller.failure().source) << " capture "
+            << int(controller.failure().capture) << " refusal "
+            << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+        if (phase == Controller::Phase::Waiting)
+            break;
+    }
+    EXPECT_TRUE(used_warmup_slice);
+    const auto selected = renderer.Selection(FarWorldPurpose::World);
+    EXPECT_EQ(selected.requested, FarWorldMode::Ladder);
+    EXPECT_EQ(selected.effective, FarWorldMode::Ladder)
+        << FarWorldRefusalName(selected.refusal) << " phase " << int(controller.phase())
+        << " wanted " << wanted.size() << " admission " << controller.work().admission_work;
+    EXPECT_EQ(selected.refusal, FarWorldRefusal::None);
+    controller.Cancel();
 }
 
 TEST_F(FarWorldSessionController, SavedBindingBecomesEffectiveLadder) {
