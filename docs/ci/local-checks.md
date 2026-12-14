@@ -653,6 +653,16 @@ is not lost. A changed header template such as
 header generated from it (matched by directory and file name), and a diagnostic
 reported in that generated header is attributed to the template path.
 
+In committed-only CI runs, a `release/vX.Y.Z(-rc.N)` pull request to `main`,
+or a main push merging newly promoted devel ancestry, can reuse devel's ratchet.
+The checker finds a common ancestor with `origin/devel` and requires identical
+content and modes, except `VERSION` and `docs/release-gates/` metadata. It prints
+`promotion: units already ratcheted on devel` in the log and step summary and
+analyzes zero pairs. This also works when devel has advanced since the cut.
+Missing history, release-only code changes, ordinary PRs/pushes and local runs
+retain the normal selection and limit. Explicit `--all`/`--tu` runs still analyze
+units. No per-release override is needed.
+
 A selection above `--max-pairs` (default 40 compiler-unit pairs) cannot finish
 inside the CI step. The ratchet analyzes the first 40 pairs in path order, which
 samples both compilers, and then exits 4 with `strict ratchet deferred`: the
