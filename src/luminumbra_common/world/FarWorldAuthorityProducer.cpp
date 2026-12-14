@@ -1,6 +1,7 @@
 #include "FarWorldAuthorityProducer.h"
 #include "Chunk.h"
 #include "FarVolumeRuntime.h"
+#include "systems/FarDensityRow.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include <algorithm>
 #include <array>
@@ -439,6 +440,7 @@ struct FarWorldAuthorityProducer::Impl {
     // The successor retains only the fixed wanted descriptors, never source data.
     std::shared_ptr<SourceCapture> active, serving;
     std::shared_ptr<FrozenComposition> frozen;
+    std::weak_ptr<CoverageColumns> columns;
     std::uint64_t serial = 0;
     std::uint32_t age = 0;
     Error Assemble();
@@ -1072,6 +1074,38 @@ std::string_view FarWorldAuthorityProducer::capture_read_error() const {
     return {impl_->read_error.data(), impl_->read_error_size};
 }
 
+struct FarWorldAuthorityProducer::CoverageColumns {
+    struct Tile {
+        static constexpr std::size_t side = 131;
+        FarVolumeTileKey key;
+        std::uint64_t identity;
+        bool complete = false;
+        std::array<float, side * side> heights;
+        std::array<FarFrozenWaterSample, side * side> water;
+    };
+    std::weak_ptr<const SourceCapture> source;
+    std::weak_ptr<const Systems::SHIELD_WorldSystem> world;
+    std::uint64_t generation = 0;
+    std::array<std::shared_ptr<Tile>, kSlots> tiles;
+};
+
+std::shared_ptr<Producer::CoverageColumns> FarWorldAuthorityProducer::retain_coverage_columns(
+    const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world) {
+    if (!world || !impl_->serving || impl_->retired)
+        return {};
+    try {
+        auto columns =
+            std::allocate_shared<CoverageColumns>(FarVolumePoolAllocator<CoverageColumns>(memory_));
+        columns->source = impl_->serving;
+        columns->world = world;
+        columns->generation = world->water_seed_terrain_generation();
+        impl_->columns = columns;
+        return columns;
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+}
+
 struct FarWorldAuthorityProducer::FrozenContext {
     FrozenContext(const std::shared_ptr<Impl>& implementation,
                   const Systems::SHIELD_WorldSystem& sampling_world,
@@ -1084,6 +1118,7 @@ struct FarWorldAuthorityProducer::FrozenContext {
         , source(implementation->serving)
         , world(&sampling_world)
         , world_owner(owner)
+        , pristine_row(sampling_world)
         , request(capture_request)
         , policy(capture_policy)
         , limits(capture_limits)
@@ -1109,6 +1144,56 @@ struct FarWorldAuthorityProducer::FrozenContext {
     std::shared_ptr<const SourceCapture> source;
     const Systems::SHIELD_WorldSystem* world;
     std::shared_ptr<const Systems::SHIELD_WorldSystem> world_owner;
+    Systems::FarDensityRow pristine_row;
+    std::shared_ptr<CoverageColumns::Tile> columns;
+    void BindColumns(bool discovery) {
+        const auto impl = producer.lock();
+        const auto cache = impl ? impl->columns.lock() : nullptr;
+        if (!cache || !world_owner || cache->source.lock() != source ||
+            cache->world.lock() != world_owner ||
+            cache->generation != world->water_seed_terrain_generation())
+            return;
+
+        if (!discovery) {
+            for (auto& tile : cache->tiles) {
+                if (tile && tile->complete && tile->key == request.key &&
+                    tile->identity == frozen.content_identity) {
+                    columns = std::move(tile);
+                    break;
+                }
+            }
+            return;
+        }
+
+        // Keep a full image's headroom in the source pool. Tight pools
+        // and small sampling limits use the ordinary point callbacks.
+        using Tile = CoverageColumns::Tile;
+        const auto& memory = impl->state->limits.memory;
+        const auto available = memory->limit() - memory->used();
+        if (limits.max_height_samples < 2 * Tile::side * Tile::side ||
+            available < limits.max_bytes || available - limits.max_bytes < sizeof(Tile))
+            return;
+        const auto slot = std::find(cache->tiles.begin(), cache->tiles.end(), nullptr);
+        if (slot == cache->tiles.end())
+            return;
+        try {
+            columns = std::allocate_shared<Tile>(FarVolumePoolAllocator<Tile>(memory));
+            columns->key = request.key;
+            columns->identity = frozen.content_identity;
+            *slot = columns;
+        } catch (const std::bad_alloc&) {
+            // Reuse is optional.
+        }
+    }
+    std::size_t ColumnIndex(std::int64_t x, std::int64_t z) const {
+        const auto tier = FarTierAt(request.key.tier);
+        const auto edge = std::int64_t(tier->tile_edge_meters);
+        const auto step = std::int64_t(tier->sample_spacing_meters);
+        const auto ix = (x - request.key.x * edge) / step + 1;
+        const auto iz = (z - request.key.z * edge) / step + 1;
+        return static_cast<std::size_t>(iz * std::int64_t{CoverageColumns::Tile::side} + ix);
+    }
+    bool has_terrain = false;
     FarVolumeRequest request;
     FrozenPolicy policy;
     FarFrozenCaptureLimits limits;
@@ -1408,6 +1493,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                       (!record.material.empty() && record.material.size() != samples)))) {
                     return {Error::AuthorityUnavailable, FarFrozenCaptureError::None};
                 }
+                c.has_terrain |= record.terrain;
                 scalar = 0;
                 phase = Phase::Terrain;
                 break;
@@ -1470,6 +1556,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                 }
                 if (result.complete) {
                     c.Bind();
+                    c.BindColumns(discovery);
                     if (discovery) {
                         phase = Phase::CoverageRecords;
                         cursor = 0;
@@ -1513,12 +1600,28 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                     input->source.water = std::cref(c.frozen.water);
                     input->source.parked_water = std::cref(c.frozen.parked_water);
                     input->source.live_water = std::cref(c.frozen.live_water);
+                    if (c.columns) {
+                        // Same closed lattice regardless of the final vertical
+                        // span. Discovery already resolved all three layers.
+                        input->source.pristine.height = [&c](std::int64_t x, std::int64_t z) {
+                            return c.columns->heights[c.ColumnIndex(x, z)];
+                        };
+                        input->source.water = [&c](std::int64_t x, std::int64_t z) {
+                            return c.columns->water[c.ColumnIndex(x, z)];
+                        };
+                        input->source.parked_water = {};
+                        input->source.live_water = {};
+                    }
                     input->regions = {&c.region, 1};
                     input->owner = context;
                     input->current = FrozenContext::Current;
                     auto bounded = c.limits;
                     bounded.work = &c.work;
                     observation.Start(input, bounded, c.pool);
+                    // Only the retained world path can batch a proven pristine
+                    // tile. Water has its own independent layer resolution.
+                    if (c.world_owner && !c.has_terrain)
+                        observation.pristine_row_ = &c.pristine_row;
                     phase = Phase::Capture;
                 }
                 break;
@@ -1605,7 +1708,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
             return {};
         }
         if (phase == Phase::CoverageWater) {
-            constexpr std::size_t side = 131;
+            constexpr auto side = CoverageColumns::Tile::side;
             if (cursor == side * side) {
                 if (coverage.Start(coverage_intent, c.frozen.content_identity) !=
                     FarVolumeFacadeError::None) {
@@ -1637,6 +1740,13 @@ struct FarWorldAuthorityProducer::FrozenComposition {
             if (!sample || !std::isfinite(sample->surface_height)) {
                 return {Error::WaterUnavailable, FarFrozenCaptureError::None};
             }
+            if (c.columns) {
+                if (!c.work.ChargeHeight())
+                    return {Error::None, FarFrozenCaptureError::WorkLimit};
+                c.columns->heights[cursor] =
+                    c.world->GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
+                c.columns->water[cursor] = *sample;
+            }
             if (sample->wet) {
                 Extend(sample->surface_height, sample->surface_height);
             }
@@ -1651,12 +1761,13 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                 phase = Phase::CoveragePublish;
                 return {};
             }
-            if (!c.work.ChargeHeight()) {
+            if (!c.columns && !c.work.ChargeHeight()) {
                 return {Error::None, FarFrozenCaptureError::WorkLimit};
             }
             const auto [x, z] = coverage.Column();
-            const auto height =
-                c.world->GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
+            const auto height = c.columns ? c.columns->heights[c.ColumnIndex(x, z)]
+                                          : c.world->GetTerrainHeightAt(static_cast<float>(x),
+                                                                        static_cast<float>(z));
             if (coverage.Observe(height) != FarVolumeFacadeError::None) {
                 return {Error::None, FarFrozenCaptureError::NonFiniteSample};
             }
@@ -1687,9 +1798,12 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                     result.result.capture = FarFrozenCaptureError::DeadlineExceeded;
                     break;
                 }
-                ++result.work;
                 if (phase == Phase::Capture) {
-                    const auto captured = observation.Pump(1, output);
+                    // Observation carries the same source guard and both
+                    // deadlines. Forward the unused allowance without nesting
+                    // a second producer pump around each scalar.
+                    const auto captured = observation.Pump(budget - result.work, output);
+                    result.work += captured.work;
                     result.complete = captured.complete;
                     result.result.capture = captured.error;
                     if (captured.error == FarFrozenCaptureError::DeadlineExceeded ||
@@ -1701,6 +1815,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         result.result.source = Error::WaterUnavailable;
                     }
                 } else {
+                    ++result.work;
                     result.result = Step();
                 }
                 if (discovery) {
@@ -1711,6 +1826,8 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         result.result = {Error::None, FarFrozenCaptureError::DeadlineExceeded};
                     } else if (result.result.ok() && phase == Phase::CoveragePublish &&
                                coverage_output) {
+                        if (context->columns)
+                            context->columns->complete = true;
                         *coverage_output = coverage_request;
                         result.complete = true;
                     }

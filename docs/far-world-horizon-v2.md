@@ -50,10 +50,13 @@ from the saved world. A temporary pool reservation simulates the last two V2
 workers sharing scratch after 22 uploads. The test requires one rejection
 and a successful retry within the space left after 23 uploads. It drains the
 job system, uploads to a fake GPU backend and checks all-tier coverage. The
-extended release test exercises all 116 wanted tiles without a client.
+extended release test exercises all 116 wanted tiles without a client. It
+times the first accepted target from the initial request, including source
+reads and planning, against the 90-second cold deadline. Run this test on an
+idle host. The short and extended tests also check deterministic sample counts.
 
 ```sh
-cmake --build --preset release --target common_tests -j4
+cmake --build --preset release --target common_tests --parallel 2
 LUMINUMBRA_TEST_FULL_FAR_CAPTURE=1 ctest --preset release --no-tests=error -V \
   -R '^FarWorldSessionController.DefaultPresetAdmitsLadderWithinQualificationWarmup$'
 ```
@@ -64,12 +67,34 @@ uses 982,296 terrain indices and 1,002,852 combined indices. Session tiers
 V1 through V3 allow up to 524,288 vertices and 2,621,440 indices per combined
 mesh, within the existing 16 MiB conversion and upload limits.
 
-The reference took one source frame, four planning frames and 222 admission
-frames. The frozen set retained approximately 502, 278, 175, 124 and 112 MiB
+The headless reference took one source frame, four planning frames and 221
+admission frames. The frozen set retained approximately 502, 278, 175, 124 and 112 MiB
 in tiers V1 through V5. The session limits allow serving and target sets to
 coexist during a refresh and reserve space for tile builds. These figures
 describe a headless CPU capture. Native GPU coverage and performance still
 require separate measurement.
+
+### Cold sampling
+
+During initial planning the producer can retain the 131 by 131 height and
+water columns, including the normal halo. Coverage still uses only the inner
+129 by 129 heights. Scratch is charged to the source pool and released as
+each tile is consumed or the transaction ends. Reuse requires a complete
+tile, the same accepted source, world, terrain generation and field identity.
+If scratch is unavailable the producer samples the columns again.
+
+After validating all terrain contributors, a tile with no terrain overrides
+needs one density sample per lattice node. The producer evaluates short rows
+under the world sampling scope and preserves both pristine and composed
+records. The box filter reuses the four horizontal tap heights and cave caps
+down each column while evaluating all eight 3D taps in the original order.
+Each node and fingerprint record still consumes a pump operation. Tiles with
+terrain authority retain the live, parked and committed point resolvers.
+
+The saved reference reports 74,341,452 density samples, 7,902,384 height
+samples and 9,953,380 water samples. These counters include resolver calls.
+Published edits can change them. The scalar comparison test covers all five
+tiers and both cave policies across partial pumps.
 
 ## Rejected session requests
 

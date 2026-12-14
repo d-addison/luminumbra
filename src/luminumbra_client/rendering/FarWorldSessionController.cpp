@@ -83,6 +83,7 @@ struct FarWorldSessionController::Impl {
     std::shared_ptr<Producer> producer;
     std::shared_ptr<const Systems::SHIELD_WorldSystem> world;
     Plan plan;
+    std::shared_ptr<Producer::CoverageColumns> columns;
     std::optional<FarFrozenCaptureWork> sampling;
     FarFrozenCaptureDeadline deadline;
     // Fixed 512-slot controls and transaction scratch, admitted with Impl before
@@ -252,6 +253,7 @@ void FarWorldSessionController::Refuse(FarWorldRefusal refusal,
                        renderer_.SessionMemoryPool(kFarTierCount) == pool_;
     if (bound)
         renderer_.CancelAdmission();
+    impl_->columns.reset();
     impl_->sampling.reset();
     failure_ = failure;
     phase_ = Phase::Refused;
@@ -482,6 +484,8 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
         auto sampling = state.limits.sampling;
         sampling.work = &*state.sampling;
         sampling.deadline = state.deadline;
+        if (!state.history_count)
+            state.columns = state.producer->retain_coverage_columns(state.world);
         const auto started = state.plan.Start(
             state.producer,
             state.world,
@@ -522,6 +526,7 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
         if (result.status == FarHandoffAdmissionStatus::Complete) {
             state.history = state.pending_history;
             state.history_count = state.pending_count;
+            state.columns.reset();
             state.plan.Reset();
             phase_ = Phase::Waiting;
             refusal_ = FarWorldRefusal::None;

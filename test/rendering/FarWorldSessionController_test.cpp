@@ -14,6 +14,7 @@
 #include "world/WorldStreamingState.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -554,6 +555,39 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
     EXPECT_TRUE(controller.SourceConfig().source.memory);
 }
 
+class RefreshReceipt final : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    // A separate scoped attachment below owns the sink; this class only stores
+    // a bounded terminal line and count, never the complete logging stream.
+    std::string line;
+    unsigned receipts = 0, rejections = 0;
+    std::string rejection;
+
+private:
+    void sink_it_(const spdlog::details::log_msg& message) override {
+        const std::string_view text(message.payload.data(), message.payload.size());
+        if (text.starts_with("Far ladder request rejected") && text.size() <= 2048) {
+            rejection.assign(text);
+            ++rejections;
+        }
+        if (text.starts_with("Far ladder diagnostics refresh:") && text.size() <= 2048) {
+            line.assign(text);
+            ++receipts;
+        }
+    }
+    void flush_() override {}
+};
+
+struct ReceiptCapture {
+    const std::shared_ptr<RefreshReceipt> sink = std::make_shared<RefreshReceipt>();
+    ReceiptCapture() {
+        Log::GetDispatcherSink()->Attach(sink);
+    }
+    ~ReceiptCapture() {
+        Log::GetDispatcherSink()->Detach(sink);
+    }
+};
+
 TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWarmup) {
     const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
     std::ifstream stream(source / "tools/perf/qualification/far-budgets.json");
@@ -601,7 +635,7 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
     // Check full-window capacity even in the short test. These operation
     // counts come from the reference capture, independent of host speed.
     ASSERT_LE(wanted.size(), limits.tiles);
-    constexpr std::uint64_t planning = 3'934'954, admission = 231'765'765;
+    constexpr std::uint64_t planning = 3'934'954, admission = 230'942'037;
     const auto slice = limits.warmup_operations_per_pump;
     ASSERT_NE(slice, 0u);
     const auto pumps = 1 + (planning + slice - 1) / slice + (admission + slice - 1) / slice;
@@ -624,6 +658,8 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
         });
         ASSERT_EQ(wanted.size(), kFarTierCount + 1);
     }
+    ReceiptCapture receipt;
+    const auto start = std::chrono::steady_clock::now();
     ASSERT_TRUE(controller.Request(wanted));
     bool used_warmup_slice = false;
     for (unsigned index = 0; index < warmup; ++index) {
@@ -665,7 +701,26 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
         }
         ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
         const auto& snapshot = renderer.Diagnostic();
-        const auto work = Client::Measurement::ProjectFarBudget(snapshot).tiers[1].work;
+        const auto observation = Client::Measurement::ProjectFarBudget(snapshot);
+        if (pass == 0) {
+            ASSERT_TRUE(observation.accepted);
+            EXPECT_LE(frame, warmup);
+            if (full) {
+                // Include source, planning and admission in the same cold window.
+                // A generation change on first acceptance starts a separate edit bake.
+                const double elapsed = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - start)
+                                           .count();
+                RecordProperty("first_accepted_ms", std::to_string(elapsed));
+                RecordProperty("first_accepted_frame", std::to_string(frame));
+                Client::Measurement::FarBudgetMeasurement cold(1);
+                auto first = observation;
+                first.render_frame = 1;
+                ASSERT_TRUE(cold.record(first, elapsed, elapsed));
+                EXPECT_FALSE(cold.frames().front().timed_out) << elapsed << " ms";
+            }
+        }
+        const auto work = observation.tiers[1].work;
         dispatched += work.dispatched;
         completed += work.completed;
         rejected += work.rejected;
@@ -690,6 +745,20 @@ TEST_F(FarWorldSessionController, DefaultPresetAdmitsLadderWithinQualificationWa
     EXPECT_TRUE(renderer.Diagnostic().latest_target_ready);
     EXPECT_NE(renderer.Diagnostic().manifest_fingerprint, 0u);
     EXPECT_TRUE(FarWorldReportState(renderer.Diagnostic()).coverage_settled);
+    ASSERT_EQ(receipt.sink->receipts, 1u);
+    const auto& line = receipt.sink->line;
+    // The same saved source is discovered and admitted exactly once. A
+    // pristine node needs one density evaluation and no override probes.
+    const auto check_samples = [&](std::string_view field, std::uint64_t bound) {
+        const auto offset = line.find(field);
+        ASSERT_NE(offset, std::string::npos);
+        const auto samples = std::stoull(line.substr(offset + field.size()));
+        EXPECT_GT(samples, 0u);
+        EXPECT_LE(samples, bound) << line;
+    };
+    check_samples("density_samples=", full ? 76'000'000u : 4'500'000u);
+    check_samples("height_samples=", wanted.size() * (3 * 131 * 131 + 129 * 129));
+    check_samples("water_samples=", wanted.size() * 5 * 131 * 131);
     controller.Cancel();
 }
 
@@ -849,39 +918,6 @@ TEST_F(FarWorldSessionController, FailedOpenResumesAndSuccessfulSwapCancels) {
     EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
     EXPECT_EQ(renderer.SessionDiagnostic(), nullptr);
 }
-
-class RefreshReceipt final : public spdlog::sinks::base_sink<std::mutex> {
-public:
-    // A separate scoped attachment below owns the sink; this class only stores
-    // a bounded terminal line and count, never the complete logging stream.
-    std::string line;
-    unsigned receipts = 0, rejections = 0;
-    std::string rejection;
-
-private:
-    void sink_it_(const spdlog::details::log_msg& message) override {
-        const std::string_view text(message.payload.data(), message.payload.size());
-        if (text.starts_with("Far ladder request rejected") && text.size() <= 2048) {
-            rejection.assign(text);
-            ++rejections;
-        }
-        if (text.starts_with("Far ladder diagnostics refresh:") && text.size() <= 2048) {
-            line.assign(text);
-            ++receipts;
-        }
-    }
-    void flush_() override {}
-};
-
-struct ReceiptCapture {
-    const std::shared_ptr<RefreshReceipt> sink = std::make_shared<RefreshReceipt>();
-    ReceiptCapture() {
-        Log::GetDispatcherSink()->Attach(sink);
-    }
-    ~ReceiptCapture() {
-        Log::GetDispatcherSink()->Detach(sink);
-    }
-};
 
 TEST_F(FarWorldSessionController, RejectedT2BuildRetriesAfterScratchPressureAndCompletesRefresh) {
     using namespace Luminumbra::Client::Measurement;

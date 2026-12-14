@@ -125,10 +125,17 @@ public:
     // halo. Invalid/excessive coordinates preserve output.
     static bool source_window(const FarVolumeTileKey& key,
                               Persistence::WorldSaveService::AuthorityWindow& output);
+    // Optional, owner-held scratch for one plan/admit pair. Only completed
+    // columns for the same world generation and immutable source can be reused.
+    // Dropping the handle releases all unused tiles, including on refusal.
+    struct CoverageColumns;
+    std::shared_ptr<CoverageColumns>
+    retain_coverage_columns(const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world);
     // Shares the frozen cursor: callers serialize discovery and capture. Reads
     // only the accepted immutable source, retaining the world until completion.
     // Discovery visits record/scalar validation, authoritative extents, every
     // selected water cell, 131x131 water columns and 129x129 surface columns.
+    // Retained columns also sample the surface halo for the next frozen image.
     FrozenResult start_coverage(const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world,
                                 const FarVolumeCoverageIntent& intent,
                                 const FrozenPolicy& policy,

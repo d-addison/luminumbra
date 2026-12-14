@@ -2229,6 +2229,119 @@ TEST_F(FarWorldFrozenComposeTest,
     }
 }
 
+TEST_F(FarWorldFrozenComposeTest, ColdRowsPreserveScalarTileFingerprintsAcrossPumpBoundaries) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = true;
+    params.surface_breaks_enabled = true;
+    world->set_params(params);
+    Producer session({512, 4u * 1024u * 1024u, 300'000, source_memory});
+    reads.members = 512;
+    ASSERT_TRUE(Save{}.save_world(WorldStreamingState{}, root));
+    std::string error;
+    ASSERT_TRUE(session.admit_saved_source(root, reads, error)) << error;
+    ASSERT_TRUE(session.configure_capture({reads, 4, SourceCaptureClock()}));
+    for (const auto mode : {World::FarCaveMode::BandLimited, World::FarCaveMode::BoxFiltered}) {
+        policy.caves = mode;
+        policy.pristine_identity = World::WorldFarVolumeIdentity(*world, mode, policy.numeric, 4);
+        for (const auto tier : {1u, 2u, 3u, 4u, 5u}) {
+            SCOPED_TRACE(::testing::Message() << "tier " << tier << " mode " << int(mode));
+            const auto brick = std::int64_t(World::kFarTierTable[tier - 1].brick_edge_meters);
+            const World::FarVolumeRequest request{
+                {tier, -1, 0}, {-brick, brick}, policy.pristine_identity};
+            Save::AuthorityWindow window;
+            ASSERT_TRUE(Producer::source_window(request.key, window));
+            ASSERT_TRUE(session.request_capture({&window, 1}));
+            session.pump_capture();
+            session.pump_capture();
+            ASSERT_TRUE(session.capture_status().latest_ready);
+
+            // Synchronous composition uses the original point sampler and all three
+            // terrain resolvers. The fingerprint folds every height, both complete
+            // density/material arrays, water and halo samples in canonical order.
+            std::shared_ptr<const World::FarFrozenObservation> scalar, retained;
+            ASSERT_TRUE(session.compose_frozen(*world, request, policy, limits, pool, scalar).ok());
+            auto columns = session.retain_coverage_columns(world);
+            ASSERT_TRUE(columns);
+            ASSERT_TRUE(session.start_coverage(world, {request.key, {}}, policy, limits).ok());
+            World::FarVolumeRequest discovered;
+            while (session.frozen_active())
+                ASSERT_TRUE(session.pump_coverage(257, discovered).result.ok());
+            EXPECT_EQ(discovered.key, request.key);
+            constexpr std::uint64_t nodes = 131 * 131 * 11;
+            World::FarFrozenCaptureWork work({100'000, nodes, 200'000});
+            auto bounded = limits;
+            bounded.work = &work;
+            ASSERT_TRUE(session.start_frozen(world, request, policy, bounded, pool).ok());
+            while (session.frozen_active()) {
+                const auto before = work.counts().density;
+                const auto step = session.pump_frozen(257, retained);
+                ASSERT_TRUE(step.result.ok()) << int(step.result.capture);
+                ASSERT_GT(step.work, 0u);
+                ASSERT_LE(step.work, 257u);
+                ASSERT_LE(work.counts().density - before, step.work);
+            }
+            ASSERT_TRUE(retained);
+            EXPECT_EQ(work.counts().density, nodes);
+            EXPECT_EQ(work.counts().height, 131u * 131u);
+            EXPECT_EQ(work.counts().water, 131u * 131u);
+            EXPECT_EQ(retained->content_identity(), scalar->content_identity());
+            EXPECT_EQ(retained->payload_bytes(), scalar->payload_bytes());
+        }
+    }
+}
+
+TEST_F(FarWorldFrozenComposeTest, ColdRowStopsAtSharedSampleLimit) {
+    ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
+    std::shared_ptr<const World::FarFrozenObservation> output;
+    ASSERT_TRUE(Compose(output).ok());
+    const auto original = output;
+    const auto bytes = pool->used();
+    World::FarFrozenCaptureWork transaction({100'000, 7, 200'000});
+    limits.work = &transaction;
+    ASSERT_TRUE(producer.start_frozen(world, Request(), policy, limits, pool).ok());
+    const auto result = producer.pump_frozen(100'000, output);
+    EXPECT_EQ(result.result.capture, World::FarFrozenCaptureError::WorkLimit);
+    EXPECT_EQ(transaction.counts().density, 7u);
+    EXPECT_FALSE(producer.frozen_active());
+    EXPECT_EQ(output, original);
+    EXPECT_EQ(pool->used(), bytes);
+}
+
+TEST_F(FarWorldFrozenComposeTest, ColdColumnsCannotCrossSourcePublications) {
+    const auto water = std::make_shared<Chunk>(IVec3{0, 0, 0});
+    water->set_state(ChunkState::Idle);
+    water->set_water_authority();
+    water->current_water_resolution.store(4);
+    water->water_bed_mm.assign(16, 1000);
+    water->water_depth_mm.assign(16, 2000);
+    producer.changes()->membership(water, false, true);
+    ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
+    auto columns = producer.retain_coverage_columns(world);
+    ASSERT_TRUE(columns);
+    ASSERT_TRUE(producer.start_coverage(world, {Request().key, {}}, policy, limits).ok());
+    World::FarVolumeRequest discovered;
+    while (producer.frozen_active())
+        ASSERT_TRUE(producer.pump_coverage(257, discovered).result.ok());
+
+    const auto serial = producer.capture()->serial;
+    water->water_depth_mm.assign(16, 7000);
+    const std::array<Save::AuthorityWindow, 1> windows{{{-34, 66, -34, 34}}};
+    ASSERT_TRUE(producer.request_capture(windows));
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    ASSERT_NE(producer.capture()->serial, serial);
+    std::shared_ptr<const World::FarFrozenObservation> expected, output;
+    ASSERT_TRUE(Compose(expected).ok());
+    ASSERT_TRUE(producer.start_frozen(world, Request(), policy, limits, pool).ok());
+    while (producer.frozen_active())
+        ASSERT_TRUE(producer.pump_frozen(257, output).result.ok());
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->WaterSample(0, 4, 4),
+              (std::optional<World::FarFrozenWaterSample>{{true, 8}}));
+    EXPECT_EQ(output->content_identity(), expected->content_identity());
+}
+
 TEST_F(FarWorldFrozenComposeTest, UncapturedGapRefusesBeforeComposition) {
     ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
     std::shared_ptr<const World::FarFrozenObservation> image;

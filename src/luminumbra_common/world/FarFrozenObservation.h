@@ -10,6 +10,10 @@
 #include <span>
 #include <utility>
 
+namespace Luminumbra::Systems {
+class FarDensityRow;
+}
+
 namespace Luminumbra::World {
 
 // Constant-storage coverage accumulator. Start validates coordinates/intent;
@@ -137,6 +141,8 @@ public:
     FarFrozenCaptureWork& operator=(const FarFrozenCaptureWork&) = delete;
     bool ChargeHeight();
     bool ChargeDensity();
+    bool ChargeDensity(std::uint64_t count);
+    std::uint64_t RemainingDensity() const;
     bool ChargeWater();
     bool CheckDeadline();
     bool deadline_exceeded() const {
@@ -322,9 +328,13 @@ private:
                        const FarFrozenCaptureSource& source,
                        const FarFrozenCaptureLimits& limits,
                        const std::shared_ptr<FarVolumeMemoryPool>& pool);
-    FarFrozenCaptureError Step();
+    // Only the producer can prove that all terrain layers are absent after
+    // validating the complete halo. The input owner retains this scratch.
+    friend class FarWorldAuthorityProducer;
+    Systems::FarDensityRow* pristine_row_ = nullptr;
+    FarFrozenCaptureError Step(std::uint64_t remaining, std::uint64_t& units);
     FarFrozenCaptureError Column();
-    FarFrozenCaptureError Density();
+    FarFrozenCaptureError Density(std::uint64_t remaining, std::uint64_t& units);
     void HashStep();
     enum class Phase {
         Source,
