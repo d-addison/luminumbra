@@ -52,6 +52,7 @@ def artifact():
                          'preset_revision': 6, 'preset_identity': '0000000000000000',
                          'content_identity': '0', 'expected_frames': len(rows)},
             'avg': {}, 'avg_ms': {}, 'distribution': {}}
+    data['gl_renderer'] = dict(data['adapter'], software=False)
     for name in contract.METRICS:
         summary = perf.summarize([row[name] for row in rows], 'ms')
         data['distribution'][name] = {key: summary[key] for key in contract.STATS}
@@ -171,6 +172,7 @@ class RenderContractTests(unittest.TestCase):
     def test_diagnostics_binding_refusal_runs_through_v3_and_capture_validator(self):
         data = artifact()
         refused = refused_diagnostics_capture()
+        refused['gl_renderer'] = data['gl_renderer']
         templates = data['frame_samples']
         data.update(refused)
         data['frame_samples'] = [dict(copy.deepcopy(templates[index % len(templates)]),
@@ -716,6 +718,9 @@ class RenderContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'adapter does not match'):
             contract.validate(data, QUALIFIED)
         data['adapter']['renderer'] = QUALIFIED
+        with self.assertRaisesRegex(ValueError, 'gl_renderer'):
+            contract.validate(data, QUALIFIED)
+        data['gl_renderer']['renderer'] = QUALIFIED
         self.assertEqual(contract.validate(data, QUALIFIED)['verdict'], 'PASS')
 
     def test_adapter_mismatch_cli_fails(self):
@@ -723,6 +728,17 @@ class RenderContractTests(unittest.TestCase):
                                                '--qualified-renderer', QUALIFIED), capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn('adapter does not match', json.loads(result.stdout)['reason'])
+
+    def test_renderer_is_required_even_with_an_identified_adapter(self):
+        for data in (self.report_capture(), artifact()):
+            options = args(position=[0, 0, 0], yaw=0, pitch=0, tod=0,
+                           qualified_renderer=QUALIFIED if 'adapter' in data else None)
+            data['gl_renderer']['software'] = True
+            with self.assertRaisesRegex(ValueError, 'software'):
+                capture.validate(data, options)
+            del data['gl_renderer']
+            with self.assertRaisesRegex(ValueError, 'missing gl_renderer'):
+                capture.validate(data, options)
 
     def test_adapter_identity_required(self):
         data = artifact()
@@ -900,6 +916,7 @@ class RenderContractTests(unittest.TestCase):
     def report_capture(self, position=None, yaw=0, pitch=0, view=None, inverse=None):
         position = [0, 0, 0] if position is None else position
         data = {'schema': 'luminumbra.render_benchmark.v2', 'width': 1280, 'height': 720,
+                'gl_renderer': artifact()['gl_renderer'],
                 'camera': {'position': position, 'yaw': yaw, 'pitch': pitch, 'fov': 90},
                 'capture_context': {'time_of_day_at_report': 0, 'last_world_streaming_position': position},
                 'render_uniforms': {'matrix_layout': 'column_major', 'observation': 'report_time_shader_state'}}

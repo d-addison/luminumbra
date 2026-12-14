@@ -211,6 +211,17 @@ class RenderRunnerVisibilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'hidden-window'):
                     runner.contract.validate(data, data['adapter']['renderer'])
 
+    def test_software_fixture_checks_contract_and_preserves_refusal(self):
+        case = runner.RenderRunnerTests('test_traversal_twice')
+        data = self.hidden_capture(runner.contract.SCHEMA)
+        data['adapter'].update(vendor='Mesa', renderer='llvmpipe')
+        data['gl_renderer'] = dict(data['adapter'], software=True)
+        original = copy.deepcopy(data)
+        self.assertEqual(case.validate_contract_fixture(data)['verdict'], 'PASS')
+        self.assertEqual(data, original)
+        with self.assertRaisesRegex(ValueError, 'software GL renderer'):
+            runner.contract.validate(data, data['adapter']['renderer'])
+
     def test_invalid_visibility_is_not_repaired(self):
         case = runner.RenderRunnerTests('test_traversal_twice')
         for mode, visible in (('headless', False), ('unknown', False), ('windowed', True),

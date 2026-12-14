@@ -383,6 +383,14 @@ class RenderRunnerTests(unittest.TestCase):
             # Verify the captured identity before deriving the fixture identity.
             contract.validate_render_identity(data)
         fixture = copy.deepcopy(data)
+        # CI runs these structural checks on llvmpipe. Only the in-memory
+        # fixture gets a synthetic adapter. The retained report must fail.
+        if data['gl_renderer']['software'] is True:
+            self.assertEqual(data['gl_renderer'], dict(data['adapter'], software=True))
+            with self.assertRaisesRegex(ValueError, 'software GL renderer'):
+                contract.validate(data, data['adapter']['renderer'])
+            fixture['adapter'] = dict(vendor='Fixture', renderer='Synthetic GPU', version='4.5')
+            fixture['gl_renderer'] = dict(fixture['adapter'], software=False)
         fixture['settings']['effective_render']['window_visible'] = True
         if fixture['schema'] == contract.WORKLOAD_SCHEMA:
             fixture['render_identity'] = contract.render_identity(fixture['settings'])

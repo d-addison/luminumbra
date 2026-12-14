@@ -207,6 +207,7 @@ def validate(data, args):
         if missing:
             raise ValueError('v2 capture requires missing arguments: ' + ', '.join(missing))
     if schema == 'luminumbra.render_benchmark.v2':
+        perf.require_hardware_gl_renderer(data)
         perf.validate_far_world_reporting(data, getattr(args, 'ladder_baseline', False))
     measurement = None
     if schema in render_contract.SCHEMAS:
