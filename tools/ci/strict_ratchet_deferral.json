@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "selection": "2fa2dc861eded61e8dca62b8683c2587e51afbdf2ca831b3650d786723ee6908",
-  "reason": "The creature region change edits SystemConfig.h, a header included by most client and test units, so CI selects 164 compiler-unit pairs. A full local shrink-only run against devel with no pair limit analyzed 148 of them (the rest are absent from the local compile databases) and kept the baseline at 151 diagnostics, so the change adds no new strict diagnostics. Replace this file with the next deferral or remove it once the change has landed."
+  "selection": "9f7a87242b2bf420dd062bc79861aba55d3b11b6c26705ff821629ff1a675374",
+  "reason": "The creature region change edits shared client headers, so CI selects 170 compiler-unit pairs, above the 40-pair limit. A full local strict_ratchet.py run against the devel baseline, in a freshly configured worktree with CI's fast GCC and Clang build configuration and no pair limit, analyzed every selected entry (154 unique compiler units) and found no new diagnostics beyond the 15 baselined ones. Remove this file once this change has landed."
 }
