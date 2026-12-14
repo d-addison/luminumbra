@@ -113,17 +113,15 @@ Water geometry, outer fog and cascade exclusion have separate coverage in
 `test/rendering/FarWorldFog_test.cpp` (`BothCapsFroxelModesAndAltitudeCannotWeakenOuterGuarantee`)
 and `test/rendering/FarWorldShadow_test.cpp` (`UploadedLadderAllocationsNeverEnterProductionCascades`).
 
-## Diagnostics-only binding
+## Saved-world Ladder binding
 
-**Requested mode and effective mode can differ.** `data/common/systems.json`
-requests Ladder by default. In `src/luminumbra_client/main_client.cpp`, `main`
-installs the session host only with `--far-ladder-diagnostics` and
-`render.far_world_ladder.enabled` both true. An explicit false requests Legacy.
-Without immutable authority, `SelectFarWorld` in
-`src/luminumbra_client/rendering/FarWorldRenderer.cpp` selects Legacy and
-reports the refusal. See `test_default_path_has_no_session_authority_attachment`
+`data/common/systems.json` requests Ladder by default. The client installs the
+session host for that request. An explicit false requests Legacy. The renderer
+reports a refusal and uses Legacy until an immutable target is admitted.
+See `test_reference_ladder_request_installs_session_authority_without_diagnostics`
 in `test/rendering/test_upload_budget_wiring.py` and
-`DefaultExplicitRefusedAndPreviewSelection` in `test/rendering/FarWorldRenderer_test.cpp`.
+`DefaultPresetAdmitsLadderWithinQualificationWarmup` in
+`test/rendering/FarWorldSessionController_test.cpp`.
 
 Legacy has a 3,000 m outer range (`kF2OuterRangeMeters` in
 `src/luminumbra_client/rendering/FarLodSystem.h`). `FarWorldPlane` in
@@ -133,8 +131,8 @@ Legacy or 17,408 m Ladder plane. See `LegacyPlaneIsUnchanged` and
 
 **Saved-world authority.** [#249](https://github.com/d-addison/luminumbra/issues/249)
 recorded the original deferral of the committed-generation edited-SDF producer
-and far-world consumer (FW S8). That issue is closed. The diagnostic path can
-read a real saved world.
+and far-world consumer (FW S8). That issue is closed. The renderer reads
+the saved session through the following interfaces.
 
 1. `WorldSaveService::AuthorityWindowReader::admit` and `read` in
    `src/luminumbra_common/persistence/WorldSaveService.cpp` bound committed
@@ -151,8 +149,8 @@ read a real saved world.
    effective Ladder. See `SavedBindingBecomesEffectiveLadder` in
    `test/rendering/FarWorldSessionController_test.cpp`.
 
-**Remaining for v0.3.3.** Bind supported sessions without the diagnostic flag
-(#131, #331, #392). Connect DW06 and DW07 to the host save and reload paths
+**Remaining for v0.3.3.** Confirm native coverage and costs.
+Connect DW06 and DW07 to the host save and reload paths
 (#132). `SaveWorldStateToImpl` fences source reads and invalidates the saved
 source after commit. It does not publish all-tier overlays. Demonstrate edits
 after eviction and reload, byte-preserving refusals, recovery and pristine
@@ -163,9 +161,8 @@ requested/effective modes and submission refusals.
 `validate_far_world_reporting` in `tools/perf/perf.py` rejects diagnostics
 requests with no Ladder frames. See `test_requested_diagnostics_never_ladder_names_binding_refusal`
 in `tools/perf/test_perf.py`. The `command` builder in `tools/perf/run_far_budget.py`
-omits this opt-in. [#2225](https://github.com/d-addison/luminumbra/issues/2225)
-tracks a declared calibration path and a separate production run. A diagnostic
-attachment cannot qualify production binding.
+adds the flag only for calibration. Production captures report
+`far_world.session_binding` and require inactive diagnostics.
 
 ## Outstanding creature implementation
 
