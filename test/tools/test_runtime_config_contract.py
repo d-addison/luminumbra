@@ -510,7 +510,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                                  .read_text(encoding="utf-8"))
         gl3_source = compact_cpp((ROOT / "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp")
                                  .read_text(encoding="utf-8"))
-        self.assertIn("RenderInterface_GL3m_renderInterface;", ui_header)
+        # The UI manager owns a final GL3 subclass (theme texture loading); the GL3
+        # destructor below still runs when the manager releases it.
+        self.assertIn("classGameRendererfinal:publicRenderInterface_GL3{", ui_header)
+        self.assertIn("GameRendererm_renderInterface;", ui_header)
         self.assertIn("RenderLayerStackrender_layers;", gl3_header)
         gl3_destructor = cpp_block(gl3_source, "RenderInterface_GL3::~RenderInterface_GL3()")
         self.assertIn("Gfx::DestroyShaders(*program_data);", gl3_destructor)
@@ -577,7 +580,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("hang_watchdog->stop();", normal)
         self.assertEqual(self.client.count("glfwDestroyWindow(window);"), 1)
         self.assertEqual(self.client.count("glfwTerminate();"), 1)
-        self.assertEqual(self.client.count("teardown_client("), 8)
+        self.assertEqual(self.client.count("teardown_client("), 9)
 
     def test_client_loads_runtime_defaults_before_explicit_override(self):
         load = ("g_systemConfig=luminumbra::core::SystemConfig::LoadFromRuntimeRoot("
