@@ -24,8 +24,8 @@ RmlUi GL3 (273), Foliage (221), FarWorldReplayGl (208), DebugView (187), GBuffer
 migration must cover replay, diagnostics, previews and startup as well as passes.
 
 **Owner decision — which production backend should we implement first behind
-Luminumbra's thin RHI?** The choice sets the target for slice 12's device and
-capability work after slices 10–11 and the #79 boundary review. GL stays the
+Luminumbra's thin RHI?** The choice sets the target for step 12's device and
+capability work after steps 10–11 and the #79 boundary review. GL stays the
 shipping default through qualification. Changing it is a later release decision.
 
 **Recommendation — start with Diligent over Vulkan on Windows and Linux.** The
@@ -41,7 +41,7 @@ and synchronization machinery ourselves.
 ### Decision table
 
 A **first playable frame** means a running scene with input, UI and presentation
-on the new path (slice 15). Every choice still pays for the same GL pass, shader,
+on the new path (step 15). Every choice still pays for the same GL pass, shader,
 replay and UI migration. Costs below estimate **additional engineering** after
 that common work. Both library options start on Vulkan. The ceiling row describes
 what the team can tune. No comparative frame times or performance ceiling have
@@ -111,7 +111,7 @@ provides window and device management. Here Luminumbra would do that work.
 - **Shaders.** NVRHI accepts compiled binaries. [ShaderMake](https://github.com/NVIDIA-RTX/ShaderMake)
   can drive DXC over HLSL variants to SPIR-V for Vulkan and DXIL for D3D12.
   Match its register shifts to NVRHI's Vulkan binding offsets. First try the
-  existing slice 11 GLSL-to-SPIR-V plan with separate texture and sampler
+  existing step 11 GLSL-to-SPIR-V plan with separate texture and sampler
   bindings. Verify reflected layouts and rendered output before budgeting
   an HLSL conversion. ShaderMake is optional.
 - **Build.** Upstream lists C++17 and GCC 8, and its [CI workflow](https://github.com/NVIDIA-RTX/NVRHI/blob/648f745142a929a1a61c91799a3be1f6969bbcf8/.github/workflows/build.yml)
@@ -209,7 +209,7 @@ draw, borrowed resources, binding validation and its capabilities.
 
 **Select once at startup.** Today the unused [`LUMIN_RHI` helper](engine-guide.md)
 recognizes `gl`/`opengl` and `vk`/`vulkan` case-insensitively. Unset, empty and
-unknown values resolve to GL. In slice 15, read the request before creating the
+unknown values resolve to GL. In step 15, read the request before creating the
 window. Keep those aliases and map `vulkan` to the build's chosen Vulkan
 implementation. When multiple adapters are built, extend the parser with
 explicit choices such as `diligent-vulkan`, `nvrhi-vulkan`, `native-vulkan`
@@ -266,7 +266,7 @@ God Rays unbinds the snapshot and depth after drawing. Aerial leaves its
 bindings in place, explicitly binding an empty 3D slot in analytic mode. Both
 restore the prior depth and blend enables, leave the new blend factors and
 viewport, and finish on texture unit zero with the default framebuffer. The
-shader reference and shared quad ID are transitional imports for slices 2–3.
+shader reference and shared quad ID are transitional imports for steps 2–3.
 
 1. **Device and queues.** Create on the window/render thread. Return either a
    live device and immutable capability snapshot or a classified failure. Expose
@@ -413,8 +413,8 @@ useful comparison evidence only.
    last good generation on bad edits. Test cold, warm, corrupt and changed
    include cases separately from `ProgramBinaryCache`.
 
-Slice 11 keeps the same GL and Vulkan artifacts for all choices. Validate the
-chosen adapter's physical bindings against the logical manifest in slices 12–13.
+Step 11 keeps the same GL and Vulkan artifacts for all choices. Validate the
+chosen adapter's physical bindings against the logical manifest in steps 12–13.
 Diligent accepts [SPIR-V bytecode](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngine/interface/Shader.h)
 and can [remap bindings at pipeline creation](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngineVulkan/src/PipelineStateVkImpl.cpp).
 Check the resulting signature. For NVRHI check register offsets and sampler
@@ -481,7 +481,7 @@ each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
 repetitions can land separately. Only row 1 is implemented here.
 
-| Slice | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
+| Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|
 | 1 | Existing GL | No | `rhi/`, `passes/GodRaysPass`, `passes/AerialPass`, client manifest and raw-call gate | Active additive/alpha draws, lifecycle, invalid bindings, capability and ratchet fixtures. Preserve distinct cleanup and timing scopes. |
 | 2 | 1 | No | `RenderResourceRegistry`, `RenderResourceHandles`, `rhi/gl/` import and generation table, starting with lit scene | Registry ownership tests reject stale, duplicate release and foreign handles. Imports survive reset. |
@@ -500,11 +500,11 @@ repetitions can land separately. Only row 1 is implemented here.
 | 15 | 14 | **Yes** | Swapchain, resize, device loss, UI restore and selector in that order | Inject failures and verify single GL retry, composed scene/UI trace and no SDK dependency. |
 | 16 | 15 | **Yes** | Qualification fixtures, capability settings and optional adapters individually | #96 hardware matrix and owner release decision before changing default. #97 and #99 require separate SDK review. |
 
-### How the choice changes the slices
+### How the choice changes the steps
 
-**Slices 1–11 stay common.** Finish the GL work in 1–10, including the zero
+**Steps 1–11 stay common.** Finish the GL work in 1–10, including the zero
 raw-call gate, then the shared shader inventory and validation in 11.
-The table below shows what changes in slices 12–16. The dependencies and
+The table below shows what changes in steps 12–16. The dependencies and
 acceptance criteria above still apply.
 
 | First implementation | 12–13 — device and first measured draw | 14–15 — commands and playable frame | 16 — qualification |
@@ -515,5 +515,5 @@ acceptance criteria above still apply.
 | Native D3D12 + Vulkan | Run 12–13 per API. Add DXIL reflection, root signatures, timestamp heaps and PIX events for D3D12. | Run 14–15 per API. Add D3D12 heaps, barriers, fences, DXGI and device removal handling alongside Vulkan. | Run both matrices, including separate Windows and Proton evidence and D3D12 PIX capture. |
 
 For a later implementation repeat 12–16 behind the same contract, reusing the
-pass fixtures and extending slice 11's tooling only for new shader targets.
+pass fixtures and extending step 11's tooling only for new shader targets.
 Choosing the first implementation leaves SDK adoption and GL retirement open.
