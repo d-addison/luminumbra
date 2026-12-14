@@ -19,6 +19,9 @@ struct FarWorldSessionQualificationLimits {
     // Optional larger slice for initial benchmark warmup. Zero keeps the
     // ordinary per-frame allowance, including for injected test profiles.
     std::uint64_t warmup_operations_per_pump = 0;
+    // Nonzero for interactive sessions. Synchronous fixtures can drive
+    // exact operation counts and source failures with a synthetic clock.
+    std::uint64_t live_ticks_per_pump = 0;
     bool Complete() const noexcept;
 };
 // Saved worlds and calibration use the same immutable source and finite
@@ -61,6 +64,7 @@ FarWorldSessionLimits(std::uint64_t (*now)(const void*) noexcept,
     // Keep the smaller slice for play and every measured frame.
     limits.warmup_operations_per_pump = 1'048'576;
     limits.ticks_per_second = 1000;
+    limits.live_ticks_per_pump = 2;
     limits.refresh_ticks = 3'600'000;
     limits.refresh_frames = 65'536;
     return limits;

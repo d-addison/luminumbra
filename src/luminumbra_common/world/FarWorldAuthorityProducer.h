@@ -14,10 +14,13 @@
 #include <string_view>
 #include <vector>
 
+namespace Luminumbra {
+class IoExecutor;
+}
 namespace Luminumbra::World {
 
 // Inactive owner-thread source service. Copies require the world's publication
-// boundary; no worker receives the index, mutable chunks, or the saved reader.
+// boundary. Only the admitted, read-only saved reader can cross to I/O.
 class FarWorldAuthorityProducer final {
 public:
     static constexpr std::size_t kSlots = 512;
@@ -189,9 +192,13 @@ public:
     bool needs_capture_boundary() const;
     void pump_capture();
     // One frame, at most budget assembly units. A unit copies the bounded
-    // published snapshot, performs one synchronous bounded read, inserts one
+    // published snapshot, performs one bounded read, inserts one
     // evidence/record, or publishes one entry. Zero performs no work or aging.
-    std::uint64_t pump_capture(std::uint64_t budget);
+    // In play, use nonblocking I/O for one window at a time. A poll never
+    // spends a read unit twice. A frame slice yields without expiring capture.
+    std::uint64_t pump_capture(std::uint64_t budget,
+                               IoExecutor* io = nullptr,
+                               const FarFrozenCaptureDeadline& frame_slice = {});
     // Cancel partial assembly, preserving the accepted source and successor.
     void cancel_capture();
     // Constant-size receipt for the current/last transaction; no source aliases.
@@ -219,7 +226,10 @@ public:
                                 std::shared_ptr<const FarFrozenObservation>& output) const;
 
 private:
-    std::uint64_t pump_capture(std::uint64_t budget, bool defer_reads);
+    std::uint64_t pump_capture(std::uint64_t budget,
+                               bool defer_reads,
+                               IoExecutor* io,
+                               const FarFrozenCaptureDeadline& frame_slice);
     Error copy_published(std::span<const Persistence::WorldSaveService::AuthorityWindow> windows,
                          Images& output);
     struct Impl;

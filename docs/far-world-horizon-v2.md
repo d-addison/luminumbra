@@ -126,13 +126,54 @@ When the first accepted publication advances the bake generation from zero,
 the measurement starts an `edit_bake` event. A successful bake leaves any
 earlier cold timeout in the report.
 
+## Live refreshes
+
+The owner compares a live water publication with the integer grid in the
+current capture. A depth change below 10 mm in every cell can wait when the
+bed, resolution and wet cells are unchanged. Five successive 2 mm rises
+therefore request a refresh. A shoreline crossing requests one immediately.
+Missing or ambiguous ownership, an invalid grid and notifications from other
+threads take the ordinary dirty path. Every capture still copies exact depths,
+including smaller changes. Simulation, saves and near-water mesh invalidation
+keep their own cadence.
+
+During play, source assembly, coverage planning and admission share a 2 ms
+yield point per prepared frame. The 32,768 operation ceiling and the source
+and transaction deadlines still apply. The owner takes the bounded live
+snapshot at one publication boundary. The I/O executor reads one saved
+window at a time. A busy queue costs a retry on a later frame. The owner
+checks the result and merges it in canonical order. A slice can finish its
+current operation, including the snapshot or a short sampling batch.
+Explicit save and retirement fences drain a running read.
+
+To confirm on a native run, keep regional water ticking after all tiers
+settle. Hold the camera and committed generation fixed. First exercise
+1000 to 1002 mm with no shoreline change, then cross the threshold. Join
+`frame_samples[]` to `far_world.frames[]` on `frame`. Record `cpu_submit_ms`,
+`frame_wall_ms` and, on builds with the preparation timer,
+`cpu_far_refresh_ms`. Check the maximum as well as the distribution by
+stage. Use changes in `refresh_work.source_copied_bytes`, `source_read_bytes`,
+`source_decode_work`, `source_ms`, `capture_work`, `admission_work` and
+`admission_height_observations`. These counters accumulate within a refresh
+and reset when the next one starts. Source time measures owner work.
+The log receipt's `elapsed_ticks` includes waiting for I/O.
+
+Small oscillations should leave the serials and counters unchanged.
+For a completed refresh compare `world_epoch`, `committed_generation`,
+`serving_committed_generation`, `serving_serial`, `target_serial` and
+`manifest_fingerprint` with a reference at the same publication.
+Check `effective_mode`, `latest_target_ready`, `coverage_settled`,
+`tiers[].settled`, `refusal`, `source_error`, `capture_error`,
+`submission_refusal` and `suppressed`. Require the refresh receipt to finish
+with `outcome=Complete`.
+
 ## Native diagnostics measurement
 
 `--far-ladder-diagnostics` labels a calibration run. Production and calibration
 share the same authority path. An explicit Legacy request skips attachment in
 both cases. Only benchmark warmup gets a larger bounded slice of planning and
-admission work. Synchronous read limits, deadlines and the per-frame work
-allowance during play and measurement stay unchanged.
+admission work. Warmup reads saved windows synchronously under the same
+read limits and deadlines.
 
 Benchmark JSON records the normal Ladder binding in `far_world.session_binding`
 and leaves `far_world.diagnostics_binding` inactive. Calibration uses

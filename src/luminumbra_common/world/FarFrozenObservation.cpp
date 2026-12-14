@@ -311,6 +311,8 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
     auto& work = *work_;
     try {
         while (result.work < budget) {
+            if (input_ && limits_.ShouldYield())
+                break;
             if (input_ &&
                 (!input_->owner || !input_->current || !input_->current(input_->owner.get()))) {
                 result.error = Error::IdentityMismatch;

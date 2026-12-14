@@ -175,6 +175,12 @@ struct FarFrozenCaptureLimits {
     // Per-image caps still apply; immutable images retain no callbacks or counters.
     FarFrozenCaptureWork* work = nullptr;
     FarFrozenCaptureDeadline deadline{};
+    // Optional owner-held slice for resumable pumps. The controller rearms
+    // this between frames. Yielding preserves the cursor and both hard clocks.
+    const FarFrozenCaptureDeadline* frame_slice = nullptr;
+    bool ShouldYield() const {
+        return frame_slice && frame_slice->expired();
+    }
 };
 enum class FarFrozenCaptureError : std::uint8_t {
     None,

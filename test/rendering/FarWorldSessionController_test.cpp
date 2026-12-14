@@ -10,6 +10,7 @@
 #include "luminumbra_client/rendering/FarWorldHandoffDiagnostics.h"
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
+#include "luminumbra_common/systems/RegionalWater.h"
 #include "world/FarWorldCapturePlan.h"
 #include "world/WorldStreamingState.h"
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <gtest/gtest.h>
 #include <latch>
 #include <limits>
@@ -25,6 +27,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 using namespace Luminumbra;
@@ -67,8 +70,17 @@ public:
         else
             index_ = name;
     }
-    void
-    UploadBuffer(FarVolumeBufferKind kind, std::intptr_t bytes, const void*) noexcept override {
+    std::optional<std::array<std::uint64_t, 2>> upload_hashes;
+    void UploadBuffer(FarVolumeBufferKind kind,
+                      std::intptr_t bytes,
+                      const void* data) noexcept override {
+        if (upload_hashes) {
+            std::uint64_t hash = 14695981039346656037ULL;
+            for (const auto byte : std::span(static_cast<const unsigned char*>(data),
+                                             static_cast<std::size_t>(bytes)))
+                hash = (hash ^ byte) * 1099511628211ULL;
+            (*upload_hashes)[kind == FarVolumeBufferKind::Vertex ? 0u : 1u] = hash;
+        }
         const auto name = kind == FarVolumeBufferKind::Vertex ? vertex_ : index_;
         ASSERT_LT(name, sizes_.size());
         sizes_[name] = bytes;
@@ -258,6 +270,249 @@ protected:
         return {Plan::Error::WorkLimit};
     }
 };
+
+class LiveLadderWater : public FarWorldSessionController {
+protected:
+    std::shared_ptr<Chunk> live;
+    // One synthetic millisecond per 128 clock probes, including those in
+    // individual samplers. The I/O worker never reads this owner clock.
+    static constexpr std::uint64_t probes_per_ms = 128;
+    Context* uploads = nullptr;
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(FarWorldSessionController::SetUp());
+        limits = FarWorldSessionLimits(
+            [](const void* context) noexcept {
+                const auto& fixture = *static_cast<const LiveLadderWater*>(context);
+                const auto now = fixture.ticks;
+                fixture.ticks += fixture.clock_step;
+                return now / probes_per_ms;
+            },
+            this);
+        auto backend = std::make_unique<Context>();
+        uploads = backend.get();
+        renderer.InstallBackend(std::move(backend));
+        ASSERT_NO_FATAL_FAILURE(Settle());
+    }
+
+    void Settle() {
+        clock_step = 0;
+        ASSERT_NO_FATAL_FAILURE(ConfigureSource());
+        live = std::make_shared<Chunk>(IVec3{0, 0, 0});
+        live->set_state(ChunkState::Idle);
+        live->has_water_sim.store(true);
+        live->current_water_resolution.store(4);
+        live->water_depth_mm.assign(16, 1000);
+        live->water_bed_mm.assign(16, 1000);
+        live->water_edge_flux.assign(32, 0);
+        live->water_level_data.assign(16, 2.0f);
+        live->water_flow_data.assign(16, Vec2(0.0f));
+        live->water_sim_terrain_height.assign(16, 1.0f);
+        live->water_rest_level.assign(16, 0.0f);
+        live->set_water_authority();
+        producer->changes()->membership(live, false, true);
+        ASSERT_TRUE(controller.Request(keys));
+        ASSERT_NO_FATAL_FAILURE(FinishWarmup());
+        uploads->upload_hashes.emplace();
+        clock_step = 1;
+    }
+
+    void FinishWarmup() {
+        for (unsigned i = 0; i < 128 && controller.phase() != Controller::Phase::Waiting; ++i)
+            ASSERT_NE(controller.Pump(++frame, true), Controller::Phase::Refused);
+        ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+        ASSERT_NO_FATAL_FAILURE(FinishBuild());
+        ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+        ASSERT_TRUE(FarWorldReportState(renderer.Diagnostic()).coverage_settled);
+    }
+
+    void StepWater(std::int32_t mm) {
+        Luminumbra::world::ActiveRegionLedger ledger;
+        ledger.mark_edited({0, 0}, Luminumbra::world::WorldClock{});
+        Systems::RegionalWater::Transaction stage;
+        stage.Begin(ledger, 0, std::array{live}, {});
+        const auto before = live->water_depth_mm.front();
+        const Systems::WaterKernels::InteriorInputs inputs{.rain_mm = std::max(0, mm),
+                                                           .evap_mm = std::max(0, -mm)};
+        ASSERT_TRUE(stage.StepInterior(live->get_id(), *world, inputs).applied);
+        stage.FinishInterior(live->get_id());
+        stage.Publish(world.get());
+        ASSERT_EQ(live->water_depth_mm.front(), before + mm);
+    }
+};
+
+TEST_F(LiveLadderWater, MillimetreChangesLeaveSettledRefreshIdle) {
+    const auto serial = producer->capture_status().serving_serial;
+    const auto work = controller.work();
+    const auto bytes = producer->counters().copied_bytes;
+    for (unsigned i = 1; i <= 32; ++i) {
+        ASSERT_NO_FATAL_FAILURE(StepWater(i % 2 ? 2 : -2));
+        EXPECT_EQ(live->water_revision(), i);
+        EXPECT_EQ(live->water_mesh_dirty_ticks, static_cast<int>(i % 15));
+        EXPECT_EQ(live->water_mesh_invalidation_version, i / 15);
+        EXPECT_FALSE(producer->needs_capture_boundary());
+        EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Complete);
+        EXPECT_EQ(producer->counters().copied_bytes - bytes, 0u);
+        EXPECT_EQ(controller.work().capture_work, work.capture_work);
+        EXPECT_EQ(controller.work().admission_work, work.admission_work);
+        ASSERT_EQ(producer->capture_status().serving_serial, serial);
+    }
+}
+
+TEST_F(LiveLadderWater, DriftAccumulatesAgainstSnapshotAndNeverMasksBedOrShoreline) {
+    for (unsigned i = 0; i < 4; ++i) {
+        ASSERT_NO_FATAL_FAILURE(StepWater(2));
+        EXPECT_FALSE(producer->needs_capture_boundary());
+    }
+    ASSERT_NO_FATAL_FAILURE(StepWater(2));
+    EXPECT_TRUE(producer->needs_capture_boundary());
+    ASSERT_TRUE(producer->tick().tiles.any());
+    live->water_depth_mm.assign(16, 1000);
+    ++live->water_bed_mm.back();
+    live->publish_water_state();
+    EXPECT_TRUE(producer->tick().tiles.any());
+    --live->water_bed_mm.back();
+    live->water_depth_mm.back() = 1;
+    live->publish_water_state();
+    ASSERT_NO_FATAL_FAILURE(FinishWarmup());
+    live->water_depth_mm.back() = 0;
+    live->publish_water_state();
+    EXPECT_TRUE(producer->needs_capture_boundary());
+}
+
+TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
+    const auto serial = producer->capture_status().serving_serial;
+    const auto generation = producer->capture()->committed.generation;
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    ASSERT_TRUE(producer->needs_capture_boundary());
+    // A saved V5 read probes 324 region members. Even a single synchronous
+    // read is too large for one frame. Drain I/O outside the measured pump.
+    const auto start_source = ticks;
+    EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Source);
+    EXPECT_EQ(producer->capture_progress().reads, 0u);
+    std::uint64_t max_plan = 0, max_admit = 0, max_cost = ticks - start_source;
+    for (unsigned i = 1; i < limits.refresh_frames; ++i) {
+        if (controller.phase() == Controller::Phase::Source) {
+            jobs.io_executor().shutdown();
+            jobs.io_executor().startup();
+        }
+        const auto before = controller.work();
+        const auto start = ticks;
+        const auto phase = controller.Pump(++frame);
+        max_cost = std::max(max_cost, ticks - start);
+        max_plan = std::max(max_plan, controller.work().capture_work - before.capture_work);
+        max_admit = std::max(max_admit, controller.work().admission_work - before.admission_work);
+        ASSERT_NE(phase, Controller::Phase::Refused) << int(controller.failure().source);
+        if (phase == Controller::Phase::Waiting)
+            break;
+    }
+    // Include the last sampling batch and return-path checks. A cheap
+    // hash batch can retire 64 operations between two clock checks.
+    EXPECT_LE(max_cost, 3u * probes_per_ms);
+    EXPECT_GT(max_plan, 0u);
+    EXPECT_GT(max_admit, 0u);
+    EXPECT_LE(max_plan, 3u * probes_per_ms);
+    EXPECT_LE(max_admit, 1536u);
+    ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+    ASSERT_EQ(producer->capture_progress().reads, 1u);
+    ASSERT_EQ(producer->capture()->serial, serial + 1);
+    ASSERT_EQ(producer->capture()->committed.generation, generation);
+    ASSERT_EQ(producer->capture()->published.front().depth.front(), 1100);
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    ASSERT_TRUE(FarWorldReportState(renderer.Diagnostic()).coverage_settled);
+    const auto tile = renderer.Diagnostic().tiles[0];
+    const auto manifest = renderer.Diagnostic().manifest_fingerprint;
+    const auto hashes = *uploads->upload_hashes;
+    ASSERT_NE(manifest, 0u);
+    ASSERT_NE(hashes[0], 0u);
+    ASSERT_NE(hashes[1], 0u);
+    RecordProperty("max_plan", std::to_string(max_plan));
+    RecordProperty("max_admit", std::to_string(max_admit));
+    RecordProperty("max_clock_probes", std::to_string(max_cost));
+
+    // Replay the same two publications through synchronous benchmark warmup.
+    ASSERT_NO_FATAL_FAILURE(Settle());
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    ASSERT_NO_FATAL_FAILURE(FinishWarmup());
+    EXPECT_EQ(renderer.Diagnostic().tiles[0].desired, tile.desired);
+    EXPECT_EQ(renderer.Diagnostic().tiles[0].request, tile.request);
+    EXPECT_EQ(renderer.Diagnostic().manifest_fingerprint, manifest);
+    EXPECT_EQ(*uploads->upload_hashes, hashes);
+}
+
+TEST_F(LiveLadderWater, ExplicitCaptureIncludesMinorDriftAndRefusedReadPreservesServing) {
+    const auto serial = producer->capture_status().serving_serial;
+    ASSERT_NO_FATAL_FAILURE(StepWater(2));
+    ASSERT_FALSE(producer->needs_capture_boundary());
+    ASSERT_TRUE(controller.Request(keys));
+    ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Source);
+    jobs.io_executor().shutdown();
+    for (unsigned i = 0; i < 64 && controller.phase() == Controller::Phase::Source; ++i)
+        controller.Pump(++frame);
+    ASSERT_EQ(controller.phase(), Controller::Phase::Planning);
+    ASSERT_EQ(producer->capture()->serial, serial + 1);
+    EXPECT_EQ(producer->capture()->published.front().depth.front(), 1002);
+    jobs.io_executor().startup();
+    ASSERT_NO_FATAL_FAILURE(FinishWarmup());
+
+    const auto path = Save::region_file_path(root, 0, 0);
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary) << "partial";
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Source);
+    jobs.io_executor().shutdown();
+    ASSERT_EQ(controller.Pump(++frame), Controller::Phase::Refused);
+    EXPECT_EQ(controller.failure().source, Producer::Error::CommittedReadRefused);
+    EXPECT_EQ(producer->capture_progress().reads, 1u);
+    EXPECT_GT(controller.work().source_read_bytes, 0u);
+    EXPECT_EQ(controller.work().source_read_bytes, producer->capture_progress().compressed_bytes);
+    EXPECT_EQ(producer->capture_status().serving_serial, serial + 1);
+}
+
+TEST_F(LiveLadderWater, SaveFenceCancelsReadWaitingForSnapshotOwnership) {
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    std::latch locked(1);
+    std::promise<void> resume;
+    auto writer = std::async(std::launch::async, [&] {
+        const Persistence::detail::SnapshotWriteOwnership ownership;
+        locked.count_down();
+        // Release the lock even on a broken fence so the test reports a failure.
+        return resume.get_future().wait_for(std::chrono::seconds(5));
+    });
+    locked.wait();
+    EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Source);
+    while (!Save::waiting_save_writers() &&
+           writer.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        std::this_thread::yield();
+    EXPECT_EQ(Save::waiting_save_writers(), 1u);
+    producer->fence_source_reads(true);
+    resume.set_value();
+    EXPECT_EQ(writer.get(), std::future_status::ready);
+    jobs.io_executor().shutdown();
+    producer->fence_source_reads(false);
+    EXPECT_EQ(producer->capture_progress().reads, 0u);
+    // The cancelled task cannot satisfy this retry with stale evidence.
+    EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Source);
+    EXPECT_EQ(producer->capture_progress().reads, 0u);
+    jobs.io_executor().startup();
+    ASSERT_NO_FATAL_FAILURE(FinishWarmup());
+    EXPECT_EQ(producer->capture_progress().reads, 1u);
+}
+
+TEST_F(LiveLadderWater, IoBackpressureNeverRunsReadsInlineOrResetsDeadline) {
+    jobs.io_executor().shutdown();
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    const auto serial = producer->capture_status().serving_serial;
+    for (unsigned i = 0; i < 3; ++i) {
+        EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Source);
+        EXPECT_EQ(producer->capture_progress().operations, 1u);
+        EXPECT_EQ(producer->capture_progress().reads, 0u);
+    }
+    ticks += limits.refresh_ticks * probes_per_ms;
+    EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Refused);
+    EXPECT_EQ(controller.failure().source, Producer::Error::DeadlineExceeded);
+    EXPECT_EQ(producer->capture_status().serving_serial, serial);
+}
 
 TEST_F(FarWorldSessionController, DiagnosticsDiscoveryUsesTransactionAcrossSixPristineTiles) {
     limits = FarWorldSessionLimits(limits.capture.clock.now, this);

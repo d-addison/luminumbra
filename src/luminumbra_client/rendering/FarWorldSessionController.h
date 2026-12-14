@@ -35,8 +35,8 @@ public:
     // refresh this replaces only the single successor, never the accepted source.
     // Empty/invalid requests preserve both active and queued transactions.
     bool Request(std::span<const World::FarTileKey> keys);
-    // At most one pump per increasing prepared-frame number. Source copy/read
-    // remain synchronous bounded calls; their entire elapsed cost is measured.
+    // At most one pump per increasing prepared-frame number. Only the
+    // publication snapshot needs the owner boundary. Play polls saved reads.
     Phase Pump(std::uint64_t frame, bool benchmark_warmup = false);
     void Cancel();
     Phase phase() const;

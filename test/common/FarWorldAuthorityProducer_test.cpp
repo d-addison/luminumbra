@@ -702,6 +702,48 @@ TEST(FarWorldAuthorityProducer, LoadingAndPendingBuffersCannotReplacePublishedAu
     EXPECT_TRUE(Copy(producer).empty());
 }
 
+TEST(FarWorldAuthorityProducer, PublicationVisitsOnlyPotentialOwnersAndPromotesFirstEdit) {
+    Producer producer(Limits());
+    const Save::AuthorityWindow window{0, 7, 0, 7};
+    auto edited = Edited({1, 0, 1});
+    edited->mark_sdf_generated_current_params();
+    auto wet = std::make_shared<Chunk>(IVec3{6, 0, 6});
+    wet->set_state(ChunkState::Idle);
+    for (int x = 0; x < 8; ++x) {
+        for (int z = 0; z < 8; ++z) {
+            for (int y = 0; y < 8; ++y) {
+                const IVec3 coords{x, y, z};
+                auto chunk = coords == edited->get_coords() ? edited
+                             : coords == wet->get_coords()  ? wet
+                                                            : std::make_shared<Chunk>(coords);
+                producer.changes()->membership(chunk, y != 0, true);
+            }
+        }
+    }
+    Producer::Images images;
+    ASSERT_EQ(producer.copy_published(window, images), Producer::Error::None);
+    EXPECT_TRUE(images.empty());
+    EXPECT_EQ(producer.counters().index_visited, 0u);
+    // No wanted windows yet. Both first edits must still reach a later snapshot.
+    edited->mark_voxel_data_dirty();
+    wet->current_water_resolution.store(4);
+    wet->water_bed_mm.assign(16, 0);
+    wet->water_depth_mm.assign(16, 12);
+    wet->publish_water_state();
+    ASSERT_EQ(producer.copy_published(window, images), Producer::Error::None);
+    ASSERT_EQ(images.size(), 2u);
+    EXPECT_EQ(producer.counters().index_visited, 2u);
+    EXPECT_EQ(images.front().coords, edited->get_coords());
+    EXPECT_TRUE(images.front().terrain_authority);
+    EXPECT_EQ(images.back().coords, wet->get_coords());
+    EXPECT_TRUE(images.back().water_authority);
+    producer.changes()->clear();
+    producer.changes()->membership(wet, true, true);
+    ASSERT_EQ(producer.copy_published(window, images), Producer::Error::None);
+    ASSERT_EQ(images.size(), 1u);
+    EXPECT_TRUE(images.front().parked);
+}
+
 TEST(FarWorldAuthorityProducer, GeneratedLiveDataNeverOverridesParkedEditsOrPristine) {
     Producer producer(Limits());
     auto live = Edited({0, 0, 0});
