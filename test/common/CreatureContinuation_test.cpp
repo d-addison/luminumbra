@@ -104,7 +104,8 @@ protected:
     void Tick(GameSession& game) {
         game.SetReplicatedSimulationAnchors({});
         ASSERT_EQ(game.TickSimulation(game.GetSimulationClock().fixed_dt()), 1u);
-        ASSERT_FALSE(game.GetRegionSchedulerFault()) << game.GetRegionSchedulerFault()->message;
+        if (const auto& fault = game.GetRegionSchedulerFault())
+            FAIL() << fault->message;
     }
 };
 

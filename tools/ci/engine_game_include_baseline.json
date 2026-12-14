@@ -1184,6 +1184,11 @@
     [
       "luminumbra_common",
       "src/luminumbra_common/ai/CreaturePersistence.cpp",
+      "src/luminumbra_common/ai/CreatureReproductionSystem.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/ai/CreaturePersistence.cpp",
       "src/luminumbra_common/components/AlarmComponents.h"
     ],
     [
@@ -1344,6 +1349,11 @@
     [
       "luminumbra_common",
       "src/luminumbra_common/persistence/WorldSaveService.cpp",
+      "src/luminumbra_common/ai/CreaturePersistence.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/persistence/WorldSaveService.cpp",
       "src/luminumbra_common/persistence/PlantPersistence.h"
     ],
     [
@@ -1488,6 +1498,16 @@
     ],
     [
       "luminumbra_common",
+      "src/luminumbra_common/world/CreatureRegions.cpp",
+      "src/luminumbra_common/ai/CreaturePersistence.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/world/CreatureRegions.cpp",
+      "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "luminumbra_common",
       "src/luminumbra_common/world/GameSession.cpp",
       "src/luminumbra_common/ai/CircadianSystem.h"
     ],
@@ -1500,6 +1520,11 @@
       "luminumbra_common",
       "src/luminumbra_common/world/GameSession.cpp",
       "src/luminumbra_common/ai/CreatureBrainSystem.h"
+    ],
+    [
+      "luminumbra_common",
+      "src/luminumbra_common/world/GameSession.cpp",
+      "src/luminumbra_common/ai/CreaturePersistence.h"
     ],
     [
       "luminumbra_common",
@@ -1820,6 +1845,21 @@
       "luminumbra_server_app",
       "src/luminumbra_server/modes/ModeIncludes.h",
       "src/luminumbra_common/world/PlayerAvatar.h"
+    ],
+    [
+      "luminumbra_server_app",
+      "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+      "src/luminumbra_common/ai/CreaturePersistence.h"
+    ],
+    [
+      "luminumbra_server_app",
+      "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+      "src/luminumbra_common/ai/EcologyHash.h"
+    ],
+    [
+      "luminumbra_server_app",
+      "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+      "src/luminumbra_common/world/GameSession.h"
     ]
   ]
 }
