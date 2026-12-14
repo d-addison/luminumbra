@@ -50,6 +50,25 @@ def equal_number(actual, expected, label, tolerance=1e-7):
         raise ValueError(f'{label}: {actual} != {expected}')
 
 
+def validate_far_submission(rows, averages):
+    # Earlier v3/v4 captures lack this entire group. If any field is published,
+    # require a complete window and recompute its means from the measured rows.
+    fields = ('cpu_far_session_ms', 'cpu_far_wait_ms', 'cpu_far_pump_ms',
+              'cpu_far_submit_ms', 'far_mdi_commands', 'far_mdi_indices')
+    if not any(key in averages or any(key in row for row in rows) for key in fields):
+        return
+    for row in rows:
+        session, wait, pump, _ = (number(row.get(key), key) for key in fields[:4])
+        if wait + pump > session + 1e-7:
+            raise ValueError('far wait and pump exceed session wall time')
+        commands = integer(row.get('far_mdi_commands'), 'far MDI commands', 0, 2**64 - 1)
+        indices = integer(row.get('far_mdi_indices'), 'far MDI indices', 0, 2**64 - 1)
+        if bool(commands) != bool(indices) or indices < 3 * commands or indices % 3:
+            raise ValueError('inconsistent far MDI commands and triangle indices')
+    for key in fields:
+        equal_number(averages.get(key), sum(row[key] for row in rows) / len(rows), key + ' mean')
+
+
 def traversal_manifest(text):
     if not isinstance(text, str) or not text.isascii():
         raise ValueError('traversal fields must use ASCII tokens and whitespace')
@@ -621,6 +640,7 @@ def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=Non
                  ('pause', 'settings', 'main_menu'))):
             raise ValueError('no render pass timers issued')
         equal_number(row['gpu_pass_sum_ms'], total, 'pass sum')
+    validate_far_submission(rows, data['avg'])
     for metric in METRICS:
         values = [row[metric] for row in rows]
         block = data['distribution'][metric]

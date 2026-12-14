@@ -13,17 +13,26 @@ enum class PerfLever : std::size_t {
     WaterCausticsSkip,
     OpaqueCopyPrune,
     SkyLutAsyncReadback,
+    FarUniformDraws,
+    FarUnmappedGeometry,
+    FarCommandReuse,
+    FarWaitPrune,
     Count
 };
 
 // Pure render-only policy. Invalid input publishes no partial switches.
 class PerfLeverSwitches {
 public:
-    static constexpr std::array<std::string_view, 4> Ids() {
+    static constexpr auto Count = static_cast<std::size_t>(PerfLever::Count);
+    static constexpr std::array<std::string_view, Count> Ids() {
         return {"static_prop_spatial",
                 "water_caustics_skip",
                 "opaque_copy_prune",
-                "sky_lut_async_readback"};
+                "sky_lut_async_readback",
+                "far_uniform_draws",
+                "far_unmapped_geometry",
+                "far_command_reuse",
+                "far_wait_prune"};
     }
 
     bool Enabled(PerfLever lever) const {
@@ -40,9 +49,8 @@ public:
         if (!value || value->empty()) {
             return result;
         }
-        std::array<bool, 4> parsed{};
+        std::array<bool, Count> parsed{};
         std::size_t start = 0;
-        // At most four distinct ids can succeed; any further token refuses.
         while (start <= value->size()) {
             const auto end = value->find(',', start);
             const auto length = end == std::string::npos ? value->size() - start : end - start;
@@ -68,7 +76,7 @@ public:
     }
 
 private:
-    std::array<bool, 4> m_off{};
+    std::array<bool, Count> m_off{};
     std::string m_error;
 };
 

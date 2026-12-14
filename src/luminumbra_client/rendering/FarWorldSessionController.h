@@ -1,6 +1,7 @@
 #pragma once
 
 #include "FarWorldSessionLimits.h"
+#include <utility>
 
 namespace Luminumbra::Rendering {
 // Owner-thread refresh orchestration, inactive until explicitly configured.
@@ -64,5 +65,20 @@ private:
     FarWorldRefusal refusal_ = FarWorldRefusal::None;
     FarWorldRefreshWork work_;
     World::FarWorldAuthorityProducer::FrozenResult failure_;
+};
+
+// Keep the worker boundary pending across any number of readiness checks.
+// Waiting can finish or refuse a target, but only a later Pump can begin a copy.
+class FarStreamWait {
+public:
+    bool Take(FarWorldSessionController::Phase phase, bool requested, bool defer) noexcept {
+        pending_ = pending_ || requested;
+        if (defer && phase == FarWorldSessionController::Phase::Waiting)
+            return false;
+        return std::exchange(pending_, false);
+    }
+
+private:
+    bool pending_ = false;
 };
 } // namespace Luminumbra::Rendering

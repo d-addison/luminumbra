@@ -122,6 +122,13 @@ inline bool far_frame_settled(const FarFrameSample& sample) noexcept {
            !sample.generation_outstanding && !sample.meshing_outstanding;
 }
 
+// Multiple render calls can contribute to one measured tick (reload).
+// Session includes wait and pump. Submission is part of the G-buffer.
+struct FarRenderSample {
+    double session_ms = 0, wait_ms = 0, pump_ms = 0, submit_ms = 0;
+    std::uint64_t mdi_commands = 0, mdi_indices = 0;
+};
+
 struct FrameSample {
     std::uint64_t frame = 0;
     std::optional<double> wall;
@@ -135,6 +142,7 @@ struct FrameSample {
     const char* gpu_unavailable = "unsupported_or_unresolved";
     std::array<const char*, kPassCount> pass_unavailable{};
     FarFrameSample far_world;
+    FarRenderSample far_render;
 };
 
 // One bounded measured window. Refuse overflow instead of dropping a measured frame.

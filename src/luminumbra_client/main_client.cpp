@@ -2761,6 +2761,7 @@ int main(int argc, char* argv[]) {
     std::optional<std::chrono::steady_clock::time_point> budget_origin;
     std::optional<std::uint64_t> budget_timing_frame;
     bool budget_storage_complete = true;
+    Measurement::FarRenderSample far_render;
     const auto begin_budget_frame = [&] {
         if (!budget_measurement)
             return std::chrono::steady_clock::time_point{};
@@ -2773,6 +2774,13 @@ int main(int argc, char* argv[]) {
         if (!budget_measurement || !budget_origin)
             return;
         const auto end = std::chrono::steady_clock::now();
+        const auto& s = renderPipeline.get_last_render_pass_stats();
+        far_render.session_ms += s.cpu_far_session_ms;
+        far_render.wait_ms += s.cpu_far_wait_ms;
+        far_render.pump_ms += s.cpu_far_pump_ms;
+        far_render.submit_ms += s.cpu_far_submit_ms;
+        far_render.mdi_commands += s.far_mdi_commands;
+        far_render.mdi_indices += s.far_mdi_indices;
         auto observed =
             Measurement::ProjectFarBudget(renderPipeline.far_world_diagnostic(),
                                           !Luminumbra::Rendering::FarWorldReportSuppressed(
@@ -2830,10 +2838,10 @@ int main(int argc, char* argv[]) {
                     return binding.current();
                 },
             .prepare =
-                [](void* context) {
+                [](void* context, bool& stream_wait_requested) {
                     return static_cast<Luminumbra::world::GameSession*>(context)
                         ->PumpFarWorldAuthorityCapture(
-                            /*prepare_only=*/true);
+                            /*prepare_only=*/true, &stream_wait_requested);
                 },
             .fence =
                 [](void* context, bool paused) {
@@ -5322,6 +5330,7 @@ int main(int argc, char* argv[]) {
         const auto measured_frame_id = static_cast<std::uint64_t>(
             g_app.capture.render_benchmark_warmup + g_app.benchmark.measuredFrames);
         budget_timing_frame.reset();
+        far_render = {};
         if (!benchmark_v3 && g_rb_active && upload_warmup_complete &&
             g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames)
             budget_timing_frame = measured_frame_id;
@@ -8329,6 +8338,7 @@ int main(int argc, char* argv[]) {
                 auto& frame_sample = benchmark_v3 ? measured_samples->at(frame_id)
                                                   : measured_samples->append(frame_id);
                 const auto far_state = renderPipeline.far_world_reporting_state();
+                frame_sample.far_render = far_render;
                 auto& far_sample = frame_sample.far_world;
                 far_sample.requested_mode =
                     Luminumbra::Rendering::FarWorldModeName(far_state.selection.requested);
@@ -8836,11 +8846,8 @@ int main(int argc, char* argv[]) {
                     rb_cpu_prop / n,
                     rb_cpu_post / n);
                 {
-                    // render_frame FULL wall captures every pass's CPU submit
-                    // (skybox/water/foliage/lighting/aerial had no cpu_* sub-timer);
-                    // poll is the window/input pump. Whatever remains after these +
-                    // sim/stream/foliage-rebuild/ui is the true residual (scenario harness,
-                    // etc).
+                    // The phase clocks start after session preparation. Static
+                    // props and far submission are already inside G-buffer.
                     const double _rcall = rb_render_call / n, _poll = rb_poll / n,
                                  _scatter = rb_scatter / n;
                     const double _known = _rcall + _poll + _scatter + rb_sim / n + rb_stream / n +
@@ -8856,12 +8863,15 @@ int main(int argc, char* argv[]) {
                         rb_ui / n,
                         _poll);
                     LUMINUMBRA_CORE_INFO(
-                        "  render_frame FULL wall {:.3f} ms (vs cpu_* sub-timers {:.3f}: the "
-                        "delta "
-                        "is "
-                        "skybox/water/foliage/lighting/aerial submit) | residual {:.3f} ms",
+                        "  render_frame FULL wall {:.3f} ms | far session {:.3f} "
+                        "(stream wait {:.3f}, pump {:.3f}) | prepare through post {:.3f} "
+                        "(far submit {:.3f}) | outside render residual {:.3f} ms",
                         _rcall,
+                        j["avg"]["cpu_far_session_ms"].get<double>(),
+                        j["avg"]["cpu_far_wait_ms"].get<double>(),
+                        j["avg"]["cpu_far_pump_ms"].get<double>(),
                         (rb_cpu_prep + rb_cpu_shadow + rb_cpu_gbuf + rb_cpu_post) / n,
+                        j["avg"]["cpu_far_submit_ms"].get<double>(),
                         std::max(0.0, cpu - _known));
                 }
                 glfwSetWindowShouldClose(window, GLFW_TRUE);

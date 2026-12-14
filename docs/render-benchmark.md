@@ -256,6 +256,44 @@ suites cover refusal controls and repair of individual measured frames.
 and `RenderBenchmarkIsolationSubmission` checks isolation reporting. The
 existing native runner cases require far-mode rows and the dynamic startup log.
 
+### Far submission and CPU attribution
+
+Use `avg` for measured means and `frame_samples` in v3/v4 for individual
+ticks. Sum multiple render calls within a tick before averaging. Older
+captures may omit this entire group.
+
+| Field | Scope |
+|---|---|
+| `cpu_far_session_ms` | World session preparation before `cpu_prepare_ms`, including host refresh, wanted-set construction, worker wait and controller pump |
+| `cpu_far_wait_ms` | Streaming job drain inside that session |
+| `cpu_far_pump_ms` | Controller pump inside that session |
+| `cpu_far_submit_ms` | Ladder submission inside `cpu_gbuffer_ms`, including immediate fallbacks |
+| `far_mdi_commands` | Successfully submitted indirect draw commands |
+| `far_mdi_indices` | Indices in those commands |
+
+The adjacent prepare, shadow, G-buffer and post CPU timers span preparation
+through the render epilogue. Static prop work is already in G-buffer. Subtract
+the four phases and the session once from `render_frame_wall_ms` to inspect
+remaining overhead. Swap is outside `cpu_submit_ms`. GPU timestamps can
+overlap CPU work. Cloud dome and composite are children of skybox.
+
+The default far path submits per-tile uniforms and uses unmapped pooled
+geometry. Compare these switches in separate processes with the same
+surface-flight traversal and ladder diagnostic declaration. Pool creation
+precedes rendering. The four-arm flat-lands sweep remains unchanged.
+
+| Token in `LUMIN_PERF_LEVERS_OFF` | Effect |
+|---|---|
+| `far_uniform_draws` | Use multi-draw indirect for the eligible pooled prefix. Diagnostics and immediate fallbacks keep their original submission order. |
+| `far_unmapped_geometry` | Request persistent coherent geometry mapping where supported. |
+| `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. Use with `far_uniform_draws`. |
+| `far_wait_prune` | Drain streaming jobs on requested boundaries even when the controller only checks an immutable target. |
+
+Compare both orders and check the actual indirect counts. Join measured
+`far_budget.frames[].timing_frame` to `frame_samples[].frame` for tier draws,
+indices, refusals and uploads. Report unsettled frames separately and check
+streaming and simulation time for work displaced by a shorter session wait.
+
 ## Artifact v3
 
 V3 keeps the existing v2 report fields, including `avg` and `avg_ms`. In v3 their

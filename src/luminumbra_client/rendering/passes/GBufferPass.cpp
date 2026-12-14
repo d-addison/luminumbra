@@ -1285,7 +1285,10 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
             }
             return true;
         });
-    prepare_far.allow_records = !capture && uniforms.SupportsRecords();
+    // Keep per-tile uniforms until the ladder traversal demonstrates an MDI win.
+    prepare_far.allow_records = !capture &&
+                                !PerformanceLevers().Enabled(PerfLever::FarUniformDraws) &&
+                                uniforms.SupportsRecords();
     const auto far_stats = SubmitSelectedFarWorld(
         input.far_selection,
         [&] {

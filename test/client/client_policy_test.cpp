@@ -287,10 +287,14 @@ TEST(TimelapseVista, VistaTakesPrecedenceOverScenarioFramings) {
 TEST(PerfLeverSwitches, DefaultsAndClosedIds) {
     using Luminumbra::Rendering::PerfLever;
     using Luminumbra::Rendering::PerfLeverSwitches;
-    const std::array<std::string_view, 4> expected{"static_prop_spatial",
+    const std::array<std::string_view, 8> expected{"static_prop_spatial",
                                                    "water_caustics_skip",
                                                    "opaque_copy_prune",
-                                                   "sky_lut_async_readback"};
+                                                   "sky_lut_async_readback",
+                                                   "far_uniform_draws",
+                                                   "far_unmapped_geometry",
+                                                   "far_command_reuse",
+                                                   "far_wait_prune"};
     EXPECT_EQ(PerfLeverSwitches::Ids(), expected);
     for (const auto& value : {std::optional<std::string>{}, std::optional<std::string>{""}}) {
         const auto switches = PerfLeverSwitches::Parse(value);
@@ -318,7 +322,8 @@ TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
     EXPECT_FALSE(combined.Enabled(PerfLever::OpaqueCopyPrune));
     EXPECT_TRUE(combined.Enabled(PerfLever::SkyLutAsyncReadback));
     const auto all = PerfLeverSwitches::Parse(
-        "static_prop_spatial,water_caustics_skip,opaque_copy_prune,sky_lut_async_readback");
+        "static_prop_spatial,water_caustics_skip,opaque_copy_prune,sky_lut_async_readback,"
+        "far_uniform_draws,far_unmapped_geometry,far_command_reuse,far_wait_prune");
     EXPECT_TRUE(all.Error().empty());
     for (std::size_t index = 0; index < ids.size(); ++index) {
         EXPECT_FALSE(all.Enabled(static_cast<PerfLever>(index)));

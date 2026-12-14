@@ -16,6 +16,7 @@
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/FarWorldReplayGl.h"
+#include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_client/rendering/GBufferInstanceData.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/RenderContext.h"
@@ -3283,6 +3284,22 @@ void AdoptTerrainUploads(Luminumbra::Systems::SHIELD_WorldSystem& world, int chu
     }
 }
 
+TEST(PassContext, FarWorkerWaitCoalescesUntilTargetFinishesOrRefuses) {
+    using namespace Luminumbra::Rendering;
+    using Phase = FarWorldSessionController::Phase;
+    FarStreamWait wait;
+    for (const auto terminal : {Phase::Complete, Phase::Refused}) {
+        EXPECT_FALSE(wait.Take(Phase::Waiting, true, true));
+        EXPECT_FALSE(wait.Take(Phase::Waiting, true, true));
+        EXPECT_FALSE(wait.Take(Phase::Waiting, false, true));
+        EXPECT_TRUE(wait.Take(terminal, false, true));
+        EXPECT_FALSE(wait.Take(terminal, false, true));
+    }
+    EXPECT_TRUE(wait.Take(Phase::Waiting, true, false));
+    for (const auto phase : {Phase::Idle, Phase::Source, Phase::Planning, Phase::Admission})
+        EXPECT_TRUE(wait.Take(phase, true, true));
+}
+
 TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -3322,7 +3339,7 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
                      World::FarVolumePoolAllocator<Producer>(config.source.memory), config.source);
                  return producer->admit_saved_source(source.root, config.capture.read, error);
              },
-         .prepare = [](void*) { return true; },
+         .prepare = [](void*, bool&) { return true; },
          .fence = [](void*, bool) {},
          .benchmark_warmup =
              [&] {
@@ -3344,6 +3361,12 @@ TEST(PassContext, HeldWarmupFramePumpsFarSessionOnlyOnce) {
         pipeline.render_frame(registry, *host.world, camera, 0, false, UploadPresentation::Settled);
         ASSERT_FALSE(pipeline.render_uploads_settled());
         EXPECT_EQ(pumps, 1);
+        const auto& stats = pipeline.get_last_render_pass_stats();
+        EXPECT_GE(stats.cpu_far_session_ms, stats.cpu_far_wait_ms + stats.cpu_far_pump_ms);
+        if (attempt) {
+            EXPECT_EQ(stats.cpu_far_wait_ms, 0);
+            EXPECT_EQ(stats.cpu_far_pump_ms, 0);
+        }
     }
     warmup = false;
     pipeline.render_frame(registry, *host.world, camera, 1.0f / 30.0f);

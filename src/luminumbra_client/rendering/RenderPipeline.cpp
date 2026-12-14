@@ -352,6 +352,8 @@ struct RenderPipeline::FarSessionState {
     std::vector<World::FarTileKey> wanted, previous;
     bool attempted = false, paused = false;
     bool pumped_while_settling = false;
+    FarStreamWait stream_wait;
+    double wait_ms = 0, pump_ms = 0;
 };
 
 RenderPipeline::RenderPipeline()
@@ -1842,18 +1844,33 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
     // Preparation runs even while effective selection is still Legacy. Refresh
     // saved authority through the session, but delegate every capture pump to the
     // controller. Workers finish before any new source image copies live data.
-    if (!state.host.prepare(state.host.context))
+    bool stream_wait_requested = false;
+    if (!state.host.prepare(state.host.context, stream_wait_requested))
         return;
     if (World::ComputeFarWantedSet(camera.Position.x, camera.Position.z, state.wanted) !=
         World::FarWantedError::None)
         return;
-    if (state.wanted != state.previous) {
+    // Waiting only checks readiness of the immutable target. A camera change
+    // replaces the queued keys, and dirty notifications stay pending. Even a
+    // Waiting -> Complete transition cannot start a copy until the next pump.
+    const bool wanted_changed = state.wanted != state.previous;
+    if (state.stream_wait.Take(state.controller->phase(),
+                               stream_wait_requested || wanted_changed,
+                               PerformanceLevers().Enabled(PerfLever::FarWaitPrune))) {
+        const auto begin = std::chrono::steady_clock::now();
         world_system.quiesce_streaming_jobs_for_save();
-        if (state.controller->Request(state.wanted))
-            state.previous = state.wanted;
+        state.wait_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                .count();
     }
+    if (wanted_changed && state.controller->Request(state.wanted))
+        state.previous = state.wanted;
     const bool warmup = state.host.benchmark_warmup && state.host.benchmark_warmup();
+    const auto pump_begin = std::chrono::steady_clock::now();
     state.controller->Pump(m_far_world_frame + 1, warmup);
+    state.pump_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pump_begin)
+            .count();
     state.pumped_while_settling = presentation == UploadPresentation::Settled;
 }
 
@@ -1903,6 +1920,7 @@ void RenderPipeline::prepare_world_swap() {
     if (m_far_session) {
         m_far_session->controller.reset();
         m_far_session->previous.clear();
+        m_far_session->stream_wait = {};
         m_far_session->attempted = false;
         m_far_session->pumped_while_settling = false;
         m_far_ladder_binding = {};
@@ -3339,8 +3357,12 @@ void RenderPipeline::render_frame(entt::registry& registry,
     const auto purpose = m_offscreen_target_active ? FarWorldPurpose::OffscreenPreview
                          : m_far_world_preview     ? FarWorldPurpose::Preview
                                                    : FarWorldPurpose::World;
-    if (m_far_session && purpose == FarWorldPurpose::World)
+    const auto far_session_begin = std::chrono::steady_clock::now();
+    if (m_far_session && purpose == FarWorldPurpose::World) {
+        m_far_session->wait_ms = m_far_session->pump_ms = 0;
         prepare_far_world_session(world_system, camera, presentation);
+    }
+    const auto far_session_end = std::chrono::steady_clock::now();
     select_frame_far_world(
         FarWorldSubmissionOverride(
             ApplyLegacyFarWorldEnable(m_far_world->Selection(purpose), m_legacy_far_enabled),
@@ -3350,6 +3372,13 @@ void RenderPipeline::render_frame(entt::registry& registry,
     ++m_far_world_frame;
     prepare_frame(
         registry, world_system, camera, deltaTime, wireframe, presentation, sky_publication);
+    // prepare_frame resets the counters, including on a held upload frame.
+    if (m_far_session && purpose == FarWorldPurpose::World) {
+        m_last_render_pass_stats.cpu_far_session_ms =
+            std::chrono::duration<double, std::milli>(far_session_end - far_session_begin).count();
+        m_last_render_pass_stats.cpu_far_wait_ms = m_far_session->wait_ms;
+        m_last_render_pass_stats.cpu_far_pump_ms = m_far_session->pump_ms;
+    }
     if (!m_frame_prepared.valid)
         return;
     if (m_far_session && purpose == FarWorldPurpose::World)
@@ -4049,8 +4078,16 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             gbuffer_input.submit_ladder = [this, &camera](const FarWorldPrepareDraw& prepare) {
                 // The renderer is GL-free, so its debug group lives at the call site.
                 PassGl::ScopedDebugGroup group("far_world");
-                return m_far_world->Submit(
+                const auto begin = std::chrono::steady_clock::now();
+                const auto result = m_far_world->Submit(
                     {camera.Position.x, camera.Position.y, camera.Position.z}, prepare);
+                m_last_render_pass_stats.cpu_far_submit_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              begin)
+                        .count();
+                m_last_render_pass_stats.far_mdi_commands = result.mdi_commands;
+                m_last_render_pass_stats.far_mdi_indices = result.mdi_indices;
+                return result;
             };
         gbuffer_input.root_path = m_root_path;
         gbuffer_input.static_model_texture_array = static_model_texture_array();

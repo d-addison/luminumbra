@@ -553,6 +553,34 @@ class RenderContractTests(unittest.TestCase):
         self.assertIn('std::make_unique<std::istringstream>(std::move(bytes)', file_interface)
         self.assertIn('if (stars >= 4)', gallery)
 
+    def test_far_cpu_and_submission_evidence_is_complete_and_consistent(self):
+        data = artifact()
+        fields = dict(cpu_far_session_ms=1.0, cpu_far_wait_ms=0.8,
+                      cpu_far_pump_ms=0.1, cpu_far_submit_ms=0.05,
+                      far_mdi_commands=2, far_mdi_indices=6)
+        for row in data['frame_samples']:
+            row.update(fields)
+        data['avg'].update(fields)
+        contract.validate(data, QUALIFIED)
+        for key in fields:
+            with self.subTest(key=key):
+                broken = copy.deepcopy(data)
+                broken['avg'][key] += 1
+                with self.assertRaises(ValueError):
+                    contract.validate(broken, QUALIFIED)
+                broken = copy.deepcopy(data)
+                del broken['frame_samples'][0][key]
+                with self.assertRaises(ValueError):
+                    contract.validate(broken, QUALIFIED)
+        for key, bad in [('cpu_far_wait_ms', 1.1), ('cpu_far_session_ms', -1.0),
+                         ('far_mdi_commands', 0), ('far_mdi_indices', 7)]:
+            broken = copy.deepcopy(data)
+            for row in broken['frame_samples']:
+                row[key] = bad
+            broken['avg'][key] = bad
+            with self.assertRaises(ValueError):
+                contract.validate(broken, QUALIFIED)
+
     def test_valid_capture(self):
         self.assertEqual(capture.validate(artifact(), args())['verdict'], 'PASS')
 

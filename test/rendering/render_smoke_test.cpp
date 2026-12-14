@@ -29,6 +29,7 @@
 #include "luminumbra_client/rendering/GpuFrameArena.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
+#include "luminumbra_client/rendering/PerfLeverEnvironment.h"
 #include "luminumbra_client/rendering/ProgramBinaryCache.h"
 #include "luminumbra_client/rendering/RenderGraph.h"
 #include "luminumbra_client/rendering/Shader.h"
@@ -8298,16 +8299,16 @@ void ExpectTilePoolPlanes(const std::vector<float>& pixels) {
     }
 }
 
-void ExpectPersistentlyMappedRecordBindings() {
+void ExpectFarGeometryStorage(bool mapped_geometry) {
     for (const GLuint binding : {5u, 6u}) {
         GLint buffer = 0, mapped = 0, flags = 0;
         glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
         ASSERT_GT(buffer, 0);
         glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_MAPPED, &mapped);
-        glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_ACCESS_FLAGS, &flags);
-        EXPECT_EQ(mapped, GL_TRUE);
+        glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_STORAGE_FLAGS, &flags);
+        EXPECT_EQ(mapped, mapped_geometry ? GL_TRUE : GL_FALSE);
         constexpr GLint required = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-        EXPECT_EQ(flags & required, required);
+        EXPECT_EQ(flags & required, mapped_geometry ? required : 0);
     }
 }
 
@@ -8385,7 +8386,7 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     EXPECT_EQ(integer_attribute, GL_TRUE);
     EXPECT_EQ(divisor, 1);
     ExpectFarDrawRecordStorage(record_buffer, instance_buffer);
-    ASSERT_NO_FATAL_FAILURE(ExpectPersistentlyMappedRecordBindings());
+    ASSERT_NO_FATAL_FAILURE(ExpectFarGeometryStorage(false));
     std::array<FarDrawRecord, kFarDrawRecordCapacity> before{}, after{};
     std::array<std::array<std::uint32_t, 5>, kFarDrawRecordCapacity> commands_before{},
         commands_after{};
@@ -8486,6 +8487,111 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     EXPECT_FALSE(driver.DrawOwnedFarDrawRecords());
     EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(first_slot, first_tile->index_count(), 0));
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+struct FarUploadProbe {
+    inline static PFNGLNAMEDBUFFERSUBDATAPROC original = nullptr;
+    inline static int records = 0, commands = 0;
+    static void APIENTRY Upload(GLuint id, GLintptr offset, GLsizeiptr bytes, const void* data) {
+        if (bytes == static_cast<GLsizeiptr>(2 * sizeof(FarDrawRecord)))
+            ++records;
+        if (bytes == 2 * 20)
+            ++commands;
+        original(id, offset, bytes, data);
+    }
+    FarUploadProbe() {
+        original = glNamedBufferSubData;
+        records = commands = 0;
+        glNamedBufferSubData = Upload;
+    }
+    ~FarUploadProbe() {
+        glNamedBufferSubData = original;
+    }
+};
+
+TEST(RenderSmokeTest, FarDrawRecordsReuseOnlyMatchingOrderedPayloads) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    const auto meshes = TilePoolMeshes();
+    const auto a = UploadFarVolumeGpu(meshes[0], driver);
+    const auto b = UploadFarVolumeGpu(meshes[1], driver);
+    ASSERT_TRUE(a && b);
+    FarUploadProbe probe;
+    const auto stage = [&](bool reverse, float camera) {
+        ASSERT_TRUE(driver.BeginFarDrawRecords());
+        for (const auto* item : {reverse ? b.get() : a.get(), reverse ? a.get() : b.get()}) {
+            const auto& tile = dynamic_cast<const FarVolumeGlAllocation&>(*item);
+            FarDrawRecordValues values;
+            values.relative_origin[0] = camera;
+            std::uint32_t index = 0;
+            ASSERT_TRUE(
+                driver.AppendFarDrawRecord(tile.pool_slot(), values, tile.index_count(), index));
+        }
+    };
+    stage(false, 0);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    stage(false, 0);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    EXPECT_EQ(probe.records, 1);
+    EXPECT_EQ(probe.commands, 1);
+    stage(false, 1);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    EXPECT_EQ(probe.records, 2);
+    EXPECT_EQ(probe.commands, 1);
+    stage(true, 1);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    EXPECT_EQ(probe.records, 3);
+    EXPECT_EQ(probe.commands, 2);
+    // An abandoned staging attempt cannot masquerade as a successful upload.
+    stage(false, 1);
+    stage(false, 1);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    EXPECT_EQ(probe.commands, 3);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    ASSERT_TRUE(driver.BindFarDrawRecordPass());
+    GLint buffer = 0;
+    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &buffer);
+    std::array<std::array<std::uint32_t, 5>, 2> commands{};
+    glGetNamedBufferSubData(static_cast<GLuint>(buffer), 0, sizeof(commands), commands.data());
+    driver.UnbindLiveOwnership();
+    std::uint32_t index = 0;
+    for (const auto* item : {a.get(), b.get()}) {
+        const auto& tile = dynamic_cast<const FarVolumeGlAllocation&>(*item);
+        ExpectStagedIndirectCommand(commands[index], tile.pool_slot(), tile.index_count(), index);
+        ++index;
+    }
+}
+
+TEST(RenderSmokeTest, FarGeometryAndUploadOffSwitchesRestoreCoherentWritesAndRestaging) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto switches = PerfLeverSwitches::Parse("far_unmapped_geometry,far_command_reuse");
+    ASSERT_TRUE(switches.Error().empty());
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    const auto meshes = TilePoolMeshes();
+    const auto a = UploadFarVolumeGpu(meshes[0], driver);
+    const auto b = UploadFarVolumeGpu(meshes[1], driver);
+    ASSERT_TRUE(a && b);
+    FarUploadProbe probe;
+    for (int frame = 0; frame < 2; ++frame) {
+        ASSERT_TRUE(driver.BeginFarDrawRecords());
+        for (const auto* item : {a.get(), b.get()}) {
+            const auto& tile = dynamic_cast<const FarVolumeGlAllocation&>(*item);
+            std::uint32_t index = 0;
+            ASSERT_TRUE(
+                driver.AppendFarDrawRecord(tile.pool_slot(), {}, tile.index_count(), index));
+        }
+        ASSERT_TRUE(driver.UploadFarDrawRecords());
+    }
+    EXPECT_EQ(probe.records, 2);
+    EXPECT_EQ(probe.commands, 2);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    ASSERT_TRUE(driver.BindFarDrawRecordPass());
+    ASSERT_NO_FATAL_FAILURE(ExpectFarGeometryStorage(true));
+    driver.UnbindLiveOwnership();
 }
 
 TEST(RenderSmokeTest, FarDrawRecordMissingBaseInstanceLeavesPooledFallbackUsable) {
@@ -10726,7 +10832,7 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
     };
     glViewport(0, 0, size, size);
     glDisable(GL_CULL_FACE);
-    const auto render = [&](bool direct) {
+    const auto render = [&](bool direct, bool mdi) {
         input.submit_ladder = [&](const FarWorldPrepareDraw& prepare) {
             const std::array<double, 3> eye{256, 256, 512};
             // A custom tile callback must retain immediate uniform submission.
@@ -10735,14 +10841,17 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
                     EXPECT_FALSE(command.use_draw_record);
                     return prepare(command);
                 });
-            return renderer.Submit(eye, prepare);
+            const auto submitted = renderer.Submit(eye, prepare);
+            EXPECT_EQ(submitted.mdi_commands, pooled && mdi ? 2u : 0u);
+            EXPECT_EQ(submitted.mdi_indices, pooled && mdi ? submitted.indices : 0u);
+            return submitted;
         };
         FarIndirectProbe probe;
         const auto stats = pass.execute(ctx, entities, input);
         EXPECT_EQ(stats.far_region_draws, 2u);
         EXPECT_GT(stats.far_water_indices, 0u);
-        EXPECT_EQ(probe.calls, pooled && !direct ? 1 : 0);
-        EXPECT_EQ(probe.commands, pooled && !direct ? 2 : 0);
+        EXPECT_EQ(probe.calls, pooled && !direct && mdi ? 1 : 0);
+        EXPECT_EQ(probe.commands, pooled && !direct && mdi ? 2 : 0);
         ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
         glBindFramebuffer(GL_READ_FRAMEBUFFER, pass.gbuffer().fbo_id);
         constexpr std::size_t pixels = size * size;
@@ -10758,7 +10867,13 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         return image;
     };
-    const auto reference = render(true);
+    const auto reference = render(true, false);
+    const auto ordinary = render(false, false);
+    EXPECT_EQ(std::memcmp(reference.data(), ordinary.data(), reference.size() * sizeof(float)), 0);
+    const auto switches = PerfLeverSwitches::Parse("far_uniform_draws");
+    ASSERT_TRUE(switches.Error().empty()) << switches.Error();
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
     if (pooled) {
         // Upload errors must discard all provisional draws and leave the next pass usable.
         input.submit_ladder = [&](const FarWorldPrepareDraw& prepare) {
@@ -10768,6 +10883,8 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
             EXPECT_EQ(failed.draws, 0u);
             EXPECT_EQ(failed.indices, 0u);
             EXPECT_EQ(failed.water_indices, 0u);
+            EXPECT_EQ(failed.mdi_commands, 0u);
+            EXPECT_EQ(failed.mdi_indices, 0u);
             ExpectSubmissionDiagnostic(renderer, failed);
             return failed;
         };
@@ -10777,7 +10894,7 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
-    const auto actual = render(false);
+    const auto actual = render(false, true);
     EXPECT_EQ(std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)), 0);
     pass.destroy_instanced_static_mesh();
     pass.destroy_skinned_mesh();
