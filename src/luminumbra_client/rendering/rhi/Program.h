@@ -4,6 +4,7 @@
 #include "../ShaderReflection.h"
 
 #include <glm/glm.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -13,6 +14,15 @@ class Shader;
 }
 
 namespace Luminumbra::Rendering::Rhi {
+
+// Inputs are borrowed for synchronous creation on the render thread.
+struct GraphicsProgramDesc {
+    const std::string& vertex;
+    const std::string& fragment;
+    std::span<const std::string> feedback_varyings;
+    const std::string& label;
+    const std::string& debug_name;
+};
 
 // Move-only ownership of a device registry entry. Commands borrow the handle,
 // never the owner. Retirement invalidates all outstanding copies of the handle.
@@ -34,6 +44,7 @@ public:
         return *this;
     }
 
+    [[nodiscard]] static Program graphics(const GraphicsProgramDesc& desc, std::string& diagnostic);
     void reset() noexcept;
     explicit operator bool() const;
     ProgramHandle handle() const {

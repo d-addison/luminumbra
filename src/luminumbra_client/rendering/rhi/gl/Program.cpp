@@ -1,11 +1,16 @@
 #include "../Program.h"
-#include "../../AttributedGl.h"
 #include "../../FarWorldReplay.h"
+#include "../../Shader.h"
 #include "../../passes/PassGlHelpers.h"
 #include "LegacyResources.h"
+#include "ProgramBinaryCache.h"
 #include "ResourceTable.h"
 #include "ShaderReflection.h"
+#include "app/FrameAttribution.h"
+#include "core/Log.h"
+#include "core/Profiler.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -93,6 +98,40 @@ ProgramRegistry& registry() {
     return programs;
 }
 
+bool checkCompileErrors(GLuint shader,
+                        std::string_view type,
+                        const std::string& debug_name,
+                        std::string& diagnostic) {
+    GLint success = GL_FALSE;
+    GLint log_length = 0;
+    if (type != "PROGRAM") {
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
+        if (!success) {
+            glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &log_length);
+            std::vector<GLchar> info_log(static_cast<size_t>(std::max(log_length, 1)));
+            glGetShaderInfoLog(
+                shader, static_cast<GLsizei>(info_log.size()), nullptr, info_log.data());
+            diagnostic = std::string(info_log.data());
+            LUMINUMBRA_CORE_ERROR(
+                "SHADER_COMPILATION_ERROR of type: {0} ({1})\n{2}", type, debug_name, diagnostic);
+            return false;
+        }
+    } else {
+        glGetProgramiv(shader, GL_LINK_STATUS, &success);
+        if (!success) {
+            glGetProgramiv(shader, GL_INFO_LOG_LENGTH, &log_length);
+            std::vector<GLchar> info_log(static_cast<size_t>(std::max(log_length, 1)));
+            glGetProgramInfoLog(
+                shader, static_cast<GLsizei>(info_log.size()), nullptr, info_log.data());
+            diagnostic = std::string(info_log.data());
+            LUMINUMBRA_CORE_ERROR(
+                "PROGRAM_LINKING_ERROR of type: {0} ({1})\n{2}", type, debug_name, diagnostic);
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 void Program::reset() noexcept {
@@ -156,6 +195,98 @@ u32 Gl::program_name(ProgramHandle program) {
     return linked ? linked->native.name : 0;
 }
 
+Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnostic) {
+    const auto& [vertexCode, fragmentCode, feedback_varyings, label, debug_name] = desc;
+    auto entry = std::make_unique<LinkedProgram>();
+    entry->graphics = true;
+    const auto cache = Gl::PrepareBinaryCache(
+        Gl::BinaryCache::StageDomain::Graphics, vertexCode, fragmentCode, feedback_varyings);
+    if (cache) {
+        const auto cached_program = LoadProgramBinary(*cache);
+        if (cached_program != 0) {
+            PassGl::label_gl_object(GL_PROGRAM, cached_program, label);
+            entry->native = cached_program;
+            return registry().adopt(std::move(entry));
+        }
+    }
+
+    const char* vShaderCode = vertexCode.c_str();
+    const char* fShaderCode = fragmentCode.c_str();
+
+    // Compile Vertex Shader
+    GLuint vertex = glCreateShader(GL_VERTEX_SHADER);
+    if (!vertex) {
+        diagnostic = "Could not create vertex shader";
+        return {};
+    }
+    glShaderSource(vertex, 1, &vShaderCode, nullptr);
+    {
+        LUMIN_PROFILE_ZONE_N("Shader compile");
+        glCompileShader(vertex);
+    }
+    const bool vertex_ok = checkCompileErrors(vertex, "VERTEX", debug_name, diagnostic);
+
+    // Compile Fragment Shader
+    GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
+    if (!fragment) {
+        glDeleteShader(vertex);
+        diagnostic = "Could not create fragment shader";
+        return {};
+    }
+    glShaderSource(fragment, 1, &fShaderCode, nullptr);
+    {
+        LUMIN_PROFILE_ZONE_N("Shader compile");
+        glCompileShader(fragment);
+    }
+    const bool fragment_ok = checkCompileErrors(fragment, "FRAGMENT", debug_name, diagnostic);
+
+    if (!vertex_ok || !fragment_ok) {
+        glDeleteShader(vertex);
+        glDeleteShader(fragment);
+        return {};
+    }
+
+    // Link Program
+    auto& program = entry->native;
+    program = AttributedGl::CreateProgram(glCreateProgram);
+    if (!program) {
+        glDeleteShader(vertex);
+        glDeleteShader(fragment);
+        diagnostic = "Could not create graphics program";
+        return {};
+    }
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    if (!feedback_varyings.empty()) {
+        std::vector<const char*> names;
+        for (const auto& name : feedback_varyings)
+            names.push_back(name.c_str());
+        glTransformFeedbackVaryings(
+            program, static_cast<GLsizei>(names.size()), names.data(), GL_INTERLEAVED_ATTRIBS);
+    }
+    if (cache) {
+        glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+    }
+    {
+        LUMIN_PROFILE_ZONE_N("Shader link");
+        glLinkProgram(program);
+    }
+    const bool program_ok = checkCompileErrors(program, "PROGRAM", debug_name, diagnostic);
+
+    // Delete the shaders as they're linked into our program now and no longer necessary
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+
+    if (!program_ok) {
+        return {};
+    }
+    if (cache) {
+        StoreProgramBinary(*cache, program);
+    }
+    PassGl::label_gl_object(GL_PROGRAM, program, label);
+    return registry().adopt(std::move(entry));
+}
+
 void set_uniform(ProgramHandle program, std::string_view name, bool value) {
     if (auto* linked = registry().find(program))
         glUniform1i(linked->getUniformLocation(name), static_cast<int>(value));
@@ -217,5 +348,9 @@ void set_uniform(ProgramHandle program, std::string_view name, const glm::mat4& 
 }
 
 } // namespace Rhi
+
+std::uint32_t Shader::Id() const {
+    return Rhi::Gl::program_name(handle());
+}
 
 } // namespace Luminumbra::Rendering

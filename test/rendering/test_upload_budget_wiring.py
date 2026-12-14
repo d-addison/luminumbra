@@ -4055,8 +4055,8 @@ class NightLightingSourceTests(unittest.TestCase):
 
 class UniformCacheWiring(unittest.TestCase):
     def test_location_hit_has_one_container_lookup_and_misses_remain_cached(self):
-        source = read(RENDERING / "Shader.cpp")
-        lookup = body(source, "GLint Shader::getUniformLocation(")
+        source = read(RENDERING / "rhi/gl/Program.cpp")
+        lookup = body(source, "GLint getUniformLocation(")
         # Container access is the work oracle; glGetUniformLocation alone cannot
         # distinguish the old double-probe hit from the retained-iterator hit.
         self.assertEqual(lookup.count("m_uniformLocationCache.find("), 1)
@@ -4064,7 +4064,12 @@ class UniformCacheWiring(unittest.TestCase):
         self.assertRegex(lookup, r"return\s+\w+->second\s*;")
         self.assertEqual(lookup.count("glGetUniformLocation("), 1)
         self.assertRegex(lookup, r"m_uniformLocationCache\.(?:try_)?emplace\(std::move\(owned_name\), location\)")
-        self.assertIn("m_uniformLocationCache.clear();", body(source, "bool Shader::Reload("))
+        # Each linked generation owns its cache. A failed candidate cannot clear it.
+        self.assertIn("m_uniformLocationCache", body(source, "struct LinkedProgram"))
+        self.assertIn("m_entries[index].reset()", body(source, "void release(ProgramHandle"))
+        reload = body(read(RENDERING / "Shader.cpp"), "bool Shader::Reload(")
+        self.assertLess(reload.index("ValidateReflectedLayout("),
+                        reload.index("m_program = std::move(candidate);"))
         gbuffer = read(RENDERING / "passes/GBufferPass.cpp")
         for key in ("candidatePath", "basePath", "mesh_info.meshPath"):
             self.assertNotRegex(gbuffer, r"m_(?:skinnedMeshCache|meshCache)\s*\[\s*"

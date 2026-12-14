@@ -892,8 +892,10 @@ class NamedPassWiring(unittest.TestCase):
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')
-        build = block(shader, 'AttributedGl::Program Shader::buildProgram(')
+        build = block(shader, 'Rhi::Program Shader::buildProgram(')
         self.assertIn('Filesystem::GenericPathString(std::filesystem::path(fragmentPath).stem())', build)
+        self.assertIn('Rhi::Program::graphics(', build)
+        build = block(read(CLIENT / 'rendering/rhi/gl/Program.cpp'), 'Program Program::graphics(')
         self.assertIn('label_gl_object(GL_PROGRAM, cached_program, label)', build)
         self.assertIn('label_gl_object(GL_PROGRAM, program, label)', build)
         reload = block(shader, 'bool Shader::Reload(')
@@ -1501,7 +1503,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Atlas bake helper for offline tooling and startup baking, outside the world frame loop.'),
         ('rendering/rhi/gl/ProgramBinaryCache.cpp', 'LoadProgramBinary'):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
-        ('rendering/Shader.cpp', 'Shader::buildProgram'):
+        ('rendering/rhi/gl/Program.cpp', 'Program::graphics'):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
         ('rendering/Shader.cpp', 'CreateCachedComputeProgram'):
             ("exempt", 'Compute program cache/factory internals; callers are classified separately.'),
@@ -2334,8 +2336,15 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertRegex(block(legacy, "void RmlRenderer::RenderGeometry("),
                          r"AttributedGl::Submit\(\s*glDrawElements,")
         shader = read(CLIENT / "rendering/Shader.cpp")
-        self.assertIn("Phase::ShaderLoad", block(shader, "AttributedGl::Program Shader::buildProgram("))
-        self.assertIn("AttributedGl::UseProgram(glUseProgram,", block(shader, "void Shader::use()"))
+        self.assertIn("Phase::ShaderLoad", block(shader, "Rhi::Program Shader::buildProgram("))
+        self.assertIn("m_program.use();", block(shader, "void Shader::use()"))
+        backend = read(CLIENT / "rendering/rhi/gl/Program.cpp")
+        self.assertIn("bind_program(m_handle);", block(backend, "void Program::use()"))
+        bind = block(backend, "void bind_program(")
+        self.assertIn("bind_program(m_handle, true);", block(backend, "void Program::use_for_replay()"))
+        self.assertIn("linked->graphics || preserve_for_replay", bind)
+        self.assertIn("PreserveReplayObject(ReplayObjectKind::Program, linked->native)", bind)
+        self.assertIn("AttributedGl::UseProgram(glUseProgram, linked->native)", bind)
 
     def test_mutable_header_state_uses_function_local_storage(self):
         for path, signature, storage in (
@@ -2431,7 +2440,7 @@ class FrameAttributionWiring(unittest.TestCase):
 
     def test_program_owners_retain_the_first_use_bit_on_every_backend(self):
         for path, members in (
-            ("rendering/Shader.h", ("m_id",)),
+            ("rendering/Shader.h", ("m_program",)),
             ("rendering/passes/FoliagePass.h", ("m_compute_prog", "m_prefix_prog")),
             ("rendering/passes/FroxelPass.h", ("m_inject_program", "m_integrate_program")),
             ("rendering/passes/LuminanceMeterPass.h", ("m_reduce_program",)),
@@ -2442,7 +2451,8 @@ class FrameAttributionWiring(unittest.TestCase):
         ):
             source = read(CLIENT / path)
             for member in members:
-                self.assertIn(f"AttributedGl::Program {member}{{}};", source, path)
+                kind = "Rhi::Program" if path == "rendering/Shader.h" else "AttributedGl::Program"
+                self.assertIn(f"{kind} {member}{{}};", source, path)
         storage = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"), "struct LinkedProgram")
         self.assertIn("AttributedGl::Program native{};", storage)
         self.assertIn("AttributedGl::DeleteProgram(glDeleteProgram, native)", storage)
@@ -5843,7 +5853,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
 
     def test_uninstrumented_capture_wraps_original_fragment_and_separates_cache_modes(self):
         shader = block(read(CLIENT / "rendering/Shader.cpp"),
-                       "AttributedGl::Program Shader::buildProgram(")
+                       "Rhi::Program Shader::buildProgram(")
         self.assertIn('"LUMIN_DIAG_ZERO_IDS 1"', shader)
         rename = block(shader, "if (zero_ids && source == &fragmentCode)")
         self.assertIn('defines.emplace_back("main lumin_diagnostic_original_main")', rename)
