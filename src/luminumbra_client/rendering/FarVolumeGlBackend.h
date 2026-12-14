@@ -10,11 +10,11 @@ struct GLFWwindow;
 namespace Luminumbra::Rendering {
 
 // One fixed uncharged geometry store in addition to per-tile fallbacks.
-// 64/32 MiB bounds vertex/index storage for reuse; these are bounds, not tier
-// budgets. The 2:1 split favors wider vertices while capping backing storage
-// at 96 MiB; logical residency charges and admission policy are unchanged.
-inline constexpr std::uint64_t kFarVolumeVertexPoolBytes = 64 * 1024 * 1024;
-inline constexpr std::uint64_t kFarVolumeIndexPoolBytes = 32 * 1024 * 1024;
+// Repartition the same 96 MiB store toward indices. The surface traversal
+// uses roughly 1.6 index bytes per vertex byte. Logical tier charges are unchanged.
+inline constexpr std::uint64_t kFarVolumeVertexPoolBytes = 40 * 1024 * 1024;
+inline constexpr std::uint64_t kFarVolumeIndexPoolBytes = 56 * 1024 * 1024;
+static_assert(kFarVolumeVertexPoolBytes + kFarVolumeIndexPoolBytes == 96 * 1024 * 1024);
 // All vertex shaders linked with g_buffer.frag use attributes 0..7 (the
 // instanced matrix occupies 3..6). SSBOs use 0 (joints), 5/6 (geometry), 7 (live).
 // Sampler binding 4 is a separate namespace from SSBO binding 4.

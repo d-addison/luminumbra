@@ -256,6 +256,30 @@ suites cover refusal controls and repair of individual measured frames.
 and `RenderBenchmarkIsolationSubmission` checks isolation reporting. The
 existing native runner cases require far-mode rows and the dynamic startup log.
 
+### Far submission controls
+
+Far terrain uses unmapped pooled geometry. Compare the switches in separate
+processes with the same surface-flight traversal and ladder diagnostics.
+The four-arm flat-lands sweep remains unchanged.
+
+| Token in `LUMIN_PERF_LEVERS_OFF` | Effect |
+|---|---|
+| `far_unmapped_geometry` | Request persistent coherent geometry mapping where supported. |
+| `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. |
+| `far_pool_split` | Restore 64 MiB vertex and 32 MiB index storage. The new split is 40 and 56 MiB within the same 96 MiB store. Custom capacities and tier admission stay independent. |
+
+### Ladder submission and pass checks
+
+The pool reserves 96 MiB across vertex and index storage. Exhaustion preserves
+the ordered immediate fallback. Matching staged records and commands can
+reuse their existing uploads.
+
+### Offline ladder comparison
+
+Use `python3 -B tools/perf/report_perf_levers.py --ladder RUNS` to compare
+matched captures containing the full set of ladder arms. Query the mirrored
+arm order with `--ladder-order`.
+
 ## Artifact v3
 
 V3 keeps the existing v2 report fields, including `avg` and `avg_ms`. In v3 their

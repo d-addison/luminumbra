@@ -29,6 +29,7 @@
 #include "luminumbra_client/rendering/GpuFrameArena.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
+#include "luminumbra_client/rendering/PerfLeverEnvironment.h"
 #include "luminumbra_client/rendering/ProgramBinaryCache.h"
 #include "luminumbra_client/rendering/RenderGraph.h"
 #include "luminumbra_client/rendering/Shader.h"
@@ -8298,16 +8299,16 @@ void ExpectTilePoolPlanes(const std::vector<float>& pixels) {
     }
 }
 
-void ExpectPersistentlyMappedRecordBindings() {
+void ExpectFarGeometryStorage(bool mapped_geometry) {
     for (const GLuint binding : {5u, 6u}) {
         GLint buffer = 0, mapped = 0, flags = 0;
         glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
         ASSERT_GT(buffer, 0);
         glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_MAPPED, &mapped);
-        glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_ACCESS_FLAGS, &flags);
-        EXPECT_EQ(mapped, GL_TRUE);
+        glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_STORAGE_FLAGS, &flags);
+        EXPECT_EQ(mapped, mapped_geometry ? GL_TRUE : GL_FALSE);
         constexpr GLint required = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-        EXPECT_EQ(flags & required, required);
+        EXPECT_EQ(flags & required, mapped_geometry ? required : 0);
     }
 }
 
@@ -8335,6 +8336,41 @@ void ExpectRestoredRecordRange(GLint record_buffer, GLint64 start) {
     EXPECT_EQ(restored_size, static_cast<GLint64>(sizeof(FarDrawRecord)));
 }
 } // namespace
+
+TEST(RenderSmokeTest, FarIndexCapacityGrowsWithinOriginalStore) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    for (const bool split : {false, true}) {
+        const auto switches = PerfLeverSwitches::Parse(split ? "" : "far_pool_split");
+        ASSERT_TRUE(switches.Error().empty());
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+        FarVolumeGlDriver driver;
+        const auto mesh = TilePoolMeshes().front();
+        auto owner = UploadFarVolumeGpu(mesh, driver);
+        auto* tile = dynamic_cast<FarVolumeGlAllocation*>(owner.get());
+        ASSERT_TRUE(tile && tile->pooled());
+        ASSERT_TRUE(driver.BeginFarDrawRecords());
+        std::uint32_t index = 0;
+        ASSERT_TRUE(driver.AppendFarDrawRecord(tile->pool_slot(), {}, tile->index_count(), index));
+        ASSERT_TRUE(driver.UploadFarDrawRecords());
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        ASSERT_TRUE(driver.BindFarDrawRecordPass());
+        GLint total = 0;
+        for (GLuint binding : {5u, 6u}) {
+            GLint buffer = 0, bytes = 0;
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
+            glGetNamedBufferParameteriv(static_cast<GLuint>(buffer), GL_BUFFER_SIZE, &bytes);
+            total += bytes;
+            if (binding == 6) {
+                EXPECT_EQ(bytes, (split ? 56 : 32) * 1024 * 1024);
+            }
+        }
+        EXPECT_LE(total, 96 * 1024 * 1024);
+        driver.UnbindLiveOwnership();
+        EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    }
+}
 
 TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     HiddenGlContext context;
@@ -8385,7 +8421,7 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     EXPECT_EQ(integer_attribute, GL_TRUE);
     EXPECT_EQ(divisor, 1);
     ExpectFarDrawRecordStorage(record_buffer, instance_buffer);
-    ASSERT_NO_FATAL_FAILURE(ExpectPersistentlyMappedRecordBindings());
+    ASSERT_NO_FATAL_FAILURE(ExpectFarGeometryStorage(false));
     std::array<FarDrawRecord, kFarDrawRecordCapacity> before{}, after{};
     std::array<std::array<std::uint32_t, 5>, kFarDrawRecordCapacity> commands_before{},
         commands_after{};
@@ -8486,6 +8522,111 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     EXPECT_FALSE(driver.DrawOwnedFarDrawRecords());
     EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(first_slot, first_tile->index_count(), 0));
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+struct FarUploadProbe {
+    inline static PFNGLNAMEDBUFFERSUBDATAPROC original = nullptr;
+    inline static int records = 0, commands = 0;
+    static void APIENTRY Upload(GLuint id, GLintptr offset, GLsizeiptr bytes, const void* data) {
+        if (bytes == static_cast<GLsizeiptr>(2 * sizeof(FarDrawRecord)))
+            ++records;
+        if (bytes == 2 * 20)
+            ++commands;
+        original(id, offset, bytes, data);
+    }
+    FarUploadProbe() {
+        original = glNamedBufferSubData;
+        records = commands = 0;
+        glNamedBufferSubData = Upload;
+    }
+    ~FarUploadProbe() {
+        glNamedBufferSubData = original;
+    }
+};
+
+TEST(RenderSmokeTest, FarDrawRecordsReuseOnlyMatchingOrderedPayloads) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    const auto meshes = TilePoolMeshes();
+    const auto a = UploadFarVolumeGpu(meshes[0], driver);
+    const auto b = UploadFarVolumeGpu(meshes[1], driver);
+    ASSERT_TRUE(a && b);
+    FarUploadProbe probe;
+    const auto stage = [&](bool reverse, float camera) {
+        ASSERT_TRUE(driver.BeginFarDrawRecords());
+        for (const auto* item : {reverse ? b.get() : a.get(), reverse ? a.get() : b.get()}) {
+            const auto& tile = dynamic_cast<const FarVolumeGlAllocation&>(*item);
+            FarDrawRecordValues values;
+            values.relative_origin[0] = camera;
+            std::uint32_t index = 0;
+            ASSERT_TRUE(
+                driver.AppendFarDrawRecord(tile.pool_slot(), values, tile.index_count(), index));
+        }
+    };
+    stage(false, 0);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    stage(false, 0);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    EXPECT_EQ(probe.records, 1);
+    EXPECT_EQ(probe.commands, 1);
+    stage(false, 1);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    EXPECT_EQ(probe.records, 2);
+    EXPECT_EQ(probe.commands, 1);
+    stage(true, 1);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    EXPECT_EQ(probe.records, 3);
+    EXPECT_EQ(probe.commands, 2);
+    // An abandoned staging attempt cannot masquerade as a successful upload.
+    stage(false, 1);
+    stage(false, 1);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    EXPECT_EQ(probe.commands, 3);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    ASSERT_TRUE(driver.BindFarDrawRecordPass());
+    GLint buffer = 0;
+    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &buffer);
+    std::array<std::array<std::uint32_t, 5>, 2> commands{};
+    glGetNamedBufferSubData(static_cast<GLuint>(buffer), 0, sizeof(commands), commands.data());
+    driver.UnbindLiveOwnership();
+    std::uint32_t index = 0;
+    for (const auto* item : {a.get(), b.get()}) {
+        const auto& tile = dynamic_cast<const FarVolumeGlAllocation&>(*item);
+        ExpectStagedIndirectCommand(commands[index], tile.pool_slot(), tile.index_count(), index);
+        ++index;
+    }
+}
+
+TEST(RenderSmokeTest, FarGeometryAndUploadOffSwitchesRestoreCoherentWritesAndRestaging) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto switches = PerfLeverSwitches::Parse("far_unmapped_geometry,far_command_reuse");
+    ASSERT_TRUE(switches.Error().empty());
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    const auto meshes = TilePoolMeshes();
+    const auto a = UploadFarVolumeGpu(meshes[0], driver);
+    const auto b = UploadFarVolumeGpu(meshes[1], driver);
+    ASSERT_TRUE(a && b);
+    FarUploadProbe probe;
+    for (int frame = 0; frame < 2; ++frame) {
+        ASSERT_TRUE(driver.BeginFarDrawRecords());
+        for (const auto* item : {a.get(), b.get()}) {
+            const auto& tile = dynamic_cast<const FarVolumeGlAllocation&>(*item);
+            std::uint32_t index = 0;
+            ASSERT_TRUE(
+                driver.AppendFarDrawRecord(tile.pool_slot(), {}, tile.index_count(), index));
+        }
+        ASSERT_TRUE(driver.UploadFarDrawRecords());
+    }
+    EXPECT_EQ(probe.records, 2);
+    EXPECT_EQ(probe.commands, 2);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    ASSERT_TRUE(driver.BindFarDrawRecordPass());
+    ASSERT_NO_FATAL_FAILURE(ExpectFarGeometryStorage(true));
+    driver.UnbindLiveOwnership();
 }
 
 TEST(RenderSmokeTest, FarDrawRecordMissingBaseInstanceLeavesPooledFallbackUsable) {
