@@ -694,14 +694,20 @@ unused, descriptive slug such as `audio-header-rename` and keep it across merges
 from devel. Use 1–64 lowercase ASCII letters, digits and single hyphens. Start
 with a letter, end with a letter or digit and omit PR numbers. If another
 change has a similar name, add a distinctive suffix. Update only your own file.
-Keep it in the merge so the devel push can find the same review.
 
-Local diff checks and CI read every `*.json` directly in that directory and,
+Local diff checks and CI validate every `*.json` directly in that directory and,
 during the transition, the legacy `tools/ci/strict_ratchet_deferral.json` if
-present. Existing PRs can keep their legacy file. A malformed record fails
-the check with exit 2 and its filename, even if a different record matches.
-Only oversized diffs can use a deferral. To test one file in isolation, pass
-`--deferral-override PATH` with its checkout-relative path.
+present. A malformed record fails the check with exit 2 and its filename,
+even if the record is unchanged or a different record matches.
+
+Both schemas and the legacy file apply only when the oversized diff under
+review adds or modifies the record. Local runs include staged, unstaged and
+untracked changes. CI uses only committed changes. Keep your record in the
+merge so the devel push sees it in the diff against the previous devel tip.
+Once landed, unchanged records are inert and may be pruned at any time.
+The log counts ignored records and names them when there are five or fewer.
+To test one file in isolation, pass `--deferral-override PATH` with its
+checkout-relative path. The same diff rule applies.
 
 **Schema 2** records the compiler-unit pairs checked locally. Run the full diff
 with both compile databases, setting `--max-pairs` to at least the **total**
@@ -723,8 +729,9 @@ Commit the generated file for review. Its only keys are `schema`, `reviewed`
 and `reason`. The `reviewed` array contains sorted, unique fingerprint lines,
 each with `gcc` or `clang`, one space and a repository-relative POSIX path.
 
-For an oversized diff without an exact schema 1 match, CI combines all schema 2
-lists. Each compiler and path pair counts once, even if several records cover it.
+For an oversized diff without an exact schema 1 match, CI combines the schema 2
+lists added or modified in that diff. Each compiler and path pair counts once,
+even if several records cover it.
 CI skips reviewed pairs still selected and logs the count outside the selection.
 If the reviews cover everything, CI analyzes zero pairs. Up to 40 remaining
 pairs are checked within the same time budget. If four pairs join 78 reviewed
@@ -743,9 +750,7 @@ precedence over schema 2 so the entire original bounded sample must pass.
 ```
 
 The step summary identifies the matching schema. The log names the accepted
-record or records and their reasons. After the devel push passes, remove
-obsolete records in a follow-up change. Schema 2 reviews keep applying to
-the same compiler and path on future oversized diffs while the file remains.
+records and their reasons.
 
 ### Running the ratchet locally
 

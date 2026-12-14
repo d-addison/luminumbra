@@ -32,12 +32,14 @@ it documents. Above --max-pairs, the ratchet samples up to --max-pairs in path
 then compiler order, sized to the time left after selection. A clean sample
 still exits 4 (deferred) without an applicable override.
 
-Commit one tools/ci/strict_ratchet_deferrals/<slug>.json per review. An exact
-schema 1 SHA-256 fingerprint accepts a deferral after the full bounded sample
-passes. Otherwise, for oversized selections the ratchet skips the union of
-schema 2 reviewed "compiler path" pairs, ignores entries outside the selection
-and applies the same limit and time budget to the remaining pairs. Violations
-in analyzed pairs still fail. The legacy single file is also read.
+Commit one tools/ci/strict_ratchet_deferrals/<slug>.json per review. The ratchet
+validates all records, including the legacy single file, but only uses those
+added or modified in the selected diff. An exact schema 1 SHA-256 fingerprint
+accepts a deferral after the full bounded sample passes. Otherwise, for
+oversized selections the ratchet skips the union of schema 2 reviewed
+"compiler path" pairs, ignores entries outside the selection and applies
+the same limit and time budget to the remaining pairs. Violations in
+analyzed pairs still fail.
 Use --write-reviewed-override PATH --reason TEXT with --max-pairs covering
 the full diff or with --all to write schema 2 only after a clean full run.
 
@@ -466,7 +468,16 @@ def promotion_base(root: Path, *, head="HEAD", event=None, base=None, branch=Non
         return None
 
 
-def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> list[tuple[str, dict]]:
+def diff_paths(args, root: Path) -> set[Path]:
+    """Use one diff for review eligibility and compiler-unit selection."""
+    if args.all or args.tu:
+        return set()
+    worktree = not args.committed_only
+    return CT.changed_paths(root, args.base_ref, worktree, worktree)
+
+
+def select_units(args, root: Path, budget, databases: dict[str, list[dict]],
+                 paths: set[Path]) -> list[tuple[str, dict]]:
     """Return the (compiler, entry) pairs to analyze, ordered by compiler then path."""
     scoped = {label: sorted((e for e in entries if in_scope(e["file"].relative_to(root).as_posix())),
                             key=lambda e: e["file"].as_posix())
@@ -481,10 +492,7 @@ def select_units(args, root: Path, budget, databases: dict[str, list[dict]]) -> 
         if unknown:
             raise RatchetError("not a client translation unit in the compile database: " + ", ".join(unknown))
     else:
-        # Local runs see the working tree too, so the documented command checks an
-        # edit before it is committed; CI passes --committed-only.
-        worktree = not args.committed_only
-        changed = {p for p in CT.changed_paths(root, args.base_ref, worktree, worktree)
+        changed = {p for p in paths
                    if p.suffix.lower() in CT.SOURCE_SUFFIXES | CT.HEADER_SUFFIXES or template_key(p)}
         templates = {p for p in changed if template_key(p) and CT.first_party(p.relative_to(root))}
         changed -= templates
@@ -541,12 +549,8 @@ def validate_record_path(directory: Path, path: Path) -> None:
                            "letters, digits and single hyphens, starting with a letter and no PR numbers")
 
 
-def load_override(root: Path, relative: str) -> dict:
+def parse_override(relative: str, content: bytes) -> dict:
     """Validate a whole record, including fields irrelevant to the current selection."""
-    path = root / relative
-    if path.is_symlink() or not path.is_file():
-        raise RatchetError(f"invalid deferral override {relative}: expected a regular file")
-
     def unique_fields(items):
         fields = dict(items)
         if len(fields) != len(items):
@@ -554,8 +558,8 @@ def load_override(root: Path, relative: str) -> dict:
         return fields
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
-    except (OSError, ValueError, RecursionError) as error:
+        data = json.loads(content.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as error:
         raise RatchetError(f"invalid deferral override {relative} (no schema matched): {error}") from error
     if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] not in (1, 2):
         raise RatchetError(f"invalid deferral override {relative}: expected schema 1 or 2")
@@ -576,27 +580,65 @@ def load_override(root: Path, relative: str) -> dict:
     return data
 
 
-def load_overrides(root: Path, relative: str) -> dict[str, dict]:
-    """Read every record before matching so a good review cannot mask a bad one."""
+def committed_override(root: Path, name: str) -> dict | None:
+    """Read the review at the diff tip, returning None for a deletion."""
+    entry = subprocess.check_output(["git", "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", name], cwd=root)
+    if not entry:
+        return None
+    if not entry.startswith((b"100644 blob ", b"100755 blob ")):
+        raise RatchetError(f"invalid deferral override {name}: expected a committed regular file")
+    content = subprocess.check_output(["git", "cat-file", "blob", f"HEAD:{name}"], cwd=root)
+    return parse_override(name, content)
+
+
+def load_overrides(root: Path, relative: str, changed: set[Path], budget: Budget,
+                   *, committed_only: bool) -> dict[str, dict]:
+    """Validate every record, keeping only reviews added or modified in this diff."""
     path = root / relative
     default = path == root / DEFERRAL_DIR
-    paths = []
+    on_disk = set()
     if path.is_symlink():
         raise RatchetError(f"invalid deferral override {relative}: unexpected symlink")
     if path.is_dir():
-        for record in sorted(path.iterdir()):
-            if record.name.endswith(".json"):
-                validate_record_path(path, record)
-                paths.append(record)
+        on_disk.update(record for record in path.iterdir() if record.name.endswith(".json"))
     elif path.exists():
-        if path.is_relative_to(root / DEFERRAL_DIR):
-            validate_record_path(root / DEFERRAL_DIR, path)
-        paths.append(path)
+        on_disk.add(path)
     legacy = root / DEFERRAL_OVERRIDE
     if default and (legacy.exists() or legacy.is_symlink()):
-        paths.append(legacy)
-    names = (record.relative_to(root).as_posix() for record in paths)
-    return {name: load_override(root, name) for name in names}
+        on_disk.add(legacy)
+
+    # A committed review can also have been removed locally.
+    paths = on_disk.copy()
+    if committed_only:
+        paths.update(p for p in changed if p == path or (default and p == legacy)
+                     or (p.parent == path and p.name.endswith(".json")))
+    active = {}
+    inert = []
+    for record in sorted(paths, key=lambda p: (p == legacy, p)):
+        name = record.relative_to(root).as_posix()
+        data = None
+        if record in on_disk:
+            if record.is_symlink() or not record.is_file():
+                raise RatchetError(f"invalid deferral override {name}: expected a regular file")
+            data = parse_override(name, record.read_bytes())
+        if committed_only and record in changed:
+            # Never credit a local edit or a recreated copy of a pruned review.
+            data = committed_override(root, name)
+            if data is None and record not in on_disk:
+                continue
+        if record.parent == path:
+            validate_record_path(path, record)
+        elif record.is_relative_to(root / DEFERRAL_DIR):
+            validate_record_path(root / DEFERRAL_DIR, record)
+        if record in changed and data is not None:
+            active[name] = data
+        else:
+            inert.append(name)
+    if inert:
+        names = ": " + ", ".join(inert) if len(inert) <= 5 else ""
+        noun = "record" if len(inert) == 1 else "records"
+        budget.log(f"ignored {len(inert)} inert deferral {noun} outside the diff{names}")
+    return active
 
 
 def matching_override(records: dict[str, dict], fingerprint: str, selected: set[str]) -> dict | None:
@@ -650,9 +692,6 @@ def run(args, root: Path) -> int:
             summary.update(status="passed", promotion=PROMOTION_MESSAGE, analyzed=0, devel=promotion)
             print(f"strict ratchet: {PROMOTION_MESSAGE} ({promotion})")
             return 0
-        # Validate even a small diff so a broken record cannot land unnoticed.
-        # Only oversized diffs may use the reviews to defer work.
-        records = load_overrides(root, args.deferral_override) if ordinary_diff else {}
         baseline_path = args.baseline
         if args.seed:
             if (root / baseline_path).exists():
@@ -677,7 +716,12 @@ def run(args, root: Path) -> int:
                     raise RatchetError(f"empty {label} compile database")
         if not databases:
             raise RatchetError("pass --gcc-build-dir and/or --clang-build-dir")
-        units = select_units(args, root, budget, databases)
+        changed = diff_paths(args, root)
+        # Validate even a small diff so a broken record cannot land unnoticed.
+        records = {}
+        if ordinary_diff:
+            records = load_overrides(root, args.deferral_override, changed, budget, committed_only=args.committed_only)
+        units = select_units(args, root, budget, databases, changed)
         budget.log(f"{len(units)} compiler-unit pairs: "
                    + ", ".join(f"{label} {sum(1 for l, _ in units if l == label)}" for label in databases))
         selected = len(units)

@@ -570,7 +570,7 @@ class RunTests(unittest.TestCase):
                 if not any(entry["file"] == path for entry in self.entries[label]):
                     self.entries[label].append({"file": path, "directory": self.root / "build/seed",
                                                 "arguments": [compiler, str(path)]})
-        self.changed = {self.header}
+        self.changed.add(self.header)
         return self.real_selection(consumers)
 
     def slow_header_run(self, scan_seconds, *extra, job_left=600):
@@ -776,6 +776,7 @@ class RunTests(unittest.TestCase):
         path = self.root / sr.DEFERRAL_OVERRIDE
         path.write_text(json.dumps({"schema": 1, "selection": "0" * 64, "reason": "reviewed", **fields}),
                         encoding="utf-8")
+        self.changed.add(path)
 
     def fingerprint(self):
         err = self.run_with(self.oversized())[2]
@@ -785,6 +786,7 @@ class RunTests(unittest.TestCase):
         path = self.root / DEFERRALS / name
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(data), encoding="utf-8")
+        self.changed.add(path)
         return path
 
     def deferral_branches(self, legacy):
@@ -825,6 +827,116 @@ class RunTests(unittest.TestCase):
                 self.assertIn(f"{DEFERRALS}/{topic}.json", err)
                 self.assertIn(f"reviewed {topic}", err)
                 self.assertEqual(len(self.compiled), 1)
+
+    def test_landed_review_cannot_hide_a_later_regression(self):
+        self.write_baseline(Counter())
+        self.record("landed.json", {"schema": 2, "reviewed": [f"clang {TU}", f"gcc {TU}"], "reason": "old run"})
+        git = self.initial_history()
+        self.tu.write_text("// changed again\n", encoding="utf-8")
+        self.other.write_text("// reviewed this time\n", encoding="utf-8")
+        self.record("render.json", {"schema": 2, "reviewed": [f"clang {OTHER}", f"gcc {OTHER}"], "reason": "new run"})
+        git("add", TU, OTHER, DEFERRALS)
+        git("commit", "--quiet", "-m", "change both units and review rendering")
+        self.violation()
+        with mock.patch.object(sr.CT, "changed_paths", REAL_CHANGED_PATHS):
+            code, _, err = self.main("--committed-only", "--base-ref", "HEAD^", "--target", "HEAD^",
+                                     "--max-pairs", "2", tu=None)
+        self.assertEqual(code, sr.EXIT_VIOLATION, err)
+        self.assertCountEqual(self.compiled, [f"clang++:{TU}", f"g++:{TU}"])
+        self.assertIn(f"new diagnostic: {TU} [gcc]", err)
+        self.assertIn("2 reviewed, 2 unreviewed", err)
+        self.assertIn("ignored 1 inert", err)
+        self.assertIn(f"{DEFERRALS}/landed.json", err)
+
+    def test_devel_push_accepts_review_added_since_previous_tip(self):
+        self.write_baseline(Counter())
+        git = self.initial_history()
+        self.tu.write_text("// reviewed\n", encoding="utf-8")
+        self.record("audio.json", {"schema": 2, "reviewed": [f"clang {TU}", f"gcc {TU}"], "reason": "audio run"})
+        git("add", TU, DEFERRALS)
+        git("commit", "--quiet", "-m", "land audio review")
+        with mock.patch.object(sr.CT, "changed_paths", REAL_CHANGED_PATHS), \
+                mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/devel"}):
+            code, _, err = self.main("--committed-only", "--base-ref", "HEAD^", "--target", "HEAD^",
+                                     "--max-pairs", "1", tu=None)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.compiled, [])
+        self.assertIn("accepted reviewed override: 2 reviewed, 0 analyzed", err)
+        self.assertIn(f"{DEFERRALS}/audio.json", err)
+
+    def test_landed_exact_match_and_legacy_review_are_both_inert(self):
+        self.write_baseline(Counter())
+        digest = hashlib.sha256(f"clang {TU}\ngcc {TU}".encode()).hexdigest()
+        self.record("exact.json", {"schema": 1, "selection": digest, "reason": "old exact review"})
+        self.write_reviewed([f"gcc {TU}"])
+        git = self.initial_history()
+        self.tu.write_text("// same selection, new change\n", encoding="utf-8")
+        git("commit", "--quiet", "-am", "edit audio")
+        with mock.patch.object(sr.CT, "changed_paths", REAL_CHANGED_PATHS):
+            code, _, err = self.main("--committed-only", "--base-ref", "HEAD^", "--max-pairs", "1", tu=None)
+        self.assertEqual(code, sr.EXIT_DEFERRED, err)
+        self.assertIn("ignored 2 inert", err)
+        self.assertIn(f"{DEFERRALS}/exact.json", err)
+        self.assertIn(LEGACY, err)
+
+    def test_modified_legacy_and_new_record_follow_local_and_committed_selection(self):
+        self.write_baseline(Counter())
+        self.write_reviewed([f"clang {TU}"])
+        git = self.initial_history()
+        self.tu.write_text("// changed\n", encoding="utf-8")
+        git("commit", "--quiet", "-am", "edit audio")
+        self.write_reviewed([f"gcc {TU}"])
+        self.record("audio.json", {"schema": 2, "reviewed": [f"clang {TU}"], "reason": "clang run"})
+        args = ("--base-ref", "HEAD^", "--max-pairs", "1")
+        with mock.patch.object(sr.CT, "changed_paths", REAL_CHANGED_PATHS):
+            for state in ("unstaged and untracked", "staged"):
+                with self.subTest(state=state):
+                    if state == "staged":
+                        git("add", LEGACY, DEFERRALS)
+                    code, _, err = self.main(*args, "--committed-only", tu=None)
+                    self.assertEqual(code, sr.EXIT_DEFERRED, err)
+                    code, _, err = self.main(*args, tu=None)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("2 reviewed, 0 analyzed", err)
+            git("commit", "--quiet", "-m", "update reviews")
+            code, _, err = self.main("--base-ref", "HEAD~2", "--max-pairs", "1", "--committed-only", tu=None)
+            self.assertEqual(code, 0, err)
+            self.assertIn("2 reviewed, 0 analyzed", err)
+
+    def test_many_inert_reviews_log_only_the_count_even_on_a_small_diff(self):
+        self.write_baseline(Counter())
+        for index in range(10):
+            self.record(f"landed-{index}.json", {"schema": 2, "reviewed": [f"gcc {TU}"], "reason": "old run"})
+        self.changed = {self.tu}
+        code, _, err = self.main(tu=None)
+        self.assertEqual(code, 0, err)
+        self.assertIn("ignored 10 inert", err)
+        self.assertNotIn("landed-", err)
+
+    def test_committed_only_ignores_local_copies_of_pruned_and_edited_reviews(self):
+        self.write_baseline(Counter())
+        self.write_reviewed([f"clang {TU}"])
+        git = self.initial_history()
+        (self.root / LEGACY).unlink()
+        self.tu.write_text("// changed\n", encoding="utf-8")
+        self.record("audio.json", {"schema": 2, "reviewed": [f"gcc {TU}"], "reason": "gcc run"})
+        git("add", TU, LEGACY, DEFERRALS)
+        git("commit", "--quiet", "-m", "prune old review and check gcc")
+        # Both paths are in the committed diff, but neither local copy should cover Clang.
+        self.write_reviewed([f"clang {TU}"])
+        local = self.record("audio.json", {"schema": 2, "reviewed": [f"clang {TU}", f"gcc {TU}"],
+                                           "reason": "local run"})
+        with mock.patch.object(sr.CT, "changed_paths", REAL_CHANGED_PATHS):
+            for state in ("edited", "removed"):
+                with self.subTest(state=state):
+                    if state == "removed":
+                        local.unlink()
+                    self.compiled.clear()
+                    code, _, err = self.main("--committed-only", "--base-ref", "HEAD^", "--max-pairs", "1", tu=None)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(self.compiled, [f"clang++:{TU}"], err)
+                    self.assertIn("gcc run", err)
+                    self.assertNotIn("local run", err)
 
     def test_schema_2_union_deduplicates_and_only_credits_applicable_records(self):
         self.write_baseline(Counter())
@@ -874,6 +986,7 @@ class RunTests(unittest.TestCase):
         digest = hashlib.sha256(f"clang {TU}\ngcc {TU}".encode()).hexdigest()
         self.record("exact.json", {"schema": 1, "selection": digest, "reason": "reviewed"})
         path = self.record("later.json", {})
+        self.changed.remove(path)  # Even an unchanged record on the base must validate.
         for content in ("{", '{"schema": 1, "selection": "short", "reason": "reviewed"}',
                         '{"schema": 2, "reviewed": ["gcc .."], "reason": "reviewed"}'):
             with self.subTest(content=content):
@@ -928,6 +1041,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.compiled), 2)
         self.compiled.clear()
+        self.changed.add(self.root / relative)
         code, _, err = self.main("--max-pairs", "1", tu=None)
         self.assertEqual(code, 0, err)
         self.assertEqual(self.compiled, [])
@@ -967,6 +1081,7 @@ class RunTests(unittest.TestCase):
     def write_reviewed(self, reviewed, **fields):
         data = {"schema": 2, "reviewed": reviewed, "reason": "checked locally", **fields}
         (self.root / sr.DEFERRAL_OVERRIDE).write_text(json.dumps(data), encoding="utf-8")
+        self.changed.add(self.root / sr.DEFERRAL_OVERRIDE)
 
     def oversized_pairs(self):
         """The header consumers built by oversized(), excluding the unrelated Draw.cpp."""
@@ -1369,7 +1484,8 @@ class WorkingTreeSelectionTests(unittest.TestCase):
         with mock.patch.object(sr.CT, "dependencies", side_effect=lambda e: {e["file"], self.root / HEADER}), \
                 mock.patch.object(sr.CT, "configured_header_inputs", return_value=({}, True)), \
                 contextlib.redirect_stderr(io.StringIO()):
-            units = sr.select_units(args, self.root, budget, {"gcc": [self.entry]})
+            paths = sr.diff_paths(args, self.root)
+            units = sr.select_units(args, self.root, budget, {"gcc": [self.entry]}, paths)
         return [(label, entry["file"].relative_to(self.root).as_posix()) for label, entry in units]
 
     def test_an_unstaged_header_edit_is_analyzed_locally(self):
