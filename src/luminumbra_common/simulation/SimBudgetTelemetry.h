@@ -167,13 +167,18 @@ public:
         if (samples.empty())
             return result;
         std::sort(durations.begin(), durations.end());
-        // tools/perf/perf.py: linear interpolation at (n - 1) * fraction.
+        // tools/perf/perf.py: linear interpolation at (n - 1) * fraction. The form
+        // lower + (upper - lower) * weight is exact for equal neighbours, and the clamp keeps
+        // every percentile inside its neighbours, so p50 <= p95 <= p99 <= maximum always holds
+        // (lower * (1 - weight) + upper * weight can round one ulp above an equal pair).
         const auto percentile = [&durations](double fraction) {
             const double position = static_cast<double>(durations.size() - 1) * fraction;
             const auto lower = static_cast<std::size_t>(std::floor(position));
             const auto upper = static_cast<std::size_t>(std::ceil(position));
             const double weight = position - static_cast<double>(lower);
-            return durations[lower] * (1.0 - weight) + durations[upper] * weight;
+            const double low = durations[lower];
+            const double high = durations[upper];
+            return std::clamp(low + (high - low) * weight, low, high);
         };
         result.p50_ms = percentile(0.50);
         result.p95_ms = percentile(0.95);
