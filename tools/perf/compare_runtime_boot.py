@@ -9,8 +9,11 @@ from pathlib import Path
 import stat
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gl_renderer import require_hardware_gl_renderer
 
-CAPTURE_SCHEMA = "luminumbra.runtime_boot.v2"
+
+CAPTURE_SCHEMA = "luminumbra.runtime_boot.v3"
 COMPARISON_SCHEMA = "luminumbra.runtime_boot_comparison.v1"
 CACHE_FIELDS = (
     "state", "reason", "formats", "hits", "misses", "rejects", "stores",
@@ -48,8 +51,11 @@ def load_capture(directory):
     schema = capture.get("schema")
     if schema == "luminumbra.runtime_boot.v1":
         raise ValueError("schema v1 predates shader cache recording")
+    if schema == "luminumbra.runtime_boot.v2":
+        raise ValueError("schema v2 predates gl_renderer recording")
     if schema != CAPTURE_SCHEMA:
         raise ValueError(f"schema must be {CAPTURE_SCHEMA}")
+    renderer = require_hardware_gl_renderer(capture)
     cache = capture.get("shader_cache")
     if not isinstance(cache, dict):
         raise ValueError("missing or malformed shader_cache object")
@@ -74,6 +80,7 @@ def load_capture(directory):
                 or not math.isfinite(value)):
             raise ValueError(f"frame_time_ms.{field} must be a finite non-negative number")
     return {
+        "gl_renderer": renderer,
         "shader_cache": {field: cache[field] for field in CACHE_FIELDS},
         "frame_time_ms": {field: timings[field] for field in PERCENTILES},
     }

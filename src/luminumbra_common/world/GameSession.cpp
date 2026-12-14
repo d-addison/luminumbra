@@ -17,6 +17,7 @@
 #include "MarchingCubes.h"
 #include "SurfaceWorkBudget.h"
 #include "TerrainCollision.h"
+#include "TerrainSpawn.h"
 #include "entt/entity/fwd.hpp"
 #include "entt/entt.hpp"
 #include "luminumbra/core/Types.h"
@@ -251,12 +252,14 @@ fs::path PresetPathFor(const std::string& root_path, const std::string& world_ty
 }
 
 // Clamp generation params to sane invariants BEFORE building the world system. The preset loader
-// only type-checks; a customized (or hand-edited) preset can still carry octaves=0, negative
-// amplitude, persistence outside (0,1], etc., which are degenerate/UB in the noise backend. This
-// runs on both the create and load paths so headless/server generation is protected too.
+// validates current worlds. Keep legacy save clamping intact since a customized (or hand-edited)
+// preset can still carry octaves=0, negative amplitude, persistence outside (0,1], etc., which are
+// degenerate/UB in the noise backend. This runs on both the create and load paths so
+// headless/server generation is protected too.
 void ClampTerrainParams(TerrainGenParams& p) {
     p.octaves = std::clamp(p.octaves, 1, 12);
-    p.persistence = std::clamp(p.persistence, 0.05f, 1.0f);
+    if (p.surface_sampling_revision < Luminumbra::Systems::kClimateTerrainRevision)
+        p.persistence = std::clamp(p.persistence, 0.05f, 1.0f);
     p.lacunarity = std::max(p.lacunarity, 1.0f);
     p.base_frequency = std::max(p.base_frequency, 1e-5f);
     p.base_amplitude = std::max(p.base_amplitude, 0.0f);
@@ -500,8 +503,7 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         stable = (count == last_count) ? stable + 1 : 0;
         last_count = count;
     }
-    // Wet/dry seams can perpetually wake neighbours. Keep the original bounded
-    // transient budget unless the complete boot state admits an exact continuation.
+    // Wet/dry seams can perpetually wake neighbours. Bound fresh boot work.
     // Loaded/continued water must not advance.
     int settle_iters = 0;
     if (!continuation && !water_loaded_from_save) {
@@ -530,17 +532,23 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
             if (uninited_now == 0)
                 break;
         }
-        // 2b: at most 240 full-set passes. Once all water and streaming state is
-        // fixed, continue non-timing observations exactly for the omitted suffix.
-        // The synchronous loop keeps anchors, registry and configuration unchanged.
+        // 2b: perpetual springs keep adding water after the generated basins have
+        // been seeded. Give them the full 120-pass sleep window plus 96 passes for
+        // spreading and seams. Keep the longer budget for other water schedules.
         constexpr int kPostInitSettleTicks = 240;
-        for (int i = 0; i < kPostInitSettleTicks; ++i) {
+        constexpr int kRiverPostInitSettleTicks = 216;
+        const bool river_boot = !regional_boot && uninited_now == 0 && m_waterSystem &&
+                                m_waterSystem->HasPerpetualBootRiver(m_registry);
+        const int post_init_ticks = river_boot ? kRiverPostInitSettleTicks : kPostInitSettleTicks;
+        // Exact sleeping continuation can only reproduce the remaining suffix
+        // of the selected budget. Live flow always executes the entire budget.
+        for (int i = 0; i < post_init_ticks; ++i) {
             ++settle_iters;
             if (stop.stop_requested())
                 return false;
             stream_once();
             settle_water();
-            const auto skipped = static_cast<std::uint64_t>(kPostInitSettleTicks - i - 1);
+            const auto skipped = static_cast<std::uint64_t>(post_init_ticks - i - 1);
             if (ws->TryCompleteBootWaterSettle(m_registry, settle_anchors, phys, skipped))
                 break;
         }
@@ -3462,6 +3470,18 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
 
     if (stop.stop_requested())
         return prepared;
+    // Locate dry ground before creating files or displacing the active session.
+    auto params = preset.params;
+    ClampTerrainParams(params);
+    Systems::SHIELD_WorldSystem sampler(
+        nullptr, nullptr, params, static_cast<int>(metadata.resolvedSeed));
+    const auto ground = World::TerrainSpawn(sampler);
+    if (params.surface_sampling_revision >= Systems::kClimateTerrainRevision &&
+        !World::ViableSpawn(sampler, ground.x, ground.z)) {
+        prepared->error = "No dry walkable spawn within 1024 metres.";
+        return prepared;
+    }
+    metadata.spawnPoint = Vec3(ground.x, ground.y + kSpawnEyeHeight, ground.z);
     prepared->metadata = std::move(metadata);
     prepared->preset = std::move(preset);
     prepared->preset_json = std::move(saved_preset_json);
@@ -3584,13 +3604,7 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // sim.aether_state opted in (explicit OFF -> null -> byte-identical).
     InitializeEnergyFieldState();
 
-    // Calculate appropriate spawn point based on actual terrain height
-    const float spawn_x = 8.0f;
-    const float spawn_z = 8.0f;
-    float terrain_height = m_worldSystem->GetTerrainHeightAt(spawn_x, spawn_z);
-    LUMINUMBRA_CORE_INFO("Initial terrain height sampled at spawn: {}.", terrain_height);
-
-    m_metadata.spawnPoint = Vec3(spawn_x, terrain_height + kSpawnEyeHeight, spawn_z);
+    const float terrain_height = m_metadata.spawnPoint.y - kSpawnEyeHeight;
     m_ambientFieldAnchor = m_metadata.spawnPoint;
     if (m_activeRegionsEnabled)
         m_activeRegionLedger.try_set_local_anchor(m_metadata.spawnPoint);

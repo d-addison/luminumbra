@@ -878,6 +878,7 @@ jobs:
           path: build/fast-gcc/shader-scene-capture
           if-no-files-found: error
       - name: Replay selected compiles and both tidy configurations
+        id: fast-checks
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
@@ -891,13 +892,14 @@ jobs:
             --build-dir build/fast-gcc --clang-build-dir build/fast-clang \
             --jobs 2 --summary-file "$GITHUB_STEP_SUMMARY" \
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" \
-            --evidence-file build/fast-checks-evidence.json "${full[@]}"
+            --scan-file "$RUNNER_TEMP/fast-scans.json" --output "$GITHUB_OUTPUT" \
+            --evidence-file "$RUNNER_TEMP/fast-checks-evidence.json" "${full[@]}"
       - name: Upload fast selection and replay evidence
         if: always() && steps.route.outputs.native != 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fast-checks-evidence
-          path: build/fast-checks-evidence.json
+          path: ${{ runner.temp }}/fast-checks-evidence.json
           if-no-files-found: error
       - name: Report runner-local compiler cache statistics
         if: always() && steps.route.outputs.native != 'false'
@@ -909,17 +911,24 @@ jobs:
         # Changed client translation units, and every one that includes a changed
         # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
         # committed baseline does not allow. Nothing is compiled for a change that
-        # touches no client C++. A selection too large for the step analyzes a
-        # bounded subset and then fails as deferred, unless a committed override
-        # accepts that exact selection. The step has its own time budget inside the
-        # job's.
+        # touches no client C++. Read per-PR records and the legacy file on both
+        # PRs and devel pushes. Above the cap an exact schema 1 match needs a
+        # passing bounded sample. Otherwise apply the cap to pairs outside the
+        # union of schema 2 reviews. Reuse this job's scans only for identical
+        # inputs. Size the sample from the time left after selection. Exit 5 fails
+        # the gate if even one sample pair cannot fit. An actual timeout exits 3.
+        # Proven release promotions reuse the identical devel content and
+        # report "promotion: units already ratcheted on devel" instead.
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
+          CI_SCAN_SHA256: ${{ steps.fast-checks.outputs.scan_sha256 }}
         run: |
           python3 -I -B tools/ci/strict_ratchet.py --base-ref "${CI_BASE_SHA:-HEAD}" \
             --target "${CI_BASE_SHA:-HEAD}" --committed-only \
+            --deferral-override tools/ci/strict_ratchet_deferrals \
             --gcc-build-dir build/fast-gcc --clang-build-dir build/fast-clang \
+            --scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256" \
             --jobs 2 --time-budget-seconds 600 \
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 
@@ -1070,6 +1079,8 @@ jobs:
           else
             python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
           fi
+      - name: Check quoted relative includes
+        run: python3 -I -B tools/ci/check_relative_includes.py --root .
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py

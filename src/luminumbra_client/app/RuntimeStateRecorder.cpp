@@ -950,7 +950,8 @@ bool RuntimeBootMetricsRecorder::write_json(const std::filesystem::path& path) c
     }
 
     output << "{\n";
-    output << "  \"schema\": \"luminumbra.runtime_boot.v2\",\n";
+    output << "  \"schema\": \"luminumbra.runtime_boot.v3\",\n";
+    output << "  \"gl_renderer\": " << m_gl_renderer << ",\n";
     output << "  \"frames_requested\": " << m_target_frames << ",\n";
     output << "  \"frames_recorded\": " << m_frames.size() << ",\n";
     output << "  \"elapsed_ms\": " << elapsed_ms << ",\n";

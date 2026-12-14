@@ -399,9 +399,9 @@ def synthetic_capture(directory):
  speed_mps 8
  seed 424242
  preset default
- preset_revision 8
- preset_identity 56ffbe1771cddfa6
- content_identity 7583622726659997707
+ preset_revision 9
+ preset_identity 94470a731111cfd6
+ content_identity 16529643185356425388
  expected_ticks 4
  cold_cache true
  points 2
@@ -576,7 +576,7 @@ class FarBudgetTests(unittest.TestCase):
         identity = budget.fixture_identity(world)
         for key, value in [('seed', 1), ('pose', {'x': 1}), ('preset_identity', '1' * 16),
                            ('content_identity_placeholder', True),
-                           ('inputs', {'data/common/biomes.json': 'a' * 64}), ('script_sha256', 'b' * 64)]:
+                           ('inputs', {'data/common/atlas_biomes.json': 'a' * 64}), ('script_sha256', 'b' * 64)]:
             changed = copy.deepcopy(world)
             changed[key] = value
             self.assertNotEqual(identity, budget.fixture_identity(changed))
@@ -609,7 +609,7 @@ class FarBudgetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 budget.dependencies(changed, cell, root)
         changed = copy.deepcopy(world)
-        changed['inputs']['data/common/biomes.json'] = '0' * 64
+        changed['inputs']['data/common/atlas_biomes.json'] = '0' * 64
         with self.assertRaisesRegex(ValueError, 'identity differs'):
             budget.dependencies(changed, cell)
         changed = copy.deepcopy(world)

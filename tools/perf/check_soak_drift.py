@@ -18,6 +18,9 @@ import statistics
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gl_renderer import require_hardware_gl_renderer
+
 # Owner-approved defaults (#1422). Changing these requires explicit owner approval.
 APPROVED_DEFAULTS = {
     "frame_p50_pct": 5, "frame_p99_pct": 10, "memory_pct": 5, "heap_pct": 5,
@@ -117,6 +120,7 @@ def extract(capture: dict, sidecar: dict | None) -> dict:
     if capture.get("schema") not in ("luminumbra.render_benchmark.v3",
                                      "luminumbra.render_benchmark.v4"):
         raise InvalidInput("capture must be render_benchmark.v3 or v4")
+    require_hardware_gl_renderer(capture)
     series = {name: {"kind": kind, "samples": []} for name, kind in SIDECAR_KINDS.items()}
     for metric in ("frame_wall_ms", "gpu_frame_ms"):
         series[metric] = {"kind": "frame", "samples": []}
@@ -235,6 +239,7 @@ def make_report(capture: dict, sidecar: dict | None, limits: dict, enforce: bool
               "frame wall time": ["frame_wall_ms"], "GPU frame time": ["gpu_frame_ms"],
               "far residency": FAR_COUNT_NAMES, "far memory": FAR_MEMORY_NAMES}
     return {"schema": "luminumbra.soak_drift_report.v1",
+            "gl_renderer": capture["gl_renderer"],
             "mode": "enforce" if enforce else "report-only", "tolerances_approved": limits == APPROVED_DEFAULTS,
             "tolerances": limits, "series": rows,
             "findings": [row["name"] for row in rows if row["verdict"] == "finding"],

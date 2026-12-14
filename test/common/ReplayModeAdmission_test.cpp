@@ -1029,12 +1029,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 15u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 16u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 10; ++mutation) {
+    for (unsigned mutation = 0; mutation < 11; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1073,11 +1073,16 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "d927d41f80a63381";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 13;
-        } else {
+        } else if (mutation == 9) {
             // Revision 14 predates colocated disease pressure and fallow soil recovery.
             changed.header.system_config_identity = "458db7209241a996";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 14;
+        } else {
+            // Revision 15 predates the new seeded-river boot budget.
+            changed.header.system_config_identity = "342142f30fc7d753";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 15;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

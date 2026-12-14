@@ -6,7 +6,7 @@
 // the RenderPipeline god-object. Definition unchanged; RenderPipeline.h includes
 // this header in its place.
 
-#include "../../include/luminumbra/core/Types.h"
+#include "luminumbra/core/Types.h"
 
 namespace Luminumbra::Rendering {
 
