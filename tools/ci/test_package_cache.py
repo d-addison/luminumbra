@@ -180,6 +180,9 @@ class DependencyTests(unittest.TestCase):
                 shutil.copyfile(source, Path(command[command.index("--dest") + 1]) / source.name)
                 return
             self.assertIn("--no-index", command)
+            # Distro-owned copies (Debian's typing_extensions on Ubuntu runners)
+            # have no RECORD file, so pip must shadow them, not uninstall them.
+            self.assertIn("--ignore-installed", command)
             wheel = Path(command[command.index("--find-links") + 1]) / source.name
             self.assertIn(hashlib.sha256(wheel.read_bytes()).hexdigest(), path.read_text(encoding="utf-8"))
             with zipfile.ZipFile(wheel) as archive:

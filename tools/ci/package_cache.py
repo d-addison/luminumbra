@@ -93,7 +93,8 @@ def pip(packages, cache, hit):
     options = ["--only-binary=:all:", "--require-hashes", "-r", str(packages)]
     if not hit:
         run([*command, "download", "--dest", str(cache), *options])
-    run([*command, "install", "--no-index", "--find-links", str(cache), *options])
+    # Shadow distro-owned packages (no RECORD file) instead of uninstalling them.
+    run([*command, "install", "--no-index", "--ignore-installed", "--find-links", str(cache), *options])
 
 
 def pacman(packages, cache, hit):
