@@ -2554,6 +2554,8 @@ int main(int argc, char* argv[]) {
                          gl_renderer.renderer,
                          gl_renderer.version,
                          gl_renderer.software);
+    if (runtime_boot_recorder.enabled())
+        runtime_boot_recorder.set_gl_renderer(gl_renderer.report());
 
     const bool graphics_first_launch =
         g_systemConfig.settings_load_report().needs_first_launch_detection;

@@ -83,6 +83,12 @@ if (-not (Test-Path -LiteralPath $csvPath)) {
 }
 
 $metrics = Get-Content -LiteralPath $jsonPath -Raw | ConvertFrom-Json
+if ($metrics.gl_renderer.software -isnot [bool]) {
+    throw "Runtime boot metrics require gl_renderer with a boolean software field."
+}
+if ($metrics.gl_renderer.software) {
+    throw "Software GL renderer cannot provide hardware timings."
+}
 if ([int]$metrics.frames_recorded -ne $Frames) {
     throw "Expected $Frames recorded frames, got $($metrics.frames_recorded)"
 }
@@ -150,6 +156,7 @@ function Max-Column {
 $finalRows = @($rows | Select-Object -Last $FinalWindowFrames)
 
 $observed = [ordered]@{
+    gl_renderer = $metrics.gl_renderer
     shader_cache = $metrics.shader_cache
     frames_recorded = [int]$metrics.frames_recorded
     p50_ms = [double]$metrics.frame_time_ms.p50

@@ -19,7 +19,8 @@ TOOL = ROOT / "tools/perf/compare_runtime_boot.py"
 
 def capture(state="enabled", hits=0, stores=0):
     return {
-        "schema": "luminumbra.runtime_boot.v2",
+        "schema": "luminumbra.runtime_boot.v3",
+        "gl_renderer": dict(vendor="Intel", renderer="Intel Xe", version="4.5", software=False),
         "shader_cache": {
             "state": state,
             "reason": "format_count_out_of_range" if state == "disabled" else "none",
@@ -74,6 +75,7 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertEqual(verdict["refusals"], [])
         self.assertEqual(verdict["comparison"], {"p50": 2, "p95": 1.25, "p99": 3.3333})
         self.assertEqual(verdict["captures"]["warm"], {
+            "gl_renderer": warm_data["gl_renderer"],
             "shader_cache": warm_data["shader_cache"],
             "frame_time_ms": warm_data["frame_time_ms"],
         })
@@ -160,6 +162,15 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertEqual(machine.returncode, 1, machine.stderr)
         self.assertEqual(json.loads(machine.stdout)["captures"]["warm"]["shader_cache"],
                          data["shader_cache"])
+
+    def test_renderer_evidence_is_required(self):
+        data = capture(hits=1)
+        data["gl_renderer"]["software"] = True
+        self.assert_invalid(data, "software")
+        del data["gl_renderer"]
+        self.assert_invalid(data, "missing gl_renderer")
+        data["schema"] = "luminumbra.runtime_boot.v2"
+        self.assert_invalid(data, "predates gl_renderer")
 
     def test_invalid_schema_and_objects(self):
         data = capture()
@@ -295,9 +306,12 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertIn('[string]$CacheRole = "none"', runner)
         self.assertIn("compare_runtime_boot.py", runner)
         self.assertIn('"--$CacheRole"', runner)
+        self.assertIn("gl_renderer = $metrics.gl_renderer", runner)
+        self.assertLess(runner.index("if ($metrics.gl_renderer.software)"),
+                        runner.index("if ($CacheRole"))
         self.assertIn("shader_cache = $metrics.shader_cache", runner)
         recorder = (ROOT / "src/luminumbra_client/app/RuntimeStateRecorder.cpp").read_text(encoding="utf-8")
-        self.assertIn("luminumbra.runtime_boot.v2", recorder)
+        self.assertIn("luminumbra.runtime_boot.v3", recorder)
         self.assertIn(r'\"shader_cache\"', recorder)
         self.assertIn("FormatSummaryJson(", recorder)
         workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
@@ -313,7 +327,7 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertEqual(tuple(json.loads(literal)), module["CACHE_FIELDS"])
         self.assertEqual(module["CAPTURE_SCHEMA"], capture()["schema"])
         recorder_test = (ROOT / "test/rendering/RuntimeBootShaderCache_test.cpp").read_text(encoding="utf-8")
-        self.assertIn('"luminumbra.runtime_boot.v2"', recorder_test)
+        self.assertIn('"luminumbra.runtime_boot.v3"', recorder_test)
 
 
 if __name__ == "__main__":
