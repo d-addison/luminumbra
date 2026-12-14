@@ -12124,48 +12124,83 @@ TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
     }
     EXPECT_EQ(Test::ReadBytes(entry_path), original);
 
-    // A damaged entry is rejected by its checksum, discarded, and rebuilt from source.
-    {
-        auto damaged = original;
-        // GCC's array-bounds analysis needs the non-empty entry proven before back().
-        ASSERT_FALSE(damaged.empty());
-        damaged.back() ^= 0x5a;
-        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
+    // Use actual files through the production load path. Every refusal must
+    // preserve the interface and pixels and replace the entry with a usable hit.
+    const auto expect_repair = [&] {
         Luminumbra::Rendering::Shader fallback(vertex.c_str(), fragment.c_str());
         EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
         expect_parity(fallback);
-        // The rebuilt entry replaces the unusable one with a decodable binary.
         const auto rebuilt = Test::ReadBytes(entry_path);
         ProgramCache::DecodedEntry rebuilt_entry{};
         EXPECT_EQ(ProgramCache::DecodeEntry(rebuilt, key, supported_formats, rebuilt_entry),
                   ProgramCache::DecodeStatus::Ok);
-    }
-
-    // A well-formed entry whose binary the driver refuses falls back the same way.
+        Luminumbra::Rendering::Shader healed(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+        expect_parity(healed);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    ProgramCache::DecodedEntry decoded{};
+    ASSERT_EQ(ProgramCache::DecodeEntry(original, key, supported_formats, decoded),
+              ProgramCache::DecodeStatus::Ok);
     {
-        ProgramCache::DecodedEntry decoded{};
-        ASSERT_EQ(ProgramCache::DecodeEntry(original, key, supported_formats, decoded),
-                  ProgramCache::DecodeStatus::Ok);
+        SCOPED_TRACE("corrupt payload");
+        auto damaged = original;
+        ASSERT_FALSE(damaged.empty());
+        damaged.back() ^= 0x5a;
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
+        expect_repair();
+    }
+    {
+        SCOPED_TRACE("truncated payload");
+        fs::resize_file(entry_path, original.size() - 1);
+        expect_repair();
+    }
+    {
+        SCOPED_TRACE("foreign driver entry under the current filename");
+        ProgramCache::DriverIdentity driver{
+            .vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
+            .renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+            .version = reinterpret_cast<const char*>(glGetString(GL_VERSION)),
+            .binary_formats = supported_formats};
+        const auto derive = [&] {
+            return ProgramCache::DeriveKey(
+                ReadTextFile(vertex), ReadTextFile(fragment), {}, driver);
+        };
+        ASSERT_EQ(derive(), key);
+        driver.version += "-other";
+        const auto foreign_key = derive();
+        ASSERT_NE(foreign_key, key);
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(
+            cache_directory.path,
+            key,
+            ProgramCache::EncodeEntry(foreign_key, decoded.binary_format, decoded.payload)));
+        expect_repair();
+    }
+    {
+        SCOPED_TRACE("driver refuses a checksummed binary");
         const std::vector<std::uint8_t> garbage(decoded.payload.size(), 0xa5);
         ASSERT_TRUE(ProgramCache::WriteEntryAtomically(
             cache_directory.path,
             key,
             ProgramCache::EncodeEntry(key, decoded.binary_format, garbage)));
-        Luminumbra::Rendering::Shader fallback(vertex.c_str(), fragment.c_str());
-        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
-        expect_parity(fallback);
-        // The rebuilt entry replaces the unusable one with a decodable binary.
-        const auto rebuilt = Test::ReadBytes(entry_path);
-        ProgramCache::DecodedEntry rebuilt_entry{};
-        EXPECT_EQ(ProgramCache::DecodeEntry(rebuilt, key, supported_formats, rebuilt_entry),
-                  ProgramCache::DecodeStatus::Ok);
+        expect_repair();
     }
-
-    // The fallback healed the entry: the next load is a hit again.
     {
-        Luminumbra::Rendering::Shader healed(vertex.c_str(), fragment.c_str());
-        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
-        expect_parity(healed);
+        // A distinct define must get its own entry even with identical pixels.
+        // Force eviction with a private budget, leaving the real cap untouched.
+        Luminumbra::Rendering::Shader variant(vertex.c_str(), fragment.c_str(), {}, {"VARIANT 1"});
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 1, .stores = 1}));
+        expect_parity(variant);
+        const auto variants = Test::CacheEntries(cache_directory.path);
+        ASSERT_EQ(variants.size(), 2u);
+        const auto& newer = variants.front() == entry_path ? variants.back() : variants.front();
+        fs::last_write_time(entry_path, fs::last_write_time(newer) - std::chrono::hours(1));
+        EXPECT_EQ(ProgramCache::PruneToBudget(cache_directory.path, fs::file_size(newer)), 1u);
+        EXPECT_FALSE(fs::exists(entry_path));
+        EXPECT_TRUE(fs::exists(newer));
+        Luminumbra::Rendering::Shader evicted(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 1, .stores = 1}));
+        expect_parity(evicted);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
