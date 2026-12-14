@@ -11036,6 +11036,14 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
     }
     const auto actual = render(false, true, false, "mdi_flat_ns");
     EXPECT_EQ(std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)), 0);
+    if constexpr (std::is_same_v<Renderer, FarWorldHandoffRenderer>) {
+        // The second terrain/water pair is wholly behind this view.
+        input.session_visibility = true;
+        const auto visible = render(false, true, true);
+        EXPECT_EQ(std::memcmp(reference.data(), visible.data(), reference.size() * sizeof(float)),
+                  0);
+        input.session_visibility = false;
+    }
     // Keep a separate shader link for the original fragment record lookup.
     const auto legacy = PerfLeverSwitches::Parse("far_uniform_draws,far_flat_records");
     PerfLeverProbe old_records(legacy, ids, [](std::uint32_t) {});

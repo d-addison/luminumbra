@@ -1711,6 +1711,48 @@ class UploadBudgetWiring(unittest.TestCase):
         python_tests = ci_paths.split("PYTHON_TESTS = (", 1)[1].split(")", 1)[0]
         self.assertIn('"test/rendering/test_upload_budget_wiring.py"', python_tests)
 
+    def test_ssao_fast_filter_reduces_fetches_without_dropping_taps(self):
+        source = read(RENDERING / "passes/SsaoPass.cpp")
+        self.assertIn("PerfLever::SsaoFastFilter", source)
+        for shader in ("gtaoShader", "upsampleShader", "blurShader"):
+            self.assertRegex(source, shader + r'->setInt\(\s*"u_fastFilter"')
+        shaders = ROOT / "res/shaders"
+        self.assertIn("len1 < u_radius", read(shaders / "ssao_gtao.frag"))
+        self.assertIn("centerPosition", read(shaders / "ssao_bilateral_upsample.frag").split("u_fastFilter")[-1])
+        self.assertIn("textureGather(", read(shaders / "ssao_blur.frag"))
+
+    def test_far_visibility_precedes_staging_and_tracks_actual_submissions(self):
+        gbuffer = read(RENDERING / "passes/GBufferPass.cpp")
+        self.assertIn("PerfLever::FarVisibility", gbuffer)
+        session = body(read(RENDERING / "FarWorldHandoffRenderer.cpp"),
+                       "FarWorldSubmitStats FarWorldHandoffRenderer::Submit(")
+        self.assertLess(session.index("batch.Culled("), session.index("batch.Prepare("))
+        self.assertLess(session.index("batch.Prepare("), session.index("diagnostic.indices ="))
+        self.assertIn("tier.indices += draw.indices", read(RENDERING / "FarWorldDiagnostics.cpp"))
+
+    def test_horizon_stations_keep_the_entire_serving_manifest(self):
+        drive = read(RENDERING.parent / "core/ScenarioRunnerDrive.cpp")
+        horizon = body(drive, "if (scenario_config.farlod_horizon_smoke()")
+        self.assertIn("/*require_full_manifest=*/true", horizon)
+        setter = body(read(RENDERING / "RenderPipeline.h"), "void set_far_world_submission(")
+        self.assertIn("m_far_world_full_manifest = require_full_manifest", setter)
+        visibility = self.pipeline.split("gbuffer_input.session_visibility =", 1)[1].split(";", 1)[0]
+        self.assertIn("!m_far_world_full_manifest", visibility)
+        self.assertIn("!m_terrain_coverage_enabled", visibility)
+        self.assertIn("!m_far_world_paired", visibility)
+
+    def test_far_flat_records_and_fixed_geometry_capacity(self):
+        fragment = read(ROOT / "res/shaders/g_buffer.frag")
+        vertex = read(ROOT / "res/shaders/g_buffer.vert")
+        self.assertIn("PerfLever::FarFlatRecords", read(RENDERING / "passes/GBufferPass.cpp"))
+        fast, legacy = fragment.split("#ifdef LUMIN_FAR_FLAT_RECORDS", 1)[1].split("#else", 1)
+        self.assertNotIn("u_farRecords", fast)
+        self.assertIn("flat in", fast)
+        self.assertIn("u_farRecords[fs_in.FarRecord]", legacy)
+        self.assertEqual(fragment.count("u_farRecords["), 2)
+        self.assertIn("flat out", vertex)
+        self.assertIn("PerfLever::FarPoolSplit", read(RENDERING / "FarVolumeGlBackend.cpp"))
+
     def test_normal_play_attaches_and_pumps_session_authority(self):
         enabled = "renderPipeline.enable_far_world_session(jobSystem, far_session_host);"
         self.assertEqual(self.main.count(enabled), 1)

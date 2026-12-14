@@ -1147,8 +1147,11 @@ public:
                                           : FarWorldSubmissionRefusal::IsolationSuppressed,
                 .coverage_settled = false};
     }
-    void set_far_world_submission(bool submit) {
+    // The horizon station validates every uploaded pair on its ON frame,
+    // before it requests the matching OFF replay.
+    void set_far_world_submission(bool submit, bool require_full_manifest = false) {
         m_far_world_submission = submit;
+        m_far_world_full_manifest = require_full_manifest;
     }
     // Same prepared frame; no frame increment, scheduler, live publication or epilogue.
     // TAAU reads frozen ON history into scratch; all entry state is restored.
@@ -1735,6 +1738,7 @@ private:
     FarWorldSelection m_frame_far_selection;
     std::uint64_t m_far_world_frame = 0;
     bool m_far_world_preview = false;
+    bool m_far_world_full_manifest = false;
     bool m_far_world_submission = true, m_far_world_advanced = false, m_far_world_paired = false;
     std::uint64_t m_far_world_epoch = 1;
     glm::mat4 m_far_world_pair_prev_view_proj{1.0f};
@@ -2222,6 +2226,7 @@ private:
     };
 
     HierarchicalCuller m_hierarchicalCuller;
+    std::uint64_t m_shadow_terrain_revision = 0;
     // Render-thread submissions are sequential; capacity follows visible residency.
     std::vector<const ChunkCullEntry*> m_visible_chunk_scratch;
 

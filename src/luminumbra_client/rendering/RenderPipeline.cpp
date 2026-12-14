@@ -3297,6 +3297,7 @@ void RenderPipeline::ensure_terrain_culling_hierarchy(
     }
 
     m_hierarchicalCuller.BuildHierarchy(renderable_chunks);
+    ++m_shadow_terrain_revision;
     m_terrainCullingCache.residency_revision = m_terrain_residency.revision();
     m_terrainCullingCache.chunk_count = m_terrain_residency.size();
     m_terrainCullingCache.valid = true;
@@ -4043,6 +4044,10 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             return TerrainSubmitStats{visible_chunks.size(), draws, indices};
         };
         gbuffer_input.far_selection = m_frame_far_selection;
+        // Full-manifest qualification and paired replay require every draw.
+        gbuffer_input.session_visibility =
+            m_far_session && m_far_session->controller && !m_far_world_full_manifest &&
+            !m_far_world_paired && !m_offscreen_target_active && !m_terrain_coverage_enabled;
         gbuffer_input.legacy_far = legacy_far_compatibility();
         if (m_frame_far_selection.effective == FarWorldMode::Ladder)
             gbuffer_input.ladder_terrain_coverage = &m_far_world->TerrainCoverage();
@@ -5174,6 +5179,7 @@ void RenderPipeline::clear_all_chunk_data() {
     }
     m_free_chunk_render_slots.clear();
     m_chunk_geometry_pool.clear();
+    ++m_shadow_terrain_revision;
 
     for (auto& [id, data] : m_water_render_data) {
         (void)id;
@@ -6318,6 +6324,7 @@ void RenderPipeline::upload_chunk_mesh(const ChunkMeshSnapshot& chunk,
     render_data.index_capacity = alloc.index_slot;
     render_data.element_count = index_count;
     render_data.mesh_version = payload.mesh_version;
+    ++m_shadow_terrain_revision;
     render_data.refinement = payload.refinement;
     render_data.diagnostic_lod = payload.diagnostic_lod;
     render_data.frames_since_inactive = 0;
@@ -6375,6 +6382,7 @@ void RenderPipeline::unload_chunk_resources(ChunkID chunk_id) {
         // recycled record must NOT carry a stale handle into the free list.
         if (data.pool_handle != ChunkRenderData::kInvalidPoolHandle) {
             m_chunk_geometry_pool.free(data.pool_handle);
+            ++m_shadow_terrain_revision;
             data.pool_handle = ChunkRenderData::kInvalidPoolHandle;
         }
         data.element_count = 0;

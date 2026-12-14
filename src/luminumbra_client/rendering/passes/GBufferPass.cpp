@@ -1,5 +1,6 @@
 #include "GBufferPass.h"
 #include "../DiagnosticDrawTable.h"
+#include "../FarTileVisibility.h"
 #include "../FarWorldReplay.h"
 #include "../GBufferInstanceData.h"
 #include "../GBufferTargets.h"
@@ -483,6 +484,7 @@ struct GBufferPass::MeshPreparation {
     std::uint64_t generation = 1;
     std::weak_ptr<StaticPropCacheEvents> staticProps;
     std::uint64_t staticPropsRevision = 0;
+    FarTileVisibility::Roots roots;
 };
 
 GBufferPass::GBufferPass()
@@ -1101,6 +1103,9 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     // Pass 1: Render all the terrain chunks (+ far-LOD region meshes). Static
     // props/structures are part of the solid world, so they follow the Terrain bit.
     if (iso.renders(SH::IsolationLayer::Terrain)) {
+        if (input.session_visibility && input.tree_impostor_enabled && ctx.far_world_ladder &&
+            PerformanceLevers().Enabled(PerfLever::FarVisibility))
+            prepare_static_props(registry, ctx.frozen_replay);
         geometry_pass_chunks(ctx, input, camera, fp, stats);
 
         // Pass 2: Render all instanced static meshes
@@ -1293,6 +1298,13 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     prepare_far.allow_records = !capture &&
                                 !PerformanceLevers().Enabled(PerfLever::FarUniformDraws) &&
                                 uniforms.SupportsRecords();
+    FarTileVisibility visibility{projection, glm::mat3(view)};
+    if (input.session_visibility && ctx.far_world_ladder && !capture &&
+        PerformanceLevers().Enabled(PerfLever::FarVisibility)) {
+        if (input.tree_impostor_enabled)
+            visibility.roots = m_mesh_preparation->roots;
+        prepare_far.visibility = &visibility;
+    }
     const auto far_stats = SubmitSelectedFarWorld(
         input.far_selection,
         [&] {
@@ -1404,6 +1416,7 @@ const glm::mat4* GBufferPass::cached_static_prop_model(entt::entity entity) cons
 // streams are invalidated together before any instance indices can be reused.
 void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     m_staticPropCache.clear();
+    m_mesh_preparation->roots = {};
     m_staticPropIndexValid = false;
     m_impostorSelection = {};
     m_impostorInstances.clear();
@@ -1490,6 +1503,8 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
             mesh_info.meshPath.data(), mesh_info.meshPath.size(), Core::kFnv1a64HistoricalBasis);
         cp.pathIndex = intern(mesh_info.meshPath);
         cp.materialId = mesh_info.materialId;
+        if (cp.impostorTree && cp.authoredTree)
+            m_mesh_preparation->roots.Include(cp.position);
         m_staticPropCache.push_back(cp);
     }
     // Canonical content order: matrix components, base path, then material. This is

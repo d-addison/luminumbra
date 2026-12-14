@@ -270,17 +270,19 @@ precedes rendering. The four-arm flat-lands sweep remains unchanged.
 | `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. Use with `far_uniform_draws`. |
 | `far_flat_records` | With `far_uniform_draws` off, restore the dependent fragment SSBO lookup. Uniform submission is a negative control. |
 | `far_pool_split` | Restore 64 MiB vertex and 32 MiB index storage. The new split is 40 and 56 MiB within the same 96 MiB store. Custom capacities and tier admission stay independent. |
+| `far_visibility` | Submit every serving tile, including those outside the view or completely masked by settled children. |
 | `ladder_sky_skip` | Shade the full lighting quad when the ladder is active. |
 | `ssao_fast_filter` | Restore the full horizon math and original bilateral and box filters. |
-
-Far draw results track submitted indirect commands and indices. The draw
-path can consume a conservative visibility proof when the frame supplies one.
 
 The benchmark report supports six optional far render fields as a group.
 The group contains `cpu_far_session_ms`, `cpu_far_wait_ms`, `cpu_far_pump_ms`,
 `cpu_far_submit_ms`, `far_mdi_commands` and `far_mdi_indices`. The contract
 checks complete per-frame rows and their measured means when the group is
 present. The report can serialize the group before the live timing is wired.
+
+The authority producer can accept a callback immediately before copying a
+published chunk source. Existing callers retain their capture schedule. The frame
+also tracks terrain membership revisions for later cascade reuse.
 
 ### Ladder submission and pass checks
 
@@ -293,9 +295,19 @@ at half-open boundaries. A single run comparing MDI with uniform submission
 cannot separate shader cost from mapping cost. Keep uniform draws as the
 default until the native comparison demonstrates a gain.
 
-The tile visibility proof conservatively checks decoded bounds against the
-zero-to-one frustum and keeps any tile with ambiguous child coverage.
-Submission diagnostics count the indices that were actually drawn.
+The session handoff checks decoded bounds including water against the
+jittered zero-to-one frustum. A tile also qualifies for rejection when its
+entire box lies strictly inside the finer radius, tile domain and all four
+eligible child height spans. Ambiguous edges, missing bounds and possible
+tree impostor roots keep the draw. This uses the ladder's existing coverage
+proof. A previous frame's occlusion history cannot establish current ownership
+through streaming holes. Horizon station qualification, terrain coverage
+probes, paired replay and offscreen views retain all draws. Tier index counts follow the submitted serving
+geometry even when the current target differs. The headless
+`FarVisibilitySurfaceFlight` detector uses the actual traversal poses with a
+fully resident 128×128 quad sheet per wanted key. Its XML properties report
+the two index totals, independent of worker scheduling. They are synthetic
+work counts. Use `far_budget` for the actual streamed workload.
 
 Lighting tests against the separate D32F depth copy when the sky composite
 will replace the clear background. Every positive reversed depth, including
