@@ -503,8 +503,7 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         stable = (count == last_count) ? stable + 1 : 0;
         last_count = count;
     }
-    // Wet/dry seams can perpetually wake neighbours. Keep the original bounded
-    // transient budget unless the complete boot state admits an exact continuation.
+    // Wet/dry seams can perpetually wake neighbours. Bound fresh boot work.
     // Loaded/continued water must not advance.
     int settle_iters = 0;
     if (!continuation && !water_loaded_from_save) {
@@ -533,17 +532,23 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
             if (uninited_now == 0)
                 break;
         }
-        // 2b: at most 240 full-set passes. Once all water and streaming state is
-        // fixed, continue non-timing observations exactly for the omitted suffix.
-        // The synchronous loop keeps anchors, registry and configuration unchanged.
+        // 2b: perpetual springs keep adding water after the generated basins have
+        // been seeded. Give them the full 120-pass sleep window plus 96 passes for
+        // spreading and seams. Keep the longer budget for other water schedules.
         constexpr int kPostInitSettleTicks = 240;
-        for (int i = 0; i < kPostInitSettleTicks; ++i) {
+        constexpr int kRiverPostInitSettleTicks = 216;
+        const bool river_boot = !regional_boot && uninited_now == 0 && m_waterSystem &&
+                                m_waterSystem->HasPerpetualBootRiver(m_registry);
+        const int post_init_ticks = river_boot ? kRiverPostInitSettleTicks : kPostInitSettleTicks;
+        // Exact sleeping continuation can only reproduce the remaining suffix
+        // of the selected budget. Live flow always executes the entire budget.
+        for (int i = 0; i < post_init_ticks; ++i) {
             ++settle_iters;
             if (stop.stop_requested())
                 return false;
             stream_once();
             settle_water();
-            const auto skipped = static_cast<std::uint64_t>(kPostInitSettleTicks - i - 1);
+            const auto skipped = static_cast<std::uint64_t>(post_init_ticks - i - 1);
             if (ws->TryCompleteBootWaterSettle(m_registry, settle_anchors, phys, skipped))
                 break;
         }

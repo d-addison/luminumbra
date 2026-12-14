@@ -44,9 +44,7 @@ jobs:
         run: python3 -I -B tools/ci/check_client_hidden_window.py
 
       - name: Install documentation tooling
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends doxygen graphviz
+        run: tools/ci/apt_install.sh doxygen graphviz
 
       - name: Build API documentation
         shell: bash

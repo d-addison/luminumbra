@@ -133,9 +133,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install standalone Python test dependencies
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil python3-jsonschema
+        run: tools/ci/apt_install.sh python3-numpy python3-pil python3-jsonschema
       - name: Run standalone Python contracts (including CTest-registered suites)
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
         run: python3 -B tools/ci/ci_paths.py python-tests
@@ -261,8 +259,7 @@ jobs:
       - name: Install build and test dependencies
         if: ${{ needs.changes.outputs.needs_cpp != 'false' }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          tools/ci/apt_install.sh \
             build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
             libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
             ninja-build pkg-config python3-numpy python3-pil wayland-protocols \
@@ -443,8 +440,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install configure and GNS dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          tools/ci/apt_install.sh \
             build-essential cmake extra-cmake-modules libabsl-dev \
             libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libprotobuf-dev \
             libssl-dev libwayland-dev libxkbcommon-dev ninja-build pkg-config \
@@ -493,14 +489,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install build and test dependencies
         run: |
-          sudo apt-get update
           # mesa-vulkan-drivers supplies lavapipe, Mesa's software Vulkan driver.
           # A hosted runner has no GPU and ships no Vulkan ICD at all, so without
           # it vkCreateInstance fails outright and the Vulkan half of this lane
           # can only ever report a null device. Discovery finds the ICD on its
           # own; the file name carries an architecture suffix on some Mesa
           # releases and not others, so do not pin a path to it.
-          sudo apt-get install -y --no-install-recommends \
+          tools/ci/apt_install.sh \
             build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
             libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
             mesa-vulkan-drivers ninja-build pkg-config python3-numpy \
@@ -713,9 +708,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install formatting tool
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-format
+        run: tools/ci/apt_install.sh clang-format
       - name: Check formatting
         run: scripts/lint.sh --format-only
 
@@ -776,11 +769,8 @@ jobs:
       - name: Validate shader scene contracts
         run: python3 -I -B tools/gates/test_shader_scenes.py
       - name: Install offline shader compiler
-        # Slow Ubuntu mirrors stretch apt to 10-17 minutes; bound the index refresh
-        # and retry fetches. This refresh also serves the dependency step below.
-        run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends glslang-tools
+        # The helper reuses this index refresh for the optional dependencies below.
+        run: tools/ci/apt_install.sh glslang-tools
       - name: Validate shader compiler contracts and all shader permutations
         run: |
           python3 -I -B tools/ci/test_compile_shaders.py --validator glslangValidator
@@ -788,7 +778,7 @@ jobs:
       - name: Install fast validation dependencies
         if: (steps.route.outputs.native != 'false' || steps.shader-scenes.outputs.needs_shader_scenes == 'true')
         run: |
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+          tools/ci/apt_install.sh \
             build-essential ccache clang-18 clang-tidy-18 cmake extra-cmake-modules \
             libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev \
             libxkbcommon-dev ninja-build pkg-config python3-numpy python3-pil \
@@ -861,6 +851,7 @@ jobs:
           path: build/fast-gcc/shader-scene-capture
           if-no-files-found: error
       - name: Replay selected compiles and both tidy configurations
+        id: fast-checks
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
@@ -874,13 +865,14 @@ jobs:
             --build-dir build/fast-gcc --clang-build-dir build/fast-clang \
             --jobs 2 --summary-file "$GITHUB_STEP_SUMMARY" \
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" \
-            --evidence-file build/fast-checks-evidence.json "${full[@]}"
+            --scan-file "$RUNNER_TEMP/fast-scans.json" --output "$GITHUB_OUTPUT" \
+            --evidence-file "$RUNNER_TEMP/fast-checks-evidence.json" "${full[@]}"
       - name: Upload fast selection and replay evidence
         if: always() && steps.route.outputs.native != 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fast-checks-evidence
-          path: build/fast-checks-evidence.json
+          path: ${{ runner.temp }}/fast-checks-evidence.json
           if-no-files-found: error
       - name: Report runner-local compiler cache statistics
         if: always() && steps.route.outputs.native != 'false'
@@ -892,18 +884,24 @@ jobs:
         # Changed client translation units, and every one that includes a changed
         # header, may not gain a -Wshadow, -Wconversion or -Wunused diagnostic the
         # committed baseline does not allow. Nothing is compiled for a change that
-        # touches no client C++. Above the pair cap, schema 2 applies the cap to
-        # unreviewed pairs. Schema 1 accepts a deferral only for an exact selection
-        # after a bounded sample passes. The step has its own time budget inside the
-        # job's. Proven release promotions reuse the identical devel content and
+        # touches no client C++. Read per-PR records and the legacy file on both
+        # PRs and devel pushes. Above the cap an exact schema 1 match needs a
+        # passing bounded sample. Otherwise apply the cap to pairs outside the
+        # union of schema 2 reviews. Reuse this job's scans only for identical
+        # inputs. Size the sample from the time left after selection. Exit 5 fails
+        # the gate if even one sample pair cannot fit. An actual timeout exits 3.
+        # Proven release promotions reuse the identical devel content and
         # report "promotion: units already ratcheted on devel" instead.
         if: steps.route.outputs.native != 'false'
         env:
           CI_BASE_SHA: ${{ steps.compare-base.outputs.sha }}
+          CI_SCAN_SHA256: ${{ steps.fast-checks.outputs.scan_sha256 }}
         run: |
           python3 -I -B tools/ci/strict_ratchet.py --base-ref "${CI_BASE_SHA:-HEAD}" \
             --target "${CI_BASE_SHA:-HEAD}" --committed-only \
+            --deferral-override tools/ci/strict_ratchet_deferrals \
             --gcc-build-dir build/fast-gcc --clang-build-dir build/fast-clang \
+            --scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256" \
             --jobs 2 --time-budget-seconds 600 \
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 
@@ -926,8 +924,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install analysis dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          tools/ci/apt_install.sh \
             build-essential clang clang-tidy cmake extra-cmake-modules \
             libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev \
             libxkbcommon-dev ninja-build pkg-config python3-numpy python3-pil \
@@ -1054,6 +1051,8 @@ jobs:
           else
             python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
           fi
+      - name: Check quoted relative includes
+        run: python3 -I -B tools/ci/check_relative_includes.py --root .
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py

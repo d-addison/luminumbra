@@ -6,6 +6,7 @@
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/PerfLeverProbe.h"
 
 #include "../EnvironmentBrdfLut.gen.h"
 #include "../PassShaderLayouts.h"
@@ -397,6 +398,9 @@ void LightingPass::copy_lighting_color_to_opaque_texture(const RenderContext& ct
                         0,
                         static_cast<GLsizei>(ctx.internal_w()),
                         static_cast<GLsizei>(ctx.internal_h())); // internal-sized lit color
+    if (auto* probe = PerfLeverProbe::current;
+        probe && probe->active == PerfLeverProbe::Pass::OpaqueSnapshot)
+        ++probe->opaque_copies;
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 }

@@ -1398,13 +1398,13 @@ class ProgramCreationCoverage(unittest.TestCase):
         ('rendering/passes/FoliagePass.cpp', 'compile_compute_program'):
             ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_compute('),
         ('rendering/SkyAtmosphereLut.ipp', 'compile_compute'):
-            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+            ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
         ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::ensure_skyview_compute_resources'):
-            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+            ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
         ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::prewarm_gpu_compute'):
-            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+            ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
         ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::build_sky_lut_gpu_init'):
-            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+            ("prewarm", 'm_sky_lut.prewarm_gpu_compute('),
         ("rendering/WorldLoadingVisualizer.cpp", "WorldLoadingVisualizer::Startup"):
             ("startup", "main_client.cpp", "main", "g_loading_visualizer->Startup("),
         ('rendering/passes/FroxelPass.cpp', 'FroxelPass::ensure_initialized'):
@@ -1492,8 +1492,20 @@ class ProgramCreationCoverage(unittest.TestCase):
                                     f"{file}: {function}: missing startup anchor {call} in {anchor_function}")
                 else:
                     self.fail(f"{file}: {function}: unknown category {entry[0]}")
-        # The sky anchor is itself reached during pipeline startup.
-        self.assertIn("init_sky_lut();", block(pipeline, "bool RenderPipeline::startup("))
+        self.assertIn("for (const auto& group : kShaderVariantManifest)", prewarm)
+        self.assertIn("group.prewarm(*this, ctx);", prewarm)
+        self.assertLess(prewarm.index("if (ctx.frozen_replay)"), prewarm.index("group.prewarm(*this, ctx);"))
+
+    def test_direct_entry_and_menu_prewarm_before_the_first_frame(self):
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        startup = compact(mask_cpp(block(pipeline, "bool RenderPipeline::startup(")))
+        # Menu previews, runtime boot and direct world entry can all render without
+        # WorldEntryStage::PrepareHorizon. The GPU LUT also needs its programs
+        # before its timed initialization.
+        self.assertIn("prewarm_lazy_programs();", startup)
+        self.assertLess(startup.index("init_shaders();"), startup.index("prewarm_lazy_programs();"))
+        self.assertLess(startup.index("prewarm_lazy_programs();"), startup.index("init_sky_lut();"))
+        self.assertLess(startup.index("init_sky_lut();"), startup.index("m_started = true;"))
 
     def test_authored_static_draws_remain_dormant_in_production(self):
         references = []
@@ -3232,9 +3244,9 @@ class FrameAttributionWiring(unittest.TestCase):
         # The pipeline entry point forwards the frozen-replay and quality inputs unchanged.
         pipeline = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
                                  "void RenderPipeline::prewarm_lazy_programs()"))
-        self.assertIn("froxel_ctx.frozen_replay = m_far_world_paired;", pipeline)
-        self.assertIn("froxel_ctx.volumetric_quality = m_volumetric_quality;", pipeline)
-        self.assertIn("m_froxel_pass->prewarm(froxel_ctx, m_root_path);", pipeline)
+        self.assertIn("ctx.frozen_replay = m_far_world_paired;", pipeline)
+        self.assertIn("ctx.volumetric_quality = m_volumetric_quality;", pipeline)
+        self.assertIn("pipeline.m_froxel_pass->prewarm(context, pipeline.m_root_path);", pipeline)
         # World entry calls it from the existing PrepareHorizon stage, after the refusal
         # path, and no stage label or enumerator was added for it.
         main = read(CLIENT / "main_client.cpp")
@@ -3269,7 +3281,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("if (!ensure_reduce_program(root_path)) { return false; }", execute)
         pipeline = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
                                  "void RenderPipeline::prewarm_lazy_programs()"))
-        self.assertIn("m_luminance_meter_pass->prewarm(program_ctx, m_root_path);", pipeline)
+        self.assertIn("pipeline.m_luminance_meter_pass->prewarm(context, pipeline.m_root_path);", pipeline)
         self.assertNotIn("if (m_auto_exposure_metered", pipeline)
         tests = read(ROOT / "test/rendering/pass_context_test.cpp")
         for name in ("LuminanceMeterPrewarmBuildsProgramBeforeFirstMeteredFrameAndFirstFrameCreatesNothing",
@@ -3315,9 +3327,9 @@ class FrameAttributionWiring(unittest.TestCase):
                         strike.index("m_lightning_overlay_shader->ProgramGeneration()"))
         pipeline = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
                                  "void RenderPipeline::prewarm_lazy_programs()"))
-        self.assertIn("program_ctx.frozen_replay = m_far_world_paired;", pipeline)
-        self.assertIn("m_glass_oit_pass->prewarm(program_ctx, m_root_path);", pipeline)
-        self.assertIn("m_lighting_pass->prewarm_lightning_overlay(program_ctx);", pipeline)
+        self.assertIn("ctx.frozen_replay = m_far_world_paired;", pipeline)
+        self.assertIn("pipeline.m_glass_oit_pass->prewarm(context, pipeline.m_root_path);", pipeline)
+        self.assertIn("pipeline.m_lighting_pass->prewarm_lightning_overlay(context);", pipeline)
         # A failed build stays enumerable so the roster reload can recover it, and the
         # reload-all path first rebuilds any glass program that validation deleted.
         roster = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),

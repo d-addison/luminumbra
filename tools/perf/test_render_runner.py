@@ -34,7 +34,7 @@ def _atomic_write(path, payload):
                                          suffix='.tmp', delete=False) as output:
             temporary = Path(output.name)
             output.write(payload)
-        temporary.replace(path)
+        os.replace(temporary, path)
     finally:
         if temporary is not None:
             try:

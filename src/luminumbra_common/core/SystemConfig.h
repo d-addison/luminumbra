@@ -31,7 +31,7 @@
 namespace luminumbra::core {
 
 // Settings overlays have their own version, independent of world/save/protocol formats.
-inline constexpr std::uint32_t kSettingsSchemaVersion = 1;
+inline constexpr std::uint32_t kSettingsSchemaVersion = 2;
 
 enum class SettingsLoadState : std::uint8_t {
     FirstLaunch,
@@ -76,6 +76,8 @@ struct UserSettings {
     float render_scale = 1.0f; // Compatibility mirror on load; graphics owns persistence.
     float text_scale = 1.0f;
     bool high_contrast = false;
+    std::string theme_id = "C";
+    bool reduced_motion = false;
     float ui_scale = 1.0f; // HUD/UI density-independent-pixel ratio (0.5..2.5); 1.0 = native px.
                            // Lets players scale the HUD up on big/4K/ultrawide displays.
     float mouse_sensitivity = 0.025f; // 25% of the prior 0.1 default (owner request 2026-06-18)
@@ -118,7 +120,7 @@ enum class SysParam : std::uint8_t {
 struct SimulationIdentityValues {
     // Bump whenever compiled authority membership/advancement rules change.
     // Negotiated by every transport and recorded in replay admission identity.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 15;
+    static constexpr std::uint32_t kAuthorityRulesRevision = 16;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.
