@@ -5,6 +5,7 @@
 #include "Resources.h"
 
 #include <array>
+#include <glad/glad.h>
 #include <limits>
 #include <type_traits>
 
@@ -58,8 +59,8 @@ bool resolve(const FullscreenDraw& draw, ResolvedDraw& resolved) {
             if (!resolved.textures[slot])
                 return false;
         }
-        const GLenum type =
-            input.dimension == ViewDimension::Volume3D ? GL_SAMPLER_3D : GL_SAMPLER_2D;
+        const auto type = input.dimension == ViewDimension::Volume3D ? SamplerType::Sampler3D
+                                                                     : SamplerType::Sampler2D;
         if (input.name != expected.name || type != expected.type ||
             (!input.texture && !input.allow_unbound) ||
             (expected.unit >= 0 && expected.unit != static_cast<int>(slot)))
