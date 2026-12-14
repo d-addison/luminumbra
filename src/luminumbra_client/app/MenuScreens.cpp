@@ -30,6 +30,7 @@
 #include <exception>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Client::App {
@@ -38,6 +39,22 @@ using namespace Luminumbra::Client::ScenarioHarness;
 
 namespace {
 using Luminumbra::Rendering::WritePixelBufferPpm;
+
+// The rebuild key and candidate must use the same resolved seed.
+std::pair<std::string, int> PreviewCandidateKey(const Rml_UIManager::PreviewState& pv) {
+    std::string sig = pv.worldType;
+    for (const auto& p : pv.params) {
+        sig += '|';
+        sig += p.path;
+        sig += '=';
+        sig += p.value;
+    }
+    const int seedVal = pv.seed.empty() ? 4242
+                                        : static_cast<int>(Luminumbra::world::ResolveWorldSeed(
+                                              pv.seed, Luminumbra::world::kSeedConversionVersion));
+    sig += "|seed=" + std::to_string(seedVal);
+    return {std::move(sig), seedVal};
+}
 
 bool ReadPreviewPreset(const std::filesystem::path& path, nlohmann::json& preset) {
     bool missing = false;
@@ -440,18 +457,7 @@ void RenderMenuScreens(ClientAppContext& app,
                 // BuildCustomPreset diffs the form against the base preset;
                 // we hand the resolved JSON + data root to the in-memory
                 // loader seam so biome/structure tables resolve correctly.
-                std::string sig = pv.worldType;
-                for (const auto& p : pv.params) {
-                    sig += '|';
-                    sig += p.path;
-                    sig += '=';
-                    sig += p.value;
-                }
-                const int seedVal = pv.seed.empty()
-                                        ? 4242
-                                        : static_cast<int>(Luminumbra::world::ResolveWorldSeed(
-                                              pv.seed, Luminumbra::world::kSeedConversionVersion));
-                sig += "|seed=" + std::to_string(seedVal);
+                const auto [sig, seedVal] = PreviewCandidateKey(pv);
                 if (sig != previewState.lastSig) {
                     previewState.candidate_source_failed = true;
                     previewState.lastSig = sig;

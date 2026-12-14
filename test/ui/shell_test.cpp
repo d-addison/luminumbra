@@ -61,11 +61,12 @@ TEST(Shell, SettingsSchemaAndRoutes) {
     Debug::DeveloperWidgetRegistry registry(bindings);
     App::RegisterGameScreens(registry);
     ASSERT_EQ(registry.List().size(), 10u);
-    for (auto def : registry.List()) {
+    for (const auto& def : registry.List()) {
+        ASSERT_EQ(registry.Find(def.id), &def);
         EXPECT_FALSE(def.category.empty());
         EXPECT_FALSE(def.description.empty());
         EXPECT_FALSE(def.icon.empty());
-        EXPECT_FALSE(registry.Register(def));
+        ASSERT_FALSE(registry.Register(def));
         if (!def.back.empty()) {
             EXPECT_NE(registry.Find(def.back), nullptr);
         } else {
@@ -138,6 +139,25 @@ TEST(Shell, SystemAndEnvironmentSchemas) {
     CheckSchema(host.Systems().parameters);
     CheckSchema(host.Environment({}).parameters);
 }
+TEST(Shell, EnvironmentPreviewExposesDraftValuesWithoutARenderer) {
+    App::AuthoringTools host({}, luminumbra::core::SystemConfig::Defaults());
+    auto edits = host.Environment({}).access;
+    EXPECT_FALSE(host.Preview().time_of_day);
+    EXPECT_EQ(host.Preview().weather_index, 0);
+    edits.write("sky.override", true);
+    edits.write("sky.time", 0.75);
+    edits.write("weather.strength", 0.25);
+    edits.write("weather.mode", std::string("Rain"));
+    const auto rain = host.Preview();
+    EXPECT_EQ(rain.time_of_day, 0.75f);
+    EXPECT_EQ(rain.weather_index, 3);
+    EXPECT_FLOAT_EQ(rain.intensity, 0.25f);
+    edits.write("sky.override", false);
+    edits.write("weather.mode", std::string("Clear"));
+    EXPECT_FALSE(host.Preview().time_of_day);
+    EXPECT_EQ(host.Preview().weather_index, 1);
+    EXPECT_FLOAT_EQ(host.Preview().intensity, 0.0f);
+}
 TEST(Shell, ExportOnlyChangedPropertiesWithCompleteVectors) {
     Debug::ParameterDraft draft;
     draft.Add({"/enabled", "Enabled", true});
@@ -148,4 +168,17 @@ TEST(Shell, ExportOnlyChangedPropertiesWithCompleteVectors) {
     EXPECT_EQ(draft.Changes(), nlohmann::json::parse(R"({"wind":[0,2]})"));
     draft.Access().write("/wind/1", 1.0);
     EXPECT_TRUE(draft.Changes().empty());
+    draft.Add({"/nested/limit", "Limit", 1});
+    draft.Add({"/nested/mode", "Mode", std::string("Live")});
+    draft.Add({"/nested/level", "Level", 0.5});
+    draft.Access().write("/enabled", false);
+    draft.Access().write("/nested/limit", 0);
+    draft.Access().write("/nested/mode", std::string("Storm"));
+    draft.Access().write("/nested/level", 0.25);
+    const auto changes = draft.Changes();
+    EXPECT_EQ(changes,
+              nlohmann::json::parse(
+                  R"({"enabled":false,"nested":{"limit":0,"mode":"Storm","level":0.25}})"));
+    EXPECT_TRUE(changes.at("nested").at("limit").is_number_integer());
+    EXPECT_TRUE(changes.at("nested").at("level").is_number_float());
 }
