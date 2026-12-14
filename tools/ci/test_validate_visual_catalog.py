@@ -163,7 +163,7 @@ class CatalogTests(unittest.TestCase):
         path = self.root / "src/luminumbra_client/core/RuntimeScenarioConfig.h"
         previous = path.read_bytes()
         try:
-            path.write_bytes(previous + b'\nbool new_capture() { return scenario == "new_capture"; }\n')
+            path.write_bytes(previous + b'\nbool new_capture() { return scenario == ScenarioName::new_capture; }\n')
             self.rejected("selector discovery")
         finally:
             path.write_bytes(previous)

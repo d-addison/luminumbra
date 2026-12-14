@@ -4804,7 +4804,7 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
             body = block(self.config, parser)
             self.assertIn("ParseTemporalAuditRuntimeOptions(argc, argv)", body)
         admission = block(self.config, "ParseTemporalAuditRuntimeOptions(int argc")
-        self.assertIn('scenario != "temporal_audit"', admission)
+        self.assertIn("scenario != ScenarioName::temporal_audit", admission)
         for condition in ("request.start_tick != 0", "request.ticks_per_second != 30",
                           "request.ticks_per_day != 162000", "request.dawn_tick != 27000",
                           "request.dusk_tick != 135000", "!diagnostics.enabled"):
@@ -7363,14 +7363,14 @@ class DiagnosticScenarioCaptureWiring(unittest.TestCase):
         config = block(read(CLIENT / "core/RuntimeScenarioConfig.cpp"),
                        "RuntimePathOptions ParseRuntimePathOptions(")
         admission = block(config, "if (diagnostics.enabled && !temporal_audit)")
-        supported = set(re.findall(r'scenario == "([^"]+)"', admission))
+        supported = set(re.findall(r"scenario == ScenarioName::(\w+)", admission))
         self.assertEqual(supported, {"world_visual_sweep",
                                      "lod_seam_arrival_smoke", "lod_ground_smoke", "skybox_visual_smoke",
                                      "cloud_shadow_smoke", "timeofday_sweep_smoke", "player_view_smoke",
                                      "skinned_mesh_visual_smoke", "creature_slice_smoke"})
-        unsupported = admission[admission.index("for (const auto* unsupported :"):]
+        unsupported = admission[admission.index("for (const auto unsupported :"):]
         unsupported = unsupported[:unsupported.index("})")]
-        self.assertEqual(set(re.findall(r'"([^"]+)"', unsupported)),
+        self.assertEqual(set(re.findall(r"ScenarioName::(\w+)", unsupported)),
                          {"window_mode_stress_smoke", "material_visual_smoke", "farlod_horizon_smoke", "water_visual_smoke",
                           "weather_visual_smoke", "particle_emitter_determinism_smoke",
                           "foliage_visual_smoke", "precipitation_smoke"})
