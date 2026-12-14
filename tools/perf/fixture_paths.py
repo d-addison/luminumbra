@@ -55,20 +55,23 @@ def contain_path(root: Path, path: Path) -> Path:
     would hide a link that leaves the root and then re-enters it. Backslashes
     in POSIX directory entries are literal characters, not reference separators.
     """
-    selected_root = root.absolute()
-    root = root.resolve()
-    supplied = path.absolute()
-    if supplied.is_relative_to(selected_root):
+    # Anchor relative spellings without absolute(), which can cancel parent
+    # components on some hosts. Only the caller-selected authority is resolved.
+    selected_root = root if root.is_absolute() else Path.cwd() / root
+    supplied = path if path.is_absolute() else Path.cwd() / path
+    root = selected_root.resolve()
+    try:
         relative = supplied.relative_to(selected_root)
-    else:
+    except ValueError:
         # GetLongPathName expands DOS aliases without following reparse points.
         # Expand only the existing root prefix, so missing children stay valid.
         if os.name == "nt" and not supplied.is_relative_to(root):
             prefix = Path(*supplied.parts[:len(root.parts)])
             supplied = _windows_long_path(prefix).joinpath(*supplied.parts[len(root.parts):])
-        if not supplied.is_relative_to(root):
-            raise ValueError(f"fixture reference escapes root: {path}")
-        relative = supplied.relative_to(root)
+        try:
+            relative = supplied.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"fixture reference escapes root: {path}") from exc
     if ".." in relative.parts:
         raise ValueError(f"fixture reference escapes root: {relative}")
     contained = root / relative

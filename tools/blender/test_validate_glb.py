@@ -26,7 +26,7 @@ class ValidateGlbTests(unittest.TestCase):
             [sys.executable, str(FIXTURE_GENERATOR), "--output-dir", str(cls.fixture_dir)],
             check=False,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="strict",
         )
         if result.returncode != 0:
             raise RuntimeError(f"fixture generation failed: {result.stderr}")
@@ -40,7 +40,7 @@ class ValidateGlbTests(unittest.TestCase):
             [sys.executable, str(VALIDATOR), str(self.fixture_dir / fixture)],
             check=False,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="strict",
         )
         self.assertTrue(result.stdout, result.stderr)
         return result, json.loads(result.stdout)
@@ -117,7 +117,7 @@ class ValidateGlbTests(unittest.TestCase):
             [sys.executable, str(VALIDATOR)],
             check=False,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="strict",
         )
         self.assertEqual(result.returncode, 2)
         error = json.loads(result.stderr)

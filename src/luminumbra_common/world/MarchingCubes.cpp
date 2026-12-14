@@ -1801,20 +1801,24 @@ void PolygoniseTerrain(const Systems::SHIELD_WorldSystem& world_system,
     // that only this chunk can emit.
     bool has_solid = false;
     bool has_air = false;
+    bool has_non_finite = !std::isfinite(isolevel);
 
+    // Validate the entire fixed-size lattice (at most kFullLatticeCount samples),
+    // including samples after the first crossing and those skipped at coarse LODs.
     for (float val : chunk.sdf_data) {
+        if (!std::isfinite(val)) {
+            has_non_finite = true;
+            break;
+        }
         if (val < isolevel) {
             has_solid = true;
         } else {
             has_air = true;
         }
-        if (has_solid && has_air) {
-            break;
-        }
     }
 
-    if (!has_solid || !has_air) {
-        // Chunk is entirely above or below the surface
+    if (has_non_finite || !has_solid || !has_air) {
+        // Invalid input or a chunk entirely above or below the surface.
         chunk.mesh_vertices.clear();
         chunk.mesh_indices.clear();
         const auto elapsed_us =

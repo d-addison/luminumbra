@@ -501,7 +501,7 @@ raise SystemExit(module["main"](sys.argv[3:]))
 """
         child = subprocess.run([sys.executable, "-I", "-B", "-c", program,
                                 str(MODULE_PATH), str(count), *self.base_args(), *options],
-                               capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                               capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
         self.remember_custody(child.stderr)
         self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
 
@@ -1861,7 +1861,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
                                   str(self.root), str(self.matrix_path), str(ready),
                                   "publish" if during_publication else "prepare", self.base_args()[-1]],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True)
+                                 stderr=subprocess.PIPE, text=True, encoding="utf-8")
         def cleanup() -> None:
             if child.poll() is None:
                 child.kill()
@@ -2612,7 +2612,7 @@ script.write_text('changed input', encoding='utf-8')
 """
         child = subprocess.run([sys.executable, "-I", "-B", "-c", program,
                                 str(self.root), str(args.write_doc)],
-                               capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                               capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
         self.assertEqual(child.returncode, 0, (child.stdout, child.stderr))
         self.assertIn("ExternalContract", MODULE.index_tests(self.root).ctest_names)
         self.assertErrorContains(baseline_matrix(), "file not found: tools/run.ps1")
@@ -6045,7 +6045,7 @@ raise SystemExit(module["main"](sys.argv[5:]))
         with self.subTest(denied=denied), self.retargetable_path(inventory, denied=denied) as (first, second, retarget):
             child = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(MODULE_PATH),
                                     str(inventory), str(first), str(second), *self.base_args(),
-                                    "--refresh-inventory"], capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                                    "--refresh-inventory"], capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
             self.remember_custody(child.stderr)
             self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
             journal = MODULE._refresh_lock_path(self.root).with_suffix(".transaction")
@@ -6403,7 +6403,7 @@ raise SystemExit(module["main"](sys.argv[3:]))
             self.interrupted_refresh(3)
             child = subprocess.run([sys.executable, "-I", "-B", "-c", program,
                                     str(MODULE_PATH), str(count), *self.base_args()],
-                                   capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
             self.remember_custody(child.stderr)
             self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
             with mock.patch.object(MODULE, "load_matrix",
@@ -7517,7 +7517,7 @@ options = ["--enroll-preparation"] if mode == "enroll" else (["--refresh-invento
 raise SystemExit(checker.main(sys.argv[4:] + options))
 '''
         child = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(MODULE_PATH), mode, boundary, *args],
-                               capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                               capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
         self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
         self.assertNotIn("preparation custody receipt:", child.stderr)
         self.assertEqual(child.stdout, "")
@@ -7677,14 +7677,14 @@ g["_replace_outputs"]([(journal.parent / "output", "candidate\r\n")], journal=jo
             output.write_bytes(b"original\r\n")
             receipt = MODULE._PreparationCustody.create(journal)
             child = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(MODULE_PATH),
-                                    str(journal), receipt, phase], capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                                    str(journal), receipt, phase], capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
             self.assertEqual(child.returncode, 73, (child.stdout, child.stderr))
             self.assertTrue(list(base.glob(".acceptance-*")))
             restart = subprocess.run([sys.executable, "-I", "-B", "-c",
                 'import importlib.util,pathlib,sys;spec=importlib.util.spec_from_file_location("acceptance_child",sys.argv[1]);'
                 'checker=importlib.util.module_from_spec(spec);sys.modules[spec.name]=checker;spec.loader.exec_module(checker);'
                 'checker._recover_outputs(pathlib.Path(sys.argv[2]),sys.argv[3])',
-                str(MODULE_PATH), str(journal), receipt], capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                str(MODULE_PATH), str(journal), receipt], capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
             self.assertEqual(restart.returncode, 0, (restart.stdout, restart.stderr))
             self.assertEqual(output.read_bytes(), b"candidate\r\n" if phase == "commit" else b"original\r\n")
             self.assertEqual(list(base.glob(".acceptance-*")), [])
@@ -8747,7 +8747,7 @@ class AcceptanceSelectionTests(_PhaseCase):
                 preparation.finish()
             # Exercise the shared interruption oracle with real escaped paths
             # on every host, including hosts without Windows path semantics.
-            unicode_root = base / "caf\u00e9"
+            unicode_root = base / "caf\u00e9-\u96ea"
             unicode_root.mkdir()
             with mock.patch.object(tempfile, "tempdir", str(unicode_root)):
                 self.preparation_exit("original", "create", True)
@@ -8970,7 +8970,7 @@ raise SystemExit("termination boundary was not reached")
             try:
                 child = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(MODULE_PATH),
                                         str(base), phase, boundary, str(int(after)), "2" if candidate else "1", str(output_count)],
-                                       capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                                       capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
             except subprocess.TimeoutExpired as error:
                 # subprocess.run has killed/reaped the child. Keep the original
                 # exception and streams; expose bounded stderr in hosted logs.
@@ -8995,6 +8995,8 @@ raise SystemExit("termination boundary was not reached")
             snapshot = {path: (path.read_bytes(), path.stat()) for path in base.iterdir() if path.is_file()}
             restart = r'''
 import pathlib, importlib.util, sys
+# The parent decodes the pipe as UTF-8 even on Windows with an ANSI code page.
+sys.stderr.reconfigure(encoding="utf-8")
 spec = importlib.util.spec_from_file_location("acceptance_child", sys.argv[1])
 checker = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = checker
@@ -9013,10 +9015,13 @@ except (g["MatrixError"], OSError) as error:
     raise SystemExit(2)
 '''
             resumed = subprocess.run([sys.executable, "-I", "-B", "-c", restart, str(MODULE_PATH), str(journal), phase, str(output_count)],
-                                     capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                                     capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
             if any(path.exists() for path in markers):
                 self.assertEqual(resumed.returncode, 2, (resumed.stdout, resumed.stderr))
                 self.assertIn("uncertain recovery preparation", resumed.stderr)
+                for marker in markers:
+                    if marker.exists():
+                        self.assertIn(str(marker), resumed.stderr)
                 self.assertEqual(set(snapshot), {path for path in base.iterdir() if path.is_file()})
                 for path, (data, identity) in snapshot.items():
                     self.assertEqual(path.read_bytes(), data)
@@ -9077,7 +9082,7 @@ watchdog.start()
 watchdog.join()
 '''
         bounded = run([sys.executable, "-I", "-B", "-c", control],
-                      capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                      capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
         self.assertEqual(bounded.returncode, 0, bounded.stderr)
         self.assertEqual(bounded.stdout, "")
         records = bounded.stderr.encode("ascii").splitlines(keepends=True)
@@ -9101,7 +9106,7 @@ watchdog.join()
                                  "atexit.register(watchdog.cancel)")
         control += "main_thread = -1\ndump_stack()\n"
         normal = run([sys.executable, "-I", "-B", "-c", control],
-                     capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                     capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
         self.assertEqual(normal.returncode, 0, normal.stderr)
         self.assertEqual(normal.stdout, "")
         self.assertEqual(normal.stderr, "phase=imports\nstack-main-limit6=\ncancelled\n")
@@ -9585,7 +9590,7 @@ watchdog.join()
         with self.subTest(value=value):
             child = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
                                     "--contract-partition", value],
-                                   capture_output=True, text=True, timeout=_CHILD_DEADLINE)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=_CHILD_DEADLINE)
             self.assertEqual(child.returncode, 1)
             self.assertIn("invalid contract partition" if value != "unknown" else
                           "invalid literal for int()", child.stderr)

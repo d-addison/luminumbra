@@ -40,6 +40,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -3517,34 +3518,60 @@ TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAfterValidationDela
     EXPECT_NE(member->fnv64, stale.fnv64);
 }
 
-TEST(WorldSaveRegionFormat, RoutineSaveCommitsFreshWriterDigestWithoutRegionRead) {
+TEST(WorldSaveRegionFormat, PausedWrittenDigestValidationCannotSettleAStaleDigest) {
     namespace P = Luminumbra::Persistence;
-    TempSaveDir save("fresh_writer_digest");
-    WorldStreamingState state;
-    const auto chunk = state.get_or_create_chunk({0, 0, 0});
-    chunk->sdf_data.assign(17 * 17 * 17, -2.125f);
-    for (std::uint64_t tick : {1u, 2u}) {
-        P::SaveTransaction transaction(save.path, tick, {}, &WorldSaveService::member_digest);
+    struct ResetClock {
+        ~ResetClock() {
+            P::detail::set_written_digest_clock_offset_for_testing(0);
+        }
+    } reset_clock;
+    constexpr std::int64_t kClockShift = 3'600'000'000'000;
+    // The first case models a pause; the second prevents a backward clock adjustment
+    // from making fresh output appear older than the captured validation start.
+    for (const auto& [start_offset, recorded_offset] :
+         {std::pair{-kClockShift, kClockShift}, std::pair{kClockShift, -kClockShift}}) {
+        SCOPED_TRACE(start_offset);
+        P::detail::set_written_digest_clock_offset_for_testing(start_offset);
+        TempSaveDir save("paused_written_digest");
+        WorldStreamingState state;
+        state.get_or_create_chunk({0, 0, 0})->sdf_data.assign(17 * 17 * 17, -2.125f);
+        WorldSaveService::SaveFactsScope facts(save.path);
+        P::SaveTransaction transaction(save.path, 1, {}, &WorldSaveService::member_digest);
+        const auto validation_started = P::SaveTransaction::written_digest_validation_start();
         ASSERT_TRUE(transaction.begin(nullptr));
-        chunk->sdf_data.front() -= 1.0f;
         ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
+        const auto region = WorldSaveService::region_file_path(save.path, 0, 0);
+        P::SavedInputFile::Version version{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_version(region, version, missing));
+        ASSERT_FALSE(missing);
+        P::MemberDigest actual;
+        std::string error;
+        ASSERT_TRUE(
+            WorldSaveService::member_digest(save.path, "chunks/region/r.0.0.lmr", actual, error))
+            << error;
+        auto stale = actual;
+        stale.fnv64 ^= 1;
+        // Model a same-size overwrite that restores mtime inside the same timestamp tick:
+        // the supplied digest is stale, but the complete native version still matches.
+        // Shift only the digest clock after validation, without sleeping or depending on
+        // filesystem granularity. Neither a pause nor a rollback may make the version trusted.
+        P::detail::set_written_digest_clock_offset_for_testing(recorded_offset);
+        transaction.remember_written_digest(region, stale, version, validation_started);
         const auto reads = WorldSaveService::region_read_count_for_testing();
         std::vector<std::string> errors;
         ASSERT_TRUE(transaction.commit(&errors)) << ::testing::PrintToString(errors);
-        EXPECT_EQ(WorldSaveService::region_read_count_for_testing(), reads);
+        EXPECT_GT(WorldSaveService::region_read_count_for_testing(), reads);
+        P::SnapshotIndex index;
+        ASSERT_TRUE(P::read_snapshot_index(save.path, index, nullptr));
+        const auto member =
+            std::find_if(index.members.begin(), index.members.end(), [](const auto& value) {
+                return value.path == "chunks/region/r.0.0.lmr";
+            });
+        ASSERT_NE(member, index.members.end());
+        EXPECT_EQ(member->bytes, actual.bytes);
+        EXPECT_EQ(member->fnv64, actual.fnv64);
     }
-    P::MemberDigest actual;
-    std::string error;
-    constexpr auto region = "chunks/region/r.0.0.lmr";
-    ASSERT_TRUE(WorldSaveService::member_digest(save.path, region, actual, error)) << error;
-    P::SnapshotIndex index;
-    ASSERT_TRUE(P::read_snapshot_index(save.path, index, nullptr));
-    const auto member = std::find_if(
-        index.members.begin(), index.members.end(), [](const auto& m) { return m.path == region; });
-    ASSERT_NE(member, index.members.end());
-    EXPECT_EQ(member->generation, 2u);
-    EXPECT_EQ(member->bytes, actual.bytes);
-    EXPECT_EQ(member->fnv64, actual.fnv64);
 }
 
 // Blocks until a file created now carries a later change time than the reference, so a write

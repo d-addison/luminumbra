@@ -36,6 +36,9 @@ import unittest
 from unittest import mock
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hang_guard import HANG_GUARD_SECONDS
+
 MODULE_PATH = Path(__file__).with_name("rmlui_source.py")
 LOADER = importlib.util.spec_from_file_location("rmlui_source", MODULE_PATH)
 assert LOADER and LOADER.loader
@@ -47,7 +50,7 @@ ROOT = MODULE_PATH.resolve().parents[2]
 # depend on host load (#1721). Ordering uses readiness signals (events, pipes,
 # marker files); the limits below cost time only when the code under test is
 # broken. tools/ci/test_wallclock_waits.py refuses short literal waits.
-HANG_GUARD = 60
+HANG_GUARD = HANG_GUARD_SECONDS
 # These two stay distinct from HANG_GUARD so fault-injection tests can tell
 # which wait a mocked join or event belongs to.
 LAUNCH_READY_GUARD = 75
@@ -79,7 +82,10 @@ def read_process_state(pid):
         text = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii")
     except (FileNotFoundError, ProcessLookupError):
         return None
-    return text.rsplit(") ", 1)[1][0]
+    fields = text.rsplit(") ", 1)
+    if len(fields) != 2 or not fields[1]:
+        raise AssertionError("invalid process status")
+    return fields[1][0]
 
 
 def wait_for_process_death(pid, guard=HANG_GUARD, *, read_state=read_process_state,
@@ -1996,7 +2002,7 @@ class DeliveryRefusals(unittest.TestCase):
         manifest = "vendor/rmlui/rmlui-6.1-source.json"
         result = subprocess.run([sys.executable, "-I", "-B", str(MODULE_PATH),
                                  "init", "--root", str(self.w.root)],
-                                capture_output=True, text=True, check=False)
+                                capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.w.owner_path.read_bytes())["delivery"], self.spec.delivery)
         self.assertEqual(self.spec.manifest_bytes, (ROOT / manifest).read_bytes())
@@ -2005,7 +2011,7 @@ class DeliveryRefusals(unittest.TestCase):
         self.assertIn('set(_rmlui_manifest "${CMAKE_SOURCE_DIR}/' + manifest + '")',
                       (ROOT / "cmake/rmlui_source.cmake").read_text(encoding="utf-8", errors="strict"))
         result = subprocess.run(["git", "check-attr", "text", "eol", "--", manifest],
-                                cwd=ROOT, capture_output=True, text=True, check=True,
+                                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True,
                                 env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
         self.assertEqual(result.stdout.splitlines(),
                          [manifest + ": text: set", manifest + ": eol: lf"])
@@ -2033,7 +2039,7 @@ class DeliveryRefusals(unittest.TestCase):
                            f"if [[ $1 == python ]]; then return {initialization_exit}; fi; }}\n"
                            + fragment + "\nprintf '%s' \"$rc\"\n")
                 result = subprocess.run([bash_executable(), "-c", harness], cwd=root,
-                                        capture_output=True, text=True, check=True)
+                                        capture_output=True, text=True, encoding="utf-8", check=True)
                 calls = (root / "calls").read_text(encoding="utf-8", errors="strict").splitlines()
                 self.assertEqual(calls, (["python", "cmake"] if initialization_exit == 0 else ["python"])
                                  if current else ["cmake"])
@@ -2141,7 +2147,7 @@ class PairedWorkflowInitialization(unittest.TestCase):
         harness = ('python3() { "$FIXTURE_PYTHON" "$@"; }\n'
                    'cmake() { python3 -I -B boundary.py "$@"; }\n' + self.fragment)
         return subprocess.run([bash_executable(), "-e", "-o", "pipefail", "-c", harness],
-                              cwd=self.root, capture_output=True, text=True, check=False,
+                              cwd=self.root, capture_output=True, text=True, encoding="utf-8", check=False,
                               env=dict(os.environ, FIXTURE_PYTHON=Path(sys.executable).as_posix(),
                                        GITHUB_WORKSPACE=self.root.as_posix()))
 
@@ -2328,7 +2334,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
 
     def initialize(self, build):
         result = subprocess.run([sys.executable, "-I", "-B", str(self.root / "tools/ci/rmlui_source.py"),
-                                 "init", "--root", str(build)], capture_output=True, text=True, check=False)
+                                 "init", "--root", str(build)], capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return (build / ".rmlui-owner.json").read_bytes()
 
@@ -2336,7 +2342,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         args = ["cmake", "-S", str(self.root), "-B", str(build), "-G", "Ninja"]
         if executable is not None:
             args.append("-DPython3_EXECUTABLE=" + executable)
-        return subprocess.run(args, capture_output=True, text=True, check=False)
+        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", check=False)
 
     def test_ucrt_workflow_binds_bootstrap_interpreter_at_real_cmake_boundary(self):
         workflow = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
@@ -2363,7 +2369,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         script = ('python3() { "$FIXTURE_PYTHON" "$@"; }\n'
                   'cygpath() { printf \'%s\\n\' "$2"; }\n' + initializer + "\n" + configure)
         result = subprocess.run([bash_executable(), "-e", "-o", "pipefail", "-c", script],
-                                cwd=self.root, capture_output=True, text=True, check=False,
+                                cwd=self.root, capture_output=True, text=True, encoding="utf-8", check=False,
                                 env=dict(os.environ, FIXTURE_PYTHON=Path(sys.executable).as_posix(),
                                          CI_PYTHON_EXECUTABLE=Path(sys.executable).as_posix()))
         output = result.stdout + result.stderr
@@ -2424,13 +2430,13 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         build = self.root / "build"
         helper = str(self.root / "tools/ci/rmlui_source.py")
         initialized = subprocess.run([sys.executable, "-I", "-B", "-c", self.mixed_writer_program(),
-                                      helper, str(build)], capture_output=True, text=True, check=False)
+                                      helper, str(build)], capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(initialized.returncode, 0, initialized.stdout + initialized.stderr)
         owner = (build / ".rmlui-owner.json").read_bytes()
         self.assertNotEqual(json.loads(owner)["root"], str(build))
         self.assertTrue(os.path.samefile(json.loads(owner)["root"], build))
         refused = subprocess.run([sys.executable, "-I", "-B", helper, "preflight", "--root", str(build)],
-                                 capture_output=True, text=True, check=False)
+                                 capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("workspace ownership root mismatch", refused.stdout + refused.stderr)
         self.assertEqual((build / ".rmlui-owner.json").read_bytes(), owner)
@@ -2444,7 +2450,7 @@ class BootstrapInterpreterBinding(unittest.TestCase):
         writer = self.mixed_writer_program()
         initialized = subprocess.run([sys.executable, "-I", "-B", "-c", writer,
                                       str(self.root / "tools/ci/rmlui_source.py"), str(build)],
-                                     capture_output=True, text=True, check=False)
+                                     capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(initialized.returncode, 0, initialized.stdout + initialized.stderr)
         owner = (build / ".rmlui-owner.json").read_bytes()
         self.assertNotEqual(json.loads(owner)["root"], str(build))
@@ -2924,9 +2930,9 @@ class OwnedCommandLifetime(unittest.TestCase):
         # for the death (bounded) before asserting that no work continues.
         if os.name == "posix":
             if (Path("/proc") / str(pid) / "stat").exists():
-                state = wait_for_process_death(pid)
+                state = wait_for_process_death(pid, sleep=time.sleep, clock=time.monotonic)
                 self.assertIn(state, PROCESS_DEAD_STATES,
-                              f"descendant still in state {state!r} after {HANG_GUARD} s")
+                              f"descendant did not stop; descendant still in state {state!r} after {HANG_GUARD} s")
         else:
             import ctypes
             from ctypes import wintypes
@@ -3600,7 +3606,7 @@ class CommandCancellationContract(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-I", "-B", "-c", script, ignored, str(Path(__file__).resolve()),
                      *["CommandCancellationContract." + case for case in cases]],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG_GUARD)
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("Ran 5 tests", result.stderr)
 
@@ -3840,7 +3846,7 @@ class CommandCancellationContract(unittest.TestCase):
                         print('retired-and-restored', flush=True)
                         '''), encoding="utf-8")
                     process = subprocess.Popen([sys.executable, "-I", "-B", str(script),
-                                                str(MODULE_PATH.resolve()), str(root), mode, str(signum)],
+                                                str(MODULE_PATH.resolve()), str(root), mode, str(int(signum))],
                                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                     reader = None
                     try:
@@ -4896,7 +4902,7 @@ class FixtureCleanupCustody(unittest.TestCase):
                     with self.subTest(script=script):
                         result = subprocess.run(
                             [sys.executable, "-I", "-B", str(MODULE_PATH.with_name(script)), case],
-                            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG_GUARD)
+                            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD)
                         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                         self.assertIn("UNAVAILABLE: RmlUiFixture:", result.stderr)
                         self.assertNotIn("ERROR: setUpClass", result.stderr)
@@ -5086,6 +5092,61 @@ def command_partition(suite, partition):
 
 
 class FixtureWorkContracts(unittest.TestCase):
+    def test_child_exit_observation_handles_missing_invalid_and_expired_status(self):
+        self.root = Path("fixture")
+        cases = ((FileNotFoundError(), None, ""),
+                 (PermissionError("denied"), PermissionError, "denied"),
+                 ("", AssertionError, "invalid process status"),
+                 ("123 (child) ", AssertionError, "invalid process status"),
+                 ("123 (child) R", AssertionError, "descendant did not stop"),
+                 ("123 (nested ) child) Z", None, ""))
+        for record, error, message in cases:
+            with self.subTest(record=record), \
+                    mock.patch.object(os, "name", "posix"), \
+                    mock.patch.object(Path, "stat", return_value=mock.Mock(st_size=1)), \
+                    mock.patch.object(Path, "exists", return_value=True), \
+                    mock.patch.object(Path, "read_text", side_effect=["123", record]), \
+                    mock.patch.object(time, "monotonic", side_effect=[0, HANG_GUARD]), \
+                    mock.patch.object(time, "sleep"), \
+                    (self.assertRaisesRegex(error, message) if error else contextlib.nullcontext()):
+                OwnedCommandLifetime.assert_child_stopped(self)
+
+    def test_windows_child_exit_observation_uses_a_bounded_wait(self):
+        import ctypes
+        self.root = Path("fixture")
+        for handle, status, last_error, fails in ((1, 0, 0, False), (1, 258, 0, True),
+                                                  (0, 0, 87, False), (0, 0, 5, True)):
+            api = mock.Mock()
+            api.OpenProcess.return_value = handle
+            api.WaitForSingleObject.return_value = status
+            with self.subTest(handle=handle, status=status, last_error=last_error), \
+                    mock.patch.object(os, "name", "nt"), \
+                    mock.patch.object(Path, "stat", return_value=mock.Mock(st_size=1)), \
+                    mock.patch.object(Path, "read_text", return_value="123"), \
+                    mock.patch.object(time, "sleep"), \
+                    mock.patch.object(ctypes, "WinDLL", return_value=api, create=True), \
+                    mock.patch.object(ctypes, "get_last_error", return_value=last_error, create=True), \
+                    (self.assertRaises(AssertionError) if fails else contextlib.nullcontext()):
+                OwnedCommandLifetime.assert_child_stopped(self)
+            if handle:
+                api.WaitForSingleObject.assert_called_once_with(1, HANG_GUARD * 1000)
+                api.CloseHandle.assert_called_once_with(1)
+            else:
+                api.WaitForSingleObject.assert_not_called()
+                api.CloseHandle.assert_not_called()
+
+    def test_child_exit_observation_waits_through_running_state(self):
+        owner = self
+        owner.root = Path("fixture")
+        # A stopped writer may still be runnable before the kernel publishes Z.
+        with mock.patch.object(os, "name", "posix"), \
+                mock.patch.object(Path, "stat", return_value=mock.Mock(st_size=1)), \
+                mock.patch.object(Path, "exists", return_value=True), \
+                mock.patch.object(Path, "read_text", side_effect=["123", "123 (child) R", "123 (child) Z"]) as read, \
+                mock.patch.object(time, "sleep"):
+            OwnedCommandLifetime.assert_child_stopped(owner)
+        self.assertEqual(read.call_count, 3)
+
     def test_configured_fixture_refuses_missing_receipt_without_download(self):
         class Fixture(SourceFiles):
             pass

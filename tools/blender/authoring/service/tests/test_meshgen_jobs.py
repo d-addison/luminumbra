@@ -30,6 +30,9 @@ from meshgen_http_fixture import MemoryMockServer, client_factory, RuleAssertion
 sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 
 def completed_result(future, phase):
     # Synchronous execution or an independent handshake/join must establish

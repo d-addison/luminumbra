@@ -65,8 +65,9 @@ std::filesystem::path ResolveRuntimeRoot(const char* argv0,
 
     std::error_code ec;
     AddAncestorCandidates(candidates, std::filesystem::current_path(ec));
-    if (argv0 && argv0[0] != '\0') {
-        AddAncestorCandidates(candidates, std::filesystem::path(argv0).parent_path());
+    const auto executable = Filesystem::ExecutablePath(argv0);
+    if (!executable.empty()) {
+        AddAncestorCandidates(candidates, executable.parent_path());
     }
 
     for (const std::filesystem::path& candidate : candidates) {

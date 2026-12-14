@@ -250,9 +250,12 @@ public:
                                   const std::array<std::uint64_t, 3>& control,
                                   std::array<std::array<std::uint64_t, 8>, 3>& versions,
                                   std::vector<std::string>* errors);
-    // Capture before validating or writing the bytes. Recent file stamps alone
-    // cannot distinguish a same-tick overwrite. A writer that bound its exact
-    // output across publication can also supply its observation revision.
+    // A writer may supply a digest of its admitted output, bound to the installed native
+    // version. Commit reuses it only for the standard member validator and an unchanged file.
+    // Capture `validation_started` before validating or writing the bytes. A version whose
+    // timestamps are not safely older than the earlier of that sample and transaction
+    // construction is never remembered; commit re-reads and re-hashes it. A supplied
+    // observation revision only narrows reuse to the publication that produced the digest.
     static std::int64_t written_digest_validation_start();
     void remember_written_digest(const std::filesystem::path& destination,
                                  const MemberDigest& digest,
@@ -343,6 +346,7 @@ private:
     std::uint64_t m_tick = 0;
     std::vector<std::array<float, 3>> m_anchors;
     MemberDigestFn m_digest_fn = nullptr;
+    const std::int64_t m_digest_validation_started_at_ns;
     CreatedWorldArtifacts* m_artifacts = nullptr;
     State m_state = State::Idle;
     SnapshotIndex m_previous;

@@ -235,6 +235,16 @@ class PackageTests(unittest.TestCase):
                         with self.subTest(suffix=suffix, separator=separator, transform=label), \
                                 patch.object(zipfile.os, "sep", separator):
                             self.make_archive(path, {transform(name): self.member_payload(name) for name in valid})
+                            if suffix == ".zip" and separator == "\\" and label == "backslash":
+                                with validator.open_archive(path) as archive:
+                                    member = next(item for item in archive.infolist()
+                                                  if item.orig_filename.endswith("game-asset-packs.json"))
+                                    # Exercise the real Windows index mismatch: raw-name reads fail,
+                                    # while the normalized name and the retained ZipInfo both work.
+                                    with self.assertRaises(KeyError):
+                                        archive.getinfo(member.orig_filename)
+                                    self.assertIs(archive.getinfo(member.filename), member)
+                                    self.assertTrue(validator.manifest_paths(archive, member))
                             code, output = self.run_main(path)
                             self.assertEqual(code, 0, output)
                 self.make_archive(path, valid + ["pkg/DATA/audio/music.bank.json"])
@@ -581,6 +591,31 @@ class PackageTests(unittest.TestCase):
                             # Reading under a backslash separator replays Windows,
                             # where ZipInfo rewrites .filename on every host read.
                             self.assertEqual(validator.names(path), members)
+
+    def assert_nul_member_refused(self, names):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "package.zip"
+            for name in names:
+                for separator in ("/", "\\"):
+                    with self.subTest(name=name, separator=separator), patch.object(zipfile.os, "sep", separator):
+                        self.make_archive(path, [name])
+                        with validator.open_archive(path) as archive:
+                            member = archive.infolist()[0]
+                            self.assertEqual(member.orig_filename, name)
+                            self.assertEqual(member.filename, name.split("\x00")[0].replace(separator, "/"))
+                        code, output = self.run_main(path)
+                        self.assertEqual(code, 1, output)
+                        self.assertIn("NUL in package entry", output)
+                        self.assertNotIn("PASS", output)
+
+    def test_nul_in_forbidden_extension_is_refused(self):
+        self.assert_nul_member_refused(("pkg/sound.wav\x00.txt", "pkg\\sound.WAV\x00.txt",
+                                        "pkg/readme\x00.txt", "\x00readme", "pkg/readme\x00"))
+
+    def test_nul_in_forbidden_path_is_refused(self):
+        self.assert_nul_member_refused(("pkg/.banso\x00suffix", "pkg\\references\x00suffix",
+                                        "pkg/assets/audio\x00suffix", "pkg/res/audio\x00suffix",
+                                        "pkg/vendor/steamworks\x00suffix", "pkg/dir\x00suffix/"))
 
     def test_main_and_cli_real_archives_and_multiple_inputs(self):
         with tempfile.TemporaryDirectory() as temp:

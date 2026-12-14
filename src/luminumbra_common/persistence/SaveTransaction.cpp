@@ -150,9 +150,13 @@ constexpr bool kNeedsFileReceipts = true;
 constexpr bool kNeedsFileReceipts = false;
 #endif
 
-// File stamps within this window of validation (or in the future) cannot
-// distinguish a same-size overwrite with restored mtime. Writer-owned output
-// has additional evidence from the write handle and the publication itself.
+// File timestamps come from a coarse kernel clock: two writes inside one tick can leave
+// identical change times. A digest recorded for a file whose stamp is not older than this
+// window before validation started (or lies in the future) cannot be bound to the file by
+// its version: a later same-size write with a restored mtime could keep the version unchanged.
+// Such digests are never kept, even for writer-owned output: an external same-size overwrite
+// inside the same tick is invisible to the publication bookkeeping. Commit re-reads the file
+// instead. The window is wider than any supported timestamp granularity.
 constexpr std::int64_t kWrittenDigestRacyWindowNs = 2'000'000'000;
 
 std::atomic<std::int64_t>& WrittenDigestClockOffsetNs() {
@@ -3562,6 +3566,7 @@ SaveTransaction::SaveTransaction(std::filesystem::path save_dir,
     , m_tick(tick)
     , m_anchors(std::move(anchors))
     , m_digest_fn(digest_fn)
+    , m_digest_validation_started_at_ns(WrittenDigestNowNs())
     , m_artifacts(artifacts) {
     if (ActiveTransaction() == nullptr) {
         ActiveTransaction() = this;
@@ -4498,7 +4503,8 @@ void SaveTransaction::defer_until_commit(std::function<void()> action) {
 }
 
 namespace detail {
-// Test seam (declared only in the test support header): shift the validation clock.
+// Test seam (declared only in the test support header): shifts the digest clock,
+// so racy and settled files are reproduced on any filesystem.
 void set_written_digest_clock_offset_for_testing(std::int64_t nanoseconds) {
     WrittenDigestClockOffsetNs().store(nanoseconds, std::memory_order_release);
 }
@@ -4519,8 +4525,14 @@ void SaveTransaction::remember_written_digest(const fs::path& destination,
     if (!RelativePublicationPath(m_save_dir, destination, relative) ||
         !m_protected.contains(relative))
         return;
-    if (WrittenDigestIsRacy(version, validation_started) &&
-        publication_revision != snapshot_observation_revision()) {
+    // A newer write supersedes any earlier record, trusted or not.
+    // Construction precedes every admitted byte validation/write, and the writer's own
+    // start sample precedes its bytes. The earliest sample wins: a pause after validation
+    // must not age a same-tick overwrite into a settled version, and a later or backward
+    // clock sample may only tighten admission.
+    const auto validation_started_at =
+        std::min({m_digest_validation_started_at_ns, validation_started, WrittenDigestNowNs()});
+    if (WrittenDigestIsRacy(version, validation_started_at)) {
         m_written_digests.erase(relative);
         return;
     }
