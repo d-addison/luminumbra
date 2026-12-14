@@ -10201,6 +10201,31 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
     };
 }
 
+namespace {
+// Reads and validates the saved creature roster against the loaded region,
+// ground and plant authority. Returns the refusal, or an empty string when valid.
+std::string LoadSavedCreatureRoster(const SavedInputFile& input,
+                                    const world::ActiveRegionLedger& ledger,
+                                    const world::GroundObjectStore& ground,
+                                    const Ecs::EntityRegistrySnapshot& plants,
+                                    const std::stop_token& stop,
+                                    luminumbra::ai::CreatureSnapshot& roster) {
+    std::string bytes, error;
+    if (!input.read(bytes, luminumbra::ai::kMaxStampedCreatureBytes, stop) ||
+        !luminumbra::ai::LoadCreatureSnapshot(bytes, roster, error) || roster.entities.empty() ||
+        !luminumbra::ai::ValidateCreatureSnapshot(roster, ledger, ground, plants, error))
+        return error.empty() ? "Corrupt creature authority: missing or invalid roster." : error;
+    for (const auto& entity : roster.entities) {
+        const auto& region = entity.components.at("Region").at("data");
+        if (!ledger.records()
+                 .at({region.at("owner_x").get<int>(), region.at("owner_z").get<int>()})
+                 .populated)
+            return "Corrupt creature authority: unpopulated owner.";
+    }
+    return {};
+}
+} // namespace
+
 bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        const std::filesystem::path& save_dir,
                                        std::vector<std::string>& errors,
@@ -10530,24 +10555,10 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                                       plants, ledger, ground, plant_error))
                     return reject(plant_error);
                 if (!creature_input.missing()) {
-                    std::string bytes, error;
-                    if (!creature_input.read(
-                            bytes, luminumbra::ai::kMaxStampedCreatureBytes, stop) ||
-                        !luminumbra::ai::LoadCreatureSnapshot(bytes, roster, error) ||
-                        roster.entities.empty() ||
-                        !luminumbra::ai::ValidateCreatureSnapshot(
-                            roster, ledger, ground, plants, error))
-                        return reject(error.empty()
-                                          ? "Corrupt creature authority: missing or invalid roster."
-                                          : error);
-                    for (const auto& entity : roster.entities) {
-                        const auto& region = entity.components.at("Region").at("data");
-                        if (!ledger.records()
-                                 .at({region.at("owner_x").get<int>(),
-                                      region.at("owner_z").get<int>()})
-                                 .populated)
-                            return reject("Corrupt creature authority: unpopulated owner.");
-                    }
+                    const std::string creature_error = LoadSavedCreatureRoster(
+                        creature_input, ledger, ground, plants, stop, roster);
+                    if (!creature_error.empty())
+                        return reject(creature_error);
                 }
             }
         }
