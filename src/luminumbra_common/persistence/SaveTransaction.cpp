@@ -2935,6 +2935,7 @@ bool member_path_allowed(std::string_view relative_path) {
         relative_path == "chunks/region/world-manifest.json" ||
         relative_path == "chunks/region/plant-entities.json" ||
         relative_path == "chunks/region/plant-identities.json" ||
+        relative_path == "chunks/region/creature-entities.json" ||
         relative_path == "chunks/region/ground-objects.json" ||
         relative_path == "chunks/region/field-pages.fpg" ||
         relative_path == "chunks/region/active-regions.arl") {

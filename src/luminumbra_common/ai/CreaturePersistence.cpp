@@ -1,4 +1,5 @@
 #include "CreaturePersistence.h"
+#include "CreatureReproductionSystem.h"
 
 #include "InstinctPlanner.h"
 #include "StimulusChannels.h"
@@ -1088,7 +1089,10 @@ void DecodeComponents(entt::registry& registry,
             Decode(data, registry.emplace<C::FoodSourceComponent>(entity), context);
         else if (it.key() == "FieldEmitter")
             Decode(data, registry.emplace<C::FieldEmitterComponent>(entity), context);
-        else if (it.key() == "PendingDeletion") {
+        else if (it.key() == "ReproductionBorn") {
+            Keys(data, {});
+            registry.emplace<ReproductionBorn>(entity);
+        } else if (it.key() == "PendingDeletion") {
             Keys(data, {});
             registry.emplace<C::PendingDeletion>(entity);
         } else if (it.key() == "Grazeable")
@@ -1220,6 +1224,8 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
             record.components["FoodSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::FieldEmitterComponent>(e))
             record.components["FieldEmitter"] = {{"version", 1}, {"data", Encode(*c, context)}};
+        if (registry.all_of<ReproductionBorn>(e))
+            record.components["ReproductionBorn"] = {{"version", 1}, {"data", Json::object()}};
         if (registry.all_of<C::PendingDeletion>(e))
             record.components["PendingDeletion"] = {{"version", 1}, {"data", Json::object()}};
         if (const auto* c = registry.try_get<C::GrazeableComponent>(e))
@@ -1438,6 +1444,7 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
         copy.template operator()<C::ForagerComponent>(source, destination);
         copy.template operator()<C::FoodSourceComponent>(source, destination);
         copy.template operator()<C::FieldEmitterComponent>(source, destination);
+        copy.template operator()<ReproductionBorn>(source, destination);
         copy.template operator()<C::PendingDeletion>(source, destination);
         copy.template operator()<C::GrazeableComponent>(source, destination);
         copy.template operator()<C::WaterHoleComponent>(source, destination);

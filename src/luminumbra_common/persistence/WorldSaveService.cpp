@@ -5,6 +5,7 @@
 #include "RegionFileWriteGuard.h"
 #include "ReplacementOutputFile.h"
 #include "WorldSaveEncoding.h"
+#include "ai/CreaturePersistence.h"
 #include "core/Profiler.h"
 #include "systems/WeatherSystem.h"
 #include "world/FarVolumeMemory.h"
@@ -4191,6 +4192,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
         if (entry_path == WorldSaveService::world_manifest_path(save_dir) ||
             entry_path == WorldSaveService::plant_entities_path(save_dir) ||
             entry_path == WorldSaveService::plant_identities_path(save_dir) ||
+            entry_path == save_dir / luminumbra::ai::kCreaturePath ||
             entry_path == WorldSaveService::ground_objects_path(save_dir) ||
             entry_path == WorldSaveService::field_pages_path(save_dir) ||
             entry_path == WorldSaveService::active_regions_path(save_dir)) {
@@ -4754,6 +4756,7 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                               "chunks/region/plant-entities.json",
                                               "chunks/region/plant-identities.json",
                                               "chunks/region/ground-objects.json",
+                                              luminumbra::ai::kCreaturePath,
                                               "chunks/region/field-pages.fpg",
                                               "chunks/region/active-regions.arl"};
     std::set<std::string> listed;
@@ -8326,6 +8329,8 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
         if (relative == "chunks/region/plant-entities.json" ||
             relative == "chunks/region/plant-identities.json")
             maximum = SavedInputLimits::kPlantFileBytes;
+        else if (relative == luminumbra::ai::kCreaturePath)
+            maximum = luminumbra::ai::kMaxStampedCreatureBytes;
         else if (relative == "chunks/region/ground-objects.json")
             maximum = world::GroundObjectStore::kMaxFileBytes;
         else if (relative == world::FieldPageState::kRelativePath)
@@ -8399,6 +8404,14 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 plants.persistent_identity ||
                 !MergePlantIdentities(member_bytes, payload, plants, &diagnostics)) {
                 error = first_error("Corrupt plant authority: invalid identity map.");
+                return false;
+            }
+        } else if (relative == luminumbra::ai::kCreaturePath) {
+            luminumbra::ai::CreatureSnapshot snapshot;
+            if (!luminumbra::ai::LoadCreatureSnapshot(member_bytes, snapshot, error))
+                return false;
+            if (snapshot.entities.empty()) {
+                error = "Corrupt creature authority: empty creature member.";
                 return false;
             }
         } else if (relative == "chunks/region/ground-objects.json") {
@@ -10193,7 +10206,9 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        std::vector<IVec3>* authoritative_inventory,
                                        std::size_t* decoded_chunk_count,
                                        bool catalog_only,
-                                       bool* payloads_verified) const {
+                                       bool* payloads_verified,
+                                       luminumbra::ai::CreatureSnapshot* creatures) const {
+    luminumbra::ai::CreatureSnapshot roster;
     const detail::SnapshotReadOwnership ownership;
     const SavedJsonReadScope json_reads;
     DecodeCounter().fetch_add(1, std::memory_order_acq_rel);
@@ -10495,7 +10510,10 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             Ecs::EntityRegistrySnapshot plants;
             if (!load_plant_entities(plants, save_dir, &errors, stop))
                 return reject("");
-            if (plants.persistent_identity) {
+            const SavedInputFile creature_input(save_dir / luminumbra::ai::kCreaturePath);
+            if (plants.persistent_identity || !creature_input.missing()) {
+                if (!indexed && !creature_input.missing())
+                    return reject("Corrupt creature authority: missing snapshot index.");
                 if (!indexed)
                     return reject(
                         "Corrupt plant authority: identity map requires a snapshot index.");
@@ -10504,9 +10522,29 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                         ground, save_dir, ledger.next_persistent_id(), &errors, stop))
                     return reject("");
                 std::string plant_error;
-                if (!luminumbra::foliage::ValidatePlantEntitySnapshot(
-                        plants, ledger, ground, plant_error))
+                if (plants.persistent_identity && !luminumbra::foliage::ValidatePlantEntitySnapshot(
+                                                      plants, ledger, ground, plant_error))
                     return reject(plant_error);
+                if (!creature_input.missing()) {
+                    std::string bytes, error;
+                    if (!creature_input.read(
+                            bytes, luminumbra::ai::kMaxStampedCreatureBytes, stop) ||
+                        !luminumbra::ai::LoadCreatureSnapshot(bytes, roster, error) ||
+                        roster.entities.empty() ||
+                        !luminumbra::ai::ValidateCreatureSnapshot(
+                            roster, ledger, ground, plants, error))
+                        return reject(error.empty()
+                                          ? "Corrupt creature authority: missing or invalid roster."
+                                          : error);
+                    for (const auto& entity : roster.entities) {
+                        const auto& region = entity.components.at("Region").at("data");
+                        if (!ledger.records()
+                                 .at({region.at("owner_x").get<int>(),
+                                      region.at("owner_z").get<int>()})
+                                 .populated)
+                            return reject("Corrupt creature authority: unpopulated owner.");
+                    }
+                }
             }
         }
         if (stop.stop_requested())
@@ -10535,6 +10573,8 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                 return reject("Saved-world validation cancelled.");
             }
         }
+        if (creatures)
+            *creatures = std::move(roster);
         if (payloads_verified)
             *payloads_verified = !indexed;
         return true;
@@ -10552,7 +10592,8 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
                                   const std::unordered_set<ChunkID>* retain_chunks,
                                   std::vector<IVec3>* authoritative_inventory,
                                   std::size_t* decoded_chunk_count,
-                                  bool regional_water) const {
+                                  bool regional_water,
+                                  luminumbra::ai::CreatureSnapshot* creatures) const {
     return load_world_impl(state,
                            save_dir,
                            errors,
@@ -10561,7 +10602,9 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
                            regional_water,
                            authoritative_inventory,
                            decoded_chunk_count,
-                           false);
+                           false,
+                           nullptr,
+                           creatures);
 }
 
 std::string WorldSaveService::world_hash(const WorldStreamingState& state,
