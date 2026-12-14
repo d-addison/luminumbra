@@ -51,7 +51,7 @@ TEST(FarWorldDiagnostics, BindingReportRoundTripsExactContract) {
     using Luminumbra::Client::Measurement::add_far_ladder_binding;
     const auto check = [&](const FarLadderBindingReport& binding, const nlohmann::json& expected) {
         nlohmann::json report;
-        add_far_ladder_binding(report, binding);
+        add_far_ladder_binding(report, binding, true);
         const auto parsed = nlohmann::json::parse(report.dump());
         EXPECT_EQ(parsed["far_world"]["diagnostics_binding"], expected);
     };
@@ -91,13 +91,18 @@ TEST(FarWorldDiagnostics, BindingReportRoundTripsExactContract) {
            {"refusal", "None"},
            {"error", ""},
            {"epoch", 7}});
+    nlohmann::json production;
+    add_far_ladder_binding(production, attached, false);
+    EXPECT_EQ(production["far_world"]["diagnostics_binding"]["enabled"], false);
+    EXPECT_EQ(production["far_world"]["session_binding"]["attached"], true);
+    EXPECT_EQ(production["far_world"]["session_binding"]["epoch"], 7);
     attached.Refuse(FarWorldRefusal::MissingLimits, std::string(300, 'x'));
     EXPECT_EQ(attached.error, std::string(255, 'x'));
     EXPECT_FALSE(attached.attached);
     attached.Refuse(FarWorldRefusal::MissingLimits, std::string(254, 'x') + "\xc3\xa9");
     EXPECT_EQ(attached.error, std::string(254, 'x'));
     nlohmann::json truncated;
-    add_far_ladder_binding(truncated, attached);
+    add_far_ladder_binding(truncated, attached, true);
     EXPECT_EQ(nlohmann::json::parse(truncated.dump())["far_world"]["diagnostics_binding"]["error"],
               std::string(254, 'x'));
 }
@@ -109,9 +114,9 @@ TEST(FarWorldDiagnostics, RefusedBindingNeverReportsNoneAsItsReason) {
     binding.Refuse(FarWorldRefusal::None, "Host reported nothing.");
     EXPECT_TRUE(binding.refused);
     EXPECT_FALSE(binding.attached);
-    EXPECT_STREQ(binding.refusal, "HostAttachFailed");
+    EXPECT_EQ(binding.refusal, FarWorldRefusal::HostAttachFailed);
     nlohmann::json report;
-    add_far_ladder_binding(report, binding);
+    add_far_ladder_binding(report, binding, true);
     const auto& block = report["far_world"]["diagnostics_binding"];
     EXPECT_TRUE(block["refused"].get<bool>());
     EXPECT_NE(block["refusal"], "None");
@@ -135,8 +140,16 @@ TEST(FarWorldDiagnostics, HostAttachFailureAfterSuccessfulConfigureIsARefusedBin
     binding.Refuse(refusal, "Host could not attach.");
     EXPECT_TRUE(binding.refused);
     EXPECT_FALSE(binding.attached);
-    EXPECT_STREQ(binding.refusal, "HostAttachFailed");
+    EXPECT_EQ(binding.refusal, FarWorldRefusal::HostAttachFailed);
     EXPECT_EQ(binding.error, "Host could not attach.");
+    for (const auto purpose : {FarWorldPurpose::World, FarWorldPurpose::Preview}) {
+        const auto selected = binding.Resolve(SelectFarWorld(
+            FarWorldMode::Ladder, purpose, FarWorldRefusal::ImmutableAuthorityUnavailable));
+        EXPECT_EQ(selected.effective, FarWorldMode::Legacy);
+        EXPECT_EQ(selected.refusal,
+                  purpose == FarWorldPurpose::World ? FarWorldRefusal::HostAttachFailed
+                                                    : FarWorldRefusal::PreviewOverride);
+    }
 
     attach_calls = 0;
     EXPECT_EQ(FarLadderBindingRefusal(FarWorldRefusal::None, host_result(true)),

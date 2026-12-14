@@ -46,6 +46,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <map>
@@ -1106,10 +1107,11 @@ public:
                        std::shared_ptr<const Systems::SHIELD_WorldSystem>&) = nullptr;
         bool (*prepare)(void*) = nullptr;
         void (*fence)(void*, bool) = nullptr;
+        std::function<bool()> benchmark_warmup;
     };
-    // Explicit --far-ladder-diagnostics only. No controller, producer, storage
-    // or capture pumps exist without this call.
-    void enable_far_ladder_diagnostics(JobSystem& jobs, const FarSessionHost& host);
+    // Installed only for a Ladder request. Binding waits for the saved world's
+    // publication boundary, and is renewed after each world swap.
+    void enable_far_world_session(JobSystem& jobs, const FarSessionHost& host);
     const FarLadderBindingReport& far_ladder_binding_report() const noexcept {
         return m_far_ladder_binding;
     }
@@ -1138,7 +1140,8 @@ public:
                 state.coverage_settled && diagnostic.frame == m_far_world_frame;
             return state;
         }
-        return {.selection = m_far_world->Selection(FarWorldPurpose::World),
+        return {.selection =
+                    m_far_ladder_binding.Resolve(m_far_world->Selection(FarWorldPurpose::World)),
                 .submission_refusal = terrain_submission
                                           ? FarWorldSubmissionRefusal::None
                                           : FarWorldSubmissionRefusal::IsolationSuppressed,
@@ -1722,11 +1725,12 @@ private:
     // Inventory includes compatibility stores retained across selection changes,
     // using values published by the Legacy branch rather than Ladder reading its counters.
     std::size_t m_legacy_far_resident_bytes = 0, m_legacy_far_vertex_arrays = 0;
-    struct FarSessionDiagnostics;
-    void prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem& world_system,
-                                         const Camera& camera);
+    struct FarSessionState;
+    void prepare_far_world_session(Systems::SHIELD_WorldSystem& world_system,
+                                   const Camera& camera,
+                                   UploadPresentation presentation);
     std::unique_ptr<FarWorldRenderer> m_far_world;
-    std::unique_ptr<FarSessionDiagnostics> m_far_session_diagnostics;
+    std::unique_ptr<FarSessionState> m_far_session;
     FarLadderBindingReport m_far_ladder_binding;
     FarWorldSelection m_frame_far_selection;
     std::uint64_t m_far_world_frame = 0;

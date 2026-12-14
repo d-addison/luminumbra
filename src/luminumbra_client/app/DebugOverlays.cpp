@@ -813,10 +813,11 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
     ImGui::Text("far-LOD: %5zu draws  %7zu tris", gp.far_region_draws, gp.far_indices_drawn / 3);
     const auto& fw = renderPipeline.far_world_diagnostic();
     using namespace Luminumbra::Rendering;
-    ImGui::Text("far world: requested %s / effective %s / %s",
-                FarWorldModeName(fw.selection.requested),
-                FarWorldModeName(fw.selection.effective),
-                FarWorldRefusalName(fw.selection.refusal));
+    const auto selection = renderPipeline.far_world_reporting_state().selection;
+    ImGui::Text("far world: requested %s / effective %s / refusal %s",
+                FarWorldModeName(selection.requested),
+                FarWorldModeName(selection.effective),
+                FarWorldRefusalName(selection.refusal));
     ImGui::Text("epoch %llu frame %llu plane %.0f numeric %d; advanced %d submitted %d",
                 static_cast<unsigned long long>(fw.world_epoch),
                 static_cast<unsigned long long>(fw.frame),
@@ -862,14 +863,14 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
         }
     }
     ImGui::Text("selected %d; draws %zu indices %zu; suppression %s; water capability %d",
-                fw.selection.effective == FarWorldMode::Ladder,
+                selection.effective == FarWorldMode::Ladder,
                 fw.draws,
                 fw.indices,
-                fw.selection.submit ? "None" : "SubmissionOverride",
+                selection.submit ? "None" : "SubmissionOverride",
                 static_cast<int>(fw.water_capability));
     if (!fw.captured) {
         ImGui::TextUnformatted("Frame streaming work unavailable (snapshot unavailable).");
-    } else if (fw.advanced && fw.selection.effective == FarWorldMode::Ladder) {
+    } else if (fw.advanced && selection.effective == FarWorldMode::Ladder) {
         ImGui::Text("upload attempts %zu debit %llu success %llu horizon refusal %d",
                     fw.upload.upload_attempts,
                     static_cast<unsigned long long>(fw.upload.upload_bytes),

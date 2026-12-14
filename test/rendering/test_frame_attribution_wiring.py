@@ -347,7 +347,7 @@ class FarWorldProfilerCaptureWiring(unittest.TestCase):
             with self.subTest(captured=captured, advanced=advanced, ladder=ladder):
                 work = cpp_expression(condition, **{
                     "fw.advanced": advanced, "fw.selection.effective": int(ladder),
-                    "FarWorldMode::Ladder": 1})
+                    "selection.effective": int(ladder), "FarWorldMode::Ladder": 1})
                 actual = "unavailable" if not captured else "work" if work else "no advancement"
                 expected = ("unavailable" if not captured else
                             "work" if advanced and ladder else "no advancement")
