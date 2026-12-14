@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "a448be8b1e7eccf4b873a30836855fba9c64c2b8243f0735dbfbba51732a6822",
+  "reason": "The program binary cache change edits shared client rendering and shader headers, so CI selects 226 compiler-unit pairs, above the 40-pair limit. A full local strict_ratchet.py run against the devel baseline, with CI's fast GCC and Clang build configuration and no pair limit, analyzed every selected entry (218 unique compiler units) and found no new diagnostics. Remove this file once the change lands."
+}
