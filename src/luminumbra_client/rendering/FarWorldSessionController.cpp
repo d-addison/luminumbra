@@ -52,6 +52,7 @@ bool FarWorldSessionQualificationLimits::Complete() const noexcept {
         source.copy_bytes > rendering.budgets.bytes.back() || !Finite(capture.clock.max_ticks) ||
         !Finite(refresh_ticks) || !Finite(ticks_per_second) || !Finite(planning_operations) ||
         !Finite(admission_operations) || !Finite(operations_per_pump) ||
+        (warmup_operations_per_pump && !Finite(warmup_operations_per_pump)) ||
         !Finite(sampling.max_bytes) || !Finite(sampling.max_height_samples) ||
         !Finite(sampling.max_density_samples) || !Finite(sampling.max_water_samples) ||
         !Finite(transaction_samples.height) || !Finite(transaction_samples.density) ||
@@ -123,8 +124,6 @@ struct FarWorldSessionController::Impl {
         } else if (refusal == FarWorldRefusal::None) {
             outcome = "Complete";
         }
-        // Shipping construction is restricted to the diagnostics host opt-in;
-        // explicit qualification harnesses use the same terminal receipts.
         LUMINUMBRA_CORE_INFO(
             "Far ladder diagnostics refresh: reads={} columns={} members={} "
             "compressed_bytes={} decoded_bytes={} source_ops={} planning_ops={} "
@@ -384,7 +383,8 @@ void FarWorldSessionController::PlanAdmission() {
     }
     phase_ = Phase::Admission;
 }
-FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t frame) {
+FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t frame,
+                                                                 bool benchmark_warmup) {
     CheckOwner();
     if (!impl_ || !impl_->producer)
         return phase_;
@@ -427,6 +427,11 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
             return phase_;
         }
     }
+    // Only frozen sampling and admission may use the warmup slice. Preserve
+    // the synchronous source read bound, aggregate work caps and deadlines.
+    const auto slice = benchmark_warmup && state.limits.warmup_operations_per_pump
+                           ? state.limits.warmup_operations_per_pump
+                           : state.limits.operations_per_pump;
     if (phase_ != Phase::Waiting)
         ++state.preparation_frames;
     if (phase_ == Phase::Source) {
@@ -490,7 +495,7 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
         }
         phase_ = Phase::Planning;
     } else if (phase_ == Phase::Planning) {
-        const auto result = state.plan.Pump(state.limits.operations_per_pump);
+        const auto result = state.plan.Pump(slice);
         work_.capture_work += result.work;
         if (!result.ok()) {
             const auto failure = PlanFailure(result);
@@ -507,8 +512,7 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(std::uint64_t f
                    {Producer::Error::None, FarFrozenCaptureError::WorkLimit});
             return phase_;
         }
-        const auto result =
-            renderer_.PumpAdmission(std::min(remaining, state.limits.operations_per_pump));
+        const auto result = renderer_.PumpAdmission(std::min(remaining, slice));
         work_.admission_work += result.work;
         work_.admission_height_observations += result.height_observations;
         if (result.status == FarHandoffAdmissionStatus::Refused) {
