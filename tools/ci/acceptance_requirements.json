@@ -2029,12 +2029,6 @@
       "text": "Indexed saves use one compound transaction across chunk, plant, energy, ledger and metadata writers, including flag-off sessions writing an already indexed destination."
     },
     {
-      "id": "ar.file.007",
-      "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "Ordinary unindexed flag-off saves retain their existing bytes and partial-progress failure behavior.",
-      "text": "Ordinary unindexed flag-off saves retain their existing bytes and partial-progress failure behavior."
-    },
-    {
       "id": "ar.file.008",
       "source": "docs/active-regions.md#file-and-compatibility",
       "quote": "Clock/ledger pair saves are synchronous and serialize with all persistence writers in the process.",
@@ -2737,12 +2731,6 @@
       "text": "these fixtures are never installed as runtime data."
     },
     {
-      "id": "ar.fixtures.008",
-      "source": "docs/active-regions.md#verification-fixtures",
-      "quote": "The unchanged LMR1/manifest validators supply their corruption and future-version refusals.",
-      "text": "The unchanged LMR1/manifest validators supply their corruption and future-version refusals."
-    },
-    {
       "id": "ar.fixtures.009",
       "source": "docs/active-regions.md#verification-fixtures",
       "quote": "`test/fixtures/active-regions/devel-off-plant-edit/` is a second exact-byte oracle captured from the same origin/devel commit in this worktree.",
@@ -2789,6 +2777,24 @@
       "source": "docs/active-regions.md#verification-fixtures",
       "quote": "Missing or changed fixture bytes still fail the tests.",
       "text": "Missing or changed fixture bytes still fail the tests."
+    },
+    {
+      "id": "ar.fixtures.017",
+      "source": "docs/active-regions.md#verification-fixtures",
+      "quote": "For both fixtures, the test inserts only the required `terrainGenerationRevision` field into the expected manifest bytes.",
+      "text": "For both fixtures, the test inserts only the required `terrainGenerationRevision` field into the expected manifest bytes."
+    },
+    {
+      "id": "ar.fixtures.018",
+      "source": "docs/active-regions.md#verification-fixtures",
+      "quote": "The historical files remain unchanged.",
+      "text": "The historical files remain unchanged."
+    },
+    {
+      "id": "ar.fixtures.019",
+      "source": "docs/active-regions.md#verification-fixtures",
+      "quote": "See [world format compatibility](engine-guide.md).",
+      "text": "See [world format compatibility](engine-guide.md)."
     },
     {
       "id": "ar.history.016",
@@ -3545,6 +3551,18 @@
       "source": "docs/active-regions.md#file-and-compatibility",
       "quote": "Presets now use revision 8 with revision-6 omission compatibility and frozen packaged-preset fallback.",
       "text": "Presets now use revision 8 with revision-6 omission compatibility and frozen packaged-preset fallback."
+    },
+    {
+      "id": "ar.file.120",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress failure behavior.",
+      "text": "Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress failure behavior."
+    },
+    {
+      "id": "ar.file.121",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility).",
+      "text": "Both indexed and unindexed saves require [terrain generation revision 1](@ref terrain-generation-compatibility)."
     },
     {
       "id": "dw.calendar.024",
@@ -4495,12 +4513,6 @@
       "text": "malformed, unreadable, oversized or future control files refuse admission."
     },
     {
-      "id": "indexed.persistence.007",
-      "source": "docs/active-regions.md#file-and-compatibility",
-      "quote": "Valid legacy metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.",
-      "text": "Valid legacy metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save."
-    },
-    {
       "id": "indexed.persistence.008",
       "source": "docs/active-regions.md#file-and-compatibility",
       "quote": "LMR1 payload version 2 and the snapshot index schema remain unchanged;",
@@ -5297,6 +5309,12 @@
       "source": "docs/active-regions.md#file-and-compatibility",
       "quote": "World-owned v6 removal, publication retirement and recorded staging cleanup use explicit namespace completion, with empty never-committed save-root, chunks and chunks/region directories excluded because they hold no committed state and non-world removals plus ledger staging cleanup excluded and unqualified on Windows under issue #1324.",
       "text": "World-owned v6 removal, publication retirement and recorded staging cleanup use explicit namespace completion, with empty never-committed save-root, chunks and chunks/region directories excluded because they hold no committed state and non-world removals plus ledger staging cleanup excluded and unqualified on Windows under issue #1324."
+    },
+    {
+      "id": "indexed.persistence.028",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "With this marker, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.",
+      "text": "With this marker, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save."
     },
     {
       "id": "ar.field-evidence.001",

@@ -1,18 +1,18 @@
 {
   "id": "persistence.indexed-envelope-and-rollback",
   "source": "docs/active-regions.md#file-and-compatibility",
-  "statement": "Indexed metadata uses version 3 while region containers remain version 2. Indexed envelope witnesses preserve legacy admission and require an index after upgrade. Compound indexed saves restore the committed tree and pending acknowledgements on failure; creation retains failed cleanup evidence in its artifact registry. Ownership checks cover publication, rollback and retirement on both platforms. Region digest work and client autosave refusal gates have registered regressions. Journal v5 retains independent identity-bound receipt streams through namespace completion, later same-volume NTFS flush observation and separate retirement, with historical v4 recovery preserved. Other Windows filesystems retain receipts with durability unqualified. Service-level removal integration, native execution and abrupt VM reset qualification remain pending.",
+  "statement": "Indexed metadata uses version 3 while region containers remain version 2. Indexed and unindexed saves require terrain generation revision 1. Marked legacy metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on first indexed save. Indexed envelope witnesses require an index after upgrade. Ordinary unindexed flag-off saves retain their LMR1 bytes and partial-progress failure behavior. Compound indexed saves restore the committed tree and pending acknowledgements on failure; creation retains failed cleanup evidence in its artifact registry. Ownership checks cover publication, rollback and retirement on both platforms. Region digest work and client autosave refusal gates have registered regressions. Journal v5 retains independent identity-bound receipt streams through namespace completion, later same-volume NTFS flush observation and separate retirement, with historical v4 recovery preserved. Other Windows filesystems retain receipts with durability unqualified. Service-level removal integration, native execution and abrupt VM reset qualification remain pending.",
   "status": "partial",
   "requirements": [
     "ar.file.006",
-    "ar.file.007",
+    "ar.file.120",
+    "ar.file.121",
     "indexed.persistence.001",
     "indexed.persistence.002",
     "indexed.persistence.003",
     "indexed.persistence.004",
     "indexed.persistence.005",
     "indexed.persistence.006",
-    "indexed.persistence.007",
     "indexed.persistence.008",
     "indexed.persistence.009",
     "indexed.persistence.010",
@@ -32,7 +32,8 @@
     "indexed.persistence.024",
     "indexed.persistence.025",
     "indexed.persistence.026",
-    "indexed.persistence.027"
+    "indexed.persistence.027",
+    "indexed.persistence.028"
   ],
   "evidence": [
     {
@@ -63,6 +64,14 @@
     {
       "kind": "ctest",
       "ref": "WorldOpenRefusal.*"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorldOpenRefusal.TerrainGenerationRevisionRoundTripsIndexedAndUnindexed"
+    },
+    {
+      "kind": "ctest",
+      "ref": "WorldOpenRefusal.TerrainGenerationRevisionRejectsZeroMalformedAndFutureValues"
     },
     {
       "kind": "ctest",

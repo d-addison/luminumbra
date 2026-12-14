@@ -95,10 +95,18 @@ TEST(RenderCaptureSdkTrigger, PixLegReportsUnsupportedOnOpenGL) {
     R::CaptureRequest request;
     request.scenario = "pix unsupported";
     request.preferred_backend = R::CaptureBackend::PIX;
+    const auto marker = R::BuildCaptureReadyMarker(request);
     R::FrameCaptureSession session = R::BeginFrameCapture(request, ArtifactDir());
     const bool began_active = session.active;
     const std::string began_backend = session.backend;
     R::FrameCaptureResult result = R::EndFrameCapture(session);
+
+    // A public session can outlive its originating bracket. Even an active
+    // PIX session and a successful EndCapture must not certify a GL capture.
+    session.active = true;
+    session.sdk_backend = R::CaptureBackend::PIX;
+    session.requested_capture_file = "stale.wpix";
+    const auto stale = R::EndFrameCapture(session);
 
     // Reset the injection while `fake` is still alive (a stack local); every
     // assertion below runs against captured values, so no early return can
@@ -106,6 +114,13 @@ TEST(RenderCaptureSdkTrigger, PixLegReportsUnsupportedOnOpenGL) {
     R::detail::SetPixApiForTesting(nullptr);
 
     EXPECT_FALSE(available);
+    EXPECT_FALSE(session.active);
+    EXPECT_FALSE(stale.capture_started);
+    EXPECT_TRUE(stale.capture_file.empty());
+    EXPECT_EQ(stale.marker, marker.marker);
+    EXPECT_EQ(stale.diagnostic, result.diagnostic);
+    EXPECT_EQ(marker.diagnostic, result.diagnostic);
+    EXPECT_NE(result.diagnostic.find("unsupported"), std::string::npos);
     EXPECT_FALSE(began_active);
     EXPECT_EQ(began_backend, "PIX");
     EXPECT_FALSE(result.capture_started);

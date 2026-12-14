@@ -430,7 +430,23 @@ class RenderRunnerTests(unittest.TestCase):
         self.validate_save_load_capture(audio=True)
 
     def assert_shipping_scenario_refusal(self):
-        for scenario in ('world_visual_sweep', 'unknown_scenario'):
+        # Unknown names are refused in every binary before its capability check.
+        for option in (['--scenario', 'unknown_scenario'], ['--scenario=unknown_scenario']):
+            with self.subTest(option=option):
+                log = self.log_path('scenario-unknown')
+                artifact = self.root / 'scenario-result.json'
+                result, errors = _run_process(
+                    [str(OPTIONS.client), '--no-audio', *option], cwd=self.root,
+                    environment=self.environment, log=log, artifact=artifact,
+                    retained=log.with_suffix('.json'),
+                    receipt_path=log.with_suffix('.process.json'), expected_exit=2)
+                output = log.read_text(encoding='utf-8', errors='replace')
+                self.assertEqual(result.returncode, 2, output)
+                self.assertIn("Unknown --scenario name 'unknown_scenario'", output)
+                self.assertNotIn('requested but this binary was built without', output)
+                self.assertFalse(artifact.exists())
+                _require_evidence(errors)
+        for scenario in ('world_visual_sweep',):
             for option in (['--scenario', scenario], ['--scenario=' + scenario]):
                 with self.subTest(option=option):
                     log = self.log_path('scenario-refused')

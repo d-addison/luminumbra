@@ -1934,12 +1934,31 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 with self.subTest(job=job_id):
                     self.assertEqual(value(step, "timeout-minutes", 8), "25")
                     self.assertIsNone(value(step, "continue-on-error", 8))
-                    prefix = "head/" if job_id == "server-smoke-comparison" else ""
+                    prefix = "ci-tools/" if job_id == "server-smoke-comparison" else ""
                     self.assertEqual(script.splitlines()[0], prefix + "tools/ci/apt_install.sh \\")
                     self.assertEqual(script.count("tools/ci/apt_install.sh"), 1)
         self.assertCountEqual(install_jobs, [
             "preview-frame", "server-smoke-comparison", "qualification-capture",
         ])
+
+    def test_server_smoke_takes_the_apt_helper_from_the_workflow_revision(self):
+        job = jobs(self.workflows["performance.yml"])["server-smoke-comparison"]
+        ordered = steps(job)
+        names = [value(step, "- name", 6) for step in ordered]
+        helper = ordered[names.index("Check out dependency helper")]
+        self.assertLess(names.index("Check out dependency helper"),
+                        names.index("Install build dependencies"))
+        self.assertEqual(value(helper, "ref", 10), "${{ github.sha }}")
+        self.assertEqual(value(helper, "path", 10), "ci-tools")
+        self.assertEqual(value(helper, "sparse-checkout", 10), "tools/ci/apt_install.sh")
+        self.assertEqual(value(helper, "persist-credentials", 10), "false")
+
+    def test_no_workflow_runs_the_apt_helper_from_a_compared_checkout(self):
+        pattern = re.compile(r"(?<![\w/.-])(?:head|base)/tools/ci/apt_install\.sh")
+        violations = [f"{path.name}:{number}" for path in workflow_files(ROOT)
+                      for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+                      if pattern.search(line)]
+        self.assertEqual([], violations, "a compared checkout may predate the helper")
 
     def test_server_smoke_pull_requests_compare_against_the_merge_base(self):
         job = jobs(self.workflows["performance.yml"])["server-smoke-comparison"]

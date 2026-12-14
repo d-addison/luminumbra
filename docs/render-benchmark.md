@@ -707,6 +707,82 @@ Committed and generated evidence has these compatibility rules:
 
 ## Qualification execution record
 
+### Graphics preset runs
+
+Select `--preset high` (default), `--preset ultra` or `--preset low` on
+`plan_qualification.py` or `run_qualification.py`. Each run covers the same 36
+workload, profile and display combinations. Use separate output directories to
+keep the cell IDs and evidence from each run together. The runner seeds an
+isolated settings overlay with graphics revision 4 and empty saved overrides.
+Quality and Performance still select session scales 1.0 and 0.67 respectively.
+The traversal's world preset and identity pins are independent of graphics.
+
+From the repository root in PowerShell on the reference Windows host, set the
+actual refresh rate of the 3440×1440 display. The matrix already pins 3840×1600
+at 143 Hz. Use the release executable and its matching build manifest. This
+example adds the final binary hash to a separate copy of the CMake manifest.
+
+```powershell
+$exe = 'build/release/bin/luminumbra_client_app.exe'
+$manifest = 'build/release/qualification-build.json'
+$build = Get-Content -Raw build/release/performance-build.json | ConvertFrom-Json
+$hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+$build | Add-Member -NotePropertyName client -NotePropertyValue @{sha256=$hash} -Force
+$build | ConvertTo-Json -Depth 8 | Set-Content -Encoding ascii $manifest
+$hz = Read-Host 'Measured refresh in Hz for 3440x1440'
+foreach ($preset in 'high','ultra','low') {
+    $options = @('--client', $exe, '--build-manifest', $manifest, '--preset', $preset,
+                 '--out-dir', "build/qualification/$preset", '--declare-refresh', "3440x1440=$hz")
+    python3 -B tools/perf/run_qualification.py @options --dry-run
+    if ($LASTEXITCODE -ne 0) { throw "Planning failed for $preset" }
+    python3 -B tools/perf/run_qualification.py @options
+    if ($LASTEXITCODE -notin 0,3) { throw "Inspect the $preset run" }
+}
+```
+
+For planning alone, omit the second invocation and its exit check. The plan
+records the selected overlay, display, profile, timing target and both commands
+for each ready cell. Run through the runner so it stages the overlay, override
+declaration and traversal snapshot. A full run returns 3 when some cells remain
+unevaluated and no other failures occur. Only surface flight currently has all
+inputs. Twelve fixed-view cells need recorded poses, twelve need native pose
+confirmation and eight need canonical cave-walk or edited-world-tour scripts.
+
+Each measured artifact retains `frame_samples` and the validated distributions.
+The aggregate includes the distributions and `verdict.target.p99_met` for both
+profiles. High and Ultra target 120 fps (p99 frame wall time ≤8.33 ms).
+Low targets 60 fps (≤16.67 ms). The independent release floor stays at 16.67 ms.
+Check the target even when the floor passes.
+
+The reference GPU's ultrawide Low results cannot establish the separate
+[minimum hardware target](roadmap.md) for four cores and a GTX 1060 or RX 580
+class GPU. Prepare the same executable and manifest variables on that host.
+Use the exact GL renderer string and 1920×1080 output for this separate run. Its custom
+matrix cannot qualify the canonical 36-cell floor.
+
+```powershell
+$renderer = Read-Host 'Exact GL_RENDERER on the minimum hardware'
+$hz = Read-Host 'Measured refresh in Hz for 1920x1080'
+$matrix = 'build/release/low-1080p.json'
+@'
+import json, sys
+from pathlib import Path
+matrix = json.loads(Path('tools/perf/qualification/matrix.json').read_bytes())
+matrix['qualified_renderer'] = sys.argv[1]
+matrix['displays'] = [dict(id='1920x1080', width=1920, height=1080, refresh_hz=None)]
+Path(sys.argv[2]).write_text(json.dumps(matrix), encoding='utf-8')
+'@ | python3 -B - $renderer $matrix
+if ($LASTEXITCODE -ne 0) { throw 'Cannot write Low matrix' }
+$options = @('--client', $exe, '--build-manifest', $manifest, '--preset', 'low',
+             '--matrix', $matrix, '--out-dir', 'build/qualification/low-1080p',
+             '--declare-refresh', "1920x1080=$hz")
+python3 -B tools/perf/run_qualification.py @options --dry-run
+if ($LASTEXITCODE -ne 0) { throw 'Low planning failed' }
+python3 -B tools/perf/run_qualification.py @options
+```
+
+### Runner evidence
+
 `tools/perf/run_qualification.py --client <native-client> --out-dir <output>
 --build-manifest <performance-build.json>` writes
 `qualification.json` with schema `luminumbra.render_qualification.v1`.

@@ -147,7 +147,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/WeatherRenderBridge.h" // Live weather bridge.
 #include "rendering/WorldLoadingVisualizer.h"
 #include "rendering/passes/DebugViewPass.h"
-#include "rendering/passes/ParticlePass.h"     //  EmitterDescriptor + accessor type
+#include "rendering/passes/ParticlePass.h" //  EmitterDescriptor + accessor type
+#include "rendering/passes/PassGlHelpers.h"
 #include "rendering/passes/PlantProcgenPass.h" //  render-only procedural plant bake (flag-gated)
 #include "rendering/passes/WaterPass.h"
 #include "ui/GraphicsSettingsState.h"
@@ -1553,10 +1554,10 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     // After --version (which runs nothing), a --verdict-out run replaces any stale verdict
-    // before ANY admission or option check,
-    // so every later refusal (temporal, path, benchmark, camera, scene or capture options)
-    // leaves a complete, unmeasured verdict rather than a previous run's pass. Only a
-    // missing path refuses first. The logger is not initialized yet, so report on stderr.
+    // before ANY admission or option check, so every later refusal (scenario, temporal,
+    // path, benchmark, camera or capture options) leaves a complete, unmeasured verdict
+    // rather than a previous run's pass. Only a missing path refuses first. The logger is
+    // not initialized yet, so report on stderr.
     const std::string verdict_out_arg = GetCommandLineOption(argc, argv, "--verdict-out", "");
     const std::filesystem::path verdict_out = Luminumbra::Filesystem::PathFromUtf8(verdict_out_arg);
     const bool verdict_requested = HasCommandLineOption(argc, argv, "--verdict-out");
@@ -1576,6 +1577,14 @@ int main(int argc, char* argv[]) {
                          Luminumbra::Filesystem::GenericUtf8PathString(verdict_out).c_str());
             return 2;
         }
+    }
+    // The client and QA app share this entry point. Refuse unknown scenarios before
+    // the path parser or logger can create any other output.
+    try {
+        (void)ResolveRuntimeScenario(argc, argv);
+    } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 2;
     }
     const auto benchmark_process_start = std::chrono::steady_clock::now();
     ClientRuntimeState runtime;
@@ -5295,6 +5304,8 @@ int main(int argc, char* argv[]) {
                     Luminumbra::Persistence::SavedWorldValidation::Catalog);
                 if (!saved.error.empty())
                     throw std::runtime_error(saved.error);
+                if (saved.pending_recovery)
+                    throw std::runtime_error("World unavailable: snapshot recovery is pending.");
                 const auto preset = nlohmann::json::parse(saved.preset_json);
                 const auto* world = gameSession->GetWorldSystem();
                 benchmark_world_identity = {
@@ -7670,7 +7681,7 @@ int main(int argc, char* argv[]) {
         const double ui_phases_before = Attribution::phase_total_ms();
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
         {
-            Luminumbra::Rendering::GlDebug::GlDebugGroup ui_group("UI");
+            Luminumbra::Rendering::PassGl::ScopedDebugGroup ui_group("UI");
             if (currentState == GameState::IN_GAME && g_uiManager) {
                 g_uiManager->Render();
             }
@@ -7811,6 +7822,9 @@ int main(int argc, char* argv[]) {
             glfwSwapInterval(swap_interval);
             applied_swap_interval = swap_interval;
         }
+        // Boot and nested swaps have no corresponding frame-attribution.csv row.
+        if (Luminumbra::Rendering::PassGl::group_timing().owner && frame_recorder.active())
+            Luminumbra::Rendering::PassGl::group_timing().attribution_frame = attribution_frame + 1;
         renderPipeline.end_gpu_pass_timing_presentation();
         if (g_rb_active)
             g_rb_before_swap = std::chrono::steady_clock::now();
