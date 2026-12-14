@@ -153,6 +153,20 @@ replacing the SHA and location with the actual result. Bare issue references,
 generic issue URLs, placeholder text, abbreviated or different SHAs, local paths
 and extra fields refuse draft creation. These offline evidence-syntax checks are
 a fail-closed precondition; they do not fetch URLs or inspect record contents.
+Before CUT-RC or CUT-FINAL, the gate validator requires the exact regular file
+`docs/release-notes-<tag>.md` (including the tag's `v` prefix) in the candidate
+commit. Add it to the qualified source commit before producing release records:
+the record-only commit cannot change qualified source content. An untracked file,
+a symlink, empty notes, invalid UTF-8, or more than 125,000 Unicode characters
+refuses qualification. Missing-file diagnostics name the exact path to add.
+
+`release_notes.py` also checks the exact body immediately before release creation.
+The fallback for generated notes captures the body through the generate-notes API,
+validates it, then uses `--notes-file`; it never passes `--generate-notes` directly
+to release creation. Oversized bodies fail with the actual count and the limit,
+before a draft is created. Shorten curated notes before retrying; changing main
+cannot repair the contents of an already-cut tag.
+
 The workflow creates a **draft** GitHub release with `gh release create --draft`
 on both the notes-file and generated-notes paths. For manual tag pushes, the repository
 owner must review every gate record's referenced evidence, verify that it exists
@@ -588,6 +602,16 @@ branch (`main`); the trusted decision scripts are checked out from `devel`.
 
 ### One-time rollout
 
+Each decide branch prints its action and reason to the run log, along with the
+last 30 lines of the main gate validator output; the full output remains in the
+step summary. If all other prerequisites pass and required CI is queued,
+in progress, pending, or absent on the candidate head, the decision is NOOP with
+`waiting for CI on <sha>`. Completed failures, malformed API data and failed
+non-CI gates remain failures, even alongside pending checks. The validator's
+`--waiting-exit-code 3` distinguishes this state for the cut workflow; other
+callers retain exit 1 for every refusal. There is no polling or timeout increase;
+rerun the dispatch after CI finishes, or let the next scheduled cut retry.
+
 After the release-cut change lands on `devel`, land a separate pull request against
 `main` that adds a byte-identical copy of `.github/workflows/release-cut.yml` from
 `devel`. Until that bootstrap copy lands on `main`, the scheduled run does not
@@ -933,3 +957,21 @@ verdicts, and commits it as `docs/release-gates/verdicts/v<version>/smoke.json`.
 It accepts gate 6 evidence only after job success, output `result=pass` and local
 record validation against that version and commit. No secrets are required.
 Manual dispatch accepts `commit` and requires the workflow ref to be `main`.
+
+### Promotion ratchet preflight
+
+Release-cut's decision job passes `--promotion-repo-root` to `decide`. Before
+emitting `PROMOTE` (or resuming a devel-to-main promotion), it runs the same
+content proof as the strict ratchet: the candidate must match a reachable devel
+commit, except VERSION and release-gate metadata. Changes on previous main since
+its common ancestor with the candidate must also be limited to that metadata,
+so merging main cannot introduce unratcheted code. This proves a zero-pair
+selection without configuring or compiling the release.
+
+The preflight refuses missing history or any unproven selection conservatively:
+without compile databases, header fanout cannot be bounded. Fetch complete main
+and devel history, move code/conflict fixes through devel, and rebuild the release
+candidate. Do not increase the 40-pair limit or add a release-specific deferral.
+For a standalone check, run `python3 -B tools/release/release_cut.py
+promotion-preflight --branch release/vX.Y.Z-rc.N --base main --candidate HEAD`.
+The decision/preflight only reads git state and runs before the signing job.

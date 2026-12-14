@@ -361,6 +361,27 @@ RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
     return options;
 }
 
+std::string_view RuntimeScenarioConfig::software_renderer_refusal(RuntimeTimingModes modes) const {
+    if (allow_software_renderer)
+        return {};
+    if (modes.render_benchmark)
+        return "--render-benchmark";
+    if (modes.runtime_boot)
+        return "--runtime-boot-metrics";
+    if (modes.gpu_pass_timing)
+        return "--gpu-pass-timing";
+    if (modes.profile_fly)
+        return "--profile-fly";
+    if (modes.frame_csv)
+        return "--frame-attribution-csv";
+    if (modes.frame_attribution)
+        return "--frame-attribution";
+    // Foliage qualification includes a mandatory 64-frame GPU timing budget.
+    if (scenario.starts_with("perf_") || foliage_visual_smoke())
+        return scenario;
+    return {};
+}
+
 RuntimeScenarioConfig
 ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& root_dir) {
     RefuseIncompatibleSweepProfile(argc, argv);
@@ -373,6 +394,7 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     ParseSurfaceRadiusOptions(
         argc, argv, config.horizon_radius, config.collision_radius, config.benchmark_stream_radius);
     config.scenario = ResolveRuntimeScenario(argc, argv);
+    config.allow_software_renderer = HasCommandLineFlag(argc, argv, "--allow-software-renderer");
     config.systems_config_path = GetCommandLineOption(argc, argv, "--systems-config", "");
     config.preset_json_path = GetCommandLineOption(argc, argv, "--preset-json", "");
     config.auto_create_world = HasCommandLineFlag(argc, argv, "--auto-create-world");

@@ -42,10 +42,16 @@ public:
     Program created(std::uint32_t program) {
         if (program == 0)
             return {};
+        ++m_creations;
         if (!m_programs)
             m_programs.emplace();
         const auto entry = m_programs->insert_or_assign(program, State{}).first;
         return {.name = program, .state = &entry->second};
+    }
+    // Count every nonzero GL name, even when a binary is rejected or a name
+    // is recycled. First bind and submission remain separate measurements.
+    std::uint64_t creations() const {
+        return m_creations;
     }
     void deleted(std::uint32_t program) {
         if (!m_programs)
@@ -138,6 +144,7 @@ private:
     // on program creation; handle binds/submissions never check its initialization.
     std::optional<std::unordered_map<std::uint32_t, State>> m_programs;
     State* m_bound = &no_program;
+    std::uint64_t m_creations = 0;
     std::uint64_t m_attributed_calls = 0;
     std::uint64_t m_registry_lookups = 0;
 };

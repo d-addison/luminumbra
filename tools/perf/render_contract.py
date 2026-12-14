@@ -131,7 +131,7 @@ def traversal_manifest(text):
         raise ValueError('incomplete traversal manifest') from error
     integer(result['expected_ticks'], 'expected_ticks', 1)
     integer(result['seed'], 'seed', 0, 2**32 - 1)
-    if (result['tick_rate'] != 30 or result['preset_revision'] not in (6, 7, 8) or
+    if (result['tick_rate'] != 30 or result['preset_revision'] not in (6, 7, 8, 9) or
         result['cold_cache'] != 'true' or not result['preset'] or
         not re.fullmatch(r'[0-9a-f]{16}', result['preset_identity']) or
         not re.fullmatch(r'[0-9]{1,20}', result['content_identity']) or
@@ -543,7 +543,7 @@ def validate_gpu_timer_diagnostics(row, pass_names):
 
 
 def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=None, workload=None,
-             ladder_baseline=False, far_budget=False):
+             ladder_baseline=False, far_budget=False, *, far_observation=False):
     if data.get('schema') not in SCHEMAS:
         raise ValueError('unsupported render measurement schema')
     if data['schema'] == SCHEMA:
@@ -551,7 +551,8 @@ def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=Non
     validate_far_budget(data, required=far_budget)
     validate_window_visibility(data)
     if data['schema'] == WORKLOAD_SCHEMA:
-        validate_workload(data, traversal_manifest(data['workload']['script']))
+        validate_workload(data, traversal_manifest(data['workload']['script']),
+                          far_observation=far_observation)
     if data.get('gpu_timers_supported') is not True:
         raise ValueError('GPU timers unavailable')
     perf.validate_far_world_reporting(data, ladder_baseline)
@@ -651,7 +652,7 @@ def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=Non
         raise ValueError('warmup/report exclusions are incomplete')
     observed = data['workload']
     integer(observed['seed'], 'workload seed', 0, 2**32 - 1)
-    if observed['expected_frames'] != count or observed['preset_revision'] not in (6, 7, 8) or not isinstance(observed['preset'], str) or not observed['preset']:
+    if observed['expected_frames'] != count or observed['preset_revision'] not in (6, 7, 8, 9) or not isinstance(observed['preset'], str) or not observed['preset']:
         raise ValueError('workload manifest does not match')
     if (not isinstance(observed.get('preset_identity'), str) or
         not re.fullmatch(r'[0-9a-f]{16}', observed['preset_identity']) or
@@ -725,7 +726,7 @@ def distribution(block, values):
         equal_number(block[stat], expected[stat], 'window.' + stat)
 
 
-def validate_workload(data, manifest):
+def validate_workload(data, manifest, *, far_observation=False):
     """V4 adds strict settings, separate windows, and observed action/state evidence."""
     observed = data['workload']
     kind = observed['kind']
@@ -762,7 +763,11 @@ def validate_workload(data, manifest):
         raise ValueError('invalid effective UI scale')
     if render['fov'] >= 180 or render['window_mode'] not in ('windowed', 'borderless', 'fullscreen', 'headless'):
         raise ValueError('invalid effective field of view or window mode')
-    if render['window_mode'] == 'headless':
+    # The far runner can observe streaming counters in a hidden window.
+    # Native render qualification and render_budget.evaluate still refuse it.
+    if render['window_mode'] == 'headless' and not (
+            far_observation and kind in ('cave', 'edit') and render.get('window_visible') is False
+            and isinstance(data.get('far_budget'), dict)):
         raise ValueError('headless v4 captures cannot qualify native rendering')
     integer(render['ssao_quality'], 'ssao quality', 0, 3)
     integer(render['volumetric_quality'], 'volumetric quality', 0, 2)

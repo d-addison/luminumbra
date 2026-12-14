@@ -2517,6 +2517,64 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         with patch.object(tus, "changed_paths", side_effect=tus.SelectionError("incomplete")):
             self.assertEqual(tus.main(["compile", "--build-dir", str(self.build)]), 1)
 
+    def test_ninja_regeneration_refuses_compile_and_tidy_before_selection(self):
+        (self.build / "build.ninja").touch()
+        stale = subprocess.CompletedProcess([], 0, "[0/1] Re-running CMake...\n", "")
+        for command in ("compile", "tidy"):
+            with self.subTest(command=command), patch.object(tus, "changed_paths", return_value={self.a}), \
+                    patch.object(tus, "run_bounded", return_value=stale) as query, \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                code = tus.main([command, "--root", str(self.root), "--build-dir", str(self.build)])
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertEqual(self.commands, [])
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+                self.assertIn("stale", err.getvalue())
+                self.assertIn(shlex.join(["cmake", "-S", str(self.root), "-B", str(self.build)]), err.getvalue())
+                self.assertEqual(query.call_args.args[:2], (["ninja", "-n", "build.ninja"], self.build))
+
+    def test_unavailable_or_ambiguous_ninja_query_uses_tracked_cmake_mtimes(self):
+        manifest = self.build / "build.ninja"
+        manifest.touch()
+        module = self.src / "source list.cmake"
+        module.touch()
+        os.utime(self.root / "CMakeLists.txt", (100, 100))
+        os.utime(module, (200, 200))
+        tracked = b"CMakeLists.txt\0src/source list.cmake\0"
+        glob = subprocess.CompletedProcess([], 0, "[0/2] Re-checking globbed directories...\n"
+                                                  "[1/2] Re-running CMake...\n", "")
+        args = ["compile", "--root", str(self.root), "--build-dir", str(self.build)]
+        for result in (FileNotFoundError(), subprocess.CompletedProcess([], 1, "", "error"), glob):
+            with self.subTest(result=result), patch.object(tus, "run_bounded", side_effect=[result] * 2), \
+                    patch.object(tus.subprocess, "check_output", return_value=tracked) as git, \
+                    patch.object(tus, "changed_paths", return_value=set()), redirect_stdout(io.StringIO()):
+                os.utime(manifest, (100, 100))
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(tus.main(args), 2)
+                    self.assertIn("stale", err.getvalue())
+                git.assert_called_once_with(
+                    ["git", "ls-files", "-z", "--", "CMakeLists.txt", "*/CMakeLists.txt", "*.cmake"], cwd=self.root)
+                os.utime(manifest, (200, 200))
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(tus.main(args), 0, err.getvalue())
+                    self.assertEqual(err.getvalue(), "")
+
+    def test_ci_stale_clang_database_stops_before_either_scan(self):
+        clang = self.budget_databases()
+        for build in (self.build, clang):
+            (build / "build.ninja").touch()
+        fresh = subprocess.CompletedProcess([], 0, "ninja: no work to do.\n", "")
+        stale = subprocess.CompletedProcess([], 0, "[0/1] Re-running CMake...\n", "")
+        with patch.object(tus, "run_bounded", side_effect=[fresh, stale]):
+            self.assertEqual(self.run_ci(clang_build_dir=clang), 2, self.ci_log)
+        self.assertEqual(self.commands, [])
+        self.assertIn(str(clang), self.ci_log)
+        self.assertEqual(self.ci_evidence()["status"], "failed")
+        self.assertIn("stale", self.ci_evidence()["error"])
+        with patch.object(tus, "run_bounded", return_value=fresh):
+            self.assertEqual(self.run_ci(clang_build_dir=clang), 0, self.ci_log)
+        self.assertEqual(self.ci_evidence()["status"], "passed")
+        self.assertNotIn("ninja:", self.ci_log)
 
     def ci_args(self, **updates):
         values = dict(jobs=2, build_dir=self.build, clang_build_dir=self.build,

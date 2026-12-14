@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture or inspect the far budget matrix; publish measurements outside the tree."""
+"""Measure far streaming, propose limits, or enforce independently reviewed limits."""
 import argparse
 import json
 import math
@@ -100,18 +100,18 @@ def inspect_cell(root, matrix, cell, world, reasons, traversal=None, *, calibrat
 def admit_cell(cell, matrix):
     return matrix_lib.benchmark_observation_frames(
         matrix['warmup_frames'], matrix_lib.MAX_BENCHMARK_FRAMES
-        if cell['workload'] == 'traversal' else matrix['measured_frames'])
+        if budget.uses_script(cell) else matrix['measured_frames'])
 
 
 def command(cell, world, matrix, client, capture, script, *, calibration=False):
     admit_cell(cell, matrix)
     argv = [str(client), '--no-audio', '--no-menu-backdrop', matrix_lib.HIDDEN_WINDOW_FLAG,
             '--render-benchmark', str(capture), '--render-benchmark-schema',
-            'v4' if cell['workload'] == 'traversal' and world['id'] in ('cave-dense', 'edited') else 'v3',
+            'v4' if budget.uses_script(cell) and world['id'] in ('cave-dense', 'edited') else 'v3',
             '--capture-size', cell['display'],
             '--perf-profile', cell['profile'], '--render-benchmark-warmup', str(matrix['warmup_frames']),
             '--world-preset', world['preset']]
-    if cell['workload'] == 'traversal':
+    if budget.uses_script(cell):
         argv += ['--traversal', str(script)]
     else:
         pose = world['pose']
@@ -172,7 +172,7 @@ def launch_cell(out, matrix, cell, world, *, client, runtime_root, build_manifes
     work.mkdir(parents=True)
     save_root = work / 'storage'
     save_root.mkdir()
-    if cell['workload'] == 'traversal':
+    if budget.uses_script(cell):
         snapshot_script(work, world)
     argv, declaration, overrides = capture_request(out, matrix, cell, world, client, runtime_root,
                                                     calibration=calibration)
@@ -217,12 +217,54 @@ def build_index(matrix, results, *, calibration=False):
                 candidate_caps=dict(status='awaiting measured proposal and owner approval',
                     tiers=[dict(tier=tier, resident_bytes=None, builds=None, uploads=None, upload_bytes=None)
                            for tier in range(1, 6)],
-                    global_caps=dict(builds=None, uploads=None, upload_bytes=None),
+                    global_caps=dict(resident_bytes=None, builds=None, uploads=None, upload_bytes=None),
                     separately_measured_reserve_bytes=None))
+
+
+def input_bytes(path, limit):
+    path = path.absolute()
+    return budget.fixture_paths.read_bytes(path.parent, path, limit=limit)
+
+
+def assess(args, matrix):
+    """Offline only. Replay retained sources before trusting any reported maximum."""
+    if args.evidence_root is None or args.runtime_root or args.build_manifest:
+        raise ValueError('propose and enforce require --evidence-root without capture options')
+    root = outside_tree(args.evidence_root)
+    out = outside_tree(args.out_dir)
+    payload = (budget.read(root, 'index.json', budget.MAX_INDEX_BYTES) if args.index is None
+               else input_bytes(args.index, budget.MAX_INDEX_BYTES))
+    index = budget.decode(payload)
+    if args.mode == 'propose':
+        if not args.profile_id or args.budget or args.budget_approval or args.expected_revision:
+            raise ValueError('propose requires --profile-id and cannot accept review inputs')
+        budget.validate_index(index, matrix, calibration=args.calibration, allow_headless=True)
+        budget.verify_sources(index, matrix, root)
+        proposal = budget.propose_limits(index, budget.digest(payload), args.profile_id)
+        out.mkdir(parents=True, exist_ok=False)
+        process.atomic_write(out / 'proposal.json', budget.canonical(proposal))
+        print(json.dumps(dict(state='proposed', profile_id=args.profile_id, run_kind=index['run_kind'])))
+        return 0
+    if (args.calibration or args.profile_id or not args.budget or not args.budget_approval
+            or not args.expected_revision):
+        raise ValueError('enforce requires production evidence, --budget, --budget-approval and --expected-revision')
+    approval = budget.decode(input_bytes(args.budget_approval, budget.MAX_MATRIX_BYTES))
+    failures = budget.enforce(index, matrix, root, input_bytes(args.budget, budget.MAX_MATRIX_BYTES),
+                              approval, args.expected_revision)
+    report = dict(schema='luminumbra.far_budget_verdict.v1', state='fail' if failures else 'pass',
+                  scope='Far-tier residency and streaming counters only. Edited terrain is live.',
+                  evidence_sha256=budget.digest(payload), approval_sha256=budget.digest(budget.canonical(approval)),
+                  profile_id=approval['profile_id'], limits_sha256=approval['limits_sha256'],
+                  violations=failures)
+    out.mkdir(parents=True, exist_ok=False)
+    process.atomic_write(out / 'verdict.json', budget.canonical(report))
+    print(json.dumps(report))
+    return 1 if failures else 0
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', nargs='?', default='measure', choices=('measure', 'propose', 'enforce'))
     parser.add_argument('--matrix', type=Path, default=budget.DEFAULT_MATRIX)
     parser.add_argument('--out-dir', type=Path, required=True, help='New directory outside the source tree')
     parser.add_argument('--calibration', action='store_true',
@@ -230,6 +272,11 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--evidence-root', type=Path, help='Inspect an existing runner directory without launching')
     mode.add_argument('--client', type=Path, help='Capture ready cells using the existing process-custody runner')
+    parser.add_argument('--index', type=Path, help='Use a reinspection index with the original --evidence-root')
+    parser.add_argument('--profile-id', help='Name of the proposed limits profile')
+    parser.add_argument('--budget', type=Path, help='Reviewed production limits JSON')
+    parser.add_argument('--budget-approval', type=Path, help='Independent owner approval JSON')
+    parser.add_argument('--expected-revision', help='Candidate commit approved for enforcement')
     parser.add_argument('--runtime-root', type=Path)
     parser.add_argument('--build-manifest', type=Path)
     parser.add_argument('--timeout-seconds', type=float, default=qualification.DEFAULT_TIMEOUT_SECONDS)
@@ -238,6 +285,11 @@ def main(argv=None):
         if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
             raise ValueError('timeout must be positive and finite')
         matrix = budget.load_matrix(args.matrix)
+        if args.mode != 'measure':
+            return assess(args, matrix)
+        if any(value is not None for value in (args.index, args.profile_id, args.budget, args.budget_approval,
+                                                args.expected_revision)):
+            raise ValueError('measure cannot accept proposal or enforcement inputs')
         expanded = budget.cells(matrix)
         for cell in expanded:
             admit_cell(cell, matrix)
@@ -274,8 +326,8 @@ def main(argv=None):
                 reasons.extend(launch_cell(out, matrix, cell, world, client=client, runtime_root=runtime,
                                            build_manifest=build, timeout=args.timeout_seconds,
                                            calibration=args.calibration))
-                script = out / 'work' / cell['id'] / 'workload.traversal' if cell['workload'] == 'traversal' else None
-            elif not reasons and cell['workload'] == 'traversal' and world['script'] is not None:
+                script = out / 'work' / cell['id'] / 'workload.traversal' if budget.uses_script(cell) else None
+            elif not reasons and budget.uses_script(cell) and world['script'] is not None:
                 work = out / 'work' / cell['id']
                 work.mkdir(parents=True)
                 script = snapshot_script(work, world)

@@ -2,6 +2,7 @@
 """Synthetic controls for matrix completeness and frame-attributed measurements."""
 import copy
 import contextlib
+import io
 import math
 from pathlib import Path
 import sys
@@ -29,17 +30,23 @@ def receipt_evidence(root):
     from test_run_far_budget import write_evidence
 
     matrix = budget.load_matrix()
-    template = matrix['worlds'][0]
-    for world in matrix['worlds']:
-        world.update(script=template['script'], script_sha256=template['script_sha256'],
-                     pose=dict(x=0, y=80, z=0, yaw=0, pitch=0))
     verdict = {'schema': budget.render_budget.VERDICT_SCHEMA,
                'floor': {'verdict': 'pass', 'limit_ms': budget.render_budget.FLOOR_MS, 'p99_ms': 1}}
-    checked = dict(metrics={}, verdict=verdict, state='complete', reasons=[])
-    text = budget.fixture_paths.decode_text(budget.read(budget.ROOT, template['script'], budget.MAX_SCRIPT_BYTES))
+    # Keep these repeated custody fixtures small. Only the counters consumed
+    # by the independent ceiling check are relevant to the mocked summaries.
+    work = {key: {'max': value} for key, value in
+            [('build_attempts', 1), ('upload_attempts', 1), ('upload_bytes', 20)]}
+    phase = dict(combined_resident_peak_bytes=150,
+                 work={k: {'max': v['max'] * 5} for k, v in work.items()},
+                 tiers=[dict(tier=i, work=work, memory_peaks=dict(total_bytes=30, peak_bytes=40))
+                        for i in range(1, 6)])
+    checked = dict(metrics=dict(phases=dict(cold_or_settling=phase, measured=phase),
+                                fills=[{'elapsed_from_origin_ms': 12}]),
+                   verdict=verdict, state='complete', reasons=[])
     results = []
     for cell in budget.cells(matrix):
         world = next(world for world in matrix['worlds'] if world['id'] == cell['world'])
+        text = (budget.ROOT / world['script']).read_text(encoding='utf-8')
         overrides = {'cli:--systems-config': str(root / 'runtime/data/common/systems.json')}
         selected, _ = write_evidence(root, matrix, cell, world, {'workload': {'script': text},
             'debug_overrides': {'active': overrides, 'declared': overrides}})
@@ -59,7 +66,15 @@ def receipt_evidence(root):
         profile_id='synthetic-reviewed-profile', limits_sha256='d' * 64,
         matrix_sha256=budget.digest(budget.canonical(matrix)), baseline_sha256=budget.digest(payload),
         client_sha256='a' * 64, build_manifest_sha256='b' * 64, systems_config_sha256='c' * 64)
-    section = dict(status='pass', evidence='index.json', baseline='baseline.json',
+    limits = dict(schema='luminumbra.far_budget_limits.v1', status='reviewed', run_kind='production',
+                  matrix_sha256=approval['matrix_sha256'], baseline_sha256=approval['baseline_sha256'],
+                  profile_id=approval['profile_id'],
+                  tiers=[dict(tier=i, resident_bytes=40, builds=1, uploads=1, upload_bytes=20)
+                         for i in range(1, 6)],
+                  global_caps=dict(resident_bytes=150, builds=5, uploads=5, upload_bytes=100))
+    (root / 'limits.json').write_bytes(budget.canonical(limits))
+    approval['limits_sha256'] = budget.digest(budget.canonical(limits))
+    section = dict(status='pass', evidence='index.json', baseline='baseline.json', limits='limits.json',
         approval_sha256=budget.digest(budget.canonical(approval)),
         **{key: approval[key] for key in ('profile_id', 'limits_sha256', 'baseline_sha256')})
     return matrix, approval, section, index, checked
@@ -91,6 +106,112 @@ class FarBudgetReceiptTests(unittest.TestCase):
     def write_index(self):
         (self.root / 'index.json').write_bytes(budget.canonical(self.index))
 
+    def test_offline_proposal_and_reviewed_enforcement(self):
+        import run_far_budget as runner
+
+        def run(mode, name, *options):
+            argv = [mode, '--evidence-root', str(self.root), '--out-dir', str(self.root / name), *options]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                    mock.patch.object(runner, 'launch_cell', side_effect=AssertionError('offline')):
+                return runner.main(argv)
+
+        profile = ['--profile-id', self.approval['profile_id']]
+        self.assertIn(b'| Global | 150 | 5 | 5 | 100 |', budget.review(self.index))
+        self.assertEqual(run('propose', 'proposal', *profile), 0)
+        proposed = budget.decode((self.root / 'proposal/proposal.json').read_bytes())
+        reviewed = budget.decode((self.root / 'limits.json').read_bytes())
+        self.assertEqual(proposed, dict(reviewed, status='proposed'))
+        approval = self.root / 'approval.json'
+        options = ['--budget', str(self.root / 'limits.json'), '--budget-approval', str(approval),
+                   '--expected-revision', self.approval['revision']]
+        self.assertEqual(run('enforce', 'no-approval', *options[:2], *options[-2:]), 2)
+        self.assertFalse((self.root / 'no-approval').exists())
+        for name, limits, expected in [('proposal-only', proposed, 2), ('within', reviewed, 0)]:
+            self.install(limits)
+            approval.write_bytes(budget.canonical(self.approval))
+            self.assertEqual(run('enforce', name, *options), expected)
+        self.assertFalse((self.root / 'proposal-only/verdict.json').exists())
+        self.assertEqual(budget.decode((self.root / 'within/verdict.json').read_bytes())['violations'], [])
+        self.assertEqual(run('enforce', 'diagnostic', *options, '--calibration'), 2)
+        self.assertFalse((self.root / 'diagnostic').exists())
+        reviewed['tiers'][3]['upload_bytes'] -= 1
+        self.install(reviewed)
+        self.assertEqual(run('enforce', 'stale-review', *options), 2)
+        approval.write_bytes(budget.canonical(self.approval))
+        self.assertEqual(run('enforce', 'over', *options), 1)
+        verdict = budget.decode((self.root / 'over/verdict.json').read_bytes())
+        self.assertEqual(verdict['state'], 'fail')
+        self.assertIn('edited.performance.3440x1440.traversal measured V4 upload_bytes: 20 > 19',
+                      verdict['violations'])
+        # Editing the summary alone must never produce a looser proposal or a pass.
+        self.index['cells'][-1]['metrics'] = {}
+        self.write_index()
+        self.assertEqual(run('propose', 'tampered', *profile), 2)
+        self.assertEqual(run('enforce', 'tampered', *options), 2)
+        self.assertFalse((self.root / 'tampered').exists())
+
+    def test_each_world_can_trip_residency_and_streaming_from_real_frame_counters(self):
+        limits = budget.reviewed_limits((self.root / 'limits.json').read_bytes(), self.approval,
+                                        self.approval['revision'], self.matrix)
+        for world in budget.WORLDS:
+            cell = next(c for c in self.index['cells'] if c['world'] == world)
+            data = budget_artifact()
+            cell['metrics'] = budget.measurements(data)
+            self.assertEqual(budget._overages(self.index, limits), [])
+            rows = data['far_budget']['frames']
+            cold, measured = rows[0], rows[-1]
+            cold['tiers'][0]['memory']['peak_bytes'] = 41
+            measured['tiers'][4]['work']['build_attempts'] = 2
+            # Failure even though successful uploads have not increased. Peak
+            # work in different frames must not be summed into the global cap.
+            cold['tiers'][2]['work']['upload_attempts'] = 2
+            measured['tiers'][4]['work'].update(upload_attempts=2, upload_bytes=21)
+            cell['metrics'] = budget.measurements(data)
+            failures = budget._overages(self.index, limits)
+            for reason in ('cold_or_settling V1 resident_bytes: 41 > 40', 'measured V5 builds: 2 > 1',
+                           'measured V5 uploads: 2 > 1', 'measured global upload_bytes: 101 > 100'):
+                self.assertIn(cell['id'] + ' ' + reason, failures)
+            proposed = budget.propose_limits(self.index, 'a' * 64, 'control')
+            self.assertEqual(proposed['global_caps']['uploads'], 6)
+            self.assertEqual(proposed['tiers'][0]['resident_bytes'], 41)
+            self.assertEqual(proposed['tiers'][4]['builds'], 2)
+            cell['metrics'] = self.checked['metrics']
+
+    def test_reviewed_limits_accept_equal_and_refuse_one_over_in_both_phases(self):
+        self.qualify()
+        # Vary the reviewed file while keeping all source and evidence hashes fixed.
+        limits = budget.decode((self.root / 'limits.json').read_bytes())
+        for tier in (None, 0, 4):
+            for key in ('resident_bytes', 'builds', 'uploads', 'upload_bytes'):
+                changed = copy.deepcopy(limits)
+                caps = changed['global_caps'] if tier is None else changed['tiers'][tier]
+                caps[key] -= 1
+                self.install(changed)
+                with self.subTest(tier=tier, key=key), self.assertRaisesRegex(ValueError, key):
+                    self.qualify()
+
+    def install(self, limits):
+        payload = budget.canonical(limits)
+        (self.root / 'limits.json').write_bytes(payload)
+        self.approval['limits_sha256'] = budget.digest(payload)
+        self.section.update(limits_sha256=self.approval['limits_sha256'],
+                            approval_sha256=budget.digest(budget.canonical(self.approval)))
+
+    def test_even_rehashed_proposals_and_malformed_limits_are_refused(self):
+        limits = budget.decode((self.root / 'limits.json').read_bytes())
+        for mutate in (lambda d: d.update(status='proposed'), lambda d: d.pop('status'),
+                       lambda d: d.update(run_kind='calibration'), lambda d: d['tiers'].pop(),
+                       lambda d: d['tiers'].reverse(), lambda d: d['tiers'][0].update(builds=True),
+                       lambda d: d['tiers'][0].update(resident_bytes=-1),
+                       lambda d: d['global_caps'].update(upload_bytes=100.0),
+                       lambda d: d['global_caps'].pop('uploads'), lambda d: d.update(extra=0),
+                       lambda d: d.update(baseline_sha256='0' * 64)):
+            changed = copy.deepcopy(limits)
+            mutate(changed)
+            self.install(changed)
+            with self.subTest(change=changed), self.assertRaises(ValueError):
+                self.qualify()
+
     def test_complete_synthetic_aggregation_requires_all_sources(self):
         self.qualify()
         self.index['cells'][0]['sources']['retained']['sha256'] = '0' * 64
@@ -107,7 +228,7 @@ class FarBudgetReceiptTests(unittest.TestCase):
             remove_directory_link(alias)
 
     def test_missing_budget_evidence_cannot_pass(self):
-        for key in ('evidence', 'baseline', 'approval_sha256', 'profile_id', 'limits_sha256', 'baseline_sha256'):
+        for key in ('evidence', 'baseline', 'limits', 'approval_sha256', 'profile_id', 'limits_sha256', 'baseline_sha256'):
             with self.subTest(key=key):
                 section = dict(self.section)
                 section.pop(key)
@@ -143,6 +264,18 @@ class FarBudgetReceiptTests(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'production'):
                     self.qualify()
             target['run_kind'] = 'production'
+
+    def test_headless_timing_only_allows_far_counter_review_within_floor(self):
+        cell = self.index['cells'][-1]
+        cell['verdict']['schema'] = budget.HEADLESS_TIMING
+        cell['verdict']['floor']['verdict'] = 'unqualified'
+        budget.validate_index(self.index, self.matrix, allow_headless=True)
+        self.write_index()
+        with self.assertRaisesRegex(ValueError, 'timing check failed'):
+            self.qualify()
+        cell['verdict']['floor']['p99_ms'] = budget.render_budget.FLOOR_MS + 0.01
+        with self.assertRaisesRegex(ValueError, 'timing check failed'):
+            budget.validate_index(self.index, self.matrix, allow_headless=True)
 
     def test_owner_approval_cannot_turn_calibration_into_a_production_baseline(self):
         payload = budget.canonical(dict(self.index, run_kind='calibration'))
@@ -399,9 +532,9 @@ def synthetic_capture(directory):
  speed_mps 8
  seed 424242
  preset default
- preset_revision 8
- preset_identity 56ffbe1771cddfa6
- content_identity 7583622726659997707
+ preset_revision 9
+ preset_identity 94470a731111cfd6
+ content_identity 16529643185356425388
  expected_ticks 4
  cold_cache true
  points 2
@@ -439,6 +572,59 @@ def enable_calibration(data):
 
 
 class FarBudgetTests(unittest.TestCase):
+    def test_headless_scripted_worlds_measure_without_qualifying_the_render_floor(self):
+        matrix = budget.load_matrix()
+        cells = budget.cells(matrix)
+        matrix['warmup_frames'] = 2  # Short synthetic warmup from workload_artifact.
+        for world in matrix['worlds'][2:]:
+            script = budget.ROOT / world['script']
+            kind = 'edit' if world['id'] == 'edited' else 'cave'
+            data = budget_artifact(controls.workload_artifact(kind, script))
+            data.update(width=3840, height=1600, internal_width=3840, internal_height=1600)
+            data['profile'].update(width=3840, height=1600)
+            data['settings']['effective_render'].update(
+                width=3840, height=1600, window_mode='headless', window_visible=False)
+            data['render_identity'] = render_contract.render_identity(data['settings'])
+            template = far_capture()['far_world']['frames'][0]
+            data['far_world'] = dict(diagnostics_binding=default_binding(), frames=[
+                dict(template, frame=row['frame']) for row in data['frame_samples']])
+            update_far_summary(data)
+            with self.assertRaisesRegex(ValueError, 'headless'):
+                render_contract.validate(data, matrix['renderer'], traversal=script)
+            with self.assertRaisesRegex(ValueError, 'headless'):
+                budget.render_budget.evaluate(data)
+            cell = next(c for c in cells if c['world'] == world['id'] and c['workload'] == 'traversal')
+            result = budget.evaluate(data, matrix, cell, world, script)
+            self.assertEqual(result['state'], 'complete')
+            self.assertFalse(budget.render_budget.verdict_passes(result['verdict']))
+            self.assertEqual(result['metrics']['phases']['measured']['frames'], 1800)
+            if kind == 'edit':
+                settled = next(c for c in cells if c['world'] == 'edited' and c['workload'] == 'settled')
+                data['far_budget']['frames'][501]['tiers'][2]['work']['build_attempts'] = 7
+                result = budget.evaluate(data, matrix, settled, world, script)
+                self.assertEqual(result['state'], 'complete')
+                self.assertEqual(result['metrics']['edits']['scope'], 'live')
+                phases = result['metrics']['phases']
+                self.assertEqual(phases['measured']['frames'], 240)
+                self.assertEqual(phases['cold_or_settling']['frames'], 1562)
+                self.assertEqual(phases['cold_or_settling']['tiers'][2]['work']['build_attempts']['max'], 7)
+                self.assertEqual(phases['measured']['tiers'][2]['work']['build_attempts']['max'], 1)
+                last_edit = matrix['warmup_frames'] + data['workload']['actions'][-1]['tick'] - 1
+                post_edit = [row for row in data['far_budget']['frames']
+                             if row['timing_frame'] is not None and row['timing_frame'] > last_edit]
+                for row in post_edit:
+                    row['current_coverage'] = False
+                with self.assertRaisesRegex(ValueError, 'no all-tier coverage'):
+                    budget.validate_edits(data, matrix, cell, world)
+                for row in post_edit:
+                    row['current_coverage'] = True
+                data['workload']['observations'][-1].update(settled=False, stream_queue_depth=1)
+                with self.assertRaisesRegex(ValueError, 'settled camera or queues'):
+                    budget.evaluate(data, matrix, settled, world, script)
+                data['workload']['actions'][0]['modified_chunks'] = 0
+                with self.assertRaisesRegex(ValueError, 'modified chunks'):
+                    budget.evaluate(data, matrix, cell, world, script)
+
     def test_verified_low_content_hash_is_not_a_placeholder(self):
         for identity in ('0', '1', str(2**32 - 1), str(2**32), str(2**64 - 1)):
             matrix = budget.load_matrix()
@@ -504,41 +690,29 @@ class FarBudgetTests(unittest.TestCase):
         for cell in budget.cells(matrix):
             world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
             reasons = budget.dependencies(world, cell)
-            # Only the default world has a verified identity and no open dependency.
-            ready = cell['world'] == 'default'
-            self.assertEqual(not reasons, ready, (cell['id'], reasons))
+            self.assertEqual(reasons, [], cell['id'])
+            self.assertFalse(world['content_identity_placeholder'])
             self.assertEqual(len(budget.fixture_identity(world)), 64)
 
     def test_placeholder_identities_are_blocked_and_never_ready(self):
         matrix = budget.load_matrix()
-        placeholders = set()
         for world in matrix['worlds']:
-            if world['content_identity_placeholder']:
-                placeholders.add(world['id'])
-                self.assertIsNotNone(world['blocked_by'], world['id'])
-                self.assertIn('content identity unverified', world['blocked_by'])
-        self.assertEqual(placeholders, {'mountains', 'cave-dense'})
+            world.update(content_identity_placeholder=True, blocked_by='unverified')
         for cell in budget.cells(matrix):
-            if cell['world'] in placeholders:
-                world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
-                with self.subTest(cell=cell['id']):
-                    self.assertTrue(budget.dependencies(world, cell))
+            world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
+            with self.subTest(cell=cell['id']):
+                self.assertIn('unverified', budget.dependencies(world, cell))
 
     def test_matrix_refuses_unblocked_placeholder_content_identity(self):
         matrix = budget.load_matrix()
         for world_id in ('mountains', 'cave-dense'):
             broken = copy.deepcopy(matrix)
             world = next(w for w in broken['worlds'] if w['id'] == world_id)
-            self.assertEqual(world['content_identity'], '1')
-            # Explicit dependency metadata keeps unverified pins blocked.
-            budget.validate_matrix(broken)
-            cell = next(c for c in budget.cells(broken) if c['world'] == world_id)
-            self.assertIn(world['blocked_by'], budget.dependencies(world, cell))
-            blocker = world['blocked_by']
+            world.update(content_identity='1', content_identity_placeholder=True)
             world['blocked_by'] = None
             with self.subTest(world=world_id), self.assertRaisesRegex(ValueError, 'placeholder'):
                 budget.validate_matrix(broken)
-            world['blocked_by'] = blocker
+            world['blocked_by'] = 'issue #1877 native content identity unverified'
             budget.validate_matrix(broken)
             world['content_identity'] = '14922126372934891479'
             world['blocked_by'] = None
@@ -576,7 +750,7 @@ class FarBudgetTests(unittest.TestCase):
         identity = budget.fixture_identity(world)
         for key, value in [('seed', 1), ('pose', {'x': 1}), ('preset_identity', '1' * 16),
                            ('content_identity_placeholder', True),
-                           ('inputs', {'data/common/biomes.json': 'a' * 64}), ('script_sha256', 'b' * 64)]:
+                           ('inputs', {'data/common/atlas_biomes.json': 'a' * 64}), ('script_sha256', 'b' * 64)]:
             changed = copy.deepcopy(world)
             changed[key] = value
             self.assertNotEqual(identity, budget.fixture_identity(changed))
@@ -609,7 +783,7 @@ class FarBudgetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 budget.dependencies(changed, cell, root)
         changed = copy.deepcopy(world)
-        changed['inputs']['data/common/biomes.json'] = '0' * 64
+        changed['inputs']['data/common/atlas_biomes.json'] = '0' * 64
         with self.assertRaisesRegex(ValueError, 'identity differs'):
             budget.dependencies(changed, cell)
         changed = copy.deepcopy(world)
@@ -690,9 +864,9 @@ class FarBudgetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             data, matrix, cell, world, script = synthetic_capture(Path(directory))
             self.assertEqual(budget.evaluate(data, matrix, cell, world, script)['state'], 'complete')
-            edited = dict(world, id='edited')
-            with self.assertRaisesRegex(ValueError, 'commit/all-tier bake'):
-                budget.evaluate(data, matrix, cell, edited, script)
+            edited = matrix['worlds'][-1]
+            with self.assertRaises(ValueError):
+                budget.evaluate(data, matrix, dict(cell, world='edited'), edited, script)
             for changes in (dict(effective_mode='legacy'), dict(requested_mode='legacy'),
                             dict(content_identity='00'), dict(refusal='ImmutableAuthorityUnavailable'),
                             dict(suppressed=True, submission_refusal='DrawRejected')):
@@ -701,8 +875,8 @@ class FarBudgetTests(unittest.TestCase):
                 update_far_summary(broken)
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     budget.evaluate(broken, matrix, cell, world, script)
-            world_edited = budget.load_matrix()['worlds'][-1]
-            self.assertTrue(any('commit' in r for r in budget.dependencies(world_edited, cell)))
+            self.assertTrue(any('commit' in r for r in budget.dependencies(
+                edited, dict(cell, world='edited'), require_saved=True)))
 
     def test_production_rejects_diagnostics_even_with_valid_ladder_frames(self):
         with tempfile.TemporaryDirectory() as directory:

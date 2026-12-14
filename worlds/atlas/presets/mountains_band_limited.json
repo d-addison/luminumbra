@@ -1,10 +1,10 @@
 {
   "name": "Mountainous (band limited)",
   "description": "Mountain ranges with reduced high-frequency base detail",
-  "schema_rev": 8,
+  "schema_rev": 9,
   "generation_params": {
     "terrain": {
-      "surface_sampling_revision": 2,
+      "surface_sampling_revision": 3,
       "base_frequency": 0.008,
       "base_amplitude": 66.6666667,
       "octaves": 4,
@@ -15,7 +15,7 @@
         "continentalness_frequency": 0.0008,
         "erosion_frequency": 0.0015,
         "peaks_frequency": 0.0025,
-        "peaks_amplitude": 52.0,
+        "peaks_amplitude": 70.0,
         "domain_warp_amplitude": 20.0,
         "domain_warp_frequency": 0.003,
         "continental_spline": [[-1.0, -6.0], [-0.2, 4.0], [0.3, 8.0], [0.65, 25.0], [1.0, 44.0]],
@@ -23,6 +23,7 @@
         "peaks_spline": [[-1.0, 0.0], [0.35, 0.10], [0.72, 0.48], [1.0, 0.85]]
       },
       "island_mask_enabled": true,
+      "island_mask_frequency": 0.006,
       "hydro": {
         "enabled": true,
         "iterations": 9,
@@ -36,7 +37,7 @@
       }
     },
     "biomes": {
-      "table": "common/biomes.json",
+      "table": "common/atlas_biomes.json",
       "temperature_frequency": 0.003,
       "humidity_frequency": 0.004,
       "relief_enabled": true
@@ -45,11 +46,11 @@
       "caves_enabled": true,
       "cave_frequency": 0.03,
       "rivers_enabled": true,
-      "river_frequency": 0.0016,
+      "river_frequency": 0.0008,
       "river_depth": 4.0,
       "river_pv_min": -1.0,
       "river_pv_max": -0.82,
-      "river_max_carve": 10.0,
+      "river_max_carve": 12.0,
       "lakes_enabled": true,
       "cliffs_enabled": true,
       "structures_enabled": true,

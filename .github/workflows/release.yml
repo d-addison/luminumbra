@@ -120,11 +120,15 @@ jobs:
           # The owner reviews the gate record's evidence and publishes manually.
           # The automated cut publishes the finished draft from its own workflow.
           notes="docs/release-notes-${GITHUB_REF_NAME}.md"
-          if test -f "$notes"; then
-            gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --notes-file "$notes" --title "Luminumbra ${GITHUB_REF_NAME}"
-          else
-            gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --generate-notes --title "Luminumbra ${GITHUB_REF_NAME}"
+          if ! test -f "$notes"; then
+            # Legacy/manual tags may lack curated notes. Capture generated notes so
+            # the exact body is validated before any release creation request.
+            notes="${RUNNER_TEMP}/release-notes.md"
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$GITHUB_REF_NAME" --jq '.body' > "$notes"
           fi
+          python3 -I -B tools/release/release_notes.py "$notes"
+          gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --notes-file "$notes" --title "Luminumbra ${GITHUB_REF_NAME}"
 
   binary-linux:
     name: Dormant binary package / Linux
@@ -137,8 +141,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install build dependencies
         run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends build-essential cmake extra-cmake-modules libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev ninja-build pkg-config wayland-protocols xorg-dev
+          tools/ci/apt_install.sh \
+            build-essential cmake extra-cmake-modules libfreetype6-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
+            ninja-build pkg-config wayland-protocols xorg-dev
       - name: Build and validate package
         run: |
           python3 -I -B tools/assets/acquire.py

@@ -1475,7 +1475,8 @@ TEST(WorldGenLayerSnapshotTest, CurrentShippedArchipelagoPresetHeightHash) {
     // MSVC before: 0x1bc4be90440f9130; after: 0x6fa5f56b0a31f91d (CI log).
     // Authority revision 14 makes MSVC terrain arithmetic canonical, so MSVC
     // 14.50 and 14.52 now produce the GCC/Clang value; one golden covers all.
-    constexpr std::uint64_t kArchipelagoShapedHash = 0x0fcae21e66b660eaull;
+    // Sampling revision 3 widens island shores and routes relief through climate.
+    constexpr std::uint64_t kArchipelagoShapedHash = 0x7bf71f7c0620cfa1ull;
     EXPECT_EQ(hash, kArchipelagoShapedHash)
         << "shipped archipelago preset terrain drifted; if intentional, bump "
         << "kArchipelagoShapedHash deliberately and document before/after in "

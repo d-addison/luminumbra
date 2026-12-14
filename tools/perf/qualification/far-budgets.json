@@ -13,17 +13,17 @@
     {
       "id": "default",
       "preset": "default",
-      "preset_revision": 8,
-      "preset_identity": "56ffbe1771cddfa6",
-      "content_identity": "7583622726659997707",
+      "preset_revision": 9,
+      "preset_identity": "94470a731111cfd6",
+      "content_identity": "16529643185356425388",
       "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
-        "worlds/atlas/presets/default.json": "228dcc6ed261266fdbcd8a30fa6338e79ccdeb2971dc2fe82bfe13e356c0f22a",
-        "data/common/biomes.json": "89be737dc5be1833fdd11ce431ece3226f9bede839f2f275c051cc2333a4ec1e"
+        "worlds/atlas/presets/default.json": "59c1e61012c134ab2c40d02c2840b4e4ea718e276c370d9e5e43b126b94683a6",
+        "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
       },
       "script": "tools/perf/fixtures/surface-flight.traversal",
-      "script_sha256": "99d5ec201f0ac19118b05d6b5cebef9c7db9943aeaa3ca299339b85131393868",
+      "script_sha256": "ea0606eecc7905b863edee2cc6e24b42ac6ad06cd40085c209c9d27ac3bfb7af",
       "pose": {
         "x": 8,
         "y": 80,
@@ -37,17 +37,17 @@
     {
       "id": "mountains",
       "preset": "mountains",
-      "preset_revision": 8,
-      "preset_identity": "f723bfc0c4c63dde",
-      "content_identity": "1",
-      "content_identity_placeholder": true,
+      "preset_revision": 9,
+      "preset_identity": "ce1316097c816f1c",
+      "content_identity": "8802216637839332883",
+      "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
-        "worlds/atlas/presets/mountains.json": "9224ad8055f73f986bc85acfdabcd10b0d8765b4224db6cf3d1c66722a113b29",
-        "data/common/biomes.json": "89be737dc5be1833fdd11ce431ece3226f9bede839f2f275c051cc2333a4ec1e"
+        "worlds/atlas/presets/mountains.json": "5dcc814a71c2662adc9382068a627fb9005a3620ec2d2dc3135aa879a90d0511",
+        "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
       },
       "script": "tools/perf/fixtures/far-mountains.traversal",
-      "script_sha256": "eb107181377c31a90afb8f3ff37b6321e836f3f7d065af1efc8cda9f07ad780e",
+      "script_sha256": "b6e3dda46bdeb127fd11e8ecc1cddaa3841b6ae42f8d1b033e5f3bed47509570",
       "pose": {
         "x": 8,
         "y": 260,
@@ -55,23 +55,23 @@
         "yaw": 0,
         "pitch": -6
       },
-      "blocked_by": "issue #1877 native content identity unverified for the mountains preset; the pinned content identity 1 is a placeholder, not a ComputeTerrainParamsHash value",
+      "blocked_by": null,
       "recipe": null
     },
     {
       "id": "cave-dense",
       "preset": "cave_dense",
-      "preset_revision": 8,
-      "preset_identity": "a9296ce03a5d9f33",
-      "content_identity": "1",
-      "content_identity_placeholder": true,
+      "preset_revision": 9,
+      "preset_identity": "dd8b34e77fc8ee3d",
+      "content_identity": "14769766832214642539",
+      "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
-        "worlds/atlas/presets/cave_dense.json": "c2cf4b30fbe7196c43c9845c21a03b4f134cc150bcee2ae3d729cd3ef2da540a",
-        "data/common/biomes.json": "89be737dc5be1833fdd11ce431ece3226f9bede839f2f275c051cc2333a4ec1e"
+        "worlds/atlas/presets/cave_dense.json": "d2c34d30140da14b0c6a3883f71f849f1915d9e34c80ac7a23d4fdaacfa24655",
+        "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
       },
       "script": "tools/perf/fixtures/far-cave-dense.traversal",
-      "script_sha256": "b8cca8385967ad7d96cd29bd12faf94e8da9683f4c952daabac6d56819e59e6d",
+      "script_sha256": "2e42d71830c048cb5409346db9888a7dc4a9bc450fc2d2f202b87cadb90ca0ee",
       "pose": {
         "x": 8,
         "y": 260,
@@ -79,75 +79,33 @@
         "yaw": 0,
         "pitch": -6
       },
-      "blocked_by": "issue #1877 native content identity unverified for the cave_dense preset; the pinned content identity 1 is a placeholder, not a ComputeTerrainParamsHash value",
+      "blocked_by": null,
       "recipe": null
     },
     {
       "id": "edited",
       "preset": "default",
-      "preset_revision": 8,
-      "preset_identity": "56ffbe1771cddfa6",
-      "content_identity": "7583622726659997707",
+      "preset_revision": 9,
+      "preset_identity": "94470a731111cfd6",
+      "content_identity": "16529643185356425388",
       "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
-        "worlds/atlas/presets/default.json": "228dcc6ed261266fdbcd8a30fa6338e79ccdeb2971dc2fe82bfe13e356c0f22a",
-        "data/common/biomes.json": "89be737dc5be1833fdd11ce431ece3226f9bede839f2f275c051cc2333a4ec1e"
+        "worlds/atlas/presets/default.json": "59c1e61012c134ab2c40d02c2840b4e4ea718e276c370d9e5e43b126b94683a6",
+        "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
       },
       "script": "tools/perf/fixtures/far-edited.traversal",
-      "script_sha256": "e36d83d06a10894849db2318366c33bfa05497cfedd4edae64ab084c7af862c4",
+      "script_sha256": "4643d653f74a70d591e7c4b546094f95c7a0b7854279f88560f97ccba839429b",
       "pose": {
-        "x": 24,
+        "x": -23,
         "y": 120,
-        "z": 64,
-        "yaw": -74,
-        "pitch": -54
+        "z": -15,
+        "yaw": -341,
+        "pitch": -50
       },
-      "blocked_by": "issue #132 committed edit and all-tier bake evidence unavailable",
+      "blocked_by": null,
       "recipe": {
         "edits": [
-          {
-            "op": "dig",
-            "x": 8,
-            "y": 64,
-            "z": 8,
-            "radius": 5
-          },
-          {
-            "op": "dig",
-            "x": 8,
-            "y": 56,
-            "z": 8,
-            "radius": 5
-          },
-          {
-            "op": "dig",
-            "x": 8,
-            "y": 48,
-            "z": 8,
-            "radius": 5
-          },
-          {
-            "op": "dig",
-            "x": 8,
-            "y": 40,
-            "z": 8,
-            "radius": 5
-          },
-          {
-            "op": "dig",
-            "x": 8,
-            "y": 32,
-            "z": 8,
-            "radius": 5
-          },
-          {
-            "op": "dig",
-            "x": 8,
-            "y": 24,
-            "z": 8,
-            "radius": 5
-          },
           {
             "op": "dig",
             "x": 8,

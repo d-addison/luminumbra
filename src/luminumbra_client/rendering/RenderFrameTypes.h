@@ -8,8 +8,8 @@
 // RenderLightTypes/RenderLightState) overlapped on these types (ODR conflict) and
 // are consolidated into this ONE shared header.
 
-#include "../../include/luminumbra/core/Types.h"
 #include "LiveStrikeFlash.h"
+#include "luminumbra/core/Types.h"
 
 #include <glm/glm.hpp>
 #include <vector>

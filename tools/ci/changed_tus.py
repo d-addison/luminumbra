@@ -109,6 +109,10 @@ class SelectionError(ValueError):
     pass
 
 
+class StaleCompileDatabase(SelectionError):
+    """CMake must regenerate the build before either selector can use it."""
+
+
 class BudgetExceeded(SelectionError):
     """The `ci` command ran out of its own wall-clock budget."""
 
@@ -267,7 +271,47 @@ def changed_paths(root: Path, base_ref: str, worktree=True, include_untracked=Tr
     return paths
 
 
+def ninja_needs_cmake(build_dir: Path) -> bool | None:
+    """Ask Ninja about its actual configure inputs without running any build rules."""
+    env = diagnostic_environment()
+    env["NINJA_STATUS"] = ""
+    try:
+        result = run_bounded(["ninja", "-n", "build.ninja"], build_dir, env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # CONFIGURE_DEPENDS globs (including static preview in CI) always schedule
+    # verification. A dry run cannot see that its stamp would stay unchanged,
+    # so it prints "Re-running CMake" even in a freshly configured directory.
+    if result.returncode or "Re-checking globbed directories" in result.stdout:
+        return None
+    if "Re-running CMake" in result.stdout:
+        return True
+    if "ninja: no work to do." in result.stdout:
+        return False
+    return None
+
+
+def check_database_freshness(root: Path, build_dir: Path) -> None:
+    manifest = build_dir / "build.ninja"
+    if not manifest.is_file():
+        return  # Standalone compile databases have no Ninja regeneration rule or timestamp.
+    stale = ninja_needs_cmake(build_dir)
+    if stale is None:
+        # When Ninja is unavailable or inconclusive, compare tracked CMake
+        # inputs only. CMake can leave an unchanged compile_commands.json
+        # untouched on reconfigure, so use the generated manifest's timestamp.
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "CMakeLists.txt", "*/CMakeLists.txt", "*.cmake"], cwd=root)
+        inputs = (root / os.fsdecode(name) for name in tracked.split(b"\0") if name)
+        configured = manifest.stat().st_mtime_ns
+        stale = any(path.stat().st_mtime_ns > configured for path in inputs if path.is_file())
+    if stale:
+        command = shlex.join(["cmake", "-S", str(root), "-B", str(build_dir)])
+        raise StaleCompileDatabase(f"stale compile database in {build_dir}, run {command}")
+
+
 def read_database(root: Path, build_dir: Path) -> list[dict]:
+    check_database_freshness(root, build_dir)
     data = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
     if not isinstance(data, list):
         raise SelectionError("compile database must be an array")
@@ -1359,6 +1403,34 @@ def publish_ci_evidence(destination: Path | None, report: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def scan_identity(root: Path, databases: dict[str, list[dict]]) -> str:
+    """Bind the same-job handoff to every variant and the actual configured tree.
+
+    HEAD alone misses generated headers and newly shadowing, untracked includes.
+    Keep the handoff and CI reports outside the tree so writing them cannot change
+    the digest. Compiler installations are fixed between steps of this job.
+    """
+    spec = importlib.util.spec_from_file_location("_scan_inputs", ROOT / "tools/ci/offline_deps.py")
+    inputs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inputs)
+    identity = [root, inputs.source_digest(root), databases, _DEPS.environment_fingerprint(),
+                os.environ.get("PATH"), os.environ.get("GITHUB_RUN_ID"), os.environ.get("GITHUB_RUN_ATTEMPT"),
+                os.environ.get("GITHUB_JOB")]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def publish_ci_scans(destination: Path, output: Path, identity: str, scans: dict) -> None:
+    """Store raw dependency sets in database order, before any cross-compiler union."""
+    # Intern repeated paths so large system include closures stay small.
+    paths = {}
+    rows = {label: [[paths.setdefault(path, len(paths)) for path in scan] for scan in variants]
+            for label, variants in scans.items()}
+    data = {"identity": identity, "paths": list(map(str, paths)), "scans": rows}
+    publish_ci_evidence(destination, data)
+    with output.open("a", encoding="utf-8") as stream:
+        stream.write(f"scan_sha256={_DEPS.sha256_file(destination)}\n")
+
+
 def ci_route(args, root: Path) -> int:
     """Only proven non-native changes avoid provisioning; uncertainty validates."""
     full, reason = args.full_selection, "configured native validation"
@@ -1557,6 +1629,13 @@ def _ci_checks(args, root: Path) -> int:
             changed.add(root / "CMakeLists.txt")
         report["selection_reason"] = reason
         report["changed_count"] = len(changed)
+        # Admit both databases before spending the scan budget on either one.
+        builds, databases = {}, {}
+        for label, directory in (("gcc", args.build_dir), ("clang", args.clang_build_dir)):
+            builds[label] = checked_resolve(root / directory)
+            databases[label] = read_database(root, builds[label])
+            if not databases[label]:
+                raise SelectionError(f"empty {label} first-party compile database")
         budget.log(f"{reason}; {len(changed)} changed paths"
                    + (": " + ", ".join(sorted(p.relative_to(root).as_posix() for p in changed)[:10])
                       if changed else "") + f"; time budget {budget.seconds:g}s")
@@ -1564,19 +1643,26 @@ def _ci_checks(args, root: Path) -> int:
                    "translation units; the selection below is the real one")
         tracked = [root / os.fsdecode(p) for p in subprocess.check_output(
             ["git", "ls-files", "-z"], cwd=root).split(b"\0") if p]
-        selections, databases = {}, {}
-        for label, directory in (("gcc", args.build_dir), ("clang", args.clang_build_dir)):
-            build = checked_resolve(root / directory)
-            entries = read_database(root, build)
-            if not entries:
-                raise SelectionError(f"empty {label} first-party compile database")
-            databases[label] = entries
+        # Only a changed header or template could need these scans again.
+        scan_id, raw_scans = None, {}
+        if getattr(args, "scan_file", None) and args.output and any(
+                p.suffix.lower() in HEADER_SUFFIXES or p.suffix.lower() == ".in" for p in changed):
+            try:
+                scan_id = scan_identity(root, databases)
+            except (OSError, ValueError) as error:
+                budget.log(f"cannot identify inputs for scan reuse: {error}")
+        selections = {}
+        for label, entries in databases.items():
+            build = builds[label]
             # Dependency scanning proves consumption of included sources as well
             # as standalone TUs. Its coverage refusal precedes expensive replay
             # and cannot be bypassed by the replay deferral budget.
             def scan_runner(function, items, jobs, label=label):
-                return budget.map("scan-" + label, function, items, jobs,
-                                  lambda index, entry: unit_name(root, entry, index))
+                scans = budget.map("scan-" + label, function, items, jobs,
+                                   lambda index, entry: unit_name(root, entry, index))
+                if scan_id:
+                    raw_scans[label] = scans
+                return scans
             # A full selection that must prove nothing is deferred whenever this
             # database alone exceeds the replay budget, so scanning it is pure
             # delay (the 32-minute silent run): skip the scans in that case.
@@ -1637,6 +1723,11 @@ def _ci_checks(args, root: Path) -> int:
         budget.log(f"selected {report['selected_count']} command variants "
                    f"({', '.join(f'{k} {len(v)}' for k, v in selections.items())}); "
                    f"replay budget {CI_REPLAY_VARIANT_BUDGET}; first entries: {', '.join(first) or 'none'}")
+        if scan_id and raw_scans.keys() == databases.keys():
+            try:
+                publish_ci_scans(args.scan_file, args.output, scan_id, raw_scans)
+            except (OSError, ValueError) as error:
+                budget.log(f"cannot pass scans to the strict ratchet: {error}")
         if report["selected_count"] > CI_REPLAY_VARIANT_BUDGET:
             report["status"] = "deferred"
             report["reason"] = (
@@ -1694,7 +1785,7 @@ def _ci_checks(args, root: Path) -> int:
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report["error"] = str(error)
         print(f"fast checks: {error}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(error, StaleCompileDatabase) else 1
     finally:
         report[phase] = round(time.monotonic() - started, 3)
         report["progress"] = budget.snapshot()
@@ -1731,6 +1822,8 @@ def main(argv=None) -> int:
     parser.add_argument("--clang-build-dir", type=Path)
     parser.add_argument("--full-selection", action="store_true")
     parser.add_argument("--summary-file", type=Path)
+    parser.add_argument("--scan-file", type=Path,
+                        help="ci only: pass dependency scans to the ratchet, writing their digest to --output")
     parser.add_argument("--evidence-file", type=Path,
                         help="atomically publish the CI selection and replay result as JSON")
     parser.add_argument("--time-budget-seconds", type=positive_finite_seconds, default=CI_TIME_BUDGET_SECONDS,
@@ -1806,7 +1899,7 @@ def main(argv=None) -> int:
         print(f"{args.command} seconds: {time.monotonic() - scan_done:.3f}")
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"changed translation units: {error}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(error, StaleCompileDatabase) else 1
     return 0
 
 

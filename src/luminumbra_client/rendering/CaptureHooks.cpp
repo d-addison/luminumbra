@@ -102,40 +102,15 @@ void* g_injected_pix_api = nullptr;
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 void* g_injected_nsight_api = nullptr;
 
-// Resolve the PIX programmatic-capture entry points from the ALREADY-injected
-// WinPixGpuCapturer.dll only (the PIX launcher injects it; we never LoadLibrary
-// it uninvited -- same discipline as the RenderDoc leg). PIXBeginCapture2 is
-// the DLL export behind pix3.h's PIXBeginCapture inline.
-PixCaptureApi* load_real_pix_api() {
+// Injection is evidence of a tool, never evidence of a GL capture.
+std::string pix_unsupported() {
+    bool injected = g_injected_pix_api != nullptr;
 #if defined(_WIN32)
-    HMODULE module = GetModuleHandleA("WinPixGpuCapturer.dll");
-    if (module == nullptr) {
-        return nullptr;
-    }
-    FARPROC begin_raw = GetProcAddress(module, "PIXBeginCapture2");
-    if (begin_raw == nullptr) {
-        begin_raw = GetProcAddress(module, "PIXBeginCapture");
-    }
-    FARPROC end_raw = GetProcAddress(module, "PIXEndCapture");
-    if (begin_raw == nullptr || end_raw == nullptr) {
-        return nullptr;
-    }
-    // memcpy for the same -Wcast-function-type reason as the RenderDoc leg.
-    static PixCaptureApi api;
-    std::memcpy(&api.BeginCapture, &begin_raw, sizeof(api.BeginCapture));
-    std::memcpy(&api.EndCapture, &end_raw, sizeof(api.EndCapture));
-    return &api;
-#else
-    return nullptr; // PIX is Windows-only
+    injected = injected || GetModuleHandleA("WinPixGpuCapturer.dll") != nullptr;
 #endif
-}
-
-PixCaptureApi* get_pix_api() {
-    if (g_injected_pix_api != nullptr) {
-        return static_cast<PixCaptureApi*>(g_injected_pix_api);
-    }
-    static PixCaptureApi* real_api = load_real_pix_api();
-    return real_api;
+    return std::string(injected ? "PIX detected. " : "") +
+           "PIX GPU capture is unsupported on OpenGL (D3D12 only). "
+           "Use RenderDoc or Nsight Graphics. Emitted capture-ready marker.";
 }
 
 // Nsight Graphics injection detection (detection ONLY -- never LoadLibrary'd):
@@ -188,7 +163,10 @@ CaptureResult BuildCaptureReadyMarker(const CaptureRequest& request) {
     result.backend = CaptureBackendName(request.preferred_backend);
     result.marker = "luminumbra.capture.ready:" + scenario + ":" + result.backend;
     result.capture_started = false;
-    result.diagnostic = result.backend + " SDK trigger is not linked; emitted capture-ready marker";
+    result.diagnostic =
+        request.preferred_backend == CaptureBackend::PIX
+            ? pix_unsupported()
+            : result.backend + " SDK trigger is not linked; emitted capture-ready marker";
     return result;
 }
 
@@ -235,9 +213,7 @@ FrameCaptureSession BeginFrameCapture(const CaptureRequest& request,
             return session;
         }
         case CaptureBackend::PIX: {
-            session.diagnostic =
-                "PIX GPU capture supports D3D12 only; capture the OpenGL client with "
-                "RenderDoc or Nsight Graphics; emitted capture-ready marker";
+            session.diagnostic = pix_unsupported();
             return session;
         }
         case CaptureBackend::Nsight: {
@@ -317,19 +293,7 @@ FrameCaptureResult EndFrameCapture(FrameCaptureSession& session) {
             return result;
         }
         case CaptureBackend::PIX: {
-            PixCaptureApi* api = get_pix_api();
-            if (api == nullptr || api->EndCapture == nullptr) {
-                break;
-            }
-            const long end_hr = api->EndCapture(0 /* discard == FALSE: keep the capture */);
-            result.capture_started = (end_hr == 0);
-            if (result.capture_started) {
-                // PIX reports no path back; this is the target handed to Begin.
-                result.capture_file = session.requested_capture_file;
-            }
-            result.diagnostic = result.capture_started
-                                    ? "PIX programmatic GPU capture completed"
-                                    : "PIXEndCapture failed (hr=" + std::to_string(end_hr) + ")";
+            result.diagnostic = pix_unsupported();
             return result;
         }
         case CaptureBackend::Nsight: {
