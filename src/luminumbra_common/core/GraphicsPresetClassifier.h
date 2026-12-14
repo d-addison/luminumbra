@@ -55,6 +55,9 @@ struct GraphicsPresetRecommendation {
     bool operator==(const GraphicsPresetRecommendation&) const = default;
 };
 
+// A generic or unlisted GPU may still be hardware. Match only software device markers.
+[[nodiscard]] bool IsSoftwareGlRenderer(std::string_view vendor, std::string_view renderer);
+
 // Pure, locale-independent classification. All three identity fields are required.
 // Only approved models with known vendor/driver decorations may exceed Low;
 // unlisted mobile, OEM and other model variants always fall back to Low.
