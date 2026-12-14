@@ -1,0 +1,12 @@
+{
+  "id": "ci.linux-gcc-qualification-shards",
+  "source": "docs/ci-qualification-capture.md#manual-ac2ac4-ci-capture",
+  "statement": "Manual Linux GCC qualification captures build ordered common, client, common_tests and remaining default target partitions in separate jobs, preserving the build tree and source timestamps between jobs. Two CTest shards consume the same completed binaries. The Linux / GCC required aggregate verifies their exact union and writes the existing linux-gcc artifact using the shared ASan shard capture contract, including binary digest agreement and partial-rerun attempt rules. Final job-time checks fail qualification at 80 percent of the unchanged timeout and warn on routine shards. Routine build and test selections are unchanged. Hosted timing and artifact-transfer measurements remain pending.",
+  "status": "covered",
+  "evidence": [
+    {"kind": "script", "ref": "tools/ci/test_workflow_policy.py"},
+    {"kind": "script", "ref": "tools/ci/test_qualification_capture.py"},
+    {"kind": "script", "ref": "tools/ci/test_job_headroom.py"}
+  ],
+  "requirements": []
+}

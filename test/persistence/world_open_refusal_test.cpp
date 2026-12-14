@@ -2795,15 +2795,10 @@ void ExpectSameServerWaterHashes(const ServerWaterHashes& actual,
     ExpectSameServerSubHashes(actual.checkpoint_sub, actual.sub);
 }
 
-std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session,
-                                                const IVec3& coords = IVec3(0, 0, 0)) {
+void PopulateServerWater(GameSession& session, const std::shared_ptr<Chunk>& chunk) {
     const int resolution = session.GetWorldSystem()->debug_water_sim_resolution();
     const auto side = static_cast<std::size_t>(resolution);
     const auto cells = side * side;
-    auto chunk = std::make_shared<Chunk>(coords);
-    chunk->set_state(ChunkState::Idle);
-    chunk->sdf_data.assign(std::size_t{17} * 17 * 17, -4.0f);
-    chunk->mark_sdf_generated_current_params();
     chunk->current_water_resolution.store(resolution);
     chunk->water_depth_mm.assign(cells, 77);
     chunk->water_bed_mm.assign(cells, 0);
@@ -2813,6 +2808,15 @@ std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session,
     chunk->water_sim_terrain_height.assign(cells, 0.0f);
     chunk->water_rest_level.assign(cells, 0.077f);
     chunk->has_water_sim.store(true);
+}
+
+std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session,
+                                                const IVec3& coords = IVec3(0, 0, 0)) {
+    auto chunk = std::make_shared<Chunk>(coords);
+    chunk->set_state(ChunkState::Idle);
+    chunk->sdf_data.assign(std::size_t{17} * 17 * 17, -4.0f);
+    chunk->mark_sdf_generated_current_params();
+    PopulateServerWater(session, chunk);
     EXPECT_TRUE(session.GetWorldSystem()->adopt_streamed_chunk(chunk));
     return chunk;
 }
@@ -5226,7 +5230,8 @@ TEST_F(WorldOpenRefusal, DrySimulationSmokeBootStillDefersRefusalToCountedTicks)
     config.simulation_smoke = true;
     auto preset = nlohmann::json::parse(Read(root / "worlds/atlas/presets/default.json"));
     preset["generation_params"]["terrain"]["island_mask_enabled"] = false;
-    preset["generation_params"]["terrain"]["height_offset"] = 4096.0f;
+    // Isolate a dry plateau at the highest supported offset.
+    preset["generation_params"]["terrain"]["height_offset"] = 256.0f;
     preset["generation_params"]["features"]["lakes_enabled"] = false;
     preset["generation_params"]["features"]["rivers_enabled"] = false;
     config.preset_json_override = preset.dump();
@@ -5986,6 +5991,11 @@ TEST_P(CompleteSaveFailure, SiblingWriterFailureKeepsMetadataAndDirtyChunksPendi
     auto* session = runner.Session();
     std::shared_ptr<Chunk> chunk;
     ASSERT_NO_FATAL_FAILURE(PreparePendingSnapshot(*session, chunk, true));
+    if (regions == 1 && save_path == 5) {
+        PopulateServerWater(*session, chunk);
+        chunk->set_water_authority();
+        ASSERT_TRUE(Persistence::HasValidWaterColumnState(*chunk));
+    }
     ASSERT_TRUE(session->SaveWorldState());
     const auto canonical = session->GetWorldSaveDir();
     if (regions == 2) {
@@ -6072,6 +6082,11 @@ TEST_F(WorldOpenRefusal, FailedScheduledAutosaveRetriesAfterFixedTickBackoff) {
     auto* session = runner.Session();
     std::shared_ptr<Chunk> chunk;
     ASSERT_NO_FATAL_FAILURE(PreparePendingSnapshot(*session, chunk, true));
+    // The synthetic edited origin can now be in the active water region.
+    // Give it a complete column so it is admissible on the first counted tick.
+    PopulateServerWater(*session, chunk);
+    chunk->set_water_authority();
+    ASSERT_TRUE(Persistence::HasValidWaterColumnState(*chunk));
     const auto save_dir = session->GetWorldSaveDir();
     const double dt = session->GetSimulationClock().fixed_dt();
     while ((session->GetSimulationTickCount() + 1) % kInterval != 0)
