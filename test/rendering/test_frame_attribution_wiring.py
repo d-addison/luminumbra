@@ -608,6 +608,57 @@ class GameplayPhotoRelease(unittest.TestCase):
 class NamedPassWiring(unittest.TestCase):
     """The inventory is derived from shipping enums and executors, not a fixed count."""
 
+    def test_geometry_substeps_and_far_draws_have_named_scopes_and_resources(self):
+        geometry = read(CLIENT / 'rendering/passes/GBufferPass.cpp')
+        for suffix, group in (('chunks', 'terrain'), ('static_meshes', 'instanced_static_mesh'),
+                              ('skinned_meshes', 'skinned_mesh')):
+            body = block(geometry, f'void GBufferPass::geometry_pass_{suffix}(')
+            with self.subTest(group=group):
+                self.assertTrue(body.strip().startswith(f'PassGl::ScopedDebugGroup group("{group}")'))
+        impostors = block(geometry, 'if (impostorsOn && !impostorInstances.empty())')
+        self.assertTrue(impostors.strip().startswith('PassGl::ScopedDebugGroup impostor_group("tree_impostors")'))
+        for label in ('static_mesh.instance_matrices', 'static_mesh.instance_tints',
+                      'tree_impostors.instances', 'tree_impostors.vao', 'skinned_mesh.joint_palette'):
+            self.assertIn(f'"{label}"', geometry)
+        far = read(CLIENT / 'rendering/FarLodSystem.cpp')
+        terrain = far.index('PassGl::ScopedDebugGroup group("far_lod")')
+        water = far.index('PassGl::ScopedDebugGroup water_group("far_water")', terrain)
+        self.assertIn('glDrawElements', far[terrain:water])
+        self.assertIn('glDrawElements', far[water:])
+        self.assertIn('label_prefix + ".water.vao"', far)
+
+    def test_paired_timing_tracks_the_normal_swap_and_rejects_software_timestamps(self):
+        main = read(CLIENT / 'main_client.cpp')
+        boundary = main.rindex('renderPipeline.end_gpu_pass_timing_presentation();')
+        self.assertIn('attribution_frame + 1', main[boundary - 200:boundary])
+        self.assertLess(boundary, main.index('++attribution_frame;'))
+        pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        setup = block(pipeline, 'void RenderPipeline::set_gpu_pass_timing(')
+        self.assertIn('IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER))', compact(setup))
+        self.assertIn('m_pass_timing->initialize(true, !software)', setup)
+
+    def test_scoped_passes_reach_the_paired_report_only_during_a_presentation(self):
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        extra = re.findall(r'"([^"]+)"', block(header, 'constexpr auto groups ='))
+        self.assertEqual(len(extra), len(set(extra)))
+        # The scheduled foliage pass already owns the parent interval.
+        expected = set(extra) | {'foliage', 'foliage_count', 'foliage_prefix', 'foliage_emit'}
+        scopes = {name for path in CLIENT.rglob('*.cpp')
+                  for name in re.findall(r'PassGl::ScopedDebugGroup\s+\w+\("([^"]+)"\)', read(path))}
+        self.assertSetEqual(scopes, expected)
+        helper = block(read(CLIENT / 'rendering/passes/PassGlHelpers.h'), 'struct ScopedDebugGroup')
+        self.assertIn('if (timing.owner) pass_ = timing.begin(timing.owner, label)', compact(helper))
+        self.assertIn('if (timing.owner) timing.end(timing.owner, pass_)', compact(helper))
+        pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        begin = block(pipeline, 'void RenderPipeline::begin_gpu_pass_timing_presentation(')
+        self.assertTrue(compact(begin).startswith('if (!m_pass_timing) return;'))
+        self.assertIn('m_gpu_timers_suppressed', begin)
+        self.assertIn('m_pass_timing->begin_group(label)', begin)
+        self.assertIn('m_pass_timing->end_pass(', begin)
+        for method in ('end_gpu_pass_timing_presentation', 'discard_gpu_pass_timing_presentation',
+                       'finish_gpu_pass_timing'):
+            self.assertIn('PassGl::group_timing() = {};', block(pipeline, f'RenderPipeline::{method}('))
+
     def test_every_timer_has_an_unconditional_group_and_name(self):
         source = read(CLIENT / "rendering/RenderPipeline.cpp")
         enum = re.sub(r"//[^\n]*", "", block(
@@ -717,7 +768,7 @@ class NamedPassWiring(unittest.TestCase):
                       'rml_ui: scope RmlUiManager::Render so menus and HUD are named')
         self.assertLess(ui.index('ScopedDebugGroup'), ui.index('BeginFrame('))
         main = read(CLIENT / 'main_client.cpp')
-        group = main.index('GlDebugGroup ui_group("UI")')
+        group = main.index('PassGl::ScopedDebugGroup ui_group("UI")')
         end = main.index('if (g_rb_active || frame_attribution_enabled)', group)
         self.assertIn('g_uiManager->Render()', main[group:end])
         self.assertIn('ImGui_ImplOpenGL3_RenderDrawData', main[group:end])
@@ -859,8 +910,9 @@ class NamedPassWiring(unittest.TestCase):
             self.assertIn('"' + flag + '"', parsers, f'{flag}: document a shipping CLI option')
         for name in ('render-benchmark.md', 'performance.md', 'index.md'):
             self.assertIn('(gpu-capture-recipe.md)', read(ROOT / 'docs' / name))
-        for claim in ('2026-12-01', 'GPU Trace', 'KHR_debug', 'separate runs',
-                      'not_instrumented', 'gpu-pass-timing-summary.csv'):
+        for claim in ('2026-12-14', 'GPU Trace', 'KHR_debug', 'separate runs',
+                      'not_instrumented', 'gpu-pass-timing-summary.csv',
+                      'pass-attribution-summary.csv', 'attribution_frame'):
             # Coverage limitations are detailed in the linked benchmark document.
             reference = recipe + read(ROOT / 'docs/render-benchmark.md')
             self.assertIn(claim, reference)
@@ -1126,7 +1178,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertIn('begin, end, counter_bits_, frame_advances', compact(block(header, 'void poll()')))
         self.assertIn('gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_)', header)
         self.assertIn('counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);',
-                      block(header, 'void initialize(bool enabled)'))
+                      block(header, 'void initialize(bool enabled,'))
         # The pair helpers are shared: they live once, in RenderMeasurement.h.
         self.assertNotIn('inline std::optional<double> gpu_timestamp_pair_ms(', header)
         helper = block(measurement, 'inline std::optional<double> gpu_timestamp_pair_ms(')
@@ -1231,7 +1283,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertLess(self.main.rindex('renderPipeline.end_gpu_pass_timing_presentation();'),
                         self.main.index('const auto _beforeSwap ='))
         end = block(self.pipeline, 'void RenderPipeline::end_gpu_pass_timing_presentation()')
-        self.assertLess(end.index('m_pass_timing->end_presentation()'),
+        self.assertLess(end.index('m_pass_timing->end_presentation(attribution_frame)'),
                         end.index('drain_gpu_pass_timing()'))
 
     def test_multiple_renders_share_the_presentation_boundary(self):
@@ -1279,7 +1331,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
         wrapper = block(self.pipeline,
                         'void RenderPipeline::discard_gpu_pass_timing_presentation()')
         self.assertEqual(compact(wrapper),
-                         'if (m_pass_timing) m_pass_timing->discard_presentation();')
+                         'if (m_pass_timing) { PassGl::group_timing() = {}; m_pass_timing->discard_presentation(); }')
         self.assertNotIn('drain_gpu_pass_timing', wrapper)
         self.assertNotIn('end_presentation', wrapper)
         self.assertIn('void discard_gpu_pass_timing_presentation();',
@@ -1288,7 +1340,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
     def test_mixed_presentations_use_one_counter_and_flush_on_exit(self):
         header = read(CLIENT / 'app/GpuPassTiming.h')
         begin = block(header, 'void begin_presentation()')
-        end = block(header, 'void end_presentation()')
+        end = block(header, 'void end_presentation(')
         self.assertIn('presentation_open_', begin)
         self.assertNotIn('++presentation_count_', begin)
         self.assertIn('begin_presentation()', end)
@@ -1315,8 +1367,15 @@ class PixCaptureLegWiring(unittest.TestCase):
                     'case CaptureBackend::PIX:')
         self.assertNotIn('->BeginCapture(', pix)
         self.assertNotIn('session.active = true', pix)
-        for diagnostic in ('D3D12 only', 'OpenGL', 'RenderDoc', 'Nsight'):
-            self.assertIn(diagnostic, pix)
+        self.assertIn('pix_unsupported()', pix)
+        diagnostic = block(capture, 'std::string pix_unsupported()')
+        for token in ('unsupported', 'D3D12 only', 'OpenGL', 'RenderDoc', 'Nsight'):
+            self.assertIn(token, diagnostic)
+        end = block(block(capture, 'FrameCaptureResult EndFrameCapture('),
+                    'case CaptureBackend::PIX:')
+        self.assertIn('pix_unsupported()', end)
+        self.assertNotIn('->EndCapture(', end)
+        self.assertNotIn('capture_started =', end)
         available = block(capture, 'bool IsCaptureSdkAvailable(')
         pix_gate = available.split('case CaptureBackend::PIX:', 1)[1].split('case ', 1)[0]
         self.assertIn('return false;', pix_gate)

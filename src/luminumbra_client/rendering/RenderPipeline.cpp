@@ -36,6 +36,7 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -2897,31 +2898,56 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled, std::string_view renderer
         return;
     m_pass_timing =
         std::make_unique<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>>();
-    m_pass_timing->initialize(true);
+    // Software drivers may expose functioning timestamps for CPU rasterization.
+    const auto identity = [](GLenum field) -> std::string_view {
+        const auto* value = glGetString ? glGetString(field) : nullptr;
+        return value ? reinterpret_cast<const char*>(value) : "";
+    };
+    const bool software =
+        luminumbra::core::IsSoftwareGlRenderer(identity(GL_VENDOR), identity(GL_RENDERER));
+    m_pass_timing->initialize(true, !software);
     m_pass_timing_recorder =
         std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs", renderer_report);
     m_pass_timing_csv_failed = false;
     if (!m_pass_timing_recorder->active())
-        LUMINUMBRA_CORE_ERROR("Cannot open GPU pass timing artifacts in logs/");
+        LUMINUMBRA_CORE_ERROR("Cannot open GPU pass timing or paired attribution artifacts in logs/");
     if (!m_pass_timing->supported())
-        LUMINUMBRA_CORE_WARN("Per-pass GPU timing unavailable: GL timestamp queries are "
-                             "unsupported on this context");
+        LUMINUMBRA_CORE_WARN(
+            "Per-pass GPU timing unavailable on this software or unsupported GL context");
 }
 
 void RenderPipeline::begin_gpu_pass_timing_presentation() {
-    if (m_pass_timing)
-        m_pass_timing->begin_presentation();
+    if (!m_pass_timing)
+        return;
+    m_pass_timing->begin_presentation();
+    PassGl::group_timing() = {.owner = this,
+                              .begin =
+                                  [](void* owner, std::string_view label) {
+                                      auto& pipeline = *static_cast<RenderPipeline*>(owner);
+                                      return pipeline.m_gpu_timers_suppressed
+                                                 ? Client::Measurement::kAttributedPassCount
+                                                 : pipeline.m_pass_timing->begin_group(label);
+                                  },
+                              .end =
+                                  [](void* owner, std::size_t pass) {
+                                      static_cast<RenderPipeline*>(owner)->m_pass_timing->end_pass(
+                                          pass);
+                                  }};
 }
 
 void RenderPipeline::discard_gpu_pass_timing_presentation() {
-    if (m_pass_timing)
+    if (m_pass_timing) {
+        PassGl::group_timing() = {};
         m_pass_timing->discard_presentation();
+    }
 }
 
 void RenderPipeline::end_gpu_pass_timing_presentation() {
     if (!m_pass_timing)
         return;
-    m_pass_timing->end_presentation();
+    const auto attribution_frame = PassGl::group_timing().attribution_frame;
+    PassGl::group_timing() = {};
+    m_pass_timing->end_presentation(attribution_frame);
     drain_gpu_pass_timing();
 }
 
@@ -2942,6 +2968,8 @@ void RenderPipeline::drain_gpu_pass_timing() {
 bool RenderPipeline::finish_gpu_pass_timing() {
     if (!m_pass_timing_recorder)
         return true;
+    if (PassGl::group_timing().owner == this)
+        PassGl::group_timing() = {};
     m_pass_timing->finish_presentations();
     drain_gpu_pass_timing();
     return m_pass_timing_recorder->finish();

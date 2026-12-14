@@ -543,7 +543,7 @@ def validate_gpu_timer_diagnostics(row, pass_names):
 
 
 def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=None, workload=None,
-             ladder_baseline=False, far_budget=False):
+             ladder_baseline=False, far_budget=False, *, far_observation=False):
     if data.get('schema') not in SCHEMAS:
         raise ValueError('unsupported render measurement schema')
     perf.require_hardware_gl_renderer(data)
@@ -553,7 +553,8 @@ def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=Non
     validate_window_visibility(data)
     perf.validate_far_world_reporting(data, ladder_baseline)
     if data['schema'] == WORKLOAD_SCHEMA:
-        validate_workload(data, traversal_manifest(data['workload']['script']))
+        validate_workload(data, traversal_manifest(data['workload']['script']),
+                          far_observation=far_observation)
     if data.get('gpu_timers_supported') is not True:
         raise ValueError('GPU timers unavailable')
     count = integer(data['frames'], 'frames', 1)
@@ -726,7 +727,7 @@ def distribution(block, values):
         equal_number(block[stat], expected[stat], 'window.' + stat)
 
 
-def validate_workload(data, manifest):
+def validate_workload(data, manifest, *, far_observation=False):
     """V4 adds strict settings, separate windows, and observed action/state evidence."""
     observed = data['workload']
     kind = observed['kind']
@@ -763,7 +764,11 @@ def validate_workload(data, manifest):
         raise ValueError('invalid effective UI scale')
     if render['fov'] >= 180 or render['window_mode'] not in ('windowed', 'borderless', 'fullscreen', 'headless'):
         raise ValueError('invalid effective field of view or window mode')
-    if render['window_mode'] == 'headless':
+    # The far runner can observe streaming counters in a hidden window.
+    # Native render qualification and render_budget.evaluate still refuse it.
+    if render['window_mode'] == 'headless' and not (
+            far_observation and kind in ('cave', 'edit') and render.get('window_visible') is False
+            and isinstance(data.get('far_budget'), dict)):
         raise ValueError('headless v4 captures cannot qualify native rendering')
     integer(render['ssao_quality'], 'ssao quality', 0, 3)
     integer(render['volumetric_quality'], 'volumetric quality', 0, 2)

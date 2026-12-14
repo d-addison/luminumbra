@@ -147,7 +147,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/WeatherRenderBridge.h" // Live weather bridge.
 #include "rendering/WorldLoadingVisualizer.h"
 #include "rendering/passes/DebugViewPass.h"
-#include "rendering/passes/ParticlePass.h"     //  EmitterDescriptor + accessor type
+#include "rendering/passes/ParticlePass.h" //  EmitterDescriptor + accessor type
+#include "rendering/passes/PassGlHelpers.h"
 #include "rendering/passes/PlantProcgenPass.h" //  render-only procedural plant bake (flag-gated)
 #include "rendering/passes/WaterPass.h"
 #include "ui/GraphicsSettingsState.h"
@@ -7710,7 +7711,7 @@ int main(int argc, char* argv[]) {
         const double ui_phases_before = Attribution::phase_total_ms();
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
         {
-            Luminumbra::Rendering::GlDebug::GlDebugGroup ui_group("UI");
+            Luminumbra::Rendering::PassGl::ScopedDebugGroup ui_group("UI");
             if (currentState == GameState::IN_GAME && g_uiManager) {
                 g_uiManager->Render();
             }
@@ -7851,6 +7852,9 @@ int main(int argc, char* argv[]) {
             glfwSwapInterval(swap_interval);
             applied_swap_interval = swap_interval;
         }
+        // Boot and nested swaps have no corresponding frame-attribution.csv row.
+        if (Luminumbra::Rendering::PassGl::group_timing().owner && frame_recorder.active())
+            Luminumbra::Rendering::PassGl::group_timing().attribution_frame = attribution_frame + 1;
         renderPipeline.end_gpu_pass_timing_presentation();
         if (g_rb_active)
             g_rb_before_swap = std::chrono::steady_clock::now();

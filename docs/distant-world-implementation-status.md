@@ -161,8 +161,9 @@ requested/effective modes and submission refusals.
 `validate_far_world_reporting` in `tools/perf/perf.py` rejects diagnostics
 requests with no Ladder frames. See `test_requested_diagnostics_never_ladder_names_binding_refusal`
 in `tools/perf/test_perf.py`. The `command` builder in `tools/perf/run_far_budget.py`
-adds the flag only for calibration. Production captures report
-`far_world.session_binding` and require inactive diagnostics.
+requests this opt-in only for `--calibration`. Production captures report
+`far_world.session_binding` and require inactive diagnostics. A diagnostic
+attachment cannot qualify production binding.
 
 ## Outstanding creature implementation
 
@@ -291,11 +292,11 @@ matrices serve different purposes.
 - **32 far-budget cells.** `cells` and `dependencies` in `tools/perf/far_budget.py`
   use `tools/perf/qualification/far-budgets.json` for settled and traversal
   workloads across default, mountains, cave-dense and edited worlds, both
-  profiles and both displays. The mountains and cave-dense content identities
-  are placeholders. The edited world lacks evidence of a committed edit and
-  all-tier bake. `test_committed_dependencies_are_pinned_or_explicitly_incomplete`
-  in `tools/perf/test_far_budget.py` checks the distinction. Measure and review
-  limits, enforce them and requalify with the approved configuration.
+  profiles and both displays. The headless world test checks preset identities,
+  traversal clearance and live terrain changes. Edited measurements still lack
+  evidence of a committed edit and all-tier bake. The [budget runner](far-streaming-budgets.md)
+  can propose limits and check reviewed caps offline. Native measurements,
+  owner review and requalification with the approved configuration remain pending.
 
 | Profile | Scale | Required floor, both output sizes | Reported target |
 |---|---:|---|---|

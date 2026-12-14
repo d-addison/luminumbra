@@ -17,6 +17,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fixture_paths import read_text
+import qualification_matrix as matrix_lib
 import render_budget
 import render_contract
 import perf
@@ -186,6 +187,11 @@ def validate_cell(data, args):
             actual = actual[key]
         if type(actual) is not type(expected) or actual != expected:
             raise ValueError(f'{option} mismatch: actual={actual!r}, expected={expected!r}')
+    preset = getattr(args, 'graphics_preset', None)
+    if preset is not None:
+        if data.get('schema') != render_contract.SCHEMA:
+            raise ValueError('--graphics-preset requires a v3 capture')
+        matrix_lib.validate_preset_capture(data, preset)
 
 
 def validate(data, args):
@@ -353,6 +359,8 @@ def main():
                         help='Validate a reference capture and require the same complete render identity')
     parser.add_argument('--profile', choices=('legacy', 'quality', 'performance'),
                         help='Expected v3 performance profile')
+    parser.add_argument('--graphics-preset', choices=matrix_lib.PRESET_FPS,
+                        help='Bind the v3 named graphics preset, revision, overrides and p99 target')
     parser.add_argument('--width', type=int, help='Expected v3 capture width')
     parser.add_argument('--height', type=int, help='Expected v3 capture height')
     parser.add_argument('--warmup-frames', type=int, help='Expected v3 warmup frame count')
@@ -375,7 +383,7 @@ def main():
             if data.get('schema') not in render_contract.SCHEMAS:
                 print(json.dumps({'verdict': 'FAIL', 'reason': '--enforce-floor requires a v3/v4 capture'}, indent=2))
                 return 1
-            floor = render_budget.evaluate(data)
+            floor = render_budget.evaluate(data, graphics_preset=args.graphics_preset)
             result['floor'] = floor
             if args.verdict_out is not None:
                 args.verdict_out.write_text(json.dumps(floor, indent=2) + '\n', encoding='utf-8')
