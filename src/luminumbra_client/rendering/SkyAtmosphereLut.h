@@ -107,6 +107,17 @@ public:
         return m_deferred_fence != nullptr;
     }
 
+    // Read-only timing evidence. Failed deferred adoption releases the mapping,
+    // whereas successful adoption retires only the fence.
+    bool deferred_mapping_retained() const {
+        return m_deferred_mapped != nullptr;
+    }
+    std::uint64_t completed_synchronous_tag() const {
+        constexpr std::size_t bytes = kSkyViewWidth * kSkyViewHeight * 3 * sizeof(float);
+        return m_skyview_readback.consumed(m_skyview_request_tag, bytes) ? m_skyview_request_tag
+                                                                         : 0;
+    }
+
     // Recomputes ONLY the sky-view LUT for a new sun direction when it has moved
     // past kSunRefreshCosThreshold since the last refresh. A no-op (returns
     // false) when the sun has not moved enough. out_refresh_ms receives the
