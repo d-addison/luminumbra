@@ -437,13 +437,24 @@ INSTANTIATE_TEST_SUITE_P(RegisteredPasses,
 
 // ----------------------------------------------------------------------------
 // the ReflectionCoverage gate. Source-scan every pass under
-// rendering/passes/: a pass that binds samplers (glActiveTexture) MUST also
+// rendering/passes/: a pass that binds samplers via GL or the RHI MUST also
 // register + validate a layout (Shader::ValidateLayout), unless it is explicitly
 // exempted with a reason. Fails listing the unvalidated passes. Pure source scan
 // (no GL) -- runs even headless. This is the complement of the fixtures above:
 // they prove every REGISTERED layout is real; this proves nothing BINDS samplers
 // without being registered.
 // ----------------------------------------------------------------------------
+bool BindsSamplers(std::string_view source) {
+    return source.find("glActiveTexture") != std::string_view::npos ||
+           source.find("Rhi::SampledTexture") != std::string_view::npos;
+}
+
+TEST(ReflectionCoverage, RecognizesImmediateAndEncodedSamplerBindings) {
+    EXPECT_TRUE(BindsSamplers("glActiveTexture(GL_TEXTURE0);"));
+    EXPECT_TRUE(BindsSamplers("const Rhi::SampledTexture inputs[] = {{\"gDepth\", depth}};"));
+    EXPECT_FALSE(BindsSamplers("shader.use();"));
+}
+
 TEST(ReflectionCoverage, EverySamplerBindingPassRegistersAndValidatesALayout) {
     namespace fs = std::filesystem;
     const fs::path passes_dir =
@@ -474,7 +485,7 @@ TEST(ReflectionCoverage, EverySamplerBindingPassRegistersAndValidatesALayout) {
         std::string src, ioerr;
         ASSERT_TRUE(ReadTextFile(de.path().string(), src, ioerr)) << ioerr;
 
-        const bool binds_samplers = src.find("glActiveTexture") != std::string::npos;
+        const bool binds_samplers = BindsSamplers(src);
         const bool validates = src.find("ValidateLayout") != std::string::npos;
 
         if (kExempt.count(name)) {
@@ -490,7 +501,7 @@ TEST(ReflectionCoverage, EverySamplerBindingPassRegistersAndValidatesALayout) {
     for (const auto& n : unvalidated)
         unvalidated_msg += "\n  - " + n;
     EXPECT_TRUE(unvalidated.empty())
-        << "these passes bind samplers (glActiveTexture) but never call "
+        << "these passes bind samplers but never call "
            "Shader::ValidateLayout -- declare their layout in PassShaderLayouts "
            "and validate it in init_shader(), or add a reasoned exemption:"
         << unvalidated_msg;

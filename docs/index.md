@@ -33,6 +33,8 @@ See [world format compatibility](engine-guide.md).
   test tiers, and local validation.
 - [Performance measurement](performance.md) documents the relative regression
   gate and its statistical interpretation.
+- [Rendering backend proposal](@ref rendering-backend-proposal) compares production
+  APIs and specifies the staged OpenGL migration and parity gates.
 - [OpenGL GPU capture recipe](gpu-capture-recipe.md) covers named passes, resource
   labels, RenderDoc and Nsight Graphics evidence, and separate CPU-side PIX timing.
 - [Visual regression](visual-regression.md) explains maintained captures and

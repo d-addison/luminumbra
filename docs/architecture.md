@@ -77,6 +77,9 @@ cover camera reprojection and instanced foliage sway; independent rigid-object
 and skinned previous-frame history remain gaps. Tree impostors default on when
 startup atlas baking succeeds.
 
+The [rendering backend proposal](@ref rendering-backend-proposal) covers the pending
+backend decision, the GL migration, and evidence required before switching.
+
 ## Data flow
 
 Authored models under `assets/` are converted by `asset_processor`. Authored runtime

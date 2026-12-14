@@ -86,6 +86,12 @@ public:
     // rolls back on mismatch.
     [[nodiscard]] bool ValidateLayout(const ExpectedLayout& expected);
 
+    // Draw validation uses the same declaration as hot reload. The pass must
+    // discard the program on a failed ValidateLayout call.
+    const ExpectedLayout* DeclaredLayout() const {
+        return m_has_expected ? &m_expected : nullptr;
+    }
+
     //  hot-reload safety: recompile+relink from the stored source paths
     // into a SEPARATE program, reflect it, and (if an expected layout was
     // registered) re-validate. Only on full success is the new program swapped in
