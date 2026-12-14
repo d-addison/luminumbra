@@ -303,6 +303,12 @@ target_include_directories(server_smoke_artifact_test_support PRIVATE ../src)
 target_link_libraries(server_smoke_artifact_test_support PUBLIC luminumbra_common)
 luminumbra_configure_first_party_target(server_smoke_artifact_test_support)
 
+add_executable(creature_continuation_test common/CreatureContinuation_test.cpp)
+target_include_directories(creature_continuation_test PRIVATE ../src)
+target_compile_definitions(creature_continuation_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(creature_continuation_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(creature_continuation_test)
+
 add_executable(common_tests
     ${_authority_profile_test_seam}
     ${MATERIAL_REGISTRY_TEST_SOURCES}
@@ -2796,6 +2802,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     morph_asset_test
     game_assets_test
     common_tests
+    creature_continuation_test
     net_sockets_transport_test
     filesystem_path_test
     unique_temp_path_test

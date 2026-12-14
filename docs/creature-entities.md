@@ -1,9 +1,12 @@
 # Creature entity save format
 
-Status: the codec, limits and component schema described here are implemented in
-`ai/CreaturePersistence`. Wiring into the world save, region digest and session
-load is not part of this change and lands in follow-up work; until then no save
-writes or reads the member.
+Authority rules revision 16 activates this codec for kinematic creatures
+admitted to an active-region session through `GameSession::AdmitCreature`.
+The ledger assigns each creature a shared persistent ID. The session updates
+ownership before eviction and at tick publication, including births and the
+last departure from a region. Only current occupants set the population bit.
+Legacy runtime-only creatures still protect their live location. The persistent
+roster must cover all creatures in a participating session.
 
 Enabled sessions store complete creature authority in
 `chunks/region/creature-entities.json`. This member joins the existing snapshot
@@ -113,6 +116,7 @@ underscores in JSON keys; the float-bit suffix rule above applies afterward.
 | `FoodSource` | `cell_x`, `cell_z`, `amount` |
 | `FieldEmitter` | `channel`, `rate_raw_per_tick`, `radius_cells` |
 | `PendingDeletion` | Empty marker object |
+| `ReproductionBorn` | Empty marker object retaining newborn carcass cleanup eligibility |
 | `Grazeable` | `biomass`, `last_grazed_tick` |
 | `WaterHole` | `radius` |
 | `Combustible` | `fuel_milli`, `moisture_milli`, `burn_state`, `burn_ticks_remaining`, `ignition_radius` |
@@ -139,8 +143,9 @@ bounds and may designate an absent or frozen region. Persistence advances none
 of these counters and installs no creature ResumeHook. Admission rounding,
 travel and tier conversion rules belong to the simulation consumers.
 
-`LocomotionState` holds all three velocity bits and the grounded flag. The save
-boundary samples attached controllers into this authoritative component. Runtime
+`LocomotionState` holds all three velocity bits and the grounded flag.
+GameSession currently refuses physics-controlled creatures at admission, save
+and load. Runtime
 `CreaturePhysics.avatar_index` is excluded and restore creates no avatars.
 `Controller.physics_controlled` records participation independently of velocity
 component presence and the runtime handle. Saving an attached controller sets
@@ -172,22 +177,14 @@ reference, so forward and cyclic creature references work. Plant targets are
 resolved against plants already restored into the registry. Validation decodes
 in scratch state, including all reference resolution, before destination entity
 allocation or component signals. Input refusal leaves destination allocation and
-generations unchanged. Public session loading restores the complete candidate world,
-including species inventory checks and entity reference resolution, before resetting
-or publishing any live authority. Rejected replacements preserve the previous world's
-systems, registry, metadata, ledger, ground objects, fields, clocks and saveability;
-their diagnostic is separate from the current world's integrity error. The direct
-state loader also preflights restoration and existing target identities before
-publishing any member; its failures latch the open error and disable saving.
+generations unchanged. Session loading checks species against the loaded
+species table when available.
+A reload replaces the durable roster before resolving its references, so
+repeated loads do not duplicate creatures.
 
-An empty creature set removes the file durably and records an authoritative
-absent member with zero bytes/digest in `snapshot.json`, including the first
-empty save. A present empty creature file refuses. Missing files are clean empty
-stores after membership verification. Previous-release indexes that omit the
-creature member entirely remain valid when the file is absent; an unlisted file,
-a missing indexed-present file, or a file behind indexed absence refuses.
-A present file without an index also refuses. Older readers refuse the new
-member path, including an absent member, through their fixed index allowlist.
+A save after the final creature leaves removes the indexed member durably.
+Saves that have never held a creature can omit the member. A present empty
+file, an unindexed file or a missing indexed-present file refuses admission.
 
 Creature replacements/deletions use the same outer transaction as metadata,
 ledger, chunks, plants, fields and ground objects. Failure after creature
@@ -196,9 +193,21 @@ Creature snapshots are complete projections and have no independently cleared
 dirty/revision state. Saving adds no full-world decode. Region digests append
 `|creatures:` plus the complete region projection after ground and page inputs;
 empty creature projections add nothing. Creature ownership retains ledger
-records. The ecology ordering/hash consumer is separate from this format.
+records. The `ecology:v3:` checksum covers the complete canonical creature file,
+including the final newline. The legacy runtime roster retains its v2 hash.
 
-With `sim.active_regions` false, GameSession does not project, validate, write,
+On each due tick away from anchors, a creature enters the coarse tier and
+advances an outstanding travel request in integer millimetres, X before Z.
+Travel stops on entry to the destination region and pauses at frozen neighbors.
+Proximity promotes the creature back to full AI. Frozen owners stay suspended.
+
+The `PopulatedWorldReplay` gate compares two 54,000-tick runs at 30 Hz.
+One run reopens a checkpoint with a journey in progress. It compares full
+projections, cyclic references, allocator state and observed ownership and tier
+changes against the uninterrupted run. CTest runs the same producer for 16 ticks
+and checks rejected evidence, including a changed state with a valid checksum.
+
+With `sim.active_regions` false, GameSession does not project, write,
 remove or restore creature records, sample their controllers, or include their
 new metadata in region digests. Existing disabled-path save/hash/artifact bytes
 are unchanged. Existing content-identity compatibility rules still apply.

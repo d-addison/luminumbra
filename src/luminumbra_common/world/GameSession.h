@@ -792,6 +792,8 @@ public:
     [[nodiscard]] std::optional<Vec3> DefaultSimulationSmokeAnchor() const;
     // Const diagnostic: count wet cell pairs at the selected X region seam.
     [[nodiscard]] int SimulationSmokeWetRegionSeamPairs(const Vec3& anchor) const;
+    // Opt a kinematic creature into regional simulation and durable identity.
+    bool AdmitCreature(entt::entity entity);
     void NotifyGroundObjectEdit(const Vec3& position);
     void PinActiveRegion(RegionKey key, bool pinned);
     void RecordActiveRegionWork(RegionWork work);
@@ -965,6 +967,9 @@ private:
     std::optional<RegionSchedulerConfig> m_regionSchedulerOverride;
     ActiveRegionLedger m_activeRegionLedger;
     void ReplaceActiveRegionLedger(ActiveRegionLedger ledger);
+    std::vector<RegionKey> m_creatureOwners, m_nextCreatureOwners;
+    void SyncCreatureRegions();
+    void AdvanceCreatureRegions();
     RegionSchedule m_regionSchedule;
     // Reused by the per-tick consumer gate so steady-state ticks allocate nothing.
     std::vector<std::uint64_t> m_consumerGateScratch;

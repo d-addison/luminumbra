@@ -1,5 +1,6 @@
 #include "GameSession.h"
 #include "../ai/CreatureBrain.h"
+#include "../ai/CreaturePersistence.h"
 #include "../components/CreatureComponents.h"
 #include "../components/CropLifecycleComponents.h"
 #include "../components/ForagingComponents.h"
@@ -615,6 +616,7 @@ struct GameSession::LoadedWorldState {
     bool snapshot_present = false;
     bool requires_index = false;
     Ecs::EntityRegistrySnapshot plants;
+    luminumbra::ai::CreatureSnapshot creatures;
     std::shared_ptr<Persistence::OwnerContinuation> continuation;
     std::unique_ptr<Systems::PhysicsSystem> owner_physics;
     bool input_refused = false;
@@ -622,6 +624,24 @@ struct GameSession::LoadedWorldState {
 };
 
 namespace {
+bool AdmitSessionCreatures(const luminumbra::ai::CreatureSnapshot& roster,
+                           const luminumbra::ai::CreatureSpeciesRegistry* species,
+                           std::string& error) {
+    for (const auto& record : roster.entities) {
+        const auto& components = record.components;
+        const auto id = components.at("Creature").at("data").at("species_id").get<std::uint16_t>();
+        if (species && species->size() && !species->Find(id)) {
+            error = "Corrupt creature authority: unknown species.";
+            return false;
+        }
+        if (components.at("Controller").at("data").at("physics_controlled").get<bool>()) {
+            error = "Creature controller reconstruction unavailable.";
+            return false;
+        }
+    }
+    return true;
+}
+
 std::unique_ptr<Systems::WeatherSystem> PrepareWeatherSystem(
     int seed, const std::shared_ptr<const Systems::WeatherSchedule>& schedule, std::string& error) {
     auto weather = std::make_unique<Systems::WeatherSystem>(seed);
@@ -1947,6 +1967,13 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
         m_worldOpenError = "World preparation no longer matches session configuration.";
         return false;
     }
+    if (!prepared->create && !prepared->loaded.creatures.entities.empty()) {
+        const auto& species = prepared->state_only
+                                  ? m_speciesTable
+                                  : prepared->preset.params.worldgen_dependencies->species_table;
+        if (!AdmitSessionCreatures(prepared->loaded.creatures, species.get(), m_worldOpenError))
+            return false;
+    }
     // Install before any durable creation writes or publication of replacement state.
     const auto& schedule = prepared->create ? m_weatherSchedule : prepared->loaded.weather_schedule;
     if (prepared->create || m_weatherSchedule || schedule) {
@@ -2533,6 +2560,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 m_foliageStep->incomplete = true;
             }
             const FoliageStep::Guard foliage_guard{*this};
+            if (m_activeRegionsEnabled)
+                SyncCreatureRegions();
             RunRegionScheduler(current_tick);
             if (m_regionFault)
                 return i + 1;
@@ -2541,6 +2570,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 if (m_regionFault)
                     return i + 1;
             }
+            const bool persistent_creatures = m_activeRegionsEnabled && !m_creatureOwners.empty();
+            if (persistent_creatures)
+                AdvanceCreatureRegions();
             const bool elapsed_consumers =
                 m_activeRegionsEnabled && m_authorityProfile.elapsed_consumers;
             if (elapsed_consumers) {
@@ -2685,7 +2717,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                         kScentCellSize,
                         true,
                         m_speciesTable.get(),
-                        creature_admission);
+                        creature_admission,
+                        persistent_creatures);
 
                     // 2e-mate: SEXUAL reproduction, phase A. Ready creatures (mature, well-fed,
                     // off cooldown) carrying a CreatureGenomeComponent steer toward the nearest
@@ -2693,7 +2726,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                     // fleeing) — so the physics bridge below actually walks them together. Opt-in
                     // (genome component); no genome -> untouched.
                     luminumbra::ai::RunMateSeekingOnTick(
-                        m_registry, m_reproductionTuning, creature_admission);
+                        m_registry, m_reproductionTuning, creature_admission, persistent_creatures);
 
                     // 2e-steer: blend the  bias systems' outputs (computed last tick, slot 7) into
                     // the wish velocity before the physics bridge applies it -- pack flank steer,
@@ -2749,7 +2782,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                         static_cast<std::uint64_t>(m_numericSeed),
                         m_reproductionTuning,
                         m_speciesTable.get(),
-                        creature_admission);
+                        creature_admission,
+                        persistent_creatures ? &m_activeRegionLedger : nullptr);
                     if (repro.born > 0) {
                         LUMINUMBRA_CORE_INFO(
                             ": {} offspring born (sexual) at tick {}", repro.born, current_tick);
@@ -3238,6 +3272,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate));
             }
             m_regionalFieldView = nullptr;
+            if (persistent_creatures)
+                SyncCreatureRegions();
         } catch (const std::exception& error) {
             if (!m_activeRegionsEnabled)
                 throw;
@@ -3920,6 +3956,10 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                     inputs.require_index = m_regionRequiresIndex;
                     inputs.ground_object_bytes = m_groundObjects.region_bytes(key);
                     inputs.field_page_bytes = m_fieldPages.region_bytes(key);
+                    if (std::binary_search(m_creatureOwners.begin(), m_creatureOwners.end(), key))
+                        inputs.field_page_bytes +=
+                            "|creatures:" +
+                            luminumbra::ai::CreatureRegionProjection(m_registry, key);
                     if (m_energyFieldState)
                         inputs.field_page_bytes += m_energyFieldState->RegionBytes(key);
                     const auto debt = m_activeRegionLedger.water_debts().find(key);
@@ -3946,7 +3986,6 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                     });
                     return digest;
                 },
-                // Future creature ownership must also participate in this probe.
                 [this, &owned_regions](RegionKey key) {
                     if (m_groundObjects.owns_region(key) || m_fieldPages.owns_region(key) ||
                         (m_energyFieldState && m_energyFieldState->OwnsRegion(key)))
@@ -3963,6 +4002,16 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                                 plants.get<const Luminumbra::Components::PlantRegionComponent>(
                                     entity);
                             owned_regions->insert({owner.owner_x, owner.owner_z});
+                        }
+                        // Durable owners already set populated. Legacy live creatures
+                        // still protect their region without acquiring a persistent id.
+                        for (const auto entity :
+                             m_registry.view<const Components::CreatureComponent,
+                                             const Components::TransformComponent>()) {
+                            const auto& position =
+                                m_registry.get<Components::TransformComponent>(entity).position;
+                            if (ActiveRegionLedger::valid_anchor(position))
+                                owned_regions->insert(ActiveRegionLedger::region_at(position));
                         }
                     }
                     if (m_authorityProfile.residency_free_eviction) {
@@ -4916,6 +4965,7 @@ void GameSession::SetRegionSchedulerConfig(RegionSchedulerConfig config) {
 }
 void GameSession::ReplaceActiveRegionLedger(ActiveRegionLedger ledger) {
     m_activeRegionLedger = std::move(ledger);
+    m_creatureOwners.clear();
     m_pendingLocalSimulationAnchor.reset();
     // Retain the effective settings when create/transient/reset clears region state.
     m_regionSchedulerConfig = m_activeRegionLedger.config();
@@ -6289,6 +6339,7 @@ struct SavePayloadRemovals {
     bool field_pages;
     bool energy;
     bool ground_objects;
+    bool creatures;
 };
 
 bool GroundSavePayloadIsEmpty(const GroundObjectStore& objects,
@@ -6298,8 +6349,9 @@ bool GroundSavePayloadIsEmpty(const GroundObjectStore& objects,
 }
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
-    // Five optional payloads; no world or directory traversal is added here.
-    const std::array<std::pair<bool, fs::path>, 5> members{{
+    // Six optional payloads; no world or directory traversal is added here.
+    const std::array<std::pair<bool, fs::path>, 6> members{{
+        {removals.creatures, directory / luminumbra::ai::kCreaturePath},
         {removals.plant_entities, Persistence::WorldSaveService::plant_entities_path(directory)},
         {removals.plant_identities,
          Persistence::WorldSaveService::plant_identities_path(directory)},
@@ -6546,6 +6598,31 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             return false;
         }
 
+        std::string creature_bytes;
+        bool remove_creatures = false;
+        try {
+            if (m_activeRegionsEnabled)
+                SyncCreatureRegions();
+            if (m_activeRegionsEnabled && !m_creatureOwners.empty()) {
+                const auto snapshot = luminumbra::ai::BuildCreatureSnapshot(m_registry);
+                std::string error;
+                if (!AdmitSessionCreatures(snapshot, m_speciesTable.get(), error) ||
+                    !luminumbra::ai::ValidateCreatureSnapshot(
+                        snapshot, m_activeRegionLedger, m_groundObjects, plant_snapshot, error)) {
+                    LUMINUMBRA_CORE_ERROR("World save refused: {}", error);
+                    return false;
+                }
+                creature_bytes = luminumbra::ai::SerializeCreatureSnapshot(snapshot);
+            } else if (m_activeRegionsEnabled) {
+                remove_creatures =
+                    !Persistence::SavedInputFile(save_dir / luminumbra::ai::kCreaturePath)
+                         .missing();
+            }
+        } catch (const std::exception& error) {
+            LUMINUMBRA_CORE_ERROR("Creature save refused: {}", error.what());
+            return false;
+        }
+
         const auto acknowledge =
             Persistence::WorldSaveService::chunk_save_acknowledgement(state.snapshot_chunks());
         const auto defer_success = [this, &save_dir, &state, &elapsed_ms, canonical_save]() {
@@ -6652,6 +6729,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                               GroundSavePayloadIsEmpty(m_groundObjects,
                                                        m_regionFault.has_value(),
                                                        m_simulationEventBus.next_sequence()),
+            .creatures = remove_creatures,
         };
         if (!AdmitSavePayloadRemovals(save_dir, removals)) {
             return false;
@@ -6681,6 +6759,11 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                 transaction && !transaction->protect({"aether_state.efs"}, &errors))
                 return false;
         }
+        if (remove_creatures || !creature_bytes.empty()) {
+            auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+            if (!transaction || !transaction->protect({luminumbra::ai::kCreaturePath}, &errors))
+                return false;
+        }
         bool ok = true;
         if (write_chunks)
             ok = prepared_chunks.publish(&errors);
@@ -6695,6 +6778,12 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         }
         if (ok)
             ok = prepared_plants.publish(save_dir, &errors);
+        if (ok && remove_creatures)
+            ok = Persistence::WorldSaveService::remove_member(
+                save_dir, luminumbra::ai::kCreaturePath, &errors);
+        if (ok && !creature_bytes.empty())
+            ok = Persistence::WorldSaveService::write_member_bytes(
+                save_dir, luminumbra::ai::kCreaturePath, creature_bytes, &errors);
         if (ok && write_fields)
             ok = prepared_fields.publish(save_dir, &errors);
         if (ok && prepared_energy.state.has_value()) {
@@ -6851,6 +6940,8 @@ bool GameSession::LoadWorldStateFrom(const std::filesystem::path& save_dir) {
         }
         return false;
     }
+    if (!AdmitSessionCreatures(state.creatures, m_speciesTable.get(), m_worldOpenError))
+        return false;
     if (state.continuation &&
         !m_registry.view<Luminumbra::Components::CreaturePhysicsComponent>().empty()) {
         m_worldOpenError = "Owner continuation cannot replace unbound creature controllers.";
@@ -7008,12 +7099,15 @@ bool GameSession::ReadPreparedWorldState(
                            (options.active_regions || state.continuation) ? &wanted : nullptr,
                            options.active_regions ? &state.durable_inventory : nullptr,
                            nullptr,
-                           options.active_regions && options.regional_water);
+                           options.active_regions && options.regional_water,
+                           &state.creatures);
     if (!state.snapshot_present && !errors.empty()) {
         error = errors.front();
         state.input_refused = state.continuation ||
                               error.find("Saved-input admission refused:") == 0 ||
                               error.find("Corrupt regional energy record:") == 0 ||
+                              error.find("Corrupt creature authority:") == 0 ||
+                              error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
                               error.find("Corrupt plant authority:") == 0;
         for (const std::string& diagnostic : errors)
             LUMINUMBRA_CORE_ERROR("World state load failed: {}", diagnostic);
@@ -7489,6 +7583,18 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         m_registry.destroy(stale.begin(), stale.end());
     }
     luminumbra::foliage::ApplyPlantEntitySnapshot(m_registry, saved.plants);
+    if (m_activeRegionsEnabled) {
+        const auto old = m_registry.view<Components::CreatureComponent>();
+        std::vector<entt::entity> stale;
+        for (const auto entity : old)
+            if (!saved.creatures.entities.empty() ||
+                m_registry.all_of<Components::CreatureRegionComponent>(entity))
+                stale.push_back(entity);
+        m_registry.destroy(stale.begin(), stale.end());
+        if (!saved.creatures.entities.empty())
+            luminumbra::ai::ApplyCreatureSnapshot(m_registry, saved.creatures);
+        SyncCreatureRegions();
+    }
 
     // Restore the farming refusal before input can reach an unfinished window,
     // including the interval between loading and the first simulation update.
