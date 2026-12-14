@@ -843,7 +843,7 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     glGenBuffers(1, &m_impostorInstanceVBO);
     glBindBuffer(GL_ARRAY_BUFFER, m_impostorInstanceVBO);
     Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_BUFFER, m_impostorInstanceVBO, "g_buffer_pass.impostorinstancevbo");
+        GL_BUFFER, m_impostorInstanceVBO, "tree_impostors.instances");
     glBufferData(GL_ARRAY_BUFFER,
                  kStaticInstanceCapacity * sizeof(ImpostorInstance),
                  nullptr,
@@ -851,7 +851,7 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     glGenVertexArrays(1, &m_impostorVAO);
     glBindVertexArray(m_impostorVAO);
     Luminumbra::Rendering::PassGl::label_gl_object(
-        GL_VERTEX_ARRAY, m_impostorVAO, "g_buffer_pass.impostorvao");
+        GL_VERTEX_ARRAY, m_impostorVAO, "tree_impostors.vao");
     glBindBuffer(GL_ARRAY_BUFFER, m_impostorInstanceVBO);
     for (GLuint column = 0; column < 5; ++column) {
         glEnableVertexAttribArray(column);
@@ -1102,6 +1102,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
         // Pass 2: Render all instanced static meshes
         geometry_pass_static_meshes(ctx, input, registry, camera, fp, stats, caller);
         if (authored) {
+            PassGl::ScopedDebugGroup authored_group("authored_mesh");
             DebugViewPass::unsupported_surface();
             // Established above; mesh subpasses only change bindings/culling.
             const StaticDrawPass::CallerState authored_caller{
@@ -1156,9 +1157,9 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
                                        const Camera& camera,
                                        const glm::vec4 (&frustum_planes)[6],
                                        GBufferDrawStats& stats) {
+    PassGl::ScopedDebugGroup group("terrain");
     Shader* shader = geometry_shader(input.far_selection.effective).get();
     auto* capture = GBufferDiagnosticCapture::Current();
-    FarWorldDiagnosticDraw diagnostic_draw(capture);
     FarWorldPassUniforms diagnostic_uniforms;
     const bool surface = DebugViewPass::geometry_requested();
     if (surface && !capture) {
@@ -1265,17 +1266,13 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     // draws stay inside the gbuffer GPU timer window; they are excluded from
     // the shadow cascades (ShadowPass never sees them).
     // Scope resets the shared program after refusal, draw errors or exceptions.
+    // Live terrain can switch programs. Rebind the selected capture variant once
+    // so assigning each ladder identity requires no current-program query.
+    if (capture && input.far_selection.effective == FarWorldMode::Ladder)
+        shader->use();
+    FarWorldDiagnosticDraw diagnostic_draw(capture, shader);
     FarWorldPassUniformScope ladder_uniform_reset(uniforms);
-    const auto far_stats = SubmitSelectedFarWorld(
-        input.far_selection,
-        [&] {
-            FarWorldSubmitStats result;
-            if (input.legacy_far)
-                input.legacy_far->draw_gbuffer(
-                    *shader, view, frustum_planes, result.draws, result.indices);
-            return result;
-        },
-        input.submit_ladder,
+    FarWorldPrepareDraw prepare_far(
         [&uniforms, capture, &diagnostic_draw](const FarWorldDrawCommand& command) {
             if (!uniforms.Prepare(command)) {
                 return false;
@@ -1288,6 +1285,18 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
             }
             return true;
         });
+    prepare_far.allow_records = !capture && uniforms.SupportsRecords();
+    const auto far_stats = SubmitSelectedFarWorld(
+        input.far_selection,
+        [&] {
+            FarWorldSubmitStats result;
+            if (input.legacy_far)
+                input.legacy_far->draw_gbuffer(
+                    *shader, view, frustum_planes, result.draws, result.indices);
+            return result;
+        },
+        input.submit_ladder,
+        prepare_far);
     if (capture && far_stats.refused) {
         capture->abort();
     }
@@ -1614,6 +1623,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                                               const glm::vec4 (&frustum_planes)[6],
                                               GBufferDrawStats& stats,
                                               const CallerState& caller) {
+    PassGl::ScopedDebugGroup group("instanced_static_mesh");
     Shader* shader = instanced_static_mesh_shader(input.far_selection.effective).get();
     auto* capture = GBufferDiagnosticCapture::Current();
     FarWorldPassUniforms diagnostic_uniforms;
@@ -2021,6 +2031,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     // for the whole far field (the draw-call/triangle collapse the forest_perf_budget gate
     // targets).
     if (impostorsOn && !impostorInstances.empty()) {
+        PassGl::ScopedDebugGroup impostor_group("tree_impostors");
         Shader* impostor_program = RefusedImpostorProgram(m_tree_impostor_shader.get(), capture);
         DebugViewPass::unsupported_surface();
         if (!UseDrawProgram(impostor_program, stats)) {
@@ -2071,6 +2082,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                                const Camera& camera,
                                                const glm::vec4 (&frustum_planes)[6],
                                                GBufferDrawStats& stats) {
+    PassGl::ScopedDebugGroup group("skinned_mesh");
     Shader* shader = skinned_mesh_shader(input.far_selection.effective).get();
     auto* capture = GBufferDiagnosticCapture::Current();
     FarWorldPassUniforms diagnostic_uniforms;

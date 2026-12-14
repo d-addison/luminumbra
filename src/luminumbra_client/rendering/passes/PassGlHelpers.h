@@ -7,10 +7,12 @@
 // change.
 
 #include <array>
+#include <cstdint>
 #include <glad/glad.h>
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/glm.hpp>
 #include <string>
+#include <string_view>
 
 // only ShadowMap is needed here (cascade-split helpers), so
 // include the extracted header instead of the RenderPipeline god-object — this
@@ -65,10 +67,10 @@ inline int& debug_group_depth() {
     return depth;
 }
 
-inline void push_debug_group(const std::string& label) {
+inline void push_debug_group(const char* label) {
 #ifdef GL_VERSION_4_3
     if (glPushDebugGroup && glPopDebugGroup) {
-        glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label.c_str());
+        glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label);
         ++debug_group_depth();
     }
 #else
@@ -85,16 +87,39 @@ inline void pop_debug_group() {
 #endif
 }
 
+// Only the render thread borrows its pipeline between begin and end/discard.
+// Keep the timing callbacks independent of KHR_debug entry point availability.
+struct GroupTiming {
+    void* owner = nullptr;
+    std::size_t (*begin)(void*, std::string_view) = nullptr;
+    void (*end)(void*, std::size_t) = nullptr;
+    std::uint64_t attribution_frame = 0;
+};
+
+inline GroupTiming& group_timing() {
+    static thread_local GroupTiming timing;
+    return timing;
+}
+
 // RAII scoped group: balance is guaranteed even if a pass early-returns.
 struct ScopedDebugGroup {
-    explicit ScopedDebugGroup(const std::string& label) {
+    explicit ScopedDebugGroup(const char* label) {
         push_debug_group(label);
+        const auto& timing = group_timing();
+        if (timing.owner)
+            pass_ = timing.begin(timing.owner, label);
     }
     ~ScopedDebugGroup() {
+        const auto& timing = group_timing();
+        if (timing.owner)
+            timing.end(timing.owner, pass_);
         pop_debug_group();
     }
     ScopedDebugGroup(const ScopedDebugGroup&) = delete;
     ScopedDebugGroup& operator=(const ScopedDebugGroup&) = delete;
+
+private:
+    std::size_t pass_ = static_cast<std::size_t>(-1);
 };
 
 enum class ClipDepth {

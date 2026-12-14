@@ -1,3 +1,4 @@
+#include "luminumbra_client/app/RenderMeasurement.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -127,40 +128,53 @@ void CheckPoint(const SHIELD_WorldSystem& world, const Point& point, const std::
     }
 }
 
-void CheckClearance(const SHIELD_WorldSystem& world, const Json& spec) {
+void CheckClearance(SHIELD_WorldSystem& world, const Json& spec) {
     const auto& pose = spec.at("pose");
     CheckPoint(world,
                {pose.at("x").get<float>(), pose.at("y").get<float>(), pose.at("z").get<float>()},
                spec.at("id").get<std::string>() + " settled");
     const auto text = ReadFixture(spec.at("script").get<std::string>(), 64 * 1024);
-    const bool scripted = text.starts_with("luminumbra.traversal.v2");
-    const bool cave = spec.at("id") == "cave-dense";
-    std::vector<Point> points;
     std::istringstream lines(text);
-    std::string line;
-    while (std::getline(lines, line)) {
-        std::istringstream tokens(line);
-        std::string key;
-        tokens >> key;
-        if (key != "point") {
-            continue;
-        }
-        int tick = 0;
-        if (scripted) {
-            tokens >> tick;
-        }
-        Point point{};
-        tokens >> point[0] >> point[1] >> point[2];
-        if (!tokens || points.size() >= 1024) {
-            throw std::runtime_error("malformed camera point: " + line);
-        }
-        points.push_back(point);
-    }
-    if (points.size() < 2) {
-        throw std::runtime_error("traversal camera points unavailable");
+    const auto traversal = Luminumbra::Client::Measurement::Traversal::read(lines);
+    EXPECT_EQ(traversal.contentIdentity, spec.at("content_identity").get<std::string>());
+    std::vector<Point> points;
+    for (const auto& key : traversal.path) {
+        points.push_back({static_cast<float>(key.position[0]),
+                          static_cast<float>(key.position[1]),
+                          static_cast<float>(key.position[2])});
     }
     CheckPoint(world, points.front(), "traversal first point");
-    if (cave) {
+    if (spec.at("id") == "cave-dense") {
+        ASSERT_EQ(traversal.kind, "cave");
+        for (const auto& action : traversal.actions) {
+            const Luminumbra::Vec3 position(
+                action.position[0], action.position[1], action.position[2]);
+            const auto radius = static_cast<float>(action.radius);
+            ASSERT_TRUE(world.PrepareTerrainVoxelEdit(position, radius));
+            world.EditTerrainVoxel(position, radius, false, nullptr);
+        }
+        // Match the benchmark's nearest edited SDF node at each underground tick.
+        constexpr std::size_t side = Luminumbra::CHUNK_SIZE_X + 1;
+        static_assert(Luminumbra::CHUNK_SIZE_X == Luminumbra::CHUNK_SIZE_Y &&
+                      Luminumbra::CHUNK_SIZE_X == Luminumbra::CHUNK_SIZE_Z);
+        std::size_t underground = 0;
+        for (const auto& step : traversal.steps) {
+            const Luminumbra::Vec3 position(step.position[0], step.position[1], step.position[2]);
+            if (position.y >= world.GetTerrainHeightAt(position.x, position.z))
+                continue;
+            ++underground;
+            const auto coords = world.world_to_chunk_coords(position);
+            const auto chunk = world.find_streamed_chunk(coords);
+            ASSERT_TRUE(chunk);
+            ASSERT_EQ(chunk->sdf_data.size(), side * side * side);
+            const auto local = position - Luminumbra::Vec3(coords * Luminumbra::CHUNK_SIZE_X);
+            const auto node = [](float value) {
+                return static_cast<std::size_t>(std::lround(value));
+            };
+            const auto index = node(local.x) + side * (node(local.y) + side * node(local.z));
+            ASSERT_GT(chunk->sdf_data.at(index), 0.0f);
+        }
+        EXPECT_GT(underground, 0u);
         return;
     }
     // At most 1023 segments; sample at <=2 m spacing, including both endpoints.
@@ -243,9 +257,10 @@ SampledWorld Sample(const Json& spec, std::uint32_t seed, bool apply_edits, bool
                 if (!world->PrepareTerrainVoxelEdit(position, radius)) {
                     throw std::runtime_error("recipe preparation failed: " + edit.dump());
                 }
-                // Above-surface dig spheres can be valid no-ops; the final region
-                // and centre-sign assertions prove the recipe has changed terrain.
-                world->EditTerrainVoxel(position, radius, edit.at("op") == "fill", nullptr);
+                // The benchmark refuses a no-op at any positive edit tick.
+                EXPECT_GT(
+                    world->EditTerrainVoxel(position, radius, edit.at("op") == "fill", nullptr), 0)
+                    << edit.dump();
             }
             result.edited = EditedRegion(*world);
         }
@@ -272,13 +287,9 @@ TEST(FarBudgetWorldSpec, IdentitiesDeterminismEditsAndCameraClearance) {
                 << "actual preset_identity=" << first.benchmark_preset;
             EXPECT_FALSE(first.preset.empty());
             EXPECT_EQ(first.preset, second.preset);
-            if (spec.at("content_identity_placeholder").get<bool>()) {
-                EXPECT_TRUE(spec.at("blocked_by").is_string());
-            } else {
-                EXPECT_EQ(std::to_string(first.content),
-                          spec.at("content_identity").get<std::string>())
-                    << "actual ComputeTerrainParamsHash=" << first.content;
-            }
+            EXPECT_FALSE(spec.at("content_identity_placeholder").get<bool>());
+            EXPECT_EQ(std::to_string(first.content), spec.at("content_identity").get<std::string>())
+                << "actual ComputeTerrainParamsHash=" << first.content;
             EXPECT_EQ(first.content, second.content);
             EXPECT_EQ(first.generated, second.generated);
             EXPECT_NE(first.generated, changed_seed.generated);

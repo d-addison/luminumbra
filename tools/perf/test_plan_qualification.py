@@ -112,6 +112,12 @@ class MatrixTestBase(unittest.TestCase):
 
 
 class CommittedMatrixTests(MatrixTestBase):
+    def test_overlay_versions_match_native_settings_contract(self):
+        core = ROOT / 'src/luminumbra_common/core'
+        for header, name, version in (('GraphicsPresets.h', 'kGraphicsPresetRevision', qm.PRESET_REVISION),
+                                      ('SystemConfig.h', 'kSettingsSchemaVersion', qm.SETTINGS_SCHEMA_VERSION)):
+            self.assertIn(f'{name} = {version};', (core / header).read_text(encoding='utf-8'))
+
     def test_committed_traversal_digests_match_fixture_bytes(self):
         matrix = committed()
         qm.validate_matrix(matrix)
@@ -311,7 +317,7 @@ class CommandGoldenTests(MatrixTestBase):
         self.assertEqual(fixed, [
             '/usr/bin/python3', str(ROOT / 'tools/perf/validate_render_capture.py'),
             '/out/a.json', '--qualified-renderer', RENDERER,
-            '--profile', 'quality', '--width=3840', '--height=1600',
+            '--graphics-preset', 'high', '--profile', 'quality', '--width=3840', '--height=1600',
             '--warmup-frames=400', '--workload-kind', 'fixed_view',
             '--position', '100.5', '-2.25', '30.0', '--yaw=45.0', '--pitch=-10.5',
             '--tod=0.04', '--frames=240', '--require-geometry', '--require-settled',
@@ -323,7 +329,7 @@ class CommandGoldenTests(MatrixTestBase):
         self.assertEqual(traversal, [
             '/usr/bin/python3', str(ROOT / 'tools/perf/validate_render_capture.py'),
             '/out/a.json', '--qualified-renderer', RENDERER,
-            '--profile', 'quality', '--width=3840', '--height=1600',
+            '--graphics-preset', 'high', '--profile', 'quality', '--width=3840', '--height=1600',
             '--warmup-frames=400', '--workload-kind', 'traversal',
             '--traversal', str(ROOT / SURFACE_SCRIPT),
             '--enforce-floor', '--verdict-out', '/out/v.json'])
@@ -415,9 +421,17 @@ class CheckerArgparseTests(MatrixTestBase):
 
 
 class CheckerEvidenceTests(MatrixTestBase):
+    @staticmethod
+    def bind_preset(data, preset='high'):
+        data['settings'].update(graphics_preset=preset, graphics_preset_status='named')
+        data['settings']['effective_render']['graphics'] = dict(
+            base_preset=preset, preset_revision=4, saved_overrides={},
+            session_overrides={'render_scale': data['profile']['render_scale']})
+
     def fixed_capture(self):
         """Synthetic report-frame geometry with a small, valid measured window."""
         data = synthetic_artifact()
+        self.bind_preset(data)
         position = [0.0, 0.0, 0.0]
         data['camera'] = dict(position=position, yaw=0.0, pitch=0.0, fov=90.0)
         data['capture_context'] = dict(time_of_day_at_report=0.04,
@@ -464,6 +478,27 @@ class CheckerEvidenceTests(MatrixTestBase):
                 self.assertEqual(verdict['verdict'], 'FAIL')
                 self.assertIn(reason, verdict['reason'])
 
+    def test_qualification_checker_binds_preset_and_recomputes_frame_distribution(self):
+        cell = qm.cells(with_pose(committed()), 'low')[0]
+        cell.update(pose=dict.fromkeys(POSE, 0.0), width=1280, height=720,
+                    warmup_frames=2, measured_frames=4)
+        argv = qm.checker_command(cell, artifact=self.tmp / 'fixed.json',
+                                  verdict=self.tmp / 'verdict.json',
+                                  qualified_renderer=RENDERER, root=ROOT, python=sys.executable)
+        data = self.fixed_capture()
+        code, result = self.run_checker(data, argv=argv)
+        self.assertEqual(code, 1)
+        self.assertIn('graphics_preset', result['reason'])
+        self.bind_preset(data, 'low')
+        data['settings']['effective_render'].update(window_mode='headless', window_visible=False)
+        code, result = self.run_checker(data, argv=argv)
+        self.assertEqual(code, 0, result)
+        target = result['floor']['target']
+        self.assertEqual((target['limit_ms'], target['p99_met']), (16.67, True))
+        self.assertAlmostEqual(target['p99_ms'], 13.82)
+        data['frame_samples'][-1]['frame_wall_ms'] = 18.0
+        self.assertEqual(self.run_checker(data, argv=argv)[0], 1)
+
     def traversal_capture(self, *, profile='performance', width=3440, height=1440,
                           warmup=400):
         """Synthetic full-length traversal with internally consistent cell metadata."""
@@ -479,6 +514,7 @@ class CheckerEvidenceTests(MatrixTestBase):
                     internal_width=math.floor(contract.float32(width * contract.float32(scale)) + 0.5),
                     internal_height=math.floor(contract.float32(height * contract.float32(scale)) + 0.5))
         rows = data['frame_samples']
+        self.bind_preset(data)
         data['frame_samples'] = [dict(copy.deepcopy(rows[index % len(rows)]),
                                      frame=warmup + index, gpu_frame=warmup + index)
                                  for index in range(count)]
@@ -556,6 +592,53 @@ class CheckerEvidenceTests(MatrixTestBase):
 
 
 class MatrixValidationTests(MatrixTestBase):
+    def test_planner_refuses_missing_commands_and_blank_reasons(self):
+        def build():
+            return planner.build_plan(committed(), client='client', out_dir=self.tmp,
+                                      root=ROOT, python=sys.executable)
+        for builder in ('build_command', 'checker_command'):
+            with mock.patch.object(qm, builder, return_value=None), self.assertRaisesRegex(
+                    qm.MatrixError, 'surface-flight.*recipe'):
+                build()
+        with mock.patch.object(qm, 'readiness', return_value=('unevaluated', '  ')), \
+                self.assertRaisesRegex(qm.MatrixError, 'forest-settled.*reason'):
+            build()
+
+    def test_planner_does_not_advertise_unusable_traversals(self):
+        matrix = committed()
+        surface = next(w for w in matrix['workloads'] if w['id'] == 'surface-flight')
+        v2 = ROOT / 'tools/perf/fixtures/cave.traversal'
+        for script, digest, reason in ((SURFACE_SCRIPT, '0' * 64, 'SHA-256 mismatch'),
+                                       (str(v2), runner.file_sha256(v2), 'requires v4')):
+            with self.subTest(script=script):
+                surface.update(script=script, script_sha256=digest)
+                plan = planner.build_plan(matrix, client='client', out_dir=self.tmp,
+                                          root=ROOT, python=sys.executable,
+                                          only=['surface-flight.quality.3840x1600'])
+                entry = plan['cells'][0]
+                self.assertEqual(entry['state'], 'unevaluated')
+                self.assertIn(reason, entry['reason'])
+                self.assertIsNone(entry['command'])
+                self.assertIsNone(entry['checker_command'])
+
+    def test_blank_blocker_cannot_explain_an_unevaluated_traversal(self):
+        for value in ('', ' \t\n'):
+            with self.subTest(value=value):
+                matrix = committed()
+                cave = next(w for w in matrix['workloads'] if w['id'] == 'cave-walk')
+                cave['blocked_by'] = value
+                self.assert_refused(json.dumps(matrix), 'blocked_by')
+
+    def test_preset_scenarios_require_exact_targets_and_current_revision(self):
+        for change in (lambda s: s.pop('ultra'),
+                       lambda s: s.update(medium=s['high']),
+                       lambda s: s['low'].update(target_fps=120),
+                       lambda s: s['high'].update(target_fps=120.0),
+                       lambda s: s['ultra'].update(preset_revision=3)):
+            matrix = committed()
+            change(matrix['preset_scenarios'])
+            self.assert_refused(json.dumps(matrix), 'preset')
+
     def bound_workload(self, matrix):
         return next(workload for workload in matrix['workloads']
                     if workload['id'] == 'ground-settled')
@@ -1221,6 +1304,58 @@ class PlannerCliTests(MatrixTestBase):
         unevaluated = [cell for cell in plan['cells'] if cell['state'] != 'ready']
         self.assertTrue(all(cell['command'] is None and cell['checker_command'] is None
                             for cell in unevaluated))
+
+    def test_preset_fixture_plans_cover_every_cell_with_recipe_or_specific_blocker(self):
+        # Simulate acquisition of all pending inputs in a private matrix. Reusing a
+        # traversal here exercises command generation only and cannot qualify it.
+        matrix = committed()
+        surface = next(w for w in matrix['workloads'] if w['id'] == 'surface-flight')
+        for workload in matrix['workloads']:
+            if workload['kind'] == 'fixed_view':
+                workload.update(pose=workload['pose'] or POSE,
+                                pose_provenance='native-confirmed: synthetic fixture')
+            elif workload['script'] is None:
+                workload.update(script=surface['script'], script_sha256=surface['script_sha256'],
+                                blocked_by=None)
+        fixture = self.write_text(json.dumps(matrix))
+        expected_ids = {cell['id'] for cell in qm.cells(committed())}
+        for preset, fps, limit in (('high', 120, 8.33), ('ultra', 120, 8.33), ('low', 60, 16.67)):
+            for complete in (False, True):
+                with self.subTest(preset=preset, complete=complete):
+                    path = fixture if complete else MATRIX_PATH
+                    result, output = self.run_planner('--matrix', str(path), '--preset', preset)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    plan = json.loads(output.read_text(encoding='utf-8'))
+                    self.assertEqual(plan['settings_overlay'], {
+                        'settings_schema_version': 2,
+                        'user': {'graphics': {'base_preset': preset, 'preset_revision': 4,
+                                              'overrides': {}}}})
+                    self.assertEqual(len(plan['cells']), 36)
+                    self.assertEqual({c['id'] for c in plan['cells']}, expected_ids)
+                    self.assertEqual(plan['summary'], {'ready': 36, 'unevaluated': 0}
+                                     if complete else {'ready': 4, 'unevaluated': 32})
+                    for cell in plan['cells']:
+                        self.assertEqual((cell['graphics_preset'], cell['preset_revision'],
+                                          cell['target_fps'], cell['target_ms']),
+                                         (preset, 4, fps, limit))
+                        self.assertEqual(cell['resolution_scale'],
+                                         1.0 if cell['profile'] == 'quality' else 0.67)
+                        command, checker = cell['command'], cell['checker_command']
+                        if cell['state'] == 'unevaluated':
+                            self.assertFalse(complete)
+                            self.assertIn(cell['reason'], ('pose-unrecorded', 'pose-native-unconfirmed',
+                                          'blocked: ' + CAVE_BLOCKED, 'blocked: ' + EDITED_BLOCKED))
+                            self.assertIsNone(command)
+                            self.assertIsNone(checker)
+                            continue
+                        self.assertEqual((cell['state'], cell['reason']), ('ready', None))
+                        self.assertEqual(command[command.index('--perf-profile') + 1], cell['profile'])
+                        self.assertEqual(command[command.index('--capture-size') + 1], cell['display'])
+                        self.assertEqual(command[command.index('--render-benchmark-schema') + 1], 'v3')
+                        self.assertEqual(checker[checker.index('--graphics-preset') + 1], preset)
+                        self.assertIn('--enforce-floor', checker)
+                        self.assertIn(cell['artifact'], command)
+                        self.assertIn(cell['artifact'], checker)
 
     def test_only_filters_and_marks_partial(self):
         result, path = self.run_planner('--only', 'surface-flight.quality.3840x1600',

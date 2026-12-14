@@ -1218,7 +1218,8 @@ class ReplaySourceContract(unittest.TestCase):
                          "ParseRuntimePathOptions(",
                          "EXPECT_FALSE(fs::exists(save_root));"):
             with self.subTest(helper=original), self.assertRaises(AssertionError):
-                self.assert_runtime_surface_owner(cmake, native.replace(original, "", 1))
+                # Remove every copy: several cases share the same assertion.
+                self.assert_runtime_surface_owner(cmake, native.replace(original, ""))
 
 
 def compact_capture_source(source):
