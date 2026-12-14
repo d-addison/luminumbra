@@ -251,7 +251,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
         app.hud.objectivesInit = true;
     }
     if (!app.hud.codexOpen && !app.hud.photoMode.active && uiManager && uiManager->GetContext()) {
-        if (auto* hud = uiManager->GetContext()->GetDocument("hud")) {
+        if (uiManager->GetContext()->GetDocument("hud")) {
             const luminumbra::game::Objective* cur =
                 app.hud.objectives.next_incomplete(app.hud.photoCodex);
             const std::uint32_t done = app.hud.objectives.completed_count(app.hud.photoCodex);
@@ -285,14 +285,14 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                                     std::to_string(app.hud.objectives.size()) + "|" +
                                     std::string(title) + "|" + std::to_string(pct) + "|" +
                                     (show_tutorial ? "t1" : "t0");
-                if (auto* e = hud->GetElementById("obj_title"))
+                if (auto* e = uiManager->HostedElement("obj_title"))
                     e->SetInnerRML(std::string(title));
-                if (auto* e = hud->GetElementById("obj_progress"))
+                if (auto* e = uiManager->HostedElement("obj_progress"))
                     e->SetInnerRML(std::to_string(pct) + "%");
-                if (auto* e = hud->GetElementById("obj_count"))
+                if (auto* e = uiManager->HostedElement("obj_count"))
                     e->SetInnerRML(std::to_string(done) + " / " +
                                    std::to_string(app.hud.objectives.size()) + " goals");
-                if (auto* e = hud->GetElementById("tutorial_hint"))
+                if (auto* e = uiManager->HostedElement("tutorial_hint"))
                     e->SetClass("hidden", !show_tutorial);
             }
         }
@@ -304,7 +304,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
     // sim state).
     if (!app.hud.codexOpen && !app.hud.photoMode.active && uiManager && uiManager->GetContext() &&
         gameSession && camera) {
-        if (auto* hud = uiManager->GetContext()->GetDocument("hud")) {
+        if (uiManager->GetContext()->GetDocument("hud")) {
             namespace FC = Luminumbra::Components;
             const auto& freg = gameSession->GetRegistry();
             const glm::vec3 ffwd =
@@ -378,11 +378,11 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                     }
                 }
                 app.hud.farmHudSig = (show ? "1" : "0") + inv + "|" + cropText;
-                if (auto* e = hud->GetElementById("farming_panel"))
+                if (auto* e = uiManager->HostedElement("farming_panel"))
                     e->SetClass("hidden", !show);
-                if (auto* e = hud->GetElementById("farm_inv"))
+                if (auto* e = uiManager->HostedElement("farm_inv"))
                     e->SetInnerRML(inv);
-                if (auto* e = hud->GetElementById("farm_crop"))
+                if (auto* e = uiManager->HostedElement("farm_crop"))
                     e->SetInnerRML(cropText);
             }
         }
@@ -1163,12 +1163,9 @@ void DrawSettingsContents(ClientAppContext& app,
                           WindowState& windowState,
                           Debug::DeveloperConsole& console) {
     luminumbra::core::UserSettings& us = systemConfig.user();
-    if (ImGui::SliderFloat("Look sensitivity", &us.mouse_sensitivity, 0.01f, 1.0f, "%.3f")) {
-        camera->MouseSensitivity = us.mouse_sensitivity; // applied live
-    }
-    if (ImGui::SliderFloat("FOV", &us.fov, 30.0f, 110.0f, "%.0f deg")) {
-        camera->Zoom = us.fov;
-    }
+    // Look and bus controls are shared with RmlUi through SettingsAccess.
+    (void)camera;
+    (void)audioManager;
     ImGui::Checkbox("VSync", &us.vsync);
     const char* cap_labels[] = {"Unlimited", "30", "60", "120", "144", "165", "240"};
     static_assert(std::size(cap_labels) == std::size(luminumbra::core::kFrameCaps));
@@ -1220,24 +1217,6 @@ void DrawSettingsContents(ClientAppContext& app,
             }
         }
     }
-    const bool audio_disabled = audioManager && !audioManager->IsPlaybackEnabled();
-    ImGui::TextWrapped(audio_disabled ? "Audio playback disabled or unavailable."
-                       : audioManager ? "Experimental audio enabled."
-                                      : "Saved audio levels.");
-    ImGui::BeginDisabled(audio_disabled);
-    if (ImGui::SliderFloat("Master volume", &us.audio_master, 0.0f, 1.0f, "%.2f")) {
-        if (audioManager)
-            audioManager->SetMasterVolume(us.audio_master); // applied live
-    }
-    if (ImGui::SliderFloat("Music volume", &us.audio_music, 0.0f, 1.0f, "%.2f")) {
-        if (audioManager)
-            audioManager->SetMusicVolume(us.audio_music); // applied live (music bus)
-    }
-    if (ImGui::SliderFloat("SFX volume", &us.audio_sfx, 0.0f, 1.0f, "%.2f")) {
-        if (audioManager)
-            audioManager->SetSfxVolume(us.audio_sfx); // applied live (sfx bus)
-    }
-    ImGui::EndDisabled();
     if (ImGui::CollapsingHeader("Controls (keyboard)")) {
         for (const auto& def : Luminumbra::Client::kInputActionDefs) {
             const int idx = static_cast<int>(def.action);

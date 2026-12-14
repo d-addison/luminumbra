@@ -43,7 +43,7 @@ public:
     bool IsOpen() const;
     std::optional<DeveloperPanelLayout> Layout() const;
     void SetLayout(DeveloperPanelLayout layout);
-    void RestoreLayout(DeveloperPanelLayout layout);
+    void RestoreLayout(const DeveloperPanelLayout& layout);
     bool HasInteraction() const;
     bool CloseTopInteraction();
     void BeginRebind(const std::string& action);

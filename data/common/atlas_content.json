@@ -1,0 +1,22 @@
+{
+  "schema": "luminumbra.biome_content.v1",
+  "kit_id": "atlas",
+  "surface": {
+    "Stone": "stone",
+    "Soil": "soil",
+    "Grass": "turf",
+    "Sand": "sand",
+    "Deepslate": "deepslate"
+  },
+  "scatter": {
+    "lichen": "lichen",
+    "cactus": "cactus",
+    "dry_shrub": "scrub",
+    "reed": "reed",
+    "fern": "fern",
+    "moss": "moss",
+    "dwarf_shrub": "heath",
+    "flower": "flower",
+    "grass_tuft": "tuft"
+  }
+}

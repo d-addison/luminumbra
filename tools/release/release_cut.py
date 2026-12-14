@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 
 
@@ -360,6 +361,8 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
     if gates["commit"].lower() != head_sha:
         return _noop("Gate results are stale: commit differs from head.")
     results = gates.get("results")
+    if branch == "main" and isinstance(results, dict) and results.get("release-gates") == "waiting":
+        return _noop(f"waiting for CI on {head_sha}")
     for name in (PROMOTE_GATES if branch == "devel" else REQUIRED_GATES):
         if not isinstance(results, dict) or results.get(name) != "pass":
             return _noop(f"Required gate {name} is missing or not pass.")
@@ -721,13 +724,52 @@ def workflow_drift(main_path, devel_path):
     return "identical" if main_workflow == devel else "different"
 
 
+def promotion_preflight(root, branch, base, candidate):
+    """Require the same zero-pair proof CI uses before publishing a promotion.
+
+    Without compile databases a header's fanout cannot be bounded safely. Refuse
+    an unproven promotion instead of guessing its selection or accepting a deferral.
+    """
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "_release_strict_ratchet", Path(__file__).resolve().parents[1] / "ci/strict_ratchet.py")
+    ratchet = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ratchet)
+    devel = ratchet.promotion_base(Path(root), head=candidate, event="pull_request",
+                                  base=base, branch=branch)
+    if devel is not None:
+        try:
+            # PROMOTE will merge previous main before changing VERSION. Prove that
+            # merge cannot introduce code absent from the ratcheted candidate.
+            def git(*arguments):
+                return subprocess.run(["git", "--no-replace-objects", *arguments], cwd=root,
+                                      check=True, capture_output=True, text=True).stdout.rstrip("\n")
+            common = git("merge-base", candidate, "refs/remotes/origin/main")
+            paths = git("diff", "--name-only", "-z", common, "refs/remotes/origin/main", "--").split("\0")
+            if any(path and path != "VERSION" and not path.startswith("docs/release-gates/") for path in paths):
+                devel = None
+        except (OSError, subprocess.CalledProcessError):
+            devel = None
+    if devel is None:
+        raise ValueError("PROMOTE refused: strict ratchet selection may defer above 40 pairs. "
+                         "Fetch devel history and rebuild the release candidate from the ratcheted "
+                         "devel commit; move code or conflict-resolution changes through devel first. "
+                         "Do not raise the limit or add a release deferral override.")
+    return ratchet.PROMOTION_MESSAGE + " (" + devel + ")"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    preflight_parser = commands.add_parser("promotion-preflight")
+    preflight_parser.add_argument("--repo-root", type=Path, default=Path("."))
+    for argument in ("branch", "base", "candidate"):
+        preflight_parser.add_argument("--" + argument, required=True)
     decision_parser = commands.add_parser("decide")
     for argument in ("branch", "head", "version-file", "milestones", "gates", "tags"):
         decision_parser.add_argument("--" + argument, required=True)
     decision_parser.add_argument("--github-output")
+    decision_parser.add_argument("--promotion-repo-root", type=Path)
     for argument in ("main-version-file", "devel-version-file", "branches", "open-prs", "releases",
                      "resumable-branches"):
         decision_parser.add_argument("--" + argument)
@@ -778,6 +820,13 @@ def main(argv=None):
             except (OSError, UnicodeError) as exc:
                 print(f"::warning::summary unwritable: {exc}", file=sys.stderr)
         return 0
+    if args.command == "promotion-preflight":
+        try:
+            print(promotion_preflight(args.repo_root, args.branch, args.base, args.candidate))
+            return 0
+        except (OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
     if args.command == "devel-ready":
         try:
             reason = devel_ready(json.loads(_read_text(args.check_runs)), json.loads(_read_text(args.status)),
@@ -833,6 +882,15 @@ def main(argv=None):
         if args.devel_in_main:
             extra["devel_in_main"] = args.devel_in_main == "true"
         decision = decide(version, args.branch, args.head, milestones, gates, tags, **extra)
+        if args.promotion_repo_root and (decision.action == "PROMOTE" or
+                decision.action == "RESUME-PR" and args.branch == "devel" and decision.base == "main"):
+            candidate = ("refs/remotes/origin/" + decision.branch
+                         if decision.action == "RESUME-PR" else decision.sha)
+            try:
+                promotion_preflight(args.promotion_repo_root, decision.branch, decision.base, candidate)
+            except (OSError, ValueError) as error:
+                decision = _noop(str(error))
+
     except (OSError, ValueError, RecursionError) as exc:
         reason = "input unreadable: " + " ".join(str(exc).splitlines())
         decision = _noop(reason)

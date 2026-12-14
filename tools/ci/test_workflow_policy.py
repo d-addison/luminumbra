@@ -1823,10 +1823,16 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         evidence = native_steps["Upload fast selection and replay evidence"]
         self.assertEqual(value(evidence, "if", 8), "always() && steps.route.outputs.native != 'false'")
         self.assertIn("uses: actions/upload-artifact@", evidence)
-        self.assertIn("path: build/fast-checks-evidence.json", evidence)
+        self.assertIn("path: ${{ runner.temp }}/fast-checks-evidence.json", evidence)
         self.assertIn("if-no-files-found: error", evidence)
-        self.assertIn("--evidence-file build/fast-checks-evidence.json",
-                      native_steps["Replay selected compiles and both tidy configurations"])
+        self.assertIn('--evidence-file "$RUNNER_TEMP/fast-checks-evidence.json"', replay)
+        self.assertEqual(value(replay, "id", 8), "fast-checks")
+        self.assertIn('--scan-file "$RUNNER_TEMP/fast-scans.json" --output "$GITHUB_OUTPUT"', replay)
+        ratchet = native_steps["Ratchet strict diagnostics in the client libraries"]
+        self.assertIn("CI_SCAN_SHA256: ${{ steps.fast-checks.outputs.scan_sha256 }}", ratchet)
+        self.assertIn('--scan-file "$RUNNER_TEMP/fast-scans.json" --scan-sha256 "$CI_SCAN_SHA256"', ratchet)
+        self.assertIn("--jobs 2 --time-budget-seconds 600", ratchet)
+        self.assertIn('--job-started-epoch "$CI_JOB_STARTED_EPOCH"', ratchet)
         # The replay budget derives from the job's elapsed time, so the start is recorded
         # before anything else runs and handed to the replay command.
         start = steps(fast)[0]
@@ -5175,6 +5181,18 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
 
 
 class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
+    def test_release_notes_body_is_validated_before_creation(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Create source-only GitHub release", 1)[1].split("\n  binary-linux:", 1)[0]
+        self.assertNotIn("--generate-notes", step)
+        self.assertIn("/releases/generate-notes", step)
+        self.assertIn('--notes-file "$notes"', step)
+        self.assertLess(step.index('python3 -I -B tools/release/release_notes.py "$notes"'),
+                        step.index("gh release create"))
+        import ci_paths
+        self.assertIn("tools/release/test_release_notes.py", ci_paths.PYTHON_TESTS)
+        self.assertIn("tools/release/release_notes.py", ci_paths.CI_ENTRYPOINTS)
+
     def test_binary_sbom_generation_binds_each_released_package(self):
         blocks = jobs((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
         for platform, package, version in (
@@ -5705,6 +5723,14 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.workflow = (ROOT / ".github/workflows/release-records.yml").read_text(encoding="utf-8")
         self.jobs = jobs(self.workflow)
 
+    def test_promotion_preflight_precedes_branch_publication(self):
+        workflow = jobs((ROOT / ".github/workflows/release-cut.yml").read_text())
+        self.assertIn('--promotion-repo-root "$GITHUB_WORKSPACE"', workflow["decide"])
+        self.assertIn("needs: decide", workflow["promote"])
+        fast = jobs((ROOT / ".github/workflows/ci.yml").read_text())["fast-compile"]
+        self.assertIn("fetch-depth: 0", fast)
+        self.assertIn("promotion: units already ratcheted on devel", fast)
+
     def test_every_job_that_launches_the_client_acquires_game_assets_first(self):
         # The client refuses to open a world without the acquired runtime asset pack, and
         # a clean self-hosted checkout has none: a job that launches it must acquire first.
@@ -6090,7 +6116,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "c2fc3ab24b60083ea70f25d7cc7c3c2012d22d076c11745d2f222ac2d78baee9")
+                         "0aab8c150d52b802884928a34c6c1d725b92877188e307c19b78d78e9fba46ab")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -6418,6 +6444,14 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+
+    def test_decide_logs_each_branch_and_validator_tail(self):
+        shell = value(steps(jobs(self.workflow)["decide"])[1], "run", 8)
+        self.assertIn('echo "$branch: action=$action reason=$(jq -r \'.reason\' decision.json)"', shell)
+        self.assertIn('tail -n 30 "${RUNNER_TEMP}/release-gates-$branch.log"', shell)
+        self.assertIn("--waiting-exit-code 3", shell)
+        self.assertIn('if test "$gate_status" = 3; then release_gate=waiting; fi', shell)
+        self.assertLess(shell.index('echo "$branch: action='), shell.index("# Consider a ready devel"))
 
     def test_dry_run_checks_credentials_in_the_release_environment(self):
         blocks = jobs(self.workflow)
