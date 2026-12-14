@@ -1,9 +1,9 @@
 # Far streaming budget measurements
 
-Version v0.3.2 is in preparation. The issue #133 measurement harness is implemented;
-representative native captures, measured proposals, approved numbers, enforcement,
-qualification, merge and release remain pending. This document describes measurement
-evidence, not the versioned acceptance receipt or production budget selection.
+Version v0.3.2 is in preparation. The issue #133 harness measures, proposes
+limits and checks evidence against an independently approved file. No production
+limits ship with the harness. Native measurements, owner review, runtime limits
+and release qualification remain pending.
 
 ## Matrix and dependencies
 
@@ -11,8 +11,8 @@ evidence, not the versioned acceptance receipt or production budget selection.
 and edited fixtures, each with Quality and Performance profiles on 3840x1600 and
 3440x1440 displays. These 16 groups expand into 32 settled/traversal cells. Every
 capture includes its cold/settling observations and measured window. The measured
-window is either a settled view or the complete pinned traversal; cold observations
-are never silently removed from the memory, work or first-fill report.
+window is either a settled view or the complete pinned traversal. Cold observations
+remain in the memory, work and first-fill reports.
 
 Fixture identities include the preset, referenced biome document, native preset
 revision/identity, native world content identity, seed, pose, traversal digest and
@@ -25,13 +25,14 @@ The complete matrix and its digest accompany the evidence index.
 The v2 matrix requires a boolean `content_identity_placeholder` for every
 world. A verified terrain hash can be any canonical unsigned 64-bit decimal
 string, including `"0"` or `"1"`. A placeholder requires a `blocked_by` reason.
-Mountains and cave-dense have pinned poses and scripts but still use placeholder
-hashes. Verify each native hash, update the matrix, traversal header and digest
-together, and clear the marker and corresponding block before measuring those
-worlds. Only the default world is ready today. The existing edit traversal
-records dig/fill actions without proving a committed authority snapshot and
-all-tier bake. Until issue #132 supplies that evidence contract, every edited
-cell remains incomplete. Bake-generation changes alone cannot qualify it.
+All four worlds have verified native identities and pinned scripts. See
+[fixture provenance](../tools/perf/fixtures/far-worlds.md) for the seed,
+camera checks and edit recipe. Both edited workloads apply all 28 live edits
+and require current all-tier coverage after the last edit. The settled run
+keeps the scripted setup in the cold/settling phase and measures the final
+240 stationary frames with settled coverage and empty queues. The traversal
+measures all 1800 ticks. Neither run establishes committed authority or
+all-tier bake persistence. The acceptance reader still requires issue #132.
 Missing inputs or dependencies produce incomplete cells. The runner refuses
 malformed inputs, paths that escape the root and identity mismatches. Missing
 measurements never appear as measured zeros.
@@ -42,15 +43,15 @@ Set `EVIDENCE` to a directory outside the checkout. Run the planner without
 launching a client.
 
 ```sh
-python3 -B -I tools/perf/run_far_budget.py --out-dir "$EVIDENCE/far-plan"
+python3 -B -I tools/perf/run_far_budget.py measure --out-dir "$EVIDENCE/far-plan"
 ```
 
-Each invocation requires a new output directory.
+Each invocation requires a new output directory. Omitting the mode selects `measure`.
 The command writes `review.md`, then `index.json` as the final publication marker.
 An incomplete evidence index, including invalid source cells, returns exit 3.
 Invalid invocation, matrix or fixture input and publication failures return exit 2;
-a completely measured passing matrix returns exit 0. Because dependencies
-remain unavailable, the committed matrix currently produces incomplete results.
+a completely measured passing matrix returns exit 0. The planner stages all the
+fixtures and exits 3 because it has no captures.
 
 On the qualification host, use separate output directories for calibration
 and production. Set `CLIENT` and `RUNTIME` to the executable and runtime root.
@@ -96,6 +97,56 @@ as capture and retained bytes. The reader uses bounded regular-file descriptors
 with portable containment checks. Source captures, retained copies and receipts
 are hashed from the bytes read for that inspection. Script clients are usable as
 synthetic controls but cannot provide native build evidence.
+
+## Proposing and enforcing limits
+
+Both offline modes replay every retained source, check the capture command
+and compare the recalculated summaries to the index. Use `--index` to select
+a reinspection index while keeping `--evidence-root` at the original run.
+Missing, incomplete or inconsistent evidence cannot produce limits or a verdict.
+
+```sh
+python3 -B -I tools/perf/run_far_budget.py propose \
+  --evidence-root "$EVIDENCE/far-production" --profile-id far-v1 \
+  --out-dir "$EVIDENCE/proposal"
+```
+
+`proposal.json` uses `luminumbra.far_budget_limits.v1`. It records
+`status` as `proposed`, `profile_id`, `run_kind`, the canonical `matrix_sha256`,
+the exact index byte hash `baseline_sha256`, `global_caps` and five ordered
+`tiers` with numeric `tier` identifiers 1 through 5. A single profile takes the
+maximum of each counter across all worlds, displays, render profiles and both
+phases. All caps are inclusive, nonnegative integers.
+
+| Cap | Per tier | Global |
+| --- | --- | --- |
+| `resident_bytes` | Larger of sampled total and recorded peak | Maximum same-frame sum of total bytes |
+| `builds` | Build attempts per frame | Same-frame sum of attempts |
+| `uploads` | Upload attempts per frame | Same-frame sum of attempts |
+| `upload_bytes` | Attempted upload bytes per frame | Same-frame sum of attempted bytes |
+
+The proposal adds no headroom. Measure reserve separately and record the
+owner's design decision. A diagnostic proposal made with `--calibration`
+cannot be enforced. For a reviewed production budget, retain the selected
+values in a separate file with `status` set to `reviewed`. The independent
+`luminumbra.far_budget_approval.v1` record must pin the exact bytes of that file,
+the candidate revision, matrix, profile, baseline, executable, build manifest
+and configuration. See [the receipt policy](v0.3-acceptance.md#v032-far-budget-receipt-policy).
+The runner never generates an approval.
+
+```sh
+python3 -B -I tools/perf/run_far_budget.py enforce \
+  --evidence-root "$EVIDENCE/candidate" --budget "$EVIDENCE/reviewed.json" \
+  --budget-approval "$OWNER_APPROVAL" --expected-revision "$CANDIDATE_COMMIT" \
+  --out-dir "$EVIDENCE/check"
+```
+
+`verdict.json` records the evidence, approval and limits identities. Exit 0
+means all counters fit. Exit 1 lists every excess with cell, phase, tier or
+global scope, counter and values. Invalid or unreviewed inputs return 2
+without a verdict. This offline check does not install runtime settings.
+Hidden v4 cave and edit measurements still need p99 at or below 16.67 ms.
+Their timing verdict remains `unqualified` for native render acceptance.
 
 ## Long-traversal soak (issue #1422)
 
@@ -234,17 +285,16 @@ timed-out fills and Legacy fallback cannot produce complete measurements. Cold
 render-wall distributions remain separate from the existing measured timing floor;
 this harness does not issue a full performance qualification or acceptance receipt.
 
-Candidate per-tier resident/build/upload/byte ceilings, global streaming caps and
-separately measured reserve are explicit unavailable fields. No cap or reserve
-number is selected or enforced here. Native baseline capture and owner review must
-supply those values. Source implementation, native verification, merge and release
-status must continue to be reported separately.
+For a complete matrix the review also lists observed maxima by tier and
+globally. Candidate and reserve fields in the measurement index stay empty.
+Only the separate proposal and reviewed files carry limits.
 
 ## Regression inventory
 
 `FarBudgetPython` covers the complete matrix, identity and input refusals, sampled
-statistics, originating-frame hitch joins, missing edit/bake evidence and Legacy
-fallback. `FarBudgetRunnerPython` covers process custody, source completeness,
+statistics, originating-frame hitch joins, missing edit/bake evidence, Legacy
+fallback, offline proposals, owner approval and per-world overages.
+`FarBudgetRunnerPython` covers process custody, source completeness,
 native-build refusal for synthetic clients, isolated invocation, deadline/spawn/exit
 failures and final-index publication ordering. Both suites run without an engine.
 The acceptance evidence inventory is

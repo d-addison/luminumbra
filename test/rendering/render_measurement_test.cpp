@@ -357,13 +357,13 @@ void workload_definitions() {
         const auto recipe = fixture("far-edited.traversal");
         std::istringstream input(recipe);
         const auto sequence = Traversal::read(input);
-        require(sequence.kind == "edit" && sequence.actions.size() == 34);
+        require(sequence.kind == "edit" && sequence.actions.size() == 28);
         require(sequence.actions.front().name == "dig" && sequence.actions.back().name == "fill");
         for (const auto& [before, after] :
-             std::vector<std::pair<std::string, std::string>>{{"action 40 dig", "action 0 dig"},
-                                                              {"action 40 dig", "action 40 save"},
-                                                              {"action 80 dig", "action 40 dig"},
-                                                              {"8 64 8 5", "8 64 8 17"}}) {
+             std::vector<std::pair<std::string, std::string>>{{"action 280 dig", "action 0 dig"},
+                                                              {"action 280 dig", "action 280 save"},
+                                                              {"action 320 dig", "action 280 dig"},
+                                                              {"8 16 8 5", "8 16 8 17"}}) {
             auto malformed = recipe;
             const auto offset = malformed.find(before);
             require(offset != std::string::npos);
