@@ -5296,6 +5296,8 @@ int main(int argc, char* argv[]) {
                     Luminumbra::Persistence::SavedWorldValidation::Catalog);
                 if (!saved.error.empty())
                     throw std::runtime_error(saved.error);
+                if (saved.pending_recovery)
+                    throw std::runtime_error("World unavailable: snapshot recovery is pending.");
                 const auto preset = nlohmann::json::parse(saved.preset_json);
                 const auto* world = gameSession->GetWorldSystem();
                 benchmark_world_identity = {

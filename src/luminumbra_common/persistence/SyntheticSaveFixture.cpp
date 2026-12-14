@@ -168,6 +168,8 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
             return Fail(std::move(report), "world_id must match [A-Za-z0-9_-]+.");
         if (spec.preset_source.empty())
             return Fail(std::move(report), "preset_source is required for a new save.");
+        if (const char* error = PublicationFilesystem::SaveVolumeError(report.save_dir))
+            return Fail(std::move(report), error);
 
         // An occupied leaf takes precedence over unreadable preset input. This
         // inspection never authorizes overwriting: create_directory below is exclusive.

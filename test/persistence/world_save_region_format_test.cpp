@@ -3479,8 +3479,13 @@ TEST(WorldSaveRegionFormat, LoadThenSaveRewritesNoUnchangedRecord) {
 // A same-tick overwrite that restores size and mtime leaves the file version equal to the one
 // recorded with the digest. Recording a wrong digest against the file's current version is that
 // state on every host, with no dependence on the timestamp granularity of the filesystem.
-TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAtCommit) {
+TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAfterValidationDelay) {
     namespace P = Luminumbra::Persistence;
+    struct ResetClock {
+        ~ResetClock() {
+            P::detail::set_written_digest_clock_offset_for_testing(0);
+        }
+    } reset_clock;
     TempSaveDir save("racy_written_digest");
     WorldStreamingState state;
     state.get_or_create_chunk({0, 0, 0})->sdf_data.assign(17 * 17 * 17, -2.125f);
@@ -3489,6 +3494,7 @@ TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAtCommit) {
     ASSERT_TRUE(transaction.begin(nullptr));
     ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
     const auto region = WorldSaveService::region_file_path(save.path, 0, 0);
+    const auto validation_started = P::SaveTransaction::written_digest_validation_start();
     P::SavedInputFile::Version version{};
     bool missing = false;
     ASSERT_TRUE(WorldSaveService::artifact_version(region, version, missing));
@@ -3497,7 +3503,10 @@ TEST(WorldSaveRegionFormat, RacyWrittenRegionDigestIsRehashedAtCommit) {
     stale.present = true;
     stale.bytes = 1;
     stale.fnv64 = 0x1234;
-    transaction.remember_written_digest(region, stale, version);
+    // The saving thread resumes after the two-second window. Its original
+    // observation is still racy, even though the unchanged stamp now looks old.
+    P::detail::set_written_digest_clock_offset_for_testing(3'600'000'000'000);
+    transaction.remember_written_digest(region, stale, version, validation_started);
 
     const auto reads = WorldSaveService::region_read_count_for_testing();
     std::vector<std::string> errors;
@@ -3539,6 +3548,7 @@ TEST(WorldSaveRegionFormat, PausedWrittenDigestValidationCannotSettleAStaleDiges
         state.get_or_create_chunk({0, 0, 0})->sdf_data.assign(17 * 17 * 17, -2.125f);
         WorldSaveService::SaveFactsScope facts(save.path);
         P::SaveTransaction transaction(save.path, 1, {}, &WorldSaveService::member_digest);
+        const auto validation_started = P::SaveTransaction::written_digest_validation_start();
         ASSERT_TRUE(transaction.begin(nullptr));
         ASSERT_TRUE(WorldSaveService{}.save_world(state, save.path));
         const auto region = WorldSaveService::region_file_path(save.path, 0, 0);
@@ -3558,7 +3568,7 @@ TEST(WorldSaveRegionFormat, PausedWrittenDigestValidationCannotSettleAStaleDiges
         // Shift only the digest clock after validation, without sleeping or depending on
         // filesystem granularity. Neither a pause nor a rollback may make the version trusted.
         P::detail::set_written_digest_clock_offset_for_testing(recorded_offset);
-        transaction.remember_written_digest(region, stale, version);
+        transaction.remember_written_digest(region, stale, version, validation_started);
         const auto reads = WorldSaveService::region_read_count_for_testing();
         std::vector<std::string> errors;
         ASSERT_TRUE(transaction.commit(&errors)) << ::testing::PrintToString(errors);
