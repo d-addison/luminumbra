@@ -39,7 +39,11 @@ class ScenarioNameSourceContract(unittest.TestCase):
         main = cpp_block(compact_cpp(source), "intmain(")
         admission = "ResolveRuntimeScenario(argc,argv)"
         self.assertIn(admission, main)
-        self.assertLess(main.index(admission), main.index("CaptureVerdict::WriteJson("))
+        # The --verdict-out placeholder is written first so a refusal leaves an
+        # unmeasured verdict; every other output comes after the name check.
+        self.assertLess(main.index("CaptureVerdict::WriteJson("), main.index(admission))
+        for output in ("Log::Init()", "ParseRuntimePathOptions(argc,argv)"):
+            self.assertLess(main.index(admission), main.index(output))
 
 
 def compact_cpp(source):
