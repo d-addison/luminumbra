@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 
+#include "core/GlRendererInfo.h"
 #include "core/RuntimeScenarioHarness.h"
 #include "core/scenarios/ScenarioCommon.h"
 
@@ -17,6 +18,9 @@ void WriteFoliageInstancingAnalysis(
     const Luminumbra::Rendering::RenderPipeline::RenderPassFrameStats& render_pass) {
     const GLDebugRuntimeStats gl_debug = CurrentGLDebugRuntimeStats();
     nlohmann::json artifact = BuildFoliageInstancingReport(result, gl_debug.errors);
+    const auto& gpu = result.evidence;
+    artifact["gl_renderer"] =
+        GlRendererInfo{gpu.gl_vendor, gpu.gl_renderer, gpu.gl_version}.report();
     artifact["timestamp_utc"] = TimestampUtc();
     artifact["foliage_screenshot"] = foliage_screenshot;
     artifact["render_pass"]["skybox_draws"] = render_pass.skybox_draws;
