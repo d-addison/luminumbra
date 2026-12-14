@@ -18,6 +18,7 @@ sys.path.insert(0, str(SCRIPT.parent))
 import check_soak_drift as checker
 
 MIB = 1024**2
+HARDWARE = dict(vendor="Intel", renderer="Intel Xe", version="4.5", software=False)
 
 
 def capture(values: list[float] | None = None) -> dict:
@@ -27,7 +28,7 @@ def capture(values: list[float] | None = None) -> dict:
     for value in values:
         maximum = max(maximum, value)
         peaks.append(maximum)
-    return {"schema": "luminumbra.render_benchmark.v3",
+    return {"schema": "luminumbra.render_benchmark.v3", "gl_renderer": HARDWARE.copy(),
             "frame_samples": [{"frame_wall_ms": 10, "gpu_frame_ms": 8} for _ in values],
             "far_budget": {"frames": [
                 {"phase": "measured", "elapsed_ms": index * 1000 / 30,
@@ -156,8 +157,17 @@ class SoakDriftTest(unittest.TestCase):
         self.assertEqual(report["findings"], [])
         self.assertEqual(self.row(report, "far.tier1.wanted")["sample_count"], 1000)
 
+    def test_refuses_software_and_missing_renderer(self):
+        data = capture([10])
+        data["gl_renderer"]["software"] = True
+        with self.assertRaisesRegex(ValueError, "software"):
+            self.report(data)
+        del data["gl_renderer"]
+        with self.assertRaisesRegex(ValueError, "missing gl_renderer"):
+            self.report(data)
+
     def test_unavailable_and_insufficient_are_distinct(self) -> None:
-        report = self.report({"schema": "luminumbra.render_benchmark.v4"})
+        report = self.report({"schema": "luminumbra.render_benchmark.v4", "gl_renderer": HARDWARE})
         self.assertTrue(all(row["verdict"] == "unavailable" for row in report["series"]))
         self.assertTrue(all(row["first_bucket_value"] is None for row in report["series"]))
         self.assertIn("heap", report["unavailable_groups"])
@@ -167,7 +177,7 @@ class SoakDriftTest(unittest.TestCase):
                          "insufficient")
         self.assertEqual(self.row(self.report(capture([10] * 55)), "far.tier1.wanted")["verdict"],
                          "ok")
-        self.assertEqual(self.cli({"schema": "luminumbra.render_benchmark.v3"},
+        self.assertEqual(self.cli({"schema": "luminumbra.render_benchmark.v3", "gl_renderer": HARDWARE},
                                   "--enforce").returncode, 0)
 
     def test_floors_relative_tolerance_and_strict_rising_steps(self) -> None:
