@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "selection": "9f7a87242b2bf420dd062bc79861aba55d3b11b6c26705ff821629ff1a675374",
+  "reason": "The creature region change edits shared client headers, so CI selects 170 compiler-unit pairs, above the 40-pair limit. A full local strict_ratchet.py run against the devel baseline, in a freshly configured worktree with CI's fast GCC and Clang build configuration and no pair limit, analyzed every selected entry (154 unique compiler units) and found no new diagnostics beyond the 15 baselined ones. Remove this file once this change has landed."
+}

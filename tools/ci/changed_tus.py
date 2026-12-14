@@ -1403,6 +1403,34 @@ def publish_ci_evidence(destination: Path | None, report: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def scan_identity(root: Path, databases: dict[str, list[dict]]) -> str:
+    """Bind the same-job handoff to every variant and the actual configured tree.
+
+    HEAD alone misses generated headers and newly shadowing, untracked includes.
+    Keep the handoff and CI reports outside the tree so writing them cannot change
+    the digest. Compiler installations are fixed between steps of this job.
+    """
+    spec = importlib.util.spec_from_file_location("_scan_inputs", ROOT / "tools/ci/offline_deps.py")
+    inputs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inputs)
+    identity = [root, inputs.source_digest(root), databases, _DEPS.environment_fingerprint(),
+                os.environ.get("PATH"), os.environ.get("GITHUB_RUN_ID"), os.environ.get("GITHUB_RUN_ATTEMPT"),
+                os.environ.get("GITHUB_JOB")]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def publish_ci_scans(destination: Path, output: Path, identity: str, scans: dict) -> None:
+    """Store raw dependency sets in database order, before any cross-compiler union."""
+    # Intern repeated paths so large system include closures stay small.
+    paths = {}
+    rows = {label: [[paths.setdefault(path, len(paths)) for path in scan] for scan in variants]
+            for label, variants in scans.items()}
+    data = {"identity": identity, "paths": list(map(str, paths)), "scans": rows}
+    publish_ci_evidence(destination, data)
+    with output.open("a", encoding="utf-8") as stream:
+        stream.write(f"scan_sha256={_DEPS.sha256_file(destination)}\n")
+
+
 def ci_route(args, root: Path) -> int:
     """Only proven non-native changes avoid provisioning; uncertainty validates."""
     full, reason = args.full_selection, "configured native validation"
@@ -1615,6 +1643,14 @@ def _ci_checks(args, root: Path) -> int:
                    "translation units; the selection below is the real one")
         tracked = [root / os.fsdecode(p) for p in subprocess.check_output(
             ["git", "ls-files", "-z"], cwd=root).split(b"\0") if p]
+        # Only a changed header or template could need these scans again.
+        scan_id, raw_scans = None, {}
+        if getattr(args, "scan_file", None) and args.output and any(
+                p.suffix.lower() in HEADER_SUFFIXES or p.suffix.lower() == ".in" for p in changed):
+            try:
+                scan_id = scan_identity(root, databases)
+            except (OSError, ValueError) as error:
+                budget.log(f"cannot identify inputs for scan reuse: {error}")
         selections = {}
         for label, entries in databases.items():
             build = builds[label]
@@ -1622,8 +1658,11 @@ def _ci_checks(args, root: Path) -> int:
             # as standalone TUs. Its coverage refusal precedes expensive replay
             # and cannot be bypassed by the replay deferral budget.
             def scan_runner(function, items, jobs, label=label):
-                return budget.map("scan-" + label, function, items, jobs,
-                                  lambda index, entry: unit_name(root, entry, index))
+                scans = budget.map("scan-" + label, function, items, jobs,
+                                   lambda index, entry: unit_name(root, entry, index))
+                if scan_id:
+                    raw_scans[label] = scans
+                return scans
             # A full selection that must prove nothing is deferred whenever this
             # database alone exceeds the replay budget, so scanning it is pure
             # delay (the 32-minute silent run): skip the scans in that case.
@@ -1684,6 +1723,11 @@ def _ci_checks(args, root: Path) -> int:
         budget.log(f"selected {report['selected_count']} command variants "
                    f"({', '.join(f'{k} {len(v)}' for k, v in selections.items())}); "
                    f"replay budget {CI_REPLAY_VARIANT_BUDGET}; first entries: {', '.join(first) or 'none'}")
+        if scan_id and raw_scans.keys() == databases.keys():
+            try:
+                publish_ci_scans(args.scan_file, args.output, scan_id, raw_scans)
+            except (OSError, ValueError) as error:
+                budget.log(f"cannot pass scans to the strict ratchet: {error}")
         if report["selected_count"] > CI_REPLAY_VARIANT_BUDGET:
             report["status"] = "deferred"
             report["reason"] = (
@@ -1778,6 +1822,8 @@ def main(argv=None) -> int:
     parser.add_argument("--clang-build-dir", type=Path)
     parser.add_argument("--full-selection", action="store_true")
     parser.add_argument("--summary-file", type=Path)
+    parser.add_argument("--scan-file", type=Path,
+                        help="ci only: pass dependency scans to the ratchet, writing their digest to --output")
     parser.add_argument("--evidence-file", type=Path,
                         help="atomically publish the CI selection and replay result as JSON")
     parser.add_argument("--time-budget-seconds", type=positive_finite_seconds, default=CI_TIME_BUDGET_SECONDS,

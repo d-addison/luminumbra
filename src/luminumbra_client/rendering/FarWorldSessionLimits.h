@@ -3,8 +3,8 @@
 #include "FarWorldRenderer.h"
 
 namespace Luminumbra::Rendering {
-// Injected qualification envelope only. Zero refuses; there are no shipping
-// values. Rendering pools include serving/target, CPU/GPU and queue overlap.
+// Required limits fail closed when absent. Rendering pools include serving
+// and target data, CPU/GPU storage and queue overlap.
 struct FarWorldSessionQualificationLimits {
     FarWorldExperimentalLimits rendering;
     // Leave memory empty here; SourceConfig supplies the admitted owning pool.
@@ -16,16 +16,23 @@ struct FarWorldSessionQualificationLimits {
     std::uint64_t planning_operations = 0, admission_operations = 0;
     std::uint64_t operations_per_pump = 0, refresh_ticks = 0, ticks_per_second = 0;
     std::uint32_t refresh_frames = 0;
+    // Optional larger slice for initial benchmark warmup. Zero keeps the
+    // ordinary per-frame allowance, including for injected test profiles.
+    std::uint64_t warmup_operations_per_pump = 0;
     bool Complete() const noexcept;
 };
-// Diagnostics and measurement only, enabled by --far-ladder-diagnostics.
-// These generous finite ceilings are not production values. Production approval
-// follows native measurement. The caller retains the monotone clock context.
+// Saved worlds and calibration use the same immutable source and finite
+// admission limits. The caller retains the monotone clock context.
 inline FarWorldSessionQualificationLimits
-FarWorldDiagnosticsSessionLimits(std::uint64_t (*now)(const void*) noexcept,
-                                 const void* context = nullptr) noexcept {
+FarWorldSessionLimits(std::uint64_t (*now)(const void*) noexcept,
+                      const void* context = nullptr) noexcept {
     FarWorldSessionQualificationLimits limits;
     limits.rendering = FarWorldDevelopmentLimits();
+    // Two frozen sets can coexist during a handoff. V1 alone retains just
+    // over 502 MiB at the reference pose. Leave build and draw space in each
+    // tier. These are pool limits, not eager allocations.
+    constexpr std::uint64_t mib = 1024 * 1024;
+    limits.rendering.budgets.bytes = {1152 * mib, 768 * mib, 512 * mib, 448 * mib, 512 * mib};
     // Index records are per resident/parked chunk, not per tile or window.
     limits.source = {
         World::FarWorldAuthorityProducer::kMaxIndexRecords, 4u * 1024u * 1024u, 300'000, {}};
@@ -40,9 +47,19 @@ FarWorldDiagnosticsSessionLimits(std::uint64_t (*now)(const void*) noexcept,
     limits.planning_operations = 32'000'000;
     limits.admission_operations = 1'000'000'000;
     limits.operations_per_pump = 32'768;
+    // The reference cold capture needs about 236 million operations before
+    // the first build. Leave room in 400 frames for streaming and GPU uploads.
+    // Keep the smaller slice for play and every measured frame.
+    limits.warmup_operations_per_pump = 1'048'576;
     limits.ticks_per_second = 1000;
     limits.refresh_ticks = 3'600'000;
     limits.refresh_frames = 65'536;
     return limits;
+}
+// Transitional spelling for the renderer until it binds saved-world sessions.
+inline FarWorldSessionQualificationLimits
+FarWorldDiagnosticsSessionLimits(std::uint64_t (*now)(const void*) noexcept,
+                                 const void* context = nullptr) noexcept {
+    return FarWorldSessionLimits(now, context);
 }
 } // namespace Luminumbra::Rendering
