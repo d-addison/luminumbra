@@ -586,6 +586,27 @@ add_executable(game_assets_test
 target_include_directories(game_assets_test PRIVATE ../src)
 target_link_libraries(game_assets_test PRIVATE gtest_main nlohmann_json)
 
+# Exercise the snapshot boundary without a renderer, device or installed asset pack.
+set(kit_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/world-content")
+set(kit_fixture_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_glbs.py")
+add_custom_command(
+    OUTPUT "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb"
+    COMMAND "${Python3_EXECUTABLE}" -B "${kit_fixture_script}" "${kit_fixture_dir}"
+    DEPENDS "${kit_fixture_script}" "${CMAKE_SOURCE_DIR}/tools/blender/fixtures/make_fixtures.py"
+            "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
+    VERBATIM)
+add_executable(world_content_kit_test
+    client/world_content_kit_test.cpp
+    ../src/luminumbra_client/app/WorldContentKit.cpp
+    ../src/luminumbra_common/authoring/PrefabDigest.cpp
+    "${kit_fixture_dir}/near.glb" "${kit_fixture_dir}/far.glb")
+target_compile_definitions(world_content_kit_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}" KIT_FIXTURE_DIR="${kit_fixture_dir}")
+target_include_directories(world_content_kit_test PRIVATE ../src)
+target_link_libraries(world_content_kit_test PRIVATE gtest_main nlohmann_json)
+luminumbra_configure_first_party_target(world_content_kit_test)
+add_test(NAME WorldContentKit COMMAND world_content_kit_test)
+
 # Tree LOD selection remains independent of content acquisition.
 # under test (src/luminumbra_client/rendering/TreeLod.h) is OpenGL-free pure logic,
 # so this target needs no client lib / GL link -- just the include root + gtest.
