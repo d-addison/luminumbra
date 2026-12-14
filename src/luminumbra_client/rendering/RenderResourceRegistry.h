@@ -1,37 +1,21 @@
 #pragma once
 
 #include "RenderResourceHandles.h"
-#include "rhi/RhiResource.h"
+#include "rhi/gl/LegacyResources.h"
+#include "rhi/gl/ResourceTable.h"
 
 #include <cstddef>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
-// Render resource registry.
-//
-// Owns / tracks render targets by NAME and hands out typed handles. Two entry
-// classes:
-//   * OWNED: the registry
-//     ALLOCATES the GL objects from full-fidelity descriptors, holds their
-//     lifetime (Persistent / History) + layout metadata, drives resize
-//     (delete + recreate per desc, re-attaching any owned FBO that names the
-//     texture), and destroys them. Owned entries SURVIVE frame boundaries —
-//     never cleared by clear_adopted (the RegistryOwnershipParity ctest pin).
-//   * ADOPTED (the original incremental-migration path): wrap an
-//     externally-owned GL object under a name; re-adopting updates the id.
-// Lookups consult OWNED first, then adopted, so a family migrates to
-// ownership without any pass-side change.
-//
-// Descriptor fidelity: TextureDesc carries raw GL enums (as u32) for
-// format/filter/wrap/compare state. Migrated objects remain parameter-identical
-// to their direct-GL equivalents, while the RHI backing stays beneath these
-// typed handles. Load/store/layout fields document each resource contract.
-//
-// Strict descriptor/registry layer only: no automatic barriers and no
-// transient aliasing.
+// The registry owns storage and typed handles on the context thread. GL-only
+// descriptors, allocation accounting and per-frame aliases remain for the
+// unconverted passes. Only checked handles cross the RHI command boundary.
 
 namespace Luminumbra::Rendering {
 
@@ -94,6 +78,10 @@ struct FboDesc {
     const char* debug_label = nullptr;
 };
 
+namespace Rhi::Gl {
+class Resources;
+}
+
 class RenderResourceRegistry {
     struct ResourceNameHash {
         using is_transparent = void;
@@ -104,7 +92,37 @@ class RenderResourceRegistry {
     template<typename T>
     using ResourceMap = std::unordered_map<std::string, T, ResourceNameHash, std::equal_to<>>;
 
+    template<Rhi::ResourceKind K>
+    struct LegacyBinding : Rhi::Handle<K> {
+        u32 id;
+    };
+
+    template<Rhi::ResourceKind K>
+    LegacyBinding<K> legacy_binding(Rhi::Handle<K> handle) const {
+        const auto* slot = m_table->find(handle);
+        if (slot == nullptr)
+            slot = m_imports->find(handle);
+        return {handle, slot == nullptr ? 0u : slot->object};
+    }
+
 public:
+    RenderResourceRegistry();
+    ~RenderResourceRegistry();
+    RenderResourceRegistry(const RenderResourceRegistry&) = delete;
+    RenderResourceRegistry& operator=(const RenderResourceRegistry&) = delete;
+
+    [[nodiscard]] Rhi::LitScene lit_scene() const;
+    [[nodiscard]] Rhi::TextureHandle texture(std::string_view name) const;
+    [[nodiscard]] Rhi::TargetHandle fbo(std::string_view name) const;
+    [[nodiscard]] Rhi::DepthHandle renderbuffer(std::string_view name) const;
+    template<Rhi::ResourceKind K>
+    [[nodiscard]] bool valid(Rhi::Handle<K> handle) const;
+    template<Rhi::ResourceKind K>
+    [[nodiscard]] bool release(Rhi::Handle<K> handle);
+    // Call before relinquishing the context. Imports remain the caller's
+    // property. No token from the old context can address the next one.
+    void reset();
+
     enum class AllocationKind : u8 {
         Texture,
         Renderbuffer,
@@ -148,9 +166,37 @@ public:
     // Allocate a registry-OWNED texture / FBO from a full-fidelity descriptor.
     // Returns an invalid handle on GL failure or name collision with an
     // existing owned entry. Requires a current GL context.
-    TextureHandle create_texture(std::string_view name, const TextureDesc& desc);
-    RenderbufferHandle create_renderbuffer(std::string_view name, const RenderbufferDesc& desc);
-    FboHandle create_fbo(std::string_view name, const FboDesc& desc);
+    Rhi::TextureHandle create_texture(std::string_view name, const TextureDesc& desc);
+    Rhi::DepthHandle create_renderbuffer(std::string_view name, const RenderbufferDesc& desc);
+    Rhi::TargetHandle create_fbo(std::string_view name, const FboDesc& desc);
+    // Keep native bindings available while the GL callers move to Resources.
+    auto create_texture(const char* name, const TextureDesc& desc) {
+        return legacy_binding(create_texture(std::string_view(name), desc));
+    }
+    auto create_renderbuffer(const char* name, const RenderbufferDesc& desc) {
+        return legacy_binding(create_renderbuffer(std::string_view(name), desc));
+    }
+    auto create_fbo(const char* name, const FboDesc& desc) {
+        return legacy_binding(create_fbo(std::string_view(name), desc));
+    }
+    auto texture(const char* name) const {
+        return legacy_binding(texture(std::string_view(name)));
+    }
+    auto fbo(const char* name) const {
+        return legacy_binding(fbo(std::string_view(name)));
+    }
+    auto renderbuffer(const char* name) const {
+        return legacy_binding(renderbuffer(std::string_view(name)));
+    }
+    TextureHandle adopt_texture(std::string_view name, u32 object) {
+        m_imports->borrow<Rhi::ResourceKind::Texture>(name, object);
+        return Rendering::adopt_texture(object);
+    }
+    FboHandle adopt_fbo(std::string_view name, u32 object) {
+        m_imports->borrow<Rhi::ResourceKind::Target>(name, object);
+        return Rendering::adopt_fbo(object);
+    }
+
     // Delete + recreate the named owned texture's storage at the new size
     // (same desc otherwise) and re-attach every owned FBO that references it.
     // Contents are NOT preserved (matches the pre-registry resize behavior).
@@ -172,103 +218,40 @@ public:
         auto it = m_owned_textures.find(name);
         return it == m_owned_textures.end() ? nullptr : &it->second.desc;
     }
-    // Replay restores adoption metadata without duplicating or owning GL resources.
+    // Replay snapshots only borrowed slots. The backing objects stay with
+    // their external owners. Restoring must not allocate or revive stale IDs.
     struct AdoptedState {
-        ResourceMap<FboHandle> fbos;
-        ResourceMap<TextureHandle> textures;
+    private:
+        friend class RenderResourceRegistry;
+        std::shared_ptr<Rhi::ResourceTable> imports;
     };
-    AdoptedState adopted_state() const {
-        return {m_fbos, m_textures};
-    }
-    void restore_adopted_state(AdoptedState& state) noexcept {
-        m_fbos.swap(state.fbos);
-        m_textures.swap(state.textures);
-    }
-
-    // Adopt (wrap) an externally-owned GL framebuffer under `name`. Re-adopting
-    // the same name updates the wrapped id (the pilot re-adopts per frame).
-    FboHandle adopt_fbo(std::string_view name, u32 gl_id) {
-        FboHandle h = adopt_fbo_handle(gl_id);
-        if (auto it = m_fbos.find(name); it != m_fbos.end()) {
-            it->second = h;
-        } else {
-            m_fbos.emplace(std::string(name), h);
-        }
-        return h;
-    }
-
-    TextureHandle adopt_texture(std::string_view name, u32 gl_id) {
-        TextureHandle h = adopt_texture_handle(gl_id);
-        if (auto it = m_textures.find(name); it != m_textures.end()) {
-            it->second = h;
-        } else {
-            m_textures.emplace(std::string(name), h);
-        }
-        return h;
-    }
-
-    // Lookup; OWNED entries win, then adopted; invalid handle if unknown.
-    FboHandle fbo(std::string_view name) const {
-        auto owned = m_owned_fbos.find(name);
-        if (owned != m_owned_fbos.end()) {
-            return FboHandle{owned->second.gl_id, true};
-        }
-        auto it = m_fbos.find(name);
-        return it == m_fbos.end() ? FboHandle{} : it->second;
-    }
-    TextureHandle texture(std::string_view name) const {
-        auto owned = m_owned_textures.find(name);
-        if (owned != m_owned_textures.end()) {
-            return TextureHandle{owned->second.gl_id};
-        }
-        auto it = m_textures.find(name);
-        return it == m_textures.end() ? TextureHandle{} : it->second;
-    }
-    RenderbufferHandle renderbuffer(std::string_view name) const {
-        const auto owned = m_owned_renderbuffers.find(name);
-        return owned == m_owned_renderbuffers.end() ? RenderbufferHandle{}
-                                                    : RenderbufferHandle{owned->second.gl_id};
-    }
-
+    AdoptedState adopted_state() const;
+    void restore_adopted_state(AdoptedState& state) noexcept;
     bool has_fbo(std::string_view name) const {
-        return m_owned_fbos.count(name) != 0 || m_fbos.count(name) != 0;
+        return static_cast<bool>(fbo(name));
     }
-
-    // Drop per-frame ADOPTED entries only — owned entries persist across frame
-    // boundaries by contract (the RegistryOwnershipParity pin).
-    void clear_adopted() {
-        m_fbos.clear();
-        m_textures.clear();
-    }
+    void clear_adopted();
 
 private:
-    // An owned entry carries its direct-GL object
-    // object (gl_id) AND an optional layer-2 backend backing (rhi_backing). The
-    // backing is null unless a pass is driven through a Diligent device. A pass never
-    // sees either field -- only the layer-1 handle -- so it cannot tell GL from RHI.
+    friend class Rhi::Gl::Resources;
+    void destroy_owned(std::string_view name, std::optional<Rhi::ResourceKind> kind);
+    std::unique_ptr<Rhi::ResourceTable> m_table;
     struct OwnedTexture {
         u32 gl_id = 0;
         TextureDesc desc;
         std::size_t allocation_bytes = 0;
-        Rhi::RhiTexture rhi_backing{};
+        Rhi::TextureHandle handle;
     };
     struct OwnedFbo {
         u32 gl_id = 0;
         FboDesc desc;
+        Rhi::TargetHandle handle;
     };
     struct OwnedRenderbuffer {
         u32 gl_id = 0;
         RenderbufferDesc desc;
-        Rhi::RhiTexture rhi_backing{};
+        Rhi::DepthHandle handle;
     };
-
-    // Disambiguate from the free helpers in RenderResourceHandles.h.
-    static FboHandle adopt_fbo_handle(u32 gl_id) {
-        return FboHandle{gl_id, true};
-    }
-    static TextureHandle adopt_texture_handle(u32 gl_id) {
-        return TextureHandle{gl_id};
-    }
 
     bool attach_fbo(OwnedFbo& fbo_entry); // (re)binds attachments per desc
 
@@ -287,8 +270,7 @@ private:
     // recover from saturation without scanning buffers during frame diagnostics.
     std::size_t m_buffer_bytes_low = 0;
     std::size_t m_buffer_bytes_high = 0;
-    ResourceMap<FboHandle> m_fbos;
-    ResourceMap<TextureHandle> m_textures;
+    std::unique_ptr<Rhi::ResourceTable> m_imports;
     ResourceMap<OwnedTexture> m_owned_textures;
     ResourceMap<OwnedFbo> m_owned_fbos;
     ResourceMap<OwnedRenderbuffer> m_owned_renderbuffers;

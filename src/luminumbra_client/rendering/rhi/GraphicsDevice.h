@@ -2,6 +2,7 @@
 
 #include "../RenderResourceHandles.h"
 #include "RhiBackend.h"
+#include "gl/LegacyResources.h"
 
 #include <span>
 #include <string_view>
@@ -19,13 +20,9 @@ struct Capabilities {
 };
 
 // Slots are dense, in the order declared by the pipeline layout.
-enum class ViewDimension {
-    Image2D,
-    Volume3D
-};
 struct SampledTexture {
     std::string_view name;
-    TextureHandle texture;
+    Rendering::TextureHandle texture;
     ViewDimension dimension = ViewDimension::Image2D;
     bool allow_unbound = false;
 };

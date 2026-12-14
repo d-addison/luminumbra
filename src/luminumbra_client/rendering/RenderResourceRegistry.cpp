@@ -1,6 +1,6 @@
 #include "RenderResourceRegistry.h"
 
-#include "luminumbra/core/Types.h"
+#include "rhi/gl/ResourceTable.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -216,31 +216,20 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
                 return false;
     }
     RenderResourceRegistry replacement;
-    // Also clean partial allocations when an allocator throws.
-    class Cleanup {
-        RenderResourceRegistry& m_registry;
-
-    public:
-        explicit Cleanup(RenderResourceRegistry& registry)
-            : m_registry(registry) {}
-        ~Cleanup() {
-            m_registry.destroy_all_owned();
-        }
-    };
-    const Cleanup cleanup{replacement};
+    // The temporary registry retires partial allocations on every exit.
     for (const auto& e : extents) {
         const auto key = std::string(e.name);
         if (const auto it = m_owned_textures.find(key); it != m_owned_textures.end()) {
             auto desc = it->second.desc;
             desc.width = e.width;
             desc.height = e.height;
-            if (!replacement.create_texture(e.name, desc).id)
+            if (!replacement.create_texture(e.name, desc))
                 return false;
         } else {
             auto desc = m_owned_renderbuffers.at(key).desc;
             desc.width = e.width;
             desc.height = e.height;
-            if (!replacement.create_renderbuffer(e.name, desc).id)
+            if (!replacement.create_renderbuffer(e.name, desc))
                 return false;
         }
     }
@@ -252,18 +241,123 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
         if (!std::any_of(fbo.desc.attachments.begin(), fbo.desc.attachments.end(), contained))
             continue;
         if (!std::all_of(fbo.desc.attachments.begin(), fbo.desc.attachments.end(), contained) ||
-            !replacement.create_fbo(name, fbo.desc).id)
+            !replacement.create_fbo(name, fbo.desc))
             return false;
     }
     // No allocations or draws during publication. The replacement registry now
     // owns the retired objects and deletes FBOs before their attachments.
-    for (auto& [name, value] : replacement.m_owned_textures)
-        std::swap(value, m_owned_textures.at(name));
-    for (auto& [name, value] : replacement.m_owned_renderbuffers)
-        std::swap(value, m_owned_renderbuffers.at(name));
-    for (auto& [name, value] : replacement.m_owned_fbos)
-        std::swap(value, m_owned_fbos.at(name));
+    const auto publish = [&](auto& current, auto& pending) {
+        for (auto& [name, candidate] : pending) {
+            auto& live = current.at(name);
+            // Never transfer a handle between devices. Each table keeps its
+            // slot and publishes a fresh generation for the exchanged storage.
+            m_imports->retire_aliases(live.handle, live.gl_id);
+            std::swap(live, candidate);
+            std::swap(live.handle, candidate.handle);
+            m_table->replace(live.handle, live.gl_id);
+            replacement.m_table->replace(candidate.handle, candidate.gl_id);
+        }
+    };
+    publish(m_owned_textures, replacement.m_owned_textures);
+    publish(m_owned_renderbuffers, replacement.m_owned_renderbuffers);
+    publish(m_owned_fbos, replacement.m_owned_fbos);
     return true;
 }
+
+RenderResourceRegistry::RenderResourceRegistry()
+    : m_table(std::make_unique<Rhi::ResourceTable>())
+    , m_imports(std::make_unique<Rhi::ResourceTable>()) {}
+
+RenderResourceRegistry::~RenderResourceRegistry() {
+    destroy_all_owned();
+}
+
+void RenderResourceRegistry::reset() {
+    destroy_all_owned();
+    clear_adopted();
+    m_table->reset();
+    // Stable ledger subscriptions follow the external owners across restarts.
+    m_buffer_allocations.clear();
+    m_buffer_bytes_low = m_buffer_bytes_high = 0;
+}
+
+Rhi::TextureHandle RenderResourceRegistry::texture(std::string_view name) const {
+    const auto it = m_owned_textures.find(name);
+    return it == m_owned_textures.end() ? m_imports->imported<Rhi::ResourceKind::Texture>(name)
+                                        : it->second.handle;
+}
+
+Rhi::TargetHandle RenderResourceRegistry::fbo(std::string_view name) const {
+    const auto it = m_owned_fbos.find(name);
+    return it == m_owned_fbos.end() ? m_imports->imported<Rhi::ResourceKind::Target>(name)
+                                    : it->second.handle;
+}
+
+Rhi::DepthHandle RenderResourceRegistry::renderbuffer(std::string_view name) const {
+    const auto it = m_owned_renderbuffers.find(name);
+    return it == m_owned_renderbuffers.end() ? Rhi::DepthHandle{} : it->second.handle;
+}
+
+Rhi::LitScene RenderResourceRegistry::lit_scene() const {
+    return {fbo("lighting_fbo"),
+            texture("lighting_color"),
+            texture("lighting_opaque_color"),
+            renderbuffer("lighting_depth")};
+}
+
+RenderResourceRegistry::AdoptedState RenderResourceRegistry::adopted_state() const {
+    AdoptedState state;
+    state.imports = std::make_shared<Rhi::ResourceTable>(*m_imports);
+    return state;
+}
+
+void RenderResourceRegistry::restore_adopted_state(AdoptedState& state) noexcept {
+    if (state.imports)
+        m_imports->restore(*state.imports);
+}
+
+void RenderResourceRegistry::clear_adopted() {
+    m_imports->reset();
+}
+
+template<Rhi::ResourceKind K>
+bool RenderResourceRegistry::valid(Rhi::Handle<K> handle) const {
+    return m_table->find(handle) || m_imports->find(handle);
+}
+
+template<Rhi::ResourceKind K>
+bool RenderResourceRegistry::release(Rhi::Handle<K> handle) {
+    if (m_imports->find(handle)) {
+        m_imports->retire(handle);
+        return true;
+    }
+    if (!m_table->find(handle))
+        return false;
+    const auto release_owned = [&](const auto& entries) {
+        for (const auto& [key, entry] : entries) {
+            if (entry.handle == handle) {
+                destroy_owned(key, K);
+                return true;
+            }
+        }
+        return false;
+    };
+    if constexpr (K == Rhi::ResourceKind::Texture)
+        return release_owned(m_owned_textures);
+    if constexpr (K == Rhi::ResourceKind::Target)
+        return release_owned(m_owned_fbos);
+    if constexpr (K == Rhi::ResourceKind::DepthAttachment)
+        return release_owned(m_owned_renderbuffers);
+    return false;
+}
+
+template bool RenderResourceRegistry::valid(Rhi::TextureHandle) const;
+template bool RenderResourceRegistry::release(Rhi::TextureHandle);
+template bool RenderResourceRegistry::valid(Rhi::TargetHandle) const;
+template bool RenderResourceRegistry::release(Rhi::TargetHandle);
+template bool RenderResourceRegistry::valid(Rhi::DepthHandle) const;
+template bool RenderResourceRegistry::release(Rhi::DepthHandle);
+template bool RenderResourceRegistry::valid(Rhi::GeometryHandle) const;
+template bool RenderResourceRegistry::release(Rhi::GeometryHandle);
 
 } // namespace Luminumbra::Rendering
