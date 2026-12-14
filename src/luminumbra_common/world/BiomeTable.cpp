@@ -100,9 +100,9 @@ void WarnUnknownKeys(const nlohmann::json& object,
     }
 }
 
-// Parses a [min, max] climate-range array. An absent / malformed range keeps
-// the full-span default so an unspecified dimension matches everything.
-BiomeClimateRange ParseRange(const nlohmann::json& climate, const char* key) {
+// Only omitted dimensions default to full coverage.
+BiomeClimateRange
+ParseRange(const nlohmann::json& climate, const char* key, std::vector<std::string>& errors) {
     BiomeClimateRange range;
     if (!climate.is_object() || !climate.contains(key)) {
         return range;
@@ -111,8 +111,11 @@ BiomeClimateRange ParseRange(const nlohmann::json& climate, const char* key) {
     if (entry.is_array() && entry.size() == 2 && entry[0].is_number() && entry[1].is_number()) {
         range.min = entry[0].get<float>();
         range.max = entry[1].get<float>();
+        if (range.min >= -1.0f && range.max <= 1.0f && range.min < range.max)
+            return range;
     }
-    return range;
+    errors.push_back(std::string("climate.") + key + " requires an increasing pair in [-1,1]");
+    return {};
 }
 
 } // namespace
@@ -151,7 +154,7 @@ BiomeTable BiomeTable::LoadImpl(const std::filesystem::path& table_path,
     nlohmann::json data;
     try {
         data = nlohmann::json::parse(bytes);
-    } catch (const nlohmann::json::parse_error& e) {
+    } catch (const nlohmann::json::exception& e) {
         table.m_errors.push_back("failed to parse biome table JSON '" +
                                  Filesystem::GenericUtf8PathString(table_path) + "': " + e.what());
         return table;
@@ -193,11 +196,13 @@ BiomeTable BiomeTable::LoadImpl(const std::filesystem::path& table_path,
 
         const nlohmann::json climate =
             entry.contains("climate") ? entry["climate"] : nlohmann::json::object();
-        biome.continentalness = ParseRange(climate, "continentalness");
-        biome.erosion = ParseRange(climate, "erosion");
-        biome.peaks_valleys = ParseRange(climate, "peaks_valleys");
-        biome.temperature = ParseRange(climate, "temperature");
-        biome.humidity = ParseRange(climate, "humidity");
+        if (!climate.is_object())
+            table.m_errors.push_back("biome climate must be an object");
+        biome.continentalness = ParseRange(climate, "continentalness", table.m_errors);
+        biome.erosion = ParseRange(climate, "erosion", table.m_errors);
+        biome.peaks_valleys = ParseRange(climate, "peaks_valleys", table.m_errors);
+        biome.temperature = ParseRange(climate, "temperature", table.m_errors);
+        biome.humidity = ParseRange(climate, "humidity", table.m_errors);
         WarnUnknownKeys(climate,
                         "biomes[" + std::to_string(raw_id) + "].climate",
                         {"continentalness", "erosion", "peaks_valleys", "temperature", "humidity"},
@@ -241,8 +246,13 @@ BiomeTable BiomeTable::LoadImpl(const std::filesystem::path& table_path,
         // world_hash. The scatter labels stay opaque game content.
         if (entry.contains("vegetation") && entry["vegetation"].is_object()) {
             const nlohmann::json& veg = entry["vegetation"];
-            biome.vegetation.density =
-                std::clamp(veg.value("density", biome.vegetation.density), 0.0f, 1.0f);
+            if (veg.contains("density")) {
+                const auto& density = veg["density"];
+                if (!density.is_number() || !(density >= 0 && density <= 1))
+                    table.m_errors.push_back("vegetation.density requires a number in [0,1]");
+                else
+                    biome.vegetation.density = density.get<float>();
+            }
             if (veg.contains("scatter") && veg["scatter"].is_array()) {
                 for (const auto& s : veg["scatter"]) {
                     if (s.is_string()) {

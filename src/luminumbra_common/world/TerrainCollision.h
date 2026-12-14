@@ -7,6 +7,8 @@
 #include <span>
 
 namespace Luminumbra::World {
+inline constexpr float kPlayerMaxSlopeDegrees = 50.0f;
+
 // Requires a complete finite SDF lattice and in-range x/z. Visits at most
 // 2 * CHUNK_SIZE_Y endpoints (some inputs are shared by adjacent pairs).
 inline float

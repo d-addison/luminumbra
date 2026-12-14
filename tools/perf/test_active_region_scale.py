@@ -7,7 +7,6 @@ import argparse
 import contextlib
 import io
 import runpy
-import copy
 import json
 from pathlib import Path
 import subprocess
@@ -36,7 +35,11 @@ def seam_candidates(root, needles):
     command = ["git", "-C", str(root), "grep", "--untracked", "-l", "-F"]
     for needle in needles:
         command += ["-e", needle]
-    command += ["--", "src", "tools", "test"]
+    # Restrict before reading: report fixtures, assets and Python tooling cannot
+    # be C++ seam users. The fallback applies the same suffix filter.
+    command += ["--", *(f":(glob){top}/**/*{suffix}"
+                        for top in ("src", "tools", "test")
+                        for suffix in sorted(SOURCE_SUFFIXES))]
     try:
         listed = subprocess.run(command, capture_output=True, text=True, check=False)
     except OSError:
@@ -63,8 +66,8 @@ def sample(records=8, chunks=4):
                  ledger_records=records, ledger_encoded_bytes=1024, elapsed_ms=2.)
     return {"schema": "luminumbra.active_region_scale_samples.v1",
             "records_requested": records, "chunks_requested": chunks,
-            "scheduler": {phase: copy.deepcopy(ledger) for phase in scale.SCHEDULER},
-            "saves": {phase: copy.deepcopy(saved) for phase in scale.SAVES}}
+            "scheduler": {phase: ledger.copy() for phase in scale.SCHEDULER},
+            "saves": {phase: saved.copy() for phase in scale.SAVES}}
 
 
 def runs():

@@ -3,6 +3,7 @@
 #include "luminumbra_common/ai/LifespanSystem.h"
 #include "luminumbra_common/ai/ScentDepositSystem.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/fields/FieldPageState.h"
 #include "luminumbra_common/systems/FieldEmitterSystem.h"
 #include "luminumbra_common/systems/RegionElapsedTicks.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -331,7 +332,6 @@ TEST(CreatureSecondaryRegionGates, SessionForagingAndEmitterSourcesResumeWithThe
     session.SetAetherStateEnabled(true);
     ASSERT_TRUE(session.CreateTransientWorld("Secondary regions", "1337", "default"));
     session.SetReplicatedSimulationAnchors({});
-    session.PinActiveRegion({0, 0}, true);
     auto& registry = session.GetRegistry();
     const auto actor = Actor(registry, 513);
     registry.get<C::CreatureComponent>(actor).move_speed = 0;
@@ -341,6 +341,17 @@ TEST(CreatureSecondaryRegionGates, SessionForagingAndEmitterSourcesResumeWithThe
     ant.cell_z = session.ScentWorldToCellZ(session.GetMetadata().spawnPoint.z);
     ant.home_x = ant.cell_x;
     ant.home_z = ant.cell_z;
+    // The dry spawn and the emitter's receiving cell can have different owners.
+    // Keep both fields active while the creature and its plant stay frozen.
+    const auto scent_owner = W::FieldPageState::region_of_scent_cell(
+        {static_cast<std::int32_t>(session.ScentCellToWorldX(ant.cell_x)),
+         static_cast<std::int32_t>(session.ScentCellToWorldZ(ant.cell_z))});
+    const auto energy_owner = EnergyFieldState::OwnerOfCell(20, 0);
+    const W::RegionKey secondary{1, 0};
+    ASSERT_NE(scent_owner, secondary);
+    ASSERT_NE(energy_owner, secondary);
+    session.PinActiveRegion(energy_owner, true);
+    session.PinActiveRegion(scent_owner, true);
     const auto before = ForagerState(registry, actor);
     ASSERT_NE(session.GetScentField(), nullptr);
     session.GetScentField()->RestoreCell(0, ant.cell_x, ant.cell_z, 10);
@@ -350,13 +361,14 @@ TEST(CreatureSecondaryRegionGates, SessionForagingAndEmitterSourcesResumeWithThe
     registry.emplace<C::MortalComponent>(plant).lifespan_ticks = 10000u;
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
     ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
+    EXPECT_TRUE(session.ScentCellDue(ant.cell_x, ant.cell_z));
     EXPECT_EQ(ForagerState(registry, actor), before);
     EXPECT_EQ(registry.get<C::MortalComponent>(plant).age_ticks, 0u);
     EXPECT_GT(session.GetScentField()->Sample(0, ant.cell_x, ant.cell_z), 0);
     EXPECT_LT(session.GetScentField()->Sample(0, ant.cell_x, ant.cell_z), 10);
     ASSERT_NE(session.GetEnergyFieldState(), nullptr);
     EXPECT_EQ(session.GetEnergyFieldState()->at_cell(20, 0), 0u);
-    session.PinActiveRegion({1, 0}, true);
+    session.PinActiveRegion(secondary, true);
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
     ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
     EXPECT_NE(ForagerState(registry, actor), before);

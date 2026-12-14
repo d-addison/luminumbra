@@ -57,8 +57,13 @@ def custody(root, cell, snapshots):
                 receipt_sha256=budget.digest(snapshots['receipt']))
 
 
-def inspect_cell(root, matrix, cell, world, reasons, traversal=None):
-    result = dict(cell, fixture_sha256=budget.fixture_identity(world), state='incomplete',
+def run_kind(calibration):
+    return 'calibration' if calibration else 'production'
+
+
+def inspect_cell(root, matrix, cell, world, reasons, traversal=None, *, calibration=False):
+    result = dict(cell, run_kind=run_kind(calibration),
+                  fixture_sha256=budget.fixture_identity(world), state='incomplete',
                   reasons=list(reasons), capture_sha256=None, sources={})
     snapshots = {}
     for key in ('capture', 'retained', 'receipt'):
@@ -81,13 +86,11 @@ def inspect_cell(root, matrix, cell, world, reasons, traversal=None):
         return result
     try:
         result['process'] = custody(root, cell, snapshots)
-        data = budget.decode(snapshots['capture'])
-        if not isinstance(data, dict):
-            raise ValueError('capture must be an object')
+        data = checked_capture(root, matrix, cell, world, snapshots, calibration=calibration)
         # Missing dependency pins cannot bind a measurement, even with a valid receipt.
         if reasons:
             return result
-        result.update(budget.evaluate(data, matrix, cell, world, traversal))
+        result.update(budget.evaluate(data, matrix, cell, world, traversal, calibration=calibration))
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as error:
         result.update(state='invalid')
         result['reasons'].append(str(error))
@@ -100,7 +103,7 @@ def admit_cell(cell, matrix):
         if cell['workload'] == 'traversal' else matrix['measured_frames'])
 
 
-def command(cell, world, matrix, client, capture, script):
+def command(cell, world, matrix, client, capture, script, *, calibration=False):
     admit_cell(cell, matrix)
     argv = [str(client), '--no-audio', '--no-menu-backdrop', matrix_lib.HIDDEN_WINDOW_FLAG,
             '--render-benchmark', str(capture), '--render-benchmark-schema',
@@ -115,7 +118,40 @@ def command(cell, world, matrix, client, capture, script):
         argv += ['--render-benchmark-frames', str(matrix['measured_frames']),
                  '--cam-pos', ','.join(repr(pose[key]) for key in ('x', 'y', 'z')),
                  '--cam-yaw', repr(pose['yaw']), '--cam-pitch', repr(pose['pitch'])]
+    if calibration:
+        argv.append(budget.DIAGNOSTICS_FLAG)
     return argv
+
+
+def capture_request(root, matrix, cell, world, client, runtime_root, *, calibration):
+    """Reconstruct the same command and declaration for launch, inspection and acceptance."""
+    work = root / 'work' / cell['id']
+    systems = Path(runtime_root) / 'data/common/systems.json'
+    declaration = work / 'render-overrides.json'
+    argv = command(cell, world, matrix, client, paths(root, cell)['capture'],
+                   work / 'workload.traversal', calibration=calibration)
+    argv += qualification.runtime_options(systems, runtime_root, work / 'storage')
+    argv += ['--declare-render-overrides', str(declaration)]
+    overrides = {'cli:--systems-config': str(systems)}
+    if calibration:
+        overrides[budget.DIAGNOSTICS_OVERRIDE] = 'true'
+    return argv, declaration, overrides
+
+
+def checked_capture(root, matrix, cell, world, snapshots, *, calibration):
+    receipt = budget.decode(snapshots['receipt'])
+    expected, _, overrides = capture_request(root, matrix, cell, world, receipt['client_path'],
+                                              receipt['runtime_root'], calibration=calibration)
+    if (receipt['command'] != expected or
+            receipt['systems_config']['path'] != overrides['cli:--systems-config'] or
+            receipt['save_root'] != str(root / 'work' / cell['id'] / 'storage')):
+        raise ValueError('unapproved far budget capture command or override')
+    data = budget.decode(snapshots['capture'])
+    if not isinstance(data, dict):
+        raise ValueError('far budget capture must be an object')
+    if data.get('debug_overrides') != {'active': overrides, 'declared': overrides}:
+        raise ValueError('unapproved far budget capture overrides')
+    return data
 
 
 def snapshot_script(work, world, source_root=budget.ROOT):
@@ -128,22 +164,20 @@ def snapshot_script(work, world, source_root=budget.ROOT):
     return script
 
 
-def launch_cell(out, matrix, cell, world, *, client, runtime_root, build_manifest, timeout):
+def launch_cell(out, matrix, cell, world, *, client, runtime_root, build_manifest, timeout,
+                calibration=False):
     admit_cell(cell, matrix)
     selected = paths(out, cell)
     work = out / 'work' / cell['id']
     work.mkdir(parents=True)
     save_root = work / 'storage'
     save_root.mkdir()
-    script = None
     if cell['workload'] == 'traversal':
-        script = snapshot_script(work, world)
-    argv = command(cell, world, matrix, client, selected['capture'], script)
+        snapshot_script(work, world)
+    argv, declaration, overrides = capture_request(out, matrix, cell, world, client, runtime_root,
+                                                    calibration=calibration)
     systems = runtime_root / 'data/common/systems.json'
-    argv += qualification.runtime_options(systems, runtime_root, save_root)
-    declaration = work / 'render-overrides.json'
-    process.atomic_write(declaration, budget.canonical({'cli:--systems-config': str(systems)}))
-    argv += ['--declare-render-overrides', str(declaration)]
+    process.atomic_write(declaration, budget.canonical(overrides))
     environment = qualification.isolated_environment(work)
     qualification.reset_settings(work)
     if str(client).endswith('.py'):
@@ -165,15 +199,20 @@ def launch_cell(out, matrix, cell, world, *, client, runtime_root, build_manifes
     return errors
 
 
-def build_index(matrix, results):
+def build_index(matrix, results, *, calibration=False):
     expected = [cell['id'] for cell in budget.cells(matrix)]
     if [cell['id'] for cell in results] != expected:
         raise ValueError('evidence index requires every world/profile/display/workload cell')
+    kind = run_kind(calibration)
+    if any(cell.get('run_kind') != kind for cell in results):
+        raise ValueError('cannot mix calibration and production evidence')
     complete = all(cell['state'] == 'complete' for cell in results)
     state = 'fail' if any(cell['state'] == 'fail' for cell in results) else (
         'complete' if complete else 'incomplete')
     return dict(schema=budget.INDEX_SCHEMA, matrix_sha256=budget.digest(budget.canonical(matrix)),
-                scope='measurement only; no acceptance receipt', state=state,
+                run_kind=kind, state=state,
+                scope=('Diagnostic calibration only. A separate production run is required.'
+                       if calibration else 'Production measurements only. No acceptance receipt.'),
                 group_count=16, cells=results,
                 candidate_caps=dict(status='awaiting measured proposal and owner approval',
                     tiers=[dict(tier=tier, resident_bytes=None, builds=None, uploads=None, upload_bytes=None)
@@ -186,6 +225,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--matrix', type=Path, default=budget.DEFAULT_MATRIX)
     parser.add_argument('--out-dir', type=Path, required=True, help='New directory outside the source tree')
+    parser.add_argument('--calibration', action='store_true',
+                        help='Capture or inspect diagnostic session authority. Omit for production.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--evidence-root', type=Path, help='Inspect an existing runner directory without launching')
     mode.add_argument('--client', type=Path, help='Capture ready cells using the existing process-custody runner')
@@ -231,18 +272,21 @@ def main(argv=None):
             script = None
             if client is not None and not reasons:
                 reasons.extend(launch_cell(out, matrix, cell, world, client=client, runtime_root=runtime,
-                                           build_manifest=build, timeout=args.timeout_seconds))
+                                           build_manifest=build, timeout=args.timeout_seconds,
+                                           calibration=args.calibration))
                 script = out / 'work' / cell['id'] / 'workload.traversal' if cell['workload'] == 'traversal' else None
             elif not reasons and cell['workload'] == 'traversal' and world['script'] is not None:
                 work = out / 'work' / cell['id']
                 work.mkdir(parents=True)
                 script = snapshot_script(work, world)
-            results.append(inspect_cell(evidence, matrix, cell, world, reasons, script))
-        index = build_index(matrix, results)
+            results.append(inspect_cell(evidence, matrix, cell, world, reasons, script,
+                                        calibration=args.calibration))
+        index = build_index(matrix, results, calibration=args.calibration)
         index.update(matrix=matrix, evidence_root=str(evidence))
         process.atomic_write(out / 'review.md', budget.review(index))
         process.atomic_write(out / 'index.json', budget.canonical(index))
-        print(json.dumps(dict(state=index['state'], groups=index['group_count'], cells=len(results))))
+        print(json.dumps(dict(run_kind=index['run_kind'], state=index['state'],
+                              groups=index['group_count'], cells=len(results))))
         return 0 if index['state'] == 'complete' else 3
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as error:
         print('run_far_budget: ' + str(error), file=sys.stderr)

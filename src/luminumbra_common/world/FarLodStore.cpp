@@ -198,6 +198,13 @@ float DequantizeFarLodHeight(u16 height_q) {
 u64 ComputeTerrainParamsHash(const Systems::TerrainGenParams& params, int seed) {
     u64 hash = kFnvOffsetBasis;
     FnvMixValue(hash, seed);
+    if (params.surface_sampling_revision >= Systems::kClimateTerrainRevision) {
+        FnvMixValue(hash, params.surface_sampling_revision);
+        if (params.biomes_enabled) {
+            FnvMixValue(hash, params.temperature_frequency);
+            FnvMixValue(hash, params.humidity_frequency);
+        }
+    }
     FnvMixValue(hash, params.base_frequency);
     FnvMixValue(hash, params.base_amplitude);
     FnvMixValue(hash, params.octaves);
