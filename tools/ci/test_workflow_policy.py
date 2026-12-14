@@ -1818,19 +1818,15 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         install_jobs = []
         for job_id, job in jobs(self.workflows["performance.yml"]).items():
             for step in steps(job):
-                script = value(step, "run", 8) or ""
-                if re.search(r"\bapt-get(?: -o \S+)* install\b", script) is None:
+                if not (value(step, "list", 10) or "").startswith("apt/"):
                     continue
                 install_jobs.append(job_id)
                 with self.subTest(job=job_id):
                     self.assertEqual(value(step, "timeout-minutes", 8), "25")
                     self.assertIsNone(value(step, "continue-on-error", 8))
-                    self.assertEqual(script.count("apt-get"), 2)
-                    self.assertEqual(script.splitlines()[:2], [
-                        "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
-                        "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update",
-                        "sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \\",
-                    ])
+                    self.assertTrue(value(step, "uses", 8).endswith("/tools/ci/packages"))
+                    self.assertEqual(value(step, "list", 10),
+                                     "apt/build.txt" if job_id == "preview-frame" else "apt/server.txt")
         self.assertCountEqual(install_jobs, [
             "preview-frame", "server-smoke-comparison", "qualification-capture",
         ])
@@ -2246,7 +2242,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         for name, digest in expected.items():
             self.assertEqual(hashlib.sha256(actual[name].encode()).hexdigest(), digest, name)
         builder = jobs((ROOT / ".github/workflows/linux-gcc-qualification-build.yml").read_text(encoding="utf-8"))["build"]
-        self.assertEqual(hashlib.sha256(builder.encode()).hexdigest(), "7c7efd1f46e47f4538c2665d3259f471318448df50da492c89726b48b28e6b3e")
+        self.assertEqual(hashlib.sha256(builder.encode()).hexdigest(), "0d98a7a846f8d2cca63f79d7389349889cea7d28f5a73d15201d6752c00bc35d")
 
     def test_relocated_windows_job_definitions_are_pinned(self):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
@@ -5372,7 +5368,15 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
             self.assertEqual(dict(re.findall(r"      ([\w-]+): (\w+)", permissions)), expected_permissions[name])
             for step in steps(job):
                 action = value(step, "uses", 8)
-                if action:
+                if action == "./tools/ci/packages":
+                    # Local action is part of the same SHA-bound trusted scripts checkout.
+                    self.assertEqual(name, "verify")
+                    self.assertLess(job.index("ref: ${{ github.sha }}"), job.index(step))
+                    self.assertEqual(value(step, "list", 10), "pip/requirements-sbom.txt")
+                    nested = (ROOT / "tools/ci/packages/action.yml").read_text(encoding="utf-8")
+                    for remote in re.findall(r"^ +(?:- )?uses: (.*)$", nested, re.M):
+                        self.assertRegex(remote, r"^actions/cache/(restore|save)@[0-9a-f]{40} # v[0-9.]+$")
+                elif action:
                     self.assertRegex(action, r"^[\w/-]+@[0-9a-f]{40} # v[0-9.]+$")
                     if action.startswith("actions/checkout@"):
                         self.assertIn("persist-credentials: false", step)
@@ -5947,7 +5951,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
             target = line.split("uses:", 1)[1].strip()
             if target.startswith("./"):
                 self.assertIn(target, {"./.github/workflows/windows-build.yml",
-                                       "./.github/workflows/native-smoke.yml"})
+                                       "./.github/workflows/native-smoke.yml", "./tools/ci/sources"})
             else:
                 match = re.fullmatch(r"([^@]+)@([0-9a-f]{40}) # v[0-9.]+", target)
                 self.assertIsNotNone(match, line)
@@ -5959,6 +5963,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
 
     def test_capture_build_identity_flags_and_gpu(self):
         capture = self.jobs["capture"]
+        self.assertLess(capture.index("ref: ${{ needs.plan.outputs.commit }}"), capture.index("uses: ./tools/ci/sources"))
         for fragment in ("ref: ${{ needs.plan.outputs.commit }}", "clean: true", "persist-credentials: false",
                          "Enter-VsDevShell", "cmake --preset release", "--lane native", "git rev-parse HEAD",
                          "--target luminumbra_client_app", "--parallel 4", "--hidden-window", "--no-audio"):

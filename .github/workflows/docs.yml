@@ -44,9 +44,9 @@ jobs:
         run: python3 -I -B tools/ci/check_client_hidden_window.py
 
       - name: Install documentation tooling
-        run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends doxygen graphviz
+        uses: ./tools/ci/packages
+        with:
+          list: apt/docs.txt
 
       - name: Build API documentation
         shell: bash

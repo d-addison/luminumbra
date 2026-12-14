@@ -213,13 +213,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install measurement dependencies
         timeout-minutes: 25
-        run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config python3-numpy python3-pil wayland-protocols \
-            xauth xorg-dev xvfb
+        uses: ./tools/ci/packages
+        with:
+          list: apt/build.txt
       - name: Restore compiler cache
         id: compiler-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -229,10 +225,14 @@ jobs:
           restore-keys: |
             perf-linux-x64-gcc-ccache-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
             perf-linux-x64-gcc-ccache-
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Prepare fresh RmlUi build root
         run: python3 -I -B tools/ci/rmlui_source.py init --root build/perf
       - name: Configure
-        run: cmake --preset perf "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: cmake --preset perf "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -C scratch/offline-init.cmake
       - name: Build measurement target
         run: cmake --build --preset perf --target worldgen_preview_test luminumbra_client_app --parallel 4
       - name: Test native render runner
@@ -340,12 +340,9 @@ jobs:
           path: base
       - name: Install build dependencies
         timeout-minutes: 25
-        run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config python3-numpy python3-pil wayland-protocols xorg-dev
+        uses: ./head/tools/ci/packages
+        with:
+          list: apt/server.txt
       - name: Restore compiler cache
         id: compiler-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -357,12 +354,20 @@ jobs:
         run: |
           python3 head/tools/perf/prepare_server_comparison.py --base base --head head \
             --receipt build/server-comparison-fixture.json
+      - name: Stage pinned base dependencies
+        uses: ./head/tools/ci/sources
+        with:
+          checkout: base/
+      - name: Stage pinned head dependencies
+        uses: ./head/tools/ci/sources
+        with:
+          checkout: head/
       - name: Configure identical builds
         run: |
           if [[ -f base/tools/ci/rmlui_source.py ]]; then
             python3 -I -B base/tools/ci/rmlui_source.py init --root build/base
           fi
-          cmake -S base -B build/base "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja \
+          cmake -S base -B build/base "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -C base/scratch/offline-init.cmake \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fno-omit-frame-pointer" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -374,7 +379,7 @@ jobs:
             -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_PROJECT_INCLUDE="$GITHUB_WORKSPACE/head/cmake/performance_manifest.cmake"
           python3 -I -B head/tools/ci/rmlui_source.py init --root build/head
-          cmake -S head -B build/head "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja \
+          cmake -S head -B build/head "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -C head/scratch/offline-init.cmake \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fno-omit-frame-pointer" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -727,12 +732,9 @@ jobs:
         run: python3 tools/ci/qualification_capture.py preflight --lane server-capture --expected-sha "$QUALIFICATION_EXPECTED_SHA"
       - name: Install candidate build dependencies
         timeout-minutes: 25
-        run: |
-          sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
-            build-essential ccache cmake extra-cmake-modules libfreetype6-dev \
-            libgl1-mesa-dev libglu1-mesa-dev libwayland-dev libxkbcommon-dev \
-            ninja-build pkg-config python3-numpy python3-pil wayland-protocols xorg-dev
+        uses: ./tools/ci/packages
+        with:
+          list: apt/server.txt
       - name: Disable compiler cache for qualification captures
         if: github.event_name == 'workflow_dispatch' && inputs.qualification_capture
         run: echo "CCACHE_DISABLE=1" >> "$GITHUB_ENV"
@@ -744,11 +746,15 @@ jobs:
           path: ~/.cache/ccache
           key: qualification-server-linux-x64-gcc-${{ github.sha }}
           restore-keys: qualification-server-linux-x64-gcc-
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
       - name: Configure candidate
         id: configure
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/qualification-build
-          cmake -S . -B build/qualification-build "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja \
+          cmake -S . -B build/qualification-build "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -C scratch/offline-init.cmake \
             -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fno-omit-frame-pointer" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
