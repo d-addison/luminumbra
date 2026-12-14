@@ -1,9 +1,9 @@
 {
   "name": "Temperate Forest",
-  "schema_rev": 8,
+  "schema_rev": 9,
   "generation_params": {
     "terrain": {
-      "surface_sampling_revision": 2,
+      "surface_sampling_revision": 3,
       "base_frequency": 0.008,
       "base_amplitude": 30.0,
       "octaves": 6,
@@ -22,6 +22,7 @@
         "peaks_spline": [[-1.0, 0.0], [0.3, 0.05], [0.7, 0.4], [1.0, 1.0]]
       },
       "island_mask_enabled": true,
+      "island_mask_frequency": 0.006,
       "hydro": {
         "enabled": true,
         "iterations": 4,
@@ -38,6 +39,7 @@
       "caves_enabled": true,
       "cave_frequency": 0.025,
       "rivers_enabled": true,
+      "river_frequency": 0.0008,
       "river_depth": 4.0,
       "river_max_carve": 8.0,
       "lakes_enabled": true,
@@ -46,7 +48,8 @@
       "surface_breaks_enabled": true
     },
     "biomes": {
-      "table": "common/biomes.json",
+      "table": "common/atlas_biomes.json",
+      "humidity_frequency": 0.004,
       "relief_enabled": true
     }
   }

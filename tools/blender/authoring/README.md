@@ -92,6 +92,28 @@ fixture project containing `asset.json` copied from a generated
 a job by one phase; Open Preview displays metadata. File changes and extension
 unload stop the worker. Blender data access stays on the main thread.
 
+## Headless scripting traps
+
+These were found while authoring and rendering scenes headless on Blender 5.1.2. Recheck any that matter on the qualified 5.2.4 profile.
+
+1. In background mode, `bpy.ops.object.select_all` is cancelled, and `view_layer.objects` can contain `None`. Call `view_layer.update()`, then select with `obj.select_set()`.
+2. A name used only on a rare path raises `NameError` only when that path runs. `tools/ci/test_undefined_names.py` rejects tracked Python that uses a global it never binds.
+3. Judge UV collapse by the area share of degenerate triangles (at most 1%), and skip zero-area triangles. Never raise for a single triangle.
+4. Importing a skinned glTF model adds a loose icosphere, which is the bone display shape. Exclude bone custom shapes, and meshes that are neither parented nor skinned.
+5. Never write absolute asset paths. Resolve them relative to the output directory, or ship the assets alongside the output.
+6. The compositor Glare node no longer has `glare_type`. Set `glare.inputs["Type"].default_value = "Fog Glow"` instead.
+7. For multilayer EXR, set `media_type = "MULTI_LAYER_IMAGE"` before `file_format`. Set `media_type = "IMAGE"` before switching back to PNG.
+8. Multilayer EXR output is multipart, with one part per pass, and the ambient occlusion pass is named `Ambient Occlusion`. Readers must walk every part.
+9. Freestyle over dense scatter exhausted 62 GB of memory.
+   - Put the subjects on a separate ink view layer, and Alpha Over its Freestyle pass.
+   - Move objects out of the master collection into a child collection first.
+10. Night HDRIs are usually floodlit photographs.
+    - Use them for lighting only.
+    - Camera and glossy rays get a procedural dark gradient with stars, selected through Light Path.
+    - Check the visible sky by eye.
+
+Acceptance checks for animated mechanisms must report every deviation, not just the first one.
+
 ## Mock contract boundaries
 
 The four schema IDs are draft experiment identifiers. Required unknown schemas,

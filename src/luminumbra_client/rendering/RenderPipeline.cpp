@@ -1470,6 +1470,7 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     ctx.time_seconds = m_wall_clock_time;
     ctx.sun = m_sun;
     ctx.moon_direction = m_moonDirection;
+    ctx.moon_illumination = m_moonIllumination;
     ctx.sky_day_factor = m_skyDayFactor;
     ctx.sky_lut_ready = m_sky_lut.ready();
     ctx.cloud_state = m_cloud_state;

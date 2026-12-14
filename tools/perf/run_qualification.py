@@ -83,7 +83,7 @@ CANONICAL_SURFACE_SCRIPT = 'tools/perf/fixtures/surface-flight.traversal'
 # AC8 commits their scripts and binds them here.
 BOUND_TRAVERSAL_SCRIPTS = {'surface-flight': CANONICAL_SURFACE_SCRIPT}
 BOUND_TRAVERSAL_SHA256 = {
-    'surface-flight': '99d5ec201f0ac19118b05d6b5cebef9c7db9943aeaa3ca299339b85131393868',
+    'surface-flight': 'ea0606eecc7905b863edee2cc6e24b42ac6ad06cd40085c209c9d27ac3bfb7af',
 }
 TRAVERSAL_MAX_BYTES = 64 * 1024  # Traversal manifests are bounded to 64 KiB.
 
