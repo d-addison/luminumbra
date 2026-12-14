@@ -55,6 +55,7 @@
 #include "luminumbra_client/rendering/passes/TaauPass.h"
 #include "luminumbra_client/rendering/passes/WaterPass.h"
 #include "luminumbra_client/rendering/passes/WaterfallPass.h"
+#include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/Environment.h"
@@ -13727,14 +13728,15 @@ TEST(RenderSmokeTest, VolumeTextureLedgerCountsDepthMipsAndRejectsInvalidExtents
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc), 512u);
     EXPECT_EQ(RenderResourceRegistry::texture_allocation_bytes(desc, 32), 584u);
     const auto texture = resources.create_texture("volume", desc);
-    ASSERT_NE(texture.id, 0u);
+    ASSERT_TRUE(texture);
     EXPECT_EQ(LedgerBytes(resources.allocation_ledger(), "volume"),
-              GlTextureAllocationBytes(texture.id));
+              GlTextureAllocationBytes(Rhi::Gl::Resources::name(resources, texture)));
     GLint wrapping = 0;
-    glGetTextureParameteriv(texture.id, GL_TEXTURE_WRAP_R, &wrapping);
+    glGetTextureParameteriv(
+        Rhi::Gl::Resources::name(resources, texture), GL_TEXTURE_WRAP_R, &wrapping);
     EXPECT_EQ(wrapping, GL_CLAMP_TO_EDGE);
     const auto invalid = [&](const TextureDesc& rejected) {
-        EXPECT_EQ(resources.create_texture("invalid_volume", rejected).id, 0u);
+        EXPECT_FALSE(resources.create_texture("invalid_volume", rejected));
         EXPECT_EQ(resources.allocation_ledger().size(), 1u);
     };
     desc.layers = 2;
@@ -13759,8 +13761,8 @@ TEST(RenderSmokeTest, VolumeTextureLedgerCountsDepthMipsAndRejectsInvalidExtents
     // Depth-one volumes still have a 3D target and a single slice.
     desc.width = desc.height = desc.depth = 1;
     const auto single = resources.create_texture("single_slice", desc);
-    ASSERT_NE(single.id, 0u);
-    EXPECT_EQ(GlTextureAllocationBytes(single.id), 8u);
+    ASSERT_TRUE(single);
+    EXPECT_EQ(GlTextureAllocationBytes(Rhi::Gl::Resources::name(resources, single)), 8u);
     resources.destroy_all_owned();
     EXPECT_TRUE(resources.allocation_ledger().empty());
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -13837,10 +13839,10 @@ TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales
     desc.format = GL_RGBA;
     desc.type = GL_UNSIGNED_BYTE;
     for (const auto* name : {"actual", "reference"}) {
-        ASSERT_NE(targets.create_texture(name, desc).id, 0u);
+        ASSERT_TRUE(targets.create_texture(name, desc));
         FboDesc fbo;
         fbo.attachments = {{GL_COLOR_ATTACHMENT0, name}};
-        ASSERT_NE(targets.create_fbo(name, fbo).id, 0u);
+        ASSERT_TRUE(targets.create_fbo(name, fbo));
     }
     GLuint lut = 0;
     for (const auto& entry : pipeline.allocation_ledger())
@@ -13875,7 +13877,7 @@ TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales
     Camera camera({0, 32, 0});
     const auto read = [&](const char* name) {
         std::array<std::uint8_t, 32 * 24 * 4> pixels{};
-        glGetTextureImage(targets.texture(name).id,
+        glGetTextureImage(Rhi::Gl::Resources::texture_name(targets, name),
                           0,
                           GL_RGBA,
                           GL_UNSIGNED_BYTE,
@@ -13884,13 +13886,14 @@ TEST(RenderSmokeTest, PostLutDefaultBlitIdentityAndChannelSwapAtBothRenderScales
         return pixels;
     };
     const auto compare = [&](bool enabled, bool channel_swap) {
-        pipeline.set_offscreen_target(targets.fbo("actual").id, 32, 24);
+        pipeline.set_offscreen_target(Rhi::Gl::Resources::target_name(targets, "actual"), 32, 24);
         pipeline.render_frame(registry, world, camera, 0.0f);
         const auto actual = read("actual");
         // Independent oracle: exactly the previous clear + GL_LINEAR blit,
         // reading this same frame's lit scene after the production post stage.
         glBindFramebuffer(GL_READ_FRAMEBUFFER, pipeline.lighting_fbo().fbo_id);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targets.fbo("reference").id);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
+                          Rhi::Gl::Resources::target_name(targets, "reference"));
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glBlitFramebuffer(0,
@@ -13965,38 +13968,40 @@ TEST(RenderSmokeTest, AllocationLedgerOwnedTargetsReconcileResizeFailureAndPixel
     desc.type = GL_FLOAT;
     desc.lifetime = ResourceLifetime::History;
     const auto texture = resources.create_texture("history", desc);
-    ASSERT_NE(texture.id, 0u);
+    ASSERT_TRUE(texture);
     RenderbufferDesc depth;
     depth.width = desc.width;
     depth.height = desc.height;
     depth.internal_format = GL_DEPTH_COMPONENT32F;
     const auto renderbuffer = resources.create_renderbuffer("depth", depth);
-    ASSERT_NE(renderbuffer.id, 0u);
+    ASSERT_TRUE(renderbuffer);
     FboDesc fbo;
     fbo.attachments = {{GL_COLOR_ATTACHMENT0, "history"}, {GL_DEPTH_ATTACHMENT, "depth"}};
     const auto target = resources.create_fbo("target", fbo);
-    ASSERT_NE(target.id, 0u);
+    ASSERT_TRUE(target);
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
-    resources.adopt_texture("alias", texture.id);
-    resources.adopt_texture("another_alias", texture.id);
+    Rhi::Gl::Resources::import_texture(
+        resources, "alias", Rhi::Gl::Resources::name(resources, texture));
+    Rhi::Gl::Resources::import_texture(
+        resources, "another_alias", Rhi::Gl::Resources::name(resources, texture));
     resources.clear_adopted();
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
     EXPECT_EQ(resources.allocation_ledger().size(), 2u);
     EXPECT_EQ(LedgerBytes(resources.allocation_ledger(), "history"),
-              GlTextureAllocationBytes(texture.id));
+              GlTextureAllocationBytes(Rhi::Gl::Resources::name(resources, texture)));
 
     const std::array invalid{RenderResourceRegistry::TargetExtent{"history", 0, 6}};
     EXPECT_FALSE(resources.replace_targets(invalid));
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
-    EXPECT_EQ(resources.create_texture("history", desc).id, 0u);
+    EXPECT_FALSE(resources.create_texture("history", desc));
     desc.width = 0;
-    EXPECT_EQ(resources.create_texture("invalid", desc).id, 0u);
+    EXPECT_FALSE(resources.create_texture("invalid", desc));
     desc.width = 8;
     desc.internal_format = std::numeric_limits<Luminumbra::u32>::max();
     glDisable(GL_DEBUG_OUTPUT); // This invalid format deliberately provokes a driver error.
     const auto failed_texture = resources.create_texture("failed", desc);
     glEnable(GL_DEBUG_OUTPUT);
-    EXPECT_EQ(failed_texture.id, 0u);
+    EXPECT_FALSE(failed_texture);
     EXPECT_EQ(resources.allocated_bytes(), 8u * 6u * 12u);
     glDisable(GL_DEBUG_OUTPUT); // This invalid extent deliberately provokes a driver error.
     const bool resized =
@@ -14010,11 +14015,11 @@ TEST(RenderSmokeTest, AllocationLedgerOwnedTargetsReconcileResizeFailureAndPixel
     ASSERT_TRUE(resources.replace_targets(replacement));
     EXPECT_EQ(resources.allocated_bytes(), 12u * 9u * 12u);
     ASSERT_TRUE(resources.resize_texture("history", 12, 9));
-    glBindFramebuffer(GL_FRAMEBUFFER, resources.fbo("target").id);
+    glBindFramebuffer(GL_FRAMEBUFFER, Rhi::Gl::Resources::target_name(resources, "target"));
     glClearColor(0.125f, 0.25f, 0.5f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     std::array<std::uint16_t, 12 * 9 * 4> before{}, after{};
-    glGetTextureImage(resources.texture("history").id,
+    glGetTextureImage(Rhi::Gl::Resources::texture_name(resources, "history"),
                       0,
                       GL_RGBA,
                       GL_HALF_FLOAT,
@@ -14024,7 +14029,7 @@ TEST(RenderSmokeTest, AllocationLedgerOwnedTargetsReconcileResizeFailureAndPixel
         EXPECT_EQ(resources.allocated_bytes(), 12u * 9u * 12u);
         EXPECT_EQ(resources.allocation_ledger().size(), 2u);
     }
-    glGetTextureImage(resources.texture("history").id,
+    glGetTextureImage(Rhi::Gl::Resources::texture_name(resources, "history"),
                       0,
                       GL_RGBA,
                       GL_HALF_FLOAT,
@@ -17854,15 +17859,18 @@ TEST(RenderSmokeTest, RenderResourceRegistryLabelsOwnedResources) {
     texture_desc.type = GL_UNSIGNED_BYTE;
     const auto texture = registry.create_texture("label_color", texture_desc);
     ASSERT_TRUE(texture);
-    EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, texture.id), "resource.label_color");
+    EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, Rhi::Gl::Resources::name(registry, texture)),
+              "resource.label_color");
     texture_desc.debug_label = "label.explicit_texture";
     const auto explicit_texture = registry.create_texture("label_explicit", texture_desc);
     ASSERT_TRUE(explicit_texture);
-    EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, explicit_texture.id), "label.explicit_texture");
+    EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, Rhi::Gl::Resources::name(registry, explicit_texture)),
+              "label.explicit_texture");
     const auto depth = registry.create_renderbuffer(
         "label_depth", {.width = 8, .height = 8, .internal_format = GL_DEPTH_COMPONENT24});
     ASSERT_TRUE(depth);
-    EXPECT_EQ(ReadGlObjectLabel(GL_RENDERBUFFER, depth.id), "resource.label_depth");
+    EXPECT_EQ(ReadGlObjectLabel(GL_RENDERBUFFER, Rhi::Gl::Resources::name(registry, depth)),
+              "resource.label_depth");
     FboDesc fbo_desc{};
     fbo_desc.attachments = {{GL_COLOR_ATTACHMENT0, "label_color"},
                             {GL_COLOR_ATTACHMENT1, "label_explicit"},
@@ -17870,7 +17878,8 @@ TEST(RenderSmokeTest, RenderResourceRegistryLabelsOwnedResources) {
     fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
     const auto framebuffer = registry.create_fbo("label_fbo", fbo_desc);
     ASSERT_TRUE(framebuffer);
-    EXPECT_EQ(ReadGlObjectLabel(GL_FRAMEBUFFER, framebuffer.id), "resource.label_fbo");
+    EXPECT_EQ(ReadGlObjectLabel(GL_FRAMEBUFFER, Rhi::Gl::Resources::name(registry, framebuffer)),
+              "resource.label_fbo");
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 

@@ -1,6 +1,7 @@
 #include "SsaoPass.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
 #include "../RenderResourceRegistry.h"
@@ -94,25 +95,29 @@ void SsaoPass::init_ssao(RenderResourceRegistry& registry, u32 width, u32 height
     };
 
     // Full-res raw AO: R16F, NEAREST, default wrap.
-    m_ssao.ssaoColorBuffer =
-        registry.create_texture("ssao_raw", ao_desc(width, height, GL_NEAREST, 0, "ssao.raw")).id;
-    m_ssao.fbo = registry.create_fbo("ssao_fbo", ao_fbo("ssao_raw", "ssao.fbo")).id;
+    m_ssao.ssaoColorBuffer = Rhi::Gl::Resources::name(
+        registry,
+        registry.create_texture("ssao_raw", ao_desc(width, height, GL_NEAREST, 0, "ssao.raw")));
+    m_ssao.fbo = Rhi::Gl::Resources::name(
+        registry, registry.create_fbo("ssao_fbo", ao_fbo("ssao_raw", "ssao.fbo")));
     // Full-res blurred AO: R16F, NEAREST, default wrap.
-    m_ssao.ssaoColorBufferBlur =
-        registry.create_texture("ssao_blur", ao_desc(width, height, GL_NEAREST, 0, "ssao.blur")).id;
-    m_ssao.blurFBO = registry.create_fbo("ssao_blur_fbo", ao_fbo("ssao_blur", "ssao.blur_fbo")).id;
+    m_ssao.ssaoColorBufferBlur = Rhi::Gl::Resources::name(
+        registry,
+        registry.create_texture("ssao_blur", ao_desc(width, height, GL_NEAREST, 0, "ssao.blur")));
+    m_ssao.blurFBO = Rhi::Gl::Resources::name(
+        registry, registry.create_fbo("ssao_blur_fbo", ao_fbo("ssao_blur", "ssao.blur_fbo")));
     // Half-res GTAO target (ssao_quality 3): 1/2 per axis, R16F, LINEAR,
     // CLAMP_TO_EDGE. The horizon march runs at 1/4 the fragments, then a
     // depth-aware upsample reconstructs full res.
     m_ssao.halfW = (width > 1) ? width / 2u : 1u;
     m_ssao.halfH = (height > 1) ? height / 2u : 1u;
-    m_ssao.halfTex =
-        registry
-            .create_texture(
-                "ssao_half",
-                ao_desc(m_ssao.halfW, m_ssao.halfH, GL_LINEAR, GL_CLAMP_TO_EDGE, "ssao.half"))
-            .id;
-    m_ssao.halfFBO = registry.create_fbo("ssao_half_fbo", ao_fbo("ssao_half", "ssao.half_fbo")).id;
+    m_ssao.halfTex = Rhi::Gl::Resources::name(
+        registry,
+        registry.create_texture(
+            "ssao_half",
+            ao_desc(m_ssao.halfW, m_ssao.halfH, GL_LINEAR, GL_CLAMP_TO_EDGE, "ssao.half")));
+    m_ssao.halfFBO = Rhi::Gl::Resources::name(
+        registry, registry.create_fbo("ssao_half_fbo", ao_fbo("ssao_half", "ssao.half_fbo")));
 
     std::uniform_real_distribution<float> randomFloats(0.0, 1.0);
     std::default_random_engine generator;

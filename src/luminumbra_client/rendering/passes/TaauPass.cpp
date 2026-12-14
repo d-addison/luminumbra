@@ -2,6 +2,7 @@
 #include "../FarWorldReplay.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include "../PassShaderLayouts.h"
 #include "../RenderResourceRegistry.h"
@@ -57,8 +58,9 @@ void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
         history.lifetime = ResourceLifetime::History;
         history.expected_layout = "color_attachment";
         history.debug_label = "taau.history";
-        m_history[i] =
-            registry.create_texture(i == 0 ? "taau_history_0" : "taau_history_1", history).id;
+        m_history[i] = Rhi::Gl::Resources::name(
+            registry,
+            registry.create_texture(i == 0 ? "taau_history_0" : "taau_history_1", history));
     }
     m_history_write = 0;
     m_history_valid = false; // no usable history until the first resolve fills it
@@ -80,7 +82,8 @@ bool TaauPass::prepare_replay(RenderResourceRegistry& registry) {
     replay.debug_label = "taau.replay_output";
     // Null storage data must not be interpreted as an offset into a caller's PBO.
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    m_replay_output = registry.create_texture("taau_replay_output", replay).id;
+    m_replay_output =
+        Rhi::Gl::Resources::name(registry, registry.create_texture("taau_replay_output", replay));
     return replay_available();
 }
 

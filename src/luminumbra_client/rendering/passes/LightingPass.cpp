@@ -7,6 +7,7 @@
 #include "core/StrictNumeric.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/PerfLeverProbe.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include "../EnvironmentBrdfLut.gen.h"
 #include "../PassShaderLayouts.h"
@@ -280,7 +281,8 @@ void LightingPass::init_environment_brdf(RenderResourceRegistry& registry) {
     desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_EDGE;
     desc.expected_layout = "sampled";
     desc.debug_label = "lighting.environment_brdf";
-    m_environment_brdf = registry.create_texture("environment_brdf", desc).id;
+    m_environment_brdf =
+        Rhi::Gl::Resources::name(registry, registry.create_texture("environment_brdf", desc));
     if (m_environment_brdf == 0)
         throw std::runtime_error("Unable to allocate the environment BRDF texture");
     glBindTexture(GL_TEXTURE_2D, m_environment_brdf);
@@ -317,7 +319,8 @@ void LightingPass::init_lighting_fbo(RenderResourceRegistry& registry, u32 width
     color.mag_filter = GL_LINEAR;
     color.expected_layout = "color_attachment";
     color.debug_label = "lighting.color";
-    m_lighting_fbo.color_texture = registry.create_texture("lighting_color", color).id;
+    m_lighting_fbo.color_texture =
+        Rhi::Gl::Resources::name(registry, registry.create_texture("lighting_color", color));
 
     // Opaque-color copy: same format, but CLAMP_TO_EDGE. Standalone - the
     // copy_lighting_color_to_opaque_texture blit target, not an FBO attachment.
@@ -326,8 +329,8 @@ void LightingPass::init_lighting_fbo(RenderResourceRegistry& registry, u32 width
     opaque.wrap_t = GL_CLAMP_TO_EDGE;
     opaque.expected_layout = "sampled";
     opaque.debug_label = "lighting.opaque_color_copy";
-    m_lighting_fbo.opaque_color_texture =
-        registry.create_texture("lighting_opaque_color", opaque).id;
+    m_lighting_fbo.opaque_color_texture = Rhi::Gl::Resources::name(
+        registry, registry.create_texture("lighting_opaque_color", opaque));
 
     // Depth: a renderbuffer (non-samplable; the depth is blitted from the G-buffer).
     RenderbufferDesc depth;
@@ -335,7 +338,8 @@ void LightingPass::init_lighting_fbo(RenderResourceRegistry& registry, u32 width
     depth.height = height;
     depth.internal_format = GL_DEPTH_COMPONENT32F;
     depth.debug_label = "lighting.depth";
-    m_lighting_fbo.depth_texture = registry.create_renderbuffer("lighting_depth", depth).id;
+    m_lighting_fbo.depth_texture =
+        Rhi::Gl::Resources::name(registry, registry.create_renderbuffer("lighting_depth", depth));
 
     FboDesc fbo_desc;
     fbo_desc.attachments = {
@@ -343,7 +347,8 @@ void LightingPass::init_lighting_fbo(RenderResourceRegistry& registry, u32 width
         {GL_DEPTH_ATTACHMENT, "lighting_depth"},
     };
     fbo_desc.debug_label = "lighting.fbo";
-    m_lighting_fbo.fbo_id = registry.create_fbo("lighting_fbo", fbo_desc).id;
+    m_lighting_fbo.fbo_id =
+        Rhi::Gl::Resources::name(registry, registry.create_fbo("lighting_fbo", fbo_desc));
     if (m_lighting_fbo.fbo_id == 0) {
         LUMINUMBRA_CORE_ERROR("Lighting FBO not complete!");
     }
