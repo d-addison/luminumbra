@@ -21,16 +21,15 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
         if (ImGui::Begin("Developer console", &open, ImGuiWindowFlags_NoSavedSettings)) {
             if (ImGui::IsWindowFocused())
                 m_shellSequence = m_widgets.NextInteractionSequence();
-            if (ImGui::SmallButton("Refresh services"))
+            if (ImGui::Button("Refresh services"))
                 RefreshAvailability();
             if (m_dirty && ImGui::Button("Retry saving preferences"))
                 SavePreferences();
             if (IsCapturing())
                 ImGui::Text("Binding %s: press a key (Escape cancels)", m_capture.c_str());
-            ImGui::InputTextWithHint("Palette",
-                                     "Find modules, parameters or commands",
-                                     m_search.data(),
-                                     m_search.size());
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputTextWithHint(
+                "##Palette", "Find modules or commands", m_search.data(), m_search.size());
             const std::string search = m_search.data();
             const auto matches = [&](const std::string& text) {
                 return search.empty() || std::search(text.begin(),
@@ -41,7 +40,10 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                                                          return std::tolower(a) == std::tolower(b);
                                                      }) != text.end();
             };
-            if (ImGui::BeginChild("Inventory", ImVec2(0, 230), true)) {
+            if (ImGui::BeginChild("Inventory",
+                                  ImVec2(0, ImGui::GetWindowHeight() * 0.32f),
+                                  true,
+                                  ImGuiWindowFlags_HorizontalScrollbar)) {
                 if (!search.empty()) {
                     for (const auto& command : m_commands.List()) {
                         if (!matches(command.name + " " + command.description))
@@ -82,43 +84,47 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                     ImGui::PushID(def.id.c_str());
                     const auto& available = m_inventoryAvailability.at(def.id);
                     const bool action_only = def.presentation == Presentation::ActionOnly;
-                    ImGui::Text("%s %s / %s - %s",
-                                def.icon.c_str(),
-                                def.category.c_str(),
-                                def.title.c_str(),
-                                action_only                 ? "action only"
-                                : m_widgets.Visible(def.id) ? "shown"
-                                                            : "hidden");
+                    ImGui::TextWrapped("%s %s / %s - %s",
+                                       def.icon.c_str(),
+                                       def.category.c_str(),
+                                       def.title.c_str(),
+                                       action_only                 ? "action only"
+                                       : m_widgets.Visible(def.id) ? "shown"
+                                                                   : "hidden");
                     ImGui::TextWrapped("%s", def.description.c_str());
-                    if (!available.available)
-                        ImGui::TextDisabled("Unavailable: %s", available.reason.c_str());
+                    if (!available.available) {
+                        ImGui::PushStyleColor(ImGuiCol_Text,
+                                              ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                        ImGui::TextWrapped("Unavailable: %s", available.reason.c_str());
+                        ImGui::PopStyleColor();
+                    }
                     if (!action_only) {
-                        if (ImGui::SmallButton("Toggle"))
+                        if (ImGui::Button("Toggle"))
                             RecordResult(m_commands.Dispatch("widget toggle", {def.id}));
                         ImGui::SameLine();
-                        if (ImGui::SmallButton("Show"))
+                        if (ImGui::Button("Show"))
                             RecordResult(m_commands.Dispatch("widget show", {def.id}));
                         ImGui::SameLine();
-                        if (ImGui::SmallButton("Hide"))
+                        if (ImGui::Button("Hide"))
                             RecordResult(m_commands.Dispatch("widget hide", {def.id}));
                     }
                     for (const auto& binding : def.BindingDefinitions()) {
                         ImGui::PushID(binding.id.c_str());
-                        ImGui::Text("%s: %s",
-                                    binding.id.c_str(),
-                                    FormatKeyChord(m_bindings.Get(binding.id)).c_str());
+                        ImGui::TextWrapped("%s: %s",
+                                           binding.id.c_str(),
+                                           FormatKeyChord(m_bindings.Get(binding.id)).c_str());
                         if (!def.shortcuts.empty()) {
-                            ImGui::SameLine();
                             ImGui::BeginDisabled(!available.available);
-                            if (ImGui::SmallButton("Run"))
+                            if (ImGui::Button("Run"))
                                 InvokeAction(binding.id);
                             ImGui::EndDisabled();
                         }
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Rebind"))
+                        if (!def.shortcuts.empty())
+                            ImGui::SameLine();
+                        if (ImGui::Button("Rebind"))
                             BeginRebind(binding.id);
                         ImGui::SameLine();
-                        if (ImGui::SmallButton("Unbind"))
+                        if (ImGui::Button("Unbind"))
                             RecordResult(m_commands.Dispatch("unbind", {binding.id}));
                         ImGui::PopID();
                     }
@@ -135,25 +141,26 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                     if (module_binding)
                         continue;
                     ImGui::PushID(def.id.c_str());
-                    ImGui::Text(
+                    ImGui::TextWrapped(
                         "%s: %s", def.id.c_str(), FormatKeyChord(m_bindings.Get(def.id)).c_str());
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Rebind"))
+                    if (ImGui::Button("Rebind"))
                         BeginRebind(def.id);
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("Unbind"))
+                    if (ImGui::Button("Unbind"))
                         RecordResult(m_commands.Dispatch("unbind", {def.id}));
                     ImGui::PopID();
                 }
             }
-            if (ImGui::SmallButton("Help"))
+            if (ImGui::Button("Help"))
                 Submit("help");
             ImGui::SameLine();
-            if (ImGui::SmallButton("Clear log"))
+            if (ImGui::Button("Clear log"))
                 Submit("log clear");
-            if (ImGui::BeginChild("Log", ImVec2(0, -60), true)) {
+            if (ImGui::BeginChild("Log", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()), true)) {
                 const bool follow = ImGui::GetScrollY() >= ImGui::GetScrollMaxY();
                 const auto records = m_log->Snapshot(m_minimum);
+                if (records.empty())
+                    ImGui::TextDisabled("No log entries");
                 for (const auto& record : records) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         record.timestamp.time_since_epoch())
@@ -162,7 +169,7 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                                 static_cast<unsigned long long>(record.sequence),
                                 static_cast<long long>(ms),
                                 static_cast<int>(record.severity));
-                    ImGui::TextUnformatted(record.message.c_str());
+                    ImGui::TextWrapped("%s", record.message.c_str());
                 }
                 if (follow)
                     ImGui::SetScrollHereY(1.0f);
