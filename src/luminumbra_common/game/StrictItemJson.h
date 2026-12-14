@@ -1,5 +1,7 @@
 #pragma once
 
+#include "persistence/SavedInputLimits.h"
+
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
@@ -10,6 +12,10 @@
 namespace luminumbra::game::detail {
 // JSON's default object parser discards duplicate keys. Keep that refusal explicit.
 inline nlohmann::json ParseUniqueKeys(std::string_view bytes) {
+    // Bound container nesting to the shared 64-level limit before constructing
+    // values that dump() and destruction visit recursively. The caller caps bytes.
+    if (!Luminumbra::Persistence::SavedInputLimits::JsonDepthAllowed(bytes))
+        throw std::invalid_argument("JSON nesting depth exceeds shared limit");
     std::vector<std::set<std::string>> keys;
     bool duplicate = false;
     auto callback = [&](int, nlohmann::json::parse_event_t event, nlohmann::json& value) {

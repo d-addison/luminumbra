@@ -41,6 +41,7 @@
 #include "luminumbra_common/components/InstinctComponents.h"
 #include "luminumbra_common/core/CrashReport.h"
 #include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/GnsTransport.h" // body #ifdef LUMINUMBRA_ENABLE_GNS
@@ -78,10 +79,12 @@ bool HasWorldPresets(const fs::path& candidate) {
 // working directory and the executable directory until a directory carrying
 // the world presets is found.
 fs::path ResolveServerRoot(const char* argv0) {
+    namespace Filesystem = Luminumbra::Filesystem;
     std::error_code ec;
+    const auto executable = Filesystem::ExecutablePath(argv0);
     const fs::path starts[] = {
         fs::current_path(ec),
-        (argv0 && argv0[0] != '\0') ? fs::absolute(fs::path(argv0).parent_path(), ec) : fs::path(),
+        executable.empty() ? fs::path() : Filesystem::AbsolutePath(executable.parent_path(), ec),
     };
     for (const fs::path& start : starts) {
         fs::path probe = start;

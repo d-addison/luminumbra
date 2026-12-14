@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fnmatch
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -20,6 +24,7 @@ PYTHON_TESTS = (
     "tools/test_visual_critique.py",
     "tools/test_frame_defects.py",
     "tools/test_timelapse_critique.py",
+    "tools/test_timelapse_verdict.py",
     "tools/test_visual_critique_gate.py",
     "tools/gates/test_temporal_montages.py",
     "tools/gates/test_temporal_capture.py",
@@ -47,6 +52,7 @@ PYTHON_TESTS = (
     "test/tools/test_graphics_ui_contract.py",
     "test/tools/test_frame_pacing_contract.py",
     "test/tools/test_win32_macro_identifiers.py",
+    "test/tools/test_fixture_shebangs.py",
     "tools/ci/test_git_argv_braces.py",
     "test/tools/test_strict_warning_regex_guard.py",
     "tools/ci/test_bare_bash_argv.py",
@@ -98,6 +104,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_workflow_trusted_checkout.py",
     "tools/ci/test_changed_tus.py",
     "tools/ci/test_offline_deps.py",
+    "tools/ci/test_glad_reproducible.py",
     "tools/ci/test_jolt_startup.py",
     "tools/ci/test_local_check_contracts.py",
     "tools/ci/test_cmake_minimum_floor.py",
@@ -189,6 +196,7 @@ PYTHON_TESTS = (
     "tools/blender/authoring/probes/test_probes.py",
 )
 PYTHON_MODULES = {
+    "tools/ci/check_python_floor.py",
     "tools/gates/build-visual-sweep-montages.py",
     "tools/gates/shader-scenes.py",
     "tools/gates/visual_lint.py",
@@ -237,6 +245,7 @@ PYTHON_MODULES = {
     "tools/perf/storm_reload_evidence.py",
     "tools/perf/far_budget.py", "tools/perf/run_far_budget.py",
     "tools/perf/fixture_paths.py",
+    "tools/perf/capture_identity.py",
     "tools/perf/regional_admission_report.py",
     "tools/perf/far_world_report.py",
     "tools/gates/far_ladder_oracle.py",
@@ -292,6 +301,7 @@ PYTHON_SELF_CHECKS = {
     "tools/test_visual_critique_gate.py": ("tools/test_visual_critique_gate.py",),
     "tools/timelapse_critique.py": ("tools/test_timelapse_critique.py",),
     "tools/test_timelapse_critique.py": ("tools/test_timelapse_critique.py",),
+    "tools/test_timelapse_verdict.py": ("tools/test_timelapse_verdict.py",),
     "tools/timelapse.py": ("tools/timelapse.py", "--selftest"),
     "tools/check_sdf_contract_doc.py": ("tools/check_sdf_contract_doc.py",),
     "tools/check_runtime_data_manifest.py": ("tools/check_runtime_data_manifest.py",),
@@ -434,7 +444,8 @@ def needs_python(path: str) -> bool:
                                                          ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cmake"}
                            or PurePosixPath(path).name == "CMakeLists.txt"))
     return (source_ratchet or path.endswith(".py") or path.startswith(CI_PREFIXES) or path in RMLUI_CALLER_INPUTS
-            or path in {"res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
+            or path in {"vendor/CMakeLists.txt",
+                        "res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
                         "res/shaders/water.frag",
                         "src/luminumbra_common/world/MarchingCubes.cpp",
                         "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"}
@@ -451,7 +462,7 @@ def needs_python(path: str) -> bool:
 
 def changed_paths(root: Path, base: str, head: str) -> list[str]:
     merge_base = subprocess.check_output(
-        ["git", "merge-base", base, head], cwd=root, text=True
+        ["git", "merge-base", base, head], cwd=root, text=True, encoding="utf-8"
     ).strip()
     # Disable rename detection so both the deleted source and added destination
     # are classified. NUL separation also preserves unusual filenames.
@@ -471,7 +482,7 @@ def classify(root: Path, event: str, base: str, head: str,
         if not repository or not head_repository or repository != head_repository:
             raise ValueError("fork PR or missing repository identity")
         shallow = subprocess.check_output(
-            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True
+            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8"
         ).strip()
         if shallow != "false":
             raise ValueError("shallow repository or unknown history depth")
@@ -499,7 +510,7 @@ def classify_performance(root: Path, event: str, base: str, head: str,
         if not repository or repository != head_repository or not base or not head:
             raise ValueError("missing or untrusted PR identity")
         shallow = subprocess.check_output(
-            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True,
+            ["git", "rev-parse", "--is-shallow-repository"], cwd=root, text=True, encoding="utf-8",
         ).strip()
         if shallow != "false":
             raise ValueError("shallow repository or unknown history depth")
@@ -537,6 +548,132 @@ def python_test_commands(root: Path) -> list[tuple[str, ...]]:
     commands = [(test,) for test in PYTHON_TESTS]
     commands.extend(sorted(python_self_check_commands() - set(commands)))
     return commands
+
+
+def tracked_paths(root: Path) -> list[str]:
+    """Include new working-tree tests so coverage fails before they are staged."""
+    raw = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        cwd=root, stdout=subprocess.PIPE, check=True).stdout
+    return sorted({os.fsdecode(path) for path in raw.split(b"\0") if path})
+
+
+def _python_runner(argv: list[str]) -> tuple[set[str], list[tuple[PurePosixPath, str]]]:
+    """Recognize script execution and unittest discovery, not arbitrary .py arguments."""
+    if not argv or not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?|\$\{Python3?_EXECUTABLE\}", argv[0]):
+        return set(), []
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "-m":
+            if argv[index + 1:index + 3] != ["unittest", "discover"]:
+                return set(), []
+            options = argv[index + 3:]
+            if any(option in {"-h", "--help"} for option in options):
+                return set(), []
+            directory, pattern = ".", "test*.py"
+            for flag, destination in (("-s", "directory"), ("-p", "pattern")):
+                if flag in options:
+                    position = options.index(flag) + 1
+                    if position == len(options):
+                        return set(), []
+                    if destination == "directory":
+                        directory = options[position]
+                    else:
+                        pattern = options[position]
+            return set(), [(PurePosixPath(directory), pattern)]
+        if arg in {"-c", "--"}:
+            return set(), []
+        if arg in {"-W", "-X"}:
+            index += 2
+        elif re.fullmatch(r"-[bBdEiIOPqsSuvxR]+|-W.+|-X.+", arg):
+            index += 1
+        elif arg.startswith("-"):
+            return set(), []
+        else:
+            return ({PurePosixPath(arg).as_posix()} if arg.endswith(".py") else set()), []
+    return set(), []
+
+
+def _workflow_run_lines(source: str) -> list[str]:
+    """Read run scalars, with the same YAML layout as the workflow policy suite."""
+    commands = []
+    for match in re.finditer(r"^( *)(- )?run: *(.*)$", source, re.MULTILINE):
+        indent = len(match[1]) + len(match[2] or "")
+        scalar = match[3]
+        if scalar in ("|", "|-", "|+", ">", ">-", ">+"):
+            lines = []
+            for line in source[match.end():].splitlines()[1:]:
+                if line.strip() and len(line) - len(line.lstrip()) <= indent:
+                    break
+                lines.append(line.strip())
+            if scalar.startswith(">"):
+                commands.append(" ".join(lines))
+            else:
+                commands.extend(lines)
+        else:
+            commands.append(scalar[1:-1] if scalar.startswith(("'", '"')) else scalar)
+    return commands
+
+
+def unrunnable_python_tests(root: Path) -> list[str]:
+    """Inventory the finite tracked roster against script and discovery runners.
+
+    This recognizes the repository's literal CMake/YAML command layouts. It does
+    not interpret either build language. Unknown commands grant no coverage.
+    """
+    paths = tracked_paths(root)
+    path_set = set(paths)
+    covered = {command[0] for command in python_test_commands(root)}
+    cmakes = {path for path in paths if path.endswith(("CMakeLists.txt", ".cmake"))}
+    cmakes.update(("CMakeLists.txt", "test/CMakeLists.txt", "tools/CMakeLists.txt"))
+    for path in sorted(cmakes):
+        try:
+            source = (root / path).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        source = re.sub(r"#\[(=*)\[.*?\]\1\]", "", source, flags=re.S)
+        source = re.sub(r"(?m)#.*$", "", source)
+        for block in re.findall(r"add_test\((.*?)\)\s*", source, re.S | re.I):
+            if not re.search(r"\bCOMMAND\b", block):
+                continue
+            block = block.split("COMMAND", 1)[1]
+            for prefix, base in (("${CMAKE_SOURCE_DIR}/", ""),
+                                 ("${PROJECT_SOURCE_DIR}/", ""),
+                                 ("${STATIC_PREVIEW_ROOT}/", ""),
+                                 ("${CMAKE_CURRENT_LIST_DIR}/", str(PurePosixPath(path).parent) + "/"),
+                                 ("${CMAKE_CURRENT_SOURCE_DIR}/", str(PurePosixPath(path).parent) + "/")):
+                block = block.replace(prefix, base.removeprefix("./"))
+            try:
+                scripts, _ = _python_runner(shlex.split(block))
+            except ValueError:
+                continue
+            covered.update(scripts)
+    discovery = []
+    workflows = sorted((root / ".github/workflows").glob("*.y*ml"))
+    for workflow in workflows:
+        for command in _workflow_run_lines(workflow.read_text(encoding="utf-8")):
+            try:
+                scripts, directories = _python_runner(shlex.split(command, comments=True))
+            except ValueError:
+                continue
+            covered.update(scripts)
+            discovery.extend(directories)
+
+    def discovered(path):
+        item = PurePosixPath(path)
+        for directory, pattern in discovery:
+            if not item.is_relative_to(directory) or not fnmatch.fnmatchcase(item.name, pattern):
+                continue
+            # unittest does not descend into non-package subdirectories on 3.10.
+            relative = item.relative_to(directory)
+            if all((directory / parent / "__init__.py").as_posix() in path_set
+                   for parent in relative.parents if parent != PurePosixPath(".")):
+                return True
+        return False
+
+    return [path for path in paths if PurePosixPath(path).match("test_*.py")
+            and path not in covered and not discovered(path)]
 
 
 # Test commands that must not overlap other test files when python-tests runs
@@ -609,13 +746,14 @@ def _python_test_argv(command: tuple[str, ...]) -> list[str]:
         "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
         "if os.name == 'nt':\n"
         "    import ctypes\n"
-        "    def _ci_break_to_sigint(event):\n"
-        "        if event != signal.CTRL_BREAK_EVENT:\n"
-        "            return False\n"
+        "    @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)\n"
+        "    def _break_to_sigint(kind):\n"
+        "        if kind != signal.CTRL_BREAK_EVENT:\n"
+        "            return 0\n"
         "        signal.raise_signal(signal.SIGINT)\n"
-        "        return True\n"
-        "    _ci_break_handler = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong)(_ci_break_to_sigint)\n"
-        "    ctypes.WinDLL('kernel32').SetConsoleCtrlHandler(_ci_break_handler, 1)\n"
+        "        return 1\n"
+        "    sys._ci_break_to_sigint = _break_to_sigint\n"
+        "    ctypes.WinDLL('kernel32').SetConsoleCtrlHandler(_break_to_sigint, 1)\n"
         "del sys.argv[0]\n"
         "_ci_script = os.path.abspath(sys.argv[0])\n"
         "if not getattr(sys.flags, 'safe_path', False):\n"
@@ -1016,7 +1154,12 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
             if (reader is None or not reader.is_alive()) and process.stdout is not None:
                 process.stdout.close()
     with output_lock:
-        output = b"".join(chunks).decode("utf-8", errors="replace")
+        raw = b"".join(chunks)
+        # Retain at most two payload copies during conversion: the chunks and
+        # joined bytes, then the joined bytes and decoded text (no third copy).
+        chunks.clear()
+        output = raw.decode("utf-8", errors="replace")
+        del raw
         if limited.is_set():
             output += "\n[output truncated: buffer limit reached]\n"
     output += note + getattr(process, "_ci_start_error", "")
@@ -1030,6 +1173,24 @@ def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall
         print(f"  {seconds:8.1f}s  {' '.join(command)}")
     print(f"Total test time: {sum(seconds for _, seconds in durations):.1f}s "
           f"(wall {wall:.1f}s, {len(durations)} files)", flush=True)
+
+
+@contextmanager
+def _defer_report_interrupt():
+    """Finish publishing before redelivering Ctrl+C to the original handler."""
+    interrupted = False
+
+    def defer(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, defer)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        signal.raise_signal(signal.SIGINT)
 
 
 def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
@@ -1119,8 +1280,10 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
         pending = {}
 
         def report_future(future) -> None:
-            report(pending[future], *future.result())
-            del pending[future]
+            result = future.result()
+            with _defer_report_interrupt():
+                command = pending.pop(future)
+                report(command, *result)
 
         try:
             for command in batch:
@@ -1143,16 +1306,17 @@ def _run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int,
                 pool.shutdown(wait=True)
                 # Workers have completed their bounded drain. Publish every unreported
                 # result, even after a second interrupt during graceful shutdown.
-                for future in tuple(pending):
-                    if not future.cancelled():
-                        command = pending[future]
-                        try:
-                            result = future.result()
-                        except (Exception, KeyboardInterrupt) as error:
-                            # A failed worker must not hide the other children's output.
-                            result = (1, f"python-tests: {type(error).__name__}: {error}\n", 0.0)
-                        report(command, *result)
-                        del pending[future]
+                with _defer_report_interrupt():
+                    for future in tuple(pending):
+                        if not future.cancelled():
+                            command = pending[future]
+                            try:
+                                result = future.result()
+                            except (Exception, KeyboardInterrupt) as error:
+                                # A failed worker must not hide the other children's output.
+                                result = (1, f"python-tests: {type(error).__name__}: {error}\n", 0.0)
+                            del pending[future]
+                            report(command, *result)
             print("python-tests interrupted; queued test files were cancelled.", file=sys.stderr)
             return INTERRUPTED_EXIT_CODE
         finally:

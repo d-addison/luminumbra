@@ -39,7 +39,7 @@ def main():
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     run = ROOT / 'evidence' / ('compiled-readback-' + stamp)
     run.mkdir(parents=True)
-    source_commit = subprocess.check_output(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], text=True).strip()
+    source_commit = subprocess.check_output(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], text=True, encoding="utf-8", errors="strict").strip()
     if source_commit != PIN:
         raise RuntimeError('Compiled baseline evidence requires the recorded source revision')
     processor = ROOT / 'install/asset-evidence/bin/asset_processor'
@@ -49,7 +49,7 @@ def main():
               'rendered_fidelity': False, 'production_support_claim': False,
               'binary_hashes_before': {p.name: file_digest(p) for p in (processor, animation)}, 'cases': []}
     def execute(args):
-        result = subprocess.run([str(x) for x in args], cwd=run, capture_output=True, text=True, timeout=20)
+        result = subprocess.run([str(x) for x in args], cwd=run, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
         if result.returncode:
             raise RuntimeError(str(args) + '\n' + result.stdout + result.stderr)
         return {'argv': [str(x) for x in args], 'returncode': result.returncode,

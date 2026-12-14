@@ -14,6 +14,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
+
 PATH = Path(__file__).with_name('check-temporal-capture.py')
 C = runpy.run_path(str(PATH))
 D = C['D']
@@ -199,6 +202,11 @@ class TemporalCapture(unittest.TestCase):
         self.assertEqual(event['interpretation'], 'unexplained')
         self.assertEqual(event['before']['asset'], 'res/terrain0.glb')
 
+    def test_neutral_light_preserves_the_continuity_ramp(self):
+        for level in (.25, .375, .5, .625, .75):
+            with self.subTest(level=level):
+                self.assertEqual(C['luminance']((level,) * 3), level)
+
     def test_continuity_positive_negative_and_tick_normalization(self):
         for i, frame in enumerate(self.seq.frames):
             frame['light'] = [.25 + i * .125, .5 + i * .125]
@@ -206,6 +214,7 @@ class TemporalCapture(unittest.TestCase):
         self.seq.write()
         event = self.metric('lighting_continuity')['events'][0]
         self.assertEqual(event['light']['first'], [.0625, .0625])
+        self.assertEqual(event['first_residual'], [0., 0.])
         self.assertEqual(event['exposure']['first'], [.125, .125])
         self.assertEqual(event['residual_second'], 0.)
         self.seq.frames[1]['light'] = [1., 1.25]
@@ -515,12 +524,12 @@ class TemporalCapture(unittest.TestCase):
             frame['light'][0] = .75
         self.seq.write()
         command = [sys.executable, '-I', '-B', str(PATH), str(self.seq.path), '--rois', str(self.seq.rois)]
-        first = subprocess.run(command, capture_output=True, text=True, timeout=20)
-        second = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        first = subprocess.run(command, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
+        second = subprocess.run(command, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(first.returncode, 0, first.stderr)
         diagnostic = subprocess.run([sys.executable, '-I', '-B', str(PATH.with_name('check-diagnostic-capture.py')),
             str(self.seq.root / 'frame-0.ppm.diagnostics.json'), '--rois', str(self.seq.rois)],
-            capture_output=True, text=True, timeout=20)
+            capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(diagnostic.returncode, 0, diagnostic.stderr)
         self.assertEqual(first.stdout, second.stdout)
         report = json.loads(first.stdout)
@@ -532,7 +541,7 @@ class TemporalCapture(unittest.TestCase):
         self.assertLessEqual(sum(len(r['events']) for r in report['results']), 40)
         self.assertEqual(first.stdout.strip(), json.dumps(report, sort_keys=True, allow_nan=False, separators=(',', ':')))
         self.seq.path.write_bytes(b'partial')
-        failed = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        failed = subprocess.run(command, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(failed.stdout, '')
         self.assertEqual(json.loads(failed.stderr)['status'], 'invalid')
@@ -730,7 +739,7 @@ class TemporalCapture(unittest.TestCase):
         self.assertIsNone(record['values'])
         self.assertEqual(record['events'], [])
         process = subprocess.run([sys.executable, '-I', '-B', str(PATH), str(self.seq.path),
-                                  '--rois', str(self.seq.rois)], capture_output=True, text=True, timeout=20)
+                                  '--rois', str(self.seq.rois)], capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, encoding="utf-8")
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertEqual(json.loads(process.stdout)['status'], 'fail')
         seq = Sequence(self.new_root(), 4)

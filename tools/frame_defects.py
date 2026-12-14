@@ -37,7 +37,6 @@ import json
 import math
 import sys
 
-import numpy as np
 
 THRESHOLDS = {
     # --- shared analysis scale (FrameHealthThresholds::analysis_reference_height) ---
@@ -121,6 +120,8 @@ class Prepared:
 
 def prepare(a):
     """Box-downsample like FrameHealth.cpp::Downsample."""
+    import numpy as np
+
     a = np.asarray(a)
     if a.ndim != 3 or a.shape[2] != 3 or min(a.shape[:2]) < 1:
         raise ValueError("expected nonempty HxWx3 RGB")
@@ -138,6 +139,8 @@ def prepare(a):
 
 
 def _integral(plane):
+    import numpy as np
+
     out = np.zeros((plane.shape[0] + 1, plane.shape[1] + 1))
     np.cumsum(np.cumsum(plane, axis=0), axis=1, out=out[1:, 1:])
     return out
@@ -146,6 +149,8 @@ def _integral(plane):
 def box_sum(integral, h, w, radius):
     """Sum over the (2r+1)^2 window clipped to the image (FrameHealth SummedLuma::box).
     Returns (sums, counts) as HxW arrays. Separable: 1-D clipped index vectors."""
+    import numpy as np
+
     y = np.arange(h)
     x = np.arange(w)
     y0, y1 = np.maximum(0, y - radius), np.minimum(h - 1, y + radius) + 1
@@ -158,6 +163,8 @@ def box_sum(integral, h, w, radius):
 
 def ring_stats(luma, inner, outer):
     """Mean and std of luma over the ring between the inner and outer clipped windows."""
+    import numpy as np
+
     h, w = luma.shape
     i1, i2 = _integral(luma), _integral(luma*luma)
     o_sum, o_cnt = box_sum(i1, h, w, outer)
@@ -180,6 +187,8 @@ def components(mask, diagonal):
     arrays (rows, c0, c1_exclusive) for the pixels of that component. When the mask
     has more than MAX_RUNS runs it is noise: returns ([], True).
     """
+    import numpy as np
+
     h, w = mask.shape
     padded = np.zeros((h, w + 2), dtype=np.int8)
     padded[:, 1:-1] = mask
@@ -226,6 +235,8 @@ def components(mask, diagonal):
 
 
 def _component_mask(comp, h, w):
+    import numpy as np
+
     m = np.zeros((h, w), dtype=bool)
     for r, c0, c1 in zip(comp["rows"], comp["c0"], comp["c1"]):
         m[r, c0:c1] = True
@@ -302,6 +313,8 @@ def bright_specks(prep):
 def snow_rain_streaks(prep):
     """Count thin elongated bright components. Snowflakes are blobs (<= ~5 px long);
     rain draws many 1--3 px wide lines of 8+ px."""
+    import numpy as np
+
     luma = prep.luma
     t = THRESHOLDS
     mean, std, ok = prep.ring()
@@ -335,6 +348,8 @@ def dusk_fog_wedge(prep):
     row (least-squares R^2), spans a minimum height and width and has a hard edge.
     Soft vignettes, round blobs and uniformly dark frames do not satisfy all of
     these (negatives pinned in the tests)."""
+    import numpy as np
+
     luma = prep.coarse()[1]
     t = THRESHOLDS
     h, w = luma.shape
@@ -401,6 +416,8 @@ def canopy_shadow_orange(prep):
     (R-B)/(R+B) exceeds the lit pixels of that neighbourhood by canopy_min_shift. Shade lit by blue
     sky is colder than the sunlit ground; orange-brown shade means the ambient term
     is missing or mis-tinted."""
+    import numpy as np
+
     rgb, luma, _ = prep.coarse()
     t = THRESHOLDS
     h, w = luma.shape
@@ -523,6 +540,8 @@ def compare_wedge_reports(report_a, report_b):
 
 
 def main(argv=None):
+    import numpy as np
+
     from pathlib import Path
     # Imported by name: the text-encoding ratchet counts every `X.open(` call, and this one decodes an image.
     from PIL.Image import open as open_image

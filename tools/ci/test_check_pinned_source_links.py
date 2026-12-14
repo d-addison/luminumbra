@@ -789,6 +789,110 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(seen["headers"], (0, ["X-Fixture: global", "X-Fixture: local"]))
         self.assertEqual(seen["helpers"], (0, ["fixture-helper", "fixture-helper"]))
 
+    def test_legacy_header_replay_keeps_authorization_at_url_specificity(self):
+        clone = self.shallow_clone()
+        address = "https://example.invalid/project/repo"
+        self.git("remote", "set-url", "origin", address, root=clone)
+        extra = self.included("http-conditional.config", "[http]\n\tproxy = http://conditional.invalid\n")
+        condition = f"gitdir:{(clone / '.git').resolve().as_posix()}"
+        prefix = f'[includeIf "{condition}"]\n\tpath = {extra}\n'
+        text = (prefix + '[http]\n\textraHeader = Authorization: fixture\n'
+                '[http "https://example.invalid/"]\n\textraHeader = X-Fixture: scoped\n')
+        store = gate.ScratchStore(clone, "origin")
+        self.addCleanup(store.close)
+
+        def headers_at_url(settings):
+            # This fixture has three known, matching specificity levels. HTTP
+            # appends equal/more-specific callbacks and ignores later generic ones.
+            levels = {"http.extraheader": 0, "http.https://example.invalid/.extraheader": 1,
+                      f"http.{address}.extraheader": 2}
+            selected = -1
+            values = []
+            for key, value in settings:
+                if key in levels and levels[key] >= selected:
+                    selected = levels[key]
+                    values.append(value)
+            return self.effective_values((0, values))
+
+        with self.legacy_global_config(text):
+            self.assertTrue(store._open())
+            wanted = list(store._transport(gate.git(clone, "config", "-z", "--list"), "origin"))
+            inherited = list(store._transport(store._git("config", "-z", "--list"), "origin"))
+            replay = store._transport_config()
+        self.assertEqual(headers_at_url(wanted), ["Authorization: fixture", "X-Fixture: scoped"])
+        self.assertEqual(headers_at_url(inherited + replay), headers_at_url(wanted))
+        scoped = [value for key, value in replay if key == f"http.{address}.extraheader"]
+        self.assertEqual(self.effective_values((0, scoped)), ["Authorization: fixture", "X-Fixture: scoped"])
+        cases = (
+            ('[http "https://other.invalid/"]\n\textraHeader = unrelated\n', []),
+            ('[http "https://example.invalid/project/"]\n\textraHeader = specific\n'
+             '[http]\n\textraHeader = ignored-late-generic\n', ["specific"]),
+            ('[http]\n\textraHeader = before-reset\n'
+             '[http "https://example.invalid/"]\n\textraHeader =\n\textraHeader = after-reset\n',
+             ["after-reset"]),
+            ('[http]\n\textraHeader = generic\n'
+             '[http "https://example.invalid/"]\n\textraHeader = host\n'
+             '[http "https://example.invalid/project/"]\n\textraHeader = path\n',
+             ["generic", "host", "path"]),
+            ('[http "https://*.invalid/"]\n\textraHeader = wildcard\n', ["wildcard"]),
+            ("", []),
+        )
+        for settings, expected in cases:
+            with self.subTest(settings=settings), self.legacy_global_config(prefix + settings):
+                replay = store._transport_config()
+                scoped = [value for key, value in replay if key == f"http.{address}.extraheader"]
+                self.assertEqual(self.effective_values((0, scoped)), expected)
+        real = gate.git
+        for status, output in ((128, b""), (1, b""), (1, b"partial"), (0, b""), (0, b"unknown\n"), (None, b"")):
+            with self.subTest(status=status, output=output):
+                def fail_match(root, *arguments, **options):
+                    if arguments[:3] == ("config", "--file=-", "--get-urlmatch"):
+                        if status is None:
+                            raise OSError("unreadable URL matching input")
+                        return subprocess.CompletedProcess(arguments, status, output, b"sensitive data")
+                    return real(root, *arguments, **options)
+
+                with self.legacy_global_config(text), mock.patch.object(gate, "git", side_effect=fail_match):
+                    with self.assertRaises(OSError) as error:
+                        store._transport_config()
+                self.assertNotIn("sensitive", str(error.exception))
+        for ending in (b"\n", b"\r\n"):
+            with self.subTest(ending=ending):
+                def crlf_match(root, *arguments, **options):
+                    reply = real(root, *arguments, **options)
+                    if arguments[:3] == ("config", "--file=-", "--get-urlmatch"):
+                        reply.stdout = reply.stdout.replace(b"\n", ending)
+                    return reply
+
+                with self.legacy_global_config(text), mock.patch.object(gate, "git", side_effect=crlf_match):
+                    replay = store._transport_config()
+                scoped = [value for key, value in replay if key == f"http.{address}.extraheader"]
+                self.assertEqual(self.effective_values((0, scoped)), ["Authorization: fixture", "X-Fixture: scoped"])
+
+    def test_legacy_first_match_proxy_reordering_refuses_before_fetch(self):
+        clone = self.shallow_clone()
+        extra = self.included("first-proxy.config", "[core]\n\tgitProxy = conditional-proxy\n")
+        condition = f"gitdir:{(clone / '.git').resolve().as_posix()}"
+        text = (f'[includeIf "{condition}"]\n\tpath = {extra}\n'
+                '[core]\n\tgitProxy = global-proxy\n')
+        before = self.repository_state(clone)
+        with self.legacy_global_config(text):
+            with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+                status, output = self.run_main(clone, "--fetch-missing")
+        self.assertEqual(status, 1)
+        self.assertIn("cannot safely replay configuration", output)
+        self.assertNotIn("conditional-proxy", output)
+        self.assertNotIn("global-proxy", output)
+        self.assertEqual(self.fetch_calls(calls), [])
+        self.assertEqual(self.repository_state(clone), before)
+
+        # A genuine inherited prefix keeps Git's first-match order and remains usable.
+        text = ('[core]\n\tgitProxy = global-proxy\n'
+                f'[includeIf "{condition}"]\n\tpath = {extra}\n')
+        with self.legacy_global_config(text):
+            seen = self.scratch_view(clone, proxies=("config", "--get-all", "core.gitproxy"))
+        self.assertEqual(seen["proxies"], (0, ["global-proxy", "conditional-proxy"]))
+
     def test_legacy_conditional_includes_preserve_resets_and_scalar_order(self):
         clone = self.shallow_clone()
         extra = self.included("legacy-conditional.config", "[http]\n\tproxy = http://early.invalid\n"

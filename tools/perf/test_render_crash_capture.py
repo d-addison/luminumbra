@@ -603,11 +603,11 @@ class AdapterTests(unittest.TestCase):
                 adapter.dump(Child(), event(1, code=CRASH), Path('unused.dmp'), 180)
             adapter.close.assert_called_once_with(9)
             with self.assertRaises(OSError):
-                adapter.wait(50)
+                adapter.wait(50)  # short-wait: mocked debugger API takes milliseconds and never waits
             with self.assertRaises(OSError):
                 adapter.resume(event(1, code=CRASH), 0x80010001)
             last_error.return_value = 121
-            self.assertIsNone(adapter.wait(50))
+            self.assertIsNone(adapter.wait(50))  # short-wait: mocked debugger API takes milliseconds and never waits
 
     def test_missing_native_api_fails_before_spawn_without_fallback(self):
         with mock.patch.object(capture.os, 'name', 'nt'), \

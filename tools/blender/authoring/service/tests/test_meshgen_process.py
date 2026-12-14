@@ -11,11 +11,16 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from luminumbra_author import process as owner
 from luminumbra_author.meshgen_jobs import process_start
 from luminumbra_author.contracts import Refusal
 sys.path.append(str(Path(__file__).resolve().parents[5] / "tools" / "ci"))
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tools/ci"))
+from hang_guard import HANG_GUARD_SECONDS
 
 
 def stat_bytes(pid, parent, start, comm=b'worker', state=b'S'):

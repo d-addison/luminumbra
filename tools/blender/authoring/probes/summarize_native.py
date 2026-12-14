@@ -44,8 +44,8 @@ def main():
     for receipt in sorted(native.glob('*/command-receipt.json')):
         report['historical_attempts'].append({'receipt': str(receipt), 'status': read_json(receipt)['status']})
     for name, path in [('source_checkout', SOURCE)]:
-        report[name] = {'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=path, text=True).strip(),
-                        'status': subprocess.check_output(['git', 'status', '--short'], cwd=path, text=True)}
+        report[name] = {'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=path, text=True, encoding="utf-8", errors="strict").strip(),
+                        'status': subprocess.check_output(['git', 'status', '--short'], cwd=path, text=True, encoding="utf-8", errors="strict")}
     report['remaining'] = ['Installed production SDK/service and module contracts', 'Faithful prefab/material compiler',
         'Engine viewport color/depth/picking/performance', 'Executable visual language and components',
         'General morph/retarget/IK/physical-animation systems', 'Game-owned production acceptance and v0.4 integration']
