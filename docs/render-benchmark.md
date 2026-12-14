@@ -19,7 +19,10 @@ manifest v1 and FSD2 payload v3 are unaffected.
 
 All three render benchmark formats record a top-level `gl_renderer` object.
 Its `vendor`, `renderer` and `version` strings come from the startup GL context.
-The `software` boolean records whether the driver identifies a software device.
+The `software` boolean is true for software devices and Mesa's D3D12 translation
+layer. The latter can use a physical GPU but cannot supply native OpenGL timings.
+Validators also reject a `renderer` starting with `D3D12 (` in older reports
+that recorded `software` as false.
 For v3 and v4 the strings must agree with `adapter`. Recapture older results
 without this evidence before validating timings.
 
@@ -27,12 +30,13 @@ New options are:
 
 - `--render-benchmark-schema v2|v3|v4` selects the artifact format; absent means v2.
   Unknown versions are refused with exit 2 before world creation.
-- `--allow-software-renderer` lets a diagnostic run proceed after the client
-  detects a software renderer such as llvmpipe. By default the client reports
-  `SoftwareGlRendererRefused`, names the timing mode and exits 2 before warmup.
+- `--allow-software-renderer` lets a diagnostic run proceed on a software
+  renderer such as llvmpipe or on Mesa D3D12. By default the client reports
+  `SoftwareGlRendererRefused`, names the timing mode and renderer type, and
+  exits 2 before warmup.
   This applies to benchmarks, runtime boot metrics, GPU pass timing, frame
   attribution, profile flights, performance scenarios and the foliage GPU
-  budget. The flag leaves `software` true on software devices. These results
+  budget. The flag leaves `software` true in both cases. These results
   cannot qualify as hardware timings. Gameplay and visual-only captures need
   no flag.
 - `--capture-size WxH` requests an undecorated framebuffer of that pixel size,

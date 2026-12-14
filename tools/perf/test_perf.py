@@ -68,8 +68,8 @@ def run_document(samples: list[float], key: str = "same") -> dict:
 
 
 def hardware_renderer():
-    return dict(vendor="Microsoft Corporation", renderer="D3D12 (NVIDIA GeForce RTX 4070)",
-                version="4.5 Mesa", software=False)
+    return dict(vendor="NVIDIA Corporation", renderer="NVIDIA GeForce RTX 5070 Ti/PCIe/SSE2",
+                version="4.6.0 NVIDIA 580.0", software=False)
 
 
 def far_capture():
@@ -143,15 +143,25 @@ class GlRendererValidationTest(unittest.TestCase):
                 self.assertEqual(perf.validate_run(document), [])
 
     def test_validate_requires_hardware_for_opengl_and_ladder_timings(self):
+        translated = dict(vendor="Microsoft Corporation", renderer="D3D12 (NVIDIA GeForce RTX 5070 Ti)",
+                          version="4.6 (Core Profile) Mesa 24.0", software=False)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "timing.json"
             for ladder in (False, True):
                 for renderer, refusal in (
                     (None, "missing gl_renderer"),
                     (dict(hardware_renderer(), renderer="llvmpipe", software=True), "software"),
+                    (translated, "Mesa D3D12 translation layer"),
+                    (dict(translated, software=True), "Mesa D3D12 translation layer"),
+                    (dict(translated, vendor="Mesa", renderer="D3D12 (AMD Radeon RX 6800 XT)"),
+                     "Mesa D3D12 translation layer"),
                     (dict(hardware_renderer(), software=0), "boolean"),
                     (dict(hardware_renderer(), version=""), "version"),
                     (hardware_renderer(), ""),
+                    (dict(hardware_renderer(), vendor="Microsoft Corporation"), ""),
+                    (dict(translated, vendor="AMD",
+                          renderer="AMD Radeon RX 6800 XT (radeonsi, LLVM 18.1.8)"), ""),
+                    (dict(translated, vendor="Mesa", renderer="AMD Radeon RX 6800 XT D3D12 (metadata)"), ""),
                 ):
                     document = far_capture() if ladder else run_document([1.0, 2.0])
                     if renderer is None:

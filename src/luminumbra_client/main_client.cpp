@@ -2566,10 +2566,14 @@ int main(int argc, char* argv[]) {
              .frame_csv = frame_csv_enabled,
              .frame_attribution = frame_attribution_enabled});
         if (!mode.empty()) {
+            const auto* reason = luminumbra::core::IsMesaD3D12GlRenderer(gl_renderer.renderer)
+                                     ? "Mesa D3D12 translation layer"
+                                     : "software GL renderer";
             LUMINUMBRA_CORE_ERROR(
-                "SoftwareGlRendererRefused: {} requires a hardware GPU. Use a GPU-backed display "
-                "or --allow-software-renderer for diagnostics only.",
-                mode);
+                "SoftwareGlRendererRefused: {} cannot use the {} for native GPU timing. "
+                "Use a native GPU driver or --allow-software-renderer for diagnostics only.",
+                mode,
+                reason);
             teardown_client(ignore_shutdown, [] {});
             return 2;
         }

@@ -307,8 +307,10 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertIn("compare_runtime_boot.py", runner)
         self.assertIn('"--$CacheRole"', runner)
         self.assertIn("gl_renderer = $metrics.gl_renderer", runner)
-        self.assertLess(runner.index("if ($metrics.gl_renderer.software)"),
-                        runner.index("if ($CacheRole"))
+        before_cache_check = runner[:runner.index("if ($CacheRole")]
+        self.assertIn("$metrics.gl_renderer.renderer.StartsWith('D3D12 (', [StringComparison]::Ordinal)",
+                      before_cache_check)
+        self.assertIn("if ($metrics.gl_renderer.software)", before_cache_check)
         self.assertIn("shader_cache = $metrics.shader_cache", runner)
         recorder = (ROOT / "src/luminumbra_client/app/RuntimeStateRecorder.cpp").read_text(encoding="utf-8")
         self.assertIn("luminumbra.runtime_boot.v3", recorder)

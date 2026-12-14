@@ -414,14 +414,16 @@ then to code.
 
 ## Render capture state
 
-Native client timings need a display backed by a real GPU, even with a hidden
+Native client timings need a GPU running OpenGL directly, even with a hidden
 window. On WSLg, use `DISPLAY=:0`, `WAYLAND_DISPLAY=wayland-0` and
 `XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir`. Check the startup `LUMINUMBRA:` line
-for the GL vendor, renderer and version. Benchmarks, boot metrics, profiling
-and timing scenarios refuse software renderers before warmup. The
+for the GL vendor, renderer and version. A renderer such as
+`D3D12 (NVIDIA GeForce RTX 5070 Ti)` identifies Mesa's D3D12 translation layer.
+Benchmarks, boot metrics, profiling and timing scenarios refuse this layer
+and software renderers before warmup. The
 [`--allow-software-renderer` flag](render-benchmark.md)
-permits diagnostics only. Timing validators reject software or missing renderer
-evidence even with this flag.
+permits diagnostics only. Timing validators reject both kinds of results
+and captures with missing renderer evidence.
 
 When sampling OpenGL with `perf.py run`, supply `--renderer opengl --evidence PATH`
 and have the workload write its native JSON there on every iteration. The runner

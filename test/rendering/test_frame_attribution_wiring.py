@@ -905,6 +905,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
         guard = block(self.main, "if (gl_renderer.software)")
         self.assertIn("scenario_config.software_renderer_refusal(", guard)
         self.assertIn("SoftwareGlRendererRefused", guard)
+        self.assertIn("Mesa D3D12 translation layer", guard)
         self.assertIn("return 2;", guard)
         self.assertIn('j["gl_renderer"] = gl_renderer.report()', self.main)
         self.assertIn('runtime_boot_recorder.set_gl_renderer(gl_renderer.report())', self.main)
