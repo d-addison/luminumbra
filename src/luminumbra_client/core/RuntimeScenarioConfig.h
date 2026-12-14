@@ -217,6 +217,9 @@ struct RuntimeScenarioConfig {
     bool active() const {
         return !scenario.empty();
     }
+    bool perf_lever_timing() const {
+        return scenario == "perf_lever_timing";
+    }
     bool auto_world_smoke() const {
         return scenario == "auto_world_smoke";
     }

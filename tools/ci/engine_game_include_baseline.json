@@ -943,6 +943,11 @@
     ],
     [
       "luminumbra_client_qa",
+      "src/luminumbra_client/core/scenarios/PerfLeverTiming.cpp",
+      "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "luminumbra_client_qa",
       "src/luminumbra_client/core/scenarios/PersistenceRoundtrip.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
