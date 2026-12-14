@@ -1116,7 +1116,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(selector, "python-version", 10), "${{ steps.floor.outputs.version }}")
         self.assertIn("check_python_floor.py --print-floor", job)
         self.assertIn("python3 -B tools/ci/ci_paths.py python-tests", job)
-        self.assertIn("python3 -m pip install numpy Pillow jsonschema", job)
+        self.assertIn("list: pip/floor.txt", job)
+        self.assertIn("python: python3", job)
+        for pin in ("numpy==", "Pillow==", "jsonschema=="):
+            self.assertIn(pin, (ROOT / "tools/ci/packages/pip/floor.txt").read_text(encoding="utf-8"))
         self.assertNotIn("python-floor", value(ci["linux-result"], "needs", 4))
         self.assertNotIn("python-floor", REQUIRED_CONTEXT_JOBS["ci.yml"])
         floor_step = next(step for step in steps(job) if "id: floor" in step)
@@ -1886,18 +1889,10 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         for step in (install, compile_shaders):
             self.assertIsNone(value(step, "if", 8))
             self.assertIsNone(value(step, "continue-on-error", 8))
-        self.assertEqual(value(install, "run", 8).splitlines(), [
-            "sudo timeout --kill-after=30s 5m apt-get -o Acquire::Retries=3 "
-            "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update",
-            "sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 "
-            "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends glslang-tools",
-        ])
-        # The always-run shader step refreshes the index once for the whole lane.
-        dependencies = value(named["Install fast validation dependencies"], "run", 8)
-        self.assertNotIn("apt-get update", dependencies)
-        self.assertTrue(dependencies.startswith(
-            "sudo timeout --kill-after=30s 10m apt-get -o Acquire::Retries=3 "
-            "-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y"))
+        self.assertEqual(value(install, "list", 10), "apt/shader.txt")
+        self.assertEqual((ROOT / "tools/ci/packages/apt/shader.txt").read_text(encoding="utf-8").split(),
+                         ["glslang-tools"])
+        self.assertEqual(value(named["Install fast validation dependencies"], "list", 10), "apt/fast.txt")
         self.assertLess(steps(fast).index(install), steps(fast).index(named["Install fast validation dependencies"]))
         self.assertEqual(value(compile_shaders, "run", 8).splitlines(), [
             "python3 -I -B tools/ci/test_compile_shaders.py --validator glslangValidator",
@@ -2054,7 +2049,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(restore, "if", 8), scene_or_native)
         self.assertNotIn("restore-keys:", restore)
         key = value(restore, "key", 10)
-        self.assertTrue(key.startswith("fast-deps-v1-${{ runner.os }}-${{ hashFiles("))
+        self.assertTrue(key.startswith("sources-v1-${{ runner.os }}-core-${{ hashFiles("))
         for path in ("CMakeLists.txt", "vendor/CMakeLists.txt", "tools/ci/deps-lock.json",
                      "tools/ci/offline_deps.py", "tools/ci/path_safety.py", "tools/ci/jolt_startup.py",
                      "cmake/jolt_startup.cmake", "cmake/patches/jolt-startup.*"):
@@ -2228,19 +2223,19 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_every_preexisting_ci_job_definition_is_unchanged(self):
         # Pin literal check names and existing limits and gates.
         expected = {
-            "python-floor": "9611fc9766f46819ce5ee46208017f54fecb207a8ee4c1e08323a4d05f6323ba",
+            "python-floor": "3961aa94287837e9772dc4a81e1b4a2c77f457ca73034be1e651055658d6c66d",
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Qualification target partitions and their required-name aggregate.
             "linux-gcc-build-1": "202328720fec33624cb1df7c270a73c5179c8d00e569df41389d7ad4754d2f3a",
             "linux-gcc-build-2": "29771dacf7c588431c3023b5e4d9e49daefbd90c9d9d6700544b0015603daf0f",
             "linux-gcc-build-3": "a6e79b3e08322a833c24b4aef92d05ebabef308fc5d174c743e2803e5d7c0c0f",
             "linux-gcc-build-4": "a26c04d89602aa989f405ad25882264780f16c120f79c2bce6d3aa83ceef2d50",
-            "linux": "3146cc412993b52d41ef5b4bf6ef89c7b65e4b407c1e7824c64958bd968d6195",
-            "gns-compile-probe": "9a6691ecbecf31589ac7556f340ea7cfafbece1655a091e6df68909d3d98f342",
-            "diligent-rhi": "7eb20366aee5fc3915ea439e9e0838020322ff9ca8afb18fb47b743e12cba9e4",
+            "linux": "03a1a51ad503571fa69ca1d5f2e82239529ab07e9b90715670504d89d8a28a76",
+            "gns-compile-probe": "575722fb974bf4b37654b7a243ede0ce6bf87d056aa8c1f43fa96498a407190e",
+            "diligent-rhi": "2ba89e875e28d6a821ed465ee93304c7f0a84004d2d8ed16a492d24481c82521",
             "linux-result": "bad9fdbe391c7f330f54191aa4e6d6771852d66ffcb0ea1f885ba4f9352aaa7d",
-            "lint": "8a67d3b7156353fd915c6d6e64b50ff639bbf5131c881746ee68cb7bbdc5ad1e",
-            "tidy-shard": "dbbd869671203d24b160d20e6b4177fda909896aa96919d10056baa9675dc4d6",
+            "lint": "3650ef9db8a0b1f296fa4f85cf09dd4dc268244caf704c6cca85fc031065a14e",
+            "tidy-shard": "4c6a12fe4f8c45849ee863403b1b9c7e145a95b22e017ec2c17284ea08e80813",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
             # Includes the trusted-base Python text encoding baseline check.
             "public-tree": "217730e75ffb0f05806fe537a32e2e63c19c0701b80a9ce22aa07e3da616fe89",
@@ -5565,8 +5560,8 @@ class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
         writers = set()
         for path in (ROOT / ".github/workflows").glob("*.yml"):
             workflow = path.read_text(encoding="utf-8")
-            # Include combined restore/save actions and action-managed package
-            # caches as well as explicit save steps, across every platform lane.
+            # Rolling caches trigger cleanup. Exact package and dependency
+            # caches in the two composites are swept in the same repository budget.
             saves = re.search(r"^\s+(?:- )?uses: actions/cache(?:/save)?@", workflow, re.MULTILINE)
             package_cache = any(
                 setting.strip() != "false"
@@ -5809,7 +5804,10 @@ class WorkflowTestingConfigurePolicyTests(unittest.TestCase):
                 if configure.search(block) is None or "-DBUILD_TESTING=OFF" in block:
                     continue
                 checked.append(f"{path.name}:{name}")
-                lower = block.lower()
+                # Inline installs and package lists both count until every workflow uses lists.
+                lower = block.lower() + "\n" + "\n".join(
+                    (ROOT / "tools/ci/packages" / item).read_text(encoding="utf-8").lower()
+                    for item in re.findall(r"^          list: (\S+)$", block, re.M))
                 with self.subTest(job=checked[-1]):
                     self.assertIn("numpy", lower, "configure with BUILD_TESTING on needs NumPy, or pass -DBUILD_TESTING=OFF")
                     self.assertRegex(lower, r"pillow|python3-pil\b",

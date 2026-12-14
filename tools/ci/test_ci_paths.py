@@ -902,7 +902,10 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
         ])
         self.assertEqual(lane.split("    steps:\n", 1)[1].split("      - name: Install", 1)[0],
                          jobs["linux"].split("    steps:\n", 1)[1].split("      - name: Record job start", 1)[0])
-        self.assertIn("python3-numpy python3-pil python3-jsonschema", lane)
+        self.assertIn("uses: ./tools/ci/packages", lane)
+        self.assertIn("list: apt/python.txt", lane)
+        self.assertCountEqual((ROOT / "tools/ci/packages/apt/python.txt").read_text(encoding="utf-8").split(),
+                              ["python3-numpy", "python3-pil", "python3-jsonschema"])
         self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests\n", lane)
         self.assertNotIn("standalone Python", jobs["linux"])
         self.assertIn("    timeout-minutes: ${{ github.event_name == 'pull_request' && "
