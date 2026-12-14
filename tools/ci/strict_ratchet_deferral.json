@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "selection": "b36ac2704d2d63fcc91bab95d1ba22279c466b031084630407eecb1dc87a40b7",
-  "reason": "The engine shell changes shared client settings, widget and UI headers. The selection exceeds the 40-command CI limit. Six local strict_ratchet.py --tu batches checked all 210 selected commands across 88 files with GCC and Clang against the devel baseline. No new diagnostics were found. Remove this deferral after merge."
+  "selection": "449e189cc4ec8587ce20392a6b8e65aceefbf43929e6d57686d03a402e0a7f6f",
+  "reason": "The hybrid theme tokens live in shared UI headers that every client unit includes, so CI selects 794 compiler-unit pairs, past the 40-pair limit. A full local strict_ratchet.py run against the devel baseline, in a freshly configured worktree with CI's fast GCC and Clang build configuration and no pair limit, analyzed every selected entry (608 unique compiler-unit pairs) and found no new diagnostics beyond the 151 baselined ones. Remove this file once this change has landed."
 }
