@@ -5925,8 +5925,12 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn("bool skybox_follows = false", header)
         lighting = read(CLIENT / "rendering/passes/LightingPass.cpp")
         execute = block(lighting, "void LightingPass::execute(")
-        self.assertIn("skybox_follows && !ctx.far_world_ladder && !ctx.static_studio", execute)
-        self.assertIn("!requested && ctx.gbuffer_fbo.id != 0 && m_lighting_fbo.fbo_id != 0", execute)
+        self.assertIn("skybox_follows && can_test_depth && !ctx.static_studio", compact(execute))
+        self.assertIn("!ctx.far_world_ladder ||", execute)
+        self.assertIn("ctx.gbuffer_depth.id != 0 && PerformanceLevers().Enabled(PerfLever::LadderSkySkip)", compact(execute))
+        self.assertIn('setMat4("u_gbufferInverseProjection", ctx.gbuffer_inverse_projection)', execute)
+        self.assertIn("glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_depth.id)", execute)
+        self.assertIn("!requested && ctx.gbuffer_fbo.id != 0 && m_lighting_fbo.fbo_id != 0", compact(execute))
         early = block(execute, "if (skip_sky)")
         self.assertIn("glClearBufferfv(GL_COLOR, 0, zero.data())", early)
         self.assertIn("glBlitNamedFramebuffer(ctx.gbuffer_fbo.id", early)
@@ -6304,7 +6308,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0xca0e7a67a2020815)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0xd23b10efca96ebdf)
+                         0xfb807e9d6d875c1b)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")

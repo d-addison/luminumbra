@@ -757,11 +757,15 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
     m_geometry_shader =
         std::make_unique<Shader>((root_path / "res/shaders/g_buffer.vert").string().c_str(),
                                  (root_path / "res/shaders/g_buffer.frag").string().c_str());
+    std::vector<std::string> ladder_defines{"LUMINUMBRA_FAR_WORLD_LADDER 1"};
+    if (!PerformanceLevers().Enabled(PerfLever::FarUniformDraws) &&
+        PerformanceLevers().Enabled(PerfLever::FarFlatRecords))
+        ladder_defines.emplace_back("LUMIN_FAR_FLAT_RECORDS 1");
     m_geometry_ladder_shader =
         std::make_unique<Shader>((root_path / "res/shaders/g_buffer.vert").string().c_str(),
                                  (root_path / "res/shaders/g_buffer.frag").string().c_str(),
                                  std::vector<std::string>{},
-                                 std::vector<std::string>{"LUMINUMBRA_FAR_WORLD_LADDER 1"});
+                                 std::move(ladder_defines));
     m_geometry_far_uniforms.Cache(*m_geometry_shader);
     m_geometry_ladder_uniforms.Cache(*m_geometry_ladder_shader);
     if (m_geometry_ladder_shader->IsValid()) {
@@ -1285,7 +1289,10 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
             }
             return true;
         });
-    prepare_far.allow_records = !capture && uniforms.SupportsRecords();
+    // Keep per-tile uniforms until the ladder traversal demonstrates an MDI win.
+    prepare_far.allow_records = !capture &&
+                                !PerformanceLevers().Enabled(PerfLever::FarUniformDraws) &&
+                                uniforms.SupportsRecords();
     const auto far_stats = SubmitSelectedFarWorld(
         input.far_selection,
         [&] {

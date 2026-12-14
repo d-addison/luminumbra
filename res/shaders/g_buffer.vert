@@ -63,6 +63,9 @@ struct FarDrawRecord {
 layout(std430, binding = 4) readonly buffer FarWorldDrawRecords {
     FarDrawRecord u_farRecords[];
 };
+#ifdef LUMIN_FAR_FLAT_RECORDS
+flat out FarDrawRecord farRecord;
+#endif
 uniform int u_farUseRecords;
 
 uniform int u_farWorldLadder;
@@ -105,6 +108,9 @@ void main()
     vec3 worldOrigin = u_farWorldOrigin;
     if (u_farWorldLadder == 1 && u_farUseRecords == 1) {
         vs_out.FarRecord = aFarRecord;
+#ifdef LUMIN_FAR_FLAT_RECORDS
+        farRecord = u_farRecords[aFarRecord];
+#endif
         relativeOrigin = u_farRecords[aFarRecord].relative_origin;
         worldOrigin = u_farRecords[aFarRecord].world_origin;
     }

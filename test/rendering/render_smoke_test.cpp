@@ -10908,7 +10908,23 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
     constexpr int size = 32;
     RenderResourceRegistry resources;
     GBufferPass pass;
-    pass.init_geometry_shader(SourceRoot());
+    {
+        const auto selected = PerfLeverSwitches::Parse("far_uniform_draws");
+        const PerfLeverProbe::Queries queries{};
+        PerfLeverProbe variant(selected, queries, [](std::uint32_t) {});
+        pass.init_geometry_shader(SourceRoot());
+        const auto* ladder = pass.geometry_shader(FarWorldMode::Ladder).get();
+        ASSERT_NE(ladder, nullptr);
+        ASSERT_TRUE(ladder->IsValid()) << ladder->Diagnostic();
+        const GLuint block =
+            glGetProgramResourceIndex(ladder->Id(), GL_SHADER_STORAGE_BLOCK, "FarWorldDrawRecords");
+        ASSERT_NE(block, GL_INVALID_INDEX);
+        constexpr GLenum property = GL_REFERENCED_BY_FRAGMENT_SHADER;
+        GLint referenced = -1;
+        glGetProgramResourceiv(
+            ladder->Id(), GL_SHADER_STORAGE_BLOCK, block, 1, &property, 1, nullptr, &referenced);
+        EXPECT_EQ(referenced, GL_FALSE);
+    }
     pass.init_instanced_static_mesh(SourceRoot());
     pass.init_skinned_mesh(SourceRoot());
     pass.init_gbuffer(resources, size, size);
@@ -10933,7 +10949,11 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
     };
     glViewport(0, 0, size, size);
     glDisable(GL_CULL_FACE);
-    const auto render = [&](bool direct) {
+    const auto render = [&](bool direct,
+                            bool mdi,
+                            bool culled = false,
+                            const char* metric = nullptr) {
+        const unsigned expected = culled ? 1u : 2u;
         input.submit_ladder = [&](const FarWorldPrepareDraw& prepare) {
             const std::array<double, 3> eye{256, 256, 512};
             // A custom tile callback must retain immediate uniform submission.
@@ -10942,14 +10962,36 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
                     EXPECT_FALSE(command.use_draw_record);
                     return prepare(command);
                 });
-            return renderer.Submit(eye, prepare);
+            const auto submitted = renderer.Submit(eye, prepare);
+            EXPECT_EQ(submitted.mdi_commands, pooled && mdi ? expected : 0u);
+            EXPECT_EQ(submitted.mdi_indices, pooled && mdi ? submitted.indices : 0u);
+            return submitted;
         };
         FarIndirectProbe probe;
         const auto stats = pass.execute(ctx, entities, input);
-        EXPECT_EQ(stats.far_region_draws, 2u);
+        EXPECT_EQ(stats.far_region_draws, expected);
         EXPECT_GT(stats.far_water_indices, 0u);
-        EXPECT_EQ(probe.calls, pooled && !direct ? 1 : 0);
-        EXPECT_EQ(probe.commands, pooled && !direct ? 2 : 0);
+        EXPECT_EQ(probe.calls, pooled && !direct && mdi ? 1 : 0);
+        EXPECT_EQ(probe.commands, pooled && !direct && mdi ? static_cast<int>(expected) : 0);
+        // Observation only, never a timing gate. Repeat the same warmed G-buffer
+        // draw on the same pair of allocations. The process switch chooses
+        // coherent or unmapped storage when the fixture uploads its tiles.
+        if (metric && pooled && std::is_same_v<Renderer, FarWorldHandoffRenderer>) {
+            std::array<GLuint, 5> queries{};
+            glGenQueries(static_cast<GLsizei>(queries.size()), queries.data());
+            for (auto query : queries) {
+                glBeginQuery(GL_TIME_ELAPSED, query);
+                const auto repeated = pass.execute(ctx, entities, input);
+                glEndQuery(GL_TIME_ELAPSED);
+                EXPECT_EQ(repeated.far_region_draws, expected);
+            }
+            std::array<GLuint64, 5> elapsed{};
+            for (std::size_t i = 0; i < queries.size(); ++i)
+                glGetQueryObjectui64v(queries[i], GL_QUERY_RESULT, &elapsed[i]);
+            glDeleteQueries(static_cast<GLsizei>(queries.size()), queries.data());
+            std::sort(elapsed.begin(), elapsed.end());
+            ::testing::Test::RecordProperty(metric, std::to_string(elapsed[elapsed.size() / 2]));
+        }
         ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
         glBindFramebuffer(GL_READ_FRAMEBUFFER, pass.gbuffer().fbo_id);
         constexpr std::size_t pixels = size * size;
@@ -10965,7 +11007,13 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         return image;
     };
-    const auto reference = render(true);
+    const auto reference = render(true, false);
+    const auto ordinary = render(false, false);
+    EXPECT_EQ(std::memcmp(reference.data(), ordinary.data(), reference.size() * sizeof(float)), 0);
+    const auto switches = PerfLeverSwitches::Parse("far_uniform_draws");
+    ASSERT_TRUE(switches.Error().empty()) << switches.Error();
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
     if (pooled) {
         // Upload errors must discard all provisional draws and leave the next pass usable.
         input.submit_ladder = [&](const FarWorldPrepareDraw& prepare) {
@@ -10975,6 +11023,8 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
             EXPECT_EQ(failed.draws, 0u);
             EXPECT_EQ(failed.indices, 0u);
             EXPECT_EQ(failed.water_indices, 0u);
+            EXPECT_EQ(failed.mdi_commands, 0u);
+            EXPECT_EQ(failed.mdi_indices, 0u);
             ExpectSubmissionDiagnostic(renderer, failed);
             return failed;
         };
@@ -10984,8 +11034,18 @@ void ExpectFarGBufferParity(Renderer& renderer, bool pooled) {
         ExpectFarWorldUniformsReset(pass.geometry_shader(FarWorldMode::Ladder)->Id());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
-    const auto actual = render(false);
+    const auto actual = render(false, true, false, "mdi_flat_ns");
     EXPECT_EQ(std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)), 0);
+    // Keep a separate shader link for the original fragment record lookup.
+    const auto legacy = PerfLeverSwitches::Parse("far_uniform_draws,far_flat_records");
+    PerfLeverProbe old_records(legacy, ids, [](std::uint32_t) {});
+    pass.init_geometry_shader(SourceRoot());
+    const auto original = render(false, true, false, "mdi_reference_ns");
+    EXPECT_EQ(std::memcmp(reference.data(), original.data(), reference.size() * sizeof(float)), 0);
+    const auto defaults = PerfLeverSwitches::Parse("");
+    PerfLeverProbe uniform(defaults, ids, [](std::uint32_t) {});
+    const auto baseline = render(false, false, false, "uniform_ns");
+    EXPECT_EQ(std::memcmp(reference.data(), baseline.data(), reference.size() * sizeof(float)), 0);
     pass.destroy_instanced_static_mesh();
     pass.destroy_skinned_mesh();
     pass.destroy_gbuffer(resources);

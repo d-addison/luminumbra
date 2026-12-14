@@ -258,28 +258,42 @@ existing native runner cases require far-mode rows and the dynamic startup log.
 
 ### Far submission controls
 
-Far terrain uses unmapped pooled geometry. Compare the switches in separate
-processes with the same surface-flight traversal and ladder diagnostics.
-The four-arm flat-lands sweep remains unchanged.
+The default far path submits per-tile uniforms and uses unmapped pooled
+geometry. Compare these switches in separate processes with the same
+surface-flight traversal and ladder diagnostic declaration. Pool creation
+precedes rendering. The four-arm flat-lands sweep remains unchanged.
 
 | Token in `LUMIN_PERF_LEVERS_OFF` | Effect |
 |---|---|
+| `far_uniform_draws` | Use multi-draw indirect for the eligible pooled prefix. Diagnostics and immediate fallbacks keep their original submission order. |
 | `far_unmapped_geometry` | Request persistent coherent geometry mapping where supported. |
-| `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. |
+| `far_command_reuse` | Upload staged records and indirect commands every pass, even when the bytes match. Use with `far_uniform_draws`. |
+| `far_flat_records` | With `far_uniform_draws` off, restore the dependent fragment SSBO lookup. Uniform submission is a negative control. |
 | `far_pool_split` | Restore 64 MiB vertex and 32 MiB index storage. The new split is 40 and 56 MiB within the same 96 MiB store. Custom capacities and tier admission stay independent. |
+| `ladder_sky_skip` | Shade the full lighting quad when the ladder is active. |
 
 Far draw results track submitted indirect commands and indices. The draw
 path can consume a conservative visibility proof when the frame supplies one.
 
 ### Ladder submission and pass checks
 
-The pool reserves 96 MiB across vertex and index storage. Exhaustion preserves
-the ordered immediate fallback. Matching staged records and commands can
-reuse their existing uploads.
+The matched audit workload needed about 99.7 MiB for indices alone. A single
+96 MiB store cannot hold the complete working set. Pool exhaustion retains
+the ordered immediate fallback. The MDI shader now fetches the record in the
+vertex stage and passes flat values to the fragment stage. Geometry and live
+cell reads still implement exact ownership, including constant-axis handling
+at half-open boundaries. A single run comparing MDI with uniform submission
+cannot separate shader cost from mapping cost. Keep uniform draws as the
+default until the native comparison demonstrates a gain.
 
 The tile visibility proof conservatively checks decoded bounds against the
 zero-to-one frustum and keeps any tile with ambiguous child coverage.
 Submission diagnostics count the indices that were actually drawn.
+
+Lighting tests against the separate D32F depth copy when the sky composite
+will replace the clear background. Every positive reversed depth, including
+distant ladder geometry, still uses the original depth for reconstruction.
+Studio and contribution diagnostics remain excluded.
 
 ### Offline ladder comparison
 
