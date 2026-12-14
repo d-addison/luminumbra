@@ -1086,6 +1086,8 @@ jobs:
           else
             python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
           fi
+      - name: Check quoted relative includes
+        run: python3 -I -B tools/ci/check_relative_includes.py --root .
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py
