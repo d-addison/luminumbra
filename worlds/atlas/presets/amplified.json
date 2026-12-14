@@ -1,21 +1,21 @@
 {
   "name": "Amplified",
   "description": "Minecraft-Amplified style: towering peaks, deep valleys, perched alpine lakes and cliffs. Deliberately exaggerated (not DEM-realistic).",
-  "schema_rev": 8,
+  "schema_rev": 9,
   "realism_exempt": true,
   "generation_params": {
     "terrain": {
-      "surface_sampling_revision": 2,
-      "base_frequency": 0.0095,
+      "surface_sampling_revision": 3,
+      "base_frequency": 0.005,
       "base_amplitude": 78.0,
       "octaves": 6,
-      "persistence": 0.5,
+      "persistence": 0.38,
       "lacunarity": 2.0,
       "height_offset": 28.0,
       "shaping": {
         "continentalness_frequency": 0.0011,
         "erosion_frequency": 0.0016,
-        "peaks_frequency": 0.0032,
+        "peaks_frequency": 0.0018,
         "peaks_amplitude": 70.0,
         "domain_warp_amplitude": 26.0,
         "domain_warp_frequency": 0.0035,
@@ -24,6 +24,7 @@
         "peaks_spline": [[-1.0, 0.0], [0.2, 0.06], [0.6, 0.45], [1.0, 1.0]]
       },
       "island_mask_enabled": true,
+      "island_mask_frequency": 0.00065,
       "hydro": {
         "enabled": true,
         "iterations": 8,
@@ -37,7 +38,7 @@
       }
     },
     "biomes": {
-      "table": "common/biomes.json",
+      "table": "common/atlas_biomes.json",
       "temperature_frequency": 0.005,
       "humidity_frequency": 0.005,
       "relief_enabled": true,
@@ -47,7 +48,7 @@
       "caves_enabled": true,
       "cave_frequency": 0.03,
       "rivers_enabled": true,
-      "river_frequency": 0.0016,
+      "river_frequency": 0.0008,
       "river_depth": 5.0,
       "river_pv_min": -1.0,
       "river_pv_max": -0.84,

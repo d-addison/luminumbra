@@ -11,6 +11,9 @@ struct DeveloperWidgetService {
     Debug::AvailabilityFn available = {};
     Debug::DrawFn contents = {};
     std::function<void(bool)> visibility_changed = {};
+    std::vector<UI::Parameter> parameters = {};
+    UI::ParameterAccess access = {};
+    std::function<const std::vector<UI::Parameter>*()> current_fields = {};
 };
 using DeveloperWidgetServices = std::map<std::string, DeveloperWidgetService>;
 std::vector<Debug::WidgetDef> RegisterDeveloperWidgets(const DeveloperWidgetServices& services);

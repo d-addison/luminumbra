@@ -442,11 +442,10 @@ TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
                             EXPECT_LT(luma, 20);
                         }
                         if (phase == 1 && moon_up > 0) {
-                            // Fully lit lunar ground stays below 75% of this material's
-                            // daylight value; a bright key fails this. Issue #2199 raised
-                            // the bound from 40% so the clear-moon release gate (frame
-                            // mean >= 35) passes; #2202 tracks restoring a darker night.
-                            EXPECT_LE(luma, .75f * day_luma);
+                            // Limit reflected moonlight independently of the frame-mean
+                            // gate. Brightening the sky cannot hide overlit ground here.
+                            EXPECT_LE(luma / day_luma, .50f)
+                                << "night " << luma << " day " << day_luma;
                             if (moon_up == 1) {
                                 EXPECT_GE(luma, 28);
                                 if (albedo.g > albedo.r) {
