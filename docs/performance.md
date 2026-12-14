@@ -68,7 +68,7 @@ or warm runs without hits are unevaluated (exit 3); malformed input, a malformed
 repeated completion marker, or a marker before the last summary exits 2. All supplied runs must pass for
 exit 0. Store skip counters explain why a cold run may have stored nothing.
 
-Runtime boot metrics use schema `luminumbra.runtime_boot.v2`. The top-level
+Runtime boot metrics use schema `luminumbra.runtime_boot.v3`. The top-level
 `shader_cache` object in `runtime_boot.json` has the same fields, order and tokens
 as the summary line: `state`, `reason`, `formats`, `hits`, `misses`, `rejects`,
 `stores`, `skip_zero_length`, `skip_too_large`, `skip_short_write`,
@@ -84,16 +84,18 @@ Each directory holds a `runtime_boot.json`; any nonempty subset of roles works.
 Warm captures require an enabled cache and at least one hit. Fill captures require
 at least one store. A cold capture is only a baseline and is never refused for its
 cache state. Refusals name the cause, exit 1, and emit no comparison. Invalid input,
-including schema v1 captures that predate cache recording, exits 2. Passing captures
-exit 0; when cold and warm are both supplied, the comparison contains cold divided
-by warm for p50/p95/p99, rounded to four decimal places. Zero warm timings or
+including v1 captures without cache evidence and v2 captures without renderer
+evidence, exits 2. Passing captures exit 0. With both cold and warm captures,
+the tool divides cold by warm for p50/p95/p99 and rounds the ratios to four
+decimal places. Zero warm timings or
 unrepresentable ratios produce JSON `null`. Without `--json`, the tool prints each
 capture and its refusal reason or `OK`.
 
 The manual `test/performance/run_runtime_boot_metrics.ps1` runner accepts
 `-CacheRole fill` or `-CacheRole warm` to apply these checks to its capture before
-budget evaluation. Its default `-CacheRole none` omits cache validation. Every run
-copies `shader_cache` into the observed block of `runtime_boot_summary.json`.
+budget evaluation. Its default `-CacheRole none` skips the cache check. The
+runner requires hardware renderer evidence for every cache role. Each run
+copies `gl_renderer` and `shader_cache` into the observed block of `runtime_boot_summary.json`.
 
 ### Cold, warm and corrupt identity
 
@@ -411,6 +413,19 @@ measurement so a change can be traced from end-to-end symptoms to a subsystem an
 then to code.
 
 ## Render capture state
+
+Native client timings need a display backed by a real GPU, even with a hidden
+window. On WSLg, use `DISPLAY=:0`, `WAYLAND_DISPLAY=wayland-0` and
+`XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir`. Check the startup `LUMINUMBRA:` line
+for the GL vendor, renderer and version. Benchmarks, boot metrics, profiling
+and timing scenarios refuse software renderers before warmup. The
+[`--allow-software-renderer` flag](render-benchmark.md)
+permits diagnostics only. Timing validators reject software or missing renderer
+evidence even with this flag.
+
+When sampling OpenGL with `perf.py run`, supply `--renderer opengl --evidence PATH`
+and have the workload write its native JSON there on every iteration. The runner
+includes `gl_renderer` in the comparability key and refuses device changes.
 
 For Windows OpenGL GPU evidence with RenderDoc or Nsight Graphics, follow the
 [GPU capture recipe](gpu-capture-recipe.md), including the separate timestamp run

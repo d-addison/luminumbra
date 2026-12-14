@@ -344,6 +344,11 @@ def verdict_reason(verdict, data, cell):
         return 'verdict-does-not-match-capture: workload_kind'
     if verdict['adapter'] != adapter_triple(data):
         return 'verdict-does-not-match-capture: adapter'
+    try:
+        if perf.require_hardware_gl_renderer(data) != perf.require_hardware_gl_renderer(verdict):
+            return 'verdict-does-not-match-capture: gl_renderer'
+    except ValueError as error:
+        return str(error)
     if verdict['frames'] != data.get('frames'):
         return 'verdict-does-not-match-capture: frames'
     if floor['p99_ms'] != capture_p99:
@@ -352,9 +357,13 @@ def verdict_reason(verdict, data, cell):
 
 
 def verdict_passes(verdict):
-    return (isinstance(verdict, dict) and verdict.get('schema') == VERDICT_SCHEMA
-            and isinstance(verdict.get('floor'), dict)
-            and verdict['floor'].get('verdict') == 'pass')
+    if (not isinstance(verdict, dict) or verdict.get('schema') != VERDICT_SCHEMA
+            or not isinstance(verdict.get('floor'), dict)):
+        return False
+    try:
+        return render_budget.verdict_passes(verdict)
+    except ValueError:
+        return False
 
 
 def valid_adapter(adapter):
