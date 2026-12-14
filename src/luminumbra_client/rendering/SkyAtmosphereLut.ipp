@@ -329,7 +329,7 @@ void main() {
 // Compile + link a compute program from source through the shared cached factory. Returns 0 on
 // failure (caller falls back to CPU).
 AttributedGl::Program compile_compute(const char* src) {
-    return CreateCachedComputeProgram(src).program;
+    return CreateLegacyCachedComputeProgram(src).program;
 }
 
 } // namespace

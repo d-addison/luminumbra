@@ -19,7 +19,7 @@ constexpr std::size_t kLuminanceInfoLogChars = 511;
 } // namespace
 
 AttributedGl::Program create_compute_program(const char* compute_source) {
-    auto result = CreateCachedComputeProgram(compute_source);
+    auto result = CreateLegacyCachedComputeProgram(compute_source);
     if (result.failure == ComputeProgramFailure::Compile) {
         LUMINUMBRA_CORE_ERROR("Compute shader compilation failed: {}",
                               result.log.substr(0, kLuminanceInfoLogChars));

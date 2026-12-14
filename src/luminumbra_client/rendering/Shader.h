@@ -22,7 +22,7 @@ enum class ComputeProgramFailure {
     Link
 };
 struct ComputeProgramResult {
-    AttributedGl::Program program{};
+    Rhi::Program program{};
     ComputeProgramFailure failure = ComputeProgramFailure::None;
     // Driver info log of the failed stage, at most kComputeInfoLogBytes characters.
     std::string log;
@@ -30,9 +30,17 @@ struct ComputeProgramResult {
 inline constexpr std::size_t kComputeInfoLogBytes = 2047;
 // Loads the linked binary from the cache when it is enabled and usable. A miss, a rejected
 // binary or a disabled cache compiles and links from source and, when the cache is enabled,
-// stores the binary. On failure `program` is 0 and `failure` and `log` describe the stage;
+// stores the binary. On failure `program` is empty and `failure` and `log` describe the stage;
 // the caller decides what to log. Must run on the GL context thread.
 ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source);
+
+// Transitional entry point for compute passes that still own a GL program.
+struct LegacyComputeProgramResult {
+    AttributedGl::Program program{};
+    ComputeProgramFailure failure = ComputeProgramFailure::None;
+    std::string log;
+};
+LegacyComputeProgramResult CreateLegacyCachedComputeProgram(std::string_view compute_source);
 
 class Shader {
 public:

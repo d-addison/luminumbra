@@ -526,7 +526,7 @@ namespace {
 // Compute-program helper over the shared cached factory. Returns 0
 // on any failure so the caller can fall back to the CPU scatter path.
 AttributedGl::Program compile_compute_program(const std::string& source) {
-    auto result = CreateCachedComputeProgram(source);
+    auto result = CreateLegacyCachedComputeProgram(source);
     if (result.failure == ComputeProgramFailure::Compile) {
         LUMINUMBRA_CORE_WARN("FoliagePass: grass_scatter.comp compile failed: {}", result.log);
     } else if (result.failure == ComputeProgramFailure::Link) {

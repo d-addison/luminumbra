@@ -12277,26 +12277,24 @@ public:
 std::vector<std::uint32_t> CreateAndDispatch(std::string_view source) {
     auto result = Luminumbra::Rendering::CreateCachedComputeProgram(source);
     EXPECT_EQ(result.failure, Luminumbra::Rendering::ComputeProgramFailure::None) << result.log;
-    if (result.program == 0) {
+    if (!result.program) {
         return {};
     }
-    auto values = Dispatch(result.program);
-    Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, result.program);
-    return values;
+    return Dispatch(Luminumbra::Rendering::Rhi::Gl::program_name(result.program.handle()));
 }
 
 void ExpectSourceFailures() {
     const ScopedExpectedShaderErrors expected_errors;
     const auto compile_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
         "#version 450 core\nlayout(local_size_x = 1) in;\nvoid main() { undeclared = 1; }\n");
-    EXPECT_EQ(static_cast<std::uint32_t>(compile_failure.program), 0u);
+    EXPECT_FALSE(compile_failure.program);
     EXPECT_EQ(compile_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Compile);
     EXPECT_FALSE(compile_failure.log.empty());
     EXPECT_LE(compile_failure.log.size(), Luminumbra::Rendering::kComputeInfoLogBytes);
     const auto link_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
         "#version 450 core\nlayout(local_size_x = 1) in;\nvoid missing();\n"
         "void main() { missing(); }\n");
-    EXPECT_EQ(static_cast<std::uint32_t>(link_failure.program), 0u);
+    EXPECT_FALSE(link_failure.program);
     EXPECT_EQ(link_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Link);
     EXPECT_FALSE(link_failure.log.empty());
 }

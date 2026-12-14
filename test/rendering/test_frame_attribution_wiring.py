@@ -81,7 +81,7 @@ def program_creation_sites(source):
     functions = cpp_functions(masked)
     pattern = re.compile(
         r"std\s*::\s*make_unique\s*<\s*(?:Rendering\s*::\s*)?(?:Shader|StaticDrawPass)\s*>\s*\("
-        r"|\b(?:CreateCachedComputeProgram|create_compute_program|compile_compute|compile_compute_program)\s*\("
+        r"|\b(?:CreateCachedComputeProgram|CreateLegacyCachedComputeProgram|create_compute_program|compile_compute|compile_compute_program)\s*\("
         r"|\bAttributedGl\s*::\s*CreateProgram\s*\(\s*glCreateProgram\b"
     )
     hits = list(pattern.finditer(masked))
@@ -1505,7 +1505,9 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
         ('rendering/rhi/gl/Program.cpp', 'Program::graphics'):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
-        ('rendering/Shader.cpp', 'CreateCachedComputeProgram'):
+        ('rendering/rhi/gl/Program.cpp', 'CreateLegacyCachedComputeProgram'):
+            ("exempt", 'Temporary GL compute factory shared by both ownership paths.'),
+        ('rendering/rhi/gl/Program.cpp', 'CreateCachedComputeProgram'):
             ("exempt", 'Compute program cache/factory internals; callers are classified separately.'),
         ('ui/RmlInterfaces.cpp', 'RmlRenderer::RmlRenderer'):
             ("exempt", 'UI renderer startup, not the world frame loop.'),
@@ -2319,14 +2321,14 @@ class FrameAttributionWiring(unittest.TestCase):
                       block(read(CLIENT / "rendering/ImpostorBake.cpp"),
                             "AttributedGl::Program CompileBakeProgram("))
         # Every raw compute compile goes through one cached factory that owns the phase scope.
-        compute_factory = block(read(CLIENT / "rendering/Shader.cpp"),
-                                "ComputeProgramResult CreateCachedComputeProgram(")
+        compute_factory = block(read(CLIENT / "rendering/rhi/gl/Program.cpp"),
+                                "LegacyComputeProgramResult CreateLegacyCachedComputeProgram(")
         self.assertIn("Phase::ShaderLoad", compute_factory)
         for path, marker in (("rendering/SkyAtmosphereLut.ipp", "AttributedGl::Program compile_compute("),
                              ("rendering/passes/LuminanceMeterPass.cpp", "AttributedGl::Program create_compute_program("),
                              ("rendering/passes/FoliagePass.cpp", "AttributedGl::Program compile_compute_program(")):
             wrapper = block(read(CLIENT / path), marker)
-            self.assertIn("CreateCachedComputeProgram(", wrapper)
+            self.assertIn("CreateLegacyCachedComputeProgram(", wrapper)
             self.assertNotIn("glCreateShader(", wrapper)
             self.assertNotIn("glCompileShader(", wrapper)
         legacy = read(CLIENT / "ui/RmlInterfaces.cpp")
