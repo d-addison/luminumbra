@@ -5884,9 +5884,13 @@ int main(int argc, char* argv[]) {
 
         const bool timelapse_waiting =
             g_app.capture.timelapse_frames > 0 && !timelapse_presentation_ready;
+        const bool fixed_view_capture = benchmark_v3 && !traversal &&
+                                        g_app.capture.profile_fly_seconds <= 0.0 &&
+                                        g_app.capture.timelapse_frames <= 0;
         const bool simulate_frame = !timelapse_waiting && !scenario_config.temporal_audit &&
                                     Measurement::frame_simulation_enabled(benchmark_v4,
                                                                           traversal.has_value(),
+                                                                          fixed_view_capture,
                                                                           measuring_v3,
                                                                           g_app.hud.paused,
                                                                           g_app.capture.timeScale);

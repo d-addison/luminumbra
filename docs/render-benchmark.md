@@ -83,6 +83,14 @@ python3 tools/perf/validate_render_capture.py build/quality.json \
   --qualified-renderer 'NVIDIA GeForce RTX 5070 Ti'
 ```
 
+Fixed-view v3 runs hold simulation, physics and water at the post-entry state
+through warmup, upload waits, measurement and the report frame. This applies
+to both Legacy and Ladder. Streaming, meshing, far-world preparation and
+uploads keep running. The hold starts before warmup because even one water
+update can queue a new far target behind the initial build. A real edit or
+unfinished mesh still counts against settlement. Profile flights and
+timelapses keep their own timing.
+
 Add `--traversal tools/perf/fixtures/surface-flight.traversal` to the client
 command (omit the fixed-view frame count), and supply that same `--traversal`
 path to the checker. This example advances 1800 host ticks (60 seconds of

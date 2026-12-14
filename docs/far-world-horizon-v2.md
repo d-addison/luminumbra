@@ -109,6 +109,15 @@ both cases. Only benchmark warmup gets a larger bounded slice of planning and
 admission work. Synchronous read limits, deadlines and the per-frame work
 allowance during play and measurement stay unchanged.
 
+Check `far_world.frames[].refresh_work` across the measured window. Its
+counters accumulate within a refresh and retain the completed values while
+idle. A new source read and reset of `capture_work` and `admission_work`
+can precede a change in the reported serials. Live water can change within
+one committed generation. The old tiles can still cover while a new target
+is in admission, when `latest_target_ready` and `coverage_settled` are false.
+For a settled fixed-view v3 run, expect unchanged counters, both flags true
+and no further refresh receipt at shutdown.
+
 Benchmark JSON records the normal Ladder binding in `far_world.session_binding`
 and leaves `far_world.diagnostics_binding` inactive. Calibration uses
 `diagnostics_binding` alone. Both records use the same fields. The booleans
