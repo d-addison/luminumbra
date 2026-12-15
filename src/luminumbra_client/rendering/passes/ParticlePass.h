@@ -264,7 +264,10 @@ public:
     // Site identity travels with the emitter through spray compaction. Unbound
     // standalone emitters retain their authored intensity; missing bound sites
     // stop spawning. Existing particles retain their remaining lifetime.
-    void set_waterfall_live_factors(std::span<const float> live_factors);
+    // The landing displacement moves future spray only. Descriptors retain
+    // their deterministic generated origin.
+    void set_waterfall_live_factors(std::span<const float> live_factors,
+                                    std::span<const float> landing_offsets = {});
 
     // per-frame WIND velocity (world-space; horizontal XZ carried in
     // x/z, y usually 0) sampled by the client from the  wind field / replicated
@@ -322,6 +325,7 @@ private:
         double spawn_accumulator = 0.0; // fractional particles carried frame to frame
         uint64_t rng_state = 0;         // xorshift state, render-only
         float spawn_scale = 1.0f;       // live presentation intensity, not authored data
+        float landing_offset_y = 0.0f;
         bool precip_may_have_particles = false;
         bool waterfall_spray = false;
         std::size_t waterfall_site = kInvalidEmitter;

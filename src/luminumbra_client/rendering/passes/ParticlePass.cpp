@@ -587,12 +587,16 @@ uint32_t ParticlePass::add_waterfall_spray(const std::filesystem::path& json_pat
     return id;
 }
 
-void ParticlePass::set_waterfall_live_factors(std::span<const float> live_factors) {
+void ParticlePass::set_waterfall_live_factors(std::span<const float> live_factors,
+                                              std::span<const float> landing_offsets) {
     // At most kMaxEmitters, with one constant-time site lookup per bound spray.
     for (auto& emitter : m_active_emitters) {
         if (!emitter.waterfall_spray || emitter.waterfall_site == kInvalidEmitter) {
             continue;
         }
+        emitter.landing_offset_y = emitter.waterfall_site < landing_offsets.size()
+                                       ? landing_offsets[emitter.waterfall_site]
+                                       : 0.0f;
         const float live = emitter.waterfall_site < live_factors.size()
                                ? live_factors[emitter.waterfall_site]
                                : 0.0f;
@@ -659,6 +663,8 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
     to_spawn = std::min(to_spawn, static_cast<int>(kMaxInstances));
 
     const uint32_t emitter_index = static_cast<uint32_t>(&emitter - m_active_emitters.data());
+    auto origin = emitter.world_origin;
+    origin.y += emitter.landing_offset_y;
     for (int i = 0; i < to_spawn; ++i) {
         Particle& p = m_particles[m_ring_head];
         if (!p.alive) {
@@ -670,10 +676,9 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
         p.age = 0.0f;
         p.lifetime = emitter.data.lifetime;
         p.emitter_index = emitter_index;
-        p.pos = emitter.world_origin +
-                glm::vec3(rng_signed(emitter.rng_state) * emitter.data.origin_extent.x,
-                          rng_signed(emitter.rng_state) * emitter.data.origin_extent.y,
-                          rng_signed(emitter.rng_state) * emitter.data.origin_extent.z);
+        p.pos = origin + glm::vec3(rng_signed(emitter.rng_state) * emitter.data.origin_extent.x,
+                                   rng_signed(emitter.rng_state) * emitter.data.origin_extent.y,
+                                   rng_signed(emitter.rng_state) * emitter.data.origin_extent.z);
         p.vel = emitter.data.base_velocity + glm::vec3(rng_signed(emitter.rng_state),
                                                        rng_signed(emitter.rng_state),
                                                        rng_signed(emitter.rng_state)) *

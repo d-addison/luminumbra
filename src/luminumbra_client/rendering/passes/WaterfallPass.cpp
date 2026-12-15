@@ -1,6 +1,7 @@
 #include "WaterfallPass.h"
 #include "../DiagnosticDrawTable.h"
 #include "../GBufferTargets.h"
+#include "../WaterfallWater.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
 
@@ -45,11 +46,14 @@ bool AnyLiveSheet(const std::vector<float>& live_factors) {
         live_factors.begin(), live_factors.end(), [](float live) { return !(live < 0.02f); });
 }
 
-float SheetTopAt(const Systems::SHIELD_WorldSystem& world, const WaterfallSite& site) {
-    const float bed = world.GetTerrainHeightAt(site.crest.x, site.crest.z);
-    return world.debug_water_grid_at(site.crest.x, site.crest.z)
-               ? std::max(bed, world.live_water_surface_at(site.crest.x, site.crest.z))
-               : bed;
+constexpr float kPoolLift = 0.10f;
+constexpr std::size_t kMaxSpray = 24;
+
+float SupportedHeight(const Systems::SHIELD_WorldSystem& world,
+                      const glm::vec3& point,
+                      const std::optional<LiveWaterCell>& cell) {
+    const float bed = world.GetTerrainHeightAt(point.x, point.z);
+    return cell && cell->depth_mm > 0 ? std::max(bed, cell->surface_y) : bed;
 }
 } // namespace
 
@@ -80,14 +84,14 @@ void WaterfallPass::destroy_geometry() {
             glDeleteBuffers(1, &page.vbo);
     }
     m_pages = std::vector<GeometryPage>{};
-    m_pending_vertices = std::vector<float>{};
+    m_vertices = std::vector<float>{};
     m_uploaded_floats = 0;
     m_adopted_spray = 0;
     m_replace_spray = false;
     m_sheet_sites.clear();
     m_live_factors.clear();
-    m_sheet_tops.clear();
-    m_top_cursor = 0;
+    m_sheet_grids.clear();
+    m_height_cursor = 0;
     m_sheet_draws.clear();
     m_frame_sheet_draws = 0;
     m_sites.clear();
@@ -100,47 +104,59 @@ void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
     // One query per baked site, including the existing two support anchors.
     // Adoption sizes the factor storage; incomplete adoption remains silent.
     if (m_geometry_built) {
-        update_sheet_tops(world);
+        update_sheet_heights(world);
         for (std::size_t i = 0; i < m_sheet_sites.size(); ++i) {
             const float live = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);
             m_live_factors[i] = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;
         }
     }
     if (particle_pass) {
-        particle_pass->set_waterfall_live_factors(m_live_factors);
+        // Spray is bound to the first capped sites in baked order. Follow the
+        // uploaded pool without changing the generated sites or emitter hashes.
+        std::array<float, kMaxSpray> offsets{};
+        for (std::size_t i = 0; i < std::min(kMaxSpray, m_sheet_sites.size()); ++i)
+            offsets[i] = sheet_uniforms(i).foot_y - m_sheet_sites[i].foot.y;
+        particle_pass->set_waterfall_live_factors(m_live_factors, offsets);
     }
 }
 
-void WaterfallPass::update_sheet_tops(const Systems::SHIELD_WorldSystem& world) {
-    // Round-robin inspection AND uploads are bounded to 16 sites/frame. Only the
-    // two top corners (three triangle occurrences) change; foot/pool stay intact.
+void WaterfallPass::update_sheet_heights(const Systems::SHIELD_WorldSystem& world) {
+    // At most 16 visits and 16 whole-site writes (4608 bytes) per frame.
     const auto count = std::min(std::size_t{16}, m_sheet_sites.size());
     for (std::size_t checked = 0; checked < count; ++checked) {
-        const auto index = m_top_cursor;
-        m_top_cursor = (m_top_cursor + 1) % m_sheet_sites.size();
+        const auto index = m_height_cursor;
+        m_height_cursor = (m_height_cursor + 1) % m_sheet_sites.size();
         const auto& site = m_sheet_sites[index];
-        auto& state = m_sheet_tops[index];
-        const bool grid_present = world.debug_water_grid_at(site.crest.x, site.crest.z);
-        const float top_y = SheetTopAt(world, site);
-        // Adoption already uploaded this height. Learn the initial grid state
-        // without another write when the world still supports that exact top.
-        if (!state.grid_present.has_value() && top_y == state.y) {
-            state.grid_present = grid_present;
+        auto& grids = m_sheet_grids[index];
+        auto* vertices = m_vertices.data() + index * kFloatsPerSite;
+        const auto changed =
+            [&](const glm::vec3& point, std::optional<bool>& grid, float previous) {
+                const auto cell = LiveWaterCellAt(world, point);
+                const float height = SupportedHeight(world, point, cell);
+                // Grid arrival/removal takes effect even below the drift threshold.
+                const bool update =
+                    grid ? (*grid != cell.has_value() || std::abs(height - previous) > 0.05f)
+                         : height != previous;
+                grid = cell.has_value();
+                return update ? height : previous;
+            };
+        const float top_y = changed(site.crest, grids.crest, vertices[1]);
+        const float foot_y = changed(site.foot, grids.foot, vertices[7]);
+        if (top_y == vertices[1] && foot_y == vertices[7])
             continue;
-        }
-        if (!(state.grid_present != grid_present || std::abs(top_y - state.y) > 0.05f)) {
-            continue;
-        }
+        for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5})
+            vertices[vertex * 6 + 1] = top_y;
+        for (const auto vertex : std::array<std::size_t, 3>{1, 2, 4})
+            vertices[vertex * 6 + 1] = foot_y;
+        for (std::size_t vertex = 6; vertex < 12; ++vertex)
+            vertices[vertex * 6 + 1] = foot_y + kPoolLift;
+        const auto offset = (index % kSitesPerPage) * kFloatsPerSite * sizeof(float);
         glBindBuffer(GL_ARRAY_BUFFER, m_pages[index / kSitesPerPage].vbo);
-        for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
-            const auto offset = ((index % kSitesPerPage) * 72 + vertex * 6 + 1) * sizeof(float);
-            glBufferSubData(GL_ARRAY_BUFFER,
-                            static_cast<GLintptr>(offset),
-                            static_cast<GLsizeiptr>(sizeof(float)),
-                            &top_y);
-        }
+        glBufferSubData(GL_ARRAY_BUFFER,
+                        static_cast<GLintptr>(offset),
+                        static_cast<GLsizeiptr>(kFloatsPerSite * sizeof(float)),
+                        vertices);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
-        state = {.y = top_y, .grid_present = grid_present};
     }
 }
 
@@ -361,7 +377,6 @@ WaterfallPass::build_geometry(const Systems::SHIELD_WorldSystem& world) {
     const auto& sites = waterfall_sites(world);
     // 12 vertices * 6 floats per site. Check both CPU and GL sizes BEFORE
     // copying/allocating, including the GLint vertex offsets used by execute.
-    constexpr std::size_t kFloatsPerSite = 72;
     const auto max_gl_bytes = static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max());
     if (sites.size() > geometry.vertices.max_size() / kFloatsPerSite ||
         sites.size() > max_gl_bytes / sizeof(float) / kFloatsPerSite ||
@@ -398,10 +413,9 @@ WaterfallPass::build_geometry(const Systems::SHIELD_WorldSystem& world) {
         const float run = std::max(s.run_length, kMinRun);
 
         // Lip (top) at the crest XZ; foot (bottom) advanced downstream by the run.
-        // Generated water is not visible support. Follow the bed until live
-        // water exists at the crest; subsequent changes update the existing page.
-        const float top_y = SheetTopAt(world, s);
-        const float bot_y = s.foot.y;
+        // Both ends follow the bed until the respective live grid arrives.
+        const float top_y = SupportedHeight(world, s.crest, LiveWaterCellAt(world, s.crest));
+        const float bot_y = SupportedHeight(world, s.foot, LiveWaterCellAt(world, s.foot));
         const glm::vec3 top_center(s.crest.x, top_y, s.crest.z);
         const glm::vec3 bot_center =
             top_center + flow_dir * run + glm::vec3(0.0f, bot_y - top_y, 0.0f);
@@ -440,7 +454,7 @@ WaterfallPass::build_geometry(const Systems::SHIELD_WorldSystem& world) {
         // facing UP; at y≈foot the shader's fall_t≈1 -> roiling plunge foam, so it reads as a pool.
         n = up; // these 6 verts face up (overrides the sheet's horizontal normal in push_vert)
         const float pool_half = std::max(half_w * 1.6f, 2.0f);
-        const glm::vec3 pc(bot_center.x, bot_y + 0.10f, bot_center.z);
+        const glm::vec3 pc(bot_center.x, bot_y + kPoolLift, bot_center.z);
         const glm::vec3 pa = cross_axis * pool_half; // width axis
         const glm::vec3 pb = flow_dir * pool_half;   // downstream axis
         const glm::vec3 ptl = pc - pa - pb;
@@ -459,7 +473,6 @@ WaterfallPass::build_geometry(const Systems::SHIELD_WorldSystem& world) {
 }
 
 void WaterfallPass::begin_adoption(PreparedGeometry geometry) {
-    constexpr std::size_t kFloatsPerSite = 72;
     const auto max_bytes = static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max());
     if (geometry.sites.size() > max_bytes / sizeof(float) / kFloatsPerSite ||
         geometry.sites.size() > static_cast<std::size_t>(std::numeric_limits<GLint>::max()) / 12 ||
@@ -469,18 +482,15 @@ void WaterfallPass::begin_adoption(PreparedGeometry geometry) {
     // must retain that cache for the first audio query after adoption.
     std::vector<float> live_factors(geometry.sites.size(), 0.0f);
     std::vector<unsigned char> sheet_draws(geometry.sites.size(), 0);
-    std::vector<SheetTop> sheet_tops(geometry.sites.size());
-    for (std::size_t i = 0; i < sheet_tops.size(); ++i) {
-        sheet_tops[i].y = geometry.vertices[i * kFloatsPerSite + 1];
-    }
+    std::vector<SheetGrids> sheet_grids(geometry.sites.size());
     auto prepared_sites = std::move(m_sites);
     destroy_geometry();
     m_sites = std::move(prepared_sites);
     m_sheet_sites = std::move(geometry.sites);
     m_live_factors = std::move(live_factors);
     m_sheet_draws = std::move(sheet_draws);
-    m_sheet_tops = std::move(sheet_tops);
-    m_pending_vertices = std::move(geometry.vertices);
+    m_sheet_grids = std::move(sheet_grids);
+    m_vertices = std::move(geometry.vertices);
     const auto page_count = m_sheet_sites.size() / kSitesPerPage +
                             (m_sheet_sites.size() % kSitesPerPage != 0 ? 1u : 0u);
     if (page_count > m_pages.max_size())
@@ -494,8 +504,8 @@ bool WaterfallPass::adopt_next(ParticlePass* particle_pass,
     if (m_geometry_built || (m_sheet_sites.empty() && !m_replace_spray))
         return true;
     constexpr int kFloatsPerVertex = 6;
-    constexpr std::size_t kFloatsPerPage = kSitesPerPage * 72;
-    const auto remaining = m_pending_vertices.size() - m_uploaded_floats;
+    constexpr std::size_t kFloatsPerPage = kSitesPerPage * kFloatsPerSite;
+    const auto remaining = m_vertices.size() - m_uploaded_floats;
     const auto count = std::min(remaining, kFloatsPerPage);
     if (count != 0) {
         // Exactly one page, bounded to 64 KiB including buffer allocation.
@@ -514,7 +524,7 @@ bool WaterfallPass::adopt_next(ParticlePass* particle_pass,
         glBufferSubData(GL_ARRAY_BUFFER,
                         0,
                         static_cast<GLsizeiptr>(count * sizeof(float)),
-                        m_pending_vertices.data() + m_uploaded_floats);
+                        m_vertices.data() + m_uploaded_floats);
         // location 0 = aPos, location 1 = aNormal (basic.vert layout).
         glVertexAttribPointer(
             0, 3, GL_FLOAT, GL_FALSE, kFloatsPerVertex * sizeof(float), reinterpret_cast<void*>(0));
@@ -539,7 +549,6 @@ bool WaterfallPass::adopt_next(ParticlePass* particle_pass,
         particle_pass->clear_waterfall_spray();
         m_replace_spray = false;
     }
-    constexpr std::size_t kMaxSpray = 24;
     const auto spray_count = particle_pass ? std::min(m_sheet_sites.size(), kMaxSpray) : 0;
     if (m_adopted_spray < spray_count) {
         const auto site_index = m_adopted_spray++;
@@ -550,10 +559,8 @@ bool WaterfallPass::adopt_next(ParticlePass* particle_pass,
                                            site.width,
                                            site_index);
     }
-    if (m_uploaded_floats != m_pending_vertices.size() || m_adopted_spray != spray_count)
+    if (m_uploaded_floats != m_vertices.size() || m_adopted_spray != spray_count)
         return false;
-    m_pending_vertices = std::vector<float>{};
-    m_uploaded_floats = 0;
     m_geometry_built = true;
     LUMINUMBRA_CORE_INFO(
         "[waterfall] prepared {} sites ({} spray emitters)", m_sheet_sites.size(), spray_count);

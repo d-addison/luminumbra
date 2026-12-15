@@ -1381,6 +1381,7 @@ endif()
 add_executable(particle_determinism_test
     rendering/particle_determinism_test.cpp
     rendering/waterfall_adoption_test.cpp
+    rendering/WaterfallSurvey_test.cpp
 )
 
 add_executable(far_lod_worker_test
