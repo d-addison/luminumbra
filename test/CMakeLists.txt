@@ -6,6 +6,13 @@ target_include_directories(frame_attribution_test_support PRIVATE ../src)
 target_link_libraries(frame_attribution_test_support PRIVATE gtest_main)
 luminumbra_configure_first_party_target(frame_attribution_test_support)
 
+add_library(gl_debug_groups_test_support STATIC
+    ../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
+)
+target_include_directories(gl_debug_groups_test_support PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(gl_debug_groups_test_support PRIVATE glad)
+luminumbra_configure_first_party_target(gl_debug_groups_test_support)
+
 add_library(far_volume_tile_test_support STATIC
     ../src/luminumbra_common/world/FarVolumeTile.cpp
 )
@@ -1025,7 +1032,6 @@ add_executable(registry_ownership_test
     rendering/registry_ownership_test.cpp
 ../src/luminumbra_client/rendering/RenderResourceRegistry.cpp
 ../src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp
-../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
 )
 
 target_compile_definitions(registry_ownership_test PRIVATE
@@ -1040,6 +1046,7 @@ target_include_directories(registry_ownership_test PRIVATE
 )
 
 target_link_libraries(registry_ownership_test PRIVATE
+    gl_debug_groups_test_support
     gtest_main
     glfw
     glad
@@ -1117,7 +1124,6 @@ endif()
 add_executable(async_readback_ring_test
     rendering/async_readback_ring_test.cpp
 ../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp
-../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
 )
 
 target_compile_definitions(async_readback_ring_test PRIVATE
@@ -1132,6 +1138,7 @@ target_include_directories(async_readback_ring_test PRIVATE
 )
 
 target_link_libraries(async_readback_ring_test PRIVATE
+    gl_debug_groups_test_support
     glm::glm
     entt
     gtest_main
