@@ -1352,10 +1352,10 @@ void ExpectSavedEdits(const fs::path& root) {
         std::optional<Far::FarVolumeSample> sample;
         ASSERT_EQ(Far::SampleFarOverlay({&decoded.tile, 1}, tier, kFarNode, 0, 1, sample),
                   Far::FarOverlaySampleError::None);
-        ASSERT_TRUE(sample);
-        EXPECT_EQ(sample->density,
-                  Far::QuantizeFarDensity(kEditedDensity) / Far::kFsv1DensityScale);
-        EXPECT_EQ(sample->material, 11);
+        ASSERT_TRUE(sample.has_value());
+        const auto value = sample.value_or(Far::FarVolumeSample{});
+        EXPECT_EQ(value.density, Far::QuantizeFarDensity(kEditedDensity) / Far::kFsv1DensityScale);
+        EXPECT_EQ(value.material, 11);
     }
 }
 
@@ -1427,9 +1427,10 @@ TEST(FarSavedWorld, ReopenedSessionBindsCommittedEditToFrozenFieldWithoutResiden
     EXPECT_EQ(image->durable_identity().generation,
               binding.producer->capture()->committed.generation);
     const auto sample = image->Sample(1, kFarNode);
-    ASSERT_TRUE(sample);
-    EXPECT_EQ(sample->density, Far::QuantizeFarDensity(kEditedDensity) / Far::kFsv1DensityScale);
-    EXPECT_EQ(sample->material, 11);
+    ASSERT_TRUE(sample.has_value());
+    const auto value = sample.value_or(decltype(sample)::value_type{});
+    EXPECT_EQ(value.density, Far::QuantizeFarDensity(kEditedDensity) / Far::kFsv1DensityScale);
+    EXPECT_EQ(value.material, 11);
     EXPECT_EQ(fx.session->ComputeChunkStateHash(), hash);
 }
 
