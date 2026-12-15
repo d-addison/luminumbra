@@ -54,23 +54,91 @@ protected:
     }
 };
 
-TEST_F(AuthorityHashStateTest, RetainedDepositsSurviveWorldReload) {
+TEST_F(AuthorityHashStateTest, LegacyFrozenStampIsRebuiltOnceFromAdmittedOwners) {
+    using namespace Luminumbra::world;
+    const RegionKey far{10, -3};
+    ActiveRegionLedger ledger({0, 1, 1});
+    ledger.mark_edited(far, WorldClock{});
+    ledger.schedule(WorldClock(1));
+    const std::array work{RegionWork{far, 1, 0, 0, 0}};
+    for (std::uint64_t tick : {2u, 3u})
+        ledger.schedule(WorldClock(tick), {}, work, [](RegionKey) { return 42ull; });
+    ASSERT_EQ(ledger.records().at(far).state, RegionState::Frozen);
+    auto bytes = ledger.encode();
+    ASSERT_EQ(bytes[4], 2);
+    // A v1 ledger has no projection declaration. Preserve the obsolete digest
+    // and re-seal the shorter envelope independently of the production decoder.
+    bytes.resize(ActiveRegionLedger::kHeaderBytes + ActiveRegionLedger::kRecordBytes);
+    bytes[4] = 1;
+    const auto checksum = P::fnv1a64_bytes(bytes.data(), bytes.size());
+    for (unsigned i = 0; i < 8; ++i)
+        bytes.push_back(static_cast<char>((checksum >> (8 * i)) & 255));
+    std::string error;
+    ASSERT_TRUE(ActiveRegionLedger::decode(bytes, ledger, error)) << error;
+    const auto save = first.GetWorldSaveDir();
+    auto metadata =
+        nlohmann::json::parse(Luminumbra::TestSupport::ReadClockTestFile(save / "world_info.json"));
+    WorldClock(3).write_metadata(metadata);
+    ASSERT_TRUE(
+        P::WorldSaveService::save_metadata_and_active_regions(metadata.dump(), ledger, save));
+    ASSERT_TRUE(second.LoadWorldStateFrom(save)) << second.GetWorldOpenError();
+    const auto expected = P::WorldSaveService::region_simulation_digest({}, far, {});
+    EXPECT_EQ(second.GetActiveRegionLedger().records().at(far).frozen_digest, expected);
+    const auto hash = Hash(second);
+    ASSERT_TRUE(second.SaveWorldState());
+    ASSERT_TRUE(first.LoadWorldStateFrom(save)) << first.GetWorldOpenError();
+    EXPECT_EQ(first.GetActiveRegionLedger().records().at(far).frozen_digest, expected);
+    EXPECT_EQ(Hash(first), hash);
+}
+
+TEST_F(AuthorityHashStateTest, RegionalPlantGenomeUsesPersistentIdentity) {
+    namespace C = Luminumbra::Components;
+    const auto add = [](GameSession& session) {
+        auto& registry = session.GetRegistry();
+        const auto plant = Luminumbra::TestSupport::ClockTestPlant(registry, {5200, 0, 8});
+        registry.emplace<C::PlantRegionComponent>(plant, std::uint64_t{1}, 10, 0, std::uint64_t{0});
+        return plant;
+    };
+    const auto plant = add(first);
+    (void)second.GetRegistry().create();
+    ASSERT_NE(add(second), plant);
+    ASSERT_EQ(Hash(first), Hash(second));
+    first.GetRegistry().get<C::PlantGenomeComponent>(plant).genes[0] = 0.25f;
+    EXPECT_EQ(first.ComputePlantSubHash(), second.ComputePlantSubHash());
+    EXPECT_NE(Hash(first), Hash(second));
+}
+
+TEST_F(AuthorityHashStateTest, DisabledRegionsKeepTheLegacyProjection) {
+    first.SetActiveRegionsEnabled(false);
+    const auto baseline = Hash(first);
+    first.GetSimulationEventBus().publish(4, "region.visit", "east");
+    EXPECT_EQ(Hash(first), baseline);
+}
+
+TEST_F(AuthorityHashStateTest, EqualCursorsDoNotHideDifferentFutureEvents) {
+    ASSERT_EQ(Hash(first), Hash(second));
+    first.GetSimulationEventBus().publish(100, "region.visit", "far-east", -2);
+    second.GetSimulationEventBus().publish(100, "region.visit", "far-west", -2);
+    EXPECT_NE(Hash(first), Hash(second));
+    second.GetSimulationEventBus().restore_pending(first.GetSimulationEventBus().pending_events(),
+                                                   1);
+    EXPECT_EQ(Hash(first), Hash(second));
+}
+
+TEST_F(AuthorityHashStateTest, RetainedDepositsIncludeMultiplicityAndIgnoreInsertionOrder) {
     auto& a = *first.GetEnergyFieldState();
     auto& b = *second.GetEnergyFieldState();
     ASSERT_TRUE(a.QueueRegionalDeposit(42, 201, -101, 1, 100));
     ASSERT_TRUE(a.QueueRegionalDeposit(7, -31, 99, 0, 50));
     ASSERT_TRUE(b.QueueRegionalDeposit(7, -31, 99, 0, 50));
     ASSERT_TRUE(b.QueueRegionalDeposit(42, 201, -101, 1, 100));
-    const auto deposits = [](const auto& field) {
-        return P::SimulationPendingState::capture_energy(&field).deposit_bytes();
-    };
-    ASSERT_EQ(deposits(a), deposits(b));
+    ASSERT_EQ(Hash(first), Hash(second));
     ASSERT_TRUE(b.QueueRegionalDeposit(42, 201, -101, 1, 100));
-    EXPECT_NE(deposits(a), deposits(b));
+    EXPECT_NE(first.ComputeAetherStateSubHash(), second.ComputeAetherStateSubHash());
+    EXPECT_NE(Hash(first), Hash(second));
     ASSERT_TRUE(second.SaveWorldState());
     ASSERT_TRUE(first.LoadWorld(second.GetMetadata().worldId)) << first.GetWorldOpenError();
     EXPECT_TRUE(first.GetEnergyFieldState()->pending_deposit(2));
-    EXPECT_EQ(deposits(*first.GetEnergyFieldState()), deposits(b));
     EXPECT_EQ(Hash(first), Hash(second));
 }
 
