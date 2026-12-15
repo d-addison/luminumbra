@@ -119,6 +119,20 @@ struct Draw {
     ParameterWriter write{};
 };
 
+// Indexed, premultiplied UI in an active layer or the explicit window.
+// The UI pass selects its program and sets loose parameters before submission.
+struct UiDraw {
+    const RenderResourceRegistry& resources;
+    ProgramHandle program;
+    GeometryHandle geometry;
+    int index_count;
+    TargetHandle target;
+    bool window;
+    TextureHandle image;
+    TextureHandle mask;
+    bool keep_image = false;
+};
+
 struct Blit {
     const RenderResourceRegistry& resources;
     TargetHandle source, destination;
@@ -131,6 +145,7 @@ public:
     virtual ~CommandEncoder() = default;
     // Rejection leaves the current command stream and state untouched.
     [[nodiscard]] virtual bool draw(const Draw& draw) = 0;
+    [[nodiscard]] virtual bool draw_ui(const UiDraw& draw) = 0;
     [[nodiscard]] bool draw_fullscreen(const Draw& command) {
         return draw(command);
     }

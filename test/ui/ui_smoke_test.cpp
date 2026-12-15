@@ -16,11 +16,11 @@
 #include "core/PresentationClock.h"
 #include "core/SystemConfig.h"
 #include "debug/widgets/DeveloperWidgetUi.h"
+#include "rendering/rhi/ImGuiBackend.h"
 #include <RmlUi/Core/FontEngineInterface.h>
 #include <RmlUi/Core/FontMetrics.h>
 #include <algorithm>
 #include <array>
-#include <backends/imgui_impl_opengl3.h>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -606,6 +606,13 @@ private:
 };
 
 TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
+    // Compare the same transition tick independently of shader startup and host speed.
+    struct RestoreClock {
+        ~RestoreClock() {
+            Luminumbra::Client::presentation_clock().use_wall_clock();
+        }
+    } restore_clock;
+    Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
     HiddenGlContext context;
     if (!context.ready()) {
         GTEST_SKIP() << context.error();
@@ -748,7 +755,7 @@ void CaptureDeveloper(HiddenGlContext& gl,
     auto& io = ImGui::GetIO();
     io.DisplaySize = {static_cast<float>(width), static_cast<float>(height)};
     io.DisplayFramebufferScale = {1, 1};
-    ASSERT_TRUE(ImGui_ImplOpenGL3_Init("#version 330"));
+    ASSERT_TRUE(Luminumbra::Rendering::Rhi::ImGuiBackend::initialize());
     Debug::ApplyDeveloperTheme(theme, SourceRoot().string() + "/");
     ImGui::GetStyle().FontScaleMain = scale;
     const std::string view = loading ? "loading" : "developer";
@@ -780,7 +787,7 @@ void CaptureDeveloper(HiddenGlContext& gl,
     };
     float frameHeight = 0;
     for (int i = 0; i < 3; ++i) {
-        ImGui_ImplOpenGL3_NewFrame();
+        Luminumbra::Rendering::Rhi::ImGuiBackend::new_frame();
         ImGui::NewFrame();
         frameHeight = ImGui::GetFrameHeight();
         if (loading)
@@ -808,7 +815,7 @@ void CaptureDeveloper(HiddenGlContext& gl,
     EXPECT_TRUE(CaptureUiPng(
         [&] {
             backdrop();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            Luminumbra::Rendering::Rhi::ImGuiBackend::render(ImGui::GetDrawData());
         },
         gl.window(),
         output));
@@ -840,7 +847,7 @@ void CaptureDeveloper(HiddenGlContext& gl,
         data["imgui_skin"] = theme.id;
     EXPECT_TRUE(Luminumbra::Rendering::WriteCaptureText(sidecar, data.dump()));
     console.Shutdown();
-    ImGui_ImplOpenGL3_Shutdown();
+    Luminumbra::Rendering::Rhi::ImGuiBackend::shutdown();
     std::error_code error;
     fs::remove_all(dir, error);
 }

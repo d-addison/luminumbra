@@ -2340,6 +2340,8 @@ add_executable(developer_console_imgui_test
     ../src/luminumbra_client/debug/widgets/DeveloperWidgetUi.cpp
     ../src/luminumbra_client/debug/widgets/PassiveDeveloperWidgets.cpp
     ../src/luminumbra_client/debug/widgets/RenderControlWidgets.cpp
+    # The inspector conversion needs only the ImGui core and the borrowed view.
+    ../src/luminumbra_client/rendering/rhi/gl/InspectorImage.cpp
     "${_developer_imgui_source}/imgui.cpp"
     "${_developer_imgui_source}/imgui_draw.cpp"
     "${_developer_imgui_source}/imgui_tables.cpp"

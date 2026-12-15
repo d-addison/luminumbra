@@ -17,9 +17,12 @@
 #include "gtest/gtest.h"
 
 #define GLFW_INCLUDE_NONE
+#include "rendering/rhi/ImGuiBackend.h"
+#include "rendering/rhi/gl/Resources.h"
 #include <GLFW/glfw3.h>
 #include <SOIL2/SOIL2.h>
 #include <glad/glad.h>
+#include <imgui.h>
 
 #include <algorithm>
 #include <chrono>
@@ -132,7 +135,9 @@ std::vector<unsigned char> ReadTarget(const Luminumbra::Client::WorldgenPreview&
     const int w = preview.target_width();
     const int h = preview.target_height();
     std::vector<unsigned char> px(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
-    glBindTexture(GL_TEXTURE_2D, preview.color_texture());
+    glBindTexture(GL_TEXTURE_2D,
+                  Luminumbra::Rendering::Rhi::Gl::Resources::name(preview.target().resources(),
+                                                                  preview.target().texture()));
     glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     glBindTexture(GL_TEXTURE_2D, 0);
     return px;
@@ -204,6 +209,36 @@ struct PreviewFixture {
 };
 
 } // namespace
+
+TEST(WorldgenPreviewTest, ResizePublishesMatchingColorDepthAndViewportTexture) {
+    namespace Rhi = Luminumbra::Rendering::Rhi;
+    const HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::Client::WorldgenPreview preview;
+    preview.ensure_target(61, 39);
+    const auto& target = preview.target();
+    const auto& registry = target.resources();
+    const auto color = target.texture();
+    const auto depth = registry.renderbuffer("depth");
+    const auto output = registry.fbo("target");
+    ASSERT_TRUE(registry.valid(color));
+    ASSERT_TRUE(registry.valid(depth));
+    ASSERT_TRUE(registry.valid(output));
+    preview.ensure_target(61, 39);
+    EXPECT_EQ(target.texture(), color);
+    preview.ensure_target(47, 25);
+    EXPECT_EQ(preview.target_width(), 47);
+    EXPECT_EQ(preview.target_height(), 25);
+    EXPECT_FALSE(registry.valid(color));
+    EXPECT_FALSE(registry.valid(depth));
+    EXPECT_FALSE(registry.valid(output));
+    EXPECT_TRUE(registry.valid(registry.renderbuffer("depth")));
+    EXPECT_TRUE(registry.valid(registry.fbo("target")));
+    const auto name = Rhi::Gl::Resources::name(registry, target.texture());
+    ASSERT_NE(name, 0u);
+    EXPECT_EQ(Rhi::ImGuiBackend::image(target).GetTexID(), name);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
 
 TEST(WorldgenPreviewTest, CandidateAdmissionReportsRefusalSeparatelyFromBuildStatus) {
     Luminumbra::Client::WorldgenPreview preview;
