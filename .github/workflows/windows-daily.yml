@@ -64,6 +64,16 @@ jobs:
           allow-prereleases: false
           freethreaded: false
           update-environment: true
+      - name: Install Python test dependencies
+        uses: ./tools/ci/packages
+        with:
+          list: pip/native.txt
+          python: ${{ steps.python.outputs.python-path }}
+      - name: Stage pinned CMake dependencies
+        uses: ./tools/ci/sources
+        with:
+          profile: core
+          python: ${{ steps.python.outputs.python-path }}
       - name: Configure and compile with hosted MSVC
         id: compile
         shell: pwsh
@@ -83,11 +93,9 @@ jobs:
           Set-Alias -Name python -Value $env:CI_PYTHON_EXECUTABLE
           $compiler = Get-Item (Get-Command cl.exe).Source
           "Hosted MSVC: $env:VCToolsVersion; compiler $($compiler.VersionInfo.FileVersion); commit $sha" >> $env:GITHUB_STEP_SUMMARY
-          python -I -B -m pip install --disable-pip-version-check numpy Pillow
-          if ($LASTEXITCODE -ne 0) { throw 'Hosted configure dependencies unavailable' }
           python -I -B tools/ci/rmlui_source.py init --root build/release
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE"
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake
           if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC configure failed' }
           cmake --build --preset release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC compile failed' }

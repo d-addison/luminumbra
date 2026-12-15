@@ -277,18 +277,34 @@ class ShardWorkflowTests(unittest.TestCase):
         cls.workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         cls.jobs = dict(re.findall(r"(?ms)^  (tidy(?:-shard)?):\n(.*?)(?=^  [\w-]+:\n|\Z)", cls.workflow))
 
-    def test_three_standard_runners_keep_full_push_analysis_and_separate_caches(self):
+    def test_five_standard_runners_keep_full_push_analysis_and_separate_caches(self):
         job = self.jobs["tidy-shard"]
-        self.assertIn("name: Static analysis / clang-tidy shard ${{ matrix.shard }}/3\n", job)
+        self.assertIn("name: Static analysis / clang-tidy shard ${{ matrix.shard }}/5\n", job)
         self.assertIn("runs-on: ubuntu-24.04\n", job)
         self.assertIn("timeout-minutes: 60\n", job)
-        self.assertRegex(job, r"strategy:\n      fail-fast: false\n      matrix:\n        shard: \[1, 2, 3\]")
-        self.assertIn("--shard ${{ matrix.shard }}/3", job)
+        self.assertRegex(job, r"strategy:\n      fail-fast: false\n      matrix:\n        shard: \[1, 2, 3, 4, 5\]")
+        self.assertIn("--shard ${{ matrix.shard }}/5", job)
         self.assertIn("TIDY_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'readwrite' || 'writeonly' }}", job)
-        self.assertEqual(job.count("key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-${{ github.sha }}"), 2)
-        self.assertIn("restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of3-\n", job)
+        self.assertEqual(job.count("key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of5-${{ github.sha }}"), 2)
+        self.assertIn("restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of5-\n", job)
         self.assertIn("if: github.event_name == 'pull_request'\n", job)
         self.assertIn("github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')", job)
+
+    def test_no_shard_exceeds_the_unit_cap_for_the_fixed_timeout(self):
+        # Three shards of about 240 units each hit the fixed 60-minute timeout
+        # (shard 2 analysed 278 of its passes in 57 minutes, then was cancelled
+        # before its cache was saved). Cap tracked first-party units per shard;
+        # when growth trips this, add a shard rather than raising the timeout.
+        cap = 180
+        job = self.jobs["tidy-shard"]
+        count = int(re.search(r"--shard \$\{\{ matrix\.shard \}\}/([0-9]+)", job).group(1))
+        listed = subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files", "-z", "src", "test", "tools"],
+                                check=True, capture_output=True).stdout.decode("utf-8").split("\0")
+        units = [path for path in listed if path.endswith(".cpp") and "/vendor" not in path]
+        self.assertGreater(len(units), 0)
+        sizes = [len(MODULE.select_shard(units, ".", (index, count))) for index in range(1, count + 1)]
+        self.assertEqual(sum(sizes), len(units))
+        self.assertLessEqual(max(sizes), cap, f"{count} tidy shards hold {sizes} units; add a shard")
 
     def test_required_name_dependency_and_draft_guards(self):
         aggregate = self.jobs["tidy"]
