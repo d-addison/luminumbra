@@ -29,33 +29,39 @@ Reference WithLateMotion(const Reference& frames) {
     return late;
 }
 
+template<class Candidate>
+GhostingMetrics Measured(const Reference& truth, const Candidate& candidate) {
+    const auto metrics = MeasureGhosting(truth, candidate);
+    if (!metrics.has_value()) {
+        throw std::runtime_error("MeasureGhosting rejected the inputs");
+    }
+    return *metrics;
+}
+
 TEST(GhostingMetrics, ReferenceResolveMeetsEveryFixtureLimit) {
     for (const auto fixture : kFixtures) {
         const auto reference = Rasterize(MakeScript(fixture));
         const auto candidate = Resolve(reference);
-        const auto metrics = MeasureGhosting(reference, candidate);
-        ASSERT_TRUE(metrics) << fixture.name;
+        const auto metrics = Measured(reference, candidate);
         const auto limits = Limits(fixture);
-        EXPECT_TRUE(metrics->within(limits))
-            << fixture.name << " trail_px " << metrics->trail_px << " limit " << limits.trail_px
-            << " max_error " << metrics->max_error << " limit " << limits.max_error;
+        EXPECT_TRUE(metrics.within(limits))
+            << fixture.name << " trail_px " << metrics.trail_px << " limit " << limits.trail_px
+            << " max_error " << metrics.max_error << " limit " << limits.max_error;
     }
 }
 
 TEST(GhostingMetrics, UnclampedShadowAndLateMotionBreachCommittedLimits) {
     const Fixture occluder{"occluder", Scene::Occluder};
     const auto wall = Rasterize(MakeScript(occluder));
-    const auto unclamped = MeasureGhosting(wall, Resolve(wall, false));
-    ASSERT_TRUE(unclamped);
-    EXPECT_GT(unclamped->trail_px, Limits(occluder).trail_px);
-    EXPECT_FALSE(unclamped->within(Limits(occluder)));
+    const auto unclamped = Measured(wall, Resolve(wall, false));
+    EXPECT_GT(unclamped.trail_px, Limits(occluder).trail_px);
+    EXPECT_FALSE(unclamped.within(Limits(occluder)));
 
     const Fixture quads{"quads", Scene::Quads};
     const auto moving = Rasterize(MakeScript(quads));
-    const auto late = MeasureGhosting(moving, Resolve(WithLateMotion(moving)));
-    ASSERT_TRUE(late);
-    EXPECT_GT(late->max_error, Limits(quads).max_error);
-    EXPECT_FALSE(late->within(Limits(quads)));
+    const auto late = Measured(moving, Resolve(WithLateMotion(moving)));
+    EXPECT_GT(late.max_error, Limits(quads).max_error);
+    EXPECT_FALSE(late.within(Limits(quads)));
 }
 
 TEST(GhostingMetrics, RejectsMismatchedExtentsAndMissingResizeReset) {
@@ -77,9 +83,9 @@ TEST(GhostingMetrics, TemporalResidualCountsRunsAndPeakErrorIndependently) {
     const auto frames = Rasterize(MakeScript({"quads", Scene::Quads}));
     auto candidate = Resolve(frames);
     candidate[0][0] = 24;
-    EXPECT_EQ(MeasureGhosting(frames, candidate).value().trail_px, 0);
+    EXPECT_EQ(Measured(frames, candidate).trail_px, 0);
     candidate[0][0] = 25;
-    EXPECT_EQ(MeasureGhosting(frames, candidate).value().trail_px, 1);
+    EXPECT_EQ(Measured(frames, candidate).trail_px, 1);
     candidate[0][0] = 16;
     // Static background. Two individually small opposite errors have a
     // temporal residual of twelve. A gap splits runs of three and two.
@@ -88,20 +94,18 @@ TEST(GhostingMetrics, TemporalResidualCountsRunsAndPeakErrorIndependently) {
         candidate[0][offset] = 10;
         candidate[1][offset] = 22;
     }
-    auto metrics = MeasureGhosting(frames, candidate);
-    ASSERT_TRUE(metrics);
-    EXPECT_EQ(metrics->trail_px, 3);
-    EXPECT_EQ(metrics->max_error, 6);
-    EXPECT_TRUE(metrics->within({3, 6}));
-    EXPECT_FALSE(metrics->within({2, 6}));
-    EXPECT_FALSE(metrics->within({3, 5}));
+    auto metrics = Measured(frames, candidate);
+    EXPECT_EQ(metrics.trail_px, 3);
+    EXPECT_EQ(metrics.max_error, 6);
+    EXPECT_TRUE(metrics.within({3, 6}));
+    EXPECT_FALSE(metrics.within({2, 6}));
+    EXPECT_FALSE(metrics.within({3, 5}));
     for (int y = 0; y < 5; ++y) {
         candidate[3][frames[3].index({0, y})] = 40;
     }
-    metrics = MeasureGhosting(frames, candidate);
-    ASSERT_TRUE(metrics);
-    EXPECT_EQ(metrics->trail_px, 5);
-    EXPECT_EQ(metrics->max_error, 24);
+    metrics = Measured(frames, candidate);
+    EXPECT_EQ(metrics.trail_px, 5);
+    EXPECT_EQ(metrics.max_error, 24);
     candidate[2].pop_back();
     EXPECT_FALSE(MeasureGhosting(frames, candidate));
 }
