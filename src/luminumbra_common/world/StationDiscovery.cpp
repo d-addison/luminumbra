@@ -19,6 +19,9 @@ namespace Luminumbra::world {
 namespace {
 constexpr float kAirMargin = 0.25f;
 constexpr int kStep = 4;
+constexpr int kInteriorDepth = 24;
+constexpr int kRockThickness = 8;
+constexpr std::array<float, 5> kYaws{{0, 90, -180, -90, 45}};
 // Access offsets are horizontal; the exterior column sets the vertical reach.
 constexpr std::array<int, 4> kExteriorHeights{{0, 4, 8, 12}};
 constexpr int kPortalHeight = kExteriorHeights.back();
@@ -137,6 +140,38 @@ public:
         // minimum terrain clearance, including at negative terrain heights.
         return std::ceil(static_cast<double>(h) * 1000.0) / 1000.0;
     }
+    // An interior anchor is the eye, independent of the surface-break catalogue.
+    // Verify real rock, not just depth below a heightfield that may be carved.
+    bool Interior(StationPose& pose) {
+        if (!EyeClear(pose)) {
+            return false;
+        }
+        int rock = 0;
+        for (int h = 4; h <= kInteriorDepth && rock <= kRockThickness; ++h) {
+            rock = Solid(pose.x, pose.y + h, pose.z) ? rock + 1 : 0;
+        }
+        // Nine consecutive metre samples span eight metres of roof.
+        if (rock <= kRockThickness) {
+            return false;
+        }
+        for (std::size_t i = 0; i < kDirections.size(); ++i) {
+            bool visible = true;
+            for (int d = 1; d <= m_query.view_distance_m; ++d) {
+                const double x = pose.x + kDirections[i][0] * d;
+                const double z = pose.z + kDirections[i][1] * d;
+                if (!Air(x, pose.y, z) || Height(x, z) < pose.y + kPortalHeight) {
+                    visible = false;
+                    break;
+                }
+            }
+            if (visible) {
+                pose.yaw = kYaws[i];
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool Pose(StationCandidate& candidate) {
         const double x = static_cast<double>(candidate.anchor_mm[0]) / 1000;
         const double y = static_cast<double>(candidate.anchor_mm[1]) / 1000;
@@ -221,11 +256,79 @@ std::uint64_t IntegerSqrt(std::uint64_t value) {
     }
     return root;
 }
+void DiscoverInteriors(Sampler& sampler,
+                       const StationQuery& query,
+                       StationDiscoveryResult& result) {
+    const auto radius = static_cast<std::int64_t>(query.radius_m) * 1000;
+    const int y0 = FloorCell(static_cast<double>(query.y_range_m[0]) / kStep);
+    const int last_y = FloorCell((static_cast<double>(query.y_range_m[1]) - 12) / kStep);
+    if (y0 >= last_y) {
+        return;
+    }
+
+    // Order columns before sampling. Within a column the ascending Y index
+    // breaks ties, so the first N hits are exactly the ranked prefix.
+    std::vector<std::tuple<std::int64_t, int, int>> columns;
+    const auto [ox, oz] = query.origin_mm;
+    for (int gz = -FloorCell(static_cast<double>(radius - oz) / kStepMm);
+         gz <= static_cast<double>(oz + radius) / kStepMm;
+         ++gz) {
+        const auto dz = gz * kStepMm - oz;
+        const auto reach = static_cast<std::int64_t>(
+            IntegerSqrt(static_cast<std::uint64_t>(radius * radius - dz * dz)));
+        for (int gx = -FloorCell(static_cast<double>(reach - ox) / kStepMm);
+             gx <= static_cast<double>(ox + reach) / kStepMm;
+             ++gx) {
+            if (result.enumerated_cells == kStationCellBudget) {
+                throw std::runtime_error("enumerated cell budget exhausted");
+            }
+            ++result.enumerated_cells;
+            const auto dx = gx * kStepMm - ox;
+            columns.emplace_back(dx * dx + dz * dz, gz, gx);
+        }
+    }
+    std::sort(columns.begin(), columns.end());
+    for (const auto& [distance, gz, gx] : columns) {
+        const double x = static_cast<double>(gx) * kStep;
+        const double z = static_cast<double>(gz) * kStep;
+        const double max_eye = sampler.Height(x, z) - kInteriorDepth;
+        for (int gy = y0 + 1; gy <= last_y && static_cast<double>(gy) * kStep <= max_eye; ++gy) {
+            if (result.lattice_visits == kStationLatticeVisitBudget) {
+                throw std::runtime_error("lattice visit budget exhausted");
+            }
+            ++result.lattice_visits;
+            StationPose pose{x, static_cast<double>(gy) * kStep, z, 0, 0};
+            if (!sampler.Interior(pose)) {
+                continue;
+            }
+            const auto index = static_cast<std::uint64_t>(gy - y0);
+            result.candidates.push_back({Id("deep-interior", gz, gx, index),
+                                         {gx * kStepMm, gy * kStepMm, gz * kStepMm},
+                                         pose,
+                                         gx,
+                                         gz,
+                                         index});
+            if (result.candidates.size() == static_cast<std::size_t>(query.limit)) {
+                return;
+            }
+        }
+    }
+}
 } // namespace
+
+std::int64_t StationFootprintMm(const StationQuery& query) {
+    const bool portal = query.kind == StationKind::Mouth || query.kind == StationKind::Arch;
+    std::int64_t reach = query.radius_m;
+    if (portal || query.kind == StationKind::DeepInterior) {
+        reach += query.view_distance_m;
+    }
+    return (reach + (portal ? 8 : 0)) * 1000 + 500;
+}
 
 std::string ValidateStationQuery(const StationQuery& query) {
     if (query.kind != StationKind::Mouth && query.kind != StationKind::Arch &&
-        query.kind != StationKind::Horizon && query.kind != StationKind::Coverage) {
+        query.kind != StationKind::Horizon && query.kind != StationKind::Coverage &&
+        query.kind != StationKind::DeepInterior && query.kind != StationKind::Horizon16Km) {
         return "unknown station kind";
     }
     if (query.radius_m < 1 || query.radius_m > 16384 || query.view_distance_m < 0 ||
@@ -236,13 +339,13 @@ std::string ValidateStationQuery(const StationQuery& query) {
     if (span < 0 || span > 512) {
         return "vertical span must be ordered and at most 512 metres";
     }
-    // Controls do not move the eye by D. Feature views reserve the portal
-    // stencil, viewing displacement and 0.5 m eye-clearance footprint too.
-    const bool feature = query.kind == StationKind::Mouth || query.kind == StationKind::Arch;
-    const auto reach =
-        static_cast<std::int64_t>(query.radius_m + (feature ? query.view_distance_m + 8 : 0)) *
-            1000 +
-        500;
+    if (query.kind == StationKind::DeepInterior && query.view_distance_m < 32) {
+        return "interior sightline shorter than 32 metres";
+    }
+    if (query.kind == StationKind::Horizon16Km && query.view_distance_m != 16384) {
+        return "horizon control requires a 16384 metre radius";
+    }
+    const auto reach = StationFootprintMm(query);
     for (auto coordinate : query.origin_mm) {
         if (coordinate < -kStationHorizontalBoundMm + reach ||
             coordinate > kStationHorizontalBoundMm - reach) {
@@ -293,27 +396,31 @@ StationDiscoveryResult DiscoverStations(const StationDiscoverySource& source,
         Sampler sampler(source, query, result);
         const double ox = static_cast<double>(query.origin_mm[0]) / 1000;
         const double oz = static_cast<double>(query.origin_mm[1]) / 1000;
-        if (query.kind == StationKind::Horizon || query.kind == StationKind::Coverage) {
+        const bool far_horizon = query.kind == StationKind::Horizon16Km;
+        if (query.kind == StationKind::DeepInterior) {
+            DiscoverInteriors(sampler, query, result);
+        } else if (far_horizon || query.kind == StationKind::Horizon ||
+                   query.kind == StationKind::Coverage) {
             const double height = sampler.Height(ox, oz);
             if (height < query.y_range_m[0] || height > query.y_range_m[1]) {
                 result.ok = true;
                 return result;
             }
-            const int count = query.kind == StationKind::Horizon ? 4 : 5;
-            constexpr std::array<float, 5> yaws{{0, 90, -180, -90, 45}};
+            const int count = far_horizon ? 1 : query.kind == StationKind::Horizon ? 4 : 5;
             for (int i = 0; i < count; ++i) {
                 StationCandidate candidate;
                 candidate.local_index = static_cast<std::uint64_t>(i);
-                candidate.id =
-                    Id(query.kind == StationKind::Horizon ? "horizon-control" : "coverage-control",
-                       0,
-                       0,
-                       candidate.local_index);
+                candidate.id = Id(far_horizon                          ? "horizon-16km-control"
+                                  : query.kind == StationKind::Horizon ? "horizon-control"
+                                                                       : "coverage-control",
+                                  0,
+                                  0,
+                                  candidate.local_index);
                 candidate.anchor_mm = {query.origin_mm[0], Millimetres(height), query.origin_mm[1]};
                 candidate.pose = {ox,
-                                  height + (i == 4 ? 80.0 : 1.8),
+                                  height + (far_horizon || i == 4 ? 80.0 : 1.8),
                                   oz,
-                                  yaws[static_cast<std::size_t>(i)],
+                                  kYaws[static_cast<std::size_t>(i)],
                                   i == 4 ? -20.0f : 0.0f};
                 if (sampler.EyeClear(candidate.pose)) {
                     result.candidates.push_back(candidate);

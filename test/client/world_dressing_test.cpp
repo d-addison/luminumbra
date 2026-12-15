@@ -116,8 +116,8 @@ std::uint64_t HashTrees(const WorldDressingResult& r) {
     return f.h;
 }
 
-// Synthetic world: gently rolling terrain well above water, all-air SDF (no
-// roofed-cave rejects), lush vegetation, one biome. Pure functions of (x, z),
+// Synthetic world: gently rolling terrain well above water, open sky,
+// lush vegetation, one biome. Pure functions of (x, z),
 // so re-running the computation exercises only its own RNG/iteration order.
 WorldDressingCallbacks SyntheticCallbacks(float terrain_base = 10.0f) {
     WorldDressingCallbacks cbs;
@@ -127,9 +127,9 @@ WorldDressingCallbacks SyntheticCallbacks(float terrain_base = 10.0f) {
     cbs.water_level = [](float, float) {
         return 0.0f;
     };
-    cbs.density_at = [](float, float, float) {
-        return 1.0f;
-    }; // air everywhere
+    cbs.density_at = [height = cbs.terrain_height](float x, float y, float z) {
+        return y - height(x, z);
+    };
     cbs.vegetation_density = [](float, float) {
         return 0.6f;
     };
@@ -160,6 +160,74 @@ WorldDressingParams SyntheticParams() {
 TEST(WorldDressing, EmptyPlacementHashUsesStandardBasis) {
     const WorldDressingResult empty;
     EXPECT_EQ(HashPlacements(empty), Luminumbra::Core::kFnv1a64StandardBasis);
+}
+
+TEST(WorldDressing, VoxelSupportPreservesSettlingAndRejectsAnOpenShaft) {
+    auto callbacks = SyntheticCallbacks();
+    callbacks.terrain_height = [](float, float) {
+        return 10.0f;
+    };
+    // Only lattice nodes are authoritative. Off-grid density queries see air.
+    callbacks.density_at = [](float x, float y, float z) {
+        return x == std::floor(x) && z == std::floor(z) ? y - 9.25f : 1.0f;
+    };
+    const auto supported = ComputeWorldDressing(SyntheticParams(), callbacks);
+    ASSERT_FALSE(supported.trees.empty());
+    ASSERT_FALSE(supported.rocks.empty());
+    ASSERT_FALSE(supported.bushes.empty());
+    for (const auto& tree : supported.trees) {
+        ASSERT_FLOAT_EQ(tree.position.y, 9.25f);
+    }
+    for (const auto& rock : supported.rocks) {
+        ASSERT_FLOAT_EQ(rock.position.y + 0.35f * rock.scale.x, 9.25f);
+    }
+    for (const auto& bush : supported.bushes) {
+        ASSERT_FLOAT_EQ(bush.position.y + 0.12f * bush.scale.x, 9.25f);
+    }
+    callbacks.density_at = [](float, float, float) {
+        return 1.0f;
+    };
+    const auto open = ComputeWorldDressing(SyntheticParams(), callbacks);
+    EXPECT_TRUE(open.trees.empty());
+    EXPECT_TRUE(open.rocks.empty());
+    EXPECT_TRUE(open.bushes.empty());
+}
+
+TEST(WorldDressing, LocalSupportFilterPreservesTheHorizonScatterStream) {
+    auto callbacks = SyntheticCallbacks();
+    callbacks.terrain_height = [](float, float) {
+        return 10.0f;
+    };
+    callbacks.density_at = [](float x, float y, float z) {
+        return y - (9.5f + 0.0001f * x - 0.0002f * z);
+    };
+    auto params = SyntheticParams();
+    const auto all = ComputeWorldDressing(params, callbacks);
+    params.prop_radius_m = 48;
+    callbacks.structure_in_cell = [](int x, int) {
+        return x < 100;
+    };
+    const auto local = ComputeWorldDressing(params, callbacks);
+    const auto check = [&](const auto& full, const auto& filtered) {
+        std::size_t expected = 0;
+        for (const auto& p : full) {
+            const auto dx = p.position.x - params.anchor_x;
+            const auto dz = p.position.z - params.anchor_z;
+            if (p.position.x < 100 || dx * dx + dz * dz > 48 * 48)
+                continue;
+            ASSERT_LT(expected, filtered.size());
+            EXPECT_EQ(filtered[expected].position, p.position);
+            EXPECT_EQ(filtered[expected].rotation, p.rotation);
+            ++expected;
+        }
+        EXPECT_EQ(filtered.size(), expected);
+    };
+    check(all.trees, local.trees);
+    check(all.rocks, local.rocks);
+    check(all.bushes, local.bushes);
+    ASSERT_FALSE(local.trees.empty());
+    for (const auto& t : local.trees)
+        EXPECT_NEAR(callbacks.density_at(t.position.x, t.position.y, t.position.z), 0, 0.00001f);
 }
 
 // Same params + same callbacks twice -> byte-identical placement stream (hash
