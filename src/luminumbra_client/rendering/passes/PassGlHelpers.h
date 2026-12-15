@@ -87,6 +87,19 @@ inline void pop_debug_group() {
 #endif
 }
 
+// Capture-only scopes for calls outside the frame graph and substeps of
+// already timed passes. These must not issue a second set of timestamp queries.
+struct ScopedDebugMarker {
+    explicit ScopedDebugMarker(const char* label) {
+        push_debug_group(label);
+    }
+    ~ScopedDebugMarker() {
+        pop_debug_group();
+    }
+    ScopedDebugMarker(const ScopedDebugMarker&) = delete;
+    ScopedDebugMarker& operator=(const ScopedDebugMarker&) = delete;
+};
+
 // Only the render thread borrows its pipeline between begin and end/discard.
 // Keep the timing callbacks independent of KHR_debug entry point availability.
 struct GroupTiming {

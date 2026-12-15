@@ -46,10 +46,18 @@ def capture():
                 frame["gbuffer"]["cpu_ms"] += index * 2 + (index if off == IDS[0] else 0)
                 if off == IDS[0]:
                     frame["water"]["cpu_ms"] += 100
-                    frame["gbuffer"]["gpu_ms"] = 0.75
+                    frame["gbuffer"]["gpu_ms"] = 1.25
                 frames.append(frame)
             runs.append(dict(off=off, frames=frames))
         report["rounds"].append(runs)
+    return report
+
+
+def sky_capture(cpu_deltas, gpu_deltas):
+    report = capture()
+    for runs, cpu, gpu in zip(report["rounds"], cpu_deltas, gpu_deltas, strict=True):
+        for frame in runs[4]["frames"]:
+            frame["sky_view_refresh"].update(cpu_ms=1 + cpu, gpu_ms=1 + gpu)
     return report
 
 
@@ -61,9 +69,51 @@ class PerfLeverReportTest(unittest.TestCase):
         static = result["levers"][IDS[0]]
         self.assertEqual(static["pass"], "gbuffer")
         self.assertEqual(static["cpu_ms"], dict(delta=3.5, band=[0, 7]))
-        self.assertEqual(static["gpu_ms"], dict(delta=-0.25, band=[-0.25, -0.25]))
+        self.assertEqual(static["gpu_ms"], dict(delta=0.25, band=[0.25, 0.25]))
+        self.assertEqual(result["regressions"], {})
         for lever in IDS[1:]:
             self.assertEqual(result["levers"][lever]["gpu_ms"]["delta"], 0)
+
+    def test_cli_flags_measured_sky_cpu_loss_but_accepts_a_nonnegative_band(self):
+        cpu = [-0.128, -0.122, -0.118, -0.112, -0.108, -0.103, -0.096, -0.083]
+        gpu = [-0.067, -0.020, -0.010, 0.0, 0.004, 0.011, 0.020, 0.050]
+        for cpu_deltas, expected in ((cpu, {IDS[3]: ["cpu_ms"]}),
+                                     ([0.0, *(-delta for delta in cpu[1:])], {})):
+            with self.subTest(cpu_deltas=cpu_deltas), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "sky.json"
+                path.write_text(json.dumps(sky_capture(cpu_deltas, gpu)), encoding="utf-8")
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    status = tool.main([str(path)])
+                self.assertEqual(status, int(bool(expected)))
+                summary = json.loads(output.getvalue())
+                self.assertEqual(summary["refused"], {})
+                self.assertEqual(summary["regressions"], expected)
+                sky = summary["levers"][IDS[3]]
+                self.assertEqual(sky["pass"], "sky_view_refresh")
+                self.assertAlmostEqual(sky["gpu_ms"]["delta"], 0.002)
+                self.assertAlmostEqual(sky["gpu_ms"]["band"][0], -0.067)
+                self.assertAlmostEqual(sky["gpu_ms"]["band"][1], 0.050)
+                if expected:
+                    self.assertAlmostEqual(sky["cpu_ms"]["delta"], -0.110)
+                    self.assertAlmostEqual(sky["cpu_ms"]["band"][0], -0.128)
+                    self.assertAlmostEqual(sky["cpu_ms"]["band"][1], -0.083)
+
+    def test_gpu_only_both_clocks_and_band_touching_zero(self):
+        report = capture()
+        for index, runs in enumerate(report["rounds"]):
+            for frame in runs[1]["frames"]:
+                frame["gbuffer"]["gpu_ms"] = 0.75
+            for frame in runs[2]["frames"]:
+                frame["water"].update(cpu_ms=0.75, gpu_ms=0.5)
+            for frame in runs[3]["frames"]:
+                frame["opaque_snapshot"]["cpu_ms"] = 1.0 if index == 0 else 0.75
+        result = tool.summarize(report)
+        self.assertEqual(result["regressions"], {
+            IDS[0]: ["gpu_ms"],
+            IDS[1]: ["cpu_ms", "gpu_ms"],
+        })
+        self.assertEqual(result["levers"][IDS[2]]["cpu_ms"]["band"], [-0.25, 0.0])
 
     def test_native_float_camera_path(self):
         report = capture()

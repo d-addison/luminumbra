@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Red/quiet fixture tests for tools/frame_defects.py (issue #1873).
 
-The repo holds no captures of these defects, so every fixture is synthesised
-deterministically here (seeded numpy, no files). Each detector is shown RED on a
+Apart from two native sky crops, the fixtures are generated deterministically
+here (seeded numpy, no files). Each detector is shown RED on a
 frame carrying the defect, QUIET on a clean frame, and QUIET on hard negatives
 that look similar. The margins tests pin the headroom of the provisional
 thresholds in frame_defects.THRESHOLDS: a retune that erodes headroom fails here.
@@ -230,6 +230,13 @@ class RealCaptureTests(unittest.TestCase):
 
 
 class SnowStreaksTests(unittest.TestCase):
+    def test_horizontal_highlights_are_not_falling_rain(self):
+        ledges = with_streaks(clean_scene(), slant=0.0).transpose(1, 0, 2)
+        metrics = fd.analyze_frame_defects(ledges, weather="snow")["metrics"]["snow_streaks"]
+        self.assertGreater(metrics["streaks"], 20)
+        self.assertEqual(metrics["near_vertical"], 0)
+        self.assertFalse(metrics["detected"])
+
     def test_red_on_rain_streaks_under_snow(self):
         r = fd.analyze_frame_defects(with_streaks(clean_scene()), weather="snow")
         self.assertIn("SNOW_RAIN_STREAKS", r["flags"])
@@ -262,6 +269,27 @@ class SnowStreaksTests(unittest.TestCase):
 
 
 class DuskFogWedgeTests(unittest.TestCase):
+    def test_edge_clipped_wedge_and_unrelated_shadows(self):
+        fog = fog_scene()
+        triangle(fog, [(0, 140), (0, 255), (100, 255)], (60, 55, 50))
+        fog[120:, 320:355] = (50, 40, 30)  # separate trunk crossing more rows
+        for image in (fog, fog[:, ::-1]):
+            self.assertIn("DUSK_FOG_WEDGE", flags(image, sun_elevation=3.0))
+
+    def test_disconnected_shadows_do_not_form_a_triangle(self):
+        fog = fog_scene()
+        for y in range(140, 256):
+            x = 40 if y % 2 else 320
+            fog[y, x:x + y - 139] *= 0.35
+        self.assertNotIn("DUSK_FOG_WEDGE", flags(fog, sun_elevation=3.0))
+
+    def test_wedge_bbox_uses_source_pixels(self):
+        fog = with_fog_wedge(fog_scene()).repeat(4, axis=0).repeat(4, axis=1)
+        box = fd.analyze_frame_defects(fog, sun_elevation=3.0)["metrics"]["dusk_fog_wedge"]["bbox"]
+        self.assertIsNotNone(box)
+        for actual, expected in zip(box, (249*4, 140*4, 352*4-1, 256*4-1)):
+            self.assertLessEqual(abs(actual - expected), 4)
+
     def test_red_on_hard_triangular_shadow_in_fog(self):
         r = fd.analyze_frame_defects(with_fog_wedge(fog_scene()), sun_elevation=3.0)
         self.assertIn("DUSK_FOG_WEDGE", r["flags"])
@@ -313,6 +341,8 @@ class CanopyShadowTests(unittest.TestCase):
     def test_quiet_on_clean_and_dark_green_canopy(self):
         self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(clean_scene(), sun_elevation=45.0))
         self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(shaded_scene((28, 62, 26)), sun_elevation=45.0))
+        # Olive leaves have much more red than blue but are still predominantly green.
+        self.assertNotIn("CANOPY_SHADOW_ORANGE", flags(shaded_scene((54, 64, 20)), sun_elevation=45.0))
 
     def test_quiet_on_thin_brown_trunks(self):
         a = clean_scene(sun_ground=(120, 140, 90))
@@ -433,6 +463,27 @@ class SceneCommandTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("SNOW_RAIN_STREAKS", out)
             self.assertIn("GATE FAIL", err)
+
+    def test_strict_scene_flags_each_defect_and_passes_its_control(self):
+        import tempfile
+        fixtures = (
+            ("DUSK_FOG_WEDGE", "none", "dusk", with_fog_wedge(fog_scene()), fog_scene()),
+            ("CANOPY_SHADOW_ORANGE", "none", "0", shaded_scene((72, 44, 20)), shaded_scene((46, 58, 66))),
+            ("SNOW_RAIN_STREAKS", "snow", "0.05", with_streaks(clean_scene()), with_snowflakes(clean_scene())),
+            ("BRIGHT_SPECKS", "none", "0.05", RealCaptureTests.load("real_floating_dots_sky.png"),
+             RealCaptureTests.load("real_clean_sky.png")),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for flag, weather, tod, defect, control in fixtures:
+                for array, expected in ((defect, 1), (control, 0)):
+                    with self.subTest(flag=flag, status=expected):
+                        image, config = self.write(tmp, array, weather, float(weather == "snow"), 0.0)
+                        report = Path(tmp)/"critique.json"
+                        code, out, err = self.run_scene([str(image), "--config", str(config),
+                                                        "--time-of-day", tod, "--json", str(report)], True)
+                        self.assertEqual(code, expected, (out, err))
+                        result = json.loads(report.read_text(encoding="utf-8"))
+                        self.assertEqual(result["flags"], [flag] if expected else [])
 
     def test_b9_snow_scene_with_flakes_only_is_quiet(self):
         import tempfile

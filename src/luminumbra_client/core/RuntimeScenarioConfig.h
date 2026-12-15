@@ -73,7 +73,8 @@ bool HasCommandLineOption(int argc, char* argv[], const std::string& flag);
 std::string
 GetCommandLineOption(int argc, char* argv[], const std::string& flag, const std::string& fallback);
 // Absent options produce no value; present operands must be complete, finite
-// numbers without whitespace. Invalid operands throw invalid_argument naming flag.
+// numbers without whitespace. Only --timelapse-tod also accepts dusk (0.25).
+// Invalid operands throw invalid_argument naming flag.
 std::optional<float> ParseCommandLineFloatOption(int argc, char* argv[], const std::string& flag);
 std::optional<std::array<float, 3>>
 ParseCommandLineFloat3Option(int argc, char* argv[], const std::string& flag);
@@ -197,6 +198,8 @@ struct RuntimeScenarioConfig {
     // to an IsolationConfig (core/IsolationConfig.h) where consumed.
     std::string isolation_layers;
     std::string isolation_backdrop;
+    // --no-terrain-culling disables live terrain frustum rejection for diagnostic captures.
+    bool terrain_culling = true;
     //  #1b-lush: render-only foliage density multiplier for showcase/photo scenes
     // (--foliage-density-scale, default 1.0 = the biome-tracked default, gates untouched).
     float foliage_density_scale = 1.0f;

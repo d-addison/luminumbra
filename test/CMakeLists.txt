@@ -307,7 +307,9 @@ add_test(NAME PopulatedContinuationContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
             "$<TARGET_FILE:luminumbra_server_app>")
 
-add_executable(creature_continuation_test common/CreatureContinuation_test.cpp)
+add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
+    common/DistantAdmission_test.cpp
+    common/DistantPolicy_test.cpp)
 target_include_directories(creature_continuation_test PRIVATE ../src)
 target_compile_definitions(creature_continuation_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(creature_continuation_test PRIVATE gtest_main luminumbra_common)
@@ -353,6 +355,7 @@ add_executable(common_tests
     rendering/FarVolumeUpload_test.cpp
     rendering/FarVolumeGpuBackend_test.cpp
     rendering/FarVolumeResidency_test.cpp
+    rendering/FarWorldDrift_test.cpp
     rendering/FarWorldReplay_test.cpp
     rendering/FarWorldDiagnostics_test.cpp
     rendering/FarWorldSessionController_test.cpp
@@ -3820,6 +3823,19 @@ add_test(NAME RecoveryQualificationRunnerContract
     COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/tools/persistence/test_recovery_qualification_runner.py")
 set_tests_properties(RecoveryQualificationRunnerContract PROPERTIES LABELS "persistence;tools" TIMEOUT 60)
+
+# The worker requires an isolated cell and its LD_PRELOAD observer. Register
+# through the runner so an unconfigured gtest cannot report a vacuous pass.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LUMINUMBRA_ENABLE_ASAN)
+    add_executable(recovery_qualification_worker persistence/recovery_qualification_worker.cpp)
+    target_link_libraries(recovery_qualification_worker PRIVATE gtest_main luminumbra_common)
+    luminumbra_configure_first_party_target(recovery_qualification_worker)
+    add_test(NAME RecoveryQualificationWorker.Run
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+            "${CMAKE_SOURCE_DIR}/test/persistence/test_recovery_qualification_worker.py"
+            "$<TARGET_FILE:recovery_qualification_worker>")
+    set_tests_properties(RecoveryQualificationWorker.Run PROPERTIES LABELS "persistence" TIMEOUT 60)
+endif()
 
 
 # GPU tracer micro-profile. Manual/GPU — needs a real GL context and a
