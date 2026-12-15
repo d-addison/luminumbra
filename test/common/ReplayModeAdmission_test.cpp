@@ -2312,9 +2312,11 @@ TEST_F(ReplayModeAdmission, MatchingWorldHashCannotHideChangedWaterCursor) {
     options.ticks = 1;
     ASSERT_EQ(RunRecord(options), 0) << logs.str();
     auto recording = replay::ReadReplay(options.record_path);
-    ASSERT_TRUE(recording.has_value());
-    ASSERT_EQ(recording.value().checkpoints.size(), 1u);
-    auto& terminal = recording.value().checkpoints.front();
+    if (!recording.has_value()) {
+        FAIL() << "recorded replay could not be read";
+    }
+    ASSERT_EQ(recording->checkpoints.size(), 1u);
+    auto& terminal = recording->checkpoints.front();
     // Retain the recorded grid checksum and every other field, including the composite.
     ASSERT_GE(terminal.water.size(), 16u);
     const auto grids = terminal.water.substr(0, 16);
@@ -2322,7 +2324,7 @@ TEST_F(ReplayModeAdmission, MatchingWorldHashCannotHideChangedWaterCursor) {
         SCOPED_TRACE(malformed);
         const auto suffix = malformed ? "0123456789abcdeg" : "0123456789abcdef";
         terminal.water = grids + "|waterSimCursor:v1:" + suffix;
-        ASSERT_NO_FATAL_FAILURE(Rewrite(recording.value()));
+        ASSERT_NO_FATAL_FAILURE(Rewrite(*recording));
         ASSERT_EQ(RunReplay(options), 1) << logs.str();
         const auto artifact = Artifact();
         EXPECT_EQ(artifact.at("divergence_tick"), 1u);
