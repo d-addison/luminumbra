@@ -629,7 +629,8 @@ TEST(WeatherFrameContract, FinalScenarioPinsAndConsumersShareTheResolvedFrame) {
     ExpectContains(context, "ctx.weather_type = m_weather_type;");
     ExpectContains(context, "ctx.weather_intensity = m_weather_intensity;");
     const auto sky = ReadShader("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
-    EXPECT_EQ(CountOccurrences(sky, "ResolveWeatherOverlayState("), 2u);
+    // execute, the overlay draw and the cached dome key each resolve the frame once.
+    EXPECT_EQ(CountOccurrences(sky, "ResolveWeatherOverlayState("), 3u);
     ExpectContains(sky, "glm::clamp(ResolveWeatherOvercast(weather), 0.0f, 1.0f)");
     ExpectContains(sky, "setFloat(\"u_stormIntensity\", ResolveWeatherOvercast(weather))");
     ExpectContains(sky, "setFloat(\"u_fogDensity\", weather.fog_density)");
