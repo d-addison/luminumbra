@@ -1,5 +1,6 @@
 #include "SaveTransaction.h"
 #include "PublicationFilesystem.h"
+#include "SimulationPendingState.h"
 #include "core/CaptureContentPaths.h"
 #include "core/FilesystemPath.h"
 
@@ -3028,6 +3029,7 @@ bool member_path_allowed(std::string_view relative_path) {
         relative_path == "chunks/region/plant-entities.json" ||
         relative_path == "chunks/region/plant-identities.json" ||
         relative_path == "chunks/region/creature-entities.json" ||
+        relative_path == SimulationPendingState::kMember ||
         relative_path == "chunks/region/ground-objects.json" ||
         relative_path == "chunks/region/field-pages.fpg" ||
         relative_path == "chunks/region/active-regions.arl") {
@@ -4232,7 +4234,10 @@ bool SaveTransaction::protect(const std::vector<std::string>& relative_paths,
                 missing = input.missing();
                 if (!missing && (!input.identity(entry.previous_identity) ||
                                  !input.version(entry.previous_version) ||
-                                 !input.read(previous, kMaxUndoBytes))) {
+                                 !input.read(previous,
+                                             rel == SimulationPendingState::kMember
+                                                 ? SimulationPendingState::kMaxFileBytes
+                                                 : kMaxUndoBytes))) {
                     AddError(errors, "unreadable or oversized transaction member: " + rel);
                     return false;
                 }
@@ -4593,6 +4598,40 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
         // Nothing writes between the baseline and entry passes of one commit, so an entry
         // the baseline already digested reuses that result.
         std::map<std::string, MemberDigest> baseline_digests;
+        // A first ledger can enable a member ignored by the legacy baseline.
+        // Compare original bytes with the old index and validate final bytes
+        // against the installed siblings. A retained member is read just once.
+        const std::string pending_path = SimulationPendingState::kMember;
+        const auto pending = m_entry_indices.find(pending_path);
+        const auto ledger = m_entry_indices.find("chunks/region/active-regions.arl");
+        const bool ledger_change =
+            ledger != m_entry_indices.end() &&
+            (m_entries[ledger->second].action == "replace" ||
+             !SavedInputFile(WorldSaveService::active_regions_path(m_save_dir)).missing());
+        if (m_digest_fn == &WorldSaveService::member_digest &&
+            (pending != m_entry_indices.end() || ledger_change ||
+             m_entry_indices.contains(world::GroundObjectStore::kRelativePath))) {
+            MemberDigest original;
+            if (pending != m_entry_indices.end()) {
+                const auto& entry = m_entries[pending->second];
+                original = {entry.action == "replace", entry.prev_bytes, entry.prev_fnv64};
+            } else {
+                if (!digest_member(pending_path, original)) {
+                    abort(errors);
+                    return false;
+                }
+                baseline_digests.emplace(pending_path, original);
+            }
+            const auto prior = members.find(pending_path);
+            const bool indexed = prior != members.end() && prior->second.present;
+            if (original.present != indexed ||
+                (indexed && (prior->second.bytes != original.bytes ||
+                             prior->second.fnv64 != original.fnv64))) {
+                AddError(errors, "inconsistent snapshot: " + pending_path);
+                abort(errors);
+                return false;
+            }
+        }
         if (m_previous.generation == 0) {
             // First indexing of this directory: enumerate the baseline members.
             std::vector<std::string> baseline = {
@@ -4635,6 +4674,8 @@ bool SaveTransaction::commit(std::vector<std::string>* errors) {
                 return false;
             }
             for (const std::string& rel : baseline) {
+                if (baseline_digests.contains(rel))
+                    continue;
                 MemberDigest digest;
                 if (!digest_member(rel, digest)) {
                     abort(errors);

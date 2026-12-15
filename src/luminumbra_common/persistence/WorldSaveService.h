@@ -35,6 +35,7 @@ struct EntityRegistrySnapshot;
 }
 
 namespace Luminumbra::Persistence {
+struct SimulationPendingState;
 
 // Admission shared by legacy migration, regional resolution and terrain-less reads.
 // Active grids must be complete; dormant grids may retain bounded integer truth.
@@ -945,7 +946,8 @@ public:
                     std::vector<IVec3>* authoritative_inventory = nullptr,
                     std::size_t* decoded_chunk_count = nullptr,
                     bool regional_water = false,
-                    luminumbra::ai::CreatureSnapshot* creatures = nullptr) const;
+                    luminumbra::ai::CreatureSnapshot* creatures = nullptr,
+                    SimulationPendingState* pending = nullptr) const;
 
     // Deterministic hash of the streaming state, reusing the persistence hash
     // machinery (fnv1a_64 over the canonical snapshot bytes). Format
@@ -980,7 +982,8 @@ private:
                          std::size_t* decoded_chunk_count,
                          bool catalog_only,
                          bool* payloads_verified = nullptr,
-                         luminumbra::ai::CreatureSnapshot* creatures = nullptr) const;
+                         luminumbra::ai::CreatureSnapshot* creatures = nullptr,
+                         SimulationPendingState* pending = nullptr) const;
 };
 
 } // namespace Luminumbra::Persistence

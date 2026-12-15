@@ -11,9 +11,11 @@
 #include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
 #include "../persistence/PublicationFilesystem.h"
+#include "../persistence/SimulationPendingState.h"
 #include "../persistence/WorkerBoundary.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "ActiveRegionLedger.h"
+#include "AuthorityHashState.h"
 #include "Chunk.h"
 #include "FarWorldAuthorityProducer.h"
 #include "MarchingCubes.h"
@@ -613,7 +615,7 @@ struct GameSession::LoadedWorldState {
     std::optional<WorldCalendar> render_calendar;
     std::optional<ActiveRegionLedger> ledger;
     GroundObjectStore ground_objects;
-    GroundNotifications ground_notifications;
+    luminumbra::simulation::OrderedEventBus::PreparedBatch pending;
     FieldPageState field_pages;
     bool snapshot_present = false;
     bool requires_index = false;
@@ -2148,6 +2150,7 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                          AuthorityProfileTag /*tag*/)
     : m_authorityProfile(authority_profile)
     , m_ecologySchedule(std::make_unique<EcologySchedule>()) {
+    m_simulationEventBus.set_durable(m_activeRegionsEnabled);
     m_scriptState = std::make_unique<Luminumbra::scripting::LuaState>();
     m_registry.on_destroy<Luminumbra::Components::CreaturePhysicsComponent>()
         .connect<&RemoveCreatureAvatar>(*this);
@@ -3986,29 +3989,15 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                     auto inputs = m_worldSystem ? m_worldSystem->region_digest_inputs(key.x, key.z)
                                                 : Persistence::RegionDigestInputs{};
                     inputs.require_index = m_regionRequiresIndex;
-                    inputs.ground_object_bytes = m_groundObjects.region_bytes(key);
-                    inputs.field_page_bytes = m_fieldPages.region_bytes(key);
-                    if (std::binary_search(m_creatureOwners.begin(), m_creatureOwners.end(), key))
-                        inputs.field_page_bytes +=
-                            "|creatures:" +
-                            luminumbra::ai::CreatureRegionProjection(m_registry, key);
-                    if (m_energyFieldState)
-                        inputs.field_page_bytes += m_energyFieldState->RegionBytes(key);
-                    const auto debt = m_activeRegionLedger.water_debts().find(key);
-                    if (debt != m_activeRegionLedger.water_debts().end()) {
-                        inputs.field_page_bytes += "|water_debt:";
-                        for (int i = 0; i < 8; ++i) {
-                            inputs.field_page_bytes.push_back(
-                                static_cast<char>((debt->second >> (8 * i)) & 255));
-                        }
-                    }
-                    const auto age = m_activeRegionLedger.energy_ages().find(key);
-                    if (age != m_activeRegionLedger.energy_ages().end()) {
-                        inputs.field_page_bytes += "|energy_age:";
-                        for (int i = 0; i < 8; ++i)
-                            inputs.field_page_bytes.push_back(
-                                static_cast<char>((age->second >> (8 * i)) & 255));
-                    }
+                    const FrozenAuthority authority{m_activeRegionLedger,
+                                                    m_groundObjects,
+                                                    m_fieldPages,
+                                                    m_energyFieldState.get()};
+                    const auto creatures =
+                        std::binary_search(m_creatureOwners.begin(), m_creatureOwners.end(), key)
+                            ? luminumbra::ai::CreatureRegionProjection(m_registry, key)
+                            : std::string{};
+                    authority.Project(key, inputs, creatures);
                     std::uint64_t digest = 0;
                     RunWorkerBoundary(m_jobSystem, "region-freeze-digest", [&] {
                         if (!digest_operation) {
@@ -5535,6 +5524,37 @@ void GameSession::RecordPersistenceSaveOutcome(bool ok, double elapsed_ms) {
     }
 }
 
+AuthorityHashState AuthorityHashState::Capture(const GameSession& session) {
+    using Pending = Persistence::SimulationPendingState;
+    AuthorityHashState result;
+    if (!session.ActiveRegionsEnabled())
+        return result;
+    result.ecology = Persistence::WorldClockAuthority::CanonicalBytes(session.GetWorldClock()) +
+                     session.GetActiveRegionLedger().canonical_bytes() +
+                     session.GetGroundObjects().canonical_bytes() +
+                     session.CaptureGroundNotifications().canonical_bytes() +
+                     session.GetFieldPages().canonical_bytes();
+    // The growth slot alone excludes inherited genes and durable owner stamps.
+    // Use persistent IDs, never the transient registry handle, for these plants.
+    const auto& registry = session.GetRegistry();
+    if (luminumbra::foliage::HasPersistentPlantIdentity(registry)) {
+        Ecs::EntityRegistrySnapshot plants;
+        std::string error;
+        if (!luminumbra::foliage::BuildPlantEntitySnapshot(registry, plants, error))
+            throw std::runtime_error(error);
+        result.ecology +=
+            "|regional_plants:v1:" + Ecs::SerializeEntityRegistrySnapshotJson(std::move(plants));
+    }
+    const auto pending =
+        Pending::capture(session.GetSimulationEventBus(), session.GetEnergyFieldState());
+    // The ground projection already carries the shared cursor, even on exhaustion.
+    if (!pending.events.empty())
+        result.pending_events = pending.event_bytes();
+    if (!pending.deposits.empty())
+        result.pending_deposits = pending.deposit_bytes();
+    return result;
+}
+
 std::string GameSession::ComputeChunkStateHash() {
     const auto result = CaptureAuthorityHashes({}, Persistence::AuthorityCaptureParts::Chunk);
     return result.capture ? result.capture->chunk : std::string();
@@ -5610,11 +5630,9 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
             regions.reserve(keys.size());
             for (const auto& [rx, rz] : keys) {
                 const RegionKey key{rx, rz};
-                const auto record = m_activeRegionLedger.records().find(key);
                 RegionInput input{key, 0};
-                if (record != m_activeRegionLedger.records().end() &&
-                    record->second.state == RegionState::Frozen && !record->second.wake_pending) {
-                    input.digest = record->second.frozen_digest;
+                if (const auto stamp = FrozenAuthority::Stamp(m_activeRegionLedger, key)) {
+                    input.digest = *stamp;
                 } else {
                     auto inputs = m_worldSystem->region_digest_inputs(rx, rz);
                     inputs.require_index = m_regionRequiresIndex;
@@ -5645,6 +5663,10 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
             }
             projection = std::move(regional);
         }
+        // A composite uses the same sorted pending deposits in both slots.
+        // Narrow requests still avoid all unrelated authority projections.
+        const auto authority =
+            want_composite ? AuthorityHashState::Capture(*this) : AuthorityHashState{};
         Persistence::AuthorityRuntimeHashes runtime;
         const auto record_runtime = [&] {
             if (work) {
@@ -5662,7 +5684,10 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
         if (want_runtime(AuthoritySubHashMask::Aether) ||
             (want_sub &&
              Persistence::RequestsSubHash(requested, AuthoritySubHashMask::AetherState))) {
-            runtime.aether_state = ComputeAetherStateSubHash();
+            runtime.aether_state = want_composite && m_activeRegionsEnabled && m_energyFieldState
+                                       ? AuthorityHashState::EnergyHash(*m_energyFieldState,
+                                                                        authority.pending_deposits)
+                                       : ComputeAetherStateSubHash();
             record_runtime();
         }
         if (want_runtime(AuthoritySubHashMask::Aether)) {
@@ -5679,7 +5704,7 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
         if (want_composite) {
             runtime.scent = ComputeScentSubHash();
             runtime.ecology =
-                FoldClockIntoEcologyHash(luminumbra::ai::ComputeEcologySubHash(m_registry));
+                authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
             runtime.plant = ComputePlantSubHash();
         }
         return Persistence::CaptureAuthorityHashes(
@@ -5703,22 +5728,18 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json) {
 }
 
 std::string GameSession::FoldClockIntoEcologyHash(const std::string& ecology_hash) const {
-    return m_activeRegionsEnabled
-               ? Persistence::StableChecksum(
-                     ecology_hash + Persistence::WorldClockAuthority::CanonicalBytes(m_worldClock) +
-                     m_activeRegionLedger.canonical_bytes() + m_groundObjects.canonical_bytes() +
-                     CaptureGroundNotifications().canonical_bytes() +
-                     m_fieldPages.canonical_bytes())
-               : ecology_hash;
+    return AuthorityHashState::Capture(*this).FoldEcology(ecology_hash);
 }
 
 GroundNotifications GameSession::CaptureGroundNotifications() const {
     GroundNotifications notifications;
-    // Fault recovery retires notifications without invoking consumers.
-    if (m_activeRegionsEnabled && !m_regionFault) {
+    if (m_activeRegionsEnabled) {
         notifications.next_sequence = m_simulationEventBus.next_sequence();
+        if (m_simulationEventBus.pending_bytes("ground.spawned") == 0 &&
+            m_simulationEventBus.pending_bytes("ground.despawned") == 0)
+            return notifications;
         for (const auto& event : m_simulationEventBus.pending_events()) {
-            if (event.topic == "ground.spawned" || event.topic == "ground.despawned")
+            if (luminumbra::simulation::IsGroundNotification(event.topic))
                 notifications.events.push_back(event);
         }
     }
@@ -6404,12 +6425,6 @@ struct SavePayloadRemovals {
     bool creatures;
 };
 
-bool GroundSavePayloadIsEmpty(const GroundObjectStore& objects,
-                              bool region_fault,
-                              std::uint64_t next_notification) {
-    return objects.empty() && (region_fault || next_notification == 0);
-}
-
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
     // Six optional payloads; no world or directory traversal is added here.
     const std::array<std::pair<bool, fs::path>, 6> members{{
@@ -6815,6 +6830,26 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                   GetSimulationTickCount(),
                                   prepared_energy))
             return false;
+        std::string pending_bytes;
+        bool remove_pending = false;
+        if (m_activeRegionsEnabled) {
+            try {
+                const auto pending = Persistence::SimulationPendingState::capture(
+                    m_simulationEventBus, m_energyFieldState.get());
+                // Ground-only queues already have a complete durable representation.
+                // Keep an exhausted or otherwise advanced cursor even with no deliveries.
+                if (!pending.events.empty() || !pending.deposits.empty() ||
+                    (pending.next_sequence != 0 && m_simulationEventBus.pending_count() == 0))
+                    pending_bytes = pending.encode();
+                else
+                    remove_pending = !Persistence::SavedInputFile(
+                                          save_dir / Persistence::SimulationPendingState::kMember)
+                                          .missing();
+            } catch (const std::exception& failure) {
+                LUMINUMBRA_CORE_ERROR("Pending simulation save refused: {}", failure.what());
+                return false;
+            }
+        }
         std::unique_ptr<OuterSaveTransaction> outer;
         // Refuse unavailable removals before creating a journal or publishing siblings.
         // A Windows CRT reader without FILE_SHARE_DELETE must leave the save untouched.
@@ -6825,9 +6860,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             .field_pages = write_fields && m_fieldPages.empty(),
             .energy = prepared_energy.state.has_value() && prepared_energy.remove,
             .ground_objects = m_activeRegionsEnabled && write_metadata && !m_transientWorld &&
-                              GroundSavePayloadIsEmpty(m_groundObjects,
-                                                       m_regionFault.has_value(),
-                                                       m_simulationEventBus.next_sequence()),
+                              m_groundObjects.empty() && m_simulationEventBus.next_sequence() == 0,
             .creatures = remove_creatures,
         };
         if (!AdmitSavePayloadRemovals(save_dir, removals)) {
@@ -6860,6 +6893,17 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         }
         if (!ProtectCreatureMember(save_dir, remove_creatures, creature_bytes, &errors))
             return false;
+        if (remove_pending || !pending_bytes.empty()) {
+            auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+            constexpr auto member = Persistence::SimulationPendingState::kMember;
+            if (!transaction || !transaction->protect({member}, &errors))
+                return false;
+            if (remove_pending
+                    ? !Persistence::WorldSaveService::remove_member(save_dir, member, &errors)
+                    : !Persistence::WorldSaveService::write_member_bytes(
+                          save_dir, member, pending_bytes, &errors))
+                return false;
+        }
         bool ok = true;
         if (write_chunks)
             ok = prepared_chunks.publish(&errors);
@@ -7075,6 +7119,54 @@ bool GameSession::ReadWorldStateFrom(const fs::path& save_dir,
                                   resetting_clock ? nullptr : m_energyFieldState.get());
 }
 
+void FrozenAuthority::Adopt(ActiveRegionLedger& candidate,
+                            const GroundObjectStore& objects,
+                            const FieldPageState& pages,
+                            const luminumbra::fields::EnergyFieldState* values,
+                            const luminumbra::ai::CreatureSnapshot& creatures,
+                            const std::filesystem::path& directory,
+                            bool indexed,
+                            const WorldStreamingState& chunks,
+                            std::span<const IVec3> durable,
+                            const std::stop_token& stop) {
+    if (!candidate.needs_frozen_projection_adoption())
+        return;
+    const auto owner_of = [](const IVec3& coords) {
+        RegionKey key;
+        Persistence::WorldSaveService::region_coords_for_chunk(coords, key.x, key.z);
+        return key;
+    };
+    const FrozenAuthority authority{candidate, objects, pages, values};
+    // Index the validated candidate once. A legacy save may contain disk-only
+    // chunks that were intentionally excluded from the boot residency set.
+    std::map<RegionKey, Persistence::RegionDigestInputs> inputs;
+    for (const auto& chunk : chunks.snapshot_chunks())
+        if (chunk)
+            inputs[owner_of(chunk->get_coords())].live.push_back(chunk);
+    for (const auto& coords : durable)
+        inputs[owner_of(coords)].durable.push_back(coords);
+    std::map<RegionKey, luminumbra::ai::CreatureSnapshot> by_owner;
+    for (const auto& creature : creatures.entities) {
+        const auto& owner = creature.components.at("Region").at("data");
+        by_owner[{owner.at("owner_x").get<int>(), owner.at("owner_z").get<int>()}]
+            .entities.push_back(creature);
+    }
+    Persistence::RegionDigestOperation operation(directory, indexed);
+    candidate.adopt_frozen_projection([&](RegionKey key) {
+        if (stop.stop_requested())
+            throw std::runtime_error("Saved-world validation cancelled.");
+        auto& region = inputs[key];
+        region.require_index = indexed;
+        const auto found = by_owner.find(key);
+        authority.Project(key,
+                          region,
+                          found == by_owner.end()
+                              ? std::string{}
+                              : luminumbra::ai::SerializeCreatureSnapshot(found->second));
+        return operation.digest(key, region);
+    });
+}
+
 bool GameSession::ReadPreparedWorldState(
     const fs::path& save_dir,
     const WorldPreparationOptions& options,
@@ -7186,6 +7278,7 @@ bool GameSession::ReadPreparedWorldState(
     state.requires_index = Persistence::snapshot_index_exists(save_dir);
     if (cancelled())
         return false;
+    Persistence::SimulationPendingState pending;
     state.snapshot_present =
         service.load_world(state.chunks,
                            save_dir,
@@ -7195,15 +7288,18 @@ bool GameSession::ReadPreparedWorldState(
                            options.active_regions ? &state.durable_inventory : nullptr,
                            nullptr,
                            options.active_regions && options.regional_water,
-                           &state.creatures);
+                           &state.creatures,
+                           options.active_regions ? &pending : nullptr);
     if (!state.snapshot_present && !errors.empty()) {
         error = errors.front();
-        state.input_refused = state.continuation ||
-                              error.find("Saved-input admission refused:") == 0 ||
-                              error.find("Corrupt regional energy record:") == 0 ||
-                              error.find("Corrupt creature authority:") == 0 ||
-                              error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
-                              error.find("Corrupt plant authority:") == 0;
+        state.input_refused =
+            state.continuation ||
+            error.find(Persistence::SimulationPendingState::kMember) != std::string::npos ||
+            error.find("Saved-input admission refused:") == 0 ||
+            error.find("Corrupt regional energy record:") == 0 ||
+            error.find("Corrupt creature authority:") == 0 ||
+            error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
+            error.find("Corrupt plant authority:") == 0;
         for (const std::string& diagnostic : errors)
             LUMINUMBRA_CORE_ERROR("World state load failed: {}", diagnostic);
         return false;
@@ -7259,14 +7355,26 @@ bool GameSession::ReadPreparedWorldState(
                 errors.empty() ? std::string(ActiveRegionLedger::kCorruptMessage) : errors.front();
             return false;
         }
+        GroundNotifications notifications;
         if (!Persistence::WorldSaveService::load_ground_objects(state.ground_objects,
                                                                 save_dir,
                                                                 state.ledger->next_persistent_id(),
                                                                 &errors,
                                                                 stop,
-                                                                &state.ground_notifications)) {
+                                                                &notifications)) {
             state.input_refused = true;
             error = errors.empty() ? "Corrupt ground objects." : errors.front();
+            return false;
+        }
+        try {
+            for (auto& event : notifications.events)
+                pending.events.push_back(std::move(event));
+            state.pending = luminumbra::simulation::OrderedEventBus::prepare_pending(
+                std::move(pending.events),
+                std::max(notifications.next_sequence, pending.next_sequence));
+        } catch (const std::exception& failure) {
+            state.input_refused = true;
+            error = failure.what();
             return false;
         }
         if (!Persistence::WorldSaveService::load_field_pages(
@@ -7394,6 +7502,25 @@ bool GameSession::ReadPreparedWorldState(
         }
     }
 
+    if (!pending.deposits.empty()) {
+        if (!state.energy || state.energy->channels() != pending.channels) {
+            state.input_refused = true;
+            error = "Incompatible pending energy channels.";
+            return false;
+        }
+        for (const auto& deposit : pending.deposits) {
+            if (!state.energy->QueueRegionalDeposit(deposit.emitter_id,
+                                                    deposit.cx,
+                                                    deposit.cz,
+                                                    deposit.channel,
+                                                    static_cast<std::uint32_t>(deposit.amount))) {
+                state.input_refused = true;
+                error = "Invalid pending energy deposit.";
+                return false;
+            }
+        }
+    }
+
     // Validate every chunk before adopting any state. A malformed lattice must
     // never become an invitation to regenerate over authoritative disk bytes.
     constexpr std::size_t kFullSdfLattice =
@@ -7492,6 +7619,24 @@ bool GameSession::ReadPreparedWorldState(
         }
         state.owner_physics = std::move(physics);
     }
+    if (state.ledger && state.ledger->needs_frozen_projection_adoption()) {
+        try {
+            FrozenAuthority::Adopt(*state.ledger,
+                                   state.ground_objects,
+                                   state.field_pages,
+                                   state.energy ? &*state.energy : nullptr,
+                                   state.creatures,
+                                   save_dir,
+                                   state.requires_index,
+                                   state.chunks,
+                                   state.durable_inventory,
+                                   stop);
+        } catch (const std::exception& failure) {
+            state.input_refused = true;
+            error = std::string("Cannot adopt frozen authority: ") + failure.what();
+            return false;
+        }
+    }
     return !cancelled();
 }
 
@@ -7544,8 +7689,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         saved.ledger->restore_clock(saved.clock);
         ReplaceActiveRegionLedger(std::move(*saved.ledger));
         m_groundObjects = std::move(saved.ground_objects);
-        m_simulationEventBus.restore_pending(std::move(saved.ground_notifications.events),
-                                             saved.ground_notifications.next_sequence);
+        m_simulationEventBus.install_pending(std::move(saved.pending));
         if (!m_activeRegionLedger.local_anchor())
             m_activeRegionLedger.try_set_local_anchor(m_metadata.spawnPoint);
         m_regionDurableDirectory = save_dir;
@@ -8267,8 +8411,14 @@ std::string GameSession::ComputeAetherStateSubHash() const {
     if (!m_energyFieldState) {
         return {};
     }
-    const std::string bytes = m_activeRegionsEnabled ? m_energyFieldState->CanonicalRegionalBytes()
-                                                     : m_energyFieldState->CanonicalBytes();
+    if (m_activeRegionsEnabled) {
+        const auto pending =
+            Persistence::SimulationPendingState::capture_energy(m_energyFieldState.get());
+        return AuthorityHashState::EnergyHash(*m_energyFieldState,
+                                              pending.deposits.empty() ? std::string{}
+                                                                       : pending.deposit_bytes());
+    }
+    const std::string bytes = m_energyFieldState->CanonicalBytes();
     if (bytes.empty()) {
         return {}; // all-zero == absent (the scent/plant empty-neutral contract)
     }

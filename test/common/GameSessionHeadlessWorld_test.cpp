@@ -8970,10 +8970,11 @@ TEST(GameSessionHeadlessWorldTest, ExhaustedGroundDespawnSequenceLatchesFaultWit
     EXPECT_EQ(loaded.GetGroundObjects().serialize(), objects);
     // The spawn used the last sequence; the despawn is refused instead of wrapping the cursor.
     EXPECT_EQ(CountTopic(seen, "ground.despawned"), 0u);
-    // A latched fault retires pending notifications, so nothing is captured or persisted.
+    // A latched fault cannot release the consumed sequence or erase the spawn.
     const auto pending = loaded.CaptureGroundNotifications();
-    EXPECT_EQ(pending.next_sequence, 0u);
-    EXPECT_TRUE(pending.events.empty());
+    EXPECT_EQ(pending.next_sequence, maximum);
+    ASSERT_EQ(pending.events.size(), 1u);
+    EXPECT_EQ(pending.events.front().topic, "ground.spawned");
     ASSERT_TRUE(loaded.SaveWorld());
 }
 
@@ -9610,9 +9611,13 @@ TEST(GameSessionHeadlessWorldTest, SavingPendingEventsDoesNotInvokeConsumers) {
     EnableSnapshotSession(loaded, root, jobs);
     ASSERT_TRUE(loaded.LoadWorld(session.GetMetadata().worldId));
     const auto pending = loaded.GetSimulationEventBus().pending_events();
-    ASSERT_EQ(pending.size(), 2u);
+    ASSERT_EQ(pending.size(), 3u);
     EXPECT_EQ(pending.front().topic, "ground.spawned");
     EXPECT_EQ(pending.front().tick, 0u);
+    EXPECT_EQ(pending[1].topic, "script.trigger");
+    EXPECT_EQ(pending[1].payload, "pending");
+    EXPECT_EQ(pending[1].tick, 10u);
+    EXPECT_EQ(pending[1].sequence, 1u);
     EXPECT_EQ(pending.back().topic, "ground.despawned");
     EXPECT_EQ(pending.back().tick, 3u);
     EXPECT_EQ(pending.back().lane, -1);
@@ -9691,7 +9696,11 @@ TEST(GameSessionHeadlessWorldTest, FaultedSessionSavesWithFutureNotificationsWit
     EXPECT_EQ(session.GetSimulationEventBus().pending_count(), pending);
     EnableSnapshotSession(loaded, root, jobs);
     ASSERT_TRUE(loaded.LoadWorld(session.GetMetadata().worldId));
-    EXPECT_EQ(loaded.GetSimulationEventBus().pending_count(), 0u);
+    EXPECT_EQ(loaded.GetSimulationEventBus().pending_count(), pending);
+    EXPECT_EQ(luminumbra::simulation::describe_event_order(
+                  loaded.GetSimulationEventBus().pending_events()),
+              luminumbra::simulation::describe_event_order(
+                  session.GetSimulationEventBus().pending_events()));
     EXPECT_EQ(SessionWorldHash(loaded), SessionWorldHash(session));
 }
 
