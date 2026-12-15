@@ -3,7 +3,7 @@
 #include "world/StreamingBounds.h"
 
 #include "../../../include/luminumbra/core/Types.h"
-#include "../ai/CreatureBrainSystem.h"        // ai::EcologyTuning (data-driven brain tuning, )
+#include "../ai/CreatureBrainSystem.h" // ai::EcologyTuning (data-driven brain tuning, )
 #include "../ai/CreatureCoarse.h"
 #include "../ai/CreatureReproductionSystem.h" // ai::ReproductionTuning
 #include "../ai/ForagingSystem.h"             // ai::ForagingParams
