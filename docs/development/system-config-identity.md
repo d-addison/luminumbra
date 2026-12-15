@@ -33,9 +33,9 @@ parameter emits its `SysParam` id as u8, then a scalar type tag and little-endia
 After the registry slots, v4 appends these fixed-width little-endian values without
 padding: finite hydrology (u8, 0 or 1), rain scale (i32, modulo-2^32 representation), region
 work limit (u64), hold ticks (u32), reduced cadence shift (u8) and authority-rules
-revision (u32, 18 with active regions, 17 otherwise). All six values are included even when their
+revision (u32, 19 with active regions, 17 otherwise). All six values are included even when their
 associated feature is disabled. No float conversion loses adjacent integer values.
-The enabled defaults append `0119000000ffffffffffffffff1e0000000112000000`.
+The enabled defaults append `0119000000ffffffffffffffff1e0000000113000000`.
 The explicit historical revision-3 encoder starts with `system-config:v3:` and ends with
 `0119000000ffffffffffffffff1e00000001`, without an appended revision integer.
 Next comes ASCII `calendar-epoch:v1:`, followed by five little-endian u32 values:
@@ -54,7 +54,7 @@ and reproduction integers would lose adjacent values if converted to binary32. S
 zeros remain distinct. FNV-1a uses offset
 14695981039346656037 and prime 1099511628211, with unsigned 64-bit wraparound. The result
 is 16 lowercase hex digits emitted without locale formatting. Shipped defaults serialize
-to **359 bytes → `c77b015c7d1db61a`** for revision 18 with active regions enabled.
+to **359 bytes → `817f21186553d7c7`** for revision 19 with active regions enabled.
 The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
@@ -97,7 +97,7 @@ still requires a boot contract supplying its stable IDs and cursor.
 Regional foliage pages, plant ownership and water continuation use the existing
 identity slots. Enabled active regions select fixed-tick regional water in production.
 These consumers add no configuration field or mutable-state hash binding.
-Revisions 10 through 18 change the rules identity as described below.
+Revisions 10 through 19 change the rules identity as described below.
 Persistence resource limits and autosave intervals remain outside the simulation identity.
 
 `GameSession` supplies the current finite-hydrology boolean, signed rain scale, all
@@ -128,7 +128,7 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The encoder selects authority-rules revision 18 with active regions and 17
+The encoder selects authority-rules revision 19 with active regions and 17
 otherwise. Admission distinguishes compiled rules and configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
@@ -181,8 +181,14 @@ and replays (`2f9b14f07886cb10` enabled, `5fd11664db9fcaad` off).
 regions. Enabled sessions reject revision-17 peers and recordings
 (`76ed4b4f10779f45`). Disabled sessions retain revision 17.
 
+`kAuthorityRulesRevision` 19 keeps game-hour storms drifting far from the origin: the regional
+weather scheduler advances each storm centre in binary64 and resolves a sub-spacing step
+with a deterministic per-tick dither instead of rounding it away in binary32. The change
+applies only to the active-region weather scheduler, so disabled sessions retain revision 17.
+Enabled sessions reject revision-18 peers and recordings (`c77b015c7d1db61a`).
+
 Current enabled configurations retain the regional cadence suffix and identify as
-`c77b015c7d1db61a`. Off configurations identify as `55226f4e073e8f0c`.
+`817f21186553d7c7`. Off configurations identify as `55226f4e073e8f0c`.
 Replay boot capture uses the same effective revision selector. Earlier enabled
 identities, including revision-9 cadence identity `c1cfd4e42aa58f8d`, and off
 revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before

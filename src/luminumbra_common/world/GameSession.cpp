@@ -4070,6 +4070,26 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
 
 namespace {
 
+// A game-hour storm moves about 1e-4 m per tick, below the float32 spacing of its centre far
+// from the origin, so plain float addition rounds the step away and the storm stops. Resolve the
+// step in binary64 instead. When the float result can still represent the step, keep the plain
+// float sum. Otherwise move one float step with probability |step| / spacing, drawn from a
+// deterministic per-tick unit in [0, 1). The expected travel matches velocity * time, nothing is
+// persisted beyond the float centre, and every platform draws the same bits.
+float AdvanceStormAxis(float position, float velocity, float dither) {
+    const float plain = position + velocity * (1.0f / 30.0f);
+    const double step = static_cast<double>(velocity) / 30.0;
+    if (!std::isfinite(plain) || step == 0.0 || !std::isfinite(step))
+        return plain;
+    const float toward = step > 0.0 ? std::numeric_limits<float>::infinity()
+                                    : -std::numeric_limits<float>::infinity();
+    const float neighbour = std::nextafter(position, toward);
+    const double spacing = std::abs(static_cast<double>(neighbour) - static_cast<double>(position));
+    if (!std::isfinite(spacing) || spacing == 0.0 || std::abs(step) >= spacing)
+        return plain;
+    return static_cast<double>(dither) < std::abs(step) / spacing ? neighbour : position;
+}
+
 float ClampProceduralStormComponent(float value) {
     // Ambient replay permits finite centres outside the regional domain. Seal them only
     // at handover, preserving in-domain bits; non-finite centres remain malformed state.
@@ -4854,7 +4874,13 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
                 static_cast<float>(std::min(storm.active_age, remaining)) / (45.0f * time_scale));
             storm.intensity = std::bit_cast<std::uint32_t>(intensity);
         }
-        float px = x + vx * (1.0f / 30.0f), pz = z + vz * (1.0f / 30.0f);
+        const auto dither_key =
+            mix((seed + FieldPageState::kWeatherSeedOffset) ^ 0x4452494654303031ull ^
+                (static_cast<std::uint64_t>(storm.seed_salt) << 32) ^
+                (storm.spawn_tick * 0xc2b2ae3d27d4eb4full) ^
+                (static_cast<std::uint64_t>(storm.active_age) * 0x165667b19e3779f9ull));
+        float px = AdvanceStormAxis(x, vx, unit(dither_key ^ 0x243f6a8885a308d3ull)),
+              pz = AdvanceStormAxis(z, vz, unit(dither_key ^ 0x13198a2e03707344ull));
         // Discard blocked displacement; no hidden accumulated motion. World limits are sealed.
         const bool valid_position = std::isfinite(px) && std::isfinite(pz) && px >= -16777216.0f &&
                                     px < 16777216.0f && pz >= -16777216.0f && pz < 16777216.0f;
