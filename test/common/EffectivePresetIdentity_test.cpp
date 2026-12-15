@@ -222,7 +222,7 @@ TEST_F(EffectivePresetIdentity, TcpHostAndDefaultJoinAgreeIncludingUnstampedOver
                 LoadTerrainPresetFromJson(nlohmann::json::parse(saved.preset_json), root / "data");
             ASSERT_TRUE(catalog.ok);
             EXPECT_EQ(catalog.preset_content_hash, join.preset_content_hash);
-            EXPECT_EQ(catalog.params.surface_sampling_revision, 3);
+            EXPECT_EQ(catalog.params.surface_sampling_revision, unstamped ? 3 : 4);
             // The previous binary's enforced maximum is 8: it refuses this
             // embedded preset before accepting its identity or generating data.
             EXPECT_EQ(nlohmann::json::parse(saved.preset_json).at("schema_rev"), 9);
@@ -233,13 +233,14 @@ TEST_F(EffectivePresetIdentity, TcpHostAndDefaultJoinAgreeIncludingUnstampedOver
 
 TEST_F(EffectivePresetIdentity, ReplayBootRetainsHistoricalAndCurrentPresetIdentities) {
     // Each selector form is a distinct recorded identity. Playback must preserve
-    // omission as well as explicit 1 and 2, for both named and custom presets.
+    // omission and every explicit revision, for both named and custom presets.
     for (const auto& [schema, revision] : {std::pair{0, 0},
                                            std::pair{6, 0},
                                            std::pair{7, 0},
                                            std::pair{7, 1},
                                            std::pair{8, 2},
-                                           std::pair{9, 3}}) {
+                                           std::pair{9, 3},
+                                           std::pair{9, 4}}) {
         auto source = shipping;
         if (schema == 0)
             source.erase("schema_rev");
