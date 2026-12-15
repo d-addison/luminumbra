@@ -1,0 +1,1 @@
+{"schema": 1, "selection": "c0e62542ff43e4de957568144eb24b749ed0552bfb6f8ac0316bf7eb7ab9693f", "reason": "src/luminumbra_common/sources.cmake and tools/CMakeLists.txt register the rig companion sources, which selects every compiler unit; the new body and animation sources are covered by the common-library GCC build, clang-tidy and the asset processor round-trip tests."}
