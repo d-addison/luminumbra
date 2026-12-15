@@ -120,7 +120,7 @@ enum class SysParam : std::uint8_t {
 struct SimulationIdentityValues {
     // Bump whenever compiled authority membership/advancement rules change.
     // Negotiated by every transport and recorded in replay admission identity.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 18;
+    static constexpr std::uint32_t kAuthorityRulesRevision = 19;
     // Distant creature admission has no effect on nonregional sessions.
     static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 17;
     // Frozen first revision whose checked capture binds the water scheduling envelope.

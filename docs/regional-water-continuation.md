@@ -2,7 +2,7 @@
 
 Enabled `sim.active_regions` configurations select elapsed foliage consumers,
 fixed-tick regional water and shared simulation-host integration in production.
-Clients, servers and replays use the same profile under authority revision 18 with active regions and 17 otherwise.
+Clients, servers and replays use the same profile under authority revision 19 with active regions and 17 otherwise.
 Native qualification remains pending for v0.3.2 (in preparation).
 
 ## Planning and execution
@@ -156,7 +156,7 @@ parent unchanged; senescence completes only after child creation. Recovered plan
 can cross the infection threshold again while retaining acquired resistance.
 Legacy one-tick and elapsed consumers share these rules. The canonical configuration
 hash retains ASCII `regional-cadence:v1:` after the calendar only for enabled
-active regions. Enabled defaults identify as `c77b015c7d1db61a`. Off defaults
+active regions. Enabled defaults identify as `817f21186553d7c7`. Off defaults
 identify as `55226f4e073e8f0c`. Earlier enabled identities `342142f30fc7d753`,
 `458db7209241a996`, `d927d41f80a63381`, `8f3c209a22e1ba6c`, `b371f110a92c82ef`, `a281d995a5f63702`,
 `c1cfd4e42aa58f8d`, `bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity
@@ -193,7 +193,7 @@ sampled inputs and subsequent commands; they do not establish equivalence for
 unsaved runtime-only participants or historical environmental replay.
 
 Save encodings and disabled-water byte checks remain unchanged. Revision-pinned
-identity and replay expectations require native qualification under revision 18. Broader
+identity and replay expectations require native qualification under revision 19. Broader
 native correctness and representative-world telemetry remain separate evidence
 requirements for issue #138.
 

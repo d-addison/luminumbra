@@ -447,9 +447,11 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                 "want_chunk?(regional_projection?StableChecksum(*regional_projection):streamed):std::string()",
                 "sub=ComputeWorldStreamingStateSubHashes(state,cursor,requested,work);",
                 "sub.entities=StableChecksum(entity_snapshot_json);",
-                "ComposeWorldHash(chunk,runtime.wind,runtime.weather,runtime.aether,"
-                "runtime.scent,runtime.ecology,runtime.plant)"):
+                "ComposeCompositeWorldHash(chunk,runtime)"):
             self.assertIn(expression, capture)
+        # The composite keeps the seven legacy slots; container state rides the contributor suffix.
+        self.assertIn("ComposeWorldHash(chunk,runtime.wind,runtime.weather,runtime.aether,"
+                      "runtime.scent,runtime.ecology,runtime.plant,contributors)", service)
         self.assertIn("parts==AuthorityCaptureParts::StreamedAndSubHashes", capture)
         for field in ("wind", "weather", "aether", "aether_state"):
             self.assertIn("sub." + field + "=runtime." + field + ";", capture)

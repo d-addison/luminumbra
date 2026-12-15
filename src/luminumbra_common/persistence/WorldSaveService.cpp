@@ -1,4 +1,5 @@
 #include "WorldSaveService.h"
+#include "AuthorityContributor.h"
 #include "CreatedWorldArtifacts.h"
 #include "PublicationFilesystem.h"
 #include "RecoveryDurability.h"
@@ -6649,6 +6650,45 @@ std::uint64_t HashRegionDigestChunks(const std::vector<std::shared_ptr<Chunk>>& 
                                      const std::string& field_page_bytes);
 } // namespace
 
+namespace {
+
+// Process-local view of the container state bytes, registered under the container
+// contributor id so the composite hash folds them through the shared registry suffix.
+class RuntimeContainerContributor final : public IAuthorityStateContributor {
+public:
+    explicit RuntimeContainerContributor(std::string_view state)
+        : m_state(state) {}
+    [[nodiscard]] std::string_view contributor_id() const noexcept override {
+        return Containers::ContainerAuthorityContributor::kId;
+    }
+    [[nodiscard]] std::string_view canonical_state() const noexcept override {
+        return m_state;
+    }
+
+private:
+    std::string_view m_state;
+};
+
+// Empty container state reproduces the seven-slot legacy composite byte for byte.
+std::string ComposeCompositeWorldHash(const std::string& chunk,
+                                      const AuthorityRuntimeHashes& runtime) {
+    const RuntimeContainerContributor containers(runtime.containers);
+    AuthorityContributorRegistry contributors;
+    if (!contributors.Register(containers)) {
+        throw std::logic_error("container authority contributor registration refused");
+    }
+    return ComposeWorldHash(chunk,
+                            runtime.wind,
+                            runtime.weather,
+                            runtime.aether,
+                            runtime.scent,
+                            runtime.ecology,
+                            runtime.plant,
+                            contributors);
+}
+
+} // namespace
+
 AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
                                               std::optional<std::uint64_t> water_sim_cursor,
                                               const std::optional<std::string>& regional_projection,
@@ -6705,13 +6745,7 @@ AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
     return {AuthorityCaptureStatus::Ready,
             AuthorityHashCapture{streamed,
                                  chunk,
-                                 want_composite ? ComposeWorldHash(chunk,
-                                                                   runtime.wind,
-                                                                   runtime.weather,
-                                                                   runtime.aether,
-                                                                   runtime.scent,
-                                                                   runtime.ecology,
-                                                                   runtime.plant)
+                                 want_composite ? ComposeCompositeWorldHash(chunk, runtime)
                                                 : std::string(),
                                  std::move(sub)}};
 } catch (const std::exception&) {
