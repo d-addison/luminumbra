@@ -18,6 +18,8 @@ MAX_TOTAL = 1024 * 1024 * 1024
 MAX_ENTRIES = 200000
 MAX_TICKS = 562
 LEDGER = "chunks/region/active-regions.arl"
+SNAPSHOT = "chunks/region/snapshot.json"
+INFO = "world_info.json"
 ROLES = ("visited", "pinned", "edited", "visited", "edited", "pinned")
 RANK = {"pinned": 0, "edited": 1, "visited": 2}
 require = check.require
@@ -430,9 +432,17 @@ def validate_bundle(root, manifest):
         # world_info.json contains creationTime from std::time; receipt that member
         # in each run but exclude it from cross-worker bytes. All other saved files
         # (including fields and ground objects) must match, as must region payloads.
+        # snapshot.json indexes world_info.json by digest, so it inherits the timestamp.
+        # Compare it parsed without that member row; its other fields must still match.
+        snapshot = None
+        if SNAPSHOT in save_files:
+            snapshot = check.parse(check.read(root, run["save_root"] + '/' + SNAPSHOT, limit=MAX_FILE))
+            require(type(snapshot) is dict and type(snapshot.get("members")) is list, "invalid snapshot index")
+            snapshot = {**snapshot, "members": [row for row in snapshot["members"]
+                                                if not (type(row) is dict and row.get("path") == INFO)]}
         comparison = {"frames": [(f["tick"], f["schedule_digest"], f["ledger_digest"]) for f in packet["frames"]],
-                      "ledger": run["ledger_sha256"], "save": packet["save"],
-                      "members": {name: item for name, item in save_files.items() if name != "world_info.json"}}
+                      "ledger": run["ledger_sha256"], "save": packet["save"], "snapshot": snapshot,
+                      "members": {name: item for name, item in save_files.items() if name not in (INFO, SNAPSHOT)}}
         require(baseline is None or comparison == baseline, "cross-worker digest mismatch")
         baseline = comparison
     require(consumed == set(files), "unconsumed inventory files")
