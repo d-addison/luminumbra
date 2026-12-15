@@ -758,6 +758,48 @@ TEST(FarWorldAuthorityProducer, GeneratedLiveDataNeverOverridesParkedEditsOrPris
     EXPECT_TRUE(Copy(producer).empty());
 }
 
+TEST(FarWorldAuthorityProducer, PristineStreamingDoesNotInvalidatePublishedWindows) {
+    Producer producer(Limits());
+    Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    ASSERT_TRUE(world.set_far_world_authority_changes(producer.changes()));
+    const std::array<Save::AuthorityWindow, 1> wanted{{{0, 0, 0, 0}}};
+    ASSERT_TRUE(producer.set_wanted(wanted));
+    producer.tick();
+    // Inline generation covers insertion, SDF generation and publication,
+    // all in a wanted column. None contributes to the authority image.
+    world.dispatch_generation_jobs(std::vector<IVec3>{{0, 0, 0}});
+    ASSERT_TRUE(Copy(producer).empty());
+    const auto dirty = producer.tick();
+    EXPECT_EQ(dirty.reason, Producer::CaptureReason::None);
+    EXPECT_EQ(dirty.terrain, 0u);
+    EXPECT_EQ(dirty.visited - dirty.terrain - dirty.water, 0u);
+    EXPECT_TRUE(dirty.tiles.none());
+
+    const auto residents = world.snapshot_streamed_chunks();
+    ASSERT_EQ(residents.size(), 1u);
+    const auto& live = residents.front();
+    live->mark_sdf_generated_current_params();
+    EXPECT_TRUE(producer.tick().tiles.none());
+    // Keep the sink bound. Both acquiring and relinquishing ownership matter.
+    live->mark_voxel_data_dirty();
+    const auto edit = producer.tick();
+    EXPECT_TRUE(edit.tiles.test(0));
+    EXPECT_EQ(edit.reason, Producer::CaptureReason::Terrain);
+    ASSERT_EQ(Copy(producer).size(), 1u);
+    live->mark_sdf_generated_current_params();
+    EXPECT_TRUE(producer.tick().tiles.test(0));
+    EXPECT_TRUE(Copy(producer).empty());
+    producer.changes()->membership(live, false, false);
+    EXPECT_TRUE(producer.tick().tiles.none());
+    producer.changes()->membership(Edited({0, 0, 0}), false, true);
+    EXPECT_TRUE(producer.tick().tiles.test(0));
+    producer.changes()->membership(live, false, true);
+    const auto replacement = producer.tick();
+    EXPECT_TRUE(replacement.tiles.test(0));
+    EXPECT_EQ(replacement.reason, Producer::CaptureReason::Membership);
+}
+
 TEST(FarWorldAuthorityProducer, DirtyOverflowCoalescesAllWantedAndStaysBounded) {
     Producer producer(Limits());
     std::array<Save::AuthorityWindow, 512> wanted{};
@@ -767,6 +809,7 @@ TEST(FarWorldAuthorityProducer, DirtyOverflowCoalescesAllWantedAndStaysBounded) 
     }
     auto dirty = producer.tick();
     EXPECT_TRUE(dirty.overflow);
+    EXPECT_EQ(dirty.reason, Producer::CaptureReason::Overflow);
     EXPECT_EQ(dirty.tiles.count(), 512u);
     EXPECT_EQ(dirty.visited, 512u);
     EXPECT_EQ(producer.counters().dirty_overflows, 1u);
@@ -2004,6 +2047,7 @@ TEST_F(FarWorldSourceCaptureTest, ChangedCommittedGenerationRefusesUntilFreshBou
     EXPECT_EQ(producer.capture(), accepted);
     EXPECT_EQ(producer.capture()->committed.generation, generation);
     ASSERT_TRUE(producer.refresh_saved_source(root, error)) << error;
+    EXPECT_EQ(producer.capture_boundary_reason(), Producer::CaptureReason::SavedSource);
     producer.pump_capture();
     producer.pump_capture();
     ASSERT_NE(producer.capture(), nullptr);

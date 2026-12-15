@@ -136,6 +136,7 @@ struct FrameSample {
     std::uint64_t frame = 0;
     std::optional<double> wall;
     std::optional<double> cpu;
+    double cpu_far_refresh_ms = 0.0;
     std::optional<double> present;
     std::optional<double> gpu;
     std::optional<double> passSum;

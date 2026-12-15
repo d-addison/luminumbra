@@ -1786,10 +1786,34 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("FarSessionState", constructor)
         self.assertNotIn("FarWorldSessionController", constructor)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
-        self.assertRegex(frame, r"if \(m_far_session && purpose == FarWorldPurpose::World\)\s*"
-                         r"prepare_far_world_session\(world_system, camera, presentation\);")
+        guarded = body(frame, "if (m_far_session && purpose == FarWorldPurpose::World)")
+        self.assertIn("prepare_far_world_session(world_system, camera, presentation);", guarded)
         header = read(RENDERING / "RenderPipeline.h")
         self.assertIn("std::unique_ptr<FarSessionState> m_far_session;", header)
+
+    def test_refresh_cpu_split_includes_session_pump_before_frame_preparation(self):
+        frame = compact(body(self.pipeline, "void RenderPipeline::render_frame("))
+        self.assertIn("cpu_far_refresh_ms", frame)
+        start = frame.index("const auto refresh_start = std::chrono::steady_clock::now()")
+        pump = frame.index("prepare_far_world_session(world_system, camera, presentation)")
+        end = frame.index("std::chrono::steady_clock::now() - refresh_start")
+        self.assertLess(start, pump)
+        self.assertLess(pump, end)
+        self.assertLess(end, frame.index("select_frame_far_world("))
+        # prepare_frame clears last-pass stats, even on an upload-only return.
+        publish = frame.index("m_last_render_pass_stats.cpu_far_refresh_ms =")
+        self.assertLess(frame.index("prepare_frame("), publish)
+        self.assertLess(publish, frame.index("if (!m_frame_prepared.valid)"))
+        main = compact(self.main)
+        self.assertIn("budget_timing_frame.reset(); frame_far_refresh_ms = 0.0;", main)
+        self.assertIn("frame_far_refresh_ms += renderPipeline.get_last_render_pass_stats()"
+                      ".cpu_far_refresh_ms;", main)
+        self.assertIn("frame_sample.cpu_far_refresh_ms = frame_far_refresh_ms;", main)
+        self.assertIn("rb_cpu_refresh += frame_sample.cpu_far_refresh_ms;", main)
+        self.assertIn('{"cpu_far_refresh_ms", rb_cpu_refresh / n}', main)
+        self.assertIn("(rb_cpu_refresh + rb_cpu_prep + rb_cpu_shadow + rb_cpu_gbuf + rb_cpu_post)",
+                      main)
+        self.assertNotIn("delta is skybox/water/foliage/lighting/aerial submit", main)
 
     def test_diagnostics_refresh_receipts_are_terminal_and_bounded(self):
         controller = read(RENDERING / "FarWorldSessionController.cpp")

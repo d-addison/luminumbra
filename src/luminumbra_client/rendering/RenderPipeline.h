@@ -374,6 +374,7 @@ public:
         // CPU-submit-bound, so this localizes WHERE the CPU time goes — the GPU
         // pass-timer sum cannot. cpu_gbuffer includes chunks+props+farlod+foliage
         // geometry; cpu_static_prop is the static-mesh sub-cost within it.
+        double cpu_far_refresh_ms = 0.0; // session source, planning and admission before prepare
         double cpu_prepare_ms = 0.0;     // snapshots + GPU resource mgmt + culling + farlod
         double cpu_shadow_ms = 0.0;      // shadow pass CPU submit
         double cpu_gbuffer_ms = 0.0;     // g-buffer pass CPU submit (chunks + props + geo)

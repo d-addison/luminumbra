@@ -57,10 +57,21 @@ public:
         std::vector<std::int32_t, FarVolumePoolAllocator<std::int32_t>> bed, depth;
     };
     using Images = std::vector<Image, FarVolumePoolAllocator<Image>>;
+    enum class CaptureReason {
+        None,
+        Request,
+        SavedSource,
+        Terrain,
+        Water,
+        Membership,
+        AllDirty,
+        Overflow
+    };
     struct DirtyTiles {
         std::bitset<kSlots> tiles;
         std::uint64_t visited = 0, terrain = 0, water = 0;
         bool overflow = false;
+        CaptureReason reason = CaptureReason::None;
     };
     struct Counters {
         std::uint64_t tick_items = 0, query_items = 0;
@@ -189,7 +200,11 @@ public:
     // stops admissions, while an already started capture still ages to refusal.
     bool configure_capture(const CaptureLimits& limits);
     bool request_capture(std::span<const Persistence::WorldSaveService::AuthorityWindow> windows);
-    bool needs_capture_boundary() const;
+    // First pending publication, without draining notifications or advancing a cursor.
+    CaptureReason capture_boundary_reason() const;
+    bool needs_capture_boundary() const {
+        return capture_boundary_reason() != CaptureReason::None;
+    }
     void pump_capture();
     // One frame, at most budget assembly units. A unit copies the bounded
     // published snapshot, performs one bounded read, inserts one

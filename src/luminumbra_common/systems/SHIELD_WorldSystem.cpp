@@ -883,7 +883,9 @@ bool SHIELD_WorldSystem::publish_front_generation_batch(bool force) {
             if (chunk->get_state() == Luminumbra::ChunkState::Loading) {
                 set_renderable_chunk_state(*chunk, Luminumbra::ChunkState::Idle);
             }
-            if (m_far_world_changes) {
+            // Only an owner (e.g. a water-only backfill) can enter the
+            // published far source when Loading ends.
+            if (m_far_world_changes && chunk->has_simulation_authority()) {
                 m_far_world_changes->notify(chunk->get_coords(),
                                             World::FarWorldAuthorityChange::Membership);
             }
