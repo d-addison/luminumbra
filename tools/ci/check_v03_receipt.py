@@ -25,6 +25,10 @@ supplied owner budget approval and expected revision. Use --require-version
 v0.3.2 to refuse a legacy receipt at a v0.3.2 gate. The native v1 driver remains
 available for historical receipts; it does not qualify v0.3.2.
 
+Schema "luminumbra.v03_acceptance.v3" requires release "v0.3.4", revision-matched
+render and Ladder results, independently approved far budgets and complete
+production simulation-budget evidence. Use --require-version v0.3.4.
+
 Exit codes: 0 pass, 1 fail, 2 invalid input, 3 unevaluated.
 """
 
@@ -32,11 +36,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path, PureWindowsPath
 
 INPUT_SCHEMA = "luminumbra.v03_acceptance.v1"
 INPUT_SCHEMA_V032 = "luminumbra.v03_acceptance.v2"
+INPUT_SCHEMA_V034 = "luminumbra.v03_acceptance.v3"
 VERDICT_SCHEMA = "luminumbra.v03_acceptance_verdict.v1"
 REQUIRED_SECTIONS = (
     "render_qualification",
@@ -47,6 +53,8 @@ REQUIRED_SECTIONS = (
     "perf_pointer",
     "audio_off",
 )
+LADDER_PRESETS = ("default", "mountains", "archipelago", "cave_dense")
+EXPANDED_SECTIONS = ("far_budget", "far_coverage", "simulation_budget")
 
 PASS = "pass"
 FAIL = "fail"
@@ -303,20 +311,109 @@ def _budget_tools():
     return far_budget
 
 
-def _check_budget(receipt, evidence_root, approval, expected_revision):
+def _check_budget(receipt, evidence_root, approval, expected_revision, release="v0.3.2"):
     section = receipt["sections"].get("far_budget")
     if section is None:
         return _result("far_budget", FAIL, "required budget evidence absent")
     result = _check_section("far_budget", section, evidence_root)
     if result["verdict"] != PASS:
+        if release == "v0.3.4":
+            return _result("far_budget", FAIL, result["detail"])
         return result
+    budget = _budget_tools()
     try:
-        if receipt.get("release") != "v0.3.2" or receipt.get("revision") != expected_revision:
-            raise ValueError("v0.3.2 release or expected candidate revision mismatch")
-        _budget_tools().qualify_receipt(section, evidence_root, approval, expected_revision)
+        if receipt.get("release") != release or receipt.get("revision") != expected_revision:
+            raise ValueError(f"{release} release or expected candidate revision mismatch")
+        budget.qualify_receipt(section, evidence_root, approval, expected_revision)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError) as error:
-        return _result("far_budget", FAIL, "budget evidence refused: " + str(error))
+        reason = ("unapproved_far_budget_limits" if release == "v0.3.4" and
+                  isinstance(error, budget.LimitsApprovalError) else "budget evidence refused")
+        return _result("far_budget", FAIL, f"{reason}: {error}")
     return _result("far_budget", PASS, "complete budget evidence matches independently approved candidate")
+
+
+def _verify_ladder(document, root, revision, approval):
+    directory = str(Path(__file__).resolve().parents[1] / "gates")
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    import far_ladder_oracle as oracle
+
+    if not isinstance(document, dict) or document.get("schema") != "luminumbra.far_ladder_coverage.v1":
+        raise ValueError("missing_ladder_coverage: requires a native coverage manifest")
+    if document.get("revision") != revision:
+        raise ValueError("stale_revision: Ladder coverage")
+    for key in ("client_sha256", "build_manifest_sha256", "systems_config_sha256"):
+        if document.get(key) != approval[key]:
+            raise ValueError(f"Ladder build identity mismatch: {key}")
+    worlds = document.get("worlds")
+    if not isinstance(worlds, dict) or set(worlds) != set(LADDER_PRESETS):
+        raise ValueError("missing_ladder_coverage: requires all four native horizon presets")
+    budget = _budget_tools()
+    for preset in LADDER_PRESETS:
+        reference = worlds[preset]
+        payload = budget.read(root, reference["path"], budget.MAX_INDEX_BYTES)
+        if budget.digest(payload) != reference["sha256"]:
+            raise ValueError(f"Ladder artifact hash mismatch: {preset}")
+        artifact = budget.decode(payload)
+        if not isinstance(artifact, dict) or artifact.get("world_preset") != preset:
+            raise ValueError(f"Ladder artifact preset mismatch: {preset}")
+        stations = artifact.get("stations")
+        if artifact.get("mode") == "legacy":
+            raise ValueError(f"legacy_far_mode_fallback: {preset}")
+        if not isinstance(stations, list) or {row["name"] for row in stations} != set(oracle.STATIONS):
+            raise ValueError(f"missing_ladder_coverage: {preset} requires all five native stations")
+        if any(row["snapshot"]["effective_mode"] == "legacy" for row in stations):
+            raise ValueError(f"legacy_far_mode_fallback: {preset} station")
+        oracle.validate_artifact(artifact, required_stations=oracle.STATIONS)
+        if any(row["snapshot"].get("authority_kind") != "session" for row in stations):
+            raise ValueError(f"missing_ladder_coverage: session authority required for {preset}")
+
+
+def _verify_simulation(report, section, root, revision):
+    import check_sim_budgets as checker
+    import resolved_fixture
+    import sim_budget_io
+
+    budget = _budget_tools()
+    manifest_path = budget.fixture_paths.resolve_reference(root, section.get("capture"), max_depth=32)
+    if manifest_path.name != "capture.json":
+        raise ValueError("simulation capture must reference capture.json")
+    capture = sim_budget_io.load_capture(manifest_path.parent, limit=budget.MAX_INDEX_BYTES,
+                                         max_runs=len(resolved_fixture.PRESETS))
+    manifest = capture["manifest"]
+    if manifest["revision"] != revision or manifest["source_dirty"] is not False:
+        raise ValueError("stale_revision: simulation capture must match the clean candidate")
+    if (set(capture["presets"]) != set(resolved_fixture.PRESETS)
+            or manifest["fixture_hash"] != resolved_fixture.resolved_fixture_hash(budget.ROOT)):
+        raise ValueError("production_simulation_workload_mismatch")
+    baseline = checker.load_budgets(budget.ROOT / "tools/perf/baselines/sim-budgets.json")
+    mismatch = checker.identity_mismatch(baseline["identity"], manifest)
+    if mismatch:
+        raise ValueError("production_simulation_workload_mismatch: " + mismatch)
+    checked, code = checker.build_report(capture, baseline, require_complete=True)
+    if code:
+        raise ValueError("production_simulation_budget_failed")
+    if budget.canonical(report) != budget.canonical(checked):
+        raise ValueError("simulation_budget_report_mismatch")
+
+
+def _check_expanded_section(name, section, root, revision, approval):
+    result = _check_section(name, section, root)
+    if result["verdict"] != PASS:
+        return _result(name, FAIL, result["detail"])
+    try:
+        budget = _budget_tools()
+        document = budget.decode(budget.read(root, section["evidence"], budget.MAX_INDEX_BYTES))
+        if name == "render_qualification":
+            import run_qualification
+            run_qualification.verify_render_results(document, revision, approval)
+        elif name == "far_coverage":
+            _verify_ladder(document, root, revision, approval)
+        else:
+            _verify_simulation(document, section, root, revision)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError) as error:
+        return _result(name, FAIL, str(error))
+    return _result(name, PASS, "verified candidate evidence")
 
 
 def evaluate(receipt, receipt_dir=None, *, budget_approval=None, expected_revision=None,
@@ -331,12 +428,16 @@ def evaluate(receipt, receipt_dir=None, *, budget_approval=None, expected_revisi
     if not isinstance(receipt, dict):
         raise InputError("malformed receipt: top level is not a JSON object")
     schema = receipt.get("schema")
-    if schema not in (INPUT_SCHEMA, INPUT_SCHEMA_V032):
+    if schema not in (INPUT_SCHEMA, INPUT_SCHEMA_V032, INPUT_SCHEMA_V034):
         raise InputError(f"unsupported receipt schema: {receipt.get('schema')!r}")
+    expanded = schema == INPUT_SCHEMA_V034
     versioned_gate = (require_version is not None or expected_revision is not None or
                       budget_approval is not None or receipt.get("release") == "v0.3.2")
-    if ((require_version is not None and require_version != "v0.3.2") or
-            (versioned_gate and schema != INPUT_SCHEMA_V032)):
+    if expanded or require_version == "v0.3.4" or receipt.get("release") == "v0.3.4":
+        if not expanded or require_version not in (None, "v0.3.4") or receipt.get("release") != "v0.3.4":
+            raise InputError("v0.3.4 requires a version 3 receipt with release v0.3.4")
+    elif ((require_version is not None and require_version != "v0.3.2") or
+          (versioned_gate and schema != INPUT_SCHEMA_V032)):
         raise InputError("v0.3.2 requires a version 2 receipt; v1 cannot qualify this release")
     if "revision" in receipt and not isinstance(receipt["revision"], str):
         raise InputError("malformed receipt: revision must be a string")
@@ -365,8 +466,16 @@ def evaluate(receipt, receipt_dir=None, *, budget_approval=None, expected_revisi
     except OSError as error:
         raise InputError(f"cannot inspect evidence_root: {error}") from error
     checks = []
+    if expanded:
+        matched = (isinstance(expected_revision, str) and re.fullmatch(r"[0-9a-f]{40}", expected_revision)
+                   and receipt.get("revision") == expected_revision)
+        checks.append(_result("candidate_revision", PASS if matched else FAIL,
+                              "matches expected candidate" if matched else "stale_revision: expected candidate mismatch"))
     for name in REQUIRED_SECTIONS:
-        if name not in sections:
+        if expanded and name == "render_qualification":
+            checks.append(_check_expanded_section(name, sections.get(name), evidence_root,
+                                                  expected_revision, budget_approval))
+        elif name not in sections:
             checks.append(_result(name, UNEVALUATED, "section absent"))
         else:
             checks.append(_check_section(name, sections[name], evidence_root))
@@ -374,6 +483,12 @@ def evaluate(receipt, receipt_dir=None, *, budget_approval=None, expected_revisi
     if schema == INPUT_SCHEMA_V032:
         checks.append(_check_budget(receipt, evidence_root, budget_approval, expected_revision))
         required = (*required, "far_budget")
+    if expanded:
+        checks.append(_check_budget(receipt, evidence_root, budget_approval, expected_revision, release="v0.3.4"))
+        for name in ("far_coverage", "simulation_budget"):
+            checks.append(_check_expanded_section(name, sections.get(name), evidence_root,
+                                                  expected_revision, budget_approval))
+        required = (*required, *EXPANDED_SECTIONS)
     for name in sorted(sections):
         if name not in required:
             checks.append(
@@ -383,7 +498,10 @@ def evaluate(receipt, receipt_dir=None, *, budget_approval=None, expected_revisi
                     "unknown section; not counted as evidence",
                 )
             )
-    return {"schema": VERDICT_SCHEMA, "verdict": _overall(checks), "checks": checks}
+    verdict = {"schema": VERDICT_SCHEMA, "verdict": _overall(checks), "checks": checks}
+    if expanded:
+        verdict["expanded_qualified"] = verdict["verdict"] == PASS
+    return verdict
 
 
 def load_receipt(path) -> object:
@@ -409,7 +527,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Check a v0.3 acceptance receipt.")
     parser.add_argument("receipt")
     parser.add_argument("--verdict-out")
-    parser.add_argument("--require-version", choices=("v0.3.2",))
+    parser.add_argument("--require-version", choices=("v0.3.2", "v0.3.4"))
     parser.add_argument("--expected-revision", help="Full candidate commit, supplied independently of the receipt")
     parser.add_argument("--budget-approval", type=Path, help="Independently owner-reviewed budget approval JSON")
     try:

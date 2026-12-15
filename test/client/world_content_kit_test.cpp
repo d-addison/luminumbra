@@ -6,8 +6,12 @@
 #include <gtest/gtest.h>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+
+#define CGLTF_IMPLEMENTATION
+#include <cgltf.h>
 
 namespace {
 namespace fs = std::filesystem;
@@ -118,6 +122,36 @@ TEST_F(WorldContentKitTest, ResolvesShippingAtlas) {
         }
     }
     EXPECT_EQ(scatterCount, 18u);
+}
+
+TEST_F(WorldContentKitTest, ReadsSocketAndBoundMaterialFromAdmittedBytes) {
+    // Use the asset processor's parser only after admission of this second snapshot.
+    constexpr std::string_view readbackPin =
+        "4d5dbd63f2f6bfd61459536dc21d9da0e37c5c088af37736d0b91faafb7adc42";
+    const auto fixture = Read(fs::path(KIT_FIXTURE_DIR) / "readback.glb");
+    glbs.at("near.glb") = Bytes(fixture);
+    auto snapshot = Json::parse(manifest);
+    snapshot.at("glbs").at("near.glb") =
+        "ba3506fc2d1efc44259f706bb06dc7c850e2e03192a6b4fd9119bb35616d29bb";
+    const auto kit = LoadWorldContentKit(atlas, bindings, snapshot.dump(), glbs, readbackPin);
+    const auto bytes = glbs.at(kit.parts.at("fern").lodGlbs.at(0));
+    const cgltf_options options{};
+    cgltf_data* parsed = nullptr;
+    ASSERT_EQ(cgltf_parse(&options, bytes.data(), bytes.size(), &parsed), cgltf_result_success);
+    const std::unique_ptr<cgltf_data, decltype(&cgltf_free)> scene(parsed, cgltf_free);
+    ASSERT_EQ(cgltf_load_buffers(&options, scene.get(), nullptr), cgltf_result_success);
+    ASSERT_EQ(cgltf_validate(scene.get()), cgltf_result_success);
+    ASSERT_EQ(scene->nodes_count, 2u);
+    const auto& mesh = scene->nodes[0];
+    const auto& socket = scene->nodes[1];
+    EXPECT_STREQ(socket.name, "socket_tip");
+    EXPECT_EQ(socket.parent, &mesh);
+    EXPECT_FLOAT_EQ(socket.translation[1], 0.75f);
+    ASSERT_NE(mesh.mesh, nullptr);
+    ASSERT_EQ(mesh.mesh->primitives_count, 1u);
+    const auto* material = mesh.mesh->primitives[0].material;
+    ASSERT_NE(material, nullptr);
+    EXPECT_STREQ(material->name, "leaf");
 }
 
 TEST_F(WorldContentKitTest, RejectsBrokenJoinsBeforeCheckingPin) {

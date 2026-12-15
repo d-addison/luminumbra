@@ -3,8 +3,9 @@
 Start with a verified snapshot, then qualify the most expensive path, instanced
 vegetation, before increasing variety. Keep a playable route through the same
 world at every release. The [filed issues](world-content-issues.md) use the
-numbers below. The interchange and pinned bundle admission run on a small test
-snapshot. All new limits below are **proposed acceptance criteria**, separate from
+numbers below. The interchange, synthetic producer checks, capture recipe and
+pinned bundle admission run on a small test snapshot. All new limits below are
+**proposed acceptance criteria**, separate from
 existing engine limits and measurements.
 
 ## Release sequence
@@ -158,7 +159,7 @@ Do not add fields to closed v1 objects.
 **Work and proof**
 
 1. **Interchange** has no dependencies. Build `world_content_kit_test` and
-   run `ctest --preset release -R '^WorldContentKit' --no-tests=error` in
+   run `ctest --preset release -R "^WorldContentKit" --no-tests=error` in
    a configured release tree. Renaming part `tuft` fails with
    `unresolved grass_tuft part tuft`. Restore it and require 54 resolved
    references and the reviewed pin. Test wrong kinds, versions, LOD gaps,
@@ -173,7 +174,9 @@ Do not add fields to closed v1 objects.
    Require repeatability within each profile and reviewed semantic parity
    across profiles with Lum importer readback. Decide jointly whether to
    qualify both profiles or update the pin in separate work. Freeze the
-   performance routes here. No shipping runtime cost or save impact.
+   [visual capture routes](@ref atlas-world-content-routes) here. Use the
+   [offline qualification procedure](@ref atlas-producer-qualification) for
+   the producer delivery. No shipping runtime cost or save impact.
 3. **Sound admission** depends on 1 and 2 and applies to all later work.
    `client/app/FrameAudio.cpp` already consumes biome reverb, creature calls
    and waterfall roar. `client/audio/MiniaudioManager.cpp` has a delay-based

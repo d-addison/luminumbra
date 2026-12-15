@@ -63,6 +63,31 @@ class PresetIdentityPins(unittest.TestCase):
 
 
 class WorldSpecs(unittest.TestCase):
+    def test_reviewed_count_limits_cover_pinned_worlds_with_headroom(self):
+        profile = budget.decode(budget.read(budget.ROOT, 'tools/perf/qualification/far-counts.json',
+                                            budget.MAX_MATRIX_BYTES))
+        self.assertEqual(profile['schema'], 'luminumbra.far_count_budgets.v1')
+        self.assertEqual(profile['status'], 'reviewed')
+        matrix = budget.load_matrix()
+        self.assertEqual(profile['matrix_sha256'], budget.digest(budget.canonical(matrix)))
+        measurements = profile['measurements']
+        self.assertEqual(set(measurements), set(budget.WORLDS))
+        limits = profile['limits']
+        self.assertEqual(set(limits), {'refresh', 'V1', 'V2', 'V3', 'V4', 'V5'})
+        for world, rows in measurements.items():
+            self.assertEqual(rows.keys(), limits.keys(), world)
+            for scope, row in rows.items():
+                self.assertEqual(row.keys(), limits[scope].keys(), (world, scope))
+                for value in row.values():
+                    self.assertIs(type(value), int)
+                    self.assertGreaterEqual(value, 0)
+        for scope, row in limits.items():
+            for counter, limit in row.items():
+                with self.subTest(scope=scope, counter=counter):
+                    peak = max(rows[scope][counter] for rows in measurements.values())
+                    self.assertIs(type(limit), int)
+                    self.assertEqual(limit, peak + peak // 10)
+
     def test_edited_camera_observes_recipe_site_throughout_orbit(self):
         world = budget.load_matrix()['worlds'][3]
         manifest = render_contract.traversal_manifest((budget.ROOT / world['script']).read_text(encoding='utf-8'))

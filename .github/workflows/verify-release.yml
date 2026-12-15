@@ -126,7 +126,11 @@ jobs:
         run: |
           set -euo pipefail
           python -I -B -m venv "$VERIFY_ROOT/sbom-validator"
-          "$VERIFY_ROOT/sbom-validator/Scripts/python.exe" -I -B -m pip install --disable-pip-version-check -r tools/release/requirements-sbom.txt
+      - name: Populate SBOM validator environment
+        uses: ./tools/ci/packages
+        with:
+          list: pip/requirements-sbom.txt
+          python: ${{ steps.directories.outputs.root }}/sbom-validator/Scripts/python.exe
       - name: Extract committed native verdicts
         shell: bash
         env:
