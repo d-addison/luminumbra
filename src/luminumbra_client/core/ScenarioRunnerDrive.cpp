@@ -28,6 +28,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <exception>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -865,7 +867,20 @@ bool ScenarioRunnerImpl::driveFarLodHorizon() {
         // streaks are pixel-aligned and the far-attributable analysis
         // cancels them per-pixel (3x3 neighborhood mask) cleanly.
         if (farlod_horizon_stations.empty()) {
-            farlod_horizon_stations = BuildFarLodHorizonStations();
+            try {
+                if (scenario_config.station_manifest.empty()) {
+                    farlod_horizon_stations = BuildFarLodHorizonStations();
+                } else {
+                    std::ifstream manifest(scenario_config.station_manifest, std::ios::binary);
+                    const auto& world = gameSession->GetMetadata();
+                    farlod_horizon_stations =
+                        BuildFarLodHorizonStations(&manifest, world.worldType, world.resolvedSeed);
+                }
+            } catch (const std::exception& error) {
+                LUMINUMBRA_CORE_ERROR("Far horizon station manifest refused: {}", error.what());
+                (void)refuseScenarioCapture("station_manifest");
+                return true;
+            }
             farlod_horizon_expected_tiles.reserve(Luminumbra::Rendering::kFarWorldDiagnosticTiles);
             farlod_horizon_captures_written.assign(farlod_horizon_stations.size(), false);
             farlod_horizon_far_off_sliver_px.assign(farlod_horizon_stations.size(), -1);
@@ -878,37 +893,19 @@ bool ScenarioRunnerImpl::driveFarLodHorizon() {
         const double duration = static_cast<double>(std::max(1, scenario_config.timed_run_seconds));
         const double progress = std::clamp(elapsed_play_seconds / duration, 0.0, 0.999);
         renderPipeline.set_far_world_submission(progress >= kFarLodHorizonPhaseSplit);
-        const std::size_t station_count = farlod_horizon_stations.size();
         std::size_t station_index = 0;
         if (progress >= kFarLodHorizonPhaseSplit) {
             const double sweep =
                 (progress - kFarLodHorizonPhaseSplit) / (1.0 - kFarLodHorizonPhaseSplit);
-            const std::size_t time_based_index =
-                std::min(station_count - 1u,
-                         static_cast<std::size_t>(sweep * static_cast<double>(station_count)));
-            // on slow debug runs the
-            // time-based sweep outruns the expensive captures (each
-            // capture renders a paired far-OFF frame and analyzes two
-            // back buffers, ~1 fps), so wall-clock stations get skipped.
-            // Hold the camera on the first un-captured station so the
-            // sweep cannot advance past it - mirrors the player_view
-            // catch-up clamp above.
-            std::size_t first_unwritten = 0;
-            while (first_unwritten < farlod_horizon_captures_written.size() &&
-                   farlod_horizon_captures_written[first_unwritten]) {
-                ++first_unwritten;
-            }
-            station_index = first_unwritten >= station_count
-                                ? time_based_index
-                                : std::min(time_based_index, first_unwritten);
+            station_index = FarHorizonSweepIndex(sweep, farlod_horizon_captures_written);
         }
+        ApplyFarLodHorizonCamera(
+            gameSession.get(), g_camera.get(), farlod_horizon_stations[station_index]);
+        farlod_horizon_applied_station = station_index;
         if (progress >= kFarLodHorizonPhaseSplit && farlod_horizon_timed_station != station_index) {
             farlod_horizon_timed_station = station_index;
             farlod_horizon_station_started_at = std::chrono::steady_clock::now();
         }
-        farlod_horizon_applied_station = station_index;
-        ApplyFarLodHorizonCamera(
-            gameSession.get(), g_camera.get(), farlod_horizon_stations[station_index]);
         return true;
     }
     return false;

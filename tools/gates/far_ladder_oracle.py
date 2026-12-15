@@ -8,6 +8,9 @@ V1 and the historical aggregate-only v2 remain legacy evidence, not qualificatio
 import argparse
 import json
 import math
+import re
+import struct
+import sys
 from pathlib import Path
 
 SCHEMA = "luminumbra.farlod_horizon.v2"
@@ -38,7 +41,7 @@ def integer(value, path, minimum=0):
 
 
 def number(value, path):
-    require(type(value) in (int, float) and math.isfinite(value), f"{path} must be finite")
+    require(type(value) in (int, float) and abs(value) <= sys.float_info.max, f"{path} must be finite")
     return value
 
 
@@ -321,7 +324,100 @@ def validate_station_heights(poses):
             "wrong elevated height: expected eye height + 78.2 m")
 
 
-def validate_artifact(a, renderer="ladder", required_stations=None, oracle=wanted_tiles):
+MANIFEST_SCHEMA = "luminumbra.farlod_stations.v1"
+MANIFEST_KINDS = ("mouth", "arch", "deep-interior", "coverage", "horizon", "horizon-16km")
+POSE_FIELDS = dict(x="world_x", y="world_y", z="world_z", yaw="yaw_degrees", pitch="pitch_degrees")
+HORIZON_RADIUS_M = 16384
+
+
+def validate_manifest(manifest):
+    fields = ("schema", "world_preset", "seed", "stations")
+    obj(manifest, fields, "manifest")
+    require(len(manifest) == len(fields) and manifest["schema"] == MANIFEST_SCHEMA, "invalid manifest schema")
+    require(type(manifest["world_preset"]) is str and manifest["world_preset"], "invalid manifest preset")
+    require(integer(manifest["seed"], "manifest seed") <= 2147483615, "invalid manifest seed")
+    rows = manifest["stations"]
+    require(type(rows) is list and 1 <= len(rows) <= 64, "invalid manifest station count")
+    names = set(STATIONS)
+    for row in rows:
+        obj(row, ("name", "kind", "pose"), "manifest station")
+        name = row["name"]
+        require(type(name) is str and re.fullmatch("[a-z0-9][a-z0-9_-]{0,95}", name)
+                and name not in names, "unsafe or duplicate manifest station name")
+        names.add(name)
+        require(len(row) == 3 and row["kind"] in MANIFEST_KINDS, "invalid manifest station kind")
+        pose = obj(row["pose"], POSE_FIELDS, "manifest pose")
+        require(len(pose) == 5, "unexpected manifest pose fields")
+        for field in POSE_FIELDS:
+            number(pose[field], "manifest pose." + field)
+        require(all(abs(pose[c]) <= 8388608 for c in "xyz") and
+                -180 <= pose["yaw"] < 180 and -89 <= pose["pitch"] <= 89, "manifest pose outside domain")
+        for value in pose.values():
+            camera_value, = struct.unpack("f", struct.pack("f", value))
+            require(abs(camera_value - value) <= POSE_TOLERANCE, "manifest pose exceeds camera precision")
+        if row["kind"] == "horizon-16km":
+            require(pose["pitch"] == 0 and pose["yaw"] == 0, "manifest horizon control must face level +X")
+    return rows
+
+
+def match_manifest(artifact, manifest):
+    rows = validate_manifest(manifest)
+    require(artifact["world_preset"] == manifest["world_preset"] and
+            integer(artifact.get("world_seed"), "manifest world seed") == manifest["seed"],
+            "manifest world mismatch")
+    expected = [dict(name=name, kind="fixed") for name in STATIONS] + rows
+    require(len(artifact["stations"]) == len(expected), "missing or extra manifest station")
+    for row, requested in zip(artifact["stations"], expected):
+        obj(row, ("name", "kind"), "manifest station")
+        require(row["name"] == requested["name"] and row["kind"] == requested["kind"],
+                "manifest station name, order or kind mismatch")
+        if "pose" not in requested:
+            continue
+        # Compare the exact input separately from measured binary32 camera tolerances.
+        pose = requested["pose"]
+        retained = obj(row.get("requested_pose"), POSE_FIELDS, "manifest requested pose")
+        require(retained == pose and all(type(v) in (float, int) for v in retained.values()),
+                "manifest requested pose mismatch")
+        camera = obj(row.get("camera"), POSE_FIELDS.values(), "manifest camera")
+        for axis, field in POSE_FIELDS.items():
+            error = number(camera[field], "manifest camera." + field) - pose[axis]
+            if axis == "yaw":
+                error = (error + 180) % 360 - 180
+            require(abs(error) <= POSE_TOLERANCE, f"manifest pose mismatch at {row['name']}.{axis}")
+
+
+def validate_horizon_control(row, camera):
+    # Coverage/submission, spans and the 17408 m plane have already been
+    # checked. Require drawable V5 geometry at the control's +X horizon too.
+    control = obj(row.get("horizon_control"), ("radius_m", "below_horizon_pixels",
+                  "below_horizon_sky_pixels", "void_cluster_count", "band_resolved",
+                  "band_pixels", "band_sky_pixels", "band_void_cluster_count",
+                  "far_attributable_sliver_px"), "horizon control")
+    def count(key):
+        return integer(control[key], "horizon control." + key)
+
+    require(count("radius_m") == HORIZON_RADIUS_M, "horizon control radius mismatch")
+    x, _, z = camera
+    endpoint = x + HORIZON_RADIUS_M
+
+    def reaches(tile):
+        tier, tx, tz = tile["desired"]["key"]
+        # The wanted disc includes tangent neighbours. An exterior tile that
+        # starts at the endpoint cannot draw any of the approach to the plane.
+        return (tier == 5 and tile["state"] == "Uploaded" and
+                tx * 8192 < endpoint <= (tx + 1) * 8192 and axis_gap(tz, 8192, z) == 0)
+
+    require(any(reaches(tile) for tile in row["snapshot"]["tiles"]), "horizon control missing outer draw")
+    # Recompute both strict <2% ratios from the actual pixel counts.
+    require(50 * count("below_horizon_sky_pixels") < count("below_horizon_pixels")
+            and count("void_cluster_count") == 0, "horizon control sky or void")
+    require(control["band_resolved"] is True and 50 * count("band_sky_pixels") < count("band_pixels")
+            and count("band_void_cluster_count") == 0, "horizon control seam")
+    # Same paired far-ON/OFF vertical extent as ScalePinnedHeight(64, 1600).
+    require(count("far_attributable_sliver_px") <= round(64 * 1600 / 720), "horizon control edge")
+
+
+def validate_artifact(a, renderer="ladder", required_stations=None, oracle=wanted_tiles, *, manifest=None):
     obj(a, ("schema", "mode", "ladder_checked", "world_preset", "expected_stations", "stations", "complete", "ladder_water"), "artifact")
     require(a["schema"] == SCHEMA, "wrong schema")
     require(renderer in ("legacy", "ladder") and a["mode"] == renderer, "wrong-mode artifact")
@@ -331,6 +427,9 @@ def validate_artifact(a, renderer="ladder", required_stations=None, oracle=wante
                                   else "legacy_compatibility"), "missing water contract")
     expected_count = integer(a["expected_stations"], "expected_stations", 1)
     require(type(a["stations"]) is list and len(a["stations"]) == expected_count, "missing station or truncated artifact")
+    if manifest is not None:
+        require(renderer == "ladder" and required_stations is None, "manifest requires ladder without name overrides")
+        match_manifest(a, manifest)
     if renderer == "legacy":
         validate_legacy_aggregate(a)
     poses = {}
@@ -343,6 +442,9 @@ def validate_artifact(a, renderer="ladder", required_stations=None, oracle=wante
         fields = ("name", "camera", "settle_seconds", "ready_within_deadline", "paired_capture_preserved", "snapshot", "ladder")
         obj(row, fields + (("legacy",) if renderer == "legacy" else ()), "station")
         require(type(row["name"]) is str and row["name"] and row["name"] not in names, "missing/duplicate station name")
+        if manifest is None:
+            require(row.get("kind", "fixed") == "fixed" and "requested_pose" not in row
+                    and "horizon_control" not in row, "discovered stations require a manifest")
         names.add(row["name"])
         camera = obj(row["camera"], ("world_x", "world_y", "world_z", "yaw_degrees", "pitch_degrees"), "camera")
         xyz = [number(camera[f], f) for f in ("world_x", "world_y", "world_z")]
@@ -366,6 +468,8 @@ def validate_artifact(a, renderer="ladder", required_stations=None, oracle=wante
         require(resident == (expected if renderer == "ladder" else set()), "missing_expected resident tile")
         s = row["snapshot"]
         validate_snapshot(s, renderer, xyz, expected)
+        if row.get("kind") == "horizon-16km":
+            validate_horizon_control(row, xyz)
         require(s["frame_id"] > previous_frame, "stale frame snapshot")
         previous_frame = s["frame_id"]
         authority = s.get("authority_kind", "fixture")
@@ -431,12 +535,18 @@ def main():
     p.add_argument("command", choices=("wanted", "legacy", "validate"))
     p.add_argument("values", nargs="*")
     p.add_argument("--renderer", choices=("legacy", "ladder"), default="ladder")
-    p.add_argument("--station", action="append")
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument("--station", action="append")
+    selection.add_argument("--manifest", type=Path)
     args = p.parse_args()
     try:
         if args.command == "validate":
             require(len(args.values) == 1, "validate requires artifact path")
-            value = validate_artifact(read_artifact(args.values[0]), args.renderer, args.station or STATIONS)
+            manifest = read_artifact(args.manifest) if args.manifest else None
+            if args.manifest:
+                require(isinstance(manifest, dict), "invalid station manifest")
+            required = None if args.manifest else (args.station or STATIONS)
+            value = validate_artifact(read_artifact(args.values[0]), args.renderer, required, manifest=manifest)
         else:
             require(len(args.values) == 2, "oracle requires X Z")
             x, z = map(float, args.values)

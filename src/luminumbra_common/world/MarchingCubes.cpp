@@ -1312,7 +1312,7 @@ FarLodRegionMeshStats GenerateFarLodRegionMesh(const World::FarLodTile& tile,
     // sample positions with the neighboring region (no crack on same-tier
     // boundaries), and the skirt masks the residual mismatch on tier
     // boundaries (F1 vs F2 sample density, live ring vs F1).
-    const float drop = step;
+    const float drop = World::FarLodSkirtDepthMeters(tile.tier);
     const auto add_skirt_edge = [&](u32 top_a, u32 top_b, const Vec3& outward) {
         // copy the two source vertices BY VALUE.
         // The four push_back calls below can reallocate `vertices`, and the
@@ -1674,7 +1674,7 @@ FarLodRegionMeshStats GenerateFarLodRegionMesh(const World::FarLodTile& tile,
                 }
     }
 
-    const float drop = static_cast<float>(step_i);
+    const float drop = World::FarLodSkirtDepthMeters(tile.tier);
     const auto skirt = [&](u32 a_index, u32 b_index, const Vec3& out) {
         const VoxelVertex a = vertices[a_index], b = vertices[b_index];
         const u32 base = static_cast<u32>(vertices.size());

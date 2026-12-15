@@ -83,6 +83,11 @@ constexpr i32 FarLodSampleStepMeters(FarLodTier tier) {
     return tier == FarLodTier::F1 ? 4 : 8;
 }
 
+// Both far region mesh paths drop a vertical skirt from each pristine edge.
+constexpr float FarLodSkirtDepthMeters(FarLodTier tier) {
+    return static_cast<float>(FarLodSampleStepMeters(tier));
+}
+
 // Includes the shared border row/column: 512/step + 1.
 constexpr u32 FarLodSamplesPerSide(FarLodTier tier) {
     return static_cast<u32>(kFarLodRegionSizeMeters / FarLodSampleStepMeters(tier)) + 1u;

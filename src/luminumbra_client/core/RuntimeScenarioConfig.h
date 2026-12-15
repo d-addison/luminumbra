@@ -242,6 +242,7 @@ struct RuntimeScenarioConfig {
     // world from (--world-preset; empty falls back to "mountains", the
     // worst-case preset for surface-span coverage).
     std::string world_preset;
+    std::filesystem::path station_manifest;
     // creature_slice_smoke: root-relative path of the game
     // archetype JSON to spawn (--creature-archetype). The engine harness
     // carries no game nouns; the validator supplies the content path.
