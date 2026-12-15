@@ -22,6 +22,13 @@ if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     if(MINGW)
         target_link_options(luminumbra_active_regions_bench PRIVATE -municode)
     endif()
+
+    add_executable(luminumbra_far_cave_measurement far_cave_measurement.cpp)
+    target_link_libraries(luminumbra_far_cave_measurement PRIVATE luminumbra_common)
+    target_compile_definitions(luminumbra_far_cave_measurement PRIVATE
+        LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+    luminumbra_configure_first_party_target(luminumbra_far_cave_measurement)
+    luminumbra_pin_fp_determinism(luminumbra_far_cave_measurement)
 endif()
 
 if(LUMINUMBRA_BUILD_TOOLS)
@@ -109,6 +116,19 @@ if(LUMINUMBRA_ENABLE_STATIC_PREVIEW)
 endif()
 
 if(BUILD_TESTING)
+    # Selecting the regression alone also runs the producer. A full CTest run
+    # pays for the six tile builds only once. All fixture counts are exact.
+    set(_cave_report "far-caves-$<CONFIG>.json")
+    add_test(NAME FarCaveMeasurement.CaveDense
+        COMMAND luminumbra_far_cave_measurement "${_cave_report}")
+    set_tests_properties(FarCaveMeasurement.CaveDense PROPERTIES
+        FIXTURES_SETUP far_caves LABELS "world;tools")
+    add_test(NAME FarCaveRegression.ReviewedCounts
+        COMMAND "${CMAKE_COMMAND}" -E compare_files --ignore-eol
+            "${CMAKE_SOURCE_DIR}/test/fixtures/far_volume/cave-dense.json" "${_cave_report}")
+    set_tests_properties(FarCaveRegression.ReviewedCounts PROPERTIES
+        FIXTURES_REQUIRED far_caves LABELS "world;tools")
+
     # Compile the shipping entry separately so the harness changes the FP state
     # before calling it, without a production injection switch or header seam.
     add_library(station_discovery_numeric_entry OBJECT station_discovery.cpp)

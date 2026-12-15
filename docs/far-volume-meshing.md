@@ -134,6 +134,65 @@ zero gradients and allocation failures return typed errors. A sampler can return
 `nullopt` to cancel or refuse; exceptions also refuse the operation. The kernel
 cannot preempt a callback that blocks or prove it is pure after caching a value.
 
+## Ladder mesh capacities {#far-ladder-mesh-capacities}
+
+Saved sessions inherit the mesh limits in `FarWorldDevelopmentLimits` through
+`FarWorldSessionLimits`. Tile generation caps work at 131,072 candidate and
+16,384 surface bricks. The mesher allows 1,048,576 cells and 3,000,000 sample
+evaluations and grows charged vertex and index buffers on demand. A
+`VertexLimit` or `IndexLimit` error refuses the entire build. The queue checks
+the same limits again when adding water, which can add four vertices and six
+indices per wet cell across a 128 × 128 grid. A rejected tile cannot supply
+current coverage. Neither stage splits a tile or publishes a partial mesh.
+
+The table uses the largest **combined terrain and water** counts per tier
+from the four headless budget worlds. The original limits of 300,000 vertices
+and 1,000,000 indices remain the minimum. Each limit is the larger of that
+minimum and `peak + floor(peak / 10)`, matching the count budget's 10% margin.
+
+| Tier | Peak vertices | Peak indices | Vertex limit | Index limit | Maximum packed bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| V1 | 369,912 | 2,161,590 | 406,903 | 2,377,749 | 14,393,832 |
+| V2 | 319,139 | 1,834,884 | 351,052 | 2,018,372 | 12,286,112 |
+| V3 | 199,997 | 1,048,278 | 300,000 | 1,153,105 | 8,212,420 |
+| V4 | 36,291 | 139,098 | 300,000 | 1,000,000 | 7,600,000 |
+| V5 | 40,899 | 148,254 | 300,000 | 1,000,000 | 7,600,000 |
+
+Each packed vertex costs 12 bytes and each index costs four. The largest
+per-tile bound rises by 6,793,832 bytes and fits both the 16 MiB conversion
+limit and the 16 MiB frame upload allowance. Conversion refuses excess bytes.
+An upload that fits a fresh frame can wait for the next frame. A tile larger
+than the full allowance is rejected. The backend also checks that buffer
+sizes fit `GLsizeiptr` and the draw count fits a signed 32-bit integer.
+
+The fixed GL pools remain 64 MiB for vertices and 32 MiB for indices, with
+up to 4,096 paired allocations. The heaviest five-tile sample, mountains,
+uses 11,420,640 vertex bytes and 21,174,888 index bytes before alignment.
+Even one tile at the limit of each tier totals only 19,895,460 vertex bytes
+and 30,196,904 index bytes. When either aligned range is unavailable, the
+uploader tries exact-size per-tile buffers. Both routes charge logical
+geometry bytes against the same CPU and GPU session budgets of 1,152, 768,
+512, 448 and 512 MiB for V1 through V5. These budgets include overlapping
+generations. The fixed pool backing is separate. Failed admission or upload
+leaves the previous allocation intact.
+
+`BudgetWorlds/FarMeshCapacity.ProductionLimitsPreserveDenseGeometry` in
+`common_tests` creates isolated saved worlds from
+`tools/perf/qualification/far-budgets.json`, replays their traversal edits
+and builds tile (0, 0) in each tier at production limits. The reference run
+allowed 524,288 vertices and 4,194,304 indices. The detector checks successful
+upload bytes and submitted index counts against those complete meshes. The
+headless driver exercises the per-tile fallback. This sample covers the
+default, mountains, cave-dense and edited sites at seed 424242. The original
+limits rejected V1 and V2 in all four worlds and V3 in mountains. This sample
+does not establish a worst case for other tiles or a full moving window.
+
+The separate F1/F2 path in `FarLodSystem` grows terrain and water vectors and
+allocates exact-size GL buffers. It refuses unrepresentable sizes and counts.
+The six-upload, 4 MiB frame budget defers oversized regions until age or
+backlog pressure admits one alone. A 384 MiB residency limit evicts the
+farthest regions first.
+
 ## Verification
 
 `test/common/FarVolumeMesher_test.cpp` registers fifteen default-CTest cases.

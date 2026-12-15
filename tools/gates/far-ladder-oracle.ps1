@@ -51,13 +51,15 @@ function Get-FarLadderTierTable {
 # The independent #199 arithmetic is shared with file-only stdlib tests. It
 # lives in one Python helper; the PowerShell facade never reads engine sources.
 $script:FarOracleHelper = Join-Path $PSScriptRoot "far_ladder_oracle.py"
+function Get-FarOraclePython {
+    foreach ($candidate in @("python3", "python", "py")) {
+        if (Get-Command $candidate -ErrorAction SilentlyContinue) { return $candidate }
+    }
+    throw "far oracle requires Python 3 (stdlib only)"
+}
 function Invoke-FarOraclePython {
     param([string[]]$Arguments)
-    $python = $null
-    foreach ($candidate in @("python3", "python", "py")) {
-        if (Get-Command $candidate -ErrorAction SilentlyContinue) { $python = $candidate; break }
-    }
-    if (-not $python) { throw "far oracle requires Python 3 (stdlib only)" }
+    $python = Get-FarOraclePython
     $output = & $python -B $script:FarOracleHelper @Arguments
     if ($LASTEXITCODE -ne 0) { throw "far oracle refused artifact/arithmetic (exit $LASTEXITCODE)" }
     return ($output | ConvertFrom-Json)
@@ -76,7 +78,8 @@ function Get-FarLegacyWantedCount {
 }
 function Assert-FarHorizonV2Artifact {
     param([string]$Path, [ValidateSet("legacy", "ladder")][string]$Renderer = "ladder",
-          [string[]]$Stations = @("eye_yaw_000", "eye_yaw_090", "eye_yaw_180", "eye_yaw_270", "elevated"))
+          [string[]]$Stations = @("eye_yaw_000", "eye_yaw_090", "eye_yaw_180", "eye_yaw_270", "elevated"),
+          [string]$Manifest)
     # Keep #199's aggregate assertions AND the station validator on this path.
     # Ladder artifacts intentionally carry per-station evidence only.
     if ($Renderer -ceq "legacy") {
@@ -84,7 +87,12 @@ function Assert-FarHorizonV2Artifact {
         Assert-FarLadderOracleArtifact -Artifact $artifact -Name "horizon v2 aggregate" | Out-Null
     }
     $arguments = @("validate", $Path, "--renderer", $Renderer)
-    foreach ($station in $Stations) { $arguments += @("--station", $station) }
+    if ($Manifest) {
+        if ($PSBoundParameters.ContainsKey("Stations")) { throw "Cannot override manifest station names" }
+        $arguments += @("--manifest", $Manifest)
+    } else {
+        foreach ($station in $Stations) { $arguments += @("--station", $station) }
+    }
     return Invoke-FarOraclePython -Arguments $arguments
 }
 
