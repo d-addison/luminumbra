@@ -129,9 +129,17 @@ def quiet_packet(worker=1, violation=None):
                             "extension_envelope_hex": "", "records": dump_records}}
 
 
-def tree_bytes(packet, worker):
+def snapshot_bytes(worker, tick=101):
+    # The real index records world_info.json's digest, so it differs with the timestamp.
+    rows = [{"path": tour.INFO, "bytes": 1, "fnv64": f"{worker:016x}"},
+            {"path": tour.LEDGER, "bytes": 6, "fnv64": "0" * 16}]
+    return check.canonical({"schema": "luminumbra.snapshot.v1", "tick": tick, "members": rows}).encode()
+
+
+def tree_bytes(packet, worker, tick=101):
     # Timestamp-bearing world metadata is deliberately different across worker runs.
     return {tour.LEDGER: b"ledger", "world_info.json": str(worker).encode(),
+            tour.SNAPSHOT: snapshot_bytes(worker, tick),
             **{r["saved_member"]: ("region" + str(r["key"])).encode() for r in packet["scenario"]["regions"]}}
 
 
@@ -298,6 +306,24 @@ class BundleTests(unittest.TestCase):
     def test_quiet_cross_worker_metadata_exclusion(self):
         self.assertTrue(tour.validate_bundle(self.root, self.manifest)["passed"])
         self.assertNotEqual((self.root / "w1/save/world_info.json").read_bytes(), (self.root / "w4/save/world_info.json").read_bytes())
+
+    def test_snapshot_world_info_row_excluded_but_other_fields_compared(self):
+        # Real saves differ across worker runs in the snapshot's world_info.json row only.
+        self.assertNotEqual((self.root / "w1" / "save" / tour.SNAPSHOT).read_bytes(),
+                            (self.root / "w2" / "save" / tour.SNAPSHOT).read_bytes())
+        self.assertTrue(tour.validate_bundle(self.root, self.manifest)["passed"])
+        path = self.root / "w4" / "save" / tour.SNAPSHOT
+        raw = snapshot_bytes(4, tick=102)
+        path.write_bytes(raw)
+        self.manifest["files"]["w4/save/" + tour.SNAPSHOT] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        # Keep the packet receipt consistent so only the cross-worker comparison can refuse.
+        packet = check.parse((self.root / "w4/packet.json").read_bytes())
+        members = tree_bytes(packet, 4, tick=102)
+        receipt = check.canonical(receipt_for(members)).encode()
+        (self.root / "w4/save-receipt.json").write_bytes(receipt)
+        self.manifest["files"]["w4/save-receipt.json"] = {"size": len(receipt), "sha256": hashlib.sha256(receipt).hexdigest()}
+        with self.assertRaisesRegex(ValueError, "cross-worker digest mismatch"):
+            tour.validate_bundle(self.root, self.manifest)
 
     def test_wrong_ledger_sha(self):
         self.manifest["runs"][0]["ledger_sha256"] = "0" * 64
